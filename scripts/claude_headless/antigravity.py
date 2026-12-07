@@ -31,7 +31,7 @@ import uuid
 from . import agy_reads, channels
 from .agy_context import MORE_TO_OBSERVE, Transcript, context_report
 from .agy_delivery import Delivery, canonical, original_error, retained_reference, sha, workflowy_call
-from .agy_observer_worker import WorkerLink, decode_frame
+from .agy_observer_worker import CODE as OBSERVER_CODE, WorkerLink, decode_frame
 from .agy_shadow import value_digest
 from .agy_lifecycle import (
     LifecycleTranscript,
@@ -1960,6 +1960,16 @@ class Runtime:
     def _observer_message(self, link, header, payload):
         """A message from the worker (the loop's non-blocking pipe read): frames are queued, one applied a step."""
         observer = self.observer
+        if header.get('type') == 'hello':
+            if link is observer.link and header.get('code') != OBSERVER_CODE:
+                # The worker loaded other code than this host runs (the checkout changed since the host started):
+                # never mix them. The observer stalls, visibly, until the host restarts onto the new code.
+                observer.cannot_start = True
+                observer.last_error = 'observer worker code differs from the host\'s; restart the host to load it'
+                observer.link = None
+                observer.restart_at = time.monotonic() + self.OBSERVER_BACKOFF_MAX_S
+                link.kill()
+            return
         job = observer.job
         if link is not observer.link or job is None or header.get('attempt') != job.attempt:
             return  # a late answer of a void or retired job is never applied

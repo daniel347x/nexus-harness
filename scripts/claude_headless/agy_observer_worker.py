@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,19 @@ import time
 
 _PREFIX = struct.Struct('>II')
 SCRIPTS = Path(__file__).resolve().parents[1]
+
+
+def _fingerprint():
+    """This process's code: a hash of the host package's sources as they were when this module was imported. The
+    host computes it at its start and the worker at its own; a worker started after the checkout changed on disk
+    would run other code than the host, so the host refuses it (``health.antigravity.observer.worker: stalled``)."""
+    digest = hashlib.sha256()
+    for path in sorted(Path(__file__).resolve().parent.glob('*.py')):
+        digest.update(path.name.encode() + b'\0' + path.read_bytes())
+    return digest.hexdigest()
+
+
+CODE = _fingerprint()
 
 
 def pack(header, payload=b''):
@@ -235,6 +249,7 @@ def main():
     incoming, outgoing = sys.stdin.fileno(), sys.stdout.fileno()
     sys.stdout = sys.stderr  # nothing but messages may reach the loop's pipe
     pending_stop = set()
+    _write_all(outgoing, pack({'type': 'hello', 'code': CODE, 'pid': os.getpid()}))
 
     def stopped_for(attempt):
         def stopped():

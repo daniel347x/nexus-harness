@@ -1231,3 +1231,27 @@ def test_the_loop_spies_see_a_sequence_run_on_the_loop(tmp_path):
         assert {'reconcile_owned', 'observe', 'reconcile', 'context_report'} <= names
     finally:
         fx.close()
+
+
+def test_a_worker_on_other_code_is_refused(tmp_path, monkeypatch):
+    """A worker that loaded other code than the host runs (the checkout changed on disk since the host started) is
+    refused at its hello: no job is sent to it, and the observer reads stalled with the reason."""
+    fx = form_increment(tmp_path, N, 1)
+    monkeypatch.setattr(antigravity, 'OBSERVER_CODE', 'the code this host started with')
+
+    async def scenario():
+        await fx.runtime._observer_spawn()
+        for _ in range(500):
+            if fx.runtime.observer.link is None:
+                break
+            await asyncio.sleep(0.01)
+        await fx.runtime.observer_tick()
+        health = fx.runtime.observer_health()
+        await stop(fx)
+        return health
+    health = run(scenario())
+    try:
+        assert health['worker'] == 'stalled' and 'restart the host' in health['last_error']
+        assert fx.runtime.observer.outcomes == {} and fx.store.agy_get('source', fx.sid, 1)['pending']
+    finally:
+        fx.close()
