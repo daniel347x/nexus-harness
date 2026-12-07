@@ -524,5 +524,18 @@ def test_neon_card_body_is_additive_and_round_trips(tmp_path, monkeypatch):
             assert sc.may_close(behind, mode='operator')['code'] == 'card_behind'
         state = agy_reads.stored_state(store.db, record['execution_id'])
         assert state['phase'] == 'done'
+        # The reader functions are unchanged by this leg. They accept rows already carrying card1 without calling
+        # the new writer, and give the exact same legacy answer if a reverted publisher omits the additive key.
+        with monkeypatch.context() as guard:
+            def forbidden(*args, **kwargs):
+                raise AssertionError('A stored read must not build a card')
+            guard.setattr(card_writer, 'neon_card', forbidden)
+            guard.setattr(agy_reads, 'card_body', forbidden)
+            assert agy_reads.stored_state(store.db, record['execution_id']) == state
+            legacy_body = {key: value for key, value in stored.items() if key != 'card1'}
+            store.db.execute('UPDATE agy_cards SET body=? WHERE host_uuid=?',
+                             (json.dumps(legacy_body), record['host_uuid']))
+            store.db.commit()
+            assert agy_reads.stored_state(store.db, record['execution_id']) == state
     finally:
         store.db.close()
