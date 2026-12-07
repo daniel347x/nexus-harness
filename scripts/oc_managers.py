@@ -254,14 +254,15 @@ def kind_of(who: dict | None) -> str:
 #   id=opc-manager@identity_of,
 #   slice_labels=opc-manager,
 #   kind=ast,
-#   comment=Shared sender identity from runtime identity and stored role or launch labels: Claude and Antigravity Managers carry Manager authority, their worker forks carry only scoped Manager relay rights, and workers helpers or Conductor forks gain neither from titles.,
+#   comment=Shared sender identity from runtime identity and stored role or launch labels: Claude and Antigravity Managers carry Manager authority, their worker forks carry only scoped Manager relay rights, and workers helpers or Conductor forks gain neither from titles. An agy- sender's reply line carries its exact id, so an answer never resolves a prefix on the host; labels stay short.,
 # ]
 def identity_of(caller: dict, record: dict | None) -> dict:
     """Pure. caller_of's answer plus the caller's own native host record or OpenCode session → the identity:
     caller_of's fields and {kind: manager | conductor | worker | lead seat | helper | session | unknown, program,
     socket, conductor_n, lead, stamp, fork, result, label, reply}. `label` is the SENDER of the label grammar
     (oc_steer.LABEL_HEAD): `Conductor -NNN of [ap:P]`, `worker|lead seat|helper on [ap:S]`, else `session ‹id›`; a
-    Manager's comes from its stamp. `reply` is the oc.sh command line that reaches the caller (None: none). `fork`: a
+    Manager's comes from its stamp. `reply` is the oc.sh command line that reaches the caller (None: none); an agy-
+    sender's carries its exact id (labels stay short), so answering it never resolves a prefix. `fork`: a
     Manager's fork, the one `session` that relays Dan's ruling (as its Manager); `stamp` is its own Manager-Session
     number, `result` its own 🍴 Result / 🚜 Forklift AP when its launch recorded one. Unknown = no session id (a terminal). A session id whose own record cannot be read (no Claude host role,
     no OpenCode session) is `session ‹id›` with `unread`: known only by its id, it never carries a Manager's label or
@@ -340,7 +341,8 @@ def identity_of(caller: dict, record: dict | None) -> dict:
     who["label"] = f"{kind} on {socket}" if kind in ("worker", "lead seat", "helper") and socket else \
         f"session {short_id(cid)}"
     home = _ap(program) or socket
-    who["reply"] = f'oc.sh steer "{home}" --sid {short_id(cid)}' if home else None
+    sid = cid if cid.startswith("agy-") else short_id(cid)   # P1 R6: a Neon reply needs no prefix lookup on the host
+    who["reply"] = f'oc.sh steer "{home}" --sid {sid}' if home else None
     return who
 
 

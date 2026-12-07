@@ -766,7 +766,7 @@ def test_antigravity_conductor_identity_uses_standing_role_or_role_conductor_and
         "labels": {"kind": "conductor", "registry_n": 4},
     })
     assert reused_kind["kind"] == "worker" and reused_kind["label"] == "worker on [ap:SOCK01]"
-    assert reused_kind["reply"] == f'oc.sh steer "[ap:PROG01]" --sid {s1}'
+    assert reused_kind["reply"] == f'oc.sh steer "[ap:PROG01]" --sid {cid1}'   # exact: P1 R6, labels stay short
 
     # R10 still applies: a Conductor fork is a plain session even if standing_role was carried
     cfork = ident(agy_caller(cid1), {
