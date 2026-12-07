@@ -1212,13 +1212,14 @@ def test_a_checkpoint_survives_a_send_between_its_frames(tmp_path):
 
 
 def _send_between_frames(tmp_path, *, guard=True):
-    """A pending transition over 300 results (several frames); between the first and the second frame a ``send``
-    goes through ``Runtime.dispatch`` (the real admission path: receipt, record, pending input)."""
+    """A pending transition over 300 results (several frames) whose completed row is a CHECKPOINT, so the job's
+    closing frame carries the execution record; between the first and the second frame a ``send`` goes through
+    ``Runtime.dispatch`` (the real admission path: receipt, record, pending input)."""
     fx = Fixture(tmp_path, record_extra=RUNNING)
     for i in range(300):
         fx.result(f'r{i:05d}', completion_cursor=i)
     rows = base_rows(3)
-    tail = line(row(5))
+    tail = line(row(5, 'CHECKPOINT', 'SYSTEM', 'checkpoint'))  # the job changes the record: both units carry it
     fx.write(rows, tail[:-1])
     fx.boundary()
     fx.write(rows, tail)
