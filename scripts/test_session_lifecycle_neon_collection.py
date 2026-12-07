@@ -45,6 +45,8 @@ def test_u3_lifecycle_tick_checks_only_the_claude_registry(feed, monkeypatch):
         assert set(owner.collection_tasks) == {claude.sid}
         assert feed.sessions == {neon.sid: neon}
         assert owner.next_collection == 190
+        feed.sessions.clear()  # the double has no I/O tasks; stop the real observer the tick may have started
+        await feed.stop()
 
     asyncio.run(scenario())
 

@@ -3112,7 +3112,7 @@ class Runtime:
             await asyncio.wait_for(asyncio.shield(task), timeout)
         except TimeoutError:
             record['close']['timed_out'] = True
-            session.save()
+            close_task._save(session)  # a newer generation may already own the execution record.
         return answer(record)
 
     def missing_hooks(self, session, cursor):

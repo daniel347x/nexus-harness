@@ -62,6 +62,10 @@ def _save(session):
                                  if key != 'previous'})
             release['previous'] = previous
             _merge_items(current, record)
+            for generation in current.get('generation_history') or ():
+                if generation.get('generation') == record['generation']:
+                    generation['close'] = copy.deepcopy(record.get('close'))
+                    generation['release'] = copy.deepcopy(record.get('release'))
             if _neon(session):
                 store.agy_put('execution', session.sid, current)
             else:
@@ -171,6 +175,12 @@ async def _wait_exit(owner, session, seconds):
     return True
 
 
+# @beacon[
+#   id=opc@close_task.start,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Create and retain the one host-owned close task per session; a duplicate returns the existing task for a shielded wait and starts no second act.,
+# ]
 def start(owner, session, *, first_step='rpc'):
     """Admission's task constructor; H2.4 awaits this returned task with shield, never cancels it."""
     _state(owner)
@@ -257,6 +267,12 @@ def begin_release(owner, session):
         _save(session)
 
 
+# @beacon[
+#   id=opc@close_task.release_tick,
+#   slice_labels=opc-session-lifecycle,opc-host-core,
+#   kind=ast,
+#   comment=Drive outstanding generation release entries without native traffic; preserve newer generations and late items, mark released when empty and raise one release_stuck after five minutes.,
+# ]
 def release_tick(owner):
     """One synchronous checklist pass; Host.lifecycle_tick calls it each second without native traffic."""
     _state(owner)
@@ -333,6 +349,12 @@ def release_tick(owner):
             raise_item(session, 'release_stuck', {'outstanding': outstanding})
 
 
+# @beacon[
+#   id=opc@close_task.terminal,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=The shared terminal owner for an exit observer and its close task: one binding census, settled drains, checked owner evidence and an idempotent per-generation release checklist.,
+# ]
 async def terminal(owner, session, *, finished_by='natural_exit'):
     """The exit observer and close task share this one census-and-release owner per generation."""
     _state(owner)

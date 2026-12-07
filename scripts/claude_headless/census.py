@@ -135,6 +135,12 @@ def _remaining(rows):
             and current['start_ticks'] == row['start_ticks'] and current['state'] != 'Z']
 
 
+# @beacon[
+#   id=opc@census.end_orphans,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=End only an absent frontend's binding orphans, confirming pid start ticks and binding at each SIGTERM or SIGKILL; return public outcomes for the host's orphans_ended journal and close_stuck item.,
+# ]
 def end_orphans(record):
     """End an absent frontend's binding orphans, confirmed again at each signal; return only public outcomes.
 

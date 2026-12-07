@@ -424,6 +424,7 @@ def test_the_census_ends_an_orphan_holding_an_absent_frontends_lock(tmp_path):
         assert marker.exists()
         before = census.snapshot(record)
         assert any(row['pid'] == process.pid for row in before['processes'])
+        assert any(row['pid'] == process.pid and row['binding'] for row in before['lock_holders'])
         assert owner_evidence(record)['lock_held'] is True
         outcomes = census.end_orphans(record)
         process.wait(timeout=3)
