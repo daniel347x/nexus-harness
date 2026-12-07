@@ -1,6 +1,6 @@
 # Addressing, 3-backend holder liveness, and launcher paths — After U06
 
-**Status:** Target architecture (Phase B/C after-diagram for `UnitSpec · U06 addresses, never instances · rev 3 · DRAFT`, `[ap:C7MJ6Y]`).
+**Status:** Target architecture (Phase B/C after-diagram for `UnitSpec · U06 addresses, never instances · rev 4 · DRAFT`, `[ap:C7MJ6Y]`).
 **Before-diagram (cleared by Takeoff Tower `[ap:Q6SMR7]` + scoped R2 `--running` addendum):** `docs/architecture/opc-addressing.md` (merged cleanly over `origin/main` `1af7ab6c`). On final build leg landing (L4), this file replaces `docs/architecture/opc-addressing.md` in place and this temporary `-after.md` copy is deleted.
 **Beacon tag:** `opc-addressing` (with `opc-engine`, `opc-engage`, `opc-program-core`, `opc-seat-lifecycle`, `opc-desk-delivery`, `opc-runtime-code`).
 **Explicit seam (outside U06, never duplicated):** deferred sends as durable rows, obligation carryover across seal/handover (Case 2 `FYTPUR → X0TAAY`), fenced late rulings/deploy versions, and Docket's 3-runtime coverage belong to Docket (`[ap:T10QLX]`, `[ap:3X5TLR]`). Docket calls this engine's unified resolver and Meta liveness layer; no third resolver exists.
@@ -25,7 +25,7 @@ flowchart TD
         STEER["oc_steer.run (oc.sh steer)<br/>positional manager/role:primary/role:inbox -> run_manager (policy.py);<br/>non-Manager targets -> Seats.resolve(..., meta, fresh=True);<br/>revalidates after --queue wait before first native write; no --sid override remedies"]
         ASK["oc_ask.ask -> oc_ask.resolve (oc.sh ask)<br/>--wait-on bypasses resolve (exact receipt sid+mid);<br/>fresh ask uses Seats.resolve(..., meta, fresh=True) + revalidates after --when-idle wait<br/>(Case 1 CLOSED: raw cc- or session:cc- of retired Allocator-127 redirects visibly)"]
         DESK["oc_desk.target_of -> steer_argv<br/>accepts socket:[ap:S] and offered role:allocator; carries fallback_program<br/>NO --sid --force branch (Leg 2 consumer before Leg 3 producer flip)"]
-        SB["Switchboard._resolve + _wake + _deferred_wakes (index_only=True, SQLite only — zero hot-loop I/O)<br/>thin delegate to address.resolve; ResolveStatus.UNKNOWN inserts sb_actions state='deferred'<br/>with wake text/prepared in evidence (zero Door intent); step()._deferred_wakes retries every pass<br/>across restarts with no new traffic, guarded by store.once(key) so uncertain sends never replay;<br/>terminal NOT_LIVE/SEALED/UNHELD/NO_ROW/CONFLICT finishes action failed"]
+        SB["Switchboard._resolve + _wake + _deferred_wakes (index_only=True, SQLite only — zero hot-loop I/O)<br/>thin delegate to address.resolve; wake inserts keep immutable evidence.wake (text+prepared) across deferred->intended;<br/>ResolveStatus.UNKNOWN writes sb_actions state='deferred' (zero Door intent); step()._deferred_wakes drains<br/>state IN ('deferred','intended') with evidence.wake and zero engine_once row, using CAS wake_claim PID+ticks witness<br/>(return_actions._witness/claimant_alive) so live overlapping drains yield, dead crashes recover, and uncertain Door rows stay query-only"]
         DOCK["Docket [ap:T10QLX] (EXTERNAL SEAM)<br/>owns durable deferred rows + seal/handover transfer (Case 2)<br/>calls Seats.resolve + Meta at execution time"]
     end
 
