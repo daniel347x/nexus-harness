@@ -411,7 +411,13 @@ def test_attach_rebuilds_order_pending_in_worker_thread_before_input(tmp_path, m
     try:
         sid = session.sid
         # Mark execution gone and make its kept order order_pending (ordered=0, order_epoch=0)
-        session.record.update(owner='gone', process_witness=None)
+        acct = {'identity': 'a' * 16, 'label': 'neon:fixture'}
+        runtime.login_account_reader = lambda: dict(acct)
+        store.meta_put('lifecycle.neon_gate', {
+            'state': 'open', 'epoch': 1, 'account': dict(acct),
+            'at': 1.0, 'decider': {'kind': 'dan', 'ref': 'fixture'}, 'reason': 'fixture',
+        })
+        session.record.update(owner='gone', process_witness=None, account=dict(acct))
         store.agy_put('execution', sid, session.record)
         store.db.execute('DELETE FROM agy_event_order WHERE host_uuid=?', (sid,))
         store.db.execute('UPDATE agy_backfill SET ordered=0, order_epoch=0 WHERE host_uuid=?', (sid,))
