@@ -321,7 +321,7 @@ class Transcript:
     #   id=opc-neon-host@Transcript.observe,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Read the full native transcript, verify identity and committed-prefix hashes, and retain contiguous settled bytes and normalized rows. A page bound (max_rows, max_bytes) for the observer cuts only after a row or a whole parallel batch and leaves 'more to observe' pending; reconciled false is written with new rows or a changed continuity; the capture is compared up to the committed offset, a later tail is cut, and the append goes through Store.agy_raw_append. Pending or lost continuity stays explicit.,
+    #   comment=Read and verify the full committed native prefix, retaining exact bytes and normalized rows including typed tool_names for schedule accounting. Observer pages cut only after a row or whole parallel batch; reconciled false accompanies new rows or changed continuity, capture effects use the store seam, and pending or lost continuity stays explicit.,
     # ]
     def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
         """Commit the exact settled prefix; seal async starts without settling their work.
@@ -380,7 +380,10 @@ class Transcript:
             cursor = f'{self.generation}:{row_pos}:{row_end}:{digest(line)}'
             normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
                           'status': status, 'content_texts': content_texts(row.get('content')),
-                          'model': row.get('model')}
+                          'model': row.get('model'),
+                          'tool_names': [call['name'] for call in row['tool_calls']
+                                         if isinstance(call, dict) and isinstance(call.get('name'), str)]
+                                        if isinstance(row.get('tool_calls'), list) else None}
             receipt_ids = _row_receipt_ids(row)
             if receipt_ids:
                 normalized['receipt_ids'] = receipt_ids
