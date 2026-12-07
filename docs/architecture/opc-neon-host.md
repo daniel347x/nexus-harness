@@ -249,6 +249,8 @@ retained native history, R its result history, B its batches and U its input rec
 | `events` | Execution and all N stored native rows across generations | None | No | O(N log N) sorting and O(N) memory before paging; empty call arrays in this baseline. App conversation and Refine; History adapter. |
 | `turn_reply` | Receipt plus receipt/native histories for turn boundaries and planner text | None | No | History decode and sorting, not a point read. `oc_agy.turn_reply` and socketless `wait_turn` / forks. |
 | `receipt` | Exact execution/message receipt | None | No | Point read plus body size. Send reconciliation and App retained Send. |
+| `card` | One `agy_cards` row and its `agy_versions` row | None | No | O(1): the stored body as published, with `version`, `card_version` (equal means current) and `updated_at`; `card: null, card_pending: true` before its first publication; `None` for an unknown id. Seam 2's `card(session)` (P3), read by `session_card.from_neon_body`. |
+| `resolve` | `agy_versions` primary-key range of the prefix re-dashed to UUID form, `LIMIT 2` | None | No | At most two rows, never an inventory walk: `{execution_id}`, else `prefix_ambiguous` or `prefix_not_found` (8 to 32 hex). `oc_agy.resolve_id` (R6b). |
 | `context` | Bound: `reconcile_owned`, then a fresh `context_report` (all of this execution's native records). Unbound: the stored card's report | Bound: the boundary sequence's writes. Unbound: none | Bound: yes, conditional. Unbound: no | Bound is a native boundary (per-session context MCP); unbound is O(1) (`oc_agy.context_of` / info). |
 | `fork_call` | Private generation binding, exact call/control evidence | None | No | Binding validation and stored call evidence. Native Manager self-fork proof. |
 | `launch` | Immutable launch facts, source and executable files | Workspace, generation snapshots, registered execution; scheduled ACP setup | Yes | File creation/hashing plus asynchronously awaited native startup; answers the stored `state` once its card is published (off the loop, awaited). Seat quick and native Manager/Conductor adapters. |
@@ -260,8 +262,8 @@ retained native history, R its result history, B its batches and U its input rec
 | `resume` | Ended owner evidence and prior native history | New generation, snapshots and attachment reconciliation; same execution/conversation | Yes | History validation and native startup via `_attach`; explicit reconnect/resume. |
 | `load` | Same attachment evidence and stored native history | Same generation machinery; suppresses loaded history as new spend | Yes | History validation and native startup via `_attach`; explicit load adapter. |
 
-`card` is not yet a dispatch verb (R4 adds it); the card is stored (`agy_cards`), and every
-stored read answers it with `version` and `card_version` (equal means current).
+The card is stored (`agy_cards`); `card` answers it, and every other stored read answers it with
+`version` and `card_version` (equal means current).
 `close`, `fork`, `resume` and `load` answer the stored `state` the same way as `launch`.
 `health.antigravity.backfill` = `{cards_pending, order_pending, failures, last_error}`.
 

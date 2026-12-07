@@ -5567,7 +5567,8 @@ class Host:
         if method == 'antigravity':
             operation = params.get('operation')
             if self.stopping and operation not in (
-                    'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'turn_reply'):
+                    'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'turn_reply',
+                    'card', 'resolve'):
                 raise RuntimeError('host stopping; mutating work not admitted')
             return await self.antigravity.dispatch(**params)
         if self.stopping and method not in {
