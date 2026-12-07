@@ -1,0 +1,825 @@
+"""``card/1``: the one definition of a session's state, shared by the host and every caller (seam 1).
+
+Part 2 of the destination build, the host lifecycle ([ap:DSXMTG] §3), defines it; this module is its only copy. It holds
+the card's format and constructor, ``phase`` with ``phase_reasons``, ``settled``, the three predicates (``may_send``,
+``socket_occupied``, ``may_close``), the grace table, the lifetime class (rule C), the decider, the item and the hold, and
+one adapter per stored form (``from_claude_row``, ``from_neon_body``, ``from_meta_row``). A second copy of any of them
+anywhere is a violation of the part (§4.13 N1), not a safety margin.
+
+Pure and standard library only: no I/O, no clock read (every time is a parameter), no caching. The host imports it on
+system ``python3`` (``from session_card import …``, as it imports other top-level ``scripts/`` modules); callers import
+it through ``seat_turn``. Each card has exactly one writer (the host's ``claude_headless.card_writer`` for Claude and
+Neon, Program Core's for OpenCode); an adapter takes the stored card out, overlays only what its store knows, and never
+recomputes a fact.
+
+``card/1`` is additive only: a later key may be added with a stated default, and readers ignore keys they do not know.
+A change to a key's meaning, a phase rule or a predicate is ``card/2`` (§3.8).
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+
+FORMAT = 'card/1'
+RUNTIMES = ('claude', 'neon', 'opencode')
+LIFETIME_CLASSES = ('job', 'conductor', 'manager', 'standing', 'base')
+CLASSES = LIFETIME_CLASSES + ('unknown',)
+PHASES = ('starting', 'running', 'waiting', 'recovering', 'done', 'attention', 'gone', 'unknown')
+
+GRACE = {'job': 900, 'conductor': 10800, 'manager': 10800, 'standing': 10800, 'base': 900}   # 'unknown': never timed
+QUIET = 900            # self_started_turn, work_unknown, never_started bounds (seconds)
+WRITER_STALL_MS = {'host_claude': 10000, 'host_neon': 10000, 'engine': 30000}  # by store.kind: an older tick reads unknown
+
+DECIDER_KINDS = ('collector', 'keeper', 'watch_seat', 'manager', 'dan', 'history', 'session', 'unknown')
+HOLD_CLASSES = ('tenure', 'base', 'stays')
+CLOSE_MODES = ('automatic', 'operator', 'forced')
+STORE_KINDS = ('host_claude', 'host_neon', 'engine')
+
+PROCESS_STATES = ('starting', 'alive', 'draining', 'absent', 'unknown', 'none')
+TRANSPORTS = ('channels', 'pipe', None)
+TURN_STATES = ('in_progress', 'idle', 'unknown')
+TURN_STARTERS = ('input', 'runtime', None)
+EPISODE_STATES = ('none', 'open', 'closed', 'unknown')
+OUTCOMES = ('succeeded', 'failed', 'interrupted', 'unknown', None)
+COVERAGES = ('complete', 'unknown')
+WAKES = ('pending', 'none', 'unknown')
+TASK_STATES = ('running', 'ended')
+TASK_END_REASONS = (None, 'finished', 'failed', 'cancelled', 'died_with_generation')
+SCHEDULE_KINDS = ('cron', 'timer', 'unknown')
+SCHEDULE_SOURCES = ('hook', 'transcript')
+CLOSE_STATES = ('none', 'closing', 'closed')
+CLOSE_STEPS = (None, 'rpc', 'terminate', 'kill', 'exit', 'release')
+FINISHED_BY = (None, 'reply', 'rpc_bound', 'sigterm', 'sigkill', 'natural_exit', 'reconstruct')
+
+STATE_GROUPS = ('process', 'turn', 'episode', 'work', 'schedule')
+IDENTITY_KEYS = ('program', 'socket', 'parent', 'role', 'agent')
+SEND_CODES = ('forgotten', 'closing', 'unknown', 'not_ready', 'own_turn', 'pending_input', 'wake_due', 'retry')
+CLOSE_CODES = ('card_behind', 'gone', 'closing', 'owner_uncertain', 'not_ready', 'own_turn', 'pending_input',
+               'wake_due', 'retry', 'work_unknown', 'schedule', 'schedule_unknown', 'advisory', 'class_unknown',
+               'never_started', 'held', 'not_settled', 'grace')
+
+CAPS = {'tasks': 20, 'calls': 20, 'holds': 20, 'items': 32}
+CARD_MAX_BYTES = 16 * 1024   # a card is at most 16 KiB
+DETAIL_MAX_BYTES = 2 * 1024  # an item's detail object; a fault's detail is held to the same bound
+REF_MAX_CHARS = 200          # a decider's or a hold's reference: one short line
+
+# What the ``unknown`` list names for a state group that reads unknown (§3.2's codes).
+_UNKNOWN_OF = (('process', 'state', 'unknown', 'owner'), ('turn', 'state', 'unknown', 'turn'),
+               ('episode', 'state', 'unknown', 'episode'), ('work', 'coverage', 'unknown', 'work_coverage'),
+               ('work', 'wake', 'unknown', 'wake'), ('schedule', 'coverage', 'unknown', 'schedule_coverage'))
+_REASON = re.compile(r'[a-z][a-z0-9_]*(:[^\n]+)?')
+
+
+def _dumps(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
+
+
+def _size(value):
+    return len(_dumps(value).encode('utf-8'))
+
+
+def _number(value):
+    """A finite real (never a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _count(value):
+    """A non-negative int (never a bool), else 0."""
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _text(value):
+    return value if isinstance(value, str) else None
+
+
+def _one_of(name, value, allowed):
+    if value not in allowed:
+        raise ValueError(f'card/1 {name} is one of {allowed!r}, not {value!r}')
+    return value
+
+
+def _short_ref(value, what):
+    """One short scalar reference (a handle, a rule, an id), never prose: None, a number, or one line of text."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(f"{what} is one short reference (a handle, a rule, an id), never {type(value).__name__}")
+    if isinstance(value, str) and (not value.strip() or len(value) > REF_MAX_CHARS or '\n' in value):
+        raise ValueError(f'{what} is one short line of at most {REF_MAX_CHARS} characters, never prose')
+    return value
+
+
+def _get(card, group, key, default=None):
+    value = card.get(group) if isinstance(card, dict) else None
+    return value.get(key, default) if isinstance(value, dict) else default
+
+
+def _stamp(value):
+    """A ``{mono, boot_id, at}`` stamp (settled_since, boundary_at), or None."""
+    if not isinstance(value, dict):
+        return None
+    return {'mono': _number(value.get('mono')), 'boot_id': _text(value.get('boot_id')), 'at': _number(value.get('at'))}
+
+
+# ----------------------------------------------------------------------------------------------- the shapes (§3.4)
+
+def decider(kind, ref=None, *, attested=False):
+    """``{kind, ref, attested}``: who decided a close, a forget, a hold or its release (seam 4). ``kind`` is one of
+    ``DECIDER_KINDS``; ``ref`` one short scalar (a rule and its grace, a seat's card, the asking session, a trim plan,
+    ``item:<n>``), at most 200 characters on one line, or None; ``attested`` is true only where the host proves the
+    caller (§4.11). Anything else raises ``ValueError``, so a decider is never prose."""
+    if kind not in DECIDER_KINDS:
+        raise ValueError(f"a decider's kind is one of {', '.join(DECIDER_KINDS)}, not {kind!r}")
+    if type(attested) is not bool:
+        raise ValueError("a decider's attested is a bool")
+    return {'kind': kind, 'ref': _short_ref(ref, "a decider's ref"), 'attested': attested}
+
+
+def _decider_or_none(value, what):
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f'{what} is a decider')
+    return decider(value.get('kind'), value.get('ref'), attested=value.get('attested', False))
+
+
+def item(subject, generation, reason, *, raised_at, detail=None):
+    """One item (seam 3, the producer's shape): ``{key, reason, raised_at, detail, disposed}`` with ``key`` the JSON
+    array ``[subject, generation, reason]``. ``reason`` is a catalogue code, a parametrized one carrying its parameter
+    after a colon (``collection_refused:no_settings_readback``); ``detail`` a small object of at most 2 KiB; ``disposed``
+    starts None and is only ever set by :func:`end_item`."""
+    if not isinstance(subject, str) or not subject:
+        raise ValueError("an item's subject is a session id or another nonempty name")
+    if generation is not None and type(generation) is not int:
+        raise ValueError("an item's generation is an int or None")
+    if not isinstance(reason, str) or not _REASON.fullmatch(reason) or len(reason) > REF_MAX_CHARS:
+        raise ValueError(f"an item's reason is a code, optionally ':parameter', one line: {reason!r}")
+    if _number(raised_at) is None:
+        raise ValueError("an item's raised_at is a wall time")
+    if detail is not None and _size(detail) > DETAIL_MAX_BYTES:
+        raise ValueError(f"an item's detail is at most {DETAIL_MAX_BYTES} bytes")
+    return {'key': [subject, generation, reason], 'reason': reason, 'raised_at': raised_at,
+            'detail': copy.deepcopy(detail), 'disposed': None}
+
+
+def end_item(entry, *, at):
+    """The item ended because its cause is gone: the only disposition a card ever carries (§3.4). The watch seat's
+    dispositions are facts of its queue and are written nowhere else."""
+    if _number(at) is None:
+        raise ValueError("an item's end is a wall time")
+    ended = copy.deepcopy(entry)
+    ended['disposed'] = {'by': decider('collector', 'cause_gone', attested=True), 'how': 'cause_gone', 'at': at}
+    return ended
+
+
+def add_item(items, entry):
+    """``items`` with ``entry`` raised, unless an open item (``disposed`` None) with its key is already there: at most
+    one open item per key. Ended items stay as history, so a cause that returns after its item ended raises a new one."""
+    items = [copy.deepcopy(existing) for existing in items or ()]
+    if any(existing.get('disposed') is None and existing.get('key') == entry.get('key') for existing in items):
+        return items
+    return items + [copy.deepcopy(entry)]
+
+
+def hold(hold_class, ref, *, admitted_at, admitted_by, expiry=None, released=None):
+    """One hold (seam 5, the host's shape): ``{class, ref, expiry, admitted_at, admitted_by, released}``. ``class`` is
+    one of ``HOLD_CLASSES`` (an armed watch is never a hold); ``expiry`` an absolute wall time or None (a tenure and a
+    base claim have none); ``admitted_by`` a decider; ``released`` None or ``{at, decider}``."""
+    if hold_class not in HOLD_CLASSES:
+        raise ValueError(f"a hold's class is one of {', '.join(HOLD_CLASSES)}, not {hold_class!r}")
+    if ref is None:
+        raise ValueError("a hold's ref names what it holds for")
+    if expiry is not None and _number(expiry) is None:
+        raise ValueError("a hold's expiry is a wall time or None")
+    if _number(admitted_at) is None:
+        raise ValueError("a hold's admitted_at is a wall time")
+    if released is not None:
+        if not isinstance(released, dict) or _number(released.get('at')) is None:
+            raise ValueError("a hold's released is None or {at, decider}")
+        released = {'at': released['at'], 'decider': _decider_or_none(released.get('decider'), "a release's decider")}
+    return {'class': hold_class, 'ref': _short_ref(ref, "a hold's ref"), 'expiry': expiry, 'admitted_at': admitted_at,
+            'admitted_by': _decider_or_none(admitted_by, "a hold's admitted_by"), 'released': released}
+
+
+# ---------------------------------------------------------------------------------------------- rule C (§3.5)
+
+def lifetime_class(labels, role=None):
+    """Rule C: ``labels.lifetime_class`` when it is one of the five; else derived from typed launch facts only, never
+    a title. A session whose class cannot be read is ``unknown``: never timed, never closed automatically."""
+    labels = labels if isinstance(labels, dict) else {}
+    if labels.get('lifetime_class') in LIFETIME_CLASSES:
+        return labels['lifetime_class']
+    if role == 'Manager':
+        return 'manager'
+    standing = labels.get('standing_role')
+    if labels.get('kind') == 'conductor' or standing == 'conductor':
+        return 'conductor'
+    if isinstance(standing, str) and standing:
+        return 'standing'
+    if labels.get('kind') == 'warm':
+        return 'base'
+    if labels.get('kind') in ('seat', 'helper', 'fork') or labels.get('quick') is True:
+        return 'job'
+    return 'unknown'
+
+
+# ---------------------------------------------------------------------------------------------- the format (§3.2)
+
+def _process(given):
+    given = given if isinstance(given, dict) else {}
+    witness = given.get('witness')
+    if isinstance(witness, dict):
+        witness = {'pid': witness.get('pid'), 'start_ticks': witness.get('start_ticks'),
+                   'boot_id': witness.get('boot_id')}
+    else:
+        witness = None
+    released = given.get('released')
+    return {'state': _one_of('process.state', given.get('state', 'unknown'), PROCESS_STATES),
+            'ready': given.get('ready') is True, 'witness': witness,
+            'absence_proved': given.get('absence_proved') is True,
+            'released': released if released is None or type(released) is bool else bool(released),
+            'unreleased_generations': _count(given.get('unreleased_generations')),
+            'transport': _one_of('process.transport', given.get('transport'), TRANSPORTS)}
+
+
+def _turn(given):
+    given = given if isinstance(given, dict) else {}
+    return {'state': _one_of('turn.state', given.get('state', 'unknown'), TURN_STATES),
+            'started_by': _one_of('turn.started_by', given.get('started_by'), TURN_STARTERS),
+            'boundary_at': _stamp(given.get('boundary_at'))}
+
+
+def _episode(given):
+    given = given if isinstance(given, dict) else {}
+    return {'state': _one_of('episode.state', given.get('state', 'unknown'), EPISODE_STATES),
+            'input': _text(given.get('input')),
+            'outcome': _one_of('episode.outcome', given.get('outcome'), OUTCOMES)}
+
+
+def _capped(group, name, rows, normalize):
+    rows = [normalize(row) for row in (rows or ())]
+    if len(rows) > CAPS[name]:
+        group[f'{name}_count'] = len(rows)
+        rows = rows[:CAPS[name]]
+    group[name] = rows
+
+
+def _task(row):
+    row = row if isinstance(row, dict) else {}
+    return {'id': row.get('id'), 'generation': row.get('generation'),
+            'state': _one_of('work.tasks[].state', row.get('state', 'running'), TASK_STATES),
+            'end_reason': _one_of('work.tasks[].end_reason', row.get('end_reason'), TASK_END_REASONS)}
+
+
+def _work(given):
+    given = given if isinstance(given, dict) else {}
+    native_idle = given.get('native_idle')
+    work = {'coverage': _one_of('work.coverage', given.get('coverage', 'unknown'), COVERAGES)}
+    _capped(work, 'tasks', given.get('tasks'), _task)
+    advisories = given.get('advisories') or []
+    if not isinstance(advisories, list) or not all(isinstance(code, str) and code for code in advisories):
+        raise ValueError('card/1 work.advisories is a list of codes')
+    work.update({'running': _count(given.get('running')),
+                 'wake': _one_of('work.wake', given.get('wake', 'unknown'), WAKES),
+                 'pending_inputs': _count(given.get('pending_inputs')), 'retry': given.get('retry') is True,
+                 'recovery': given.get('recovery') is True,
+                 'native_idle': native_idle if native_idle in (True, False) else None,
+                 'advisories': list(advisories)})
+    return work
+
+
+def _call(row):
+    row = row if isinstance(row, dict) else {}
+    return {'key': row.get('key'), 'generation': row.get('generation'),
+            'kind': _one_of('schedule.calls[].kind', row.get('kind', 'unknown'), SCHEDULE_KINDS),
+            'source': _one_of('schedule.calls[].source', row.get('source'), SCHEDULE_SOURCES)}
+
+
+def _schedule(given):
+    given = given if isinstance(given, dict) else {}
+    schedule = {'coverage': _one_of('schedule.coverage', given.get('coverage', 'unknown'), COVERAGES)}
+    _capped(schedule, 'calls', given.get('calls'), _call)
+    schedule['denied'] = _count(given.get('denied'))
+    return schedule
+
+
+def _close(given, generation):
+    given = given if isinstance(given, dict) else {}
+    return {'state': _one_of('close.state', given.get('state', 'none'), CLOSE_STATES),
+            'step': _one_of('close.step', given.get('step'), CLOSE_STEPS),
+            'generation': given.get('generation', generation), 'timed_out': given.get('timed_out') is True,
+            'finished_by': _one_of('close.finished_by', given.get('finished_by'), FINISHED_BY),
+            'decider': _decider_or_none(given.get('decider'), 'close.decider'),
+            'requested_at': _number(given.get('requested_at')), 'closed_at': _number(given.get('closed_at'))}
+
+
+def _hold_row(row):
+    if not isinstance(row, dict):
+        raise ValueError('card/1 holds are hold shapes')
+    return hold(row.get('class'), row.get('ref'), admitted_at=row.get('admitted_at'),
+                admitted_by=row.get('admitted_by'), expiry=row.get('expiry'), released=row.get('released'))
+
+
+def _item_row(row):
+    if not isinstance(row, dict) or not isinstance(row.get('key'), list) or len(row['key']) != 3:
+        raise ValueError('card/1 items are item shapes')
+    entry = item(row['key'][0], row['key'][1], row['key'][2], raised_at=row.get('raised_at'),
+                 detail=row.get('detail'))
+    disposed = row.get('disposed')
+    if disposed is not None:
+        if not isinstance(disposed, dict) or disposed.get('how') != 'cause_gone':
+            raise ValueError("an item's only disposition on a card is cause_gone")
+        entry = end_item(entry, at=disposed.get('at'))
+    return entry
+
+
+def _fault(row):
+    if not isinstance(row, dict) or not isinstance(row.get('code'), str) or not row['code']:
+        raise ValueError('card/1 faults are {code, detail}')
+    detail = copy.deepcopy(row.get('detail'))
+    if detail is not None and _size(detail) > DETAIL_MAX_BYTES:
+        text = detail if isinstance(detail, str) else _dumps(detail)
+        while len(text.encode('utf-8')) > DETAIL_MAX_BYTES - 8:
+            text = text[:len(text) * 3 // 4]
+        detail = text + ' …'
+    return {'code': row['code'], 'detail': detail}
+
+
+def _shed(card):
+    """Keep a card within 16 KiB: drop ended items oldest first, then released holds oldest first; a card still over
+    the bound is refused (``ValueError``). ``items_count`` and ``holds_count`` keep the full lengths."""
+    for name, ended in (('items', lambda row: row.get('disposed') is not None),
+                        ('holds', lambda row: row.get('released') is not None)):
+        if _size(card) <= CARD_MAX_BYTES:
+            return card
+        total = card.get(f'{name}_count', len(card[name]))
+        droppable = sorted((row for row in card[name] if ended(row)),
+                           key=lambda row: _number(row.get('raised_at' if name == 'items' else 'admitted_at')) or 0)
+        for row in droppable:
+            if _size(card) <= CARD_MAX_BYTES:
+                break
+            card[name] = [kept for kept in card[name] if kept is not row]
+            card[f'{name}_count'] = total
+    size = _size(card)
+    if size > CARD_MAX_BYTES:
+        raise ValueError(f'a card/1 is at most {CARD_MAX_BYTES} bytes; this one is {size}')
+    return card
+
+
+def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknown', identity=None, labels=None,
+         process=None, turn=None, episode=None, work=None, schedule=None, settled_since=None, close=None, holds=(),
+         items=(), faults=(), forgotten=None, unknown=(), store=None, version=0, updated_at=None):
+    """Build one ``card/1`` from a writer's facts, every key present. A fact the writer does not pass reads
+    ``unknown`` (the state groups, the coverages and the wake) or empty (lists), never settled; ``unknown`` lists each
+    state group that reads unknown beside the writer's own codes. Lists are capped (``CAPS``) with their full length
+    under ``<name>_count``, items keeping the open ones first; vocabularies are checked (``ValueError``); the card is
+    held to 16 KiB. ``writer`` is never stored: the read path adds it at answer time."""
+    if not isinstance(id, str) or not id:
+        raise ValueError("a card/1's id is the session's id")
+    _one_of('runtime', runtime, RUNTIMES)
+    _one_of('class', lifetime_class, CLASSES)
+    if generation is not None and type(generation) is not int:
+        raise ValueError("a card/1's generation is an int, or None for OpenCode")
+    identity = identity if isinstance(identity, dict) else {}
+    store = store if isinstance(store, dict) else {}
+    built = {
+        'format': FORMAT, 'id': id, 'runtime': runtime, 'native_id': _text(native_id), 'generation': generation,
+        'class': lifetime_class, 'identity': {key: _text(identity.get(key)) for key in IDENTITY_KEYS},
+        'labels': copy.deepcopy(labels) if isinstance(labels, dict) else {},
+        'process': _process(process), 'turn': _turn(turn), 'episode': _episode(episode), 'work': _work(work),
+        'schedule': _schedule(schedule), 'settled_since': _stamp(settled_since), 'close': _close(close, generation)}
+    holds = [_hold_row(row) for row in holds or ()]
+    built['holds'] = holds[:CAPS['holds']]
+    if len(holds) > CAPS['holds']:
+        built['holds_count'] = len(holds)
+    items = [_item_row(row) for row in items or ()]
+    if len(items) > CAPS['items']:
+        open_items = [row for row in items if row['disposed'] is None]
+        ended = sorted((row for row in items if row['disposed'] is not None), key=lambda row: row['raised_at'])
+        keep = (open_items + ended[::-1])[:CAPS['items']]
+        built['items'], built['items_count'] = [row for row in items if any(row is k for k in keep)], len(items)
+    else:
+        built['items'] = items
+    built['faults'] = [_fault(row) for row in faults or ()]
+    if forgotten is not None:
+        if not isinstance(forgotten, dict):
+            raise ValueError("a card/1's forgotten is None or {at, decider}")
+        forgotten = {'at': _number(forgotten.get('at')),
+                     'decider': _decider_or_none(forgotten.get('decider'), "a tombstone's decider")}
+    built['forgotten'] = forgotten
+    codes = [code for group, key, value, code in _UNKNOWN_OF if built[group][key] == value]
+    built['unknown'] = list(dict.fromkeys(codes + [code for code in unknown or () if isinstance(code, str) and code]))
+    built['store'] = {'kind': _one_of('store.kind', store.get('kind'), STORE_KINDS), 'identity': store.get('identity')}
+    built['version'] = version if type(version) is int else 0
+    built['updated_at'] = _number(updated_at)
+    return _shed(built)
+
+
+def unknown_card(*, id, runtime, native_id=None, generation=None, identity=None, labels=None, store=None, version=0,
+                 updated_at=None, holds=(), items=(), behind=False, codes=()):
+    """The card an adapter answers when it cannot answer the stored state: identity and labels from the stored form,
+    the class by rule C from them, every state group (process, turn, episode, work, schedule) ``unknown`` and listed in
+    ``unknown`` beside ``codes``. ``behind`` sets ``writer.behind``; ``holds`` and ``items`` are a behind card's stored
+    levels as of its card (FA-5.2), ``[]`` otherwise."""
+    identity = identity if isinstance(identity, dict) else {}
+    built = card(id=id, runtime=runtime, native_id=native_id, generation=generation,
+                 lifetime_class=lifetime_class(labels, identity.get('role')), identity=identity, labels=labels,
+                 holds=holds, items=items, unknown=codes, store=store, version=version, updated_at=updated_at)
+    built['writer'] = {'tick_age_ms': None, 'stalled': False, 'behind': bool(behind)}
+    return built
+
+
+# ------------------------------------------------------------------------------------------ the pure functions (§3.3)
+
+def _not_current(card):
+    """The card is not a decision basis: not ``card/1``, or the read path found its writer stalled or behind."""
+    writer = card.get('writer') if isinstance(card, dict) else None
+    writer = writer if isinstance(writer, dict) else {}
+    return (not isinstance(card, dict) or card.get('format') != FORMAT or writer.get('stalled') is True
+            or writer.get('behind') is True)
+
+
+def _open_hold(card):
+    return any(isinstance(row, dict) and row.get('released') is None for row in card.get('holds') or ())
+
+
+# @beacon[
+#   id=opc@session_card.settled,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=The settled card, and the settled clock's predicate: an alive ready process, an idle turn, a closed or never-started episode, complete work with nothing running pending due or retrying, natively idle, no advisory, no standing hold, no close, not forgotten.,
+# ]
+def settled(card):
+    """True exactly when the card is settled (§3.3): the settled clock's predicate (§4.4) and the collector's
+    "settled card". A card that is not ``card/1`` is never settled."""
+    if not isinstance(card, dict) or card.get('format') != FORMAT:
+        return False
+    return (_get(card, 'process', 'state') == 'alive' and _get(card, 'process', 'ready') is True
+            and _get(card, 'turn', 'state') == 'idle' and _get(card, 'episode', 'state') in ('none', 'closed')
+            and _get(card, 'work', 'coverage') == 'complete' and _get(card, 'work', 'running') == 0
+            and _get(card, 'work', 'wake') == 'none' and _get(card, 'work', 'pending_inputs') == 0
+            and not _get(card, 'work', 'retry') and not _get(card, 'work', 'recovery')
+            and _get(card, 'work', 'native_idle') is True and _get(card, 'work', 'advisories') == []
+            and not _open_hold(card) and _get(card, 'close', 'state') == 'none' and card.get('forgotten') is None)
+
+
+def _phase(card):
+    """``(phase, rule)``: the first of §3.3's eleven rules that matches."""
+    if _not_current(card):
+        return 'unknown', 1
+    if card.get('forgotten'):
+        return 'gone', 2
+    process, turn = _get(card, 'process', 'state'), _get(card, 'turn', 'state')
+    if process == 'starting':
+        return 'starting', 3
+    if turn == 'in_progress':
+        return 'running', 4
+    if _get(card, 'work', 'recovery'):
+        return 'recovering', 5
+    if process == 'unknown' or turn == 'unknown':
+        return 'unknown', 6
+    episode, pending = _get(card, 'episode', 'state'), _count(_get(card, 'work', 'pending_inputs'))
+    if process == 'absent' and (episode == 'open' or pending > 0):
+        return 'attention', 7
+    if (_count(_get(card, 'work', 'running')) > 0 or _get(card, 'work', 'wake') == 'pending'
+            or _get(card, 'work', 'native_idle') is False or pending > 0 or episode == 'open'):
+        return 'waiting', 8
+    if _get(card, 'work', 'coverage') == 'unknown' or _get(card, 'work', 'wake') == 'unknown':
+        return 'unknown', 9
+    if _get(card, 'episode', 'outcome') in ('failed', 'interrupted') or card.get('faults'):
+        return 'attention', 10
+    return 'done', 11
+
+
+# @beacon[
+#   id=opc@session_card.phase,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The one phase function of card/1 for all three runtimes; a table, first match wins.,
+# ]
+def phase(card):
+    """One of ``PHASES``: the first rule of §3.3's table that matches. ``done`` says nothing about the process (a
+    ``done`` card is resident or closed, and a closed one is resumable); ``attention`` reads a closed episode's outcome
+    or a fault and never holds a process."""
+    return _phase(card)[0]
+
+
+def _plural(count, word):
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def phase_reasons(card):
+    """The plain-words reasons for the rule :func:`phase` matched (``TurnEnd.reasons``); ``done`` has none."""
+    rule = _phase(card)[1]
+    reasons = []
+    if rule == 1:
+        writer = card.get('writer') if isinstance(card, dict) and isinstance(card.get('writer'), dict) else {}
+        if not isinstance(card, dict) or card.get('format') != FORMAT:
+            reasons.append('the card is not card/1')
+        if writer.get('stalled') is True:
+            reasons.append(f"the card's writer has not ticked for {writer.get('tick_age_ms')} ms")
+        if writer.get('behind') is True:
+            reasons.append('the stored card is behind its record')
+    elif rule == 2:
+        reasons.append('the session was forgotten (its records were deleted)')
+    elif rule == 3:
+        reasons.append('the native process is starting')
+    elif rule == 4:
+        reasons.append('a turn the runtime started by itself is in progress'
+                       if _get(card, 'turn', 'started_by') == 'runtime' else 'its own turn is in progress')
+    elif rule == 5:
+        reasons.append('a scheduled recovery is pending')
+    elif rule == 6:
+        if _get(card, 'process', 'state') == 'unknown':
+            reasons.append('process ownership is unknown')
+        if _get(card, 'turn', 'state') == 'unknown':
+            reasons.append('the turn state is unknown')
+    elif rule == 7:
+        if _get(card, 'episode', 'state') == 'open':
+            reasons.append('the process closed with its input never settled')
+        pending = _count(_get(card, 'work', 'pending_inputs'))
+        if pending:
+            reasons.append(f"the process closed with {_plural(pending, 'input')} never settled")
+    elif rule == 8:
+        running = _count(_get(card, 'work', 'running'))
+        if running:
+            reasons.append(f"{_plural(running, 'background task')} running")
+        if _get(card, 'work', 'wake') == 'pending':
+            reasons.append('a background wake-up turn is due')
+        if _get(card, 'work', 'native_idle') is False:
+            reasons.append('the native runtime is not idle')
+        pending = _count(_get(card, 'work', 'pending_inputs'))
+        if pending:
+            reasons.append(f"{_plural(pending, 'input')} pending")
+        if _get(card, 'episode', 'state') == 'open':
+            reasons.append('the episode is still open')
+    elif rule == 9:
+        if _get(card, 'work', 'coverage') == 'unknown':
+            reasons.append('which work is running is unknown')
+        if _get(card, 'work', 'wake') == 'unknown':
+            reasons.append('whether a wake-up turn is due is unknown')
+    elif rule == 10:
+        outcome = _get(card, 'episode', 'outcome')
+        if outcome in ('failed', 'interrupted'):
+            reasons.append(f'the last episode {outcome}')
+        for fault in card.get('faults') or ():
+            detail = fault.get('detail') if isinstance(fault, dict) else None
+            code = fault.get('code') if isinstance(fault, dict) else None
+            reasons.append(f'{code}: {detail}' if isinstance(detail, str) and detail else str(code))
+    return reasons
+
+
+# @beacon[
+#   id=opc@session_card.may_send,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Send admission over card/1; background work admits a Send.,
+# ]
+def may_send(card, *, only_if_idle=True):
+    """``{ok, code, resume}``: may an input be sent now (§3.3)? ``code`` is ``SendBusy``'s (``not_ready``,
+    ``own_turn``, ``pending_input``, ``wake_due``, ``retry``, ``unknown``) or ``closing`` / ``forgotten``; ``resume`` is
+    true when the next input resumes a new generation of a closed session. Background tasks admit a Send."""
+    def no(code):
+        return {'ok': False, 'code': code, 'resume': False}
+    if isinstance(card, dict) and card.get('forgotten'):
+        return no('forgotten')
+    if _get(card, 'close', 'state') == 'closing':
+        return no('closing')
+    if _not_current(card):
+        return no('unknown')
+    process = _get(card, 'process', 'state')
+    if process == 'absent':
+        return {'ok': True, 'code': None, 'resume': True}
+    if process in ('starting', 'draining', 'unknown') or _get(card, 'process', 'ready') is not True:
+        return no('not_ready')
+    if only_if_idle:
+        if _get(card, 'turn', 'state') != 'idle' or _get(card, 'episode', 'state') == 'open':
+            return no('own_turn')
+        if _count(_get(card, 'work', 'pending_inputs')) > 0:
+            return no('pending_input')
+        if _get(card, 'work', 'wake') == 'pending':
+            return no('wake_due')
+        if _get(card, 'work', 'retry'):
+            return no('retry')
+        if _get(card, 'turn', 'state') == 'unknown' or _get(card, 'work', 'wake') == 'unknown':
+            return no('unknown')
+    return {'ok': True, 'code': None, 'resume': False}
+
+
+# @beacon[
+#   id=opc@session_card.socket_occupied,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Socket writer exclusion over card/1 for all three runtimes; an absent process releases only with proof and unknown is occupied.,
+# ]
+def socket_occupied(card):
+    """Whether a writer may still hold the session's socket (§3.3; ``oc_agy.socket_occupied``'s rule, now one function
+    for three runtimes). Unknown is occupied: a card that is not current, an absent process without proof, a process
+    whose owner is unknown (today's rule: an owner neither owned nor gone occupies), and any other state whose turn,
+    inputs, tasks, wake and coverage are not positively empty."""
+    if _not_current(card):
+        return True
+    if card.get('forgotten'):
+        return False
+    process = _get(card, 'process', 'state')
+    if process == 'absent':
+        return _get(card, 'process', 'absence_proved') is not True
+    if process == 'unknown':
+        return True
+    return not (_get(card, 'turn', 'state') == 'idle' and _get(card, 'episode', 'state') != 'open'
+                and _get(card, 'work', 'pending_inputs') == 0 and _get(card, 'work', 'running') == 0
+                and _get(card, 'work', 'wake') == 'none' and _get(card, 'work', 'coverage') == 'complete')
+
+
+# @beacon[
+#   id=opc@session_card.may_close,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=The one close gate: the collector's eligibility and the act's in-lock recheck, by mode.,
+# ]
+def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
+    """``{ok, code, eligible_at}``: may this session be closed now (§3.3), ``mode`` one of ``automatic`` (the
+    collector), ``operator`` (an idle-guarded operator close) or ``forced``. Rules 1 to 13 are the operator's gate,
+    14 to 20 the collector's; a ``grace`` answer carries ``eligible_at``, the host monotonic time at which the grace
+    ends. ``not_before`` is the collector's epoch: no grace counts from before it. The automatic mode needs
+    ``now_mono`` and ``boot_id`` (``ValueError`` without them): every time is a parameter."""
+    if mode not in CLOSE_MODES:
+        raise ValueError(f"may_close's mode is one of {', '.join(CLOSE_MODES)}, not {mode!r}")
+    if mode == 'automatic' and (_number(now_mono) is None or not isinstance(boot_id, str)):
+        raise ValueError('the automatic mode judges at a host monotonic now_mono on a boot_id')
+
+    def no(code, eligible_at=None):
+        return {'ok': False, 'code': code, 'eligible_at': eligible_at}
+    ok = {'ok': True, 'code': None, 'eligible_at': None}
+    if _not_current(card):                                                                       # 0
+        return no('card_behind')
+    process = _get(card, 'process', 'state')
+    if card.get('forgotten') or process in ('absent', 'none'):                                   # 1
+        return no('gone')
+    if _get(card, 'close', 'state') != 'none':                                                   # 2
+        return no('closing')
+    if process == 'unknown':                                                                     # 3
+        return no('owner_uncertain')
+    if process in ('starting', 'draining') or _get(card, 'process', 'ready') is not True:        # 4
+        return no('not_ready')
+    if mode == 'forced':                                                                         # 5
+        return ok
+    if _get(card, 'turn', 'state') != 'idle' or _get(card, 'episode', 'state') == 'open':        # 6
+        return no('own_turn')
+    if _count(_get(card, 'work', 'pending_inputs')) > 0 or _get(card, 'work', 'recovery'):       # 7
+        return no('pending_input')
+    if (_get(card, 'work', 'wake') != 'none' or _count(_get(card, 'work', 'running')) > 0       # 8
+            or _get(card, 'work', 'native_idle') is not True):
+        return no('wake_due')
+    if _get(card, 'work', 'retry'):                                                              # 9
+        return no('retry')
+    if _get(card, 'work', 'coverage') == 'unknown':                                              # 10
+        return no('work_unknown')
+    if _get(card, 'schedule', 'calls'):                                                          # 11
+        return no('schedule')
+    if _get(card, 'schedule', 'coverage') == 'unknown':                                          # 12
+        return no('schedule_unknown')
+    if mode == 'operator':                                                                       # 13
+        return ok
+    if _get(card, 'work', 'advisories'):                                                         # 14
+        return no('advisory')
+    lifetime = card.get('class')
+    if lifetime not in GRACE:                                                                    # 15
+        return no('class_unknown')
+    if lifetime == 'job' and _get(card, 'episode', 'state') == 'none':                           # 15a
+        return no('never_started')
+    if _open_hold(card):                                                                         # 16
+        return no('held')
+    # 17: removed at rev 2 (every class joins the collector at H2's activation; a hold only extends a stay).
+    since = card.get('settled_since') if isinstance(card.get('settled_since'), dict) else None
+    if since is None or _number(since.get('mono')) is None or since.get('boot_id') != boot_id:  # 18
+        return no('not_settled')
+    floor = _number(not_before)
+    eligible_at = max(since['mono'], floor if floor is not None else since['mono']) + GRACE[lifetime]
+    if now_mono < eligible_at:                                                                   # 19
+        return no('grace', eligible_at)
+    return ok                                                                                    # 20
+
+
+# ------------------------------------------------------------------------------------ the stored forms' adapters (§3.5)
+
+def _loads(value):
+    if isinstance(value, (str, bytes)):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _stored_levels(body):
+    """A stored ``card1``'s holds and items, as of that card (FA-5.2's guard), or ``[]``."""
+    stored = body.get('card1') if isinstance(body.get('card1'), dict) else {}
+    return stored.get('holds') or [], stored.get('items') or []
+
+
+def _from_stored(stored, *, version, store, overlay=None):
+    built = copy.deepcopy(stored)
+    built['version'] = version
+    built['store'] = store
+    if overlay:
+        overlay(built)
+    built['writer'] = {'tick_age_ms': None, 'stalled': False, 'behind': False}
+    return built
+
+
+# @beacon[
+#   id=opc@session_card.from_claude_row,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=The three stored forms' adapters; a form without card1 reads unknown.,
+# ]
+def from_claude_row(row, *, store_identity):
+    """A Claude Catalog ``cards`` row (its columns and its ``card`` body) as ``card/1``. It takes ``body['card1']`` and
+    overlays the ``version`` column, ``settled_since.at`` from the live ``settled_at`` column (no live start: no span),
+    ``process.state`` ``unknown`` when the row is not ``resident`` and the card says ``alive``, and ``store``. A card
+    whose ``record_rowid`` is not the session record's current rowid (``session_rowid``, joined in by the read path;
+    absent counts as not proved current) answers the identity with unknown state groups, ``writer.behind``, and the
+    stored holds and items as of that card. A body without ``card1`` answers unknown with no holds or items."""
+    row = row if isinstance(row, dict) else {}
+    body = _loads(row.get('card'))
+    store = {'kind': 'host_claude', 'identity': store_identity}
+    version = row.get('version') if type(row.get('version')) is int else 0
+    identity = {'program': body.get('program'), 'socket': body.get('socket'), 'parent': body.get('parent'),
+                'role': body.get('role'), 'agent': body.get('agent')}
+    common = {'id': body.get('id') or row.get('sid'), 'runtime': 'claude', 'native_id': body.get('native_uuid'),
+              'generation': body.get('generation') if type(body.get('generation')) is int else None,
+              'identity': identity, 'labels': body.get('labels'), 'store': store, 'version': version}
+    current = (type(row.get('session_rowid')) is int and row.get('record_rowid') == row.get('session_rowid'))
+    if not current:
+        holds, items = _stored_levels(body)
+        return unknown_card(**common, holds=holds, items=items, behind=True, codes=['card_stale'])
+    if not isinstance(body.get('card1'), dict):
+        return unknown_card(**common, codes=['card1_missing'])
+
+    def overlay(built):
+        since = built.get('settled_since')
+        if isinstance(since, dict):
+            at = _number(row.get('settled_at'))
+            built['settled_since'] = None if at is None else {**since, 'at': at}
+        if not row.get('resident') and _get(built, 'process', 'state') == 'alive':
+            built['process']['state'] = 'unknown'
+            built['unknown'] = list(dict.fromkeys([*built.get('unknown', []), 'owner']))
+    return _from_stored(body['card1'], version=version, store=store, overlay=overlay)
+
+
+# @beacon[
+#   id=opc@session_card.from_neon_body,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=The three stored forms' adapters; a form without card1 reads unknown.,
+# ]
+def from_neon_body(body, *, version, card_version, card_pending, store_identity):
+    """A Neon ``agy_cards.body`` as ``card/1``. When the card is pending or behind its record (``card_pending``, or
+    ``card_version`` not at ``version``: part 1 §5.7, FA-5.2) it answers the identity with unknown state groups and
+    ``writer.behind``; a stale card keeps its stored holds and items as of ``card_version``, a pending one answers them
+    ``[]``, and the newer version is never laid over an old ``card1``. Otherwise it takes ``body['card1']`` and
+    overlays ``version`` and ``store``. ``body`` needs at least the execution's id."""
+    body = body if isinstance(body, dict) else {}
+    store = {'kind': 'host_neon', 'identity': store_identity}
+    identity = {key: body.get(key) for key in IDENTITY_KEYS}
+    common = {'id': body.get('id') or body.get('execution_id'), 'runtime': 'neon',
+              'native_id': body.get('native_session_id'),
+              'generation': body.get('generation') if type(body.get('generation')) is int else None,
+              'identity': identity, 'labels': body.get('labels'), 'store': store,
+              'version': version if type(version) is int else 0}
+    current = (not card_pending and type(version) is int and type(card_version) is int and card_version >= version)
+    if not current:
+        if card_pending or type(card_version) is not int:
+            return unknown_card(**common, behind=True, codes=['card_pending'])
+        holds, items = _stored_levels(body)
+        return unknown_card(**common, holds=holds, items=items, behind=True, codes=['card_stale'])
+    if not isinstance(body.get('card1'), dict):
+        return unknown_card(**common, codes=['card1_missing'])
+    return _from_stored(body['card1'], version=version, store=store)
+
+
+# @beacon[
+#   id=opc@session_card.from_meta_row,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=The three stored forms' adapters; a form without card1 reads unknown.,
+# ]
+def from_meta_row(row, *, index_identity):
+    """An OpenCode session's Meta row as ``card/1``: ``facts.card1`` (Program Core's writer writes it) with the
+    ``version`` column and ``store`` overlaid; a row without ``card1`` answers unknown."""
+    row = row if isinstance(row, dict) else {}
+    facts = _loads(row.get('facts'))
+    store = {'kind': 'engine', 'identity': index_identity}
+    version = row.get('version') if type(row.get('version')) is int else 0
+    if isinstance(facts.get('card1'), dict):
+        return _from_stored(facts['card1'], version=version, store=store)
+    labels = facts.get('labels') if isinstance(facts.get('labels'), dict) else {}
+    identity = {'program': row.get('program'), 'socket': row.get('socket'), 'parent': row.get('parent'),
+                'role': row.get('role'), 'agent': facts.get('agent')}
+    return unknown_card(id=row.get('id'), runtime='opencode', native_id=row.get('id'), identity=identity,
+                        labels=labels, store=store, version=version, codes=['card1_missing'])
