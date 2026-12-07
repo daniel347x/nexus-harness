@@ -1510,9 +1510,13 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   notice names its session ID and known socket, and carries an explicit `For the human → [ap:H]` from the Result
   when present; a last-words teaser fits whole sentences in at most 160 characters. `status` counts the watched
   programs (`watching`).
-- **History:** `log [--since 24h] [--json]` reads `log.jsonl` (every item, hold, batch and relay, each message the
-  delivery table logs only, each waited-on mark set, cleared or ended, kept for good) and the engine's journal together
-  (each watched program's new input and its cause, each ring with its class, each turn end logged only); `log --batch B0141` prints one batch whole: its items and text, when it was composed, sent (to whom) and
+- **History:** `log [--since 6h] [--limit 50 | --all] [-v] [--json]` reads `log.jsonl` (every item, hold, desk offer,
+  batch and relay, each message the delivery table logs only, each waited-on mark set, cleared or ended, kept for good)
+  and the engine's watch outcomes together (each ring with its class, `seat.rested`, `conductor.gone`), capped to the
+  newest 50 events by default with `+N more events · --all` (`--since 0 --all` for everything; `-v`/`--verbose` adds
+  low-level engine journal traces such as `steer.arrived`, `seat.started`, `seat.ended`, `seat.waiting`, `leg.changed`,
+  `action.done` and `context_watchdog` for watch debugging; `RECORD_ONLY` rows and `return_clock` heartbeats are never
+  shown); `log --batch B0141` prints one batch whole: its items and text, when it was composed, sent (to whom) and
   answered, the primary's reply and every relay. After each batch the day's history goes to `📜 Inbox log ·
   YYYY-MM-DD` under the inbox's session page (readable in the Manager App's 📄 View). Failed relays show why.
   `queue` lists the open items.
