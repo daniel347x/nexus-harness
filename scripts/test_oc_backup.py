@@ -47,6 +47,19 @@ def outside_the_syncback_window(monkeypatch):
     monkeypatch.setattr(ob, "_local_now", lambda: datetime(2026, 11, 24, 5, 20).astimezone())
 
 
+@pytest.fixture(autouse=True)
+def fixture_backup_units(monkeypatch):
+    """Status tests never inspect this machine's live backup services."""
+    capture = ob._run_capture
+
+    def read(argv, *args, **kwargs):
+        if argv[:2] == ["systemctl", "show"]:
+            return 0, b"", b""
+        return capture(argv, *args, **kwargs)
+
+    monkeypatch.setattr(ob, "_run_capture", read)
+
+
 @pytest.fixture
 def env(tmp_path):
     home, root, state = tmp_path / "home", tmp_path / "backup", tmp_path / "state"
@@ -1954,6 +1967,75 @@ def test_status_turns_red_on_a_failed_or_overdue_verify(env):
     verify(env, 32, expect=ob.EXIT_FAILED)
     red = ob.status_report(env.cfg, now=now)
     assert red["state"] == "red" and any(p.startswith("verify ") and "failed" in p for p in red["problems"])
+
+
+def backup_unit_read(monkeypatch, result, *, memory="64058990592", unit="daily"):
+    """A killed unit can leave a good base receipt from before its Library step."""
+    calls = []
+    output = (
+        f"Id=wsl-backup-{unit}.service\nLoadState=loaded\nActiveState=failed\nResult={result}\n"
+        "ExecMainStartTimestamp=Tue 2026-11-24 10:14:00 UTC\n"
+        "ExecMainExitTimestamp=Tue 2026-11-24 10:16:00 UTC\n"
+        "ExecMainStartTimestampMonotonic=1000000\nExecMainExitTimestampMonotonic=121000000\n"
+        f"MemoryPeak={memory}\n"
+    )
+
+    def read(argv, env, cwd, timeout):
+        calls.append(argv)
+        assert argv[:2] == ["systemctl", "show"] and timeout > 0
+        assert env["LC_ALL"] == "C" and env["TZ"] == "UTC"
+        return 0, output.encode(), b""
+
+    monkeypatch.setattr(ob, "_run_capture", read)
+    return calls
+
+
+@pytest.mark.parametrize("result", ["timeout", "exit-code", "success"])
+def test_status_reads_each_unit_result_beside_good_receipts(env, monkeypatch, result):
+    three_runs(env)
+    calls = backup_unit_read(monkeypatch, result)
+    report = ob.status_report(env.cfg, now=T0 + timedelta(minutes=5))
+    assert report["state"] == ("ok" if result == "success" else "red"), report["problems"]
+    unit = report["units"]["wsl-backup-daily.service"]
+    assert unit["result"] == result and unit["started_at"] == "2026-11-24T10:14:00Z"
+    assert unit["duration_seconds"] == 120 and unit["memory_peak_bytes"] == 64058990592
+    assert unit["recovered_at"] is None
+    assert len(calls) == 1
+    assert all(name in calls[0] for name in ob.UNITS if name.endswith(".service"))
+    assert any("wsl-backup-daily.service" in p and result in p for p in report["problems"]) == (result != "success")
+
+
+def test_failed_unit_clears_only_after_a_new_good_run_of_its_tier(env, monkeypatch):
+    three_runs(env)
+    backup_unit_read(monkeypatch, "timeout")
+    now = T0 + timedelta(minutes=10)
+    receipts = env.root / "receipts"
+    # A fresh 15-minute success must not hide yesterday's failed daily unit.
+    ob.record_run(env.root, {"outcome": "ok", "tier": "15m", "started_at": ob.iso(T0 + timedelta(minutes=5)),
+                             "finished_at": ob.iso(T0 + timedelta(minutes=6))})
+    assert ob.status_report(env.cfg, now=now)["state"] == "red"
+    ob.record_run(env.root, {"outcome": "skipped", "tier": "daily", "started_at": ob.iso(T0 + timedelta(minutes=7)),
+                             "finished_at": ob.iso(T0 + timedelta(minutes=8))})
+    assert ob.status_report(env.cfg, now=now)["state"] == "red"
+    # A manual daily success clears systemd's older failure without reset-failed.
+    recovered = ob.iso(T0 + timedelta(minutes=9))
+    ob.record_run(env.root, {"outcome": "ok", "tier": "daily", "started_at": ob.iso(T0 + timedelta(minutes=8)),
+                             "finished_at": recovered})
+    # Even when a newer tier has replaced last-success.json, the tier's good run remains in runs.jsonl.
+    ob.record_run(env.root, {"outcome": "ok", "tier": "15m", "started_at": recovered, "finished_at": recovered})
+    report = ob.status_report(env.cfg, now=now)
+    assert report["state"] == "ok", report["problems"]
+    assert report["units"]["wsl-backup-daily.service"]["recovered_at"] == recovered
+    assert (receipts / "runs.jsonl").is_file()
+
+
+@pytest.mark.parametrize("memory", ["", "[not set]", "infinity", "18446744073709551615"])
+def test_unit_memory_peak_unknown_never_turns_status_red(env, monkeypatch, memory):
+    three_runs(env)
+    backup_unit_read(monkeypatch, "success", memory=memory)
+    report = ob.status_report(env.cfg, now=T0 + timedelta(minutes=5))
+    assert report["state"] == "ok", report["problems"]
+    assert report["units"]["wsl-backup-daily.service"]["memory_peak_bytes"] is None
 
 
 def test_units_render_the_weekly_verify(env):

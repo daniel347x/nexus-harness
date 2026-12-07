@@ -3360,10 +3360,10 @@ def _age_minutes(text, now):
 #   id=backup@status_report,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup status: reads the receipts, not the systemd units' results: the newest good run against its stale limit, the newest daily base, the Library's daily, memory, repository and weekly items, a run still marked running past its busy limit, the last Library run's recorded outcome, verification, alarms and disk use. A first K repository miss is a warning with its last good snapshot; the same repository missing on successive K runs stays red until K recovers. The Manager App's backup box reads its JSON; the Windows watchdog reads the same receipt files itself.,
+#   comment=oc.sh backup status reads receipts and every backup service's last result, start, duration and MemoryPeak. Failed units stay red until a newer good run of that tier; a base completed before its unit's Library timeout does not clear it. Missing MemoryPeak is unknown. Existing stale-copy, Library, verification, Git-miss, alarm and disk readings remain; the App consumes this verdict and the Windows watchdog retains its independent receipt checks.,
 # ]
 def status_report(cfg, now=None):
-    """Report backup health; separate isolated Git misses from persistent repository failures."""
+    """Report receipt and unit health, clearing an old unit failure with a newer good tier run."""
     now = now or utc_now()
     out = {"state": "ok", "problems": [], "warnings": [], "root": cfg["local_root"], "checked_at": iso(now)}
     try:
@@ -3381,6 +3381,77 @@ def status_report(cfg, now=None):
     out["last_success"] = last_success
     out["last_failure"] = last_failure
     out["alarm"] = alarm
+    # A unit can time out after publishing its base, without writing a failed run receipt.
+    # Read the known services explicitly (systemctl globs see only loaded units), plus any
+    # additional loaded backup service, such as the Library unit if it is built later.
+    services = [name for name in UNITS if name.endswith(".service")]
+    properties = ("Id", "LoadState", "Result", "ActiveState", "ExecMainStartTimestamp", "ExecMainExitTimestamp",
+                  "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic", "MemoryPeak")
+    code, shown, error = _run_capture(
+        ["systemctl", "show", *services, "wsl-backup-*.service", *[f"--property={p}" for p in properties]],
+        dict(os.environ, LC_ALL="C", TZ="UTC"), HERE, 10)
+    out["units"] = {}
+    if code:
+        out["warnings"].append("backup unit results could not be read: " + error.decode("utf-8", "replace").strip())
+
+    def receipt_time(value):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def unit_time(value):
+        try:
+            # LC_ALL=C and TZ=UTC make systemctl's date independent of the caller's locale.
+            return datetime.fromisoformat(" ".join(value.split()[1:3])).replace(tzinfo=timezone.utc)
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    good_runs = [last_success or {}]
+    for log in (receipts / "runs.jsonl.1", receipts / "runs.jsonl"):
+        try:
+            with log.open(encoding="utf-8") as stream:
+                for line in stream:
+                    with contextlib.suppress(ValueError):
+                        row = json.loads(line)
+                        if isinstance(row, dict) and row.get("outcome") == "ok":
+                            good_runs.append(row)
+        except OSError:
+            pass
+    for prefix, tier in (("verify-", "verify"), ("library-", "library")):
+        row = read_json(receipts / f"{prefix}last-success.json") or {}
+        if row:
+            good_runs.append(dict(row, tier=tier))
+    for block in shown.decode("utf-8", "replace").strip().split("\n\n"):
+        values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        name = values.get("Id", "")
+        if not name.startswith("wsl-backup-") or values.get("LoadState") != "loaded":
+            continue
+        started = unit_time(values.get("ExecMainStartTimestamp"))
+        ended = unit_time(values.get("ExecMainExitTimestamp"))
+        start_tick = int(values.get("ExecMainStartTimestampMonotonic") or 0)
+        end_tick = int(values.get("ExecMainExitTimestampMonotonic") or 0)
+        duration = ((end_tick - start_tick) / 1_000_000 if start_tick and end_tick >= start_tick else
+                    max(0, (now - started).total_seconds()) if started else None)
+        peak = values.get("MemoryPeak", "")
+        peak = int(peak) if peak.isdecimal() and int(peak) < 2**64 - 1 else None
+        result = values.get("Result") or "unknown"
+        tier = name.removeprefix("wsl-backup-").removesuffix(".service")
+        tier = "verify" if tier == "weekly" else tier
+        recovered = []
+        if result not in ("success", "unknown") and started:
+            for row in good_runs:
+                begin, finish = receipt_time(row.get("started_at")), receipt_time(row.get("finished_at"))
+                # The failed unit's own base is not a later good run: it finished
+                # before the Library timeout. A manual success after that failure is.
+                if (row.get("outcome") == "ok" and row.get("tier") == tier and begin and finish
+                        and begin > started and finish > (ended or started)):
+                    recovered.append(finish)
+        recovered_at = iso(max(recovered)) if recovered else None
+        out["units"][name] = {"result": result, "started_at": iso(started) if started else None,
+                              "duration_seconds": duration, "memory_peak_bytes": peak, "recovered_at": recovered_at}
+        if result not in ("success", "unknown") and not recovered_at:
+            out["problems"].append(f"{name}: last result {result}, started {iso(started) if started else 'unknown'}")
     stale = cfg.get("stale_minutes", {})
     # A 6-hour or daily run holds the lock for minutes and displaces 15-minute runs: while it is inside its
     # limit, 15-minute staleness waits; past the limit it is a problem of its own.
