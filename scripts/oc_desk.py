@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -63,10 +64,13 @@ def write_json(path, value):
         raise
 
 
-def git(nexus, *args, check=True):
-    result = subprocess.run(["git", "-C", str(nexus), *args], capture_output=True, text=True, timeout=120)
+def git(nexus, *args, check=True, binary=False, input_bytes=None):
+    result = subprocess.run(
+        ["git", "-C", str(nexus), "-c", "core.quotepath=false", *args],
+        input=input_bytes, capture_output=True, text=not binary, timeout=120)
     if check and result.returncode:
-        raise RuntimeError(result.stderr.strip() or "nexus-data Git read failed")
+        stderr = result.stderr.decode("utf-8", "replace") if binary else result.stderr
+        raise RuntimeError(stderr.strip() or "nexus-data Git read failed")
     return result.stdout
 
 
@@ -565,41 +569,272 @@ def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, inge
     return 1 if state in ("failed", "uncertain") else 0
 
 
+_RULINGS_CACHE_VERSION = "1"
+_RULINGS_CACHE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rulings (
+    path TEXT PRIMARY KEY,
+    blob TEXT NOT NULL,
+    day TEXT,
+    outcome TEXT,
+    state TEXT,
+    record_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rulings_outcome_state ON rulings (outcome, state);
+CREATE INDEX IF NOT EXISTS rulings_day ON rulings (day);
+"""
+
+
+def _path_day(path: str) -> str | None:
+    match = re.match(r"memory/rulings/(\d{4})/(\d{2})/(\d{2})/", path)
+    return "".join(match.groups()) if match else None
+
+
+def _matches_filters(ruling: dict, *, outcomes=None, states=None, exclude_states=None) -> bool:
+    if outcomes is not None and ruling.get("outcome") not in outcomes:
+        return False
+    if states is not None and ruling.get("state") not in states:
+        return False
+    if exclude_states is not None and ruling.get("state") in exclude_states:
+        return False
+    return True
+
+
+def _parse_ls_tree(raw: bytes, *, only_md: bool) -> list[tuple[str, str]]:
+    entries = []
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        meta, _, rel = item.partition(b"\t")
+        parts = meta.split()
+        if len(parts) < 3 or parts[1] != b"blob":
+            continue
+        path = rel.decode("utf-8", "replace")
+        if only_md and not path.endswith(".md"):
+            continue
+        entries.append((parts[2].decode("ascii"), path))
+    return entries
+
+
+def _ls_ruling_blobs(nexus, *, paths=None) -> list[tuple[str | None, str]]:
+    """Return [(blob_sha, path)] for committed .md ruling blobs at HEAD, in tree order."""
+    if paths is None:
+        raw = git(nexus, "ls-tree", "-r", "-z", "HEAD", "--", "memory/rulings", binary=True)
+        return _parse_ls_tree(raw, only_md=True)
+    unique = list(dict.fromkeys(paths))
+    if not unique:
+        return []
+    by_path: dict[str, str] = {}
+    for start in range(0, len(unique), 200):
+        raw = git(nexus, "ls-tree", "-r", "-z", "HEAD", "--", *unique[start:start + 200], binary=True)
+        for blob, path in _parse_ls_tree(raw, only_md=False):
+            by_path[path] = blob
+    return [(by_path.get(path), path) for path in unique]
+
+
+def _batch_blobs(nexus, entries: list[tuple[str | None, str]]) -> list[tuple[str, str | None]]:
+    """Read committed blobs in one git cat-file --batch subprocess, keyed by blob SHA."""
+    unique_blobs = list(dict.fromkeys(blob for blob, _ in entries if blob is not None))
+    texts: dict[str, str | None] = {}
+    if unique_blobs:
+        raw = git(nexus, "cat-file", "--batch", binary=True,
+                  input_bytes=("".join(blob + "\n" for blob in unique_blobs)).encode("ascii"))
+        stream = io.BytesIO(raw)
+        for blob in unique_blobs:
+            header = stream.readline().decode("utf-8", "replace").rstrip("\n")
+            if header.endswith(" missing"):
+                texts[blob] = None
+                continue
+            _, kind, size_text = header.split()
+            data = stream.read(int(size_text))
+            if stream.read(1) != b"\n":
+                raise RuntimeError("git cat-file returned an incomplete object")
+            texts[blob] = data.decode("utf-8", "replace") if kind == "blob" else None
+    return [(path, None if blob is None else texts.get(blob)) for blob, path in entries]
+
+
+def _read_rulings_cached(cfg, *, errors=None, since_day=None, outcomes=None, states=None, exclude_states=None):
+    """Read committed rulings at HEAD via a rebuildable (path, blob_sha) SQLite cache in cache_dir,
+    keyed by the HEAD:memory/rulings tree SHA so unrelated nexus-data commits never invalidate it.
+    Returns None when caching is unavailable so the caller falls back to the uncached batch read."""
+    cache_dir = cfg.get("cache_dir")
+    if not cache_dir:
+        return None
+    nexus = cfg["nexus_data"]
+    tree = git(nexus, "rev-parse", "--verify", "-q", "HEAD:memory/rulings", check=False).strip()
+    if not tree:
+        return None
+    cache_path = Path(cache_dir) / "desk-rulings.sqlite3"
+    conn = None
+    parse_errors: dict[str, Exception] = {}
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(cache_path), timeout=2)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(_RULINGS_CACHE_SCHEMA)
+        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        repo_key = str(Path(nexus).resolve())
+        if meta.get("version") != _RULINGS_CACHE_VERSION or meta.get("repo") != repo_key:
+            conn.execute("DELETE FROM rulings")
+            conn.execute("DELETE FROM meta")
+            conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                             [("version", _RULINGS_CACHE_VERSION), ("repo", repo_key)])
+            conn.commit()
+            meta = {"version": _RULINGS_CACHE_VERSION, "repo": repo_key}
+        if meta.get("tree") != tree:
+            entries = _ls_ruling_blobs(nexus)
+            blob_by_path = {path: blob for blob, path in entries}
+            cached = dict(conn.execute("SELECT path, blob FROM rulings"))
+            removed = [path for path in cached if path not in blob_by_path]
+            changed = [(blob, path) for blob, path in entries if cached.get(path) != blob]
+            upserts = []
+            failed_paths = []
+            for path, text in _batch_blobs(nexus, changed):
+                try:
+                    if text is None:
+                        raise RuntimeError(f"ruling not committed at HEAD: {path}")
+                    ruling = formats.parse_ruling_file(text)
+                except (ValueError, yaml.YAMLError, RuntimeError) as error:  # FormatError is a ValueError
+                    parse_errors[path] = error
+                    failed_paths.append(path)
+                    continue
+                try:
+                    encoded = json.dumps(ruling, ensure_ascii=False)
+                except TypeError:
+                    return None
+                outcome = ruling.get("outcome") if isinstance(ruling.get("outcome"), str) else None
+                state = ruling.get("state") if isinstance(ruling.get("state"), str) else None
+                upserts.append((path, blob_by_path[path], _path_day(path), outcome, state, encoded))
+            if removed or failed_paths:
+                conn.executemany("DELETE FROM rulings WHERE path=?",
+                                 [(path,) for path in removed + failed_paths])
+            if upserts:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO rulings(path, blob, day, outcome, state, record_json) "
+                    "VALUES (?,?,?,?,?,?)", upserts)
+            if not parse_errors:
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('tree', ?)", (tree,))
+            elif meta.get("tree") is not None:
+                conn.execute("DELETE FROM meta WHERE key='tree'")
+            conn.commit()
+        clauses, params = [], []
+        if since_day:
+            clauses.append("(day IS NULL OR day >= ?)")
+            params.append(since_day)
+        if outcomes is not None:
+            vals = tuple(outcomes)
+            if not vals:
+                rows = []
+            else:
+                clauses.append(f"outcome IN ({','.join('?' * len(vals))})")
+                params.extend(vals)
+                rows = None
+        else:
+            rows = None
+        if rows is None and states is not None:
+            vals = tuple(states)
+            if not vals:
+                rows = []
+            else:
+                clauses.append(f"state IN ({','.join('?' * len(vals))})")
+                params.extend(vals)
+        if rows is None and exclude_states is not None:
+            vals = tuple(exclude_states)
+            if vals:
+                clauses.append(f"(state IS NULL OR state NOT IN ({','.join('?' * len(vals))}))")
+                params.extend(vals)
+        if rows is None:
+            sql = "SELECT path, record_json FROM rulings"
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY path"
+            rows = [(row[0], json.loads(row[1])) for row in conn.execute(sql, params)]
+    except (sqlite3.Error, OSError, json.JSONDecodeError):
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+    for path, error in parse_errors.items():
+        day = _path_day(path)
+        if since_day and day and day < since_day:
+            continue
+        if errors is None:
+            raise error
+        errors.append({"path": path, "error": str(error)})
+    return rows
+
+
+def _since_day(cutoff):
+    """UTC YYYYMMDD floor for read_rulings(since_day=…), with a 1-hour margin across UTC midnight."""
+    if cutoff is None or cutoff <= 86400000:
+        return None
+    try:
+        return (datetime.fromtimestamp(cutoff / 1000, timezone.utc) - timedelta(hours=1)).strftime("%Y%m%d")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def ruling_files(cfg):
-    return git(cfg["nexus_data"], "ls-files", "--", "memory/rulings/**/*.md").splitlines()
+    return [path for _, path in _ls_ruling_blobs(cfg["nexus_data"])]
 
 
 # @beacon[
 #   id=opc-memory@desk_read_rulings,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Committed rulings at HEAD, no lock. With no selector (cmd_fate, cmd_finish, cmd_cards, cmd_settled): git ls-files of memory/rulings, then one git show per ruling ever written, a read that grows with every ruling. since_day skips older day folders after the full listing; ruling_id (cmd_explain, history by id) lists one day folder and reads one file.,
+#   comment=Committed rulings at HEAD, no lock. ruling_id (cmd_fate, cmd_explain, history --id) lists one day folder and reads one file; paths (cmd_finish from run.json) reads only those paths in one git cat-file --batch by blob SHA; general/windowed/filtered reads (cmd_cards, cmd_settled, cmd_history) use a rebuildable HEAD:memory/rulings tree-SHA and blob-SHA SQLite cache in cache_dir (fetching only changed blobs in one cat-file --batch) with uncached ls-tree + cat-file --batch fallback and exact parse_ruling_file / errors= semantics.,
 # ]
-def read_rulings(cfg, *, errors=None, since_day=None, ruling_id=None):
-    """Every committed ruling at HEAD as (path, ruling). since_day ("YYYYMMDD") skips the day folders before it.
-    ruling_id reads only its exact committed file, without listing or parsing the other rulings.
+def read_rulings(cfg, *, errors=None, since_day=None, ruling_id=None, paths=None,
+                 outcomes=None, states=None, exclude_states=None):
+    """Committed rulings at HEAD as (path, ruling). since_day ("YYYYMMDD") skips older day folders before any read.
+    ruling_id reads only its exact committed file, without listing or parsing other rulings.
+    paths reads only those exact committed paths in one batched blob read.
     With errors (a list), a file that does not read is recorded there as {path, error} and skipped, never raised."""
+    if ruling_id is None and paths is None:
+        cached = _read_rulings_cached(cfg, errors=errors, since_day=since_day,
+                                      outcomes=outcomes, states=states, exclude_states=exclude_states)
+        if cached is not None:
+            return cached
     rulings = []
     if ruling_id is not None:
         match = re.fullmatch(r"DR-(\d{4})(\d{2})(\d{2})-\d+", ruling_id)
         if not match:
             raise ValueError("id must be DR-YYYYMMDD-NNN")
         folder = "memory/rulings/" + "/".join(match.groups()) + "/"
-        paths = [path for path in git(cfg["nexus_data"], "ls-tree", "-r", "--name-only", "HEAD", "--", folder).splitlines()
+        found = [path for path in git(cfg["nexus_data"], "ls-tree", "-r", "--name-only", "HEAD", "--", folder).splitlines()
                  if (path.rsplit("/", 1)[-1] == ruling_id + ".md"
                      or (path.rsplit("/", 1)[-1].startswith(ruling_id + "--") and path.endswith(".md")))]
+        items = []
+        for path in found:
+            day = _path_day(path)
+            if since_day and day and day < since_day:
+                continue
+            try:
+                items.append((path, git(cfg["nexus_data"], "show", "HEAD:" + path)))
+            except RuntimeError as error:
+                if errors is None:
+                    raise
+                errors.append({"path": path, "error": str(error)})
     else:
-        paths = ruling_files(cfg)
-    for path in paths:
-        day = re.match(r"memory/rulings/(\d{4})/(\d{2})/(\d{2})/", path)
-        if since_day and day and "".join(day.groups()) < since_day:
-            continue
+        entries = _ls_ruling_blobs(cfg["nexus_data"], paths=paths)
+        if since_day:
+            entries = [(blob, path) for blob, path in entries
+                       if not ((day := _path_day(path)) and day < since_day)]
+        items = _batch_blobs(cfg["nexus_data"], entries)
+    for path, text in items:
         try:
-            rulings.append((path, formats.parse_ruling_file(git(cfg["nexus_data"], "show", "HEAD:" + path))))
+            if text is None:
+                raise RuntimeError(f"ruling not committed at HEAD: {path}")
+            ruling = formats.parse_ruling_file(text)
         except (ValueError, yaml.YAMLError, RuntimeError) as error:  # FormatError is a ValueError
             if errors is None:
                 raise
             errors.append({"path": path, "error": str(error)})
+            continue
+        if _matches_filters(ruling, outcomes=outcomes, states=states, exclude_states=exclude_states):
+            rulings.append((path, ruling))
     return rulings
 
 
@@ -634,7 +869,7 @@ def sync_receipts(cfg, path, run, *, writer=None):
 #   id=opc-memory@desk_finish,
 #   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), then finishes the run: syncs its receipts through MemoryWriter (writer.lock), reads every committed ruling to find this run's, and queues its existing card notice; unsent failures remain retryable while uncertain native Sends stay query-only and confirmed queued or logged notices are not resent. Only a newly finished configured run enrolls reports and hands the backlog to detached explain after the last run write.,
+#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), then finishes the run: syncs its receipts through MemoryWriter (writer.lock), reads only this run's committed rulings (run.json item paths and any extra cards.json ids), and queues its existing card notice; unsent failures remain retryable while uncertain native Sends stay query-only and confirmed queued or logged notices are not resent. Only a newly finished configured run enrolls reports and hands the backlog to detached explain after the last run write.,
 # ]
 def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None, engine_store=None):
     """Finish and sync; retry unsent notices without repeating confirmed or uncertain Sends or report enrollment."""
@@ -658,8 +893,15 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
                **({"explain": {"enrolled_at": records.iso()}} if enrolled else {}))
     write_json(path / "run.json", run)
     sync_receipts(cfg, path, run, writer=writer)
-    mine = [r for _, r in read_rulings(cfg) if (r.get("written") or {}).get("run") == run["run"]]
     card_ids = read_json(path / "cards.json")
+    run_paths = list(dict.fromkeys(item["path"] for item in run["items"] if item.get("path")))
+    mine = [r for _, r in read_rulings(cfg, paths=run_paths) if (r.get("written") or {}).get("run") == run["run"]]
+    seen_ids = {r["id"] for r in mine}
+    for cid in card_ids:
+        if cid not in seen_ids:
+            mine.extend(r for _, r in read_rulings(cfg, ruling_id=cid)
+                        if (r.get("written") or {}).get("run") == run["run"])
+            seen_ids.add(cid)
     cards = [r for r in mine if r["id"] in card_ids and r["state"] == "active"]
     # What the Desk did itself that Dan should see; a card or a pass-up reaches the Manager on its own.
     shown = [r for r in mine if r.get("show_dan") is True and r["outcome"] not in records.CARDS]
@@ -697,8 +939,9 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
 
 
 def cmd_cards(args, cfg):
-    cards = [r for _, r in read_rulings(cfg) if r["outcome"] in records.CARDS and r["state"] != "wiped"
-             and (not args.open or r["state"] == "active")]
+    cards = [r for _, r in read_rulings(cfg, outcomes=records.CARDS,
+                                        states=("active",) if args.open else None,
+                                        exclude_states=("wiped",))]
     if args.json:
         emit(cards, args)
     else:
@@ -727,8 +970,9 @@ def written_ms(ruling):
 
 def cmd_settled(args, cfg):
     cutoff = since_cutoff(args.since)
-    rulings = [r for _, r in read_rulings(cfg) if r["outcome"] in records.WITHOUT_DAN
-               and r["state"] != "wiped" and records.millis(r["written"]["at"]) >= cutoff]
+    rulings = [r for _, r in read_rulings(cfg, since_day=_since_day(cutoff),
+                                          outcomes=records.WITHOUT_DAN, exclude_states=("wiped",))
+               if records.millis(r["written"]["at"]) >= cutoff]
     if args.json:
         emit(rulings, args)
     else:
@@ -755,8 +999,7 @@ def cmd_history(args, cfg):
     if ruling_id is not None:
         ruling_id = ruling_id.strip().upper()
     cutoff = None if ruling_id is not None else since_cutoff(args.since, everything=True)
-    since_day = None if cutoff is None else (
-        datetime.fromtimestamp(cutoff / 1000, timezone.utc) - timedelta(days=1)).strftime("%Y%m%d")
+    since_day = _since_day(cutoff)
     unreadable = []
     rulings = [r for _, r in read_rulings(cfg, errors=unreadable, since_day=since_day, ruling_id=ruling_id)
                if cutoff is None or (written_ms(r) or 0) >= cutoff]
@@ -1209,14 +1452,17 @@ def cmd_mode(args, cfg, *, caller_details=None, writer=None):
 #   id=opc-memory@desk_fate,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=desk close, confirm, overrule, wipe: finds its ruling by reading every committed ruling (read_rulings with no selector: one git show per ruling ever written) and picking the id, then merges only its state, selected fate key and note inside MemoryWriter's locked prepare (writer.lock, a try every 2 s up to 900 s), re-read at HEAD, preserving receipts, reports and other fate keys; emits the merged state and fate.,
+#   comment=desk close, confirm, overrule, wipe: finds its ruling through read_rulings(ruling_id=...) (one day folder and one file), then merges only its state, selected fate key and note inside MemoryWriter's locked prepare (writer.lock, a try every 2 s up to 900 s), re-read at HEAD, preserving receipts, reports and other fate keys; emits the merged state and fate.,
 # ]
 def cmd_fate(args, cfg, *, caller_details=None, writer=None):
     """Change only this command's fate fields in the locked current ruling."""
     if reason := caller_allowed(caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
-    found = next(((p, r) for p, r in read_rulings(cfg) if r["id"] == args.ruling), None)
+    if re.fullmatch(r"DR-\d{8}-\d+", args.ruling):
+        found = next(((p, r) for p, r in read_rulings(cfg, ruling_id=args.ruling) if r["id"] == args.ruling), None)
+    else:
+        found = None
     if found is None:
         raise ValueError("ruling not found: " + args.ruling)
     path, _ = found

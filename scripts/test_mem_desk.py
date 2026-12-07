@@ -1060,3 +1060,173 @@ def test_conversation_command_is_read_only_and_takes_its_budgets(tmp_path, cfg, 
     assert kwargs["program_chars"] == 5000 and kwargs["programs_chars"] == 10000 and kwargs["per_turn"] == 0
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["programs"] == {}
     assert not Path(cfg["state_dir"]).exists()
+
+
+def test_read_rulings_no_selector_uses_one_batch_not_per_file_git_show(cfg, draft, monkeypatch):
+    for day, base_ms in (("20261201", NOW - 3 * 86400000), ("20261202", NOW - 86400000), ("20261203", NOW)):
+        for n, outcome in ((1, "settled"), (2, "to-dan"), (3, "decided")):
+            commit_ruling(cfg, draft, rid=f"DR-{day}-{n:03d}", outcome=outcome, at_ms=base_ms + n * 1000)
+    original, calls = oc_desk.git, []
+
+    def spy(nexus, *argv, **kw):
+        calls.append((argv, kw))
+        return original(nexus, *argv, **kw)
+
+    monkeypatch.setattr(oc_desk, "git", spy)
+    all_rows = oc_desk.read_rulings(cfg)
+    assert len(all_rows) == 9
+    assert [argv[0] for argv, _ in calls] == ["ls-tree", "cat-file"]
+    assert all(argv[0] != "show" for argv, _ in calls)
+    assert len(calls[1][1]["input_bytes"].splitlines()) == 9
+
+    calls.clear()
+    recent = oc_desk.read_rulings(cfg, since_day="20261203")
+    assert [r["id"] for _, r in recent] == ["DR-20261203-001", "DR-20261203-002", "DR-20261203-003"]
+    assert [argv[0] for argv, _ in calls] == ["ls-tree", "cat-file"]
+    assert len(calls[1][1]["input_bytes"].splitlines()) == 3
+
+
+def test_read_rulings_cache_syncs_incrementally_and_preserves_yaml_and_error_semantics(
+        tmp_path, cfg, draft, capsys, monkeypatch):
+    cfg = {**cfg, "cache_dir": str(tmp_path / "cache")}
+    p1 = commit_ruling(cfg, draft, rid="DR-20261201-001", outcome="settled", at_ms=NOW - 86400000)
+    p2 = commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 3600000)
+    # Differently formatted flow-style YAML card must still parse and match cards --open.
+    flow_path = "memory/rulings/2026/12/02/DR-20261202-002--31RYU5--flow.md"
+    flow_body = (
+        "# DR-20261202-002 · Flow card\n\n```yaml\n"
+        '{id: "DR-20261202-002", outcome: "to-manager", state: "active", question: "Flow?", '
+        'ruling: "Check.", recommend: "Act.", item: {ref: "B1.2", program: "[ap:31RYU5]"}, '
+        'written: {by: "desk cc-fake", desk: "Desk-001", run: "DK-test", at: "2026-12-02T11:00:00Z"}, '
+        'fate: {answered_by: null, confirmed_by: null, overruled_by: null, wiped: null, note: null}}\n'
+        "```\n"
+    )
+    MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit({flow_path: flow_body.encode()}, "Add flow card.")
+
+    original, calls = oc_desk.git, []
+
+    def spy(nexus, *argv, **kw):
+        calls.append((argv, kw))
+        return original(nexus, *argv, **kw)
+
+    monkeypatch.setattr(oc_desk, "git", spy)
+
+    # Cold fill: rev-parse + ls-tree + 1 cat-file --batch of all 3 blobs.
+    assert oc_desk.cmd_cards(args("cards", "--open", "--json"), cfg) == 0
+    open_ids = [r["id"] for r in json.loads(capsys.readouterr().out)]
+    assert open_ids == ["DR-20261202-001", "DR-20261202-002"]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse", "ls-tree", "cat-file"]
+    assert len(calls[2][1]["input_bytes"].splitlines()) == 3
+
+    # Warm hit at same tree: only rev-parse.
+    calls.clear()
+    assert oc_desk.cmd_cards(args("cards", "--open", "--json"), cfg) == 0
+    assert [r["id"] for r in json.loads(capsys.readouterr().out)] == ["DR-20261202-001", "DR-20261202-002"]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse"]
+
+    # Unrelated commit outside memory/rulings: tree SHA unchanged -> still only rev-parse.
+    repo = Repo(Path(cfg["nexus_data"]))
+    repo.write("programs/unrelated.md", b"# Unrelated\n")
+    repo.add(["programs/unrelated.md"])
+    repo.commit("unrelated program export")
+    calls.clear()
+    assert oc_desk.cmd_cards(args("cards", "--open", "--json"), cfg) == 0
+    assert [r["id"] for r in json.loads(capsys.readouterr().out)] == ["DR-20261202-001", "DR-20261202-002"]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse"]
+
+    # Close one card: incremental sync fetches ONLY the 1 modified blob and immediately drops it from --open.
+    assert oc_desk.cmd_fate(args("close", "DR-20261202-001", "--note", "Done."), cfg, caller_details=caller()) == 0
+    capsys.readouterr()
+    calls.clear()
+    assert oc_desk.cmd_cards(args("cards", "--open", "--json"), cfg) == 0
+    assert [r["id"] for r in json.loads(capsys.readouterr().out)] == ["DR-20261202-002"]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse", "ls-tree", "cat-file"]
+    assert len(calls[2][1]["input_bytes"].splitlines()) == 1
+
+    # Malformed committed files: never silently excluded by cards or full reads, scoped properly by since_day.
+    bad_old = "memory/rulings/2026/12/01/DR-20261201-099--none--bad.md"
+    bad_new = "memory/rulings/2026/12/02/DR-20261202-099--none--bad.md"
+    MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit(
+        {bad_old: b"# broken old\n", bad_new: b"# broken new\n"}, "Commit damaged rulings.")
+    with pytest.raises(formats.FormatError):
+        oc_desk.cmd_cards(args("cards", "--open"), cfg)
+    errors_since = []
+    rows_since = oc_desk.read_rulings(cfg, errors=errors_since, since_day="20261202")
+    assert [p for p, _ in rows_since] == [p2, flow_path]
+    assert [e["path"] for e in errors_since] == [bad_new]
+    errors_all = []
+    rows_all = oc_desk.read_rulings(cfg, errors=errors_all)
+    assert [p for p, _ in rows_all] == [p1, p2, flow_path]
+    assert [e["path"] for e in errors_all] == [bad_old, bad_new]
+
+    # Corrupt cache file falls back cleanly to uncached batch read with identical results and errors.
+    (Path(cfg["cache_dir"]) / "desk-rulings.sqlite3").write_bytes(b"not a sqlite db")
+    fallback_errors = []
+    fallback_rows = oc_desk.read_rulings(cfg, errors=fallback_errors)
+    assert [p for p, _ in fallback_rows] == [p1, p2, flow_path]
+    assert [e["path"] for e in fallback_errors] == [bad_old, bad_new]
+
+
+def test_fate_finish_and_settled_narrow_their_ruling_reads(tmp_path, cfg, db, draft, capsys, monkeypatch):
+    # Older rulings from 10 days ago and today's rulings.
+    commit_ruling(cfg, draft, rid="DR-20261122-001", outcome="settled", at_ms=NOW - 10 * 86400000)
+    commit_ruling(cfg, draft, rid="DR-20261122-002", outcome="decided", at_ms=NOW - 10 * 86400000)
+    commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="settled", at_ms=NOW - 2 * 3600000)
+    directory, run, _ = launch(tmp_path, cfg)
+    rule(cfg, db, directory, run, draft, "decided", notes=[], ruling="Done for run.", show_dan=True)
+    run_after_rule = oc_desk.read_run(cfg, run["run"])[1]
+    run_path = run_after_rule["items"][0]["path"]
+    run_rid = run_after_rule["items"][0]["ruling"]
+
+    original, calls = oc_desk.git, []
+
+    def spy(nexus, *argv, **kw):
+        calls.append((argv, kw))
+        return original(nexus, *argv, **kw)
+
+    monkeypatch.setattr(oc_desk, "git", spy)
+
+    # cmd_settled (--since 24h) never reads blobs from 10 days ago.
+    capsys.readouterr()
+    monkeypatch.setattr(oc_desk.time, "time", lambda: NOW / 1000)
+    assert oc_desk.cmd_settled(args("settled", "--since", "24h", "--json"), cfg) == 0
+    settled_ids = [r["id"] for r in json.loads(capsys.readouterr().out)]
+    assert "DR-20261202-001" in settled_ids and "DR-20261122-001" not in settled_ids
+    assert [argv[0] for argv, _ in calls] == ["ls-tree", "cat-file"]
+    assert len(calls[1][1]["input_bytes"].splitlines()) < 4
+
+    # cmd_finish reads only its own run's path(s), never the whole rulings tree.
+    calls.clear()
+    notices = []
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg,
+                              caller_details=caller(),
+                              steer_fn=lambda argv: notices.append(argv) or (0, "delivered")) == 0
+    assert len(notices) == 1
+    assert [argv[0] for argv, _ in calls] == ["ls-tree", "cat-file"]
+    assert calls[0][0][-1] == run_path
+    assert len(calls[1][1]["input_bytes"].splitlines()) == 1
+
+    # cmd_fate lists only its ruling's day folder and reads only that one file.
+    calls.clear()
+    assert oc_desk.cmd_fate(args("confirm", run_rid, "--note", "Confirmed."), cfg, caller_details=caller()) == 0
+    assert len(calls) == 2
+    assert calls[0][0][:4] == ("ls-tree", "-r", "--name-only", "HEAD")
+    assert calls[1][0][0] == "show" and run_rid in calls[1][0][1]
+
+    # Non-DR id still raises ValueError("ruling not found: ...") with zero git calls.
+    calls.clear()
+    with pytest.raises(ValueError, match="ruling not found: not-a-ruling"):
+        oc_desk.cmd_fate(args("close", "not-a-ruling", "--note", "No."), cfg, caller_details=caller())
+    assert calls == []
+
+
+def test_formats_csafeloader_keeps_iso_timestamps_as_strings():
+    sample = (
+        "# DR-20261207-001 · Timestamp check\n\n```yaml\n"
+        "id: DR-20261207-001\noutcome: settled\nstate: active\n"
+        "written:\n  at: 2026-12-07T12:42:51Z\n  day: 2026-12-07\n"
+        "```\n"
+    )
+    parsed = formats.parse_ruling_file(sample)
+    assert type(parsed["written"]["at"]) is str and parsed["written"]["at"] == "2026-12-07T12:42:51Z"
+    assert type(parsed["written"]["day"]) is str and parsed["written"]["day"] == "2026-12-07"
