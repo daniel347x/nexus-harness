@@ -3376,7 +3376,8 @@ def _finish_page_jobs(store: Store, row: dict, act, started: list, receipt, *, p
     from an exit code or output text): ``running`` with its native id is done with that id; ``failed`` is a
     supplied failed receipt — its row failed and one retained lane-2 notice; the shipped native owner currently
     supplies no typed failed start. Anything else stays intended with no once outcome, its exact U1 receipt and
-    the parent PAGE's continuation. A job U1 started with no row is recorded now, for the counter."""
+    the parent PAGE's continuation. A job U1 started with no row is recorded now, for the counter, against its
+    produced socket (or job key when unavailable), never the running worker's session."""
     now = time.time() if now is None else now
     by_key = {job.get("job"): job for job in started or []}
     receipts = (receipt or {}).get("starts") or {} if isinstance(receipt, dict) else {}
@@ -3387,8 +3388,9 @@ def _finish_page_jobs(store: Store, row: dict, act, started: list, receipt, *, p
             continue
         held = by_key.get(job)
         if held is None:                       # started while no row existed: record it now, for the counter
+            socket = ((receipt.get("produce") or {}).get("sockets") or {}).get(job)
             fresh = actions.intend(store, "start_seat", event=None, rule=f"{base_tag}:{job}", program=program,
-                                   target=str(job_receipt.get("target") or job), now=now)
+                                   target=str(socket or job), now=now)
             if fresh is None:
                 continue
             return_actions.intend_once(store, fresh)
