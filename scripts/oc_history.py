@@ -3010,7 +3010,7 @@ def program_trim_state(wanted, workflowy_factory):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The one R1-R7 trim rule holds sealed programs by Keep or their program star, as Dan ruled, and dates eligibility from the later of their seal and meta.keep_rule_since. New programs are not starred at birth. An unreadable or lineage-less star store still holds everything; session stars retain their unsealed and freestanding holds. Fresh verification remains unchanged; Antigravity stays exempt until its adapter and full original land.,
+#   comment=The one R1-R7 trim rule holds sealed programs by Keep or their program star, as Dan ruled, and uses the later of their configured seal-age deadline and the fixed seven-day meta.keep_rule_since grace. New programs are not starred at birth. An unreadable or lineage-less star store still holds everything; session stars retain their unsealed and freestanding holds. Fresh verification remains unchanged; Antigravity stays exempt until its adapter and full original land.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -3042,8 +3042,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     R4 trusts marks only with a fresh ok standing (including lineage); without
     it every program is held. Keep or a program star holds a sealed program whole.
     A session star holds its conversation in a program not
-    sealed or of no program, never a sealed program's. The seal's age starts at
-    the later of sealed_at and keep_rule_since, written by the first Keep sweep.
+    sealed or of no program, never a sealed program's. Eligibility uses the
+    configured seal-age deadline and a fixed seven-day keep_rule_since grace,
+    written by the first Keep sweep; an age override changes only the seal age.
     R4's place after R2/R3 and the other rules is unchanged.
     """
     from oc_backend import HostConnection, host_socket, seat_busy
@@ -3096,7 +3097,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         # Conversations of no program are judged in this plan unless it is scoped to programs or rechecks a member.
         loose = programs is None and not target.get('program_core')
         free_days, member_days = settings.trim_freestanding_days, settings.trim_program_idle_days
-        eligible_at = {core: max(ledger[core]['sealed_at'], keep_since) + days * 86400000
+        eligible_at = {core: max(ledger[core]['sealed_at'] + days * 86400000,
+                                keep_since + 7 * 86400000 if keep_since else 0)
                        for core in all_cores if core in ledger}
         old = sorted(core for core, at in eligible_at.items() if at <= now)
         facts = (program_facts if program_facts is not None else _trim_program_notes(old, ledger, workflowy_factory)) if old else {}
@@ -3316,8 +3318,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                     group['sessions'] = [r for r in members if r['key'] in selected]
                 continue
             if core not in old:
-                problem = ('R2', f'program was sealed less than {days:g} days ago' if not entry or entry['sealed_at'] >= keep_since
-                           else f'Keep rule activated less than {days:g} days ago', None)
+                problem = ('R2', 'Keep rule activated less than 7 days ago'
+                           if keep_since and now < keep_since + 7 * 86400000
+                           else f'program was sealed less than {days:g} days ago', None)
             elif not fact.get('sealed'):
                 problem = ('R2', 'seal is not in force (state is not sealed)' + (
                     ': ' + fact['seal_error'] if fact.get('seal_error') else ''), None)
@@ -3550,7 +3553,7 @@ def print_trim_plan(plan, *, dry_run=True):
     loose = sum(bool(r.get('eligible')) for r in plan['freestanding'])
     print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs"
           + (f" and {loose} of no program" if loose else '') + " would leave the live stores.")
-    print(f"A sealed program's conversations go together {plan['trim_sealed_days']:g} days after the later of its seal and Keep-rule activation, with nothing live or waiting and no Keep, program ★ or #oc-persist (session stars do not hold a sealed program). New programs are not starred automatically. "
+    print(f"A sealed program's conversations go together {plan['trim_sealed_days']:g} days after its seal and no earlier than 7 days after Keep-rule activation, with nothing live or waiting and no Keep, program ★ or #oc-persist (session stars do not hold a sealed program). New programs are not starred automatically. "
           f"In a program that is not sealed, a conversation goes once ended and idle {plan.get('trim_program_idle_days', 7):g} days before the program's own newest activity (a program waking after a longer quiet spell is measured as it was before it woke, for its first {plan.get('trim_program_idle_days', 7):g} days), unless the program still needs it: named, or its socket named, by its root note or ConductorState, its newest Conductor, a pre-pass, fork or seat base, a relay series leg, a ## PARTIAL socket, waited on or session-starred (a program ★ does not hold it); anything unreadable holds the program. "
           f"A conversation of no program goes once ended and idle for {plan.get('trim_freestanding_days', 7):g} days, unless starred, waited on, a parked seat base or a current Manager, sub-session or standing agent (oc.sh managers); older Managers go too. Every removed conversation must be archived, unchanged and backed up.")
     print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
