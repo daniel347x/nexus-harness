@@ -318,20 +318,23 @@ def test_a_native_schedule_deny_is_honoured_and_shown_to_the_model(rig):
         'followed by the complete denial reason, word for word, then finish.')
     denied = rig.wait('the schedule PreToolUse was denied', lambda: next(
         (h for h in rig.hooks() if h['event'] == 'PreToolUse' and h['tool'] == 'schedule'
-         and h['response'].get('decision') == 'deny'), None), 300)
+         and h['response'].get('decision') == 'deny' and h['state'] == 'emitted'), None), 300)
     rig.wait('the denied-call turn answered', lambda: rig.receipt(mid).get('responded'), 300)
     reason = denied['response']['reason']
+    until = denied['time'] + 180
+    while time.time() < until:
+        time.sleep(max(0, min(1, until - time.time())))
+    # The owner observer may complete the last transcript row after the ACP reply.
+    # Read the model's evidence at the end of the quiet window, not before it.
+    generation = rig.record()['generation']
     with rig.db() as db:
         native = [json.loads(body) for (body,) in db.execute(
             "SELECT body FROM agy_records WHERE kind='native' AND host_uuid=?", (rig.eid[4:],))]
     model_text = '\n'.join(text for row in native
-        if row.get('generation') == rig.record()['generation']
+        if row.get('generation') == generation
         and row.get('normalized', {}).get('type') == 'PLANNER_RESPONSE'
         for text in row.get('normalized', {}).get('content_texts') or [])
     shown = denied['state'] == 'emitted' and 'DENIAL_SEEN:' in model_text and reason in model_text
-    until = denied['time'] + 180
-    while time.time() < until:
-        time.sleep(min(1, until - time.time()))
     post = [h for h in rig.hooks() if h['event'] == 'PostToolUse' and h['tool'] == 'schedule'
             and denied['time'] <= h['time'] <= until]
     stops = [h for h in rig.hooks() if h['event'] == 'Stop' and h['time'] >= denied['time']]
