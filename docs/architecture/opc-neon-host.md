@@ -25,14 +25,16 @@ flowchart TD
     subgraph CORE["Host core loop"]
         AR["agy_reads.answer: state, list (filter required), changes, select, unbound context; stored rows only, never writes, never computes a card"]
         RT["Runtime.dispatch: launch, send, close, fork, resume, load, bound context, _hook, _hook_emitted"]
-        RO["Runtime.reconcile_owned(view): the one observe-and-reconcile sequence, at native boundaries"]
+        RO["Runtime.reconcile_owned(view): the one observe-and-reconcile sequence: the live session at a native boundary; a shadow view for the observer"]
+        OB["Runtime.observer_tick: one request a tick; Runtime.apply_frame applies a shadow job's frames, each checked against records_version"]
         SC["Runtime.store_card: compare-and-set on agy_versions.version"]
         BF["Host.lifecycle_tick: Runtime.backfill_tick, one marked execution a tick"]
         LEGACY["inputs, events, turn_reply, receipt: stored reads still on Runtime (R3, R4)"]
     end
     PUB["Runtime.card_publisher: card_body and its context report in a worker thread, own read-only connection"]
+    SH["agy_observer_worker process: the stat, then reconcile_owned on a shadow view (read-only snapshot, buffered puts); frames of at most 200 puts and 1 MiB; one job at a time; killed and restarted when a job stalls"]
     subgraph DB["host.sqlite3: one writer, the core"]
-        T1["agy_records, agy_versions: written only on change; a changed write marks agy_backfill.card = 0"]
+        T1["agy_records, agy_versions: written only on change; a changed write marks agy_backfill.card = 0; triggers move records_version"]
         T2["agy_cards: one stored card per execution, at its version"]
         T3["agy_backfill: persistent card marks; agy_meta.derived_version"]
     end
@@ -57,6 +59,9 @@ flowchart TD
     BF --> PUB
     PUB --> SC --> T2
     SC -->|"new version; clears the mark"| T3
+    OB -->|"next candidate"| SH
+    SH -->|"frames, records_version read"| OB
+    OB -->|"agy_put_encoded: marks the card as any write does"| T1
 ```
 
 All Antigravity requests reach the core loop, not the Claude Reader processes; the
@@ -67,8 +72,9 @@ card or report (N1). Observation happens only at native boundaries, in
 `Native.exited` and a fork's source session. A changed `Store.agy_put` marks the
 execution's card in its own transaction; the card publisher computes it off the loop and
 stores it by compare-and-set. Until it does, reads answer `phase: unknown` with
-`card_pending` or `card_stale`. The owner-side observer that completes evidence landing
-after a session's last boundary is R2-observer's, not in this diagram yet.
+`card_pending` or `card_stale`. Evidence that lands after a session's last boundary is
+completed by the owner-side observer (below): its worker process runs the same
+`reconcile_owned` on a shadow view, and the loop only applies the result in checked frames.
 
 Synchronous parsing, JSON decoding, file I/O and ordinary commit syncs at native
 boundaries still occupy the core loop. Async lifecycle operations also run there, but
@@ -189,6 +195,42 @@ traffic, ACP prompt aggregate usage, an account quota or a guaranteed native cap
 The planning reference is 498,303 tokens, with advisory preparation at 0.90 and strong
 landing concern at 0.95 unless the launch supplies its own preparation target.
 The separate usage topic owns account observations and the pooled token diagnostic.
+
+## The owner-side observer: evidence after the last boundary
+
+Part 1 §5.6 ([ap:NQ6Z23] rev 12; built by H1 R2-observer, [ap:4T4TPY]). `Runtime.reconcile_owned(view)` is the
+one observe-and-reconcile sequence. A native boundary runs it on the live session, on the loop. Evidence that
+lands after a session's last boundary (a last line completed, a page left `more to observe`, a task finished in
+its artifact) is completed by the observer, which never runs a step of the sequence on the loop.
+
+```mermaid
+flowchart LR
+    Tick["Host.lifecycle_tick → Runtime.observer_tick: one request a tick, next candidate round-robin; no stat, no stored record decoded"]
+    Worker["agy_observer_worker (one process): stat and due check; read-only snapshot; reconcile_owned on agy_shadow.shadow_view"]
+    Shadow["ShadowStore: snapshot overlaid with the job's puts; agy_put, agy_raw_append, agy_file_put only buffer"]
+    Frames["frames: observation unit, effect units, closing unit; ≤ 200 puts and 1 MiB, or one indivisible unit"]
+    Apply["Runtime.apply_frame, one loop step: attempt, generation, records_version and record-key digests checked; files (exclusive create), capture append, agy_put_encoded"]
+    Store["agy_records; triggers move agy_versions.records_version"]
+    Tick -->|"(sid, generation, attempt), reference, baseline, dues"| Worker
+    Worker --> Shadow --> Frames
+    Frames -->|"non-blocking pipe reads"| Apply --> Store
+    Apply -.->|"a write between frames: the rest is void, the session stays due"| Tick
+```
+
+- **Candidates** (in memory, from the last run's facts): `pending`, `prefix_ok` false, `reconciled` false, a running
+  own turn or task, `observation_pending`, or attached at reconstruction and not yet observed. Due on a stat change
+  once the last boundary is 10 s old, a retry (1, 2, 4 … 60 s while a run ends incomplete), `more to observe`,
+  `reconciled: false`, a running task every 30 s, or adoption. A job that brings nothing new applies nothing.
+- **Unfinished reads unfinished:** `Transcript.observe` writes `source.reconciled: false` with new rows or a changed
+  continuity, the first of several frames carries it, and only the closing frame (or a boundary's run) sets `true`.
+- **Pages:** the observer's observation takes at most 199 rows and 512 KiB, cut after a row or a whole parallel
+  batch; a boundary observes everything, as before. A capture tail beyond the committed offset is cut.
+- **Lifetime:** `Runtime.start` starts the worker, `Runtime.stop` voids the attempt and ends it; a job silent for
+  120 s is retired by a pidfd kill and the worker restarted. `health.antigravity.observer` reports `worker`
+  (`running`, `slow`, `stalled` after five retirements in a row; `starting` between a death and its restart), the
+  counts and the frame maxima, and `loop_ms_max` over the last hour.
+- **What stays history-sized:** the sequence at the four boundaries, the hook's duplicate scan, `missing_hooks` at a
+  hook, attach and start-up reconstruction (P2's H3). The worker's own run reads the whole transcript each job.
 
 ## Every Antigravity operation and its cost
 

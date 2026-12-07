@@ -13,7 +13,7 @@ import re
 from urllib.parse import unquote, urlsplit
 import uuid
 
-from .store import private_dir, private_file
+from .store import private_dir
 
 
 def sha(raw):
@@ -22,14 +22,6 @@ def sha(raw):
 
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-
-
-def immutable(path, raw):
-    if path.exists():
-        if path.read_bytes() != raw:
-            raise ValueError('immutable result artifact differs from its committed bytes')
-    else:
-        private_file(path, raw)
 
 
 def workflowy_call(call):
@@ -324,9 +316,8 @@ class Delivery:
         native = self.record.get('native_session_id')
         source_key = [native, call['tool_call_id'], digest]
         rid = existing_result_id or ('result-' + str(uuid.uuid5(uuid.NAMESPACE_URL, canonical(source_key))))
-        folder = private_dir(self.root / rid)
-        artifact = folder / 'original.bin'
-        immutable(artifact, raw)
+        artifact = self.root / rid / 'original.bin'
+        self.store.agy_file_put(artifact, raw)  # the store's one file seam: a shadow store compares and buffers
         checkpoint = any(row['type'] == 'CHECKPOINT' and row['step_index'] > step for row in rows)
         prior = self.store.agy_get('result', self.sid, rid) or {}
         input_uuid = prior.get('input_uuid') or self.record.get('last_input_uuid')
@@ -386,9 +377,9 @@ class Delivery:
                 self.put(prior)
                 return {}
             return {'overwriteResult': prior['pointer']} if prior.get('pointer') else {}
-        folder = private_dir(self.root / rid)
+        folder = self.root / rid
         artifact = folder / 'original.bin'
-        immutable(artifact, raw)
+        self.store.agy_file_put(artifact, raw)
         result = {
             'result_id': rid, 'source_key': source_key, 'native_session_id': native,
             'tool_call_id': call['id'], 'tool_name': call.get('name'),
@@ -423,7 +414,7 @@ class Delivery:
             chunks = partition_utf8(raw)
             manifest = {key: result[key] for key in ('result_id', 'source_bytes', 'source_sha256')}
             manifest['chunks'] = [{k: v for k, v in c.items() if k != 'text'} for c in chunks]
-            immutable(folder / 'manifest.json', (canonical(manifest) + '\n').encode())
+            self.store.agy_file_put(folder / 'manifest.json', (canonical(manifest) + '\n').encode())
             result.update(manifest=manifest, manifest_path=str(folder / 'manifest.json'))
             result['pointer'] = (
                 f"Tool call {call['id']}, result {rid}: retained, not yet delivered. "

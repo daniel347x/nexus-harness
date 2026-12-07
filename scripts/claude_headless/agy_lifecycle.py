@@ -496,7 +496,7 @@ class LifecycleTranscript(Transcript):
     #   kind=ast,
     #   comment=Establish a fork child's proved nonzero first-step boundary before ordinary transcript observation and retain its first invocation evidence; non-fork observations still use the same strict prefix owner.,
     # ]
-    def observe(self, payload, *, arrival=None):
+    def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
         is_fork = bool(self.record.get('forked_from'))
         source = self.source()
         first_step = None
@@ -507,7 +507,7 @@ class LifecycleTranscript(Transcript):
             if first_step is not None and first_step > 0:
                 self._fork_seed_step = first_step - 1
         try:
-            observed = super().observe(payload, arrival=arrival)
+            observed = super().observe(payload, arrival=arrival, max_rows=max_rows, max_bytes=max_bytes)
         finally:
             self._fork_seed_step = None
         if is_fork:

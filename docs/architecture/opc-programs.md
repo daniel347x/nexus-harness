@@ -20,7 +20,8 @@ flowchart LR
         Poll["poll(): 600 ms tick, each read on its own clock,<br/>paused while the page or frame is hidden"]
         List["list(): Claude + Neon rows<br/>every 3 s, one in flight, since-delta"]
         OC["ocList(): OpenCode rows, 15 s"]
-        Cards["loadProgramCards / loadProgramProgress: 10 s"]
+        Cards["loadProgramCards: 10 s, held revision;<br/>full reads walk 100-core pages before adoption"]
+        Progress["loadProgramProgress: 10 s, selected cores only"]
         Act["pollOpenCodeActivity: 2 s (running strip)"]
         Seal["loadSealScan: only when scan_as_of moves"]
         Hist["useSource(true): 📦 History pages, on switch"]
@@ -28,13 +29,16 @@ flowchart LR
     subgraph Server["App server (one process, every tab)"]
         CR["Handler._claude_route<br/>→ ClaudeFacade.sessions → ClaudeList.answer<br/>(snapshot + 10-min change log only)"]
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (8 s cache)<br/>/ .activity (1 s cache)"]
-        PC["Handler._program_cards_route<br/>card store, ★ SessionPins, seal ledger,<br/>one Program Core pause read per paused core"]
+        PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
+        Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins, seal ledger,<br/>evidence and Program Core pauses;<br/>rebuild changed cores, publish cards and seals together"]
         PS["Handler._program_seal_route<br/>seal queue + SealScan state"]
         HR["Handler._history_route → HistoryArchive<br/>(local SQLite, no host)"]
     end
     Poll --> List --> CR
     Poll --> OC --> OR
     Poll --> Cards --> PC
+    Poll --> Progress --> PC
+    Builder --> PC
     Poll --> Act --> OR
     Seal --> PS
     Hist --> HR
@@ -45,6 +49,13 @@ as a delta when its `since` token names the same instance inside the 10-minute l
 else as a paged full list (200 rows or 4 MiB per page, cursors held 120 s). An exact-row
 GET (`executionId=` or `uuid=`) answers the newer of the snapshot's row and the lookup
 table's; a row the snapshot lacks is the lookup lane's (below).
+
+Program cards use one immutable publication for every tab. A matching `rev` answers only
+`{schemaVersion:1,revision:R,unchanged:true}`; otherwise `after` and `limit` walk at most
+100 cores per page, including report, pause and seal metadata. The browser adopts the
+whole single-revision walk; a changed revision starts it again at the current first page.
+Only the builder joins local evidence, never a request thread.
+Implementation: `7e7e38ee` (P3 W2.4; [ap:CNEDRD]).
 
 ## The App's links to the host: the list follower and the lookup lane
 
@@ -116,8 +127,9 @@ The pane keeps only MARK and the final status rows; the seal child owns the root
 
 - `ClaudeList._membership` re-runs `universe()` over the whole evidence set and asks the
   host for missing programs and ids until closure, on any lap where a row changed.
-- `/api/program-cards`: starred programs × their sessions, plus one Program Core read
-  per paused core, every 10 s per open page (desktop and phone each).
+- `/api/program-cards`: O(1) for an unchanged revision, otherwise at most 100 cores and
+  their metadata per request. The one builder indexes evidence by core and reprojects
+  only changed cores; its cost is shared by every page.
 - `/api/opencode/programs`: walks OpenCode sessions in pages of 500 until an unchanged
   member, plus a periodic uncapped scan; `/api/opencode/activity` adds up to eight
   per-session message reads per refresh.

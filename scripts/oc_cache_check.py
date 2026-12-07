@@ -25,7 +25,7 @@ Exit 0 when every judged turn hit, 1 when any missed, 2 on an error (simple mode
 --keep.
 Cost: N + F short turns (~25K input tokens each, nearly all of it cached when the check passes); the smoke is a real
 journey and costs what its manifest's reading and jobs cost.
-Per call (the session-id sent, the key OpenAI used): ~/.local/state/opencode-companion/openai-usage.jsonl (WSL).
+Per call (the session-id sent, the key OpenAI used): usage_db_sources.tap_files() lists the daily proxy tap files (WSL).
 """
 import argparse
 import sys

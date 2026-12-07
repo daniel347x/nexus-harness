@@ -1,0 +1,16 @@
+# @beacon[
+#   id=oc-census@timer,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=The census's own daily 19:30 UTC timer, independent of Dan's archive switch; persistent after a missed slot.,
+# ]
+[Unit]
+Description=The daily store census at 19:30 UTC
+
+[Timer]
+OnCalendar=*-*-* 19:30:00 UTC
+Persistent=true
+Unit=oc-census.service
+
+[Install]
+WantedBy=timers.target

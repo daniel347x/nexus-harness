@@ -23,8 +23,15 @@ const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'
 // The one best-effort waiting tooltip (31fd96d): a known-idle OpenCode ancestor is flagged from busy or waiting
 // work in its launch descendants, never presented as an explicit join.
 const OC_WAITING_TIP='Waiting (best effort): Its own turn is idle; this waiting state is a best guess from busy or waiting work in its launch descendants, not proof of an explicit join.';
-function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,progress,trimmed,bindingRead,sidebarOnly=false,family,fresh=false,ocCold=false,limits={maxResidentRows:200}}={}) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[],progressRequests=[],trimmedRequests=[],bindingRequests=[];let selection=null,clock=null,familyPending=false;
+function cardsPage(revision, first, count, nextAfter=null) {
+  const programs=Array.from({length:count},(_,n)=>({core:'P'+String(first+n).padStart(5,'0'),title:'Program '+(first+n),
+    group:'running',reason:'running',starred:true,reports:{items:[{name:'Report '+(first+n)}]}}));
+  return {schemaVersion:1,revision,as_of:1,nextAfter,card_cores:programs.map(p=>p.core),
+    groups:[{key:'running',programs}],reports:Object.fromEntries(programs.map(p=>[p.core,p.reports.items])),
+    pauses:{},seals:{sealed:Object.fromEntries(programs.map(p=>[p.core,{sealed_at:1}])),reopened:[],queue:null,scan_as_of:null}};
+}
+function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,progress,trimmed,bindingRead,cards,sidebarOnly=false,family,fresh=false,ocCold=false,limits={maxResidentRows:200}}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[],progressRequests=[],trimmedRequests=[],bindingRequests=[],cardRequests=[];let selection=null,clock=null,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
   // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
   const familyClaude=url=>url.startsWith('/api/claude/sessions') && /[?&]role=Manager(?:&|$)/.test(url);
@@ -61,7 +68,10 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     if(url==='/api/session-notes'){noteRequests.push([url,opts]);const d=await notes?.(url,opts) ?? {schemaVersion:1,notes:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
     // Cards are another local-only lane. These legacy viewer tests emulate an older pane; the actual-markup
     // program-cards fixtures exercise the supported API, text and action requests independently.
-    if(url==='/api/program-cards')return new Response(JSON.stringify({error:'older fixture server'}),{status:404});
+    if(new URL(url,'http://fixture').pathname==='/api/program-cards'){
+      cardRequests.push(url);const data=await cards?.(new URL(url,'http://fixture'));
+      return data instanceof Response?data:data===undefined?new Response(JSON.stringify({error:'older fixture server'}),{status:404}):new Response(JSON.stringify(data));
+    }
     // History's trimmed counts (loadTrimmed) are their own lane on the list cadence: an older pane server answers 404
     // unless a test answers with its {core: count} map.
     if(url==='/api/history/trimmed'){trimmedRequests.push(url);const d=await trimmed?.(url);if(d instanceof Response)return d;
@@ -92,7 +102,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
   // without also erasing the already-browsing fold bookkeeping these legacy cases start from.
   if(!fresh){api.state.collapseSeeded.has=()=>true;api.state.treeCycle=undefined;if(!ocCold)api.state.oc.status='complete';
     el('sessions-cycle').textContent='Collapse';el('sessions-cycle').dataset.next='collapse';}
-  return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,progressRequests,trimmedRequests,bindingRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,progressRequests,trimmedRequests,bindingRequests,cardRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 function assertRenewalObserved(f,before){
   const run=f.api.conversationSnapshot();
@@ -103,6 +113,66 @@ function assertRenewalObserved(f,before){
       assert.ok(Object.hasOwn(run.renewal,field));
   }else assert.equal(run.lastError?.outcome,'changedBinding','The actual refused read starts the base repair path');
 }
+
+test('W2.4 program cards walk every page once and send the held revision on an unchanged poll',async()=>{
+  const f=fixture(null,{cards:url=>{
+    const after=url.searchParams.get('after'),rev=url.searchParams.get('rev');
+    if(!after && rev==='cards.1')return {schemaVersion:1,revision:rev,unchanged:true};
+    if(!after)return cardsPage('cards.1',0,100,'P00099');
+    assert.equal(rev,'cards.1');
+    return after==='P00099'?cardsPage('cards.1',100,100,'P00199'):cardsPage('cards.1',200,25);
+  }});
+  await f.api.loadProgramCards();
+  assert.equal(f.cardRequests.length,3);
+  assert.equal(f.api.state.cards.cores.size,225);
+  assert.equal(f.api.state.cards.byCore.size,225);
+  assert.equal(f.api.state.cards.reports.size,225);
+  assert.equal(Object.keys(f.api.state.cards.data.seals.sealed).length,225);
+  const held=f.api.state.cards.data;
+  await f.api.loadProgramCards();
+  assert.equal(new URL(f.cardRequests.at(-1),'http://fixture').searchParams.get('rev'),'cards.1');
+  assert.equal(f.api.state.cards.data,held,'unchanged does not repaint or replace the card document');
+});
+
+test('W2.4 program cards discard an earlier revision when the publication moves between pages',async()=>{
+  let reads=0;
+  const f=fixture(null,{cards:()=>{
+    reads++;
+    return reads===1?cardsPage('cards.1',0,1,'P00000'):reads===2?cardsPage('cards.2',10,1,'P00010'):cardsPage('cards.2',11,1);
+  }});
+  await f.api.loadProgramCards();
+  assert.equal(f.api.state.cards.revision,'cards.2');
+  assert.deepEqual([...f.api.state.cards.cores],['P00010','P00011']);
+  assert.equal(f.api.state.cards.byCore.has('P00000'),false);
+  assert.equal(f.api.state.cards.reports.has('P00000'),false);
+});
+
+test('W2.4 program cards keep the last complete document when a later page fails',async()=>{
+  let changed=false;
+  const f=fixture(null,{cards:url=>{
+    if(!changed)return cardsPage('cards.1',0,1);
+    if(!url.searchParams.has('after'))return cardsPage('cards.2',10,1,'P00010');
+    return new Response(JSON.stringify({error:'The second page is unavailable'}),{status:502});
+  }});
+  await f.api.loadProgramCards();
+  const held=f.api.state.cards.data;
+  changed=true;await f.api.loadProgramCards();
+  assert.equal(f.api.state.cards.data,held);
+  assert.equal(f.api.state.cards.byCore.has('P00010'),false);
+  assert.equal(f.api.state.cards.revision,'cards.1');
+});
+
+test('W2.4 program cards retain the star write fence through the complete page walk',async()=>{
+  let release;
+  const f=fixture(null,{cards:url=>url.searchParams.has('after')?new Promise(resolve=>{release=()=>resolve(cardsPage('cards.1',1,1));}):cardsPage('cards.1',0,1,'P00000')});
+  const reading=f.api.loadProgramCards();
+  await f.flush();
+  assert.equal(typeof release,'function');
+  f.api.state.starRevision++;
+  release();await reading;
+  assert.equal(f.api.state.cards.data,null);
+  assert.equal(f.api.state.cards.revision,undefined);
+});
 
 test('failed inventory polls wait three seconds, and the existing clock skips a pending inventory',async()=>{
   for(const failure of [409,502,'AbortError']) {

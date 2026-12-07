@@ -17,3 +17,18 @@ def test_reaping_line_joins_host_lifecycle_and_meta_queue():
 def test_an_unavailable_host_or_queue_is_not_zero():
     got = oc_managers.reaping_health({"error": "unavailable"}, health={})
     assert "resident unknown" in got["line"] and "watch items unknown" in got["line"]
+
+
+def test_stores_and_reaping_survive_together_in_text_and_json():
+    from test_oc_managers import state
+
+    value = state()
+    value["workflowy_size"] = {"line": "Workflowy: fixture"}
+    value["stores"] = {"line": "Stores: 2 lines crossed · oldest item 60 s"}
+    value["reaping"] = oc_managers.reaping_health(
+        {"reaping": {"items_open": 3, "oldest_item_s": 120}},
+        health={"lifecycle": {"resident": {"job": 5}, "past_grace": {"count": 1}}})
+    text = oc_managers.render(value)
+    assert "\nWorkflowy: fixture\n" + value["stores"]["line"] + "\n" + value["reaping"]["line"] + "\n" in text
+    public = oc_managers.public(value)
+    assert public["stores"] == value["stores"] and public["reaping"] == value["reaping"]

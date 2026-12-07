@@ -434,6 +434,15 @@ def private_dir(path):
     return path
 
 
+AGY_KINDS = ('execution', 'receipt', 'control', 'hook', 'call', 'result', 'batch', 'source', 'native')
+
+
+def agy_execution_facts(record):
+    """An execution record's indexed launch facts, as ``agy_versions`` keeps them: (program, socket core, parent)."""
+    from .catalog.rules import socket_core
+    return record.get('program'), socket_core(record.get('socket')), record.get('parent')
+
+
 def private_file(path, data):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'wb') as f:
@@ -648,7 +657,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS agy_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agy_versions(
           host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL, updated_at REAL,
-          program TEXT, socket TEXT, parent TEXT);
+          program TEXT, socket TEXT, parent TEXT, records_version INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS agy_versions_by_version ON agy_versions(version,host_uuid);
         CREATE INDEX IF NOT EXISTS agy_versions_by_program ON agy_versions(program,host_uuid);
         CREATE INDEX IF NOT EXISTS agy_versions_by_socket ON agy_versions(socket,host_uuid);
@@ -661,6 +670,7 @@ class Store:
         INSERT OR IGNORE INTO agy_meta VALUES ('version','0');
         INSERT OR IGNORE INTO agy_meta VALUES ('derived_version','0');
         ''')
+        self.agy_records_version_schema()
         self.seed_agy_versions()
         self.mark_underived_agy()
         indexing = None if indexed else round(time.monotonic() - started, 3)
@@ -1196,11 +1206,35 @@ class Store:
                 "SELECT host_uuid, body FROM agy_records WHERE kind='execution' AND record_key='' ORDER BY host_uuid"):
             record = json.loads(text)
             version += 1
-            self.db.execute('INSERT INTO agy_versions VALUES (?,?,?,?,?,?)',
+            self.db.execute('INSERT INTO agy_versions(host_uuid,version,updated_at,program,socket,parent) '
+                            'VALUES (?,?,?,?,?,?)',
                             (sid, version, None, record.get('program'), socket_core(record.get('socket')),
                              record.get('parent')))
         self.db.execute("UPDATE agy_meta SET value=? WHERE key='version'", (str(version),))
         self.db.execute("INSERT INTO agy_meta VALUES ('seeded','1')")
+
+    def agy_records_version_schema(self):
+        """``agy_versions.records_version`` and the three triggers that move it ([ap:NQ6Z23] §5.4): every insert,
+        update or delete of an execution's ``agy_records`` advances it, whatever code path wrote, and nothing else
+        does (a card publication writes no record). The observer's frame guard reads it (§5.6). Additive: an older
+        store gains the column with 0; an older writer's statements fire the triggers too."""
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(agy_versions)')}
+        if 'records_version' not in columns:
+            self.db.execute('ALTER TABLE agy_versions ADD COLUMN records_version INTEGER NOT NULL DEFAULT 0')
+        self.db.executescript('''
+        CREATE TRIGGER IF NOT EXISTS agy_records_version_insert AFTER INSERT ON agy_records BEGIN
+          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=NEW.host_uuid; END;
+        CREATE TRIGGER IF NOT EXISTS agy_records_version_update AFTER UPDATE ON agy_records BEGIN
+          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid IN (NEW.host_uuid, OLD.host_uuid);
+        END;
+        CREATE TRIGGER IF NOT EXISTS agy_records_version_delete AFTER DELETE ON agy_records BEGIN
+          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=OLD.host_uuid; END;
+        ''')
+
+    def agy_records_version(self, host_uuid):
+        """An execution's records_version (None for an execution with no versions row)."""
+        row = self.db.execute('SELECT records_version FROM agy_versions WHERE host_uuid=?', (host_uuid,)).fetchone()
+        return None if row is None else row[0]
 
     def agy_version(self):
         """The Antigravity store's complete-through head, independent of native event cursors."""
@@ -1221,16 +1255,30 @@ class Store:
     #   id=opc@Store.agy_put,
     #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically, marks the execution's card for publication (agy_backfill.card = 0, persistent) and derived_version in the same transaction, then wakes the card publisher; it never publishes. Execution writes also update indexed launch facts and last-write time. Uses an ordinary non-deferred Store.batch and its durability hook, without Claude session writes or Catalog hooks.,
+    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically, marks the execution's card for publication (agy_backfill.card = 0, persistent) and derived_version in the same transaction, then wakes the card publisher; it never publishes. records_version is moved by the triggers on agy_records, not here. agy_put_encoded writes the observer's already-encoded puts through the same write. Execution writes also update indexed launch facts and last-write time. Uses an ordinary non-deferred Store.batch and its durability hook, without Claude session writes or Catalog hooks.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
         """One transaction for the record, version, selectors and the card mark; events are not the change cursor. An
         unchanged body (the same JSON text as the stored one, compared verbatim) writes nothing ([ap:NQ6Z23] N6). A
         commit only marks; no commit publishes a card (§5.7)."""
-        if kind not in ('execution', 'receipt', 'control', 'hook', 'call', 'result',
-                        'batch', 'source', 'native'):
+        if kind not in AGY_KINDS:
             raise ValueError('unsupported Antigravity record kind')
-        text = json.dumps(body, ensure_ascii=False)
+        key = str(key)
+        self._agy_write(kind, host_uuid, key, json.dumps(body, ensure_ascii=False),
+                        agy_execution_facts(body) if kind == 'execution' and key == '' else None)
+
+    def agy_put_encoded(self, puts):
+        """One observer frame's puts, already encoded by its worker, in one transaction ([ap:NQ6Z23] §5.6 step 3):
+        ``puts`` is ``[(kind, host_uuid, key, text, facts)]``, ``facts`` the execution record's indexed launch facts
+        (``agy_execution_facts``) or None. Nothing here decodes or encodes a body; each put is the same
+        write-on-change as ``agy_put``, and marks the card as any write does."""
+        with self.batch():
+            for kind, host_uuid, key, text, facts in puts:
+                if kind not in AGY_KINDS:
+                    raise ValueError('unsupported Antigravity record kind')
+                self._agy_write(kind, host_uuid, str(key), text, facts)
+
+    def _agy_write(self, kind, host_uuid, key, text, facts):
         if agy_reads.record_text(self.db, kind, host_uuid, key) == text:
             return
         with self.batch():
@@ -1238,18 +1286,55 @@ class Store:
             version = self.agy_version()
             self.db.execute('INSERT INTO agy_versions(host_uuid,version) VALUES (?,?) '
                             'ON CONFLICT(host_uuid) DO UPDATE SET version=excluded.version', (host_uuid, version))
-            if kind == 'execution' and str(key) == '':
-                from .catalog.rules import socket_core
+            if facts is not None:
+                program, socket, parent = facts
                 self.db.execute('UPDATE agy_versions SET updated_at=?, program=?, socket=?, parent=? WHERE host_uuid=?',
-                                (time.time(), body.get('program'), socket_core(body.get('socket')),
-                                 body.get('parent'), host_uuid))
-            self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',
-                            (kind, host_uuid, str(key), text))
+                                (time.time(), program, socket, parent, host_uuid))
+            self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)', (kind, host_uuid, key, text))
             self.db.execute('INSERT INTO agy_backfill(host_uuid, card, ordered) VALUES (?,0,0) '
                             'ON CONFLICT(host_uuid) DO UPDATE SET card=0', (host_uuid,))
             self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(version),))
         if self.agy_card_hook is not None:
             self.agy_card_hook(host_uuid)  # wake the publisher; it reads the committed mark
+
+    def agy_file_put(self, path, data, *, exclusive=False, deferred=None):
+        """The one seam for the files Delivery retains (its originals and manifests, [ap:NQ6Z23] §5.6). The file is
+        immutable: an existing one must hold exactly these bytes (else ``ValueError``) and is left alone. With
+        ``exclusive`` (the observer's apply, which reads no file) an existing file fails the create
+        (``FileExistsError``), and the job is void. ``deferred`` (the host's Syncer) defers the sync: under group sync
+        its ``private_dir`` and ``private_file`` hand the folder and the file to the next log round, which syncs them
+        before the log sync that covers the frame's commit; outside a run they sync at once, as today. Answers True
+        when it created the file."""
+        path = Path(path)
+        make_dir, make_file = ((deferred.private_dir, deferred.private_file) if deferred is not None
+                               else (private_dir, private_file))
+        make_dir(path.parent)
+        if not exclusive and path.exists():
+            if path.read_bytes() != data:
+                raise ValueError('immutable result artifact differs from its committed bytes')
+            return False
+        make_file(path, data)
+        return True
+
+    def agy_raw_append(self, path, offset, data):
+        """Append a Neon transcript capture's committed bytes at ``offset`` ([ap:NQ6Z23] §5.6, the capture append):
+        the file is cut to ``offset`` first, so a tail an uncommitted append left beyond the committed offset is
+        never kept, then ``data`` is written and synced, as today. The caller has compared the capture up to
+        ``offset``; this reads nothing. R5's group round defers the sync here."""
+        path = Path(path)
+        try:
+            fd, created = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), True
+        except FileExistsError:
+            fd, created = os.open(path, os.O_WRONLY), False
+        try:
+            os.ftruncate(fd, offset)
+            if data:
+                os.pwrite(fd, data, offset)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if created:
+            sync_directory(path.parent)
 
     def agy_get(self, kind, host_uuid, key=''):
         return agy_reads.get(self.db, kind, host_uuid, key)

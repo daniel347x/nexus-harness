@@ -259,3 +259,64 @@ def test_stored_state_equals_the_pin_after_every_boundary(tmp_path):
         assert gone['owner'] == 'gone'
     finally:
         fx.store.db.close()
+
+
+# The delayed-last-evidence cases (R2-observer): evidence completes after the last boundary, with no boundary
+# following; one owner-side observer job (the real worker process, the 10 s quiet bound overridden to 0) completes it,
+# and the stored state then equals the pin's observing state on a twin.
+
+def observe_once(fx):
+    from test_agy_observer_bound import settle
+
+    async def run():
+        fx.runtime.OBSERVER_QUIET_S = 0
+        try:
+            return await settle(fx)
+        finally:
+            await fx.runtime.stop()
+    outcomes = asyncio.run(run())
+    assert 'applied' in outcomes, outcomes
+    return outcomes
+
+
+def test_delayed_last_line_is_completed_by_the_observer(tmp_path):
+    fx = Fixture(tmp_path)
+    try:
+        fx.hook('PreInvocation', initialNumSteps=1, invocationNum=1)
+        complete = model_row(1)
+        rows = fx.rows + [complete]
+        raw = b''.join((json.dumps(row, ensure_ascii=False) + '\n').encode() for row in rows)
+        path = fx.payload['transcriptPath']
+        with open(path, 'wb') as out:
+            out.write(raw[:-20])  # the last record is incomplete when the Stop hook reads it
+        fx.hook('Stop', fullyIdle=True, terminationReason='NO_TOOL_CALL', error='')
+        source = fx.store.agy_get('source', fx.native.sid, 1)
+        assert source['pending'] and source['last_step'] == 0
+        with open(path, 'wb') as out:
+            out.write(raw)  # the rest is written afterwards; no boundary follows
+        observe_once(fx)
+        stored = fx.assert_equivalent('a last line completed after the last Stop')
+        assert stored['context']['ok'] and stored['context']['occupancy'] == 120
+    finally:
+        fx.store.db.close()
+
+
+def test_delayed_background_task_completion_is_completed_by_the_observer(tmp_path):
+    from test_agy_context import background_rows
+    fx = Fixture(tmp_path)
+    try:
+        rows = background_rows()
+        native = '00000000-0000-4000-8000-000000000001'
+        fx.native.record['native_session_id'] = native
+        fx.native.save()
+        fx.payload = source_at(tmp_path, fx.native.record, rows[:20])  # the async start is sealed, still running
+        fx.native.last_hook_reference = None
+        fx.hook('Stop', fullyIdle=False, terminationReason='NO_TOOL_CALL', error='')
+        tasks = fx.native.record['tasks']['items']
+        assert any(item['state'] == 'running' for item in tasks), tasks
+        source_at(tmp_path, fx.native.record, rows)  # the task completes after the last Stop; no boundary follows
+        observe_once(fx)
+        stored = fx.assert_equivalent('a background task completed after the last Stop')
+        assert not any(item['state'] == 'running' for item in stored['work']['tasks']['items'])
+    finally:
+        fx.store.db.close()

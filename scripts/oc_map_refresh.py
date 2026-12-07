@@ -1,10 +1,20 @@
 #!/usr/bin/env python3
-"""oc_map_refresh.py — ONE blocking Cartographer map refresh at a unit boundary ([ap:GIAWVR] · contract [ap:DOCIEN]).
+"""Refresh a map from its successful mark through main (P4 [ap:4DPUFC] rev 2.6, C11.1).
 
     oc.sh map_refresh "<FOLDER-or-FILE node uuid | [ap:X]>" --mode folder|file
         [--repo-path PATH] [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
 
-What it does, and refuses to do:
+Repository-root FOLDER calls plan the range from refreshed_through to main at launch.
+Up to three changed mapped files use sequential FILE jobs and one trailing grace.
+A first call, a structural change, a missing FILE node or a larger range uses one
+FOLDER job. A later file's cooldown switches the remaining work to one FOLDER job.
+Cooldown refusals wait retry_after and re-read the mark before planning again.
+The root's atomic status JSON lives in the XDG state directory under
+opencode-companion/map-refresh/<root uuid>.json; only success advances its mark.
+Explicit FILE and subfolder calls retain their targeted behavior and do not
+claim that the whole repository was refreshed.
+
+The existing launch, probe and observation rules still apply to every job:
   0. Reads the target node. The repository's root FOLDER node says `Root: <repo path>` (or --repo-path); a subfolder
      says `Path: <its name>`, and its disk folder is the root plus each ancestor's `Path:` segment.
   1. FOLDER mode (default): rewrites the PROBE FILE inside the TARGET folder (the repo root only when the target is the
@@ -18,7 +28,7 @@ What it does, and refuses to do:
      --no-probe disables this and falls back to --expect-symbol / the blind grace. FILE mode never probes.
   2. One logical beacon(verb='map.refresh', {node_handle, mode}) launch. Prints and keeps its invocation key and job_id. A refusal
      (cooldown_active with retry_after · overlap_conflict · coherence_barrier_active · map_target_invalid ·
-      governance_cleanup_required · anything else) exits non-zero with the daemon's own message. Transport recovery asks
+      governance_cleanup_required · anything else) exits non-zero, except the cooldown wait above. Transport recovery asks
       for that same receipt; typed not-sent retries are safe. An unknown launch never refires. NEVER `force`.
   3. Polls system(verb='job.status', {job_id, view: 'summary'}) every --poll seconds until terminal
      (one logged fallback to the old default if an older daemon rejects `view`):
@@ -26,7 +36,7 @@ What it does, and refuses to do:
   4. Waits for the trailing cache refresh: polls beacon(verb='resolve', {source_handle: <sentinel>}) every 30 s until
      match_count >= 1 (bounded by --timeout; on the cap exit 0 with a WARNING that the completed refresh's cache is pending).
      With no sentinel available (FILE mode without --expect-symbol, or --no-probe without one): 45 s blind grace + WARNING.
-  5. Exit 0 with ONE summary line: job_id · status · elapsed · files_refreshed · sentinel resolved yes/no/blind —
+  5. Exit 0 with ONE summary line: job ids · status · elapsed · files_refreshed · sentinel resolved yes/no/blind —
      the line the Conductor pastes into ConductorState.
    6. --timeout bounds added observer recovery, not in-flight calls or the one launch's same-key recovery.
       On expiry, retain the job_id and "still running detached — poll system.job.status, do not re-fire".
@@ -34,16 +44,21 @@ What it does, and refuses to do:
       Unknown launch, readiness and transport observations remain non-zero. The refresh itself is unchanged.
 
 Runs on Windows (repo root as cwd) or from WSL via scripts/oc_map_refresh.sh, which sets the daemon plumbing.
-Reuses oc_common.py (the boom's Workflowy client). Observation plus exactly one launch and one probe rewrite.
+Reuses oc_common.py (the boom's Workflowy client) and oc_archive's nodes-cache reader.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import defaultdict
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+from html import unescape
 import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -63,6 +78,172 @@ ROOT_RE = re.compile(r"^\s*Root:\s*(.+?)\s*$", re.M)
 PATH_RE = re.compile(r"^\s*Path:\s*(.+?)\s*$", re.M)
 UUID_RE = re.compile(r"`([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`")
 PROBE_NAME = "zz_oc_map_refresh_probe.py"  # one persistent probe per refreshed folder: rewritten every run, never deleted
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def _contains(repo: Path, through: str | None, commit: str) -> bool:
+    if not through:
+        return False
+    return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, through],
+                          capture_output=True).returncode == 0
+
+
+def _cache_records() -> list[dict]:
+    """Use the same manifest, epoch check and snapshot parse as oc_wfsize; no daemon call."""
+    import oc_archive
+    cache = oc_archive.measure_cache(oc_archive.runtime_path(), include_nodes=True)
+    if "node_records" not in cache:
+        raise ValueError(f"Nodes cache {cache['status']}: {cache.get('detail')}")
+    return cache["node_records"]
+
+
+def _root_uuid(nodes: list[dict], handle: str) -> str:
+    matches = [row["id"] for row in nodes if row["id"].startswith(handle)
+               or unescape(re.sub(r"<[^>]*>", "", row.get("name", ""))).startswith(handle + " ")]
+    if len(matches) == 1:
+        return matches[0]
+    if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", handle):
+        return handle
+    raise ValueError(f"Cannot identify map root {handle!r} in the nodes snapshot")
+
+
+def _node_note(row: dict) -> str:
+    note = row.get("note", row.get("no", "")) or ""
+    note = re.sub(r"<(?:br\s*/?|/(?:p|div|li))>", "\n", note, flags=re.I)
+    return unescape(re.sub(r"<[^>]*>", "", note))
+
+
+def _mark_path(root: str) -> Path:
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return state / "opencode-companion" / "map-refresh" / (root + ".json")
+
+
+def _read_mark(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def _write_mark(path: Path, repo: Path, through: str | None, mode: str, *, error: str | None = None) -> None:
+    """Publish one status record atomically; a failure never advances the successful mark."""
+    current = _read_mark(path)
+    previous = current.get("refreshed_through")
+    if error is not None or (through and _contains(repo, previous, through)):
+        through = previous
+    record = {"at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+              "ok": error is None, "refreshed_through": through, "mode": mode, "error": error}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        temporary.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _excluded(path: str, patterns: list[str]) -> bool:
+    """Match .nexusignore paths and component globs, including excluded parent folders."""
+    parts = path.split("/")
+    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    for pattern in patterns:
+        pattern = pattern.strip("/")
+        candidates = prefixes if "/" in pattern else parts
+        if any(fnmatchcase(candidate, pattern) for candidate in candidates):
+            return True
+    return False
+
+
+# @beacon[
+#   id=oc-map-refresh@plan_range,
+#   kind=ast,
+#   comment=Plan the successful mark to pinned main from the daemon's disk snapshot. Join every Path segment under the root; up to three modified FILE nodes use file jobs, while structural changes or missing nodes use one folder job.,
+# ]
+def plan_range(repo: Path, root: str, refreshed_through: str | None, *, through: str = "main",
+               nodes: list[dict] | None = None) -> dict:
+    """Plan C11.1 without a daemon request, a probe write or a mark write."""
+    repo = Path(repo)
+    through = _git(repo, "rev-parse", through + "^{commit}")
+    result = {"from": refreshed_through, "through": through, "mode": "folder",
+              "targets": [{"node_handle": root, "mode": "folder"}], "reason": "First call without a mark"}
+    if not refreshed_through:
+        return result
+    if _contains(repo, refreshed_through, through):
+        return {**result, "mode": "none", "targets": [], "reason": "Already covered"}
+    try:
+        changes = _git(repo, "diff", "--name-status", "-z", "--find-renames",
+                       refreshed_through, through, "--").split("\0")
+    except subprocess.CalledProcessError:
+        return {**result, "reason": "The marked commit is no longer available"}
+    try:
+        ignored = _git(repo, "show", through + ":.nexusignore").splitlines()
+    except subprocess.CalledProcessError:
+        ignored = []
+    patterns = [line.strip() for line in ignored if line.strip() and not line.lstrip().startswith("#")]
+    changed, i = [], 0
+    while i < len(changes) and changes[i]:
+        kind, path = changes[i], changes[i + 1]
+        i += 2
+        paths = [path]
+        if kind.startswith(("R", "C")):
+            paths.append(changes[i])
+            i += 1
+        if ".nexusignore" in paths:
+            return {**result, "reason": "The mapping rules in .nexusignore changed"}
+        mapped = [path for path in paths if not _excluded(path, patterns)]
+        if not mapped:
+            continue
+        if kind != "M":
+            return {**result, "reason": f"Structural change: {kind} {' → '.join(mapped)}"}
+        changed.append(path)
+    if not changed:
+        return {**result, "mode": "none", "targets": [], "reason": "No mapped files changed"}
+    if len(changed) > 3:
+        return {**result, "reason": f"{len(changed)} changed mapped files"}
+    children = defaultdict(list)
+    for row in nodes if nodes is not None else _cache_records():
+        children[row.get("parent_id")].append(row)
+    indexed, stack, seen = {}, [(root, "")], set()
+    while stack:
+        parent, prefix = stack.pop()
+        if parent in seen:
+            continue
+        seen.add(parent)
+        for row in children[parent]:
+            segment = PATH_RE.search(_node_note(row))
+            if not segment:
+                continue
+            path = "/".join(part for part in (prefix, segment[1].replace("\\", "/").strip("/")) if part)
+            indexed[path] = row["id"]
+            stack.append((row["id"], path))
+    targets = []
+    for path in sorted(changed):
+        try:
+            is_file = _git(repo, "cat-file", "-t", through + ":" + path) == "blob"
+        except subprocess.CalledProcessError:
+            is_file = False
+        if path not in indexed or not is_file:
+            return {**result, "reason": f"No FILE node for {path}"}
+        targets.append({"node_handle": indexed[path], "mode": "file", "path": path})
+    return {**result, "mode": "file", "targets": targets, "reason": f"{len(targets)} modified mapped files"}
+
+
+def _restore_probe(probe_restore: tuple[Path, bytes | None] | None) -> None:
+    if probe_restore is None:
+        return
+    path, before = probe_restore
+    try:
+        if before is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(before)
+        print(f"probe put back as it was: {path.name} (no job was launched)")
+    except OSError as error:
+        print(f"WARNING: could not put the probe {path} back: {error} — the next refresh rewrites it anyway", file=sys.stderr)
 
 
 def _j(txt: str) -> dict:
@@ -245,28 +426,60 @@ def _exclude_probe_from_git(probe_dir: Path) -> str:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One keyed launch and unchanged observer budget polling probe and sentinel rules; internal timeouts retain exit 5. A typed confirmed-active expiry can end cleanly only at the proven Manager CLI boundary; unknown launch readiness and transport observations stay loud. Never refire.,
+#   comment=Refresh a repository from its successful mark through main with sequential file jobs or one folder job. Cooldown waits re-read the mark; only complete success advances it. Preserve keyed launch recovery and probe readiness, with exit 5 for internal observer expiry and no refire after an unknown launch.,
 # ]
 async def main(a: argparse.Namespace) -> int:
-    """Launch/recover once without an execution cap; bound only subsequent observer recovery."""
+    """Own the range, sequential governed jobs and one trailing readiness observation."""
     t0 = time.monotonic()
     budget = ObservationBudget(t0 + a.timeout, clock=time.monotonic)
     job_id, invocation_id, status, files = None, None, "", None
     launch_sent = False
     active_observed, observing_status = False, False
-    probe_restore: tuple[Path, bytes | None] | None = None  # (probe, its bytes before this run) until a job is launched
+    probe_restore: tuple[Path, bytes | None] | None = None
     sentinel_symbol: str | None = a.expect_symbol
     sentinel = "no" if sentinel_symbol else "blind"
+    mark_path, repo_root, plan, nodes = None, None, None, None
+    error_text, refreshed = None, False
+    jobs, completed_files, folder_refreshes = [], 0, 0
+    actual_mode = a.mode
     # Keep the context around initialization and all observations, but explicitly
     # suspend it around the semantic launch and its same-key answer recovery.
     scope = observer_recovery_budget(budget)
     scope.__enter__()
     try:
+        # Root planning is disk-only. In particular, an empty range opens no MCP connection.
+        cached_note = None
+        if a.mode == "folder":
+            try:
+                nodes = _cache_records()
+                root_uuid = _root_uuid(nodes, a.node)
+                row = next((row for row in nodes if row["id"] == root_uuid), None)
+                if row and ROOT_RE.search(_node_note(row)):
+                    cached_note = _node_note(row)
+            except (OSError, ValueError):
+                nodes = None  # Explicit subfolder calls still use their existing target lookup.
+            if cached_note is not None:
+                repo_root = _host_path(a.repo_path or ROOT_RE.search(cached_note)[1])
+                mark_path = _mark_path(root_uuid)
+                marked = _read_mark(mark_path).get("refreshed_through")
+                plan = plan_range(repo_root, root_uuid, marked, nodes=nodes)
+                actual_mode = plan["mode"]
+                print(f"range {marked or '(no mark)'}..{plan['through']} · mode {plan['mode']} · {plan['reason']}")
+                if not plan["targets"]:
+                    if a.dry_run:
+                        print("DRY RUN — no mapped files need a refresh. Nothing launched, nothing written.")
+                    else:
+                        _write_mark(mark_path, repo_root, plan["through"], actual_mode)
+                        refreshed = True
+                        print(f"(no job) · already covered · {_elapsed(t0)} · files_refreshed=0 "
+                              f"· sentinel resolved not needed · mode=none · folder_refreshes=0 "
+                              f"· refreshed_through={plan['through']}")
+                    return 0
         async with Workflowy() as wf:
-            # -- 0 · read the target: proves the handle, and yields the repo root for a FOLDER
+            # -- 0 · retain the old target check and target-folder lookup
             try:
                 budget.check()
-                note_txt = await wf.read_note_text(a.node)
+                note_txt = cached_note if cached_note is not None else await wf.read_note_text(a.node)
             except ObservationBudgetExpired:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -281,111 +494,163 @@ async def main(a: argparse.Namespace) -> int:
             print(f"target {a.node} · mode {a.mode} · root {repo_root if repo_root else '(none read)'}"
                   + (f" · folder {probe_dir}" if probe_dir and probe_dir != repo_root else ""))
 
-            # -- 1 · the probe (FOLDER mode only)
-            use_probe = a.mode == "folder" and not a.no_probe
-            if use_probe:
-                if probe_dir is None or not probe_dir.is_dir():
-                    print(f"cannot place the probe: target folder {probe_dir!r} is not a directory on this host — pass --repo-path, "
-                          f"or --no-probe with --expect-symbol", file=sys.stderr)
-                    return EXIT_USAGE
-                tag = secrets.token_hex(4)
-                sentinel_symbol = f"oc_map_refresh_probe_{tag}"
-                probe_path = probe_dir / PROBE_NAME
-                if not a.dry_run:
+            targets = [{"node_handle": a.node, "mode": a.mode}]
+            if plan is None and a.mode == "folder" and ROOT_RE.search(note_txt or ""):
+                nodes = _cache_records()
+                root_uuid = _root_uuid(nodes, a.node)
+                mark_path = _mark_path(root_uuid)
+                marked = _read_mark(mark_path).get("refreshed_through")
+                plan = plan_range(repo_root, root_uuid, marked, nodes=nodes)
+                print(f"range {marked or '(no mark)'}..{plan['through']} · mode {plan['mode']} · {plan['reason']}")
+            if plan:
+                targets, actual_mode = plan["targets"], plan["mode"]
+            if a.dry_run:
+                for target in targets:
+                    print(f"DRY RUN — would call beacon.map.refresh(node_handle={target['node_handle']!r}, mode={target['mode']!r})")
+                print(f"DRY RUN — poll system.job.status every {a.poll} s to terminal, then one trailing cache wait; "
+                      f"total cap {a.timeout} s. Nothing launched, nothing written.")
+                return 0
+            if not targets:
+                status, sentinel, files = "already covered", "not needed", 0
+                if plan:
+                    _write_mark(mark_path, repo_root, plan["through"], actual_mode)
+                refreshed = True
+
+            while targets:
+                target = targets[0]
+                mode, node = target["mode"], target["node_handle"]
+                actual_mode = mode
+                job_id, status, launch_sent, active_observed = None, "", False, False
+                sentinel_symbol = a.expect_symbol
+                # -- 1 · write a probe only when the actual job is a folder refresh
+                if mode == "folder" and not a.no_probe:
+                    if probe_dir is None or not probe_dir.is_dir():
+                        error_text = f"Cannot place the probe in {probe_dir!r}"
+                        print(f"{error_text} — pass --repo-path, or --no-probe with --expect-symbol", file=sys.stderr)
+                        return EXIT_USAGE
+                    sentinel_symbol = f"oc_map_refresh_probe_{secrets.token_hex(4)}"
+                    probe_path = probe_dir / PROBE_NAME
                     probe_restore = (probe_path, probe_path.read_bytes() if probe_path.is_file() else None)
                     probe_path.write_text(_probe_text(sentinel_symbol), encoding="utf-8")
                     excluded = _exclude_probe_from_git(probe_dir)
                     if excluded:
                         print(excluded)
-                print(f"probe {'would be ' if a.dry_run else ''}written: {probe_path.name} · sentinel {sentinel_symbol}")
-            elif a.mode == "file" and a.expect_symbol:
-                print(f"sentinel (caller-supplied): {a.expect_symbol}")
-            else:
-                print("no sentinel available — the trailing cache refresh will be a blind 45 s grace")
+                    print(f"probe written: {probe_path.name} · sentinel {sentinel_symbol}")
+                elif a.expect_symbol:
+                    print(f"sentinel (caller-supplied): {a.expect_symbol}")
 
-            if a.dry_run:
-                print(f"DRY RUN — would call beacon.map.refresh(node_handle={a.node!r}, mode={a.mode!r}) once, poll system.job.status "
-                      f"every {a.poll}s to terminal, then "
-                      + (f"poll beacon.resolve({sentinel_symbol!r}) every {SENTINEL_POLL_S}s" if sentinel_symbol
-                         else f"wait {BLIND_GRACE_S}s blind") + f"; total cap {a.timeout}s. Nothing launched, nothing written.")
-                return 0
-
-            # -- 2 · launch ONCE
-            budget.check()  # an expired readiness observation must not start work
-            launched_at = time.time()
-            invocation_id = mint_invocation_id()
-            print(f"launch invocation {invocation_id}", flush=True)
-            try:
-                launch_sent = True
-                with observer_recovery_budget(None):
-                    launch_txt = await wf.call("beacon", "map.refresh", {"node_handle": a.node, "mode": a.mode},
-                                               invocation_id=invocation_id)
-            except OutcomeUnknown as error:
-                probe_restore = None  # it may be in use by an accepted job
-                print(f"OUTCOME UNKNOWN — invocation {invocation_id}: {error}. Check system.job.status; do NOT re-fire.",
-                      file=sys.stderr)
-                return EXIT_FAILED
-            launch = _j(launch_txt)
-            error = launch.get("error") or {}
-            if isinstance(error, dict) and error.get("outcome") == "unknown":
-                probe_restore = None
-                print(f"OUTCOME UNKNOWN — invocation {invocation_id}: {launch_txt}. Check system.job.status; do NOT re-fire.",
-                      file=sys.stderr)
-                return EXIT_FAILED
-            job_id = _find_job_id(launch) if launch.get("success") is not False else None
-            if not job_id:
-                # the reply may be a shape we do not parse: the job list is the authority, not our parser
+                # -- 2 · one keyed launch per target; only a definite cooldown may be retried
                 budget.check()
-                job_id = await _adopt_running_job(wf, a.node.split("-")[0].strip("[]"), launched_at)
-                if job_id:
-                    print(f"launch reply not parsed as a job record; ADOPTED the active job {job_id} on this root (reply head: "
-                          f"{(launch_txt or '')[:160]!r})")
-            if not job_id:
-                budget.check()
-                print(f"REFUSED — {_err_text(launch)}", file=sys.stderr)
-                print(f"  raw reply: {(launch_txt or '')[:400]!r}", file=sys.stderr)
-                print("Not retrying. cooldown_active → wait retry_after, then launch once by hand · overlap_conflict → another job "
-                      "holds the region, wait for it (system.job.status kind=CARTO_REFRESH) · coherence_barrier_active → a human's call.",
-                      file=sys.stderr)
-                return EXIT_REFUSED
-            probe_restore = None  # a job is reconciling the new sentinel: the probe stays as written, whatever follows
-            active_observed = launch.get("status") in ("running", "queued", "pending")
-            print(f"launched {job_id} · invocation {invocation_id} · status {launch.get('status', '?')}", flush=True)
-
-            # -- 3 · poll to terminal
-            status, rec = "", {}
-            summary_view = True
-            while True:
-                await budget.sleep(a.poll, sleep=asyncio.sleep)
-                params = {"job_id": job_id, **({"view": "summary"} if summary_view else {})}
-                observing_status = True
-                rec = _j(await wf.call("system", "job.status", params))
-                if summary_view and "view" in forbidden_parameters(rec):
-                    print("Older daemon rejects view; polling its default job status for the rest of this run.")
-                    summary_view = False
+                launched_at = time.time()
+                invocation_id = mint_invocation_id()
+                print(f"launch invocation {invocation_id}", flush=True)
+                try:
+                    launch_sent = True
+                    with observer_recovery_budget(None):
+                        launch_txt = await wf.call("beacon", "map.refresh", {"node_handle": node, "mode": mode},
+                                                   invocation_id=invocation_id)
+                except OutcomeUnknown as error:
+                    probe_restore = None
+                    error_text = f"Unknown launch {invocation_id}: {error}"
+                    print(f"OUTCOME UNKNOWN — invocation {invocation_id}: {error}. Check system.job.status; do NOT re-fire.",
+                          file=sys.stderr)
+                    return EXIT_FAILED
+                launch = _j(launch_txt)
+                error = launch.get("error") or {}
+                if isinstance(error, dict) and error.get("outcome") == "unknown":
+                    probe_restore = None
+                    error_text = f"Unknown launch {invocation_id}: {launch_txt}"
+                    print(f"OUTCOME UNKNOWN — invocation {invocation_id}: {launch_txt}. Check system.job.status; do NOT re-fire.",
+                          file=sys.stderr)
+                    return EXIT_FAILED
+                job_id = _find_job_id(launch) if launch.get("success") is not False else None
+                if not job_id and launch.get("success") is not False:
+                    # The active-job list is authority for an unparsed successful reply, not for another caller's refusal.
                     budget.check()
-                    rec = _j(await wf.call("system", "job.status", {"job_id": job_id}))
-                observing_status = False
-                status = str(rec.get("status") or "").lower()
-                active_observed = status in ("running", "queued", "pending")
-                prog = rec.get("progress") or {}
-                done, total, phase = prog.get("completed_files"), prog.get("total_files"), prog.get("current_phase") or ""
-                print(f"  {_elapsed(t0):>7} · {status or '?'}" + (f" · {done}/{total} files" if total else "") + (f" · {phase}" if phase else ""))
-                if status in TERMINAL_OK or status in TERMINAL_BAD:
-                    break
-            summary = rec.get("result_summary") or {}
-            files = summary.get("files_refreshed")
-            warnings = rec.get("warnings") or []
-            if status in TERMINAL_BAD:
-                print(f"FAILED — {job_id} ended {status}: {_err_text(rec)}", file=sys.stderr)
-                for w in warnings[:10]:
-                    print(f"  warning: {w}", file=sys.stderr)
-                return EXIT_FAILED
-            for w in warnings[:10]:
-                print(f"  warning: {w}")
+                    job_id = await _adopt_running_job(wf, node.split("-")[0].strip("[]"), launched_at)
+                    if job_id:
+                        print(f"launch reply not parsed as a job record; ADOPTED the active job {job_id} on this root (reply head: "
+                              f"{(launch_txt or '')[:160]!r})")
+                if not job_id:
+                    launch_sent = False  # a definite refusal, not an unknown write
+                    _restore_probe(probe_restore)
+                    probe_restore = None
+                    retry_after = error.get("retry_after") if isinstance(error, dict) else None
+                    if retry_after is None and isinstance(error, dict) and isinstance(error.get("detail"), dict):
+                        retry_after = error["detail"].get("retry_after")
+                    if plan and isinstance(error, dict) and error.get("code") == "cooldown_active" and retry_after is not None:
+                        print(f"REFUSED — {_err_text(launch)}; waiting {retry_after} s before re-reading the mark.", flush=True)
+                        await budget.sleep(float(retry_after), sleep=asyncio.sleep)
+                        if plan:
+                            marked = _read_mark(mark_path).get("refreshed_through")
+                            plan = plan_range(repo_root, root_uuid, marked, through=plan["through"], nodes=nodes)
+                            if jobs and plan["targets"]:
+                                plan = {**plan, "mode": "folder", "targets": [{"node_handle": root_uuid, "mode": "folder"}],
+                                        "reason": "Cooldown on a later file"}
+                            targets, actual_mode = plan["targets"], plan["mode"]
+                            print(f"range {marked or '(no mark)'}..{plan['through']} · mode {actual_mode} · {plan['reason']}")
+                            if not targets:
+                                status, sentinel, files, refreshed = "already covered", "not needed", completed_files, True
+                                _write_mark(mark_path, repo_root, plan["through"], actual_mode)
+                        continue
+                    error_text = _err_text(launch)
+                    print(f"REFUSED — {error_text}", file=sys.stderr)
+                    print(f"  raw reply: {(launch_txt or '')[:400]!r}", file=sys.stderr)
+                    print("Not retrying. cooldown_active → wait retry_after, then launch once by hand. "
+                          "overlap_conflict → another job holds the region; wait for it "
+                          "(system.job.status kind=CARTO_REFRESH). coherence_barrier_active → a human's call.", file=sys.stderr)
+                    return EXIT_REFUSED
+                probe_restore = None
+                jobs.append(job_id)
+                folder_refreshes += int(mode == "folder")
+                active_observed = launch.get("status") in ("running", "queued", "pending")
+                print(f"launched {job_id} · invocation {invocation_id} · status {launch.get('status', '?')}", flush=True)
 
-            # -- 4 · trailing cache refresh
-            if not sentinel_symbol:
+                # -- 3 · finish this governed job before launching another
+                rec, summary_view = {}, True
+                while True:
+                    await budget.sleep(a.poll, sleep=asyncio.sleep)
+                    params = {"job_id": job_id, **({"view": "summary"} if summary_view else {})}
+                    observing_status = True
+                    rec = _j(await wf.call("system", "job.status", params))
+                    if summary_view and "view" in forbidden_parameters(rec):
+                        print("Older daemon rejects view; polling its default job status for the rest of this run.")
+                        summary_view = False
+                        budget.check()
+                        rec = _j(await wf.call("system", "job.status", {"job_id": job_id}))
+                    observing_status = False
+                    status = str(rec.get("status") or "").lower()
+                    active_observed = status in ("running", "queued", "pending")
+                    prog = rec.get("progress") or {}
+                    done, total, phase = prog.get("completed_files"), prog.get("total_files"), prog.get("current_phase") or ""
+                    print(f"  {_elapsed(t0):>7} · {status or '?'}" + (f" · {done}/{total} files" if total else "")
+                          + (f" · {phase}" if phase else ""))
+                    if status in TERMINAL_OK or status in TERMINAL_BAD:
+                        break
+                summary = rec.get("result_summary") or {}
+                files = summary.get("files_refreshed")
+                warnings = rec.get("warnings") or []
+                if status in TERMINAL_BAD:
+                    error_text = f"{job_id} ended {status}: {_err_text(rec)}"
+                    print(f"FAILED — {error_text}", file=sys.stderr)
+                    for w in warnings[:10]:
+                        print(f"  warning: {w}", file=sys.stderr)
+                    return EXIT_FAILED
+                for w in warnings[:10]:
+                    print(f"  warning: {w}")
+                if files is not None:
+                    completed_files += files
+                targets.pop(0)
+                if not targets:
+                    refreshed = True
+                    if plan:
+                        _write_mark(mark_path, repo_root, plan["through"], actual_mode)
+                    files = completed_files if plan else files
+
+            # -- 4 · one trailing cache observation after the last file or the folder fallback
+            if status == "already covered":
+                pass
+            elif not sentinel_symbol:
                 await budget.sleep(BLIND_GRACE_S, sleep=asyncio.sleep)
                 print(f"WARNING: blind wait (no sentinel) — {BLIND_GRACE_S}s grace after terminal; the slice view may lag a few seconds")
                 sentinel = "blind"
@@ -401,11 +666,12 @@ async def main(a: argparse.Namespace) -> int:
                     await budget.sleep(SENTINEL_POLL_S, sleep=asyncio.sleep)
 
     except ObservationBudgetExpired:
-        if status in TERMINAL_OK:
+        if refreshed:
             print(f"WARNING: {'sentinel ' + repr(sentinel_symbol) if sentinel_symbol else 'blind cache grace'} did not "
                   f"finish within {a.timeout} s; the refresh completed and its cache observation is still pending. "
                   "Continue, and check the cache later.")
         elif job_id:
+            error_text = f"Observer timeout following job {job_id}; last status {status or '?'}"
             print(f"TIMEOUT after {_elapsed(t0)} — job {job_id} is still running detached (last status {status or '?'}). "
                   f"Poll system(verb='job.status', params={{'job_id': '{job_id}'}}); do NOT re-fire.", file=sys.stderr)
             if active_observed and not observing_status:
@@ -415,35 +681,40 @@ async def main(a: argparse.Namespace) -> int:
             return EXIT_TIMEOUT
         elif launch_sent:
             probe_restore = None
+            error_text = f"Unknown launch {invocation_id}: no job observed before the cap"
             print(f"OUTCOME UNKNOWN — invocation {invocation_id}: a launch was sent; its job was not observed before "
                   "the cap; poll system.job.status; do NOT re-fire.", file=sys.stderr)
             return EXIT_TIMEOUT
         else:
+            error_text = "Observer timeout before a refresh launch"
             print(f"TIMEOUT after {_elapsed(t0)} before launch — no launch occurred.", file=sys.stderr)
             return EXIT_TIMEOUT
+    except Exception as error:  # The same root status must expose transport and planning failures, too.
+        error_text = str(error)
+        print(f"FAILED — {error_text}", file=sys.stderr)
+        return EXIT_FAILED
     finally:
         scope.__exit__(None, None, None)
-        if probe_restore is not None:  # nothing was launched: leave the probe exactly as this run found it
-            path, before = probe_restore
+        _restore_probe(probe_restore)
+        if mark_path is not None and error_text is not None and not refreshed and not a.dry_run:
             try:
-                if before is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.write_bytes(before)
-                print(f"probe put back as it was: {path.name} (no job was launched)")
-            except OSError as e:
-                print(f"WARNING: could not put the probe {path} back: {e} — the next refresh rewrites it anyway", file=sys.stderr)
+                _write_mark(mark_path, repo_root, None, actual_mode, error=error_text)
+            except (OSError, ValueError) as error:
+                print(f"Could not record the refresh failure: {error}", file=sys.stderr)
 
     # -- 5 · the one line (also after a successful job's cache-observation expiry)
-    print(f"{job_id} · invocation {invocation_id} · {status} · {_elapsed(t0)} · files_refreshed={files if files is not None else '?'} · sentinel resolved {sentinel}"
-          + (f" ({sentinel_symbol})" if sentinel == "yes" else ""))
+    print(f"{','.join(jobs) if jobs else '(no job)'} · invocation {invocation_id} · {status} · {_elapsed(t0)} "
+          f"· files_refreshed={files if files is not None else '?'} · sentinel resolved {sentinel}"
+          + (f" ({sentinel_symbol})" if sentinel == "yes" else "")
+          + (f" · mode={actual_mode} · folder_refreshes={folder_refreshes} · refreshed_through={plan['through']}" if plan else ""))
     return 0
 
 
 def parse() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="one blocking Cartographer map refresh; never loops, never forces")
+    ap = argparse.ArgumentParser(description="refresh the map from its successful mark to main; never force or overlap jobs")
     ap.add_argument("node", help="the FOLDER (or FILE) node: UUID, unique prefix, or [ap:X]")
-    ap.add_argument("--mode", required=True, choices=["folder", "file"])
+    ap.add_argument("--mode", required=True, choices=["folder", "file"],
+                    help="root folder: plan mark to main; explicit file or subfolder: refresh that target only")
     ap.add_argument("--repo-path", help="repository root on this host; default: parsed from the FOLDER node's `Root:` line")
     ap.add_argument("--no-probe", action="store_true", help="folder mode: do not write the probe file; use --expect-symbol or a blind wait")
     ap.add_argument("--expect-symbol", help="file mode (or --no-probe): a symbol the unit ADDED, used as the sentinel")

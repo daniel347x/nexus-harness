@@ -11,8 +11,6 @@ import re
 import time
 from zoneinfo import ZoneInfo
 
-from .store import private_file
-
 
 def digest(raw):
     return hashlib.sha256(raw).hexdigest()
@@ -31,6 +29,14 @@ def content_texts(value):
 
 def positive_count(value, *, zero=True):
     return type(value) is int and value >= (0 if zero else 1)
+
+
+MORE_TO_OBSERVE = 'more to observe'  # a page bound stopped the observation; the rest is the next page
+
+
+def _continuity(source):
+    """A source's continuity facts: everything but its observation stamp and its reconciled flag."""
+    return {key: value for key, value in source.items() if key not in ('observed_at', 'reconciled')}
 
 
 class _TranscriptFailure(ValueError):
@@ -233,7 +239,8 @@ class Transcript:
 
     def unavailable(self, reason, source=None, *, continuity_lost=False,
                     committed_prefix_intact=False, committed_last_step=None):
-        current = dict(source or self.source(), ok=False, pending=False, prefix_ok=False, reason=reason)
+        stored = source or self.source()
+        current = dict(stored, ok=False, pending=False, prefix_ok=False, reason=reason)
         if continuity_lost:
             current['continuity_lost'] = True
         if committed_prefix_intact and type(committed_last_step) is int:
@@ -242,6 +249,8 @@ class Transcript:
         else:
             current.pop('committed_prefix_intact', None)
             current.pop('committed_last_step', None)
+        if _continuity(current) != _continuity(stored):
+            current['reconciled'] = False  # a changed continuity is unfinished until reconcile_owned completes
         self.store.agy_put('source', self.sid, current, self.generation)
         return current
 
@@ -312,11 +321,16 @@ class Transcript:
     #   id=opc-neon-host@Transcript.observe,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Read the full native transcript, verify identity and committed-prefix hashes, and retain contiguous settled bytes and normalized rows; pending or lost continuity stays explicit, and unchanged successful observations still save source and execution facts.,
+    #   comment=Read the full native transcript, verify identity and committed-prefix hashes, and retain contiguous settled bytes and normalized rows. A page bound (max_rows, max_bytes) for the observer cuts only after a row or a whole parallel batch and leaves 'more to observe' pending; reconciled false is written with new rows or a changed continuity; the capture is compared up to the committed offset, a later tail is cut, and the append goes through Store.agy_raw_append. Pending or lost continuity stays explicit.,
     # ]
-    def observe(self, payload, *, arrival=None):
-        """Commit the exact settled prefix; seal async starts without settling their work."""
+    def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
+        """Commit the exact settled prefix; seal async starts without settling their work.
+
+        ``max_rows`` and ``max_bytes`` bound one page for the observer ([ap:NQ6Z23] §5.6): a page always takes at least
+        one unit (an ordinary row or a whole parallel batch), never splits a batch, and what is left stays pending
+        with the reason ``more to observe``. A boundary passes neither and observes everything, as before."""
         source = self.source()
+        self.last_stat = None
         if source.get('continuity_lost'):
             return source  # No automatic new parse origin after a lost native trajectory.
         arrival = time.time() if arrival is None else arrival
@@ -340,6 +354,8 @@ class Transcript:
                 identity = [stat.st_dev, stat.st_ino]
                 raw = file.read()
                 after_stat = os.fstat(file.fileno())
+            # The observer's baseline for this transcript: what this observation read ([ap:NQ6Z23] §5.6, trigger).
+            self.last_stat = [after_stat.st_dev, after_stat.st_ino, len(raw), after_stat.st_mtime_ns]
             if source.get('path') not in (None, str(path)) or source.get('file_identity') not in (None, identity):
                 return self.unavailable('native transcript file was replaced', source, continuity_lost=True)
             offset = source.get('offset', 0)
@@ -400,6 +416,11 @@ class Transcript:
                 else:
                     self.record.pop('native_model_mismatch', None)
             return entry, current_epoch
+
+        def page_full(rows, unit_end):
+            """True when a page already holds a unit and this next unit would pass its bound."""
+            return bool(parsed) and (max_rows is not None and len(parsed) + rows > max_rows or
+                                     max_bytes is not None and unit_end - offset > max_bytes)
 
         try:
             lines = suffix.splitlines(keepends=True)
@@ -463,6 +484,9 @@ class Transcript:
                     if not batch_complete:
                         pending_reason = 'native parallel step pending before step ' + str(step)
                         break
+                    if page_full(len(batch), scan_pos):
+                        pending_reason = MORE_TO_OBSERVE  # the whole batch is the next page's first unit
+                        break
                     for row_cand, row_line, row_pos, row_end in sorted(batch, key=lambda item: item[0]['step_index']):
                         entry, epoch = build_entry(row_cand, row_line, row_pos, row_end, epoch)
                         parsed.append(entry)
@@ -470,6 +494,9 @@ class Transcript:
                     position = scan_pos
                     index = scan_idx
                     continue
+                if page_full(1, next_position):
+                    pending_reason = MORE_TO_OBSERVE
+                    break
                 status = row.get('status')
                 settlement = None
                 if status == 'RUNNING':
@@ -501,24 +528,30 @@ class Transcript:
         capture = Path(self.record['run_dir']) / f'transcript-{self.generation}.bin'
         try:
             if not capture.exists():
-                private_file(capture, raw[:end])
-            elif suffix:
-                with capture.open('r+b') as file:
-                    existing = file.read()
-                    if existing != raw[:offset]:
-                        return self.unavailable(
-                            'retained native transcript capture differs from its committed prefix',
-                            source, continuity_lost=True)
-                    file.write(suffix)
-                    file.flush()
-                    os.fsync(file.fileno())
+                self.store.agy_raw_append(capture, 0, raw[:end])
+            else:
+                # Compared up to the committed offset only: a tail beyond it is an uncommitted append, which the
+                # store's append cuts before it writes ([ap:NQ6Z23] §5.6, convergence).
+                with capture.open('rb') as file:
+                    captured = os.fstat(file.fileno()).st_size
+                    existing = file.read(offset)
+                if existing != raw[:offset]:
+                    return self.unavailable(
+                        'retained native transcript capture differs from its committed prefix',
+                        source, continuity_lost=True)
+                if suffix or captured > offset:
+                    self.store.agy_raw_append(capture, offset, suffix)
         except OSError as error:
             return self.unavailable('cannot retain native transcript: ' + type(error).__name__, source)
+        previous = dict(source)
         source.update(path=str(path), artifact_root=str(root), file_identity=identity,
                       offset=end, prefix_sha256=digest(raw[:end]), last_step=last_step,
                       observed_at=arrival, capture_path=str(capture), context_epoch=epoch,
                       ok=pending_reason is None, prefix_ok=True, pending=pending_reason is not None,
                       reason=pending_reason or 'continuous complete native prefix')
+        if parsed or _continuity(source) != _continuity(previous):
+            # New rows or a changed continuity are unfinished until reconcile_owned's last write sets it true.
+            source['reconciled'] = False
         with self.store.batch():
             for entry in parsed:
                 self.store.agy_put('native', self.sid, entry, entry['normalized']['cursor'])
