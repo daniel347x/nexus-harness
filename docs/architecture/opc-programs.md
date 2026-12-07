@@ -22,6 +22,7 @@ flowchart LR
         OC["ocList(): OpenCode rows, 15 s"]
         Cards["loadProgramCards: 10 s, held revision;<br/>full reads walk 100-core pages before adoption"]
         Progress["loadProgramProgress: 10 s, selected cores only"]
+        Favorites["opcMarks item-favorites: its own 10 s cadence with rev;<br/>full reads walk 200-entry pages before adoption"]
         Act["pollOpenCodeActivity: 2 s (running strip)"]
         Seal["loadSealScan: only when scan_as_of moves"]
         Hist["useSource(true): 📦 History pages, on switch"]
@@ -31,6 +32,7 @@ flowchart LR
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (8 s cache)<br/>/ .activity (1 s cache)"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
         Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins, seal ledger,<br/>evidence and Program Core pauses;<br/>rebuild changed cores, publish cards and seals together"]
+        MF["Handler._marks_route → ItemFavoritesKind.read<br/>ItemStars.page: own index cache and revision,<br/>at most 200 entries and their retained notes"]
         PS["Handler._program_seal_route<br/>seal queue + SealScan state"]
         HR["Handler._history_route → HistoryArchive<br/>(local SQLite, no host)"]
     end
@@ -39,6 +41,7 @@ flowchart LR
     Poll --> Cards --> PC
     Poll --> Progress --> PC
     Builder --> PC
+    Favorites --> MF
     Poll --> Act --> OR
     Seal --> PS
     Hist --> HR
@@ -55,7 +58,14 @@ Program cards use one immutable publication for every tab. A matching `rev` answ
 100 cores per page, including report, pause and seal metadata. The browser adopts the
 whole single-revision walk; a changed revision starts it again at the current first page.
 Only the builder joins local evidence, never a request thread.
-Implementation: `7e7e38ee` (P3 W2.4; [ap:CNEDRD]).
+Program cards implementation: `1d4dbaf5` (P3 W2.4; [ap:CNEDRD]).
+
+Item favourites keep `{schemaVersion,kind,revision,unchanged:true}` on a matching
+revision. A first or changed read walks `after` and `nextAfter` pages of at most 200
+keys, including retained notes. Each page uses `ItemStars`' own index cache and
+revision; the marks client adopts the complete same-revision walk under its existing
+read and write fences. A moved revision restarts at the current first page.
+Item favourites implementation: `f098a19a` (P3 W2.4; [ap:CNEDRD]).
 
 ## The App's links to the host: the list follower and the lookup lane
 

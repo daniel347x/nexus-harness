@@ -1559,7 +1559,13 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   characters, `saved`/`noted` stamped by the server when the trail or the note changes (see *View history* below).
   **Item favorites** (`item-favorites`, over the one `ItemStars` store the `/api/item-stars` alias uses) are a kind on
   the same client: capture, restore-only Star again, unstar and the item note. A list read pairs the entries with the
-  revision under both store locks; a malformed index is 502, not an empty list. **Item tags** (`item-tags`,
+  revision under both store locks. `GET /api/marks/item-favorites[?rev=R&after=K&limit=N]` keeps
+  `{schemaVersion:1,kind:"item-favorites",revision:R,unchanged:true}` for a matching revision, without parsing
+  or copying the index. First and changed full reads page at most 200 entry keys, with page-scoped
+  `retainedNotes` and `retainedNoted` and `nextAfter` (the last key, or `null`). A changed revision restarts
+  at the first current page; the client adopts only the complete single-revision document. Pages use
+  `ItemStars`' existing cache and revision, never a second document cache; POST replies stay whole.
+  A changed or uncached malformed index is 502, not an empty list. **Item tags** (`item-tags`,
   `marks.ItemTagsKind`: `app-marks/item-tags.json`, lock `item-tags.json.lock`) share one colour-tag vocabulary across
   chat items and saved views. Three key forms in that same single document: `tag:<id>` → `{name, color, created}` (the id
   opaque and permanent, `[a-z0-9]{4,24}`, so a rename or recolour is one entry; `name` at most 40 printable characters
@@ -1618,9 +1624,9 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   schema 1, `revision`, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `paused`, `forgettable`, `unjudged`, each with the page's favorites' local Purpose,
   Progress, Result, Reports, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
-  `card_cores` names every available local card (starred or not), so only those headings show 📇.
-  The same snapshot carries `reports:{CORE:[items]}` for all loaded local cards, including unstarred and History
-  programs; this reuses the builder's card read rather than fetching their cards separately. Each program's `reports`
+  `card_cores` names the page's available local cards (starred or not), so only those headings show 📇.
+  The same page carries `reports:{CORE:[items]}` for its loaded local cards; the complete walk includes unstarred
+  and History programs. This reuses the builder's card read rather than fetching their cards separately. Each program's `reports`
   part retains `{items,at,by}` from the shared card projection; the App never parses the note.
   `GET /api/program-cards?core=CORE` returns one `program`, including `starred`, even when not a
   favorite, from that same publication. `&fresh=1` requests the bounded single-card heal, refreshes
