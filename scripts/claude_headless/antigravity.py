@@ -2132,7 +2132,7 @@ class Runtime:
     #   id=opc-manager@Runtime.health,
     #   slice_labels=opc-manager,
     #   kind=ast,
-    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures, and health.antigravity.observer reports the owner-side observer. Capability readiness and actual execution remain separate facts.,
+    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures, health.antigravity.observer reports the owner-side observer, and health.antigravity.card_computes_on_read counts card computations made under a read on the core and its Reader workers (§7 T3: always 0). Capability readiness and actual execution remain separate facts.,
     # ]
     def health(self):
         """Capabilities of the one native owner, including Manager reads and current-call evidence."""
@@ -2141,7 +2141,12 @@ class Runtime:
         backfill = {**agy_reads.pending_counts(self.store.db), 'failures': self.card_failures,
                     'last_error': self.card_last_error, 'order_failures': self.order.failures,
                     'order_last_error': self.order.last_error}
-        return {'antigravity': {'backfill': backfill, 'observer': self.observer_health()}, 'antigravity_interface': 1,
+        reader = getattr(self.host, 'reader', None)
+        computes = agy_reads.READ_COUNTS['card_computes_on_read'] + (
+            reader.card_computes_on_read() if hasattr(reader, 'card_computes_on_read') else 0)
+        return {'antigravity': {'backfill': backfill, 'observer': self.observer_health(),
+                                'card_computes_on_read': computes},  # §7 T3: the core's reads and the Reader's
+                'antigravity_interface': 1,
                 'antigravity_feed': 1,
                 'antigravity_manager': 1,
                 'antigravity_events': 1,

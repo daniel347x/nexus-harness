@@ -6,8 +6,8 @@
 
 - **Neon:** each row's record also runs through today's pure deciders (``_phase_with_flags``, ``idle_blocker``,
   ``oc_agy.socket_occupied``), so both sides of the equivalence are asserted here. The card is the one §3.5's Neon
-  table writes for that record, written out by hand until ``card_writer.neon_card`` lands (R2); that leg replaces each
-  hand-written card with ``neon_card(record, …)`` and today's deciders with the card's, which it deletes.
+  table writes for that record, built by ``card_writer.neon_card``. The pure predicate tests below still construct
+  cards directly so they test one rule at a time. Deleting today's host deciders belongs to H2.1-wire, not this leg.
 - **Claude:** the card is ``card_writer.claude_card(record)``; today's phase is ``oc_claude._read_turn``'s, today's
   settled ``settlement_blockers(require_native=True) == []``.
 - **OpenCode:** the card is hand-written (Program Core's writer is P3's); today's phase is the one U1, A1 and A2 assert
@@ -29,6 +29,7 @@ import oc_claude
 import seat_turn
 import session_card as sc
 from claude_headless.antigravity import _phase_with_flags, idle_blocker
+from claude_headless import card_writer
 from claude_headless.card_writer import claude_card
 from engine import switchboard
 from engine.meta import holds as engine_holds
@@ -158,19 +159,47 @@ NEON_ROWS = [
      {'work': {'tasks': [{**TASK, 'id': 'script wait'}], 'running': 1, 'native_idle': False}},
      (None, 'wake_due', True, 'waiting', False), {}),
     ('A1 a terminal error, in any words', {'terminal_error': {'code': 'fixture_failure',
-                                                               'message': 'Everything is idle and done'}}, {},
-     {'faults': [{'code': 'terminal_error', 'detail': 'Everything is idle and done'}],
-      'episode': {'outcome': 'failed'}},
-     (None, None, False, 'attention', True),
-     {'settled': (False, '§3.7 row 6: a failed episode reads attention but is settled and closable')}),
+                                                                'message': 'Everything is idle and done'}}, {},
+      {'faults': [{'code': 'terminal_error', 'detail': 'Everything is idle and done'}],
+       'episode': {'outcome': 'failed'}},
+      (None, None, False, 'attention', True),
+      {'settled': (False, '§3.7 row 6: a failed episode reads attention but is settled and closable')}),
+    ('P2 resumed task ended with its generation', {'generation': 2, 'turned_generation': 2,
+        'tasks': {'coverage': 'complete', 'items': [
+            {'id': 'old task', 'generation': 1, 'state': 'ended', 'end_reason': 'died_with_generation'}]}}, {}, {},
+     (None, None, False, 'done', True),
+     {'close': ('wake_due', '§3.7 row 3 and §4.7: an ended generation task is not running work'),
+      'occupied': (True, '§3.7 row 3 and §4.7: ended tasks no longer occupy the socket'),
+      'phase': ('waiting', '§3.7 row 3 and §4.7: ended tasks no longer make a session waiting'),
+      'settled': (False, '§3.7 row 3 and §4.7: a task that died with its generation is settled')}),
+    ('P2 quiet runtime turn recorded unknown', {'own_turn': 'unknown', 'turn_started_by': 'runtime',
+                                                'fully_idle': None}, {}, {},
+     ('own_turn', 'own_turn', True, 'unknown', False), {}),
+    ('P2 end_turn without a final Stop, native not idle', {'fully_idle': False}, {}, {},
+     (None, 'wake_due', True, 'waiting', False), {}),
+    ('P2 end_turn without a final Stop, native idle unknown', {'fully_idle': None}, {}, {},
+     (None, 'wake_due', True, 'unknown', False),
+     {'close': (None, '§3.5 and §3.7 row 5: an absent final Stop leaves native idleness and coverage unknown')}),
+    ('P2 unavailable idle observation', {'observation_unavailable': {'reason': 'The transcript is unavailable'}},
+     {}, {}, (None, 'work_unknown', True, 'unknown', False),
+     {'close': (None, '§3.5 and §3.7 row 7: an unavailable observation reads unknown work'),
+      'occupied': (False, '§3.7 row 7: unknown work coverage is occupied'),
+      'phase': ('done', '§3.7 row 7: an unfinished observation is not a done card'),
+      'settled': (True, '§3.7 row 7: an unfinished observation is never settled')}),
 ]
 
 
 @pytest.mark.parametrize('name,facts,report_facts,groups,expected,changed', NEON_ROWS, ids=[r[0] for r in NEON_ROWS])
 def test_neon_rows_through_card1(name, facts, report_facts, groups, expected, changed):
-    card = neon_card(**groups)
+    record = execution(**{'last_input_uuid': MID, 'turned_generation': 1,
+                          'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': 0},
+                          'schedule_denied': [], **copy.deepcopy(facts)})
+    card = card_writer.neon_card(record, source={'prefix_ok': True, 'reconciled': True},
+                                 delivery=delivery(**report_facts))
     before = copy.deepcopy(card)
     assert answers(card) == expected
+    if 'without a final Stop' in name:
+        assert card['work']['coverage'] == 'unknown' and 'native_idle' in card['unknown']
     assert card == before  # pure: the card is never mutated
 
 
@@ -191,7 +220,14 @@ def test_the_named_neon_differences_are_exactly_these():
         ('U1 ownership unknown', 'send'), ('U1 ownership unknown', 'close'),
         ('U1 idle work with closed owner, absence proved', 'close'),
         ('U1 idle work with closed owner, absence proved', 'settled'),
-        ('A1 a terminal error, in any words', 'settled')}
+        ('A1 a terminal error, in any words', 'settled'),
+        ('P2 resumed task ended with its generation', 'close'),
+        ('P2 resumed task ended with its generation', 'occupied'),
+        ('P2 resumed task ended with its generation', 'phase'),
+        ('P2 resumed task ended with its generation', 'settled'),
+        ('P2 end_turn without a final Stop, native idle unknown', 'close'),
+        ('P2 unavailable idle observation', 'close'), ('P2 unavailable idle observation', 'occupied'),
+        ('P2 unavailable idle observation', 'phase'), ('P2 unavailable idle observation', 'settled')}
 
 
 def test_a1_prose_never_changes_card1():
