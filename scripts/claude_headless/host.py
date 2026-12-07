@@ -698,7 +698,14 @@ class NativeSession:
         self.close_revision = None
         self.close_settled_since = None
 
+    # @beacon[
+    #   id=opc-session-lifecycle@NativeSession.update,
+    #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Write the Claude record with its lifecycle containers and monotonic settled span; shared work blockers or an unreleased standing hold clear the span, and release starts a new span at its write.,
+    # ]
     def update(self, **values):
+        """Persist lifecycle facts and maintain the existing settled clock, including standing holds."""
         self.record.update(values)
         from session_card import _close
         self.record.setdefault('holds', [])

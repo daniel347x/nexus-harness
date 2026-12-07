@@ -324,7 +324,7 @@ class Transcript:
     #   comment=Read and verify the full committed native prefix, retaining exact bytes and normalized rows including typed tool_names for schedule accounting. Observer pages cut only after a row or whole parallel batch; reconciled false accompanies new rows or changed continuity, capture effects use the store seam, and pending or lost continuity stays explicit.,
     # ]
     def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
-        """Commit the exact settled prefix; seal async starts without settling their work.
+        """Commit the exact settled prefix and typed tool names; seal async starts without settling their work.
 
         ``max_rows`` and ``max_bytes`` bound one page for the observer ([ap:NQ6Z23] §5.6): a page always takes at least
         one unit (an ordinary row or a whole parallel batch), never splits a batch, and what is left stays pending
