@@ -1,8 +1,9 @@
 """U7: shared physical storage is not a shared retention policy.
 
-Contract: [ap:E7O4O0] rev 1.1, sections 8.1 U7, 4.3 and 5. Neon has no original,
-restore or forget today; section 5's adapter build must change this assertion
-deliberately. The real Store and forget worker use only this test's temp tree.
+Contract: [ap:E7O4O0] rev 1.1, sections 8.1 U7, 4.3 and 5. A Claude forget or the junk job
+never touches Neon; Neon's own forget (P4 rev 2.7 section 6.1 N1.2) flips U7's Neon half on
+purpose: a forgotten Neon execution keeps only its tombstone. The real Store and forget worker
+use only this test's temp tree.
 """
 import asyncio
 from collections import deque
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from claude_headless import card_writer
 from claude_headless.antigravity import Runtime
 from claude_headless.host import Host
 from claude_headless.store import FORGET_TABLES, Store, private_dir
@@ -108,17 +110,15 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
             assert snapshot(journals) == before_journals
             assert snapshot(agy_tables) == before_neon
 
-            # Exact agy ids are not accepted by Claude admission. Removing the
-            # prefix merely names an unknown Claude UUID; it is not a Neon delete.
-            with pytest.raises(ValueError):
-                await host.forget({"execution_ids": [neon_id]})
+            # Removing the prefix merely names an unknown Claude UUID; it is not a Neon delete.
             bare = await host.forget({"execution_ids": [neon_uuid]})
             assert bare["accepted"] == []
             assert bare["skipped"] == [{"id": "cc-" + neon_uuid, "reason": "unknown"}]
             runtime = Runtime.__new__(Runtime)
             with pytest.raises(ValueError, match="unknown Antigravity operation"):
                 await runtime.dispatch("forget", execution_id=neon_id)
-            for table in agy_tables:
+            # Only the forget's own two tables are deletable by owner; derived and global Neon tables never are.
+            for table in agy_tables - {"agy_records", "agy_events"}:
                 with pytest.raises(ValueError, match="unsupported forget table"):
                     store.forget_batch(table, neon_uuid)
             await host.forget({"empty_sid": True})
@@ -127,6 +127,40 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
             assert snapshot(journals) == before_journals
             assert store.agy_get("execution", neon_uuid) == neon
             assert json.loads((neon_folder / "capture.jsonl").read_text()) == {"fixture": True}
+
+            # U7's Neon half, flipped on purpose (P4 rev 2.7 §6.1 N1.2): an agy- id is the host's Neon forget. While
+            # its card does not read closed with proof it is refused; once it does, the execution keeps only its
+            # tombstone (the execution row, its versions row, its tombstone card and its backfill mark).
+            host.launch_lock = asyncio.Lock()
+            host.antigravity = SimpleNamespace(sessions={}, cards_woken=set(), card_retry={})
+            host.agy_native_root = tmp_path / "no-native-store"
+            refused = await host.forget({"execution_ids": [neon_id]})
+            assert refused["skipped"] == [{"id": neon_id, "reason": "not-ended"}]
+            run_dir = str(neon_folder / "generation-2")
+            witness = {"pid": 1, "start_ticks": "1", "boot_id": "fixture"}
+            closed = {**neon, "run_dir": run_dir, "process_witness": witness,
+                      "owner_evidence": {"process_witness": witness, "generation": 2, "run_dir": run_dir,
+                                         "process_checked": True, "process_absent": True, "lock_held": False}}
+            store.agy_put("execution", neon_uuid, closed)
+            with store.batch():
+                store._agy_publish(neon_uuid, {"id": neon_id, "execution_id": neon_id, "generation": 2,
+                                               "card1": card_writer.neon_card(closed, source={})})
+            admitted = await host.forget({"execution_ids": [neon_id]})
+            assert admitted["accepted"] == [neon_id]
+            await host.forget_task
+            assert host.forget_status == "complete" and host.forget_failed == []
+            assert [tuple(r) for r in store.db.execute(
+                "SELECT kind, record_key FROM agy_records WHERE host_uuid=?", (neon_uuid,))] == [("execution", "")]
+            assert store.db.execute("SELECT COUNT(*) FROM agy_events WHERE host_uuid=?", (neon_uuid,)).fetchone()[0] == 0
+            assert store.db.execute("SELECT COUNT(*) FROM agy_event_order WHERE host_uuid=?",
+                                    (neon_uuid,)).fetchone()[0] == 0
+            assert store.db.execute("SELECT forgotten FROM agy_backfill WHERE host_uuid=?", (neon_uuid,)).fetchone()[0] == 1
+            assert store.db.execute("SELECT COUNT(*) FROM agy_versions WHERE host_uuid=?", (neon_uuid,)).fetchone()[0] == 1
+            assert store.db.execute("SELECT COUNT(*) FROM agy_cards WHERE host_uuid=?", (neon_uuid,)).fetchone()[0] == 1
+            tombstone = store.agy_get("execution", neon_uuid)
+            assert "pending" not in tombstone["forgotten"] and tombstone["forgotten"]["native"]["conversation"] is None
+            assert not neon_folder.exists()
+            assert snapshot(journals) == before_journals
         finally:
             store.db.close()
 
