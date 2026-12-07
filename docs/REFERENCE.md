@@ -21,6 +21,12 @@ and re-arm. Context/target refusals, missing answers, genuine attention and UNKN
 | `packages/` | `seatbases.json` (seat-base handle → parked session id) and manifests. |
 | `chrome-extension/` | Home for the Chrome extension for the OpenCode web view (README only so far). |
 
+OpenCode `oc.sh steer` sends and delivery checks share a 60 s wall-clock cap by default, including blocked HTTP
+reads and history pagination. The normal quick delivery check stays 4 s; explicit `--deliver-wait SECONDS` sets
+its observation window instead (the send remains capped at 60 s). An accepted message whose check expires reads
+`pending`, exit 0; no send receipt reads `NOT confirmed`, exit 1, with acceptance unknown. Neither means delivered
+or causes a resend. Claude and Antigravity retain their existing waits.
+
 Allocator steers use `oc.sh steer "[ap:ROOT]" --allocator --writes --file F`: the fixed label is
 `Seat allocator writes: ‹text› (from Seat allocator, not Dan)`, regardless of the calling session.
 There is no reply route, and `--allocator --rules` is refused. Its send stamp names sender `allocator`
@@ -2343,6 +2349,8 @@ cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's r
   `release`, the operator's word (recorded even when the host reads it owned, and said so; `status` names it with its
   time and reason). A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
   or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
+  A program Program Core reads `paused` is never reported due or reminded: its stored schedule, skip and reminder
+  records stay untouched, and the same schedule is used again when Core reads it unpaused.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`, over every
   session of the program (Program Core's members, with their helpers) on OpenCode, Claude and Neon (Antigravity: timed
