@@ -8,6 +8,7 @@ and warm observer attachment share the same Host, Store and delivery owner.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
@@ -28,8 +29,10 @@ from urllib.parse import quote
 import uuid
 
 from . import agy_reads, channels
-from .agy_context import Transcript, context_report
+from .agy_context import MORE_TO_OBSERVE, Transcript, context_report
 from .agy_delivery import Delivery, canonical, original_error, retained_reference, sha, workflowy_call
+from .agy_observer_worker import WorkerLink, decode_frame
+from .agy_shadow import value_digest
 from .agy_lifecycle import (
     LifecycleTranscript,
     agy_attach_blockers,
@@ -1614,6 +1617,60 @@ class Native:
             self.process.close_readers()
 
 
+class _Watch:
+    """The owner-side observer's in-memory view of one held execution ([ap:NQ6Z23] §5.6, its trigger). The loop
+    decodes no stored record for it: these facts come from the last run of the sequence, a boundary's or a job's."""
+
+    def __init__(self, generation=None):
+        self.generation = generation
+        self.baseline = None        # transcript (device, inode, size, mtime) of the last complete observation
+        self.last_boundary = None   # monotonic time of the last boundary run of the sequence
+        self.failures = 0           # consecutive runs that ended incomplete or failed: the backoff
+        self.failing_since = None
+        self.retry_at = None
+        self.unobserved = False     # attached at reconstruction, no run of the sequence since
+        self.void = False           # its last job was voided: due again at its next turn
+        self.facts = {}             # pending, prefix_ok, reconciled, reason, observation_pending, as last left
+        self.next_task_check = 0.0
+        self.gone = False           # observation_unavailable: the obligation has ended
+        self.attempt = None
+
+
+class _Job:
+    def __init__(self, sid, generation, attempt, now):
+        self.sid, self.generation, self.attempt = sid, generation, attempt
+        self.started = self.heard = now
+        self.records_version = None  # the job's read for the first frame; the loop's own read after each frame
+        self.frames = deque()
+
+
+class _Observer:
+    """The observer's loop-side state: its worker link, the one job in flight, and its health counters."""
+
+    def __init__(self):
+        self.link, self.job, self.cursor = None, None, None
+        self.attempts = 0
+        self.next_step_at = 0.0
+        self.restart_at = 0.0
+        self.deaths = 0
+        self.consecutive_retired = 0
+        self.cannot_start = False
+        self.stopping = False
+        self.slow_at = None
+        self.apply_handle = None
+        self.steps = deque()        # (monotonic, ms) of each observer loop step in the last hour
+        self.oversize = deque(maxlen=20)
+        self.tick_error = None      # the last exception Host.lifecycle_tick caught from observer_tick
+        self.counts = {'applied': 0, 'void': 0, 'retired': 0, 'oversize_units': 0, 'frame_puts_max': 0,
+                       'frame_bytes_max': 0, 'record_keys_bytes_max': 0}
+
+
+def _task_running(record):
+    items = (record.get('tasks') or {}).get('items')
+    return isinstance(items, list) and any(isinstance(item, dict) and item.get('state') == 'running'
+                                           for item in items)
+
+
 # @beacon[
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,opc-manager,
@@ -1622,6 +1679,15 @@ class Native:
 # ]
 class Runtime:
     """The shared native execution owner and stored evidence interface, not an App backend."""
+    # The owner-side observer's bounds ([ap:NQ6Z23] §5.6). Tests override them on an instance.
+    OBSERVER_QUIET_S = 10        # a boundary this recent observes for its session: no stat trigger before it
+    OBSERVER_TASK_S = 30         # a running task is due this often (its evidence can land without a transcript change)
+    OBSERVER_DEADLINE_S = 120    # a job silent this long is retired by killing the worker
+    OBSERVER_BACKOFF_MAX_S = 60  # retries and worker restarts back off 1, 2, 4 ... 60 s
+    OBSERVER_STALLED_AFTER = 5   # retirements in a row that read stalled
+    OBSERVER_SLOW_S = 30         # a job that completes this late reads slow
+    observer_worker_argv = None  # the worker's command (default: this interpreter, agy_observer_worker)
+
     def __init__(self, host, builder=None):
         self.host, self.store, self.builder = host, host.store, builder
         self.sessions, self.setup_tasks = {}, {}
@@ -1631,6 +1697,8 @@ class Runtime:
         self.card_failures, self.card_last_error = 0, None
         self.store.agy_card_hook = self.card_mark
         self.warm = {kind: [] for kind in ('adopted', 'ended', 'pipe', 'uncertain')}
+        self.watches = {}
+        self.observer = _Observer()
 
     async def start(self):
         self.card_pool = ThreadPoolExecutor(max_workers=CARD_WORKERS, thread_name_prefix='agy-card')
@@ -1645,15 +1713,27 @@ class Runtime:
                 # before this host binds; ongoing native work is not awaited.
                 await asyncio.gather(*(event.wait() for event in session.catchup.values()))
                 session.ready.set()
+        self.observer.stopping = False
+        await self._observer_spawn()
 
     # @beacon[
     #   id=opc-neon-host@Runtime.stop,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Detach this host observer by cancelling its tasks and closing local descriptors and locks; channel frontends keep their native work for warm attachment, so host departure is not process collection.,
+    #   comment=Detach this host observer by cancelling its tasks and closing local descriptors and locks; voids the owner-side observer's attempt and ends its worker process. Channel frontends keep their native work for warm attachment, so host departure is not process collection.,
     # ]
     async def stop(self):
         # Observer departure is not authority to interrupt useful native work.
+        observer = self.observer
+        observer.stopping = True
+        if observer.job is not None:
+            self._observer_void(observer.job, 'the host is stopping')  # every attempt is void
+        if observer.apply_handle is not None:
+            observer.apply_handle.cancel()
+            observer.apply_handle = None
+        if observer.link is not None:
+            link, observer.link = observer.link, None
+            await link.stop()
         tasks = [*self.setup_tasks.values(), *self.card_tasks.values(), *(task for task in (self.card_task,) if task)]
         for session in self.sessions.values():
             tasks.extend(session.tasks)
@@ -1678,11 +1758,357 @@ class Runtime:
                 os.close(session.lock_fd)
                 session.lock_fd = None
 
+    # The owner-side observer ([ap:NQ6Z23] §5.6): evidence that lands after a session's last boundary is completed
+    # with no traffic, by one worker process; the loop's whole work is one request a tick and one frame a step.
+
+    async def _observer_spawn(self):
+        observer = self.observer
+        if observer.stopping:
+            return
+        link = WorkerLink(self.observer_worker_argv, on_message=self._observer_message,
+                          on_exit=self._observer_exited)
+        try:
+            await link.start()
+        except Exception:
+            observer.cannot_start = True
+            observer.deaths += 1
+            observer.restart_at = time.monotonic() + min(self.OBSERVER_BACKOFF_MAX_S, 2 ** (observer.deaths - 1))
+            return
+        observer.link, observer.cannot_start = link, False
+
+    def _observer_exited(self, link):
+        observer = self.observer
+        if link is not observer.link:
+            return
+        observer.link = None
+        if observer.job is not None:
+            job = observer.job
+            self._observer_void(job, 'the observer worker exited')
+            self._observer_backoff(self.watches.get(job.sid))
+        if not observer.stopping:
+            observer.deaths += 1
+            observer.restart_at = time.monotonic() + min(self.OBSERVER_BACKOFF_MAX_S, 2 ** (observer.deaths - 1))
+
+    def _observer_backoff(self, watch, now=None):
+        """A run that ended incomplete or failed: retry at 1, 2, 4 ... 60 s, for as long as it keeps failing."""
+        if watch is None:
+            return
+        now = time.monotonic() if now is None else now
+        watch.failures += 1
+        if watch.failing_since is None:
+            watch.failing_since = now
+        watch.retry_at = now + min(self.OBSERVER_BACKOFF_MAX_S, 2 ** (watch.failures - 1))
+
+    def _observer_settled(self, watch, stat):
+        """A run whose observation ended complete: its stat is the baseline, and the backoff resets."""
+        watch.baseline = stat
+        watch.failures, watch.failing_since, watch.retry_at = 0, None, None
+
+    def _watch(self, session):
+        watch = self.watches.get(session.sid)
+        if watch is None or watch.generation != session.record.get('generation'):
+            watch = self.watches[session.sid] = _Watch(session.record.get('generation'))
+        return watch
+
+    def observer_note(self, session, continuity):
+        """A boundary's run of the sequence on the loop: the session's baseline when its observation ended complete
+        (nothing pending, prefix_ok true), otherwise the retry backoff, whoever ran it ([ap:NQ6Z23] §5.6). The
+        stat is the one the observation itself took; the loop takes none."""
+        watch = self._watch(session)
+        now = time.monotonic()
+        watch.last_boundary, watch.unobserved, watch.void = now, False, False
+        continuity = continuity or {}
+        watch.facts = {'pending': bool(continuity.get('pending')), 'prefix_ok': continuity.get('prefix_ok'),
+                       'reconciled': True, 'reason': continuity.get('reason'),
+                       'continuity_lost': bool(continuity.get('continuity_lost')),
+                       'observation_pending': bool(continuity.get('pending'))}
+        if continuity.get('prefix_ok') is True and not continuity.get('pending'):
+            self._observer_settled(watch, getattr(session.transcript, 'last_stat', None))
+        else:
+            self._observer_backoff(watch, now)
+
+    def _observer_candidate(self, session, watch):
+        """Stored facts unfinished, as the loop knows them in memory (§5.6, a candidate)."""
+        if watch.gone:
+            return False
+        facts, record = watch.facts, session.record
+        return bool(watch.unobserved or watch.void or facts.get('pending') or facts.get('prefix_ok') is False
+                    or facts.get('reconciled') is False or facts.get('observation_pending')
+                    or record.get('own_turn') == 'running' or _task_running(record))
+
+    def _observer_dues(self, session, watch, now):
+        """The time-based dues that hold now; the stat-based one is the worker's to judge."""
+        dues = []
+        if watch.unobserved:
+            dues.append('adoption')
+        if watch.void:
+            dues.append('void')
+        if watch.facts.get('reconciled') is False:
+            dues.append('unreconciled')
+        if watch.facts.get('pending') and watch.facts.get('reason') == MORE_TO_OBSERVE:
+            dues.append('more')
+        if watch.retry_at is not None and now >= watch.retry_at:
+            dues.append('retry')
+        if _task_running(session.record) and now >= watch.next_task_check:
+            dues.append('task')
+        return dues
+
+    def _observer_pick(self, now):
+        """The next candidate, round-robin, for which a due can hold."""
+        sids = sorted(self.sessions)
+        if not sids:
+            return None
+        start = next((index for index, sid in enumerate(sids) if sid > self.observer.cursor), 0) \
+            if self.observer.cursor is not None else 0
+        for offset in range(len(sids)):
+            sid = sids[(start + offset) % len(sids)]
+            session = self.sessions[sid]
+            watch = self._watch(session)
+            if not self._observer_candidate(session, watch):
+                continue
+            dues = self._observer_dues(session, watch, now)
+            quiet = watch.last_boundary is None or now - watch.last_boundary >= self.OBSERVER_QUIET_S
+            if not dues and not quiet:
+                continue  # its boundaries keep arriving: each one observes for it
+            self.observer.cursor = sid
+            return session, watch, dues, quiet
+        return None
+
+    def _observer_step(self, seconds):
+        """Count one observer loop step (a tick or a frame) and space the next one at four times its length."""
+        observer, now = self.observer, time.monotonic()
+        observer.next_step_at = max(observer.next_step_at, now + 4 * seconds)
+        observer.steps.append((now, seconds * 1000))
+        while observer.steps and now - observer.steps[0][0] > 3600:
+            observer.steps.popleft()
+
+    # @beacon[
+    #   id=opc-neon-host@Runtime.observer_tick,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=The owner-side observer: asks its worker process about one candidate a tick and applies a shadow job's frames, each checked against records_version; never runs a step of the sequence, a stat or a file read on the loop. Retires a job silent past its deadline by killing the worker; restarts a dead worker with backoff.,
+    # ]
+    async def observer_tick(self):
+        """One request a tick, for the next candidate round-robin (§5.6 step 1). No stat, no stored record."""
+        observer = self.observer
+        if observer.stopping:
+            return
+        started = time.perf_counter()
+        try:
+            now = time.monotonic()
+            if observer.link is None or not observer.link.alive:
+                if now >= observer.restart_at:
+                    await self._observer_spawn()
+                return
+            job = observer.job
+            if job is not None:
+                if now - job.heard >= self.OBSERVER_DEADLINE_S:
+                    await self._observer_retire(job)
+                return
+            if now < observer.next_step_at:
+                return
+            picked = self._observer_pick(now)
+            if picked is None:
+                return
+            session, watch, dues, quiet = picked
+            observer.attempts += 1
+            job = observer.job = _Job(session.sid, session.record['generation'], observer.attempts, now)
+            watch.attempt = job.attempt
+            if 'task' in dues:
+                watch.next_task_check = now + self.OBSERVER_TASK_S
+            observer.link.send({
+                'type': 'job', 'sid': session.sid, 'generation': job.generation, 'attempt': job.attempt,
+                'db': str(Path(self.store.root) / 'host.sqlite3'),
+                'reference': session.last_hook_reference or session.record.get('last_hook_reference'),
+                'baseline': watch.baseline, 'dues': dues, 'quiet': quiet})
+        finally:
+            self._observer_step(time.perf_counter() - started)
+
+    async def _observer_retire(self, job):
+        """A job silent past its deadline: kill the worker (its job, read transaction and processor use end
+        together), count a failure for the session, and start a new worker."""
+        observer = self.observer
+        observer.counts['retired'] += 1
+        observer.consecutive_retired += 1
+        link, observer.link = observer.link, None
+        self._observer_void(job, 'retired: no frame or answer within the deadline', counted=False)
+        self._observer_backoff(self.watches.get(job.sid))
+        if link is not None:
+            link.kill()
+        await self._observer_spawn()
+
+    def _observer_void(self, job, reason, *, counted=True):
+        """The rest of the job is void: no later frame is written, the worker is told to stop, and the candidate
+        stays due at its next turn. The obligation is kept, never assumed done."""
+        observer = self.observer
+        if job is None or observer.job is not job:
+            return
+        if counted:
+            observer.counts['void'] += 1
+        job.frames.clear()
+        observer.job = None
+        watch = self.watches.get(job.sid)
+        if watch is not None:
+            watch.void = True
+        if observer.link is not None:
+            observer.link.send({'type': 'stop', 'attempt': job.attempt})
+
+    def _observer_message(self, link, header, payload):
+        """A message from the worker (the loop's non-blocking pipe read): frames are queued, one applied a step."""
+        observer = self.observer
+        job = observer.job
+        if link is not observer.link or job is None or header.get('attempt') != job.attempt:
+            return  # a late answer of a void or retired job is never applied
+        job.heard = time.monotonic()
+        kind = header.get('type')
+        if kind == 'frame':
+            job.frames.append((header, payload))
+            self._observer_schedule()
+        elif kind == 'idle':
+            observer.job = None
+        elif kind == 'nothing':
+            self._observer_finish(job, header)
+        elif kind == 'error':
+            observer.job = None
+            self._observer_backoff(self.watches.get(job.sid))
+
+    def _observer_schedule(self):
+        observer = self.observer
+        if observer.apply_handle is not None or observer.job is None or not observer.job.frames:
+            return
+        loop = asyncio.get_running_loop()
+        observer.apply_handle = loop.call_later(max(0.0, observer.next_step_at - time.monotonic()),
+                                                self._observer_apply_next)
+
+    def _observer_apply_next(self):
+        observer = self.observer
+        observer.apply_handle = None
+        job = observer.job
+        if job is None or not job.frames:
+            return
+        header, payload = job.frames.popleft()
+        self.apply_frame(header, payload)
+        self._observer_schedule()
+
+    def _observer_finish(self, job, header):
+        """The job's last frame, or an answer that applies nothing: the baseline advances and the backoff resets
+        only when its observation ended complete (§5.6 step 4)."""
+        observer, now = self.observer, time.monotonic()
+        observer.job = None
+        observer.consecutive_retired = 0
+        if now - job.started >= self.OBSERVER_SLOW_S:
+            observer.slow_at = now
+        watch = self.watches.get(job.sid)
+        if watch is None:
+            return
+        watch.unobserved = watch.void = False
+        facts = header.get('facts') or {}
+        if facts.get('gone'):
+            watch.gone = True
+            return
+        watch.facts = facts
+        if header.get('complete'):
+            self._observer_settled(watch, header.get('stat'))
+        else:
+            self._observer_backoff(watch, now)
+
+    # @beacon[
+    #   id=opc-neon-host@Runtime.apply_frame,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=Apply one observer frame in one loop step: the attempt, the generation, records_version and each record key's in-memory digest are checked first, else the rest of the job is void; then file creates (exclusive), the capture append, the already-encoded puts in one transaction, and the record keys assigned in memory. Decodes no body; reads no file.,
+    # ]
+    def apply_frame(self, header, payload):
+        """One frame, in one synchronous loop step (§5.6 step 3). Answers True when it was written."""
+        observer = self.observer
+        job = observer.job
+        started = time.perf_counter()
+        try:
+            if job is None or header.get('attempt') != job.attempt:
+                return False
+            sid = header['sid']
+            session = self.sessions.get(sid)
+            expected = job.records_version if job.records_version is not None else header['records_version']
+            if (session is None or self._watch(session).attempt != job.attempt
+                    or session.record.get('generation') != header['generation']
+                    or self.store.agy_records_version(sid) != expected
+                    or any(value_digest(session.record, key) != old for key, old, _ in header['keys'])):
+                self._observer_void(job, 'a write or a boundary came between the job and this frame')
+                return False
+            frame = decode_frame(header, payload)
+            try:
+                for path, data in frame['files']:
+                    self.store.agy_file_put(path, data, exclusive=True)
+                if frame['raw'] is not None:
+                    self.store.agy_raw_append(*frame['raw'])
+                self.store.agy_put_encoded(frame['puts'])
+            except (OSError, ValueError, sqlite3.Error):
+                self._observer_void(job, 'the frame could not be written')
+                self._observer_backoff(self.watches.get(sid))
+                return False
+            keys_bytes = 0
+            for key, _, value in frame['keys']:
+                if value is None:
+                    session.record.pop(key, None)
+                else:
+                    keys_bytes += len(value)
+                    session.record[key] = json.loads(value)  # the only decodes the loop makes for a job
+            job.records_version = self.store.agy_records_version(sid)
+            counts = observer.counts
+            size = (sum(len(text) for _, _, _, text, _ in frame['puts']) + sum(len(d) for _, d in frame['files'])
+                    + (len(frame['raw'][2]) if frame['raw'] else 0))
+            counts['frame_puts_max'] = max(counts['frame_puts_max'], len(frame['puts']))
+            counts['frame_bytes_max'] = max(counts['frame_bytes_max'], size)
+            counts['record_keys_bytes_max'] = max(counts['record_keys_bytes_max'], keys_bytes)
+            if header.get('oversize'):
+                counts['oversize_units'] += 1
+                observer.oversize.append({'execution_id': 'agy-' + sid, 'puts': len(frame['puts']),
+                                          'bytes': size, 'at': time.time()})
+            self.host.changed.set()
+            session.changed.set()
+            if header.get('last'):
+                counts['applied'] += 1
+                self._observer_finish(job, header)
+            return True
+        finally:
+            self._observer_step(time.perf_counter() - started)
+
+    def observer_health(self):
+        """``health.antigravity.observer`` (§5.6): the worker's state and the observer's bounded counters."""
+        observer, now = self.observer, time.monotonic()
+        if observer.cannot_start or observer.consecutive_retired >= self.OBSERVER_STALLED_AFTER:
+            worker = 'stalled'
+        elif observer.link is None or not observer.link.alive:
+            worker = 'starting'
+        elif observer.slow_at is not None and now - observer.slow_at < 600:
+            worker = 'slow'
+        else:
+            worker = 'running'
+        candidates = due = failing = 0
+        oldest = None
+        for sid, session in self.sessions.items():
+            watch = self.watches.get(sid)
+            if watch is None or watch.generation != session.record.get('generation'):
+                continue
+            if self._observer_candidate(session, watch):
+                candidates += 1
+                due += bool(self._observer_dues(session, watch, now))
+            if watch.failures:
+                failing += 1
+                age = now - watch.failing_since
+                oldest = age if oldest is None else max(oldest, age)
+        steps = [ms for at, ms in observer.steps if now - at <= 3600]
+        return {'worker': worker, 'candidates': candidates, 'due': due,
+                'running': 'agy-' + observer.job.sid if observer.job is not None else None,
+                'failing': failing, 'oldest_failing_s': round(oldest, 1) if oldest is not None else None,
+                **observer.counts, 'oversize': list(observer.oversize), 'tick_error': observer.tick_error,
+                'loop_ms_max': round(max(steps), 3) if steps else 0.0}
+
     # @beacon[
     #   id=opc-manager@Runtime.health,
     #   slice_labels=opc-manager,
     #   kind=ast,
-    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures. Capability readiness and actual execution remain separate facts.,
+    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures, and health.antigravity.observer reports the owner-side observer. Capability readiness and actual execution remain separate facts.,
     # ]
     def health(self):
         """Capabilities of the one native owner, including Manager reads and current-call evidence."""
@@ -1690,7 +2116,7 @@ class Runtime:
                       for key, ids in self.warm.items()}
         backfill = {**agy_reads.pending_counts(self.store.db), 'failures': self.card_failures,
                     'last_error': self.card_last_error}
-        return {'antigravity': {'backfill': backfill}, 'antigravity_interface': 1,
+        return {'antigravity': {'backfill': backfill, 'observer': self.observer_health()}, 'antigravity_interface': 1,
                 'antigravity_feed': 1,
                 'antigravity_manager': 1,
                 'antigravity_events': 1,
@@ -1710,7 +2136,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Reattach the same frontend and generation only after matching process, inherited lock, channel identities and committed offsets; retain uncertain inputs without replay and keep legacy pipe ownership distinct from warm attachment.,
+    #   comment=Reattach the same frontend and generation only after matching process, inherited lock, channel identities and committed offsets; retain uncertain inputs without replay and keep legacy pipe ownership distinct from warm attachment. Writes source reconciled false for each adopted session and seeds the observer: every attached session is observed once.,
     # ]
     def reconstruct(self, record):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
@@ -1766,7 +2192,20 @@ class Runtime:
                     if not record.get('setup_complete'):
                         record['protocol_unknown_reason'] = 'observer attached during incomplete native setup; setup is not replayed'
                     session.save()
+                    # The observer's seed ([ap:NQ6Z23] §5.6): an adopted session is unfinished until its first
+                    # observation (reconciled false, stored); every attached one is observed once.
+                    source = self.store.agy_get('source', sid, record['generation']) or {}
+                    if alive and source and source.get('reconciled') is not False:
+                        source['reconciled'] = False
+                        self.store.agy_put('source', sid, source, record['generation'])
                 self.sessions[sid] = session
+                watch = self.watches[sid] = _Watch(record['generation'])
+                watch.unobserved = True
+                watch.gone = bool(record.get('observation_unavailable'))
+                watch.facts = {'pending': bool(source.get('pending')), 'prefix_ok': source.get('prefix_ok'),
+                               'reconciled': source.get('reconciled'), 'reason': source.get('reason'),
+                               'continuity_lost': bool(source.get('continuity_lost')),
+                               'observation_pending': bool(source.get('pending'))}
                 category = 'adopted' if alive else 'ended'
             except Exception as error:
                 if process is not None:
