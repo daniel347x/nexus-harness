@@ -33,6 +33,7 @@ from .agy_lifecycle import (
     reconcile_history_on_attach,
     snapshot_fork_provenance,
 )
+from .errors import LIMIT_TOO_LARGE, UNFILTERED_LIST, coded
 from .seat_prompt import (
     QUICK_SOURCE,
     QUICK_OVERRIDES,
@@ -50,6 +51,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 HOOK_EVENTS = ('SessionStart', 'PreToolUse', 'PostToolUse', 'PreInvocation', 'PostInvocation', 'Stop')
 CHANNELS_PROTOCOL = 1
 GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
+LIST_LIMIT = 200  # rows one filtered `list` answers ([ap:NQ6Z23] §5.3); more is refused, never cropped
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
@@ -2702,7 +2704,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Run every native verb on the host core loop: stored feed and conversation reads stay read-only, state and context may reconcile and sync, and list calls state for each selected execution; lifecycle operations await the existing ACP owner.,
+    #   comment=Run every native verb on the host core loop: stored feed and conversation reads stay read-only, state and context may reconcile and sync. list without execution_ids or socket is refused unfiltered_list before any read; a filtered list reads only its matches (ids by key, socket by the agy_versions_by_socket index, Catalog-normalized) and calls state for each, at most 200, else limit_too_large. Lifecycle operations await the existing ACP owner.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
@@ -2715,11 +2717,34 @@ class Runtime:
         if operation == 'close':
             return await self.close(**params)
         if operation == 'list':
-            selected = params.get('execution_ids')
-            socket = params.get('socket')
-            return [self.state(r['execution_id']) for r in self.store.agy_records('execution') if
-                    (selected is None or r['execution_id'] in selected) and
-                    (socket is None or r.get('socket') == socket)]
+            # Only by filter, never every execution ([ap:NQ6Z23] N7): ids by key, socket by its index.
+            selected, socket = params.get('execution_ids'), params.get('socket')
+            if selected is None and socket is None:
+                raise coded(ValueError('an unfiltered Antigravity list is refused: name execution_ids or a socket, '
+                                       'or page changes'), UNFILTERED_LIST)
+            if selected is not None:
+                if not isinstance(selected, list):
+                    raise ValueError('execution_ids is a list of exact agy- execution ids')
+                if len(selected) > LIST_LIMIT:
+                    raise coded(ValueError(f'list names at most {LIST_LIMIT} execution_ids'), LIMIT_TOO_LARGE)
+                wanted = set()
+                for execution_id in selected:
+                    try:
+                        wanted.add(host_id(execution_id))
+                    except ValueError:
+                        pass  # not an exact agy- id, so it names no execution
+            if socket is not None:
+                on_socket = {entry['record']['host_uuid'] for entry in self.store.agy_select('socket', socket)}
+                wanted = on_socket if selected is None else wanted & on_socket
+                if len(wanted) > LIST_LIMIT:
+                    raise coded(ValueError(f'socket {socket!r} holds more than {LIST_LIMIT} executions'),
+                                LIMIT_TOO_LARGE)
+            rows = []
+            for sid in sorted(wanted):
+                answer = self.state('agy-' + sid)
+                if answer is not None:
+                    rows.append(answer)
+            return rows
         if operation == 'receipt':
             return self.store.agy_get('receipt', host_id(params['execution_id']), params['message_uuid'])
         if operation == 'fork_call':

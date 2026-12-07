@@ -26,6 +26,8 @@ DURABILITY_UNAVAILABLE = 'durability_unavailable'
 NATIVE_LOGIN_MISSING = 'native_login_missing'
 EVENT_NOT_RETAINED = 'event_not_retained'
 RAW_UNAVAILABLE = 'raw_unavailable'
+UNFILTERED_LIST = 'unfiltered_list'
+LIMIT_TOO_LARGE = 'limit_too_large'
 
 BUSY_CODES = frozenset((
     SEND_BUSY,

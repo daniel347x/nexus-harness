@@ -158,7 +158,8 @@ def test_every_agy_put_kind_atomically_advances_the_owner_version(feed, kind):
     eid = put(feed, record)
     store, before = feed.store, feed.changes()
     version = before['version']
-    body = record if kind == 'execution' else {'stored': 'Native fixture record.'}
+    # A changed body: an unchanged one writes nothing and advances no version (part 1 R1, N6).
+    body = {**record, 'own_turn': 'running'} if kind == 'execution' else {'stored': 'Native fixture record.'}
     if kind == 'result':
         body.update(result_id='fixture result', state='delivered', required=False)
     key = '' if kind == 'execution' else 'fixture key'
@@ -395,7 +396,9 @@ def test_pre_feed_records_seed_once_and_keep_unknown_historical_write_time(tmp_p
         store = Store(root)
         runtime = Runtime(SimpleNamespace(store=store))
         assert runtime.changes()['rows'] == [card]
-        store.agy_put('execution', record['host_uuid'], record)
+        store.agy_put('execution', record['host_uuid'], record)  # unchanged: writes nothing (part 1 R1, N6)
+        assert runtime.changes(card['version'])['rows'] == []
+        store.agy_put('execution', record['host_uuid'], {**record, 'own_turn': 'running'})
         changed, = runtime.changes(card['version'])['rows']
         assert changed['version'] > card['version'] and changed['updated_at'] is not None
     finally:

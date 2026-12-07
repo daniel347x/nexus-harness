@@ -121,7 +121,7 @@ flowchart LR
     Proof["verify_native_delivery: exact ranges and consuming invocation"]
     Reconcile["Delivery.reconcile: result and batch state"]
     Put["Delivery.put"]
-    Store["Store.agy_put: JSON body, version and commit"]
+    Store["Store.agy_put: on change only: JSON body, version and commit"]
     Sync["Syncer._sync_hook to _inline: raw files and log fsync"]
     Read["Runtime.state or bound context"]
     Post --> Retain --> Prepare --> Emit
@@ -136,9 +136,11 @@ progress, scans every batch, rechecks result ranges, and writes batch states.
 Its `reconcile_inline` path also rereads retained originals to verify inline delivery.
 `Delivery.put` is intentionally visible in this slice despite being a thin wrapper:
 it is the consequential boundary from a status read into durable writes.
-`Store.agy_put` does not suppress unchanged JSON bodies; each write advances the
-execution's backend change version. Ordinary batch commits invoke the shared sync
-hook; `_inline` may wait on its raw lock and fsync on the calling thread.
+`Store.agy_put` writes only on change: it reads the stored body by key first, and a
+body whose JSON text equals it returns with no statement, commit, version bump or sync
+(part 1 R1, [ap:HD87GC]). Each changed write advances the execution's backend change
+version. Ordinary batch commits invoke the shared sync hook; `_inline` may wait on its
+raw lock and fsync on the calling thread.
 
 `Transcript.observe` reads and verifies the native file prefix, retaining exact bytes
 and normalized native records. `context_report` then decodes **all native records for
@@ -162,7 +164,7 @@ retained native history, R its result history, B its batches and U its input rec
 | Operation | Reads | Writes | Store sync | Cost class and known callers |
 | --- | --- | --- | --- | --- |
 | `state` | Execution; native transcript; native/result/batch/call/receipt histories; context | Source/native records, reconciliation, receipts and execution saves when attached to an observed owner | Yes, conditional on reconciliation | History scans and proof work, file I/O and reply copying. `oc_agy.wait`, readiness, info, seat lifecycle; App conversation, authority, Refine and reconnect. |
-| `list` | Every execution record, then `state` for each selected execution | Same as each selected `state` | Yes, conditional | Full execution decode plus multiplied live-state work; selection happens after inventory read. `oc_agy.records` with a socket or id filter only (an unfiltered call is refused client-side): socket lookup. |
+| `list` | Only its matches: `execution_ids` by key, or `socket` through the `agy_versions_by_socket` index (Catalog-normalized), then `state` for each | Same as each selected `state` | Yes, conditional | At most 200 rows of multiplied live-state work; neither filter is refused `unfiltered_list` before any read, and more than 200 ids or socket matches `limit_too_large` (part 1 R1, [ap:HD87GC]). `oc_agy.records` with a socket or id filter only (it also refuses an unfiltered call client-side): socket lookup. |
 | `changes` | Indexed changed execution page and each card's stored delivery history | None | No | Indexed page plus result-report work per row, not constant-size metadata only. App list follower, Program Core feed and agy- prefix resolution (`oc_agy.resolve_id`, pages of 200). |
 | `select` | Indexed stored role/program/socket/parent/execution selection and card delivery reports | None | No | Selected rows plus their result histories; no implicit cap. App inventory, Program Core feed, and `oc_agy.select` for launches, Conductor forks and `seat forks` (a host without `select` is refused, never listed whole). |
 | `inputs` | Execution and all U receipts, sorted by acceptance and UUID | None | No | O(U log U) work and O(U) memory even for an interval. Program Core input observation. |
@@ -237,7 +239,7 @@ raw files, immutable result artifacts or native conversation history.
 ## Scaling and neighboring work
 
 The main scaling boundaries are history-sized parsing and proof work on the shared
-loop; repeated unchanged result writes and version churn; full-history card reports
+loop; full-history card reports
 behind otherwise indexed feeds; state/list reply size; native file and artifact
 retention; and one process tree plus host descriptors/tasks per frontend with no
 idle reap. Large output limits do not bound these internal costs.

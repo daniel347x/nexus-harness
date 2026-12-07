@@ -164,10 +164,11 @@ pass before mutating `host.sqlite3`).
 
 The important Neon path is still synchronous:
 `Runtime.state` → `Delivery.reconcile` → `Delivery.put` → `Store.agy_put`
-→ non-deferred `Store.batch` → `Syncer._sync_hook` → `_inline`.
-Reconciliation writes result records even when their observed disposition
-did not change; each write advances the backend version. A top-level read
-can therefore perform many durable commits on the shared core loop.
+→ non-deferred `Store.batch` → `Syncer._sync_hook` → `_inline`, for each
+record whose JSON text changed: `Store.agy_put` reads the stored body by key
+first and returns, with no statement, commit, version bump or sync, when the
+text is equal (part 1 R1, [ap:HD87GC]). A top-level read that changes records
+can therefore still perform durable commits on the shared core loop.
 `context_report` asks `agy_records('native', host_uuid)` and JSON-decodes
 every matching retained native record for that execution before choosing
 the current generation's latest completed invocation. This is not an

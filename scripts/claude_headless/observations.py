@@ -417,7 +417,7 @@ def watched_snapshot(host, target):
 #   id=opc@ObservationLedger,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact indexed raw-input/task and process witnesses retain the unchanged cancellation proof; ownership chains, the switch inventory's stored owners and a wake's observer are read by key (cards, exact gets, live sessions), and in-flight retirements come from the agenda, never every record or observation; an inventory rewrites a row and emits observation_inventoried only when the rebuilt row differs from the stored one (apart from save's own stamps), so the task progress frames that re-run it add no rows; terminal/readback receipts survive lost replies and restart.,
+#   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact indexed raw-input/task and process witnesses retain the unchanged cancellation proof; ownership chains, the switch inventory's stored owners and a wake's observer are read by key (cards, exact gets, live sessions), and in-flight retirements come from the agenda, never every record or observation; an inventory rewrites a row and emits observation_inventoried only when the rebuilt row differs from the stored one (apart from save's own stamps); task_event runs it only for a task with no row or at a terminal frame whose row lacks its source or tool_use_id, never on a progress frame for a known row; terminal/readback receipts survive lost replies and restart.,
 # ]
 class ObservationLedger:
     def __init__(self, host):
@@ -529,14 +529,15 @@ class ObservationLedger:
         if not isinstance(task_id, str) or not isinstance(run, str):
             return
         row = self.get(identity('claude', session.record['execution_id'], session.generation, task_id, run))
-        if not row or not row.get('detachable') or not row.get('source') or not row['owner'].get('tool_use_id'):
-            # Terminal projection has not removed the old task yet. Capture its full input
-            # now as well as at switch time, so a natural completion cannot erase the wait.
+        status = (event.get('patch') or {}).get('status') or event.get('status')
+        if not row or (status in TERMINALS and (not row.get('source') or not row['owner'].get('tool_use_id'))):
+            # First sight, or a terminal whose input is still unresolved: terminal projection has not removed the
+            # task yet, so capture its full input now as well as at switch time, so a natural completion cannot
+            # erase the wait. Never on a progress frame for a known row ([ap:I4WXPW]): at most twice per task.
             self.inventory()
             row = self.get(identity('claude', session.record['execution_id'], session.generation, task_id, run))
             if not row:
                 return
-        status = (event.get('patch') or {}).get('status') or event.get('status')
         if status in TERMINALS:
             classification = recognize(((row.get('source') or {}).get('input') or {}).get('command'))
             if classification['detachable'] and row.get('native_task_type') in (None, 'local_bash'):

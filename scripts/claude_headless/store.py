@@ -1201,14 +1201,19 @@ class Store:
     #   id=opc@Store.agy_put,
     #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Write a Neon record and advance its backend-only owner version atomically, even for an unchanged body; execution writes also update indexed launch facts and last-write time. Uses an ordinary non-deferred Store.batch and its durability hook, without Claude session writes or Catalog hooks.,
+    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically; execution writes also update indexed launch facts and last-write time. Uses an ordinary non-deferred Store.batch and its durability hook, without Claude session writes or Catalog hooks.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
-        """One transaction for the record, version and selectors; events are not the change cursor."""
+        """One transaction for the record, version and selectors; events are not the change cursor. An unchanged
+        body (the same JSON text as the stored one, compared verbatim) writes nothing ([ap:NQ6Z23] N6)."""
         if kind not in ('execution', 'receipt', 'control', 'hook', 'call', 'result',
                         'batch', 'source', 'native'):
             raise ValueError('unsupported Antigravity record kind')
         text = json.dumps(body, ensure_ascii=False)
+        stored = self.db.execute('SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
+                                 (kind, host_uuid, str(key))).fetchone()
+        if stored is not None and stored[0] == text:
+            return
         with self.batch():
             self.db.execute("UPDATE agy_meta SET value=CAST(value AS INTEGER)+1 WHERE key='version'")
             version = self.agy_version()

@@ -81,7 +81,8 @@ def test_u2_stored_neon_reads_write_and_commit_nothing(observation_owner, monkey
 
 
 def test_u2_settled_state_rewrites_without_native_progress(observation_owner, monkeypatch):
-    """Sections 2.4 and 7.2 propose removing these writes; today they are not zero."""
+    """Sections 2.4 and 7.2 propose removing these writes; today they are not zero. Since part 1 R1 (N6) the six puts
+    of an unchanged settled state commit once: only the source record's observed_at stamp changes. R2 removes it."""
     owner = observation_owner
     settle(owner)
     runtime, store = owner.runtime, owner.runtime.store
@@ -104,7 +105,7 @@ def test_u2_settled_state_rewrites_without_native_progress(observation_owner, mo
             }
             assert observed == {
                 'writes': {'source': 1, 'execution': 2, 'result': 2, 'batch': 1},
-                'commits': 5, 'sql_commits': 5, 'syncs': [False] * 5, 'version_delta': 6,
+                'commits': 1, 'sql_commits': 1, 'syncs': [False], 'version_delta': 1,
             }, observed
             assert state['phase'] == 'done' and state['delivery']['complete']
             assert owner.path.read_bytes() == transcript_bytes

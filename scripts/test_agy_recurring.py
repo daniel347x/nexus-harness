@@ -278,8 +278,9 @@ def test_c2_c4_three_turns_identical_wake_immutability_and_read_only_turn_reply(
             receipt_before = rig.host.store.agy_get('receipt', session.sid, mids[0])
             session.reconcile_receipts()
             assert rig.host.store.agy_get('receipt', session.sid, mids[0]) == receipt_before
-            # (Only session.save() bumps version once; receipts themselves were not rewritten)
-            assert rig.host.store.agy_version() == ver_before + 1
+            # Neither are the receipts rewritten, nor does session.save() of an unchanged record advance the version
+            # (part 1 R1, N6: Store.agy_put writes only on change).
+            assert rig.host.store.agy_version() == ver_before
 
             # C4: turn_reply works purely from committed Store rows (PRAGMA query_only + Path.open blocked)
             rig.host.store.db.execute('PRAGMA query_only=ON')
