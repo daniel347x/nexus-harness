@@ -630,6 +630,15 @@ def program_activity(records, params=None, now=None):
     return {'programs': kept, 'as_of': int((time.time() if now is None else now) * 1000)}
 
 
+def _undelivered_input_ids(store, record, sid):
+    """Record-only B1 fact: pending withheld or uncertain inputs, unless this process is visibly working."""
+    if record.get('owner') in ('host', 'draining') and record.get('native_session_state') in ('running', 'requires_action'):
+        return []
+    return [mid for mid in record.get('pending_message_uuids') or []
+            if (receipt := store.get('receipts', sid, mid)) and not receipt.get('completed')
+            and receipt.get('status') in ('withheld', 'uncertain')]
+
+
 # @beacon[
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
@@ -700,6 +709,7 @@ class NativeSession:
 
     def update(self, **values):
         self.record.update(values)
+        self.record['input_undelivered'] = _undelivered_input_ids(self.store, self.record, self.sid)
         from .settlement import settlement_blockers
         blockers = settlement_blockers(self.record, require_native=True,
             ignore_control=(self.settlement_probe or {}).get('request_id'))
@@ -5303,7 +5313,7 @@ class Host:
     #   id=opc@Host.reconcile_pending_inputs,
     #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Settles user inputs from named primary results of any origin; same-generation started or delivered-steer evidence before an idle closed result releases unmatched holds as stale uncertain (never a mere Send acknowledgement). Recovery-action receipts keep their user-origin-only rule. Journals each in one batch, also on reconstruct; never replays or uses time.,
+    #   comment=Settle named primary receipts of any origin and write the current input's typed last_outcome in the same batch; retain stale-input evidence and recovery-origin rules without replay, and publish stuck-input facts on nonresident records too.,
     # ]
     def reconcile_pending_inputs(self, record, *, message_uuids=()):
         """Reconcile only evidence-backed input holds, live or reconstructed, without reclassifying results.
@@ -5315,6 +5325,8 @@ class Host:
         Recovery-action receipts retain their existing user-origin-only result rule, including on
         reconstruct; neither a background result nor the stale rule changes recovery disposition.
         Receipt/result/event/pending changes share the stdout batch, or one local batch at startup.
+        A completed current input also writes last_outcome in that batch, from the already classified primary
+        result. Its timestamp is a displayed fact, never an age or a retry decision.
         """
         sid = record['native_uuid']
         pending = set(record.get('pending_message_uuids') or [])
@@ -5377,6 +5389,10 @@ class Host:
                 receipt.update(settlement_cursor=cursor, settlement_evidence=evidence)
                 if named is not None:
                     receipt.update(status='completed', completed=True)
+                    if generation == record.get('generation') and record.get('last_input_uuid') in (None, mid):
+                        outcome = ('interrupted' if named.get('category') == 'interrupted' else
+                                   'failed' if named.get('terminal_error') or named.get('is_error') else 'succeeded')
+                        record['last_outcome'] = {'input': mid, 'outcome': outcome, 'at': time.time()}
                 else:
                     receipt.update(status='stale', released_as_stale=True, effects='uncertain')
                 self.store.put('receipts', sid, receipt, mid)
@@ -5387,6 +5403,7 @@ class Host:
                 session.update(pending_message_uuids=sorted(pending))
             else:
                 record['pending_message_uuids'] = sorted(pending)
+                record['input_undelivered'] = _undelivered_input_ids(self.store, record, sid)
                 self.store.put('sessions', sid, record)
 
     def live_work(self, sid):
