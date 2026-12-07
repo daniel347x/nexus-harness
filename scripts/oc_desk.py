@@ -232,7 +232,7 @@ def caller_allowed(run=None, *, caller_details=None, categories=("desk", "manage
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=desk run, the Desk's start (the engine's keeper pass waits for it synchronously, up to 120 s): validates a batch, marks standing role targets unaccepted, reads the modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat, returning desk-run/1 once it has started; no nexus-data lock and no Git write. Its first message carries Dan's recent conversation with the Manager (text only, and the turns about each program in the batch), saved as conversation.md in the run folder. Explicit dry run only prints the first message and writes nothing.,
+#   comment=desk run, the Desk's start (the engine's keeper pass waits for it synchronously, up to 120 s): validates a batch, marks standing role targets unaccepted, reads the modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat, returning desk-run/1 once it has started. cmd_run itself takes no nexus-data lock and writes no Git, but main's receipt repair runs before it, and a keeper-started child counts as a terminal caller. Its first message carries Dan's recent conversation with the Manager (text only, and the turns about each program in the batch), saved as conversation.md in the run folder. Explicit dry run only prints the first message and writes nothing.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None):
     if reason := caller_allowed(caller_details=caller_details, categories=("terminal", "manager", "desk", "other")):
@@ -788,10 +788,10 @@ def _explain_line(result):
 #   id=opc-memory@ExplainCard,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=One card's recovery visit under the caller's card lock: reads back before minting finds socket sessions confirms first input and commits only report through the locked memory writer; failed manual retries preserve the old field until a new session exists.,
+#   comment=One card's recovery visit under the caller's card lock: read back before minting find socket sessions confirm first input and commit only report through the locked memory writer. Automatic writers carry MGR_TOOL.desk_report so shared launch admission and helpers cannot use Neon; failed manual retries preserve the old field until a new session exists.,
 # ]
 class _ExplainCard:
-    """One locked visit; external effects precede the report-only locked field merge."""
+    """One locked visit; stamp automatic writers as background before the report-only locked field merge."""
     def __init__(self, cfg, rid, path, *, again, writer, door, start, dock_pages, socket_sessions, first_input):
         self.cfg, self.rid, self.path, self.again = cfg, rid, path, again
         self.writer, self.door, self.start = writer, door, start
@@ -937,6 +937,11 @@ class _ExplainCard:
                 except Exception as error:
                     return self.fail(f"could not tell whether a writer already started on {socket}: " + _explain_error(error))
             argv[argv.index("--agent") + 1] = self.cfg["desk_reports"]["writer"]
+            # Desk reports start autonomously after a batch, unlike ordinary HTML writer jobs.
+            if "--row" in argv:
+                argv[argv.index("--row") + 1] = "MGR_TOOL.desk_report"
+            else:
+                argv += ["--row", "MGR_TOOL.desk_report"]
             if "--json" not in argv:
                 argv.append("--json")
             if "--no-map" not in argv:
@@ -1359,7 +1364,7 @@ def build_parser():
 #   id=opc-memory@desk_main,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Dispatches the live Desk commands with the shared memory config and explicit exits for done refusal bad input and seat launch failure (a MemoryWriter Busy is an exit 1 FAILED). Before a writing command by a Desk, Manager or terminal caller it reads the run.json of every Desk run folder ever written and syncs each finished, unsynced run through MemoryWriter, a writer.lock wait before the command's own; never for the read-only ones (status cards settled history conversation, mode --show) or a dry run.,
+#   comment=Dispatches the live Desk commands with the shared memory config and explicit exits for done refusal bad input and seat launch failure (a MemoryWriter Busy is an exit 1 FAILED). Before any command but the read-only ones (desk run included) by a Desk, Manager or terminal caller (a keeper-started child is terminal: no execution id, no runtime ancestor) it reads the run.json of every Desk run folder ever written and syncs each finished, unsynced run through MemoryWriter, a writer.lock wait before the command's own; never for the read-only ones (status cards settled history conversation, mode --show) or a dry run.,
 # ]
 def main(argv=None):
     args = build_parser().parse_args(argv)

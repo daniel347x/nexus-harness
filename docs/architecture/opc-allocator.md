@@ -30,6 +30,7 @@ flowchart TD
     Ladder["read_ladder_policy: the seat-ladders page<br/>→ ladder_policy (ladders, no_chinese, cash_routes)"]
     Step["step_down: DeepSeek request → coldest open pool<br/>(ladder order breaks ties; wall and closed skipped);<br/>else the next open rung"]
     Seat["helper_seat / worker_seat<br/>one 🎛️ line; warns and steps down, never refuses"]
+    Background["background_seat_policy.check_launch<br/>standing or background role: Neon refused<br/>independent of posture and ladders"]
 
     Keeper --> Agent
     Agent --> Posture
@@ -45,12 +46,17 @@ flowchart TD
     Bands --> Step
     Ladder --> Step
     Step --> Seat
+    Seat --> Background
 ```
 
 The agent's decision is judgement, not a solver: it keeps or closes families for a
 program, holds a program, or names seat defaults, and writes that as the line. An
 explicit `--model` on a start pins a pool unless the program's line closes it.
 Company-facing programs exclude Chinese models through the ladder policy.
+Standing/background launchers additionally exclude Neon, including programless fleet passes and helpers of
+background parents. `pick_standing`, optimizer selection and boom selection skip old Neon rungs; shared launch
+admission refuses explicit overrides and retained background resume/load attempts. This is the temporary
+hard-coded policy, not the later standing-agent registry. Ordinary program workers and Conductors are unchanged.
 
 ## The deterministic look engine (installed on demand)
 

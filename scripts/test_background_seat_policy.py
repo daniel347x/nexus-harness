@@ -1,0 +1,148 @@
+"""The explicit Neon exclusion is independent of posture, ladders and program ownership."""
+import pytest
+
+import background_seat_policy as policy
+import oc_backend
+import oc_seat
+
+
+@pytest.mark.parametrize("stamp", [
+    {"standing_role": "inbox"}, {"standing_role": "allocator"}, {"standing_role": "watch"},
+    {"row": "MGR_TOOL.boom"}, {"row": "MGR_TOOL.finder"}, {"row": "MGR_TOOL.desk_report"}, {"row": "ANALYST.wallclock"},
+    {"launcher": "oc_optimizer.fleet"}, {"launcher": "oc_view.answer"},
+    {"launcher": "memory.claim-writer"}, {"role": "engine-daily"}, {"role": "background helper"},
+])
+@pytest.mark.parametrize("choice", [
+    {"agent": "quick-neon-xhigh"}, {"model": "antigravity/gemini-4-neon#xhigh"},
+    {"model": {"providerID": "antigravity", "id": "gemini-4-neon"}},
+])
+def test_all_background_stamps_refuse_native_alias_and_actual_model(stamp, choice, monkeypatch):
+    monkeypatch.setenv("OC_SEAT_POSTURE", "off")
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        policy.check_launch(**choice, **stamp)
+
+
+@pytest.mark.parametrize("model", [
+    "kimi-code-plan-global/k3.1-pro", "openai/gpt-6.1-sol", "anthropic/claude-opus-5-5",
+    "xai/grok-4.7", "opendesign/deepseek-v4.1-flash", "google/gemini-3.8-flash",
+])
+def test_every_non_neon_provider_remains_allowed(model):
+    policy.check_launch(model=model, standing_role="allocator")
+
+
+def test_ordinary_neon_workers_conductors_and_human_managers_remain_allowed():
+    for stamp in ({}, {"row": "IMPL.primary"}, {"standing_role": "conductor"}, {"standing_role": "primary"}):
+        policy.check_launch(agent="quick-neon-xhigh", **stamp)
+
+
+@pytest.mark.parametrize("start", [oc_seat.start_quick, oc_seat.start_quick_agy])
+def test_shared_native_start_refuses_before_any_host_or_first_input(start, monkeypatch):
+    monkeypatch.setattr(oc_seat.oc_agy, "connect", lambda **kw: pytest.fail("host contact"))
+    monkeypatch.setattr(oc_seat, "record_first_input", lambda *a, **kw: pytest.fail("first-input write"))
+    with pytest.raises(oc_backend.SeatError, match="Neon is forbidden"):
+        start(agent="quick-neon-xhigh", socket="[ap:BG0001]", row="ANALYST.wallclock")
+
+
+def test_memory_launcher_refuses_neon_before_any_effect(tmp_path):
+    from memory.seats import start_seat
+    with pytest.raises(oc_backend.SeatError, match="Neon is forbidden"):
+        start_seat("desk", tmp_path, "A test prompt", model="antigravity/gemini-4-neon",
+                   effort="xhigh", context_target=0.3)
+
+
+def test_standing_adoption_and_explicit_override_refuse_before_page_or_commit():
+    from engine.seats import Seats, load
+    from engine.store import Store
+    seats = Seats(Store.memory(), load())
+    for role in ("allocator", "inbox", "watch"):
+        with pytest.raises(ValueError, match="Neon is forbidden"):
+            seats.hand_over(role, to="agy-11111111-2222-4333-8444-555555555555", title="Watch test")
+        assert seats.holder(role) is None
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        seats.hand_over("allocator", agent="quick-neon-xhigh")
+
+
+@pytest.mark.parametrize("role, environment", [
+    ("gatherer", "OC_VIEW_RESEARCH_AGENT"), ("answerer", "OC_VIEW_ANSWER_AGENT"),
+    ("finder", "OC_VIEW_FIND_AGENT"),
+])
+def test_boom_overrides_and_old_ladders_never_restore_neon(role, environment, monkeypatch):
+    import oc_view_research as research
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        research.seat_choices(role, "quick-neon-xhigh", reading=({}, {}))
+    monkeypatch.setenv(environment, "quick-neon-xhigh")
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        research.seat_choices(role, reading=({}, {}))
+    monkeypatch.delenv(environment)
+    ladder = research.BOOM_ROLES[role][0]
+    choices = research.seat_choices(role, reading=({}, {
+        ladder: {"preferred": ["neon-xhigh", "sol61-xhigh"], "last_resort": ["neon-xhigh"]}}))
+    assert choices == ["quick-sol61-xhigh"]
+
+
+def test_boom_helper_override_refuses_neon(monkeypatch):
+    import oc_view_research as research
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        research.helper_agent_choice("quick-neon-xhigh")
+    monkeypatch.setenv("OC_VIEW_HELPER_AGENT", "quick-neon-xhigh")
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        research.helper_agent_choice()
+
+
+def test_an_explicit_non_neon_choice_is_not_refused_because_of_an_unused_neon_environment(monkeypatch):
+    import oc_view_research as research
+    import oc_view_answer as answering
+    for role in ("gatherer", "answerer", "finder"):
+        monkeypatch.setenv(research.BOOM_ROLES[role][2], "quick-neon-xhigh")
+        choices = research.seat_choices(role, "quick-sol61-xhigh", reading=({}, {}))
+        assert choices[0] == "quick-sol61-xhigh"
+    assert answering.answer_agent_choice("quick-sol61-xhigh") == "quick-sol61-xhigh"
+    monkeypatch.setenv("OC_VIEW_HELPER_AGENT", "quick-neon-xhigh")
+    assert research.helper_agent_choice("quick-sol61-xhigh") == "quick-sol61-xhigh"
+
+
+def test_background_parent_cannot_hide_its_policy_with_a_child_row(monkeypatch):
+    monkeypatch.setattr(oc_seat, "quick_parent", lambda handle: ("ses_background_parent", None))
+    monkeypatch.setitem(oc_seat._BACKGROUND_PARENTS, "ses_background_parent", "Desk")
+    monkeypatch.setattr(oc_seat, "helper_seat", lambda agent, **kw: (agent, None, None))
+    with pytest.raises(oc_backend.SeatError, match="Neon is forbidden"):
+        oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:BG0001]",
+                            parent_seat="ses_background_parent", row="IMPL.primary")
+
+
+@pytest.mark.parametrize("operation", ["resume", "load"])
+def test_old_standing_native_records_cannot_create_new_generations(operation, monkeypatch):
+    import oc_agy
+    class Host:
+        health = {"antigravity_operations": ["resume", "load"], "antigravity_native_resume": 1,
+                  "antigravity_native_load": 1}
+        def call(self, *args, **kwargs):
+            assert kwargs["operation"] == "state", "No mutation may reach the host"
+            return {"execution_id": "agy-fixture", "labels": {"standing_role": "allocator"}}
+    with pytest.raises(oc_backend.SeatError, match="Neon is forbidden"):
+        getattr(oc_agy, operation)(Host(), "agy-fixture")
+
+
+def test_a_retained_background_source_cannot_be_forked_into_an_unstamped_neon_child():
+    import oc_agy
+    class Host:
+        health = {"antigravity_operations": ["fork"], "antigravity_native_fork": 1}
+        def call(self, *args, **kwargs):
+            assert kwargs["operation"] == "state", "No fork may reach the host"
+            return {"execution_id": "agy-fixture", "labels": {"standing_role": "allocator"}}
+    with pytest.raises(oc_backend.SeatError, match="Neon is forbidden"):
+        oc_agy.fork(Host(), "agy-fixture", host_uuid="11111111-2222-4333-8444-555555555555")
+
+
+def test_legacy_standing_lifetime_stamp_alone_is_enough_to_refuse_a_new_generation():
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        policy.check_record({"labels": {"lifetime_class": "standing", "kind": "seat"}})
+
+
+@pytest.mark.parametrize("role", [
+    "TEST_ANALYST", "test sidecar", "sidecar", "parallelization sidecar", "THE_TOWER",
+    "INBOX_AGENT", "ALLOCATOR_AGENT",
+])
+def test_legacy_background_role_spellings_do_not_restore_neon(role):
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        policy.check_launch(model="antigravity/gemini-4-neon", role=role)

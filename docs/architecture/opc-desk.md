@@ -47,7 +47,20 @@ sequenceDiagram
 - **The order is kept:** a batch whose only urgent items are the Desk's first (the allocator's notices, a question)
   is offered before the primary sees it; a batch with another urgent item sends its at-once copy first, and the offer
   follows on the sent batch (`_copy_first`, `_owe_note`, `_desk_note`).
-- **What the start does not touch:** `desk run` takes no nexus-data lock and writes nothing to Git.
+- **What the start can touch: nexus-data's lock.** `cmd_run` itself takes no lock and writes no Git, but
+  `oc_desk.main` runs first, and for any command but the read-only ones (`run` included) whose caller category is
+  desk, manager or terminal it syncs every finished, unsynced run's receipts through `MemoryWriter` (`writer.lock`,
+  2 s polls up to 900 s) before `cmd_run` starts. A keeper-started child is a **terminal** caller: `oc-engine.service`
+  sets no `CC_CONTEXT_EXECUTION_ID`, `OPENCODE_SESSION_ID` or `AGY_CONTEXT_EXECUTION_ID`, and no Claude, OpenCode or
+  Antigravity process is its ancestor (`oc_doorbells.calling_runtime`, `oc_managers.caller_of`,
+  `memory.seats.caller_details`). So an old unsynced run can hold the keeper's pass behind the export's lock until
+  the 120 s timeout kills the child, before any Desk seat starts. Observed 12-07 about 09:55Z: 394 run folders, none
+  finished and unsynced, so the path was idle then; it is source-derived, not seen to fire.
+- **What the timeouts establish:** exit None after 120 s says only that the child gave no exit in 120 s and was
+  killed; it does not say whether a seat had already started (a started seat keeps running, and its `run.json` exists
+  in the run folder). The batch then gets that outcome recorded by this pass. The 180 s `DESK_CLAIM` is a different
+  case: a later pass finding `offering` still on the row (the offering pass died before recording anything) marks it
+  `unknown` and gives the whole batch to the primary, again with no knowledge of any seat.
 
 ## The engine's retention, in the same pass
 
@@ -95,7 +108,7 @@ flowchart TB
 
 | Command | Reads first | Writes | Waits on | When the wait runs out |
 |---|---|---|---|---|
-| any writing command by a Desk, Manager or terminal caller (`oc_desk.main`) | every `desk/runs/DK-*/run.json` ever written | each finished, unsynced run's receipts | `writer.lock`, once per such run, before the command itself | the command fails before it starts |
+| any command but the read-only ones, `desk run` included, by a Desk, Manager or terminal caller (the keeper's child is terminal) (`oc_desk.main`) | every `desk/runs/DK-*/run.json` ever written | each finished, unsynced run's receipts | `writer.lock`, once per such run, before the command itself | the command fails before it starts |
 | `desk rule` | the run, its batch, the draft; the index for the quotation check; the day's ruling folder at HEAD | one ruling file (`MemoryWriter`), then the message, `run.json` | SQLite up to 10 s; the counters `flock` (no limit); `writer.lock` up to 900 s; the delivery; the level-5 ingest child up to 900 s | `FAILED: nexus-data busy`, exit 1: the DR id is spent, nothing is committed or sent, the item keeps no ruling |
 | `desk close`, `confirm`, `overrule`, `wipe` (`cmd_fate`) | every ruling ever written (`read_rulings(cfg)`, 734 at the 12-07 incident), to find one id | the ruling's state and fate, re-read at HEAD under the lock | `writer.lock` up to 900 s | exit 1, the ruling keeps its old state |
 | `desk finish` | every ruling ever written, to find this run's | receipt fields of the run's rulings (`sync_receipts`), then `run.json` | `writer.lock` up to 900 s | the run stays `finished` and unsynced; the next writing command syncs it |

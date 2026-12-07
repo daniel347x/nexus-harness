@@ -191,7 +191,7 @@ def maintain(db, cfg, *, rebuild=False, retire=None):
 #   id=opc-memory@vector_source,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Search's vector leg: loads generation-matched named-space matrices from vectors/ and scores packed coordinates in float blocks; a level whose matrix is stale (vec_generation bumped by any ingest that replaced a document or any embed) is rebuilt inline first (level_matrix, build_matrix: every vector of the level streamed from the index), so a read can rewrite the cache. 200-candidate retrieval.,
+#   comment=Search's vector leg: loads generation-matched named-space matrices from vectors/ and scores packed coordinates in float blocks; each level it scores whose matrix does not match (vec_generation bumped by upsert_doc replacing an existing document, by save_vectors saving any vector, or by compact; or a changed index identity, space, encoding or file stamp) is rebuilt inline first, SELECT-only on SQLite (level_matrix, build_matrix: every vector of the level streamed from the index), so a read can rewrite the cache. 200-candidate retrieval.,
 # ]
 def source(store, phrasings: list[str], levels: list[int], *, cfg: dict | None = None) -> dict | None:
     """Score the named model space in either encoding without another full float cache."""

@@ -21,7 +21,8 @@ flowchart TB
     Front["claude-reader<br/>reader._Reader<br/>queue, held callers and nonblocking reply sender"]
     Query["Four claude-rq workers by default<br/>reader._WorkerProcess<br/>one interpreter and read-only connection each"]
     Bulk["One claude-rbulk worker<br/>inventory by all; Neon changes from 0"]
-    Catalog["Committed Claude cards and catalog_meta<br/>catalog.Cards: core record hooks and bounded rebuild"]
+    Catalog["Committed Claude cards and catalog_meta<br/>cards.derive adds card_writer.claude_card as card1<br/>CARD_FORMAT 3: one background restage"]
+    Tick["reader.CorePage: one memfd, core writer<br/>tick_mono_ns, tick_wall_ms, ticks"]
     DB["host.sqlite3<br/>Store records, events, receipts and journals"]
     Native["Resident Claude NativeSession tasks<br/>writer, stdout, stderr, exit and controls"]
     Neon["Antigravity Runtime.dispatch<br/>mutations and native boundaries; stored reads only while the Reader is off"]
@@ -45,6 +46,9 @@ flowchart TB
     Neon -->|"stored reads, Reader off"| AgyReads
     AgyReads --> DB
     Bulk --> Catalog
+    Core -->|"serve creates; measure_loop_lag writes each wake"| Tick
+    Tick -.->|"descriptor handed at child spawn; age read after durability fence"| Query
+    Tick -.-> Bulk
     Core --> Native
     Core --> Neon
     Core --> DB
@@ -66,6 +70,24 @@ and `Host.__init__` retain the host lock and startup operation identity.
 The Reader switch is stored in `catalog_meta.reader`, defaulting to off;
 `FrontDoor.route` also requires a serving Catalog for card-based verbs.
 An in-process Host without a fork parent has no Reader service.
+
+`Host.serve` creates `reader.CorePage` before starting the attached parts.
+Its descriptor reaches every Reader child, including a replacement child,
+through the fork parent's descriptor handoff. `Host.measure_loop_lag` writes
+the page at every one-second wake; it writes no store row. Query and bulk
+workers compute `writer.tick_age_ms` from the shared monotonic stamp only
+after their durability fence. Host card writers are stalled above 10,000 ms;
+the `session_card` store-kind table also defines the engine's 30,000 ms bound.
+A Reader never asks or waits for the core to supply that age.
+
+Card answers carrying `card1` gain `writer` on the body and on `card1`.
+Every `changes` answer also carries top-level `writer`, including empty and
+held-deadline answers. The stored card remains unchanged. Filtered Neon
+`list` rows are state projections without `card1` and gain neither key;
+callers needing the lifecycle card read `card`. The stored-form adapters
+preserve answer-time age, so `session_card.phase` reads a stalled card
+`unknown`. The Neon legacy phase switch is a separate H2 activation piece
+([ap:W43TUI]), not part of the additive H1 landing.
 
 ## Exact routing, not a generic read/write split
 
@@ -169,7 +191,7 @@ channels have a different lifetime.
 |---|---|
 | `metrics.VerbCounters` via `Host.connection` | Parsed core request through written reply: counts, errors/lost replies, total/max latency, latency buckets and reply bytes, per method (`verbs`), per operation (`verbs_by_operation`) and per caller label (`verbs_by_caller`; P1 [ap:NQ6Z23] §5.2). It includes await time; it is not core CPU time and excludes requests routed before the timer starts. |
 | `metrics.StepRecorder` | Individual event-loop callbacks holding the thread at least 50 ms, coroutine/verb/operation/caller and peer-pid attribution and busy fraction. It is not a complete end-to-end request trace. |
-| `Host.measure_loop_lag` | Loop scheduling delay sampled independently; load/startup evidence is exposed by `Host.load_health`. |
+| `Host.measure_loop_lag` | Loop scheduling delay sampled independently; load/startup evidence is exposed by `Host.load_health`. Each wake also writes the memory-only `CorePage` that Readers use for card writer age. |
 | `reader.ReaderLink.health`, `DoorLink` | Reader handoffs, refusals, queues, held/running/sending work, process RSS/CPU, door `to_core` / `to_reader`, stage histograms, and the Reader's answers per operation and per caller (`health.reader.verbs_by_operation`, `verbs_by_caller`: the core's fields and keys, every front since the core started; a held request is timed from its last look). These calls do not enter the core verb timer. |
 | `call_timing.CallTimings.observe` | Native model-call send/first-token/last-token clocks, with late-read qualification. This is not the host IPC latency meter. |
 | `metrics.render`, `render_reader`; `scripts/oc_claude.py:main` | `oc.sh claude health` presents the above counters; `--json` retains the underlying fields. Health capability flags do not certify native work, collection or feature acceptance. |

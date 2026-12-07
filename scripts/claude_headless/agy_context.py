@@ -32,6 +32,9 @@ def positive_count(value, *, zero=True):
 
 
 MORE_TO_OBSERVE = 'more to observe'  # a page bound stopped the observation; the rest is the next page
+# A completed GENERIC (tool) step ends DONE or one of these; every other row type completes only DONE. CANCELED is
+# what Antigravity writes for a tool call cut by a close in the middle of the call ([ap:UMNHM5]).
+GENERIC_ENDS = ('ERROR', 'INVALID', 'CANCELED')
 
 
 def _continuity(source):
@@ -223,7 +226,8 @@ class Transcript:
     its exact task's system completion or native async marker with later
     contiguous complete progress can settle it here, without changing the
     recorded status or claiming native turn/task/wake settlement. Completed
-    generic ERROR rows are tool facts, not successful model usage or turn errors.
+    generic ERROR, INVALID and CANCELED rows (``GENERIC_ENDS``; CANCELED is a tool
+    call cut by a close mid-call) are tool facts, not successful model usage or turn errors.
     Replacement, changed prefixes and malformed records are unavailable facts;
     they are never silently treated as a new empty trajectory.
     """
@@ -296,7 +300,7 @@ class Transcript:
                     not isinstance(candidate.get('type'), str) or
                     not isinstance(candidate.get('source'), str) or
                     (candidate.get('status') not in ('DONE', 'RUNNING') and not (
-                        candidate.get('status') in ('ERROR', 'INVALID') and candidate['type'] == 'GENERIC')) or
+                        candidate.get('status') in GENERIC_ENDS and candidate['type'] == 'GENERIC')) or
                     any(candidate.get(key) is True for key in
                         ('truncated', 'content_truncated', 'is_truncated', 'partial'))):
                 return None
@@ -470,7 +474,7 @@ class Transcript:
                         if cand_status == 'RUNNING':
                             batch_pending = 'native parallel step pending: RUNNING at step ' + str(cand_step)
                             break
-                        if cand_status not in ('DONE', 'ERROR', 'INVALID'):
+                        if cand_status != 'DONE' and cand_status not in GENERIC_ENDS:
                             raise ValueError('native record has an unsupported completion status')
                         seen_steps.add(cand_step)
                         batch.append((cand, scan_line, scan_pos, scan_end))
@@ -504,7 +508,7 @@ class Transcript:
                     if settlement is None:
                         pending_reason = 'native record is pending: RUNNING at step ' + str(step)
                         break  # Later ordinary rows cannot bridge a mutable gap.
-                elif status != 'DONE' and not (status in ('ERROR', 'INVALID') and kind == 'GENERIC'):
+                elif status != 'DONE' and not (status in GENERIC_ENDS and kind == 'GENERIC'):
                     raise ValueError('native record has an unsupported completion status')
                 if any(row.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
                     raise ValueError('native record explicitly marks incomplete or cropped content')

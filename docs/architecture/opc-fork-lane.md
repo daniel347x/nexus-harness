@@ -7,8 +7,8 @@ action that carries it, the return proof and the native doors, the one page each
 action settles, and retry and hand-back. Custody, lanes 1 and 2 and the queue are
 on [the return loop](opc-return-loop.md).
 
-As built at companion main `c3e4a95e`.
-These are source facts, not an attestation of the code loaded by resident services.
+These are source facts at the paths below, not an attestation of the code loaded
+by resident services.
 
 ## The seam in lane 3
 
@@ -91,8 +91,9 @@ stateDiagram-v2
     page --> execute: _validate_page holds
     execute --> delta: the page's bookkeeping operation completed
     delta --> settle: one keyed digest line
-    settle --> wake: episodes handled
+    settle --> wake: episodes handled, handling slot released
     wake --> settled: named wake delivered, a fork_batch wake, or none
+    wake --> wake: held or unknown, original decision and native identity retained
     launch --> retry_or_hand_back: refused
     running --> retry_or_hand_back: failed, or ended without a page
     page --> retry_or_hand_back: not this action's page
@@ -113,8 +114,11 @@ door's call, a fork still running or unknown after one bounded observation
 history moved past the arm before any fork was made (the OpenCode door's
 `BoundaryMoved`) is re-armed on its current boundary for the same attempt
 (`_rebind`); an unchanged or unreadable boundary stays pending. A program's oldest
-unfinished action is its one head; every other action of the program waits behind
-it with its once key durable and no child running.
+unfinished handling action is its one head; every other handling action waits
+behind it with its once key durable and no child running. A settled page's pending
+wake reconciles independently and holds no handling slot. An existing wake intent
+is still reconciled if another real delivery takes the queued deltas first; an
+unsent held batch whose deltas were taken needs no later wake.
 
 Sources: `scripts/engine/switchboard/conductor_forks.py:action,ForkLane.step_action,ForkLane._phase_queued,ForkLane._phase_arm,ForkLane._phase_launch,ForkLane._rebind,ForkLane._phase_running,ForkLane._phase_page,ForkLane._phase_execute,ForkLane._phase_delta,ForkLane._phase_settle,ForkLane._phase_wake,ForkLane._attempt_done,ForkLane._transfer,ForkLane._finish,head,waiting_behind,FORK_WAIT_S,ATTEMPTS`;
 `scripts/engine/switchboard/return_actions.py:ACTION_KINDS,settle`.
@@ -155,23 +159,25 @@ the proof through `oc.sh switchboard return-fork-proof`, a thin adapter over
 `ForkLane.proof`.
 
 A Conductor's own manual self-fork joins the same lane in an adopted program, on
-Claude, Antigravity and OpenCode alike: `oc_seat._manual_transfer` asks
-`ForkLane.manual_entry` for the episodes lane 2 delivered to the base's current
-wake input; with some, and the program adopted, `transfer_manual` moves them into
-the program's handling action, the call waits for that action's turn
+Claude, Antigravity and OpenCode alike: `oc_seat._manual_transfer` submits the
+current wake through `switchboard return-fork-manual`, whose `ForkLane.manual_entry`
+selects exactly the episodes lane 2 delivered to that input. `transfer_manual`
+retains their complete contexts, previous instructions and current policy,
+including `fork_batch`. The call waits only for that action's serial turn
 (`_wait_manual_turn`), launches attempt 1 itself with the common page prompt and
-records it (`manual_launched`). Its automatic retry goes through the return door,
+records it through the same verb (`manual_launched`), then returns without its own
+completion wait or base doorbell. Its automatic retry goes through the return door,
 reading the retry arm the chain wrote on the action's own row (its lane-2 watch
-closed at delivery). If attempt 1 ends without a page, the call's own wait
-(`conductor_fork_wait`) exits 4 saying the engine retries and hands the returns
-back by its own notice, never that the Conductor should fork again. With nothing
-delivered, or an unadopted program, the manual fork is unchanged.
+closed at delivery). The engine owns page settlement and every named or batch
+wake. The seat process never opens an engine-store connection. With nothing
+delivered, or an unadopted program, the manual fork and its caller-owned wait are
+unchanged.
 
 Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._phase_arm,ForkLane._write_arm,ForkLane.proof,ForkLane._launch,ForkLane._manual_door_launch,ForkLane.manual_entry,ForkLane.transfer_manual,ForkLane.manual_record,ForkLane.manual_launched,delivered_to,has_deliveries,manual_attempt_of`;
 `scripts/conductor_fork_return.py:resolve_return_action,_engine_arm,_manual_action_arm,proof_facts,action_receipts,conductor_fork_return_prompt,Pending,BoundaryMoved`;
-`scripts/oc_seat.py:start_return_conductor_fork,_start_return_conductor_fork_claude,_start_return_conductor_fork_agy,start_conductor_fork,_manual_transfer,_wait_manual_turn,_start_adopted_manual_fork,_start_adopted_manual_fork_agy,conductor_fork_wait,_adopted_manual_action`;
+`scripts/oc_seat.py:start_return_conductor_fork,_start_return_conductor_fork_claude,_start_return_conductor_fork_agy,start_conductor_fork,_manual_transfer,_manual_fork_call,_wait_manual_turn,_start_adopted_manual_fork,_start_adopted_manual_fork_agy,cmd_fork_self`;
 `scripts/oc_manager_fork.py:start_conductor_return,start_conductor`;
-`scripts/oc_switchboard.py:main`.
+`scripts/oc_switchboard.py:_return_fork_manual,main`.
 
 ## One page per action
 
@@ -234,8 +240,10 @@ Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._attempt_done,F
 
 ## The packet
 
-`ForkLane._packet` assembles, once per action: the return's output note with its
-SHA-256; the current baton; the decisions queued since the base's last accepted
+`ForkLane._packet` assembles, once per action: every return's current
+Result/PARTIAL/Continuation, never its preserved prompt, with its report-detail
+children in source order and their handles, revisions, digests and line boundaries;
+the current baton; the decisions queued since the base's last accepted
 delivery (read, not taken); the standing sources that changed since the base's
 recorded inventory; the previous job's *For the next seat* section from the
 thread's page; and the act's mechanical material. The baton, the standing deltas
@@ -249,14 +257,16 @@ resident. The packet's witness and the inventory it used are kept on the action,
 and a fork's reads never update the base's inventory. When that material cannot
 be assembled, the packet carries the whole baton from U1's state and says the act's
 material was not assembled, so the fork reads what the act needs as its index
-directs. A section that cannot be read is named as a gap, never left looking
-complete. The door wraps the stored packet unchanged in the fork's one first
+directs. If a required return, its detail inventory or the whole baton cannot be
+obtained, `_phase_queued` records `packet_gap` and hands the owned return to the
+base through `_transfer`, without launching an incomplete packet. The door wraps
+the stored packet unchanged in the fork's one first
 message (`conductor_fork_return_prompt`): the fork's identity as the current
 Conductor for those returns above it, and below it the one work instruction (judge
 the return, write one return page, stop) ending in the `CONDUCTOR PAGE · [ap:PAGE]`
 transport line.
 
-Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._packet,ForkLane._material,ForkLane._material_context,ForkLane._base_inventory,ForkLane._live_relay,ForkLane._state,ForkLane._read,record_base_inventory,startup_record`;
+Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._packet,ForkLane._packet_sources,ForkLane._report_details,ForkLane._documents,ForkLane._children,ForkLane._phase_queued,RequiredSourceGap,ForkLane._material,ForkLane._material_context,ForkLane._base_inventory,ForkLane._live_relay,ForkLane._state,ForkLane._read,record_base_inventory,startup_record`;
 `scripts/conductor_loads.py:packet_material,startup_material`;
 `scripts/oc_conductor_loads.py:main`;
 `scripts/conductor_fork_return.py:conductor_fork_return_prompt`.

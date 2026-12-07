@@ -170,6 +170,7 @@ def test_cli_explicit_json_and_stored_field(cfg, draft, runtime, capsys):
                                          "read it whole first", "[ap:JMH50D]", "11",
                                          f"oc.sh desk history --id {RID} --json"))
     assert runtime.starts[0][runtime.starts[0].index("--agent") + 1] == "quick-fixture"
+    assert runtime.starts[0][runtime.starts[0].index("--row") + 1] == "MGR_TOOL.desk_report"
     assert runtime.starts[0][-1] == "--no-map" and "--force" not in runtime.starts[0]
     assert not list((Path(cfg["state_dir"]) / "desk/explain").glob("*.name"))
 

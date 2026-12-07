@@ -62,6 +62,7 @@ def answer_agent_choice(requested=None, *, no_chinese=False) -> str:
     An unknown or non-quick name warns on stderr and uses the next default (a valid env agent, else Opus): a headless
     boom never stops because a flag was mistyped. Under the no-Chinese rule a choice outside the allow-list
     (Anthropic, OpenAI, xAI, Antigravity) warns too and becomes the env agent when that is allowed, else Opus."""
+    from background_seat_policy import check_launch
     explicit = (requested or "").strip()
     env = (os.environ.get(ANSWER_AGENT_ENV) or "").strip()
     known = research._registered_quick
@@ -81,6 +82,10 @@ def answer_agent_choice(requested=None, *, no_chinese=False) -> str:
         safe = env if research.non_chinese_agent(env) else DEFAULT_ANSWER_AGENT
         print(f"⚠️  answer agent {agent!r} is not allowed under the no-Chinese rule; using {safe}", file=sys.stderr)
         agent = safe
+    try:
+        check_launch(agent=agent, launcher=LAUNCHER)
+    except ValueError as error:
+        raise AnswerError(str(error)) from None
     return agent
 
 

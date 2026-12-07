@@ -302,6 +302,14 @@ def test_start_quick_agy_socket_result_false_omits_result_instructions(host):
     assert json.loads(row["labels"]["result_boundary"]) == first["result_boundary"]
 
 
+def test_fresh_quick_map_levels_reach_the_native_first_message(host):
+    assert oc_seat.main(["quick", "--agent", ALIAS, "--socket", SOCKET, "--program", PROGRAM,
+                         "--map", "[ap:MAP001]", "--map-levels", "1", "--row", "IMPL.primary", "--no-wait"]) == 0
+    first = json.loads(oc_seat.first_input_path(eid_of(host)).read_text())
+    assert ("Your Project Map is [ap:MAP001], at reading level 1 only: render it in full once before you act; its "
+            "standing rules bind you. Go no deeper unless your prompt asks.") in first["text"]
+
+
 def test_backend_resume_capability_fact():
     assert oc_seat.backend_supports_resume("ses_abc123") is True
     assert oc_seat.backend_supports_resume("cc-00000000-1111-2222-3333-444444444444") is True

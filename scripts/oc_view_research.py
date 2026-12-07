@@ -66,6 +66,14 @@ OUTSIDE_OPENING = ("Material the gatherer brought from outside the packet, in it
                    "not empty sources.")
 RESEARCH_INCOMPLETE = "Research incomplete"
 WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
+# Dan's headless rule: lengthen timeouts, and add one only where it ends something that otherwise never ends. This is
+# that case. A seat whose turn end reads `unknown` without a break (its host cannot settle the turn, e.g. a Neon first
+# input it never marks consumed) re-armed WAIT_SECONDS forever: on 12-05/06 four boom answers sat 25-27 h in
+# `summarizing`, each with answer.md written, until the Desk stopped their owners ([ap:LG2JNG]). After this long
+# unknown, _settled ends the turn as `attention` ("turn end unknown"): a usable deliverable is used, labelled partial;
+# otherwise the existing ladder and the one-hour failed-key retry apply. A turn that reads running is never bounded.
+UNKNOWN_BOUND_SECONDS = 3 * 3600
+UNKNOWN_CATEGORY = "turn end unknown"
 _QUICK_AGENT = re.compile(r"quick-[a-zA-Z0-9-]+")
 _WINDOW_KEYS = ("start_line", "end_line", "offset", "limit")
 _BODY_KEYS = {"text", "body", "note", "content", "rendered", "renderedtext", "currenttext", "account"}
@@ -127,7 +135,7 @@ def run_no_chinese(run: dict) -> bool:
 #   id=oc-view-research@research_agent_choice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the gatherer from an explicit agent or its environment twin then the named boom ladder and posture. Standing accounts and questions share this choice; unavailable readings warn and use ladder order or the built-in default.,
+#   comment=Resolve the non-Neon gatherer from explicit or environment choices then the boom ladder and posture. Neon overrides refuse and cached Neon rungs are filtered; standing accounts and questions share this choice while unreadable readings retain ladder order or the default.,
 # ]
 def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
     """Flag, environment, then the first open boom_gatherers rung; tools has the same ladder."""
@@ -135,7 +143,8 @@ def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
 
 
 def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[str]:
-    """Up to two distinct seats, chosen once from measured walls and the named ladder, never error wording."""
+    """Up to two non-Neon seats from the ladder; explicit and environment Neon overrides refuse."""
+    from background_seat_policy import check_launch, is_neon
     name, _, env, default = BOOM_ROLES[role]
     if reading is None:
         bands, at, why = ({}, None, None) if posture.disabled() else posture.read_bands()
@@ -154,6 +163,10 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
     for agent in (value, os.environ.get(env)):
         agent = str(agent or "").strip()
         if agent and _registered_quick(agent):
+            try:
+                check_launch(agent=agent, launcher=f"oc_view.{role}")
+            except ValueError as error:
+                raise ResearchError(str(error)) from None
             chosen.append(agent)
             if bands.get(posture.family_of(posture.model_of_agent(agent, agents), families)) == "wall":
                 print(f"⚠️ Explicit boom {role} {agent} reads wall; starting as asked.", file=sys.stderr)
@@ -161,6 +174,8 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
         if agent:
             print(f"⚠️ Boom {role} {agent!r} is not a registered quick agent; using the next default.", file=sys.stderr)
     rungs = posture.helper_rungs(ladders, company_facing=no_chinese, ladder_name=name)
+    rungs = [r for r in rungs if not is_neon(agent=r if r.startswith("quick-") else f"quick-{r}",
+                                          model=posture.seat_model(r, agents))]
     while len(chosen) < 2:
         remaining = [r for r in rungs if (r if r.startswith("quick-") else "quick-" + r) not in chosen]
         available = {name: {"preferred": remaining}}
@@ -207,11 +222,16 @@ def helper_agent_choice(value=None, *, no_chinese=False) -> str:
     """The tool-mode gatherer's legwork helper: an explicit name (--helper-agent), else OC_VIEW_HELPER_AGENT, else
     CAST's default quick-ds41go-flash; an unknown name warns and uses the next default. Under the no-Chinese rule it
     is always COMPANY_HELPER_AGENT (quick-haiku55-high), whatever was asked."""
+    from background_seat_policy import check_launch
     if no_chinese:
         return COMPANY_HELPER_AGENT
     for name, source in ((value, "helper agent"), (os.environ.get(HELPER_AGENT_ENV), "helper agent")):
         name = (name or "").strip()
         if name and _registered_quick(name):
+            try:
+                check_launch(agent=name, launcher="oc_view.helper")
+            except ValueError as error:
+                raise ResearchError(str(error)) from None
             return name
         if name:
             print(f"⚠️  {source} {name!r} is not a registered quick agent; using the next default", file=sys.stderr)
@@ -219,7 +239,12 @@ def helper_agent_choice(value=None, *, no_chinese=False) -> str:
 
 
 def research_launch(agent: str) -> dict:
-    """Model and level from the native registry or agent file, as start_quick derives them; no second table."""
+    """Resolve the actual non-Neon boom model; old saved plans cannot restore a Neon fallback."""
+    from background_seat_policy import check_launch
+    try:
+        check_launch(agent=agent, launcher="oc_view.research")
+    except ValueError as error:
+        raise ResearchError(str(error)) from None
     native = oc_backend.native_quick_worker(agent)
     model = f"{native['backend']}/{native['model']}" if native else seat.agent_model(agent)
     variant = native["effort"] if native else seat.agent_variant(agent)
@@ -1315,8 +1340,17 @@ def _session_on_socket(row):
     return (found[0].get("id") or found[0].get("execution_id")) if found else None
 
 
+# @beacon[
+#   id=oc-view-research@_settled,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The boom's one turn waiter: a typed done attention or gone closes the turn; a live phase re-arms without limit; an unknown turn end re-arms only until it has read unknown without a break for UNKNOWN_BOUND_SECONDS (unknownSince on the row survives an owner restart and clears on any live reading), then ends the turn as attention with category "turn end unknown" so the deliverable check, the ladder and the one-hour retry decide.,
+# ]
 async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
-    """Typed turn_end phase (`done`, `attention`, `gone`) closes a turn; running and unknown re-arm without a decision."""
+    """Typed turn_end phase (`done`, `attention`, `gone`) closes a turn; a live phase re-arms without a decision.
+    An `unknown` phase re-arms too, until it has read unknown without a break for UNKNOWN_BOUND_SECONDS (counted from
+    the row's unknownSince, which a live reading clears): then the turn ends as `attention` with category
+    UNKNOWN_CATEGORY, the one end this waiter decides itself (the bound's comment says why)."""
     while True:
         try:
             code = await asyncio.to_thread(_quiet_call, log, seat.wait_any, row["session"], seconds)
@@ -1324,7 +1358,15 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
             code = None
             row["waitError"] = str(error) or type(error).__name__
         turn = await asyncio.to_thread(turn_end, row["session"])
-        row["observed"] = {"phase": turn.phase, "at": time.time(), "waitExit": code, "reasons": list(turn.reasons)}
+        now = time.time()
+        row["observed"] = {"phase": turn.phase, "at": now, "waitExit": code, "reasons": list(turn.reasons)}
+        if turn.phase == "unknown" and now - row.setdefault("unknownSince", now) >= UNKNOWN_BOUND_SECONDS:
+            hours = (now - row["unknownSince"]) / 3600
+            reason = (f"Its turn end read unknown for {hours:.1f} h without a break (last wait exit {code}); the boom "
+                      f"stopped waiting after {UNKNOWN_BOUND_SECONDS // 3600} h.")
+            turn = TurnEnd("attention", error={"category": UNKNOWN_CATEGORY, "text": reason}, reasons=(reason,))
+        elif turn.live:
+            row.pop("unknownSince", None)  # a live reading breaks the unknown stretch; a settled one keeps its record
         if turn.phase in ("done", "attention", "gone"):
             reasons = list(row.get("reasons") or [])
             row.update(end={"phase": turn.phase, "category": (turn.error or {}).get("category")},
@@ -1334,8 +1376,6 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
                 row["reasons"].append(row["error"])
             await save()
             return turn
-        if turn.phase == "unknown" or code == 5:
-            row.setdefault("unknownSince", time.time())
         await save()
         if not rearm:
             return None
@@ -1347,7 +1387,7 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
 #   id=oc-view-research@seat_lifecycle,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat with a socket-kind child when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Unknown and silence are recorded only; error words never choose an action.,
+#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat with a socket-kind child when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Silence and a live turn are recorded only; an unknown turn end is recorded until _settled's bound ends it as attention (turn end unknown); error words never choose an action.,
 # ]
 async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=None,
                          seconds=WAIT_SECONDS, rearm=True, start_only=False):
@@ -1451,7 +1491,12 @@ async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=
 
 def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom",
                attachment=None, target=None, socket_result=True):
-    """One boom start with a structured allocation callback, pinned agent and optional inline material."""
+    """One non-Neon boom start; saved launch dictionaries cannot bypass the shared role policy."""
+    from background_seat_policy import check_launch
+    try:
+        check_launch(agent=launch["agent"], model=launch.get("model"), launcher=launcher, row=default_row)
+    except ValueError as error:
+        raise ResearchError(str(error)) from None
     extra = {key: value for key, value in (("attachment", attachment), ("target", target)) if value is not None}
     if not socket_result:
         extra["socket_result"] = False

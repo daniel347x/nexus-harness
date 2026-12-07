@@ -134,12 +134,14 @@ def _boom_waiter(marker, add):
 #   id=oc-socket-wait@boom_wait,
 #   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Observe a typed boom run before native allocation by reading its local receipt every 5 s and the socket if that receipt is absent; publication proves readiness while failed pending and unknown remain distinct from native session idleness.,
+#   comment=Observe a typed boom run before native allocation by reading its local receipt every 5 s and the socket if that receipt is absent; publication proves readiness while failed pending and unknown remain distinct from native session idleness. A pending receipt whose owner process is gone (oc_view_run.owner_gone) ends the wait with exit 4 and the look that resumes it, never a re-arm forever.,
 # ]
 def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="oc_seat.sh", out=print,
-              sleep=time.sleep, clock=time.monotonic, poll=LAP_S, register=None):
-    """Return None for an ordinary socket; never interpret native seat idleness as boom completion."""
-    from oc_view_run import find_run
+              sleep=time.sleep, clock=time.monotonic, poll=LAP_S, register=None, gone=None):
+    """Return None for an ordinary socket; never interpret native seat idleness as boom completion.
+    `gone(run)` says a pending receipt has no running owner (default oc_view_run.owner_gone on the local store; an
+    injected `receipt` reader with no `gone` is never judged ownerless)."""
+    from oc_view_run import find_run, owner_gone
     read = read or (lambda: read_socket(socket))
     try:
         marker = boom_marker(read())
@@ -147,6 +149,7 @@ def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="
         return None  # Preserve ordinary socket resolution/error behavior.
     if not marker:
         return None
+    gone = gone or (owner_gone if receipt is None else (lambda run: False))
     receipt = receipt or (lambda: find_run(marker["run_id"]))
     register = register or _boom_waiter
     try:
@@ -175,6 +178,11 @@ def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="
                     out(f"✅ {canonical(socket)} boom account ready; rerun view without --refresh to retrieve it.")
                     return 0
                 state = run.get("state") or "launching"
+                if gone(run):
+                    out(f"⚠️ {canonical(socket)} boom update {marker['run_id']} stopped at {state}: its owner process "
+                        "is gone, so nothing will finish it. Look again (the same `oc.sh view`, without --refresh) to "
+                        "resume it.")
+                    return 4
             else:
                 try:
                     terminal = boom_marker(read()) or marker

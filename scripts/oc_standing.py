@@ -345,7 +345,7 @@ def migrate(args) -> int:
 #   id=oc-standing@main,
 #   slice_labels=opc-allocator-agent,opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing over Seats: the existing holder, hand-over, health, duty and delivery verbs, plus the watch's open items and holder-only dispositions, and JSON census raise/clear through the one key-indexed queue. The existing caller identity and retired-holder refusal apply; owner failures leave the item undisposed. No new seat, duty kind or confirmation.,
+#   comment=Expose existing standing holder handover health duty delivery and watch-item verbs; explicit Neon standing starts or adoptions refuse even in dry-run before host reads or effects. Preserve caller and retired-holder admission the one watch queue and unchanged human primary Manager adoption.,
 # ]
 def main(argv=None) -> int:
     from oc_common import prose_flag
@@ -477,6 +477,9 @@ def main(argv=None) -> int:
                 print(f"{args.role}: {ended.title} stood down; nobody holds it now")
                 return 0
             current = s.holder(args.role)
+            from background_seat_policy import check_launch
+            check_launch(agent=args.agent, model="antigravity/neon" if str(args.to or "").startswith("agy-") else None,
+                         standing_role=args.role)
             if args.dry_run:
                 from engine.seats.handover import next_number
                 nxt = f"{s.roles.role(args.role).title}-{next_number(s.store, args.role):03d}" \

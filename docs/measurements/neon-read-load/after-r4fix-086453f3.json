@@ -1,0 +1,1538 @@
+{
+ "commit": "086453f32a86db4ec81730a5e84a856b30b1273d",
+ "tree": "35d7ee9e768140dffd93b7a0ff66f5ccb23470de",
+ "source_snapshot": {
+  "path": "/tmp/opencode/2250HK/r4-after/source/.local/state/opencode-companion/claude-headless/host.sqlite3",
+  "bytes": 16827772928,
+  "sha256": "b07640f2a3ca80701a01e888ca4d784e24ab1a3cbfd4754ec120669fd0e89d9c",
+  "mtime": "2026-12-07T09:29:11Z",
+  "executions": 218,
+  "name": "20261207T0520Z-6h-host"
+ },
+ "mode": "after-run (asserted)",
+ "contract": "[ap:NQ6Z23] \u00a77",
+ "thresholds": {
+  "T1": {
+   "threshold": "no core-loop stall of 2 s or more, and load.loop_lag_ms_max_60s under 500 ms in 99% of samples",
+   "figure": {
+    "stalls_over_2s": 0,
+    "loop_lag_ms_max": 457.735,
+    "under_500_fraction": 1.0
+   },
+   "met": true
+  },
+  "T2": {
+   "threshold": "no slow step (the recorder's 50 ms floor) attributed to a stored Neon operation",
+   "figure": {
+    "attributed": 0,
+    "seen_of_counted": [
+     13,
+     13
+    ]
+   },
+   "met": true
+  },
+  "T3": {
+   "threshold": "every multi-row read page <= 1 MiB with at least one row; no mutation reply refused; health.antigravity.card_computes_on_read stays 0",
+   "figure": {
+    "pages_over_1_mib": 0,
+    "of_them_with_more_than_one_row": 0,
+    "largest_page_bytes": 1044618,
+    "mutations_refused": [],
+    "card_computes_on_read": 0
+   },
+   "met": true
+  },
+  "T4": {
+   "threshold": "every unfiltered list answered unfiltered_list in <= 50 ms",
+   "figure": [
+    {
+     "ms": 2.571,
+     "code": "unfiltered_list"
+    },
+    {
+     "ms": 2.345,
+     "code": "unfiltered_list"
+    },
+    {
+     "ms": 6.088,
+     "code": "unfiltered_list"
+    },
+    {
+     "ms": 1.773,
+     "code": "unfiltered_list"
+    },
+    {
+     "ms": 5.795,
+     "code": "unfiltered_list"
+    },
+    {
+     "ms": 1.277,
+     "code": "unfiltered_list"
+    },
+    {
+     "ms": 5.809,
+     "code": "unfiltered_list"
+    },
+    {
+     "ms": 2.422,
+     "code": "unfiltered_list"
+    },
+    {
+     "ms": 1.184,
+     "code": "unfiltered_list"
+    },
+    {
+     "ms": 1.79,
+     "code": "unfiltered_list"
+    }
+   ],
+   "met": true
+  },
+  "T5": {
+   "threshold": "across a 120 s window with the Neon seat idle, agy_meta.version unchanged",
+   "figure": null,
+   "met": false
+  },
+  "T6": {
+   "threshold": "Reader p99 per stored operation <= 250 ms; zero Reader busy refusals",
+   "figure": {
+    "p99_ms": {
+     "state": 5.027,
+     "list": 17.6,
+     "changes": 76.378,
+     "select": 3.865,
+     "inputs": 2.474,
+     "events": 29.39,
+     "resolve": 5.966
+    },
+    "reader_busy_refusals": 0
+   },
+   "met": true
+  },
+  "T7": {
+   "threshold": "Claude control p99: state <= 100 ms, health <= 100 ms",
+   "figure": {
+    "state_p99_ms": 6.608,
+    "health_p99_ms": 14.299
+   },
+   "met": true
+  },
+  "T8": {
+   "threshold": "History catch-up finishes inside the ten minutes",
+   "figure": 0.6,
+   "met": true
+  },
+  "T9": {
+   "threshold": "the core's busy fraction under 20%, as the mean over the run",
+   "figure": 0.023,
+   "met": true
+  },
+  "T10": {
+   "threshold": "no slow step attributed to the observer's tick or its apply; health.antigravity.observer.loop_ms_max <= 20 ms; observer.worker reads running throughout",
+   "figure": {
+    "observer_steps": [],
+    "loop_ms_max": [
+     0.437,
+     0.437,
+     0.437
+    ],
+    "worker": [
+     "running"
+    ],
+    "present": true
+   },
+   "met": true
+  }
+ },
+ "readings": {
+  "run": {
+   "mode": "after",
+   "started_at": "2026-12-07T09:29:59Z",
+   "ended_at": "2026-12-07T09:40:08Z",
+   "seconds": 609,
+   "requests": 197478,
+   "health_samples": 61
+  },
+  "loop_lag_ms_max": 457.735,
+  "loop_lag_samples": 61,
+  "loop_lag_under_500_fraction": 1.0,
+  "slow_steps": {
+   "counted_over_run": 13,
+   "seen": 13,
+   "longest": {
+    "at": 1796635802.088,
+    "ms": 477.726,
+    "step": "Native.setup",
+    "suspended_at": "antigravity.py:723",
+    "operation": null,
+    "caller": null,
+    "peer_pid": null
+   },
+   "over_2000_ms": {
+    "count": 0,
+    "sample": []
+   },
+   "attributed_to_stored_neon": {
+    "count": 0,
+    "sample": []
+   },
+   "by_operation": {
+    "None": 8,
+    "launch": 2,
+    "antigravity.(other)": 2,
+    "antigravity.launch": 1
+   },
+   "by_caller": {
+    "None": 8,
+    "capture_run": 2,
+    "hook": 2,
+    "neon_read_load": 1
+   },
+   "by_step": {
+    "Host.connection": 5,
+    "Native.stdout": 3,
+    "Supervisor.run": 2,
+    "Native.setup": 1,
+    "NativeSession.verify_initial_settings": 1,
+    "Runtime.publish_card": 1
+   }
+  },
+  "busy_fraction": 0.023,
+  "largest_reply": {
+   "kind": "memory",
+   "op": "events",
+   "bytes": 1044618,
+   "ms": 26.69,
+   "rows": 156
+  },
+  "pages": {
+   "count": 136588,
+   "max_bytes": 1044618,
+   "over_1_mib": {
+    "count": 0,
+    "sample": []
+   },
+   "over_1_mib_with_more_than_one_row": 0,
+   "empty": 136
+  },
+  "unfiltered_list": [
+   {
+    "at_s": 30.0,
+    "ms": 2.571,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   },
+   {
+    "at_s": 90.0,
+    "ms": 2.345,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   },
+   {
+    "at_s": 150.0,
+    "ms": 6.088,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   },
+   {
+    "at_s": 210.0,
+    "ms": 1.773,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   },
+   {
+    "at_s": 270.0,
+    "ms": 5.795,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   },
+   {
+    "at_s": 330.0,
+    "ms": 1.277,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   },
+   {
+    "at_s": 390.0,
+    "ms": 5.809,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   },
+   {
+    "at_s": 450.0,
+    "ms": 2.422,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   },
+   {
+    "at_s": 510.0,
+    "ms": 1.184,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   },
+   {
+    "at_s": 570.0,
+    "ms": 1.79,
+    "ok": false,
+    "code": "unfiltered_list",
+    "bytes": 161,
+    "rows": null
+   }
+  ],
+  "version_churn_idle_120s": null,
+  "version": {
+   "first": 10385531,
+   "last": 10385859
+  },
+  "stored_operations": {
+   "state": {
+    "count": 8400,
+    "errors": 0,
+    "p50_ms": 1.643,
+    "p99_ms": 5.027,
+    "max_ms": 33.108
+   },
+   "list": {
+    "count": 20,
+    "errors": 0,
+    "p50_ms": 3.012,
+    "p99_ms": 17.6,
+    "max_ms": 17.6
+   },
+   "changes": {
+    "count": 122,
+    "errors": 0,
+    "p50_ms": 1.54,
+    "p99_ms": 76.378,
+    "max_ms": 102.682
+   },
+   "select": {
+    "count": 19306,
+    "errors": 0,
+    "p50_ms": 2.167,
+    "p99_ms": 3.865,
+    "max_ms": 31.311
+   },
+   "inputs": {
+    "count": 77360,
+    "errors": 0,
+    "p50_ms": 0.749,
+    "p99_ms": 2.474,
+    "max_ms": 34.287
+   },
+   "events": {
+    "count": 90901,
+    "errors": 51121,
+    "p50_ms": 4.23,
+    "p99_ms": 29.39,
+    "max_ms": 58.24
+   },
+   "resolve": {
+    "count": 100,
+    "errors": 0,
+    "p50_ms": 1.532,
+    "p99_ms": 5.966,
+    "max_ms": 6.537
+   }
+  },
+  "claude_control": {
+   "execution_id": "cc-55eea67b-8c34-4f25-a837-e737c00c3038",
+   "error": null,
+   "state": {
+    "count": 597,
+    "errors": 0,
+    "p50_ms": 1.672,
+    "p99_ms": 6.608,
+    "max_ms": 32.609
+   },
+   "health": {
+    "count": 597,
+    "errors": 0,
+    "p50_ms": 1.902,
+    "p99_ms": 14.299,
+    "max_ms": 22.753
+   }
+  },
+  "history_catch_up": {
+   "started_at": 0.05959687300492078,
+   "finished_at": 0.7024954650551081,
+   "executions": 218,
+   "pages": 218,
+   "error": null,
+   "seconds": 0.6
+  },
+  "memory_ingest": {
+   "laps": 19285,
+   "executions": 77142,
+   "pages": 87683
+  },
+  "resolve_path": "resolve",
+  "reader_busy_refusals": 0,
+  "reader": {
+   "state": "serving",
+   "mode": "on",
+   "handed_off": 196821,
+   "refused": {
+    "not_running": 0,
+    "not_answering": 0,
+    "one_request": 0
+   },
+   "busy": 0,
+   "answered": 196821,
+   "cut": 0,
+   "dropped": {
+    "slow": 0,
+    "gone": 0,
+    "idle": 0
+   },
+   "held_peak": 0
+  },
+  "reads_on": null,
+  "observer": {
+   "worker": "running",
+   "candidates": 1,
+   "due": 0,
+   "running": null,
+   "failing": 1,
+   "oldest_failing_s": 600.6,
+   "applied": 0,
+   "void": 0,
+   "retired": 0,
+   "oversize_units": 0,
+   "frame_puts_max": 0,
+   "frame_bytes_max": 0,
+   "record_keys_bytes_max": 0,
+   "oversize": [],
+   "tick_error": null,
+   "last_error": null,
+   "loop_ms_max": 0.437
+  },
+  "observer_samples": [
+   {
+    "worker": "running",
+    "candidates": 1,
+    "due": 0,
+    "running": null,
+    "failing": 1,
+    "oldest_failing_s": 572.3,
+    "applied": 0,
+    "void": 0,
+    "retired": 0,
+    "oversize_units": 0,
+    "frame_puts_max": 0,
+    "frame_bytes_max": 0,
+    "record_keys_bytes_max": 0,
+    "oversize": [],
+    "tick_error": null,
+    "last_error": null,
+    "loop_ms_max": 0.437
+   },
+   {
+    "worker": "running",
+    "candidates": 1,
+    "due": 0,
+    "running": null,
+    "failing": 1,
+    "oldest_failing_s": 582.3,
+    "applied": 0,
+    "void": 0,
+    "retired": 0,
+    "oversize_units": 0,
+    "frame_puts_max": 0,
+    "frame_bytes_max": 0,
+    "record_keys_bytes_max": 0,
+    "oversize": [],
+    "tick_error": null,
+    "last_error": null,
+    "loop_ms_max": 0.437
+   },
+   {
+    "worker": "running",
+    "candidates": 1,
+    "due": 0,
+    "running": null,
+    "failing": 1,
+    "oldest_failing_s": 600.6,
+    "applied": 0,
+    "void": 0,
+    "retired": 0,
+    "oversize_units": 0,
+    "frame_puts_max": 0,
+    "frame_bytes_max": 0,
+    "record_keys_bytes_max": 0,
+    "oversize": [],
+    "tick_error": null,
+    "last_error": null,
+    "loop_ms_max": 0.437
+   }
+  ],
+  "backfill": {
+   "cards_pending": 0,
+   "order_pending": 0,
+   "failures": 0,
+   "last_error": null,
+   "order_failures": 0,
+   "order_last_error": null
+  },
+  "card_computes_on_read": 0,
+  "verbs_by_operation": {
+   "health": {
+    "count": 658,
+    "errors": 0,
+    "p99_ms": 2,
+    "max_ms": 4.946,
+    "reply_max_bytes": 37720
+   },
+   "antigravity.(other)": {
+    "count": 10,
+    "errors": 0,
+    "p99_ms": 100,
+    "max_ms": 92.073,
+    "reply_max_bytes": 124
+   },
+   "antigravity.send": {
+    "count": 2,
+    "errors": 0,
+    "p99_ms": 50,
+    "max_ms": 23.643,
+    "reply_max_bytes": 867
+   },
+   "antigravity.launch": {
+    "count": 1,
+    "errors": 0,
+    "p99_ms": 5000,
+    "max_ms": 2264.311,
+    "reply_max_bytes": 6437
+   },
+   "launch": {
+    "count": 1,
+    "errors": 0,
+    "p99_ms": 2000,
+    "max_ms": 1329.189,
+    "reply_max_bytes": 5753
+   },
+   "send": {
+    "count": 1,
+    "errors": 0,
+    "p99_ms": 50,
+    "max_ms": 42.797,
+    "reply_max_bytes": 581
+   },
+   "admit_account": {
+    "count": 1,
+    "errors": 0,
+    "p99_ms": 10,
+    "max_ms": 8.908,
+    "reply_max_bytes": 340
+   },
+   "release_account_admission": {
+    "count": 1,
+    "errors": 0,
+    "p99_ms": 1,
+    "max_ms": 0.053,
+    "reply_max_bytes": 38
+   }
+  },
+  "verbs_by_caller": {
+   "neon_read_load": {
+    "count": 660,
+    "errors": 0,
+    "p99_ms": 2,
+    "max_ms": 2264.311,
+    "reply_max_bytes": 37720
+   },
+   "hook": {
+    "count": 10,
+    "errors": 0,
+    "p99_ms": 100,
+    "max_ms": 92.073,
+    "reply_max_bytes": 124
+   },
+   "capture_run": {
+    "count": 5,
+    "errors": 0,
+    "p99_ms": 2000,
+    "max_ms": 1329.189,
+    "reply_max_bytes": 29084
+   }
+  },
+  "neon_seat": {
+   "execution_id": "agy-7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814",
+   "turns": [
+    {
+     "turn": 1,
+     "sent_at_s": 6.2,
+     "accepted": true,
+     "settled_at_s": 7.7
+    },
+    {
+     "turn": 2,
+     "sent_at_s": 7.7,
+     "accepted": true,
+     "settled_at_s": null
+    }
+   ],
+   "error": "turn 2 did not settle",
+   "idle_since": null,
+   "background_done_at": null
+  },
+  "mutations": [
+   {
+    "what": "neon launch",
+    "ok": true
+   },
+   {
+    "what": "claude launch",
+    "ok": true
+   },
+   {
+    "what": "neon send 1",
+    "ok": true
+   },
+   {
+    "what": "neon send 2",
+    "ok": true
+   }
+  ],
+  "broad_test_run": {
+   "argv": [
+    "bash",
+    "scripts/run_tests.sh",
+    "--parallel",
+    "8",
+    "scripts",
+    "--ignore=scripts/test_opencode_server.py",
+    "--ignore=scripts/oc_mcp_silence_test.py"
+   ],
+   "started_at_s": 0.0,
+   "pid": 3715319,
+   "stopped_at_minute_10": true,
+   "returncode": -15,
+   "summary": [
+    "........................................................................ [ 65%]",
+    "........................................................................ [ 65%]",
+    "...............................................Terminated"
+   ]
+  },
+  "probe_errors": [],
+  "errors_by_code": {
+   "order_pending": 51121,
+   "unfiltered_list": 10
+  },
+  "setup": {
+   "reader_switch": {
+    "mode": "on",
+    "state": "serving",
+    "pid": 3715298,
+    "fork_parent_pid": 3715100,
+    "fork_parent": "alive",
+    "restarts": 0,
+    "query_processes": 4,
+    "queued": 0,
+    "held": 0,
+    "running": 0,
+    "sending": 0,
+    "in_flight": 0,
+    "handed_off": 0,
+    "refused": {
+     "not_running": 0,
+     "not_answering": 0,
+     "one_request": 0
+    },
+    "door": {
+     "state": "serving",
+     "pid": 3715304,
+     "restarts": 0,
+     "accepted": 2,
+     "to_reader": 0,
+     "to_core": 2,
+     "stranded": 0,
+     "held": 0,
+     "refused": {
+      "not_running": 0,
+      "not_answering": 0,
+      "one_request": 0
+     },
+     "late": 0,
+     "dropped": 0,
+     "in_flight": 0,
+     "listening": true,
+     "attached": true,
+     "beat_age_s": null,
+     "cpu_s": 0.0,
+     "rss_mb": null
+    },
+    "answered": 0,
+    "busy": 0,
+    "cut": 0,
+    "lost": 0,
+    "stuck": 0,
+    "dropped": {
+     "slow": 0,
+     "gone": 0,
+     "idle": 0
+    },
+    "later_refused": 0,
+    "held_peak": 0,
+    "spawn_failed": 0,
+    "processes": [
+     {
+      "role": "front",
+      "slot": 0,
+      "state": "serving",
+      "pid": 3715298,
+      "restarts": 0,
+      "attached": null,
+      "busy": null,
+      "answered": 0,
+      "cpu_s": 0.003,
+      "rss_mb": 41.1
+     },
+     {
+      "role": "query",
+      "slot": 0,
+      "state": "serving",
+      "pid": 3715299,
+      "restarts": 0,
+      "attached": true,
+      "busy": false,
+      "answered": 0,
+      "cpu_s": 0.004,
+      "rss_mb": 39.6
+     },
+     {
+      "role": "query",
+      "slot": 1,
+      "state": "serving",
+      "pid": 3715300,
+      "restarts": 0,
+      "attached": true,
+      "busy": false,
+      "answered": 0,
+      "cpu_s": 0.004,
+      "rss_mb": 39.6
+     },
+     {
+      "role": "query",
+      "slot": 2,
+      "state": "serving",
+      "pid": 3715301,
+      "restarts": 0,
+      "attached": true,
+      "busy": false,
+      "answered": 0,
+      "cpu_s": 0.005,
+      "rss_mb": 39.6
+     },
+     {
+      "role": "query",
+      "slot": 3,
+      "state": "serving",
+      "pid": 3715302,
+      "restarts": 0,
+      "attached": true,
+      "busy": false,
+      "answered": 0,
+      "cpu_s": 0.004,
+      "rss_mb": 39.6
+     },
+     {
+      "role": "bulk",
+      "slot": 0,
+      "state": "serving",
+      "pid": 3715303,
+      "restarts": 0,
+      "attached": true,
+      "busy": false,
+      "answered": 0,
+      "cpu_s": 0.004,
+      "rss_mb": 39.6
+     },
+     {
+      "role": "door",
+      "slot": 0,
+      "state": "serving",
+      "pid": 3715304,
+      "restarts": 0,
+      "attached": true,
+      "busy": null,
+      "answered": 0,
+      "cpu_s": 0.0,
+      "rss_mb": null
+     }
+    ],
+    "cpu_s": 0.024,
+    "rss_mb": 239.1,
+    "stages": {
+     "bounds_ms": [
+      0.25,
+      0.5,
+      1,
+      2,
+      3,
+      5,
+      7,
+      10,
+      15,
+      20,
+      30,
+      50,
+      70,
+      100,
+      150,
+      200,
+      300,
+      500,
+      1000,
+      2000,
+      5000,
+      10000
+     ],
+     "order": [
+      "door",
+      "flush",
+      "transit",
+      "queue",
+      "to_worker",
+      "run",
+      "from_worker",
+      "send",
+      "drain",
+      "answer",
+      "total"
+     ],
+     "answers": 0,
+     "held": 0,
+     "by_kind": {}
+    },
+    "verbs_by_operation": {},
+    "verbs_by_caller": {},
+    "accepted": {
+     "one_pass": true,
+     "in_pass": 0,
+     "handed_in_pass": 0,
+     "read_later": 0
+    },
+    "children": {},
+    "stored": true
+   },
+   "host_pid": 3715051,
+   "antigravity_operations": [
+    "card",
+    "changes",
+    "close",
+    "context",
+    "events",
+    "export_original",
+    "fork",
+    "fork_call",
+    "inputs",
+    "launch",
+    "list",
+    "load",
+    "receipt",
+    "resolve",
+    "resume",
+    "select",
+    "send",
+    "state",
+    "turn_reply"
+   ],
+   "population": {
+    "executions": 218,
+    "with_native_rows": 199,
+    "tables": {
+     "agy_events": 147965,
+     "agy_meta": 2,
+     "agy_records": 126051,
+     "agy_versions": 218
+    },
+    "executions_made_inert": 218
+   },
+   "population_rewrite": "every copied execution record: run_dir into the scratch root; pid, process_witness and channels null (inert, stored only; Conductor Q&A [ap:MRFZ1P]); every other agy_* row copied as it is",
+   "keeper_label": "oc_engine (systemd oc-engine.service: oc.sh engine run -> oc_engine.py)",
+   "caller_label": "neon_read_load",
+   "uncommitted_tracked_changes": false
+  },
+  "cleanup": {
+   "bindings": [
+    "7f2a5c8e1d9b4063f4c7a2e9d1b8053c6f2e9a4d7c1b5f8a0e3d6c9b2f4a7e1d"
+   ],
+   "neon_close": {
+    "execution_id": "agy-7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814",
+    "generation": 1,
+    "closed": true,
+    "timed_out": false,
+    "already_gone": false,
+    "owner": "gone",
+    "owner_evidence": {
+     "process_witness": {
+      "pid": 3715971,
+      "start_ticks": "56737859",
+      "boot_id": "f567f6e7-91f9-48e7-9dd6-132c25036afc"
+     },
+     "generation": 1,
+     "run_dir": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1",
+     "checked_at": 1796636409.8199089,
+     "process_checked": true,
+     "process_absent": true,
+     "lock_held": false,
+     "observed_process": null
+    },
+    "state": {
+     "model": "gemini-4-neon",
+     "effort": "xhigh",
+     "doctrine_source": "neon_read_load.py",
+     "agent": "quick-neon-xhigh",
+     "program": null,
+     "socket": null,
+     "parent": null,
+     "labels": {
+      "kind": "seat",
+      "quick": true,
+      "result_required": "false",
+      "lifecycle_probe": "neon_read_load"
+     },
+     "context_target": null,
+     "backend": "antigravity",
+     "host_uuid": "7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814",
+     "execution_id": "agy-7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814",
+     "native_session_id": "69b5700c-8a27-4d36-9c44-70967e6e50d9",
+     "role": "worker",
+     "generation": 1,
+     "run_dir": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1",
+     "cwd": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/workspace",
+     "host_socket": "/tmp/opencode/2250HK/r4-after/work/h.sock",
+     "launch_sha256": "04060936bb8d769725377a080c0146a06ff4476f6c960f5c13b42489661142b1",
+     "prompt_sha256": "372cf14989697ada2d4a896769b1fb1fc7a5572696ccf2285c83069992a9a1bf",
+     "doctrine_sha256": null,
+     "context_binding_hash": "ea034ece61d66c3b2e0e876f28784d5faf4ce048c87028e1f317684a4ffd982a",
+     "owner": "gone",
+     "durability": "verified",
+     "state": "closed",
+     "own_turn": "idle",
+     "tasks": {
+      "coverage": "complete",
+      "items": []
+     },
+     "wake_pending": false,
+     "fully_idle": true,
+     "pending_inputs": [
+      "1bf2ae9f-f280-4f26-959f-e68b48a5e492"
+     ],
+     "context_epoch": 0,
+     "first_launched_at": 1796635801.5733867,
+     "choices": {
+      "requested_model": "gemini-4-neon",
+      "requested_effort": "xhigh",
+      "applied_model": "gemini-4-neon",
+      "applied_effort": "xhigh",
+      "native_model_id": "gemini-4-neon-xhigh",
+      "verified": true,
+      "readback_at": 1796635805.4873009,
+      "readback": {
+       "configOptions": [
+        {
+         "id": "model",
+         "name": "Model",
+         "category": "model",
+         "type": "select",
+         "currentValue": "gemini-4-neon",
+         "options": [
+          {
+           "value": "gemini-4-neon",
+           "name": "Gemini 4 Neon"
+          },
+          {
+           "value": "gemini-4-carbon",
+           "name": "Gemini 4 Carbon"
+          },
+          {
+           "value": "gemini-4-hydrogen",
+           "name": "Gemini 4 Hydrogen"
+          },
+          {
+           "value": "gemini-pro-orchestrator-neon",
+           "name": "Orchestrator (Neon)"
+          },
+          {
+           "value": "gemini-pro-orchestrator",
+           "name": "Orchestrator (Carbon)"
+          },
+          {
+           "value": "gemini-pro-orchestrator-argon",
+           "name": "Orchestrator (Argon)"
+          },
+          {
+           "value": "claude-opus-5-5",
+           "name": "Claude Opus 5.5"
+          },
+          {
+           "value": "claude-sonnet-5-5",
+           "name": "Claude Sonnet 5.5"
+          }
+         ]
+        },
+        {
+         "id": "thought_level",
+         "name": "Thinking Level",
+         "category": "thought_level",
+         "type": "select",
+         "currentValue": "xhigh",
+         "options": [
+          {
+           "value": "low",
+           "name": "Low"
+          },
+          {
+           "value": "medium",
+           "name": "Medium"
+          },
+          {
+           "value": "high",
+           "name": "High"
+          },
+          {
+           "value": "xhigh",
+           "name": "Extra"
+          }
+         ]
+        },
+        {
+         "id": "mode",
+         "name": "Mode",
+         "category": "mode",
+         "type": "select",
+         "currentValue": "default",
+         "options": [
+          {
+           "value": "default",
+           "name": "Default",
+           "description": "Ask before edits and commands, per your permission settings."
+          },
+          {
+           "value": "accept-edits",
+           "name": "Accept edits",
+           "description": "Approve file edits in the workspace without asking."
+          },
+          {
+           "value": "auto",
+           "name": "Auto",
+           "description": "Approve edits and safe commands; ask before irreversible actions."
+          },
+          {
+           "value": "plan",
+           "name": "Plan",
+           "description": "Plan carefully before executing a task."
+          }
+         ]
+        }
+       ]
+      },
+      "readback_cursor": 147973
+     },
+     "hook_coverage": {
+      "state": "incomplete",
+      "counts": {
+       "SessionStart": 1,
+       "PreToolUse": 0,
+       "PostToolUse": 0,
+       "PreInvocation": 2,
+       "PostInvocation": 0,
+       "Stop": 2
+      },
+      "missing": [
+       "PostInvocation"
+      ]
+     },
+     "snapshots": [
+      {
+       "path": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1/system-prompt.txt",
+       "sha256": "372cf14989697ada2d4a896769b1fb1fc7a5572696ccf2285c83069992a9a1bf"
+      },
+      {
+       "path": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1/hook.py",
+       "sha256": "65eb2cdb97b8d6de392be5022b25d0a5b53bd8aed670d41671bebf473cfe4fb7"
+      },
+      {
+       "path": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1/context_mcp.py",
+       "sha256": "72ebb8595da83bd227084729fbc9ead8924fd64bbf57cb838a9369057f7410a5"
+      },
+      {
+       "path": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/workspace/.agents/hooks.json",
+       "sha256": "3a783e2334edb9c4a57e1a07d229ae5b3ba7136157cbfe7160a9da89951d7c7e"
+      },
+      {
+       "path": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1/native-config.json",
+       "sha256": "42df51f5c0c0b16aea562de08f5aeaa889dbfffead7c5a1c9f5b2e4824aa45a5"
+      }
+     ],
+     "launch": {
+      "binary_path": "/home/daniel347x/.local/bin/agy",
+      "binary_sha256": "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449",
+      "removed_env_names": [],
+      "transport": "channels",
+      "auto_compact_request": "100%",
+      "native_log_path": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1/native-acp.log"
+     },
+     "native_config_sha256": "42df51f5c0c0b16aea562de08f5aeaa889dbfffead7c5a1c9f5b2e4824aa45a5",
+     "pid": 3715971,
+     "process_witness": {
+      "pid": 3715971,
+      "start_ticks": "56737859",
+      "boot_id": "f567f6e7-91f9-48e7-9dd6-132c25036afc"
+     },
+     "transport": "channels",
+     "channels": 1,
+     "acp_offsets": {
+      "stdout": 19390,
+      "stderr": 0
+     },
+     "channel_identity": {
+      "stdin": {
+       "device": 2096,
+       "inode": 1477203,
+       "mode": 4480,
+       "flags": 32770
+      },
+      "stdout": {
+       "device": 2096,
+       "inode": 1480232,
+       "mode": 33152,
+       "flags": 33793
+      },
+      "stderr": {
+       "device": 2096,
+       "inode": 1480233,
+       "mode": 33152,
+       "flags": 33793
+      }
+     },
+     "last_rpc_cursor": 147985,
+     "native_capabilities": {
+      "loadSession": true,
+      "load_session": true,
+      "promptCapabilities": {
+       "image": true,
+       "audio": false,
+       "embeddedContext": true
+      },
+      "sessionCapabilities": {
+       "resume": {},
+       "close": {},
+       "load": {},
+       "list": {},
+       "additionalDirectories": {},
+       "fork": {}
+      },
+      "session_capabilities": {
+       "resume": {},
+       "close": {},
+       "load": {},
+       "list": {},
+       "additionalDirectories": {},
+       "fork": {}
+      },
+      "mcpCapabilities": {
+       "http": true
+      },
+      "mcp_capabilities": {
+       "http": true
+      },
+      "auth": {
+       "logout": {}
+      },
+      "_meta": {
+       "antigravity": {
+        "tier": true,
+        "systemPrompt": {
+         "append": true
+        },
+        "autoReview": true
+       }
+      }
+     },
+     "binary_version": "1.5.25",
+     "reported_window": 1048576,
+     "reported_window_cursor": 147969,
+     "native_prompt_usage": {
+      "scope": "native prompt aggregate, not context occupancy",
+      "update": {
+       "sessionUpdate": "usage_update",
+       "used": 0,
+       "size": 1048576
+      },
+      "cursor": 147969
+     },
+     "native_tier": {
+      "name": "Google AI Ultra",
+      "id": "g1-ultra-tier",
+      "upgradeUri": ""
+     },
+     "mcp_preload": {
+      "state": "no failure observed",
+      "catalog_verified": false,
+      "reason": "This native ACP build exposes no positive tool-catalog receipt",
+      "front_pid": 3715971,
+      "worker_pid": 3716085,
+      "native_session_id": "69b5700c-8a27-4d36-9c44-70967e6e50d9",
+      "front_log": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1/native-acp.log",
+      "front_bytes": 489,
+      "front_sha256": "f1cd73eb969ef883d815f7978196aaba3d0d8b4effcea481c0fcd19ddf7534ab",
+      "worker_log": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1/native-acp.log.3716085",
+      "worker_bytes": 15038,
+      "worker_sha256": "20b2fece825861a6a8c4647adbc6647ddec9a8e7e5fbed2071a0b466f5ab84f0",
+      "observed_at": 1796635805.145132
+     },
+     "native_config_update": {
+      "update": {
+       "sessionUpdate": "config_option_update",
+       "configOptions": [
+        {
+         "id": "model",
+         "name": "Model",
+         "category": "model",
+         "type": "select",
+         "currentValue": "gemini-4-neon",
+         "options": [
+          {
+           "value": "gemini-4-neon",
+           "name": "Gemini 4 Neon"
+          },
+          {
+           "value": "gemini-4-carbon",
+           "name": "Gemini 4 Carbon"
+          },
+          {
+           "value": "gemini-4-hydrogen",
+           "name": "Gemini 4 Hydrogen"
+          },
+          {
+           "value": "gemini-pro-orchestrator-neon",
+           "name": "Orchestrator (Neon)"
+          },
+          {
+           "value": "gemini-pro-orchestrator",
+           "name": "Orchestrator (Carbon)"
+          },
+          {
+           "value": "gemini-pro-orchestrator-argon",
+           "name": "Orchestrator (Argon)"
+          },
+          {
+           "value": "claude-opus-5-5",
+           "name": "Claude Opus 5.5"
+          },
+          {
+           "value": "claude-sonnet-5-5",
+           "name": "Claude Sonnet 5.5"
+          }
+         ]
+        },
+        {
+         "id": "thought_level",
+         "name": "Thinking Level",
+         "category": "thought_level",
+         "type": "select",
+         "currentValue": "xhigh",
+         "options": [
+          {
+           "value": "low",
+           "name": "Low"
+          },
+          {
+           "value": "medium",
+           "name": "Medium"
+          },
+          {
+           "value": "high",
+           "name": "High"
+          },
+          {
+           "value": "xhigh",
+           "name": "Extra"
+          }
+         ]
+        },
+        {
+         "id": "mode",
+         "name": "Mode",
+         "category": "mode",
+         "type": "select",
+         "currentValue": "default",
+         "options": [
+          {
+           "value": "default",
+           "name": "Default",
+           "description": "Ask before edits and commands, per your permission settings."
+          },
+          {
+           "value": "accept-edits",
+           "name": "Accept edits",
+           "description": "Approve file edits in the workspace without asking."
+          },
+          {
+           "value": "auto",
+           "name": "Auto",
+           "description": "Approve edits and safe commands; ask before irreversible actions."
+          },
+          {
+           "value": "plan",
+           "name": "Plan",
+           "description": "Plan carefully before executing a task."
+          }
+         ]
+        }
+       ]
+      },
+      "cursor": 147974,
+      "arrival_at": 1796635805.4457595
+     },
+     "workflowy_invocation_probe": {
+      "protocol": 1,
+      "instance_id": "39013396f8c94c9fa94baafc34fd903b"
+     },
+     "setup_complete": true,
+     "last_input_uuid": "1bf2ae9f-f280-4f26-959f-e68b48a5e492",
+     "last_input_at": 1796635807.3737187,
+     "current_turn_before_step": 0,
+     "active_response": null,
+     "final_response": {
+      "stopReason": "end_turn"
+     },
+     "fully_idle_step": 0,
+     "tasks_cleared": {},
+     "prompt_hook_baseline": {
+      "SessionStart": 1,
+      "PreToolUse": 0,
+      "PostToolUse": 0,
+      "PreInvocation": 1,
+      "PostInvocation": 0,
+      "Stop": 1
+     },
+     "last_hook_reference": {
+      "conversationId": "69b5700c-8a27-4d36-9c44-70967e6e50d9",
+      "transcriptPath": "/home/daniel347x/.gemini/antigravity-cli/brain/69b5700c-8a27-4d36-9c44-70967e6e50d9/.system_generated/logs/transcript_full.jsonl",
+      "artifactDirectoryPath": "/home/daniel347x/.gemini/antigravity-cli/brain/69b5700c-8a27-4d36-9c44-70967e6e50d9",
+      "modelName": "gemini-4-neon-xhigh"
+     },
+     "terminal_error": {
+      "category": "runtime",
+      "message": "generating and executing: transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue."
+     },
+     "last_words": "\n\u26a0 Verification Required\n",
+     "close_requested_at": 1796636409.3690019,
+     "close_authority": "neon_read_load: this scratch host owns this exact execution; the probe closes its own seat at its end.",
+     "exit_code": 0,
+     "exit_code_unknown": false,
+     "exited_at": 1796636409.8198802,
+     "protocol_unknown_reason": "native frontend exited with unresolved setup or input facts",
+     "owner_evidence": {
+      "process_witness": {
+       "pid": 3715971,
+       "start_ticks": "56737859",
+       "boot_id": "f567f6e7-91f9-48e7-9dd6-132c25036afc"
+      },
+      "generation": 1,
+      "run_dir": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1",
+      "checked_at": 1796636409.8199089,
+      "process_checked": true,
+      "process_absent": true,
+      "lock_held": false,
+      "observed_process": null
+     },
+     "delivery": {
+      "required_incomplete": false,
+      "incomplete_result_ids": [],
+      "incomplete_result_ids_count": 0,
+      "complete": false,
+      "observation_pending": false,
+      "observation_reason": null,
+      "hook_coverage_known": false,
+      "reason": "native hook coverage is unknown or incomplete",
+      "total_results": 0,
+      "states": {},
+      "view": "complete operator inventory",
+      "source": "native boundary receipts, not hook stdout"
+     },
+     "phase": "attention",
+     "delivery_attention": false,
+     "reasons": [
+      "generating and executing: transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue.",
+      "native frontend exited with unresolved setup or input facts",
+      "native frontend exited without settled completion"
+     ],
+     "ready": false,
+     "pending_message_uuids": [
+      "1bf2ae9f-f280-4f26-959f-e68b48a5e492"
+     ],
+     "context": {
+      "ok": false,
+      "backend": "antigravity",
+      "execution_id": "agy-7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814",
+      "host_uuid": "7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814",
+      "generation": 1,
+      "native_session_id": "69b5700c-8a27-4d36-9c44-70967e6e50d9",
+      "model": "gemini-4-neon",
+      "effort": "xhigh",
+      "clock": {
+       "utc": "2026-12-07T09:40:09.827964+00:00",
+       "new_york": "2026-12-07T04:40:09.827964-05:00"
+      },
+      "reason": "native input ownership is not currently verified",
+      "occupancy": null,
+      "input_tokens": null,
+      "cache_read_tokens": null,
+      "output_tokens": null,
+      "measurement": "input plus cache read of one previous completed native invocation; output is separate",
+      "invocation": null,
+      "source_timestamp": null,
+      "arrival_at": null,
+      "as_of": null,
+      "age_seconds": null,
+      "context_epoch": 0,
+      "source": {
+       "ok": false,
+       "reason": "native complete prefix has a step gap",
+       "generation": 1,
+       "offset": 635,
+       "prefix_sha256": "4629733c3112339823d7c9d328fc75a477763d1797fe047053cab2bae1591c59",
+       "native_session_id": "69b5700c-8a27-4d36-9c44-70967e6e50d9",
+       "path": "/home/daniel347x/.gemini/antigravity-cli/brain/69b5700c-8a27-4d36-9c44-70967e6e50d9/.system_generated/logs/transcript_full.jsonl",
+       "artifact_root": "/home/daniel347x/.gemini/antigravity-cli/brain/69b5700c-8a27-4d36-9c44-70967e6e50d9",
+       "file_identity": [
+        2096,
+        1480443
+       ],
+       "last_step": 0,
+       "observed_at": 1796635806.885472,
+       "capture_path": "/tmp/opencode/2250HK/r4-after/work/host/antigravity/7fdb22e9-1a41-4b76-a2fe-57ff1d6fc814/generation-1/transcript-1.bin",
+       "context_epoch": 0,
+       "prefix_ok": false,
+       "pending": false,
+       "reconciled": true,
+       "continuity_lost": true,
+       "committed_prefix_intact": true,
+       "committed_last_step": 0
+      },
+      "reported_window": 1048576,
+      "reported_window_source": 147969,
+      "reported_window_room": null,
+      "planning_reference": {
+       "tokens": 498303,
+       "model": "gemini-4-neon-xhigh",
+       "clean_recall": 498303,
+       "first_checkpoint": 544628,
+       "source": "[ap:DDJT7J] section 4",
+       "scope": "measured planning evidence, not a capacity promise"
+      },
+      "advisory": {
+       "target_fraction": 0.9,
+       "target_tokens": 448472,
+       "preparation_fraction": 0.9,
+       "strong_landing_fraction": 0.95,
+       "basis": "measured planning reference, not the reported native window",
+       "fraction_used": null,
+       "advice": "Unknown until a qualified invocation is available",
+       "enforcement": "advisory only; no launch or Send refusal"
+      },
+      "auto_compact_request": "100%",
+      "effective_compaction_threshold": null,
+      "hook_coverage": {
+       "state": "incomplete",
+       "counts": {
+        "SessionStart": 1,
+        "PreToolUse": 0,
+        "PostToolUse": 0,
+        "PreInvocation": 2,
+        "PostInvocation": 0,
+        "Stop": 2
+       },
+       "missing": [
+        "PostInvocation"
+       ]
+      },
+      "delivery": {
+       "results": [],
+       "required_incomplete": false,
+       "incomplete_result_ids": [],
+       "complete": false,
+       "observation_pending": false,
+       "observation_reason": null,
+       "hook_coverage_known": false,
+       "reason": "native hook coverage is unknown or incomplete",
+       "total_results": 0,
+       "states": {},
+       "view": "all incomplete results and the latest boundary or batch",
+       "source": "native boundary receipts, not hook stdout"
+      }
+     },
+     "work": {
+      "own_turn": "idle",
+      "tasks": {
+       "coverage": "complete",
+       "items": []
+      },
+      "wake_pending": false,
+      "fully_idle": true,
+      "active_response": null,
+      "owner": "gone",
+      "terminal_error": {
+       "category": "runtime",
+       "message": "generating and executing: transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue."
+      },
+      "pending_message_uuids": [
+       "1bf2ae9f-f280-4f26-959f-e68b48a5e492"
+      ]
+     },
+     "usage": {
+      "input_tokens": null,
+      "cache_read_tokens": null,
+      "output_tokens": null,
+      "invocation": null,
+      "as_of": null,
+      "age_seconds": null,
+      "scope": "one previous completed native invocation; not a sum or bill",
+      "qualified": false,
+      "native_prompt_aggregate": {
+       "scope": "native prompt aggregate, not context occupancy",
+       "update": {
+        "sessionUpdate": "usage_update",
+        "used": 0,
+        "size": 1048576
+       },
+       "cursor": 147969
+      }
+     },
+     "version": 10385871,
+     "card_version": 10385871
+    }
+   },
+   "claude_close": {
+    "status": "input_close_queued",
+    "settlement": "not_claimed"
+   },
+   "bound_processes_after_stop": []
+  }
+ },
+ "pass": false
+}

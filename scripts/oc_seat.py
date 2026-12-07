@@ -36,7 +36,7 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                             → direct native fork of a COMPLETED marked lead pre-pass:
                                                               full settled reading/tools; the NEW socket is its authority
   quick   --agent quick-… --socket "[ap:S]" [--program "[ap:PROG]"] [--parent-seat ses_…|cc-…] [--variant V] [--target F]
-          [--map HANDLE ... | --no-map] [--row CODE] [--title T] [--no-wait] [--timeout 540]
+          [--map HANDLE ... | --no-map] [--map-levels N] [--row CODE] [--title T] [--no-wait] [--timeout 540]
                                                            (--row, every code: oc.sh stamp --rows; required, as on
                                                              --fork-from and --fork-self, with no --program, --parent-seat
                                                              or --helper; an unknown code is refused on every command)
@@ -62,7 +62,10 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                               instead: CLAUDE SEATS below. Its first message names every
                                                               --map (repeatable; several values or comma lists), else the
                                                               program's maps, else maps inferred from repositories named
-                                                              in the job; --no-map omits them. Helpers get only explicit maps.
+                                                              in the job; --no-map omits them, and so does a job naming a
+                                                              standing pack (*standing-pack.md) unless --map or
+                                                              --map-levels N (its maps at reading levels 1 to N; 1 = render
+                                                              once, standing rules bind). Helpers get only explicit maps.
                                                               Its session id and its first message's id are chosen and
                                                               recorded before anything is created (record_first_input), so
                                                               an interrupted start is finished, never repeated, by
@@ -1021,6 +1024,8 @@ _HELPER_ROWS: dict[str, str] = {}
 """quick_parent's reading of each parent seat → its helpers' row (helper_row: HELPER.<the parent's t3 row name>, else
 its launch form), kept here so quick_parent's (id, program) shape is unchanged; a parent not read here stamps the
 HELPER family."""
+_BACKGROUND_PARENTS: dict[str, str] = {}
+"""Background roles derived from the same parent read, so a helper cannot override away its parent's policy."""
 
 
 # @beacon[
@@ -1876,20 +1881,31 @@ QUICK_DIR = "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker"
 #   id=oc-seat@quick_prompt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The fresh quick worker/helper first message: identity and socket, plus every supplied Project Map with the full-render instruction, then a nonblank attachment (the boom's brief and material) after one blank line, verbatim; no maps and no attachment leave the original message unchanged.,
+#   comment=The fresh quick worker/helper first message: identity and socket, plus every supplied Project Map with the full-render instruction (or, with map_levels N, reading levels 1 to N assigned: render once, standing rules bind, nothing deeper unless the prompt asks), then a nonblank attachment (the boom's brief and material) after one blank line, verbatim; no maps and no attachment leave the original message unchanged.,
 # ]
 def quick_prompt(*, sid: str, socket: str, program: str | None, helper: bool,
                  as_said: str = "as your instructions file says", map_handles: list[str] | None = None,
-                 attachment: str | None = None) -> str:
+                 attachment: str | None = None, map_levels: int | None = None) -> str:
     """The one message a quick worker or quick helper receives: who it is, its session id, and its socket, whose note is
-    its prompt. Supplied maps get the shared §3 full-render instruction. A nonblank `attachment` (the boom's brief and
+    its prompt. Supplied maps get the shared §3 full-render instruction; with `map_levels` N (1 to 4, --map-levels)
+    they get reading levels 1 to N instead (§3's "reading levels, when your prompt names them"): render once, their
+    standing rules bind, nothing deeper unless the prompt asks. A nonblank `attachment` (the boom's brief and
     material, any length) follows the line and any map sentence as "\\n\\n" + attachment, verbatim: never trimmed,
     cropped or re-wrapped. A Claude seat's instructions are its system prompt (as_said='as your instructions say');
     without maps, and with no attachment (None, empty or whitespace only), the original message is byte-identical."""
     who = "a QUICK HELPER" if helper else "a QUICK WORKER"
     text = (f"You are {who} (session {sid})" + (f" in program {program}" if program else "") + ". "
             f"Your socket is {socket}: its note is your prompt. Read it in full and follow it, {as_said}.")
-    if map_handles:
+    if map_handles and map_levels:
+        one = len(map_handles) == 1
+        maps = map_handles[0] if one else ", ".join(map_handles[:-1]) + " and " + map_handles[-1]
+        levels = "level 1 only" if map_levels == 1 else f"levels 1 to {map_levels}"
+        deeper = "" if map_levels == 1 else (f", then read {'it' if one else 'them'} to level {map_levels} as §3 of "
+                                             "your instructions says")
+        text += (f" Your Project Map{' is' if one else 's are'} {maps}, at reading {levels}: render "
+                 f"{'it' if one else 'each'} in full once before you act{deeper}; {'its' if one else 'their'} standing "
+                 "rules bind you." + (" Go no deeper unless your prompt asks." if map_levels < 4 else ""))
+    elif map_handles:
         if len(map_handles) == 1:
             text += (f" Your Project Map is {map_handles[0]}: render it in full before you act, then read it as §3 "
                      "of your instructions says.")
@@ -2221,14 +2237,15 @@ def resolve_worker_ladder(socket_role: str | None, row: str | None, policy: dict
 #   id=oc-seat@worker_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Choose a quick worker against its program's allocator overlay. RESEARCH.explain lets the recorded prose worker seat replace only the built-in writer and uses prose_writers step_down with subscription-only Claude room. Closed DeepSeek subscription pools (workers and relay step-down legs) move by room on helpers; closed explicit non-DeepSeek workers step down their role's ladder (socket role, else --row, through allocator roles: and RULES['no_chinese'], skipping unnamed OpenRouter cash; unmapped roles warn and start as asked; no open rung refuses in helper shape).,
+#   comment=Choose a quick worker against its program allocator overlay. Ordinary RESEARCH.explain and automatic MGR_TOOL.desk_report writers keep prose_writers fallback and subscription-only Claude room; automatic Desk writers always exclude Neon. Preserve helper-pool selection closed-family role step-down company rules and cash admission; ordinary program report writers remain unchanged.,
 # ]
 def worker_seat(agent: str, *, model: str | None = None, variant: str | None = None, program: str | None = None,
                 closure=None, row: str | None = None, socket_role=None,
                 read_policy=None) -> tuple[str, str | None, str | None]:
     """(agent, model, variant) for a quick worker started by `oc.sh seat quick` or `oc_relay.Runtime.start_leg` (a
     helper's is helper_seat). `closure` is its program's closed_families, read once at the call site and shared with
-    posture lines. RESEARCH.explain uses the recorded prose worker default and prose_writers step_down with
+    posture lines. RESEARCH.explain and MGR_TOOL.desk_report use the recorded prose worker default and prose_writers
+    step_down; the automatic Desk row always excludes Neon. Both keep
     subscription-only Claude quota checks. A DeepSeek pool the program closes moves by room on the helpers ladder (never
     leaving DeepSeek pools; stops when none is open or company-facing). An explicit non-DeepSeek worker whose family the
     program closes steps down its role's ladder (socket role first, else --row, through the allocator's `roles:` map),
@@ -2238,7 +2255,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
     closure = closure or posture.Closure()
     families = posture.call_families()
     load_policy = read_policy or posture.read_ladder_policy
-    if row == "RESEARCH.explain" and not posture.disabled():
+    if row in {"RESEARCH.explain", "MGR_TOOL.desk_report"} and not posture.disabled():
         from oc_html import WRITER_AGENT
         from oc_view_research import company_facing, non_chinese_agent
         requested = agent
@@ -2253,6 +2270,8 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
         bands, at, error = posture.read_bands()
         warnings = [w for w in (closure.warning, error) if w]
         blocked = set(closure.families) | {f for f, band in (bands or {}).items() if band == "wall"}
+        if row == "MGR_TOOL.desk_report":
+            blocked.add("neon")  # The automatic Desk writer keeps report fallback, but never Neon.
         # A family's other logins may have room while the selected new-work login is already spending extra usage.
         # Reuse native admission, without spawning, changing accounts or granting that paid allowance to support.
         if "claude" not in blocked and (family == "claude" or family in blocked):
@@ -2379,7 +2398,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   role=start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start through the selected backend; OpenCode quick workers share QUICK_DIR readiness and persist caller-chosen ses_ and first msg_ identities before create and send, with the msg_ id's result boundary (P3 E1.3, result_stamp) kept in the first-input record and its attribution line asked for in the input, as every runtime's start does. Stamp program socket helper-parent and launch facts through vocab, then report allocation before delivery; optional socket_result=False omits the ## Result attribution instruction for file-only seats (boom answerer) on every runtime, optional standing_role enables Q4 standing launch mode on Antigravity (standing_role label, result_required='false', no result_boundary), and optional socket_source reuses cmd_quick's single socket read without a second Workflowy call. Helper selection and optional native socket-result handling retain their existing owners.,
+#   comment=Start through the selected backend after refusing Neon standing or background roles including helpers of a background parent regardless of posture. Preserve exact first-input identities result attribution optional file-only results cached socket reads and native labels; report allocation before delivery through the existing backend owners.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2388,7 +2407,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                 map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                 default_row: str | None = None, attachment: str | None = None,
                 allow_gpt62: bool = False, line: str | None = None, allocated=None,
-                socket_result: bool = True, standing_role: str | None = None, socket_source=None) -> str:
+                socket_result: bool = True, standing_role: str | None = None, socket_source=None,
+                map_levels: int | None = None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Both ids are the
     starter's own: the session id (new_session_id; the server creates the session under it) and the first message's,
@@ -2398,8 +2418,9 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     oc_backend.SeatError (with its exit code) on the Claude side. conductor_n numbers a seat started without the
     Conductor lookup (oc_quick's worker, started before its Conductor: row 001). Program workers carry their own
     role/remediation marker after the socket; --title supplies detail. Fresh workers append an optional stored
-    per-socket run number; helpers retain name-only titles. Numbering never holds launch preparation. Maps are passed
-    through to the first message, never resolved or inferred by this starter. The launch stamp (launch_stamp_for)
+    per-socket run number; helpers retain name-only titles. Numbering never holds launch preparation. Maps, and
+    map_levels (their assigned reading levels, --map-levels), are passed through to the first message on every
+    backend, never resolved or inferred by this starter. The launch stamp (launch_stamp_for)
     names `launcher`; its row is `row` (--row), else `default_row` (oc_view's boom and finder), else a helper's
     HELPER.<the parent's t3 row name> (helper_row), else HELPER.<parent kind>, else the worker's declared role.
     `attachment` (text of any length: the boom's brief and material) rides in the first message after the usual line,
@@ -2422,6 +2443,12 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     if helper:
         agent, model, variant = helper_seat(agent, model=model, variant=variant,
                                             program=program or (parent[1] if parent else None))
+    from background_seat_policy import check_launch
+    try:
+        check_launch(agent=agent, model=model, standing_role=standing_role, row=row or default_row,
+                     launcher=launcher, role="background helper" if parent and parent[0] in _BACKGROUND_PARENTS else None)
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ {error}") from None
     if seat_backend(agent, model) == "antigravity":
         return start_quick_agy(agent=agent, socket=socket, program=program, title=title, model=model,
                                variant=variant, target=target, parent_seat=parent_seat, helper=helper,
@@ -2431,7 +2458,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                **({"allocated": allocated} if allocated is not None else {}),
                                **({"socket_result": False} if not socket_result else {}),
                                **({"standing_role": standing_role} if standing_role else {}),
-                               **({"socket_source": socket_source} if socket_source is not None else {}))
+                               **({"socket_source": socket_source} if socket_source is not None else {}),
+                               **({"map_levels": map_levels} if map_levels else {}))
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
@@ -2440,7 +2468,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                   attachment=attachment, line=line, parent=parent,
                                   **({"allocated": allocated} if allocated is not None else {}),
                                   **({"socket_result": False} if not socket_result else {}),
-                                  **({"socket_source": socket_source} if socket_source is not None else {}))
+                                  **({"socket_source": socket_source} if socket_source is not None else {}),
+                                  **({"map_levels": map_levels} if map_levels else {}))
     parent_program = None
     if parent_seat:
         parent_seat, parent_program = parent
@@ -2478,7 +2507,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     mid = new_message_id(time.time() * 1000)            # the input id, chosen before the send (P3 E1.3)
     boundary, result_attachment = result_stamp(sid, socket, mid, attachment, socket_result=socket_result)
     first = record_first_input(sid, "opencode", quick_prompt(sid=sid, socket=socket, program=program, helper=helper,
-                                                             map_handles=map_handles, attachment=result_attachment),
+                                                             map_handles=map_handles, attachment=result_attachment,
+                                                             map_levels=map_levels),
                                send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
                                message_id=mid, result_boundary=boundary)
     with oc_kimi_seats.launch_gate(model_ref, agent=agent, variant=variant):
@@ -2505,17 +2535,32 @@ def quick_parent(handle: str) -> tuple[str, str | None]:
         if record is None:
             raise oc_backend.SeatError(f"❌ no Antigravity parent {pid}")
         labels = record.get("labels") or {}
+        parent_fields = labels
+        parent_role = record.get("role")
         kind, program = labels.get("kind"), record.get("program")
         _HELPER_ROWS[pid] = helper_row(labels, record.get("role"))
     elif oc_backend.is_claude_handle(handle):
         pid, status = claude_parent(handle)
         kind, program = (status.get("labels") or {}).get("kind"), status.get("program")
+        parent_fields = status.get("labels") or {}
+        parent_role = (status.get("record") or {}).get("role")
         _HELPER_ROWS[pid] = helper_row(status.get("labels") or {}, (status.get("record") or {}).get("role"))
     else:
         pid = resolve_sid(handle)
         md = (session_of(pid) or {}).get("metadata") or {}
         kind, program = md.get("kind"), md.get("program")
+        parent_fields, parent_role = md, None
         _HELPER_ROWS[pid] = helper_row(md)
+    from background_seat_policy import background_role
+    parent_stamp = oc_stamp.read_launch_stamp(parent_fields) or {}
+    background = background_role(standing_role=parent_fields.get("standing_role") or (
+                                     "standing" if parent_fields.get("lifetime_class") == "standing" else None),
+                                 row=parent_stamp.get("row"), launcher=parent_stamp.get("launcher"),
+                                 role=parent_fields.get("memory_role") or parent_fields.get("kind") or parent_role)
+    if background:
+        _BACKGROUND_PARENTS[pid] = background
+    else:
+        _BACKGROUND_PARENTS.pop(pid, None)
     if kind == "helper":
         raise SystemExit(f"❌ refusing: {pid} is itself a quick HELPER, and a helper never starts helpers "
                          "(one level only: quick worker → helper). Do the work yourself, or report it in your socket.")
@@ -2558,7 +2603,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
                        map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                        default_row: str | None = None, attachment: str | None = None, line: str | None = None,
                        parent: tuple[str, str | None] | None = None, allocated=None, socket_source=None,
-                       socket_result: bool = True) -> str:
+                       socket_result: bool = True, map_levels: int | None = None) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit. Program titles keep socket then role/context
@@ -2612,7 +2657,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     with claude_hints():
         first = record_first_input(eid, "claude", quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
                                                                as_said="as your instructions say",
-                                                               map_handles=map_handles, attachment=result_attachment),
+                                                               map_handles=map_handles, attachment=result_attachment,
+                                                               map_levels=map_levels),
                                    send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
                                    message_id=mid, result_boundary=boundary)
         res = oc_claude.start(socket_guard=not force, model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
@@ -2630,21 +2676,27 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias with exact first input persisted before host contact; retry once only after a typed closed never-written MCP preload failure. Emit allocated with session socket and agent for the ready registered execution immediately before delivery, never the discarded start. Optional socket_result=False omits ## Result prompt text while keeping result_boundary on launch records; optional standing_role enables Q4 standing launch mode (worker role, kind seat, quick true, standing_role label, result_required='false', no result_boundary or Result instructions). Preserve composition title map stamp and parent owners.,
+#   comment=Launch the host-only Neon alias only for ordinary program work; standing background and their helper roles refuse before first-input writes or host contact. Preserve exact input attribution file-only result mode composition and native ownership; retry only a typed closed never-written MCP preload failure and publish only the ready execution.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
                     line=None, parent=None, allocated=None, socket_result: bool = True,
-                    standing_role: str | None = None, socket_source=None, _mcp_retry=True) -> str:
-    """Retry a closed never-written MCP failure once; publish only the ready execution before its exact input.
+                    standing_role: str | None = None, socket_source=None, _mcp_retry=True,
+                    map_levels: int | None = None) -> str:
+    """Refuse background Neon before effects; preserve ordinary exact-input launch and one safe preload retry.
 
     allocated receives session, socket and agent after matched registration and
     successful setup, immediately before delivery. Consumers persist that id as
     their live seat, so a discarded preload attempt must not publish it.
-    standing_role enables Q4 standing launch mode: omits result_boundary and Result
-    instructions, and writes labels.standing_role and labels.result_required='false'.
+    Historical standing labels remain readable, but new background standing roles
+    are refused before effects. Ordinary Conductor launch labels are unchanged.
     """
+    from background_seat_policy import check_launch
+    try:
+        check_launch(agent=agent, model=model, standing_role=standing_role, row=row or default_row, launcher=launcher)
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ {error}") from None
     choice = oc_backend.native_quick_worker(agent)
     if not choice or choice.get("backend") != "antigravity":
         raise oc_backend.SeatError(f"❌ no native quick alias {agent}")
@@ -2660,6 +2712,11 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     who, facts = ("helper" if helper else "worker"), {}
     tail = socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper,
                         quick=True, facts=facts, role_read=not helper, socket_source=socket_source)
+    try:
+        check_launch(agent=agent, standing_role=standing_role, row=row or default_row, launcher=launcher,
+                     role="background helper" if parent_seat in _BACKGROUND_PARENTS else facts.get("role"))
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ {error}") from None
     line = vocab.clean_line(line) or facts.get("line")
     eid = oc_agy.new_execution_id()
     import uuid
@@ -2678,7 +2735,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     first = record_first_input(eid, "antigravity",
                                quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
                                             as_said="as your instructions say", map_handles=map_handles,
-                                            attachment=result_attachment),
+                                            attachment=result_attachment, map_levels=map_levels),
                                send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
                                message_id=mid, result_boundary=boundary)
     # No child host contact before the durable first-input record, including cosmetic history.
@@ -2749,7 +2806,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
             lookup_conductor=lookup_conductor, conductor_n=conductor_n, map_handles=map_handles,
             launcher=launcher, row=row, default_row=default_row, attachment=attachment, line=line,
             parent=parent, allocated=allocated, socket_result=socket_result, standing_role=standing_role,
-            socket_source=socket_source, _mcp_retry=False)
+            socket_source=socket_source, _mcp_retry=False, map_levels=map_levels)
     if allocated is not None:
         allocated(session=eid, socket=socket, agent=agent)
     receipt = oc_agy.deliver(host, eid, ready["generation"], first["text"], first["message_id"], first["stamp"])
@@ -4464,11 +4521,19 @@ def root_is_quick(program: str) -> bool:
 
 
 class ConductorFork(NamedTuple):
-    """A Conductor fork the one call started: its id, the creating call's tool_use id, whether that call runs in the
-    Conductor's background (then the call itself is the fork's doorbell)."""
+    """The ordinary manual fork's unchanged native id, creating call and background doorbell tuple."""
     eid: str
     tool_use_id: str
     background: bool
+
+
+class EngineConductorFork(ConductorFork):
+    """The same native tuple with acknowledged engine custody; ordinary manual callers keep the three-field API."""
+
+    def __new__(cls, eid, tool_use_id, background, action):
+        fork = super().__new__(cls, eid, tool_use_id, background)
+        fork.action = action
+        return fork
 
 
 # @beacon[
@@ -4631,71 +4696,80 @@ def _turn_pause(seconds: float) -> None:
 #   id=oc-seat@_manual_transfer,
 #   slice_labels=opc-claude-seats,opc-engine,
 #   kind=ast,
-#   comment=Where an adopted Conductor's fork --self joins the engine's fork lane (spec 1AJIEE §6.3), shared by the Claude, Antigravity and OpenCode doors: the episodes U2's lane 2 delivered into this base's current wake input (Claude and Antigravity the record's last_input_uuid; OpenCode the user message before the call, read only when has_deliveries says this base ever received one) go, when the program is adopted, to the engine's serial handling action through ForkLane.manual_entry with this call's captured proof (call id, chosen variant, process witness; the context binding never leaves this process). None, today's manual fork, when nothing was delivered, the program is not adopted or the engine cannot be read.,
+#   comment=The adopted manual self-call's transfer on every backend (spec 1AJIEE §§5.2, 6.3): submit this wake's exact input, captured current-turn proof and chosen variant through the Switchboard's return-fork-manual verb, never an engine-store connection in the seat process. OpenCode resolves its input only after the verb confirms prior deliveries. An acknowledged action owns page settlement and its completion, so the caller buys no second wait or wake; no delivery or no adoption preserves the ordinary manual fork.,
 # ]
 def _manual_transfer(program: str, me: str, record: dict | None = None, *, call: str, choice: dict, n: int,
                      input_id: str | Callable[[], str | None] | None = None) -> dict | None:
-    """Spec [ap:1AJIEE] §6.3's transfer at call time (shared by Claude, Antigravity and OpenCode manual doors):
-    the episodes U2's lane 2 delivered into this base's current native wake input (the host record's
-    ``last_input_uuid`` on Claude and Antigravity, or the OpenCode user message strictly preceding the call's
-    assistant entry), when the program has adopted the return loop, go to the engine's serial handling action with
-    this call's captured proof (its call id, the chosen variant and this process's witness; any context binding stays
-    in this process). None — today's manual fork — when the base's input delivered none, the program is not adopted,
-    or the engine cannot be read (a warning line)."""
+    """Transfer this wake's delivered episodes through the engine verb; never open its store in the seat script."""
     resolved = input_id if input_id is not None else (
         record.get("last_input_uuid") if isinstance(record, dict) else None)
     if not resolved:
         return None
-    from engine.store import default_path
-    if not default_path().exists():
-        return None
     try:
-        from engine.switchboard import Switchboard, return_actions, return_lanes
-        from engine.switchboard.conductor_forks import ForkLane, has_deliveries
-        sb = Switchboard.open()
+        from engine.switchboard import return_actions
         if callable(resolved):
-            if not has_deliveries(sb.store, program, me):
+            if not (_manual_fork_call("has-deliveries", program=program, base=me) or {}).get("delivered"):
                 return None
             resolved = resolved()
             if not resolved:
                 return None
         variant = choice.get("effort")
-        got = ForkLane(sb).manual_entry(
-            program, me, resolved, tenure={"session": me, "number": n},
+        got = _manual_fork_call(
+            "transfer", program=program, base=me, input_id=resolved, tenure={"session": me, "number": n},
             proof={"call": call, "variant": variant if isinstance(variant, str) and variant.strip() else None,
-                   "model_ref": choice["model_ref"], "door": return_actions._witness(os.getpid())},
-            policy_reader=lambda p: return_lanes._policy_map(p)[0])
+                   "model_ref": choice["model_ref"], "door": return_actions._witness(os.getpid())})
+    except oc_backend.SeatError:
+        raise                                      # an uncertain transfer is reconciled, never a second manual start
     except Exception as e:  # noqa: BLE001 — the engine unreadable: the manual fork, exactly as before
         print(f"⚠️  the engine's return actions could not be read ({_first_line(e)}); forking as a manual call",
               flush=True)
         return None
-    return None if got is None else {**got, "board": sb}
+    return got
+
+
+def _manual_fork_call(operation: str, **request):
+    """One request through the existing external-script engine doorway; the temporary file is always removed."""
+    import tempfile
+    import oc_switchboard
+
+    fd, path = tempfile.mkstemp(prefix="oc-manual-fork-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump({"operation": operation, **request}, out, ensure_ascii=False)
+        code, text = oc_switchboard.run_verb(["return-fork-manual", "--file", path])
+    finally:
+        Path(path).unlink(missing_ok=True)
+    if code:
+        raise oc_backend.SeatError(f"The engine's manual fork {operation} is unresolved (exit {code}): {text}",
+                                   oc_backend.EXIT_UNKNOWN)
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise oc_backend.SeatError(f"The engine's manual fork {operation} returned no readable receipt.",
+                                   oc_backend.EXIT_UNKNOWN) from None
 
 
 def _wait_manual_turn(adopted: dict, *, call: str, background: bool):
     """Wait until an adopted manual handling action has armed attempt 1 (shared by Claude, Antigravity and OpenCode
-    manual doors): returns an already-launched ConductorFork on a repeated call, or ``(lane, record)`` when this
-    call may launch attempt 1."""
-    from engine.switchboard import conductor_forks
-    sb, action = adopted["board"], adopted["action"]
-    lane = conductor_forks.ForkLane(sb)
+    manual doors): returns an already-launched ConductorFork on a repeated call, or its stored packet record when this
+    call may launch attempt 1. Every observation uses the engine verb, not an outside store connection."""
+    action = adopted["action"]
     print(f"🍴 the engine's return action {action} now carries {', '.join(adopted.get('returns') or [])} "
           f"(entry manual{', joined' if adopted.get('joined') else ''}"
           + (f"; queued behind action {adopted['queued_behind']}" if adopted.get("queued_behind") else "")
           + "): the engine settles its one page; this call launches its fork when its turn comes", flush=True)
     deadline = time.monotonic() + FORK_WAIT_MAX
     while True:
-        row = conductor_forks._row(sb.store, action) or {}
-        ev = row.get("evidence") or {}
-        launched = ev.get("manual_launch") or {}
+        status = _manual_fork_call("status", action=action) or {}
+        launched = status.get("manual_launch") or {}
         if launched.get("native_id") and launched.get("state") != "refused":
             print(f"   its attempt 1 is already {launched['native_id']}: nothing more is launched", flush=True)
-            return ConductorFork(launched["native_id"], call, background)
-        if row.get("state") != "intended":
+            return EngineConductorFork(launched["native_id"], call, background, action)
+        if status.get("state") != "intended":
             raise SystemExit(f"❌ fork --self: the engine's action {action} for these returns is already "
-                             f"{row.get('state')}. Nothing started.")
-        if ev.get("phase") in ("launch", "launch_unknown") and int(ev.get("attempt") or 0) == 1:
-            return lane, lane.manual_record(action)
+                             f"{status.get('state')}. Nothing started.")
+        if status.get("phase") in ("launch", "launch_unknown") and int(status.get("attempt") or 0) == 1:
+            return status["record"]
         if time.monotonic() >= deadline:
             raise oc_backend.SeatError(f"⏳ the engine's action {action} is still waiting for its turn; this call "
                                        "ends without launching, and the engine hands these returns back to you when "
@@ -4707,18 +4781,18 @@ def _wait_manual_turn(adopted: dict, *, call: str, background: bool):
 #   id=oc-seat@_start_adopted_manual_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The adopted manual self-call's launch on Claude (spec 1AJIEE §6.3): waits through _wait_manual_turn until the chain arms attempt 1, then forks through the existing manual native branch (its own context binding, the Conductor's chosen variant, fork_point call) with the engine's stored packet as the common page prompt, and records the native id on the action before and after the start (manual_launched). A repeated call joins and launches nothing; an action handed back or settled refuses; still queued at the wait's end exits 2.,
+#   comment=The adopted manual self-call's Claude launch (spec 1AJIEE §6.3): wait for its serial turn through the engine verb, then use the genuine manual native branch and stored common packet. Submit the native id before and after the start through return-fork-manual, retaining the chosen variant and private binding in their existing owners. Return the handling action with the native fork so cmd_fork_self adds no caller-owned completion wait; repeated calls join without another launch.,
 # ]
 def _start_adopted_manual_fork(adopted: dict, *, host, me: str, binding: str, n: int, program: str, core: str,
                                choice: dict, call: str, background: bool, cwd: str, target,
                                words: list[str]) -> ConductorFork:
-    """Launch attempt 1 of the engine's manual handling action from inside this call, when its turn comes."""
+    """Launch the engine-owned manual attempt at its turn and return its action, without a completion doorbell."""
     import conductor_fork_return
     action = adopted["action"]
     waited = _wait_manual_turn(adopted, call=call, background=background)
     if isinstance(waited, ConductorFork):
         return waited
-    lane, record = waited
+    record = waited
     eid = oc_claude.new_execution_id()
     labels = {"title": f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(words) if words else 'note'}",
               "kind": "fork", "fork_source": "conductor", "forked_from": me, "fork_point": "call", "fork_call": call,
@@ -4736,7 +4810,7 @@ def _start_adopted_manual_fork(adopted: dict, *, host, me: str, binding: str, n:
         print(f"🍴 CONDUCTOR FORK {execution_id} · fork of {me} (Conductor -{n:03d} of {program}) · "
               f"{choice['model_ref']} · the engine's action {action}, attempt 1", flush=True)
 
-    lane.manual_launched(action, 1, eid, state="launching")   # the id is the action's before the native start
+    _manual_fork_call("launched", action=action, attempt=1, native_id=eid, state="launching")
     try:
         with claude_hints():
             res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None, prompt=prompt,
@@ -4748,30 +4822,30 @@ def _start_adopted_manual_fork(adopted: dict, *, host, me: str, binding: str, n:
     except (SystemExit, oc_backend.SeatError) as e:
         code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code
         if not started and code != oc_backend.EXIT_UNKNOWN and not getattr(e, "lost", False):
-            lane.manual_launched(action, 1, eid, state="refused", why=_first_line(e))
+            _manual_fork_call("launched", action=action, attempt=1, native_id=eid, state="refused", why=_first_line(e))
             if "Nothing started" not in str(e):
                 print("   Nothing started.", flush=True)
         elif code == oc_backend.EXIT_UNKNOWN or getattr(e, "lost", False):
             print(f"   ⚠️ the launch outcome is unknown: the engine's action {action} keeps {eid} and reconciles it.",
                   flush=True)
         raise
-    lane.manual_launched(action, 1, eid, state="launched")
+    _manual_fork_call("launched", action=action, attempt=1, native_id=eid, state="launched")
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
-    return ConductorFork(eid, call, background)
+    return EngineConductorFork(eid, call, background, action)
 
 
 def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str, n: int, program: str, core: str,
                                    choice: dict, call: str, record: dict, target, words: list[str]) -> ConductorFork:
     """Launch attempt 1 of the engine's manual handling action on Antigravity from inside this call, using its live
-    ``fork_self_binding`` (never stored) and the common page prompt."""
+    ``fork_self_binding`` (never stored) and the common page prompt; engine receipts travel only through its verb."""
     import conductor_fork_return
     action = adopted["action"]
     waited = _wait_manual_turn(adopted, call=call, background=True)
     if isinstance(waited, ConductorFork):
         return waited
-    lane, action_record = waited
+    action_record = waited
     own = record.get("labels") or {}
     eid = oc_agy.new_execution_id()
     mid = str(uuid.uuid4())
@@ -4790,7 +4864,7 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
     prompt = conductor_fork_return.conductor_fork_return_prompt(
         sid=eid, base=me, n=n, program=program, record=action_record, runtime="antigravity")
     started = []
-    lane.manual_launched(action, 1, eid, state="launching")   # the id is the action's before the native start
+    _manual_fork_call("launched", action=action, attempt=1, native_id=eid, state="launching")
     try:
         oc_agy.fork(host, me, host_uuid=eid[4:], model=choice["model"], effort=choice["effort"],
                     agent=record.get("agent") or choice["agent"], program=program, socket=None, parent=me,
@@ -4803,16 +4877,16 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
     except (SystemExit, oc_backend.SeatError) as e:
         code = e.exit_code if isinstance(e, oc_backend.SeatError) else e.code
         if not started and code != oc_backend.EXIT_UNKNOWN and not getattr(e, "lost", False):
-            lane.manual_launched(action, 1, eid, state="refused", why=_first_line(e))
+            _manual_fork_call("launched", action=action, attempt=1, native_id=eid, state="refused", why=_first_line(e))
             if "Nothing started" not in str(e):
                 print("   Nothing started.", flush=True)
         elif code == oc_backend.EXIT_UNKNOWN or getattr(e, "lost", False):
             print(f"   ⚠️ the launch outcome is unknown: the engine's action {action} keeps {eid} and reconciles it.",
                   flush=True)
         raise
-    lane.manual_launched(action, 1, eid, state="launched")
+    _manual_fork_call("launched", action=action, attempt=1, native_id=eid, state="launched")
     print(f"   first message {mid[:8]} · {oc_agy.receipt_state(receipt)}", flush=True)
-    return ConductorFork(eid, mid, True)
+    return EngineConductorFork(eid, mid, True, action)
 
 
 # @beacon[
@@ -5422,10 +5496,10 @@ def conductor_fork_of(sid: str, claude: bool) -> bool:
 #   id=oc-seat@cmd_fork_self,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --self --return "[ap:…]" [--return …] [--note 'short words'] [--max 3000] [--variant V] [--allow-high-context]` (contract [ap:CCKOJZ] §9.2): the note is one of the two named inline-only exceptions; the literal-word caller proof stays unchanged. Refuses every other flag, a non-AP return and a call with neither return nor note, then starts the Conductor fork and its own wait. The call is the base's doorbell, with the existing exits and final fork exit line.,
+#   comment=`fork --self` keeps the literal current-turn proof and public flags. An acknowledged adopted handling action owns the fork's page, retry, watches and named or batch wakes, so this command returns after launch without a second completion wait. Ordinary and unadopted manual forks retain their caller-owned wait and existing exits; --note remains the named inline-only exception.,
 # ]
 def cmd_fork_self(a) -> int:
-    """A Conductor's one background call: its fork, then the fork's account when it ends (exit codes as §9.2's)."""
+    """Start a manual fork; wait only when the engine has not acknowledged custody of its returns."""
     given = [flag for flag, value in (("--base", getattr(a, "base", None)), ("--socket", getattr(a, "socket", None)),
                                       ("--parent-seat", getattr(a, "parent_seat", None)),
                                       ("--title", getattr(a, "title", None)), ("--no-wait", getattr(a, "no_wait", False)),
@@ -5453,6 +5527,9 @@ def cmd_fork_self(a) -> int:
     rec = getattr(a, "_receipt", None)
     if rec is not None:
         rec.update(session=fork.eid, allocation="created", ignited=True)
+    if getattr(fork, "action", None) is not None:
+        print(f"   Engine action {fork.action} owns the page and its completion; no caller-owned wait.", flush=True)
+        return 0
     return conductor_fork_wait(fork.eid, max_s=FORK_WAIT_MAX if maximum is None else maximum)
 
 
@@ -5715,6 +5792,27 @@ async def infer_maps(job_text: str | None = None, *, socket: str | None = None,
     return maps
 
 
+STANDING_PACK = "standing-pack.md"
+"""A job naming a file whose path ends so carries its program's standing rules itself (a Conductor's worker standing
+pack, read instead of the map): a fresh seat's default then adds no Project Map; --map or --map-levels still do."""
+
+
+def socket_job_text(socket: str | None) -> str | None:
+    """The socket's whole note, read once for a fresh seat's map default (the standing-pack check, then inference);
+    None with no socket or on any failure, which leaves the earlier default (inference reads the socket itself)."""
+    if not socket:
+        return None
+
+    async def _read() -> str:
+        async with Workflowy() as wf:
+            _, note = await wf.read_note(socket)
+            return note
+    try:
+        return asyncio.run(_read())
+    except (Exception, SystemExit):   # an unreadable job never prevents a start
+        return None
+
+
 def program_quick_maps(program: str | None) -> list[str]:
     """The Project Maps a program root's policy names, for a fresh worker's first message or a fork's restamp; [] when none. A quick
     program's, and still its own after the program is promoted in place to the full procedure ([ap:XUWU84])."""
@@ -5740,7 +5838,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; read the worker's program overlay once and pass its row, lazy single socket role read, and cached ladder policy to worker_seat and posture_lines so closed workers step down their role's ladder (or helpers for DeepSeek pools, prose_writers for RESEARCH.explain) with zero duplicate socket or ladder reads. Forward explicit GPT-6.2 replay overrides and Q4 --standing-role (refused with --fork-self). Valid inline self-forks read no stdin; file titles refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; only the CLI normalizes proven Manager notifications.,
+#   comment=Start fresh socket seats or socketless Manager forks with existing row model login result map and posture owners; forward standing-role declarations to shared launch admission which refuses Neon background work. A fresh seat whose job names a standing pack (*standing-pack.md) gets no default map unless --map or --map-levels; --map-levels N assigns the maps' reading levels 1 to N. Read closure socket role and ladders once and preserve helper selection report-writer posture GPT replay flags inline self-fork proofs and exact doorbell outcomes.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -5757,6 +5855,7 @@ def cmd_quick(a) -> int:
     allow_high_context = getattr(a, "allow_high_context", False)
     fork_from, before = getattr(a, "fork_from", None), getattr(a, "before", None)
     maps, no_map = getattr(a, "map", None), getattr(a, "no_map", False)
+    map_levels = getattr(a, "map_levels", None)
     agent, program = getattr(a, "agent", None), getattr(a, "program", None)
     parent_seat, helper = getattr(a, "parent_seat", None), getattr(a, "helper", False)
     model, variant, target = getattr(a, "model", None), getattr(a, "variant", None), getattr(a, "target", None)
@@ -5784,7 +5883,8 @@ def cmd_quick(a) -> int:
                              "a fresh Manager Session has the new one. "
                              "Nothing started.")
         given = [flag for flag, value in (("--fork-from", fork_from), ("--before", before), ("--map", maps),
-                                          ("--no-map", no_map), ("--agent", agent), ("--program", program),
+                                          ("--no-map", no_map), ("--map-levels", map_levels),
+                                          ("--agent", agent), ("--program", program),
                                           ("--parent-seat", parent_seat), ("--helper", helper),
                                           ("--target", target is not None),
                                           ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
@@ -5835,6 +5935,12 @@ def cmd_quick(a) -> int:
             settle_packet(fork)
     if not fork_from and before:
         raise SystemExit("❌ --before belongs to the fork route (--fork-from)")
+    if map_levels and fork_from:
+        raise SystemExit("❌ --map-levels assigns a fresh seat's map reading levels; a fork worker (--fork-from) "
+                         "cross-checks its maps in full. Nothing started.")
+    if map_levels and no_map:
+        raise SystemExit("❌ --map-levels sets the reading levels of the maps a seat is given; --no-map gives none: "
+                         "choose one. Nothing started.")
     then_start(a, program)   # --then-start's check, before anything starts
     row = checked_row(row, required=not (program or parent_seat or helper), where=(
         "`oc.sh seat quick --fork-from` with no --program, a Manager's fork worker" if fork_from else
@@ -5884,12 +5990,20 @@ def cmd_quick(a) -> int:
         if maps:
             map_handles = resolve_maps(map_arguments(maps))
         elif not no_map and not (parent_seat or helper):
-            try:
-                map_handles = program_quick_maps(program)
-            except (Exception, SystemExit):
-                pass   # an unavailable default map never prevents a start
-            if not map_handles:
-                map_handles = asyncio.run(infer_maps(socket=socket))
+            job = None if map_levels else socket_job_text(socket)   # --map-levels asks for the default maps
+            if job is not None and STANDING_PACK in job:
+                print("🗺️ no Project Map added (the job names a standing pack); --map or --map-levels to add one",
+                      flush=True)
+            else:
+                try:
+                    map_handles = program_quick_maps(program)
+                except (Exception, SystemExit):
+                    pass   # an unavailable default map never prevents a start
+                if not map_handles:
+                    map_handles = asyncio.run(infer_maps(job, socket=socket) if job is not None
+                                              else infer_maps(socket=socket))
+        if map_levels and not map_handles:
+            print(f"🗺️ --map-levels {map_levels} unused: no Project Map was added", flush=True)
         socket_source = None
         if not (parent_seat or helper):
             import oc_seat_posture as posture   # the program's closures, read once: worker_seat, then the warning
@@ -5952,6 +6066,7 @@ def cmd_quick(a) -> int:
         sid = start_quick(agent=agent, socket=socket, program=program, title=title, model=model,
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
                           map_handles=map_handles, row=row, line=line,
+                          **({"map_levels": map_levels} if map_levels and map_handles else {}),
                           **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}),
                           **({"allocated": _on_allocated} if rec is not None else {}),
                           **({"standing_role": standing_role} if standing_role else {}),
@@ -7685,7 +7800,7 @@ def cmd_resume_claude(a) -> int:
 #   id=oc-seat@cmd_resume_agy,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resume agy-…`: Antigravity follow-up owner under §3.5.5: checks context target (--check-only / --force) and pre-pass guard, delivers idle-only on a live owned generation or reattaches an ended execution via host ACP session/resume (generation N+1 + verified choice readback), attaches per-input result_boundary, exports resume_scope before sending, and waits on the updated execution.,
+#   comment=Resume or follow up an ordinary Antigravity seat under context and pre-pass admission with exact per-input attribution; retained standing or background Neon executions refuse before sends or new generations while check-only remains readable. Preserve idle-only delivery native choice readback resume_scope and waiting.,
 # ]
 def cmd_resume_agy(a) -> int:
     """`resume` for an Antigravity (Neon) seat: idle-only follow-up on a live generation or native ACP session/resume
@@ -7725,6 +7840,11 @@ def cmd_resume_agy(a) -> int:
             rec.update(session=eid, socket=a.socket, agent=record.get("agent"),
                        root=record.get("program") or (record.get("labels") or {}).get("program"))
         return 0
+    from background_seat_policy import check_record
+    try:
+        check_record(record)
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ {error}") from None
     labels = record.get("labels") or {}
     if labels.get("pre_pass") and not getattr(a, "extend", False):
         raise SystemExit(f"❌ {eid} is a pre-pass: each author job forks it "
@@ -8055,8 +8175,13 @@ def parser() -> argparse.ArgumentParser:
     maps.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
                       help="Project Maps in the fresh worker's first message (fork: cross-check each); repeat, pass "
                            "several handles or comma lists. Default: program policy.maps (legacy policy.map), else "
-                           "infer from repositories named in a fresh job; helpers get only explicit maps")
+                           "infer from repositories named in a fresh job; none when a fresh job names a standing pack "
+                           "(a path ending standing-pack.md); helpers get only explicit maps")
     maps.add_argument("--no-map", action="store_true", help="omit Project Maps: no program default or inference")
+    q.add_argument("--map-levels", type=int, choices=range(1, 5), metavar="N",
+                   help="a fresh seat's maps (--map, else the default, even when its job names a standing pack) at "
+                        "reading levels 1 to N (1-4): 1 renders each map once, its standing rules binding, nothing "
+                        "deeper unless the prompt asks; refused with --no-map and the fork routes")
     q.add_argument("--program", help="the program root (stamped on the session; a helper inherits its lead's)")
     q.add_argument("--parent-seat", help="a quick worker starting a helper: its own session id (ses_… or cc-…)")
     q.add_argument("--helper", action="store_true", help="start a quick HELPER without naming its parent (the Manager's "
@@ -8082,9 +8207,8 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
     q.add_argument("--row", help=ROW_HELP + "; REQUIRED on the Manager's forms: --fork-self (a forklift: "
                     "FORKLIFT.seed_launch), and a start with no --program, --parent-seat or --helper")
-    q.add_argument("--standing-role", help="Q4 standing-seat role name (Antigravity: omits Result boundary and "
-                   "instructions, writes labels.standing_role and labels.result_required='false'; refused with "
-                   "--fork-self)")
+    q.add_argument("--standing-role", help="declare a standing role; Neon standing or background seats are forbidden "
+                   "independently of posture and ladders; refused with --fork-self")
     prose_flag(q, "--line", help=LINE_HELP + "; refused with --fork-self (a Manager's fork has no socket)")
     q.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     q.add_argument("--then-start", action="store_true", help=THEN_START_HELP)

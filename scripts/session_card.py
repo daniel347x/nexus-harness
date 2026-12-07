@@ -722,31 +722,43 @@ def _stored_levels(body):
     return stored.get('holds') or [], stored.get('items') or []
 
 
-def _from_stored(stored, *, version, store, overlay=None):
+def _answer_writer(built, writer):
+    """Keep the read path's age without letting it replace the adapter's own currency judgment."""
+    if isinstance(writer, dict):
+        for key in ('tick_age_ms', 'stalled'):
+            if key in writer:
+                built['writer'][key] = writer[key]
+    return built
+
+
+def _from_stored(stored, *, version, store, overlay=None, writer=None):
     built = copy.deepcopy(stored)
     built['version'] = version
     built['store'] = store
     if overlay:
         overlay(built)
     built['writer'] = {'tick_age_ms': None, 'stalled': False, 'behind': False}
-    return built
+    return _answer_writer(_answer_writer(built, stored.get('writer')), writer)
 
 
 # @beacon[
 #   id=opc@session_card.from_claude_row,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=The three stored forms' adapters; a form without card1 reads unknown.,
+#   comment=Adapt a stored cards row or the Catalog's flat body with its five currency keys into card/1; keep answer-time writer age, and read a missing or behind card as unknown.,
 # ]
 def from_claude_row(row, *, store_identity):
-    """A Claude Catalog ``cards`` row (its columns and its ``card`` body) as ``card/1``. It takes ``body['card1']`` and
+    """A Claude Catalog stored ``cards`` row, or its flat answered body with currency keys, as ``card/1``.
+    When ``card`` is absent the row itself is the body. It takes ``body['card1']`` and
     overlays the ``version`` column, ``settled_since.at`` from the live ``settled_at`` column (no live start: no span),
     ``process.state`` ``unknown`` when the row is not ``resident`` and the card says ``alive``, and ``store``. A card
     whose ``record_rowid`` is not the session record's current rowid (``session_rowid``, joined in by the read path;
     absent counts as not proved current) answers the identity with unknown state groups, ``writer.behind``, and the
-    stored holds and items as of that card. A body without ``card1`` answers unknown with no holds or items."""
+    stored holds and items as of that card. A body without ``card1`` answers unknown with no holds or items.
+    The read path's writer age survives either form; currency still comes only from this adapter's rowid check."""
     row = row if isinstance(row, dict) else {}
-    body = _loads(row.get('card'))
+    body = _loads(row['card']) if 'card' in row else row
+    writer = row.get('writer') or body.get('writer') or _loads(body.get('card1')).get('writer')
     store = {'kind': 'host_claude', 'identity': store_identity}
     version = row.get('version') if type(row.get('version')) is int else 0
     identity = {'program': body.get('program'), 'socket': body.get('socket'), 'parent': body.get('parent'),
@@ -757,9 +769,10 @@ def from_claude_row(row, *, store_identity):
     current = (type(row.get('session_rowid')) is int and row.get('record_rowid') == row.get('session_rowid'))
     if not current:
         holds, items = _stored_levels(body)
-        return unknown_card(**common, holds=holds, items=items, behind=True, codes=['card_stale'])
+        return _answer_writer(unknown_card(**common, holds=holds, items=items, behind=True, codes=['card_stale']),
+                              writer)
     if not isinstance(body.get('card1'), dict):
-        return unknown_card(**common, codes=['card1_missing'])
+        return _answer_writer(unknown_card(**common, codes=['card1_missing']), writer)
 
     def overlay(built):
         since = built.get('settled_since')
@@ -769,22 +782,24 @@ def from_claude_row(row, *, store_identity):
         if not row.get('resident') and _get(built, 'process', 'state') == 'alive':
             built['process']['state'] = 'unknown'
             built['unknown'] = list(dict.fromkeys([*built.get('unknown', []), 'owner']))
-    return _from_stored(body['card1'], version=version, store=store, overlay=overlay)
+    return _from_stored(body['card1'], version=version, store=store, overlay=overlay, writer=writer)
 
 
 # @beacon[
 #   id=opc@session_card.from_neon_body,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=The three stored forms' adapters; a form without card1 reads unknown.,
+#   comment=Adapt the stored Neon body into card/1 and keep answer-time writer age; a pending or behind card reads unknown while a stale card keeps its stored holds and items.,
 # ]
 def from_neon_body(body, *, version, card_version, card_pending, store_identity):
     """A Neon ``agy_cards.body`` as ``card/1``. When the card is pending or behind its record (``card_pending``, or
     ``card_version`` not at ``version``: part 1 §5.7, FA-5.2) it answers the identity with unknown state groups and
     ``writer.behind``; a stale card keeps its stored holds and items as of ``card_version``, a pending one answers them
     ``[]``, and the newer version is never laid over an old ``card1``. Otherwise it takes ``body['card1']`` and
-    overlays ``version`` and ``store``. ``body`` needs at least the execution's id."""
+    overlays ``version`` and ``store``. ``body`` needs at least the execution's id. Answer-time writer age survives
+    current, stale and pending forms without replacing this adapter's own behind judgment."""
     body = body if isinstance(body, dict) else {}
+    writer = body.get('writer') or _loads(body.get('card1')).get('writer')
     store = {'kind': 'host_neon', 'identity': store_identity}
     identity = {key: body.get(key) for key in IDENTITY_KEYS}
     common = {'id': body.get('id') or body.get('execution_id'), 'runtime': 'neon',
@@ -795,12 +810,13 @@ def from_neon_body(body, *, version, card_version, card_pending, store_identity)
     current = (not card_pending and type(version) is int and type(card_version) is int and card_version >= version)
     if not current:
         if card_pending or type(card_version) is not int:
-            return unknown_card(**common, behind=True, codes=['card_pending'])
+            return _answer_writer(unknown_card(**common, behind=True, codes=['card_pending']), writer)
         holds, items = _stored_levels(body)
-        return unknown_card(**common, holds=holds, items=items, behind=True, codes=['card_stale'])
+        return _answer_writer(unknown_card(**common, holds=holds, items=items, behind=True, codes=['card_stale']),
+                              writer)
     if not isinstance(body.get('card1'), dict):
-        return unknown_card(**common, codes=['card1_missing'])
-    return _from_stored(body['card1'], version=version, store=store)
+        return _answer_writer(unknown_card(**common, codes=['card1_missing']), writer)
+    return _from_stored(body['card1'], version=version, store=store, writer=writer)
 
 
 # @beacon[

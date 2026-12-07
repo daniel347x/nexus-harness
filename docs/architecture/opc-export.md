@@ -4,15 +4,22 @@
 ([diagram](opc-memory.md)), the Desk's paths that wait on it ([diagram](opc-desk.md)) and `opc-html-report` for the
 report landing.
 **Drawn from:** `main` at `5d6ad841`. This is the architecture as it is, faults included; it draws no planned fix.
-**Scope:** every writer of the nexus-data repository (`/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data`, on the
+**Scope:** every Git committer of the nexus-data repository (`/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data`, on the
 Windows disk through WSL's 9P bridge), the one lock they share, what runs while it is held, who waits for it and how,
 and what a writer that cannot get it does. Layout, commit format and commands: `docs/nexus-data.md`.
 
 ## The one lock and who takes it
 
 `oc_export_git.Repo.lock` is an exclusive `flock` on `.git/nexus-export/writer.lock`. There is no other
-serialization: no queue, no turn, no priority. Every writer tries the same `flock`; only the export's timer run takes
-it with no wait at all.
+serialization: no queue, no turn, no priority. Every Git committer tries the same `flock`; only the export's timer
+run takes it with no wait at all.
+
+**Outside the lock, by design or not:** files written into the working copy without it. `Exporter.folder_for`
+(`oc.sh export dir`, `oc_html.open_report`) only creates a folder; report and artifact authors write their files
+there with no lock; `oc_html.land_report` writes or removes `lead.json` through `Repo.write` before it calls
+`acquire`; the Desk's and memory's local state (run folders, `counters.json`, the index) is outside the repository.
+A concurrent export can stage an eligible artifact file mid-write. The export's own `state.json` and render scratch
+are written under the lock.
 
 ```mermaid
 flowchart LR
@@ -34,8 +41,11 @@ flowchart LR
 ## What runs inside one export run
 
 `oc-export.timer` fires every minute (`OnCalendar=*:*:00`) and starts the oneshot `oc-export.service`
-(`oc.sh export run`, `RuntimeMaxSec=6h`, `Nice=10`). A run longer than a minute is followed at once by the next
-one: on 12-07 three runs went back to back, 07:25:00 to 07:28:23Z, committing nine programs.
+(`oc.sh export run`, `RuntimeMaxSec=6h`, `Nice=10`). The unit's own comment says a running
+oneshot is never overlapped, and the RECON's journal shows none overlapping. **Observed, not explained:** on 12-07
+three runs went back to back, 07:25:00 to 07:28:23Z (the second and third starting in the second the previous ended),
+committing nine programs. Which systemd activation produced that timing is not established here; nothing in this
+repository guarantees either a gap or an immediate follow-on.
 
 ```mermaid
 sequenceDiagram
@@ -76,8 +86,13 @@ sequenceDiagram
 Inside the lock, in that order: the Workflowy connection, the journal read, **every ripe unit's daemon reads and
 renders**, its file writes on E:, its staging and its commit, the cursor; and once a night every live program
 rendered again and Git's housekeeping. The cursor is written once, at the end of the tick (and again after a sweep);
-each commit's `Journal-Through` trailer is what a killed run resumes from. A unit that fails commits nothing of itself
-(`reset_index`) and keeps the cursor before its first write.
+`Exporter.cursor` resumes from the later of HEAD's `Journal-Through` and `state.json`. A unit that fails has its
+staging reset (`reset_index`; files already written stay in the working tree, not a rollback) and keeps the local
+cursor before its first write. **One exception, source-derived:** a promotion (`promote`) commits the move out of
+`quick/` first, with the `Journal-Through` computed for that unit, which excludes the unit's own first write; when a
+later step of the same unit then fails, that commit stays, and if it is HEAD its trailer can be later than the
+unit's uncommitted changes, so `cursor` (the later of the two) passes them until the nightly sweep renders the
+program in full.
 
 ## Who waits on it, and how
 

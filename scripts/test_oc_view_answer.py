@@ -330,8 +330,8 @@ def test_the_launch_facts_come_from_the_one_agent_file_reading():
         "agent": "quick-opus55-max", "model": "claude-opus-5-5", "effort": "max", "backend": "claude"}
     assert answering.answer_launch("quick-sol61-high") == {
         "agent": "quick-sol61-high", "model": "openai/gpt-6.1-sol", "effort": "high", "backend": "opencode"}
-    assert answering.answer_launch("quick-neon-xhigh")["backend"] == "antigravity"
-    assert answering.answer_launch("quick-neon-xhigh")["model"] == "antigravity/gemini-4-neon"
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        answering.answer_launch("quick-neon-xhigh")
 
 
 def test_the_seat_target_is_the_ceiling_plus_working_room_over_the_agents_window(monkeypatch):
@@ -875,6 +875,95 @@ def test_a_running_or_unknown_seat_re_arms_and_never_starts_a_second_seat(tmp_pa
                for event in boom.events if "seats" in event)
 
 
+def waits_advance_the_clock(monkeypatch, boom, start=1_000_000.0):
+    """Each native wait takes its whole window on a fake wall clock, as an unknown seat's 540 s waits did on 12-05/06."""
+    clock = [start]
+    wait = boom.seat.wait_any
+
+    def timed_wait(sid, seconds):
+        clock[0] += seconds
+        return wait(sid, seconds)
+    monkeypatch.setattr(answering.seat, "wait_any", timed_wait)
+    monkeypatch.setattr(research.time, "time", lambda: clock[0])
+    return clock
+
+
+def unknown_waits(count):
+    return ((5, "unknown"),) * count
+
+
+BOUND_WAITS = research.UNKNOWN_BOUND_SECONDS // research.WAIT_SECONDS  # 20 windows of 540 s are the 3 h bound
+
+
+def test_an_unknown_turn_end_ends_at_its_bound_and_a_written_answer_is_used_labelled_partial(tmp_path, monkeypatch):
+    """The 12-05/06 hang: the seat wrote answer.md but its turn end read unknown for 26 h. Now the stretch ends at the
+    bound (the first unknown reading starts it), as attention with its own category, and the file is the answer."""
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n", script=unknown_waits(BOUND_WAITS + 1))])
+    waits_advance_the_clock(monkeypatch, boom)
+    result = boom.result()
+    assert result["status"] == "ready"
+    assert result["text"] == ("Partial answer — The answering turn ended attention (turn end unknown).\n\n"
+                              "The answer.\n")
+    assert len(boom.seat.waited) == BOUND_WAITS + 1 and len(boom.seat.starts) == 1 and boom.seat.resumes == []
+    row = boom.run["seats"]["answerer"][0]
+    assert row["end"] == {"phase": "attention", "category": research.UNKNOWN_CATEGORY}
+    assert row["error"] in row["reasons"] and "read unknown for 3.0 h without a break" in row["error"]
+    assert result["answerer"]["partialReason"] == research.UNKNOWN_CATEGORY
+
+
+def test_a_live_reading_breaks_the_unknown_stretch_so_a_working_seat_is_never_cut_off(tmp_path, monkeypatch):
+    """Only an unbroken unknown stretch is bounded: two stretches just under the bound with a running reading between
+    them re-arm throughout, and the turn's own done ends it unlabelled."""
+    short = unknown_waits(BOUND_WAITS - 1)
+    boom = BoomAnswer(tmp_path, monkeypatch,
+                      [Plan(answer="The answer.\n", script=(*short, (2, "running"), *short, (0, "done")))])
+    waits_advance_the_clock(monkeypatch, boom)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer.\n"
+    assert len(boom.seat.waited) == 2 * (BOUND_WAITS - 1) + 2
+    assert boom.run["seats"]["answerer"][0]["end"] == {"phase": "done", "category": None}
+
+
+def test_an_unknown_seat_with_no_answer_at_its_bound_takes_the_ladder_or_fails_the_build(tmp_path, monkeypatch):
+    """No usable file at the bound: no nudge (the end is not a clean done), the next rung starts once; with no rung
+    left the answer fails, which the owner records as a failed attempt with the one-hour retry."""
+    choices = ("quick-opus55-xhigh", "quick-opus55-max")
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(script=unknown_waits(BOUND_WAITS + 1)),
+                                              Plan(answer="The second seat's answer.\n")], choices=choices)
+    waits_advance_the_clock(monkeypatch, boom)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The second seat's answer.\n"
+    assert len(boom.seat.starts) == 2 and boom.seat.resumes == []
+    first = boom.run["seats"]["answerer"][0]
+    assert first["failed"] is True and first["end"]["category"] == research.UNKNOWN_CATEGORY
+
+    alone = BoomAnswer(tmp_path / "alone", monkeypatch, [Plan(script=unknown_waits(BOUND_WAITS + 1))])
+    waits_advance_the_clock(monkeypatch, alone)
+    failed = alone.result()
+    assert failed["status"] != "ready" and "no usable deliverable" in failed["error"]
+    assert len(alone.seat.starts) == 1
+
+
+def test_a_restarted_owner_keeps_the_recorded_unknown_stretch_and_ends_it_at_once_past_the_bound(tmp_path, monkeypatch):
+    """unknownSince is on the seat's row, so an owner restarted (or a dead owner resumed by a look) four hours into an
+    unknown stretch ends it on its first unknown reading instead of starting the count again."""
+    start = 1_000_000.0
+    run = run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh"]})
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(script=unknown_waits(1))], run=run)
+    scratch = Path(run["scratch"])
+    scratch.mkdir(parents=True)
+    (scratch / "answer.md").write_text("Written before the owner stopped.\n", encoding="utf-8")
+    run["seats"] = {"answerer": [{
+        "rung": 0, **research.research_launch("quick-opus55-xhigh"), "session": SID, "socket": "[ap:CAPT0]",
+        "startedAt": start - 5 * 3600, "end": None, "deliverable": str(scratch / "answer.md"),
+        "unchecked": str(scratch / "unchecked.md"), "nudged": False, "reasons": [], "unknownSince": start - 4 * 3600}]}
+    waits_advance_the_clock(monkeypatch, boom, start=start)
+    result = boom.result()
+    assert boom.seat.starts == [] and len(boom.seat.waited) == 1
+    assert result["status"] == "ready" and result["text"].endswith("Written before the owner stopped.\n")
+    assert run["seats"]["answerer"][0]["end"]["category"] == research.UNKNOWN_CATEGORY
+
+
 def test_a_refused_start_with_no_session_is_that_rungs_failure_and_the_next_starts(tmp_path, monkeypatch):
     choices = ("quick-opus55-xhigh", "quick-opus55-max")
     boom = BoomAnswer(tmp_path, monkeypatch, [
@@ -961,17 +1050,18 @@ def test_a_stale_answer_file_from_an_earlier_run_is_removed_before_the_next_seat
     assert "partialReason" not in result["answerer"] and "earlier attempt" not in result["text"]
 
 
-def test_start_one_pins_the_agent_files_model_and_level_except_for_a_native_alias(tmp_path, monkeypatch):
-    """start kwarg pins come from one place: a provider agent gets model and variant, a host-only native alias none."""
+def test_start_one_pins_the_agent_files_model_and_level_and_refuses_native_neon(tmp_path, monkeypatch):
+    """Pins come from one place, but a saved native alias cannot bypass the background policy."""
     calls = []
     monkeypatch.setattr(research.seat, "start_quick", lambda **kwargs: calls.append(kwargs) or "sid")
     log = str(tmp_path / "answerer.log")
     research._start_one({"agent": "quick-opus55-max", "model": "anthropic/claude-opus-5-5#max", "variant": "max"},
                         socket="[ap:S]", title="t", log_path=log, allocated=None)
-    research._start_one({"agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon#xhigh", "variant": "xhigh"},
-                        socket="[ap:S]", title="t", log_path=log, allocated=None)
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        research._start_one({"agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon#xhigh", "variant": "xhigh"},
+                            socket="[ap:S]", title="t", log_path=log, allocated=None)
     assert (calls[0]["model"], calls[0]["variant"]) == ("anthropic/claude-opus-5-5#max", "max")
-    assert "model" not in calls[1] and "variant" not in calls[1]
+    assert len(calls) == 1
 
 
 def test_a_recorded_answer_survives_an_unreadable_usage_source_and_names_its_gap(tmp_path, monkeypatch):
@@ -1142,7 +1232,7 @@ def test_a_saved_chinese_rung_is_refused_before_any_start_under_the_no_chinese_r
 def test_answerer_start_opts_out_of_socket_result_instructions(tmp_path, monkeypatch):
     """prepare_answer forbids writing ## Result in Workflowy; answer() tells start_quick socket_result=False."""
     boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n")],
-                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-neon-xhigh"]}, noChinese=True))
+                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh"]}, noChinese=True))
     result = boom.result()
     assert result["status"] == "ready" and result["text"] == "The answer.\n"
     assert boom.seat.starts[0]["socket_result"] is False
@@ -1183,7 +1273,7 @@ def test_answerer_line_labels_backend_from_typed_fact_and_formats_agy_unavailabl
     assert " on OpenCode · " in answering.answerer_line(typed_oc)
 
 
-def test_pre_recorded_quota_refusal_row_steps_answerer_to_neon_rung_with_provenance(tmp_path, monkeypatch):
+def test_pre_recorded_quota_refusal_cannot_restore_a_saved_neon_fallback(tmp_path, monkeypatch):
     real_read = answering.read_conversation
     refused = {"rung": 0, "agent": "quick-opus55-xhigh", "model": "anthropic/claude-opus-5-5#xhigh", "variant": "xhigh",
                "session": None, "socket": None, "startedAt": None,
@@ -1199,8 +1289,6 @@ def test_pre_recorded_quota_refusal_row_steps_answerer_to_neon_rung_with_provena
     monkeypatch.setattr(oc_agy, "connect", lambda wait=False: object())
     monkeypatch.setattr(oc_agy, "state", lambda host, sid: {"context": {"reported_window": 1_048_576}})
     result = boom.result()
-    assert result["status"] == "ready" and result["text"] == "Answered by Neon.\n"
-    assert [s["agent"] for s in boom.seat.starts] == ["quick-neon-xhigh"]
-    line = answering.answerer_line(result["answerer"])
-    assert "antigravity/gemini-4-neon:xhigh (quick-neon-xhigh) on Antigravity" in line
-    assert "native usage unavailable · after quick-opus55-xhigh ended attention (quota): the Max quota is exhausted" in line
+    assert result["status"] == "unavailable" and result["text"] is None
+    assert "Neon is forbidden" in result["error"]
+    assert boom.seat.starts == []

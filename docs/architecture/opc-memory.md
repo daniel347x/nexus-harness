@@ -63,7 +63,7 @@ flowchart TB
 |---|---|---|---|
 | `nexus-data/memory/` (rulings, claims, horizon, modes, README) | `MemoryWriter` only: `oc_desk` (`cmd_rule`, `cmd_fate`, `sync_receipts`, `_ExplainCard.persist`, `cmd_mode`), `claims` (`cmd_claim_add`, `_change_claim`, `cmd_claims_horizon`), `units.write_nexus_files` | the export's `writer.lock`, polled every 2 s up to 900 s | none: Git keeps every version |
 | `index.sqlite3` | `cmd_ingest` (all six levels, then embed), `mem embed`, `vectors.maintain`, `compact.run`; and every reader's open (below) | `ingest.lock` for ingest only (non-blocking: a second ingest skips); SQLite's own write lock, `timeout=10` s, for everyone | deletes only for corrections; nothing leaves by age |
-| `vectors/*.npy` | whichever process first scores a level after its generation changed: a search, the Desk's proxy context, `maintain --rebuild` | none: temporary files, then `os.replace` | rebuilt whole on each generation change |
+| `vectors/*.npy` | whichever process first scores a level whose cached matrix no longer matches: `search.search` (through `vectors.source`), or `vectors.maintain` (an explicit rebuild of all six) | none: temporary files, then `os.replace` | rebuilt whole on each generation change |
 | `ingest.log` | `cmd_ingest`, `mem embed` (`append_log`) | none | none: one line per run, appended forever |
 | `git-intent.json` | `MemoryWriter.commit`, cleared by `recover` | written under `writer.lock` | one file, removed after the commit |
 | `desk/runs/DK-*/` | `oc_desk.cmd_run`, `cmd_rule`, `cmd_finish`, the Desk seat itself | none (`counters.json` has its own `flock` for ids) | none: one folder per Desk run, kept forever |
@@ -91,9 +91,9 @@ sequenceDiagram
     W-->>I: holds SQLite's write lock while it ingests
     Note over C,W: a reader whose open must write waits up to 10 s, then 'index cannot be opened', exit 1
     C->>I: FTS and vector reads
-    opt vec_generation changed since the cached matrix, after any ingest that replaced a document or any embed
-        C->>I: stream every vector of the level
-        C->>C: write vectors/ matrix, ids and generation files
+    opt for each level the search scores, when its cached matrix does not match
+        C->>I: stream every vector of that level, SELECT only
+        C->>C: write that level's vectors/ matrix, ids and generation files
     end
 ```
 
@@ -101,8 +101,12 @@ sequenceDiagram
 
 `oc_desk.cmd_rule` commits its ruling through `MemoryWriter`, delivers it, writes the run's `run.json`, and then runs
 `ingest_level5`: `oc.sh mem ingest --levels 5 --no-embed` as a child it waits for, up to 900 s, before it returns.
-That child opens the index (above) and takes `ingest.lock` non-blocking: when the 15-minute ingest holds it, the child
-prints "skipped" and exits 0, and the ruling becomes searchable at the next timer ingest.
+That child opens the index first (`oc_mem.main` → `open_index`, above) and only then takes `ingest.lock`
+non-blocking in `cmd_ingest`: when the 15-minute ingest holds it, the child prints "skipped" and exits 0, and the
+ruling becomes searchable at the next timer ingest. On a converted file the open's `incremental_vacuum` needs
+SQLite's write lock, so the child can instead fail at open (`index cannot be opened`, exit 1) after waiting up to
+10 s. Observed 12-07 about 09:55Z: the live index is unconverted (`auto_vacuum` 0, `schema_version` 1), where no
+statement of the open needs the write lock once WAL and `page_sha` are in place.
 
 ## Timers
 
@@ -117,9 +121,12 @@ prints "skipped" and exits 0, and the ruling becomes searchable at the next time
   and persists nothing before the wait.
 - **The read entry is a writer's entry.** `open_index` opens read-write and commits; on a converted file every open
   reclaims pages. A search or a Desk quotation check can wait up to 10 s behind an ingest and then fail.
-- **A search can rebuild `vectors/`.** Every ingest that replaces a document and every embed bumps one global
-  `vec_generation`, so the next search streams each level it scores from the index and rewrites the matrix files
-  before it answers: a read that grows with the whole index.
+- **A search can rebuild `vectors/`.** One global `vec_generation` is bumped by `store.upsert_doc` when it replaces an
+  existing document, by `embed.save_vectors` when it saves at least one vector, and by `compact` in the new file (a
+  `delete_doc` alone does not bump it). `vectors.load_matrix` also refuses a matrix whose index identity (path,
+  device, inode), space, model, width, encoding or file stamps differ. The next search then rebuilds each level it
+  scores, only those, before it answers: read-only to SQLite, a write to the filesystem, and a read that grows with
+  the level.
 - **The Desk waits for derived indexing.** `cmd_rule` returns only after its level-5 ingest child (up to 900 s), and
   that child is skipped silently while the timer's ingest runs.
 - **Run folders and `ingest.log` only grow.** `oc_desk.main` reads every `desk/runs/DK-*/run.json` before each writing
