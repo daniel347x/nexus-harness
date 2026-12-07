@@ -815,11 +815,12 @@ def ladder_rungs(ladders: dict | None) -> tuple[list[tuple[str, str]], bool]:
 #   id=oc-optimizer@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Choose the wall-clock optimizer from registered quick agents or native quick aliases within each ladder tier by room; unknown quota is not cold or a wall, closed families stay closed, and page order breaks ties. No launchable rung returns None.,
+#   comment=Choose a non-Neon wall-clock optimizer within each ladder tier by room; Neon is always excluded even if an editable or cached ladder names it. Unknown quota is not cold or a wall, closed families stay closed, and page order breaks ties. No launchable rung returns None.,
 # ]
 def choose_seat(ladders: dict | None, bands: dict | None, closed, families: dict[str, str], *,
                 agents: Path | None = None) -> tuple[dict | None, list[str]]:
-    """Choose a registered file or native quick alias; return the seat and every rung passed over."""
+    """Choose a non-Neon seat; return the choice and every rung passed over."""
+    from background_seat_policy import is_neon
     from oc_seat_posture import AGENTS, family_of, model_of_agent
     agents = agents or AGENTS
     rungs, _ = ladder_rungs(ladders)
@@ -837,7 +838,8 @@ def choose_seat(ladders: dict | None, bands: dict | None, closed, families: dict
             family = family_of(model, families)
             band = (bands or {}).get(family) if family else None
             band = band if band in BAND_RANK or band == "wall" else "unknown"
-            why = ("no quick agent file" if not model else "family unknown" if not family
+            why = ("Neon forbidden for standing or background work" if is_neon(agent=agent, model=model)
+                   else "no quick agent file" if not model else "family unknown" if not family
                    else f"{family} closed by the program's allocator line" if family in closed
                    else f"{family} at its wall" if band == "wall" else None)
             if why:
@@ -1025,6 +1027,8 @@ def write_socket(parent: str, name: str, content: str, tags=("prog-recon",)) -> 
 def seat_command(agent: str, socket: str, program: str | None) -> list[str]:
     """The one start of an optimizer seat: oc_seat.sh quick --row ANALYST.wallclock --no-wait --json, with --program for a
     program's pass and without it for the once-over, which belongs to no program."""
+    from background_seat_policy import check_launch
+    check_launch(agent=agent, row=ROW)
     return ["bash", str(SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket,
             *(["--program", program] if program else []), "--row", ROW, "--no-wait", "--json"]
 
@@ -1054,13 +1058,19 @@ def _read_text(path: str | None) -> str | None:
 #   id=oc-optimizer@cmd_start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]: the Conductor's one command for a wall-clock optimizer pass (clock mode, default) or a Tower clearance seat (--mode tower: one combined flight by default, or optional takeoff/landing). Clock mode refuses while a clock pass runs (exit 2, naming it), builds the digest since the last pass, writes ⚡ QUICK · WALL-CLOCK OPTIMIZER · since HH:MM UTC · agent (#prog-recon), and records last_start/history while clearing skip/reminders. Tower mode uses the same frontier ladder (choose_seat; exit 3 when no rung is open) and --row ANALYST.wallclock support stamp, builds no digest, writes ⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · HH:MM UTC · agent (#prog-recon), and records only tower_history so clock cadence and hot-list state stay untouched. --dry-run reads only.,
+#   comment=Start a clock optimizer or Tower through the same non-Neon frontier ladder; explicit Neon overrides refuse before record reads or writes. Clock mode preserves its single-pass gate digest and cadence; Tower mode records only tower_history and leaves the hot list untouched. Both retain ANALYST.wallclock and dry-run reads only.,
 # ]
 def cmd_start(program: str, *, agent: str | None = None, note: str | None = None, dry_run: bool = False,
               mode: str = "clock") -> int:
     if mode not in MODES:
         print(f"❌ --mode {mode!r}: choose clock or tower")
         return 2
+    from background_seat_policy import check_launch
+    try:
+        check_launch(agent=agent if not agent or agent.startswith("quick-") else f"quick-{agent}", row=ROW)
+    except ValueError as error:
+        print(f"❌ {error}")
+        return 3
     tower = mode == "tower"
     now = _now()
     st = load_state(program)

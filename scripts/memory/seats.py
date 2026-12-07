@@ -9,7 +9,7 @@ from typing import Callable
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Starts a memory seat from its live agent file plus native context binding using explicit model effort target labels and its preallocated id in the first message.,
+#   comment=Start a memory or daily-engine background seat from its doctrine and native context with explicit model effort target and preallocated identity; refuse Neon before reading doctrine minting an identity or calling the backend.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
                model: str, effort: str, context_target: float, extra_labels: dict | None = None,
@@ -22,6 +22,12 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
     so its own text can name it wherever useful (for example --parent-seat).
     All settings are arguments; this module never loads memory.config.
     """
+    from background_seat_policy import check_launch
+    from oc_backend import SeatError
+    try:
+        check_launch(model=model, launcher=f"memory.{kind}")
+    except ValueError as error:
+        raise SeatError(f"❌ {error}") from None
     if start is None or new_execution_id is None or launch_choice is None:
         import oc_claude
         start = oc_claude.start if start is None else start

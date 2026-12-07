@@ -330,8 +330,8 @@ def test_the_launch_facts_come_from_the_one_agent_file_reading():
         "agent": "quick-opus55-max", "model": "claude-opus-5-5", "effort": "max", "backend": "claude"}
     assert answering.answer_launch("quick-sol61-high") == {
         "agent": "quick-sol61-high", "model": "openai/gpt-6.1-sol", "effort": "high", "backend": "opencode"}
-    assert answering.answer_launch("quick-neon-xhigh")["backend"] == "antigravity"
-    assert answering.answer_launch("quick-neon-xhigh")["model"] == "antigravity/gemini-4-neon"
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        answering.answer_launch("quick-neon-xhigh")
 
 
 def test_the_seat_target_is_the_ceiling_plus_working_room_over_the_agents_window(monkeypatch):
@@ -1050,17 +1050,18 @@ def test_a_stale_answer_file_from_an_earlier_run_is_removed_before_the_next_seat
     assert "partialReason" not in result["answerer"] and "earlier attempt" not in result["text"]
 
 
-def test_start_one_pins_the_agent_files_model_and_level_except_for_a_native_alias(tmp_path, monkeypatch):
-    """start kwarg pins come from one place: a provider agent gets model and variant, a host-only native alias none."""
+def test_start_one_pins_the_agent_files_model_and_level_and_refuses_native_neon(tmp_path, monkeypatch):
+    """Pins come from one place, but a saved native alias cannot bypass the background policy."""
     calls = []
     monkeypatch.setattr(research.seat, "start_quick", lambda **kwargs: calls.append(kwargs) or "sid")
     log = str(tmp_path / "answerer.log")
     research._start_one({"agent": "quick-opus55-max", "model": "anthropic/claude-opus-5-5#max", "variant": "max"},
                         socket="[ap:S]", title="t", log_path=log, allocated=None)
-    research._start_one({"agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon#xhigh", "variant": "xhigh"},
-                        socket="[ap:S]", title="t", log_path=log, allocated=None)
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        research._start_one({"agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon#xhigh", "variant": "xhigh"},
+                            socket="[ap:S]", title="t", log_path=log, allocated=None)
     assert (calls[0]["model"], calls[0]["variant"]) == ("anthropic/claude-opus-5-5#max", "max")
-    assert "model" not in calls[1] and "variant" not in calls[1]
+    assert len(calls) == 1
 
 
 def test_a_recorded_answer_survives_an_unreadable_usage_source_and_names_its_gap(tmp_path, monkeypatch):
@@ -1231,7 +1232,7 @@ def test_a_saved_chinese_rung_is_refused_before_any_start_under_the_no_chinese_r
 def test_answerer_start_opts_out_of_socket_result_instructions(tmp_path, monkeypatch):
     """prepare_answer forbids writing ## Result in Workflowy; answer() tells start_quick socket_result=False."""
     boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n")],
-                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-neon-xhigh"]}, noChinese=True))
+                      run=run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh"]}, noChinese=True))
     result = boom.result()
     assert result["status"] == "ready" and result["text"] == "The answer.\n"
     assert boom.seat.starts[0]["socket_result"] is False
@@ -1272,7 +1273,7 @@ def test_answerer_line_labels_backend_from_typed_fact_and_formats_agy_unavailabl
     assert " on OpenCode · " in answering.answerer_line(typed_oc)
 
 
-def test_pre_recorded_quota_refusal_row_steps_answerer_to_neon_rung_with_provenance(tmp_path, monkeypatch):
+def test_pre_recorded_quota_refusal_cannot_restore_a_saved_neon_fallback(tmp_path, monkeypatch):
     real_read = answering.read_conversation
     refused = {"rung": 0, "agent": "quick-opus55-xhigh", "model": "anthropic/claude-opus-5-5#xhigh", "variant": "xhigh",
                "session": None, "socket": None, "startedAt": None,
@@ -1288,8 +1289,6 @@ def test_pre_recorded_quota_refusal_row_steps_answerer_to_neon_rung_with_provena
     monkeypatch.setattr(oc_agy, "connect", lambda wait=False: object())
     monkeypatch.setattr(oc_agy, "state", lambda host, sid: {"context": {"reported_window": 1_048_576}})
     result = boom.result()
-    assert result["status"] == "ready" and result["text"] == "Answered by Neon.\n"
-    assert [s["agent"] for s in boom.seat.starts] == ["quick-neon-xhigh"]
-    line = answering.answerer_line(result["answerer"])
-    assert "antigravity/gemini-4-neon:xhigh (quick-neon-xhigh) on Antigravity" in line
-    assert "native usage unavailable · after quick-opus55-xhigh ended attention (quota): the Max quota is exhausted" in line
+    assert result["status"] == "unavailable" and result["text"] is None
+    assert "Neon is forbidden" in result["error"]
+    assert boom.seat.starts == []
