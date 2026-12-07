@@ -373,6 +373,17 @@ class Owners:
         return self.found[execution_id]
 
 
+SAVE_STAMPS = ('updated_at', 'last_event_cursor')
+"""The fields ``ObservationLedger.save`` stamps on every write; an inventory compares everything else."""
+
+
+def unchanged(stored, fresh):
+    """Whether a rebuilt inventory row equals its stored row apart from the save stamps, compared as stored JSON."""
+    def strip(row):
+        return {key: value for key, value in row.items() if key not in SAVE_STAMPS}
+    return strip(stored) == json.loads(json.dumps(strip(fresh), ensure_ascii=False))
+
+
 AUTHORIZED = "CASE WHEN json_valid(body) THEN json_extract(body, '$.retirement.signal_authorized') END IS NOT NULL"
 """The observations whose retirement carries a signal authorization (switch_inventory's reconcile), selected in SQLite
 so no other observation is decoded."""
@@ -406,7 +417,7 @@ def watched_snapshot(host, target):
 #   id=opc@ObservationLedger,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact indexed raw-input/task and process witnesses retain the unchanged cancellation proof; ownership chains, the switch inventory's stored owners and a wake's observer are read by key (cards, exact gets, live sessions), and in-flight retirements come from the agenda, never every record or observation; terminal/readback receipts survive lost replies and restart.,
+#   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact indexed raw-input/task and process witnesses retain the unchanged cancellation proof; ownership chains, the switch inventory's stored owners and a wake's observer are read by key (cards, exact gets, live sessions), and in-flight retirements come from the agenda, never every record or observation; an inventory rewrites a row and emits observation_inventoried only when the rebuilt row differs from the stored one (apart from save's own stamps), so the task progress frames that re-run it add no rows; terminal/readback receipts survive lost replies and restart.,
 # ]
 class ObservationLedger:
     def __init__(self, host):
@@ -468,6 +479,11 @@ class ObservationLedger:
                         for o in classification['obligations']]
                 row['watched_target_snapshots'] = [{'before': watched_snapshot(self.host, obligation['target'])}
                     for obligation in classification['obligations'] if obligation.get('target')]
+                if previous is not None and unchanged(previous, row):
+                    # Stop-gap (I4WXPW): every progress frame of a non-detachable task re-runs this inventory; an
+                    # unchanged row is neither rewritten nor announced again, so the event marks a change only.
+                    rows.append(previous)
+                    continue
                 rows.append(self.save(row, 'observation_inventoried'))
             known = {r['observation_id'] for r in rows}
             rows.extend(r for r in self.pending_wake_observations(session) if r['observation_id'] not in known)

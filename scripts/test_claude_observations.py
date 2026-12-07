@@ -667,3 +667,26 @@ def test_observation_inventories_use_read_only_cached_execution_id_map(tmp_path,
         assert json.dumps(host.store.cached_sessions(), sort_keys=True) == before
     finally:
         host.store.db.close()
+
+
+def test_an_unchanged_observation_is_inventoried_once_not_on_every_progress_frame(tmp_path, monkeypatch):
+    """Stop-gap (quick job I4WXPW): each progress frame of a non-detachable task re-runs the whole inventory. An
+    unchanged row is neither rewritten nor announced again; a real change still writes one observation_inventoried."""
+    host, session, ledger, task, state = fixture(tmp_path, monkeypatch, command='sleep 60; touch written')
+
+    def announced():
+        return host.store.db.execute("SELECT count(*) FROM events WHERE kind='observation_inventoried'").fetchone()[0]
+    first = ledger.inventory()[0]
+    assert not first['detachable'] and announced() == 1
+    for n in range(5):
+        cursor = host.store.event(session.sid, 1, 'fixture_progress')
+        ledger.task_event(session, {'task_id': 'task-one', 'run_id': 'run-one', 'subtype': 'task_progress'}, cursor)
+    again = ledger.inventory()[0]
+    assert announced() == 1 and again['last_event_cursor'] == first['last_event_cursor']
+    assert again == ledger.get(first['observation_id'])
+    task['task_type'] = 'local_agent'  # a real change is still recorded, once
+    changed = ledger.inventory()[0]
+    assert announced() == 2 and 'local_agent' in changed['reason']
+    ledger.inventory()
+    assert announced() == 2 and state['controls'] == []
+    host.store.db.close()
