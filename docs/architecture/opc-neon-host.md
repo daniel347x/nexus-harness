@@ -123,7 +123,7 @@ in [the existing lifecycle diagram](opc-seat-lifecycle.md), not a second oracle 
 | Fact | Producer and authority | Qualification |
 | --- | --- | --- |
 | Registered, starting, initializing, ready | `Runtime.launch`, `Native.setup`; host bookkeeping and ACP setup/config replies | Ready is setup readiness, not completion or a certified MCP tool catalog. |
-| Own turn running | `Native.prompt` sets it on admitted prompt; `Runtime.hook` sets it on native `PreInvocation` | Host intent and a native hook are separate witnesses. |
+| Own turn running | `Native.prompt` sets it on admitted prompt; `Runtime.hook` sets it on native `PreInvocation`, with `turned_generation` and `turn_started_by` (`input` for an admitted unresolved receipt or active response, otherwise `runtime`) | Host intent and a native hook are separate witnesses. |
 | Own turn idle, fully idle | Native `Stop` hook and its typed `fullyIdle` field | Idle alone does not prove empty background work, delivery or a positive prompt response. |
 | Background tasks and wake pending | `Transcript.background_settlement`, native task artifacts and `SYSTEM_MESSAGE` completion, `manage_task` observations, `Native.reconcile_background_tasks` | A matched completion can make a wake due; it does not prove the wake turn finished. |
 | Final response | Correlated ACP `session/prompt` response with `stopReason == end_turn` | Receipt completion also needs an exact native input consumption witness. |
@@ -132,6 +132,36 @@ in [the existing lifecycle diagram](opc-seat-lifecycle.md), not a second oracle 
 | Gone owner | `Native.exited` or `Runtime.reconstruct`, plus `owner_evidence` | Positive frontend process absence and an unheld matching owner lock are distinct from the label `gone`. |
 | Phase done | Pure `phase` / `_phase_with_flags` over the above evidence | A settled turn can be done with an owned, still-live frontend. An unsettled gone owner is attention, never running history. |
 | Socket Result collected | `oc_agy.collection` after phase done, required delivery and an execution/input-attributed Result or PARTIAL | This is report collection, **not process collection**. It sends no close. |
+
+### Native schedule accounting (P2 H2.2)
+
+`Runtime.pre_tool` denies native `schedule` for every harness seat and records each
+denied call once, by call id and generation. `PostToolUse` proves an effective call;
+a denied pre-hook is effective only if acceptance M1 finds that the runtime ignores
+the deny (`SCHEDULE_DENY_HONOURED`). Those hook facts keep their timing and source.
+
+`Transcript.observe` retains typed `tool_names`. The one `Runtime.reconcile_owned`
+sequence, on live and observer shadow views alike, unions schedule requests by native
+step and origin generation in `schedule_scan.requests`; it never latches transcript
+requests as effective hooks. The card writer computes the nonnegative request surplus
+over denials per generation each time it builds the card.
+
+At activation and a later resume, `Runtime.scan_schedule_prefix` reads all generations'
+retained committed captures in a worker thread, including the current pre-upgrade prefix,
+then unions its result on the loop. Attach frontiers preserve the original generation
+across overlapping captures. An empty source committed nothing; a missing or short
+capture after committed rows is a lost generation (`schedule_scan.lost`), never complete
+coverage. `prefix_through` meets `live_from - 1` only after the prefix and live suffix
+join. New executions start at their first step with no prefix debt.
+
+Each task carries its origin generation and an end reason. The task reconciler ends
+an earlier generation's unresolved transcript task as `died_with_generation` only
+when that generation's close or owner evidence proves its process absent. It stays
+visible as an ended task, but is neither running work nor a pending wake. Without
+that proof the task stays running and work coverage is unknown. A new generation
+that has run no turn is idle by construction; replayed rows do not start new work.
+Both host records store the lifecycle containers (`holds`, `items`, `close`, `release`).
+Claude's record writer clears its settled span for an unreleased standing hold.
 
 Protocol enums, hooks, process witnesses and strict transcript prefixes provide
 runtime-level evidence. The phase is their host projection, not a native single status

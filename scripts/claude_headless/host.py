@@ -699,12 +699,27 @@ class NativeSession:
         self.close_settled_since = None
         self.input_ended = asyncio.Event()
 
+    # @beacon[
+    #   id=opc-session-lifecycle@NativeSession.update,
+    #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Write the Claude record with its lifecycle containers and monotonic settled span; shared work blockers or an unreleased standing hold clear the span, and release starts a new span at its write.,
+    # ]
     def update(self, **values):
+        """Persist lifecycle facts and maintain the existing settled clock, including standing holds."""
         self.record.update(values)
+        from session_card import _close
+        self.record.setdefault('holds', [])
+        self.record.setdefault('items', [])
+        self.record.setdefault('release', {
+            'generation': self.record['generation'], 'outstanding': [], 'released_at': None})
+        close = self.record.get('close')
+        if not isinstance(close, dict) or close.get('generation') != self.record['generation']:
+            self.record['close'] = _close(None, self.record['generation'])
         from .settlement import settlement_blockers
         blockers = settlement_blockers(self.record, require_native=True,
             ignore_control=(self.settlement_probe or {}).get('request_id'))
-        if blockers:
+        if blockers or any(hold.get('released') is None for hold in self.record['holds']):
             self.settled_since = None
         elif self.settled_since is None:
             self.settled_since = self.host.monotonic()

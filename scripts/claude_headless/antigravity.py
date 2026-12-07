@@ -58,6 +58,7 @@ CHANNELS_PROTOCOL = 1
 GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
 CARD_WORKERS = 2  # card computations at once, each in a worker thread ([ap:NQ6Z23] §5.7)
 ORDER_RETRY_S = 30  # a failed kept-order computation is retried after this long (§6 R3)
+SCHEDULE_DENY_HONOURED = True  # P2 §4.5; M1 at H2 acceptance records whether the native deny is honoured.
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
@@ -280,25 +281,92 @@ _TERMINAL_TASK_STATES = frozenset({
 
 
 def has_background_work(record):
-    """True when an Antigravity record has running background tasks or fully_idle is False."""
+    """True for running tasks or a non-idle native level; ended generation tasks are history, never live work."""
     tasks = record.get('tasks')
     items = tasks.get('items') if isinstance(tasks, dict) else None
-    return bool((isinstance(items, list) and items) or record.get('fully_idle') is False)
+    return bool((isinstance(items, list) and any(item.get('state', 'running') == 'running' for item in items))
+                or record.get('fully_idle') is False)
 
 
-def note_schedule(record, call, generation, cursor):
-    """Retain one native ``schedule`` call (timer or cron) on the execution record.
+def note_schedule(record, call, generation, cursor, *, source='hook'):
+    """Retain an effective native ``schedule`` hook (P2 §4.5 rules 1 and 3), once per call.
 
-    Its firing starts a turn with no input after a Stop that reported fullyIdle true (ticket HN2K34), so no idle fact
-    covers it. Cancels and exhausted iterations are not tracked: a retained schedule refuses idle-guarded close for
-    the execution's life, across generations, and only an operator close ends such a session.
+    PostToolUse proves it ran; a denied PreToolUse is effective only if M1 finds the deny unhonoured. Transcript
+    requests are never latched here: neon_card subtracts denials from their per-generation count at every build.
+    Effective hooks do not expire; the watch seat ends such a session.
     """
     args = call.get('args') if isinstance(call.get('args'), dict) else {}
     schedules = record.setdefault('native_schedules', [])
     if not any(item.get('tool_call_id') == call.get('id') for item in schedules):
         schedules.append({'tool_call_id': call.get('id'), 'generation': generation, 'hook_cursor': cursor,
-                          **{key: copy.deepcopy(args[key]) for key in (
-                              'CronExpression', 'DurationSeconds', 'IsDaemon', 'MaxIterations') if key in args}})
+                          'source': source,
+                           **{key: copy.deepcopy(args[key]) for key in (
+                               'CronExpression', 'DurationSeconds', 'IsDaemon', 'MaxIterations') if key in args}})
+
+
+def _origin_generation(generation, step, sources):
+    """Follow attach frontiers to the generation that first committed this step, including repeated resumes."""
+    seen = set()
+    while generation not in seen:
+        seen.add(generation)
+        source = sources.get(generation) or {}
+        prior, through = source.get('attached_from_generation'), source.get('attached_prior_last_step')
+        if type(prior) is not int or type(through) is not int or step > through:
+            break
+        generation = prior
+    return generation
+
+
+# @beacon[
+#   id=opc-session-lifecycle@scan_schedule_prefix,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,
+#   kind=ast,
+#   comment=Read every generation's retained committed transcript prefix in a worker thread; union requests by step with their origin generation, including the current pre-H2 prefix, and distinguish empty captures from lost committed rows.,
+# ]
+def _scan_schedule_prefix(path, sid):
+    """P2 §4.5's one-time prefix job: one read-only snapshot, no live store or file write."""
+    with contextlib.closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        row = db.execute("SELECT body FROM agy_records WHERE kind='execution' AND host_uuid=? AND record_key=''",
+                         (sid,)).fetchone()
+        record = json.loads(row[0]) if row else {}
+        sources = {int(key): json.loads(body) for key, body in db.execute(
+            "SELECT record_key, body FROM agy_records WHERE kind='source' AND host_uuid=?", (sid,))}
+        requests, lost, through = {}, [], -1
+        first = (record.get('fork_boundary') or {}).get('child_start_step')
+        if type(first) is not int:
+            first = (record.get('fork_boundary') or {}).get('source_last_step', -1) + 1
+        for generation, source in sorted(sources.items()):
+            offset = source.get('offset', 0)
+            if not offset:
+                continue  # No source, or an empty committed source, is not a lost capture.
+            capture = source.get('capture_path')
+            if not capture:
+                capture = str(Path(record['run_dir']).parent / f'generation-{generation}'
+                              / f'transcript-{generation}.bin')
+            try:
+                with Path(capture).open('rb') as handle:
+                    raw = handle.read(offset)
+                if len(raw) != offset or not raw.endswith(b'\n'):
+                    raise ValueError('retained capture is shorter than its committed prefix')
+                last = first - 1
+                for line in raw.splitlines():
+                    row = json.loads(line)
+                    step = row['step_index']
+                    if type(step) is not int:
+                        raise ValueError('retained row has no step identity')
+                    last = max(last, step)
+                    if step >= first and row.get('type') == 'PLANNER_RESPONSE' and any(
+                            isinstance(call, dict) and call.get('name') == 'schedule'
+                            for call in row.get('tool_calls') or []):
+                        requests.setdefault(str(step), _origin_generation(generation, step, sources))
+                if last != source.get('last_step', last):
+                    raise ValueError('retained capture does not reach the committed last step')
+                through = max(through, last)
+            except (OSError, ValueError, KeyError, TypeError):
+                lost.append(generation)
+        return {'requests': requests, 'prefix_through': max(through, first - 1), 'lost': lost,
+                'checked': list(sources)}
 
 
 # @beacon[
@@ -634,6 +702,9 @@ class Native:
         self.adopted = False
         self._replaying_load = False
         self.catchup = {name: asyncio.Event() for name in ('stdout', 'stderr')}
+        record.setdefault('schedule_denied', [])
+        for schedule in record.get('native_schedules') or []:
+            schedule.setdefault('source', 'hook')  # Pre-H2 code did not deny these calls.
 
     async def start_io(self):
         """Start the existing writer and drains, on either a fresh or attached process."""
@@ -647,7 +718,24 @@ class Native:
         self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
                       asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
 
+    # @beacon[
+    #   id=opc-session-lifecycle@Native.save,
+    #   slice_labels=opc-session-lifecycle,opc-neon-host,
+    #   kind=ast,
+    #   comment=Persist the Neon execution with its stored lifecycle containers and turn facts, normalize terminal errors, and wake publication.,
+    # ]
     def save(self):
+        """Keep the additive lifecycle containers on every live Neon record write."""
+        from session_card import _close
+        self.record.setdefault('holds', [])
+        self.record.setdefault('items', [])
+        self.record.setdefault('release', {
+            'generation': self.record['generation'], 'outstanding': [], 'released_at': None})
+        close = self.record.get('close')
+        if not isinstance(close, dict) or close.get('generation') != self.record['generation']:
+            self.record['close'] = _close(None, self.record['generation'])
+        self.record.setdefault('turn_started_by', None)
+        self.record.setdefault('turned_generation', None)
         if self.record.get('terminal_error'):
             self.record['terminal_error'] = terminal_error(self.record['terminal_error'])
         self.store.agy_put('execution', self.sid, self.record)
@@ -1250,11 +1338,23 @@ class Native:
     #   id=opc@agy_reconcile_background_tasks,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Reconcile transcript task starts and completions with manage_task observations and the Stop frontier; infer pending wakes from step ordering while preserving unknown task coverage and explicit native text fallbacks.,
+    #   comment=Reconcile task starts, completions and manage_task observations with the Stop frontier; bind every task to its origin generation, end a proved-absent earlier generation's task as died_with_generation, keep unproved earlier work unknown, and infer wakes only from live work.,
     # ]
     def reconcile_background_tasks(self, *, save=True):
-        """Reconcile committed transcript async starts/completions and manage_task items into record.tasks & wake_pending."""
+        """Reconcile generation-bound tasks and wakes; a replay never resurrects a witnessed-absent process's work."""
         generation = self.record.get('generation')
+        sources = {entry['generation']: entry for entry in self.store.agy_records('source', self.sid)
+                   if type(entry.get('generation')) is int}
+        history = {item['generation']: item for item in self.record.get('generation_history') or []
+                   if type(item.get('generation')) is int}
+
+        def absent(origin):
+            prior = history.get(origin) or {}
+            close = prior.get('close') or {}
+            evidence = prior.get('owner_evidence') or {}
+            return (close.get('state') == 'closed' or
+                    evidence.get('process_absent') is True and evidence.get('lock_held') is False)
+
         entries = sorted(
             (e for e in self.store.agy_records('native', self.sid) if e.get('generation') == generation),
             key=lambda e: (e.get('normalized') or {}).get('step_index', -1),
@@ -1263,11 +1363,15 @@ class Native:
         completed = {}
         latest_model_step = -1
         max_entry_step = -1
+        current_progress = False
         for entry in entries:
             norm = entry.get('normalized') or {}
             step = norm.get('step_index')
             if type(step) is not int:
                 continue
+            origin = _origin_generation(entry.get('origin_generation', entry['generation']), step, sources)
+            if origin == generation and norm.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE'):
+                current_progress = True
             if step > max_entry_step:
                 max_entry_step = step
             if (norm.get('type') == 'PLANNER_RESPONSE' and norm.get('source') == 'MODEL'
@@ -1281,11 +1385,11 @@ class Native:
                 if kind == 'native async start':
                     prev = started.get(tid)
                     if prev is None or step >= prev['step']:
-                        started[tid] = {'step': step, 'cursor': norm.get('cursor')}
+                        started[tid] = {'step': step, 'cursor': norm.get('cursor'), 'generation': origin}
                 elif kind == 'matching task completion':
                     prev = started.get(tid)
                     if prev is None or step >= prev['step']:
-                        started[tid] = {'step': step, 'cursor': norm.get('cursor')}
+                        started[tid] = {'step': step, 'cursor': norm.get('cursor'), 'generation': origin}
                     cstep = settlement.get('step_index')
                     if type(cstep) is int:
                         cprev = completed.get(tid)
@@ -1293,7 +1397,8 @@ class Native:
                             completed[tid] = {
                                 'step': cstep,
                                 'outcome': settlement.get('outcome') or 'finished',
-                                'cursor': settlement.get('cursor'),
+                                 'cursor': settlement.get('cursor'),
+                                 'generation': origin,
                             }
             comp = entry.get('task_completion')
             if isinstance(comp, dict) and isinstance(comp.get('task_id'), str):
@@ -1305,7 +1410,8 @@ class Native:
                         completed[tid] = {
                             'step': cstep,
                             'outcome': comp.get('outcome') or 'finished',
-                            'cursor': comp.get('cursor', norm.get('cursor')),
+                             'cursor': comp.get('cursor', norm.get('cursor')),
+                             'generation': origin,
                         }
 
         if self.record.get('fully_idle') is True:
@@ -1316,18 +1422,26 @@ class Native:
         cleared = self.record.get('tasks_cleared') or {}
 
         active_transcript = {}
+        earlier_unknown = False
         for tid, info in started.items():
             comp = completed.get(tid)
             if comp is not None and comp['step'] >= info['step']:
                 continue
+            origin = info['generation']
+            earlier = type(origin) is int and origin < generation
+            died = earlier and absent(origin)
+            if earlier and not died:
+                earlier_unknown = True
             cleared_step = cleared.get(tid)
-            if type(cleared_step) is int and cleared_step >= info['step']:
+            if not earlier and type(cleared_step) is int and cleared_step >= info['step']:
                 continue
-            if idle_step is not None and info['step'] <= idle_step:
+            if not earlier and idle_step is not None and info['step'] <= idle_step:
                 continue
             active_transcript[tid] = {
                 'id': tid,
-                'state': 'running',
+                'generation': origin,
+                'state': 'ended' if died else 'running',
+                'end_reason': 'died_with_generation' if died else None,
                 'source': 'transcript',
                 'start_step': info['step'],
                 'cursor': info['cursor'],
@@ -1340,6 +1454,23 @@ class Native:
             if not isinstance(item, dict) or not isinstance(item.get('id'), str):
                 continue
             tid = item['id']
+            if item.get('source') == 'transcript' and tid in started:
+                continue
+            item = dict(item, generation=item.get('generation', generation),
+                        end_reason=item.get('end_reason'))
+            if item.get('state') in _TERMINAL_TASK_STATES:
+                state = item['state']
+                item.update(state='ended', end_reason=(
+                    'failed' if state in ('failed', 'error') else
+                    'cancelled' if state in ('canceled', 'cancelled', 'killed') else 'finished'))
+            origin = item['generation']
+            if type(origin) is int and origin < generation:
+                if item.get('state') == 'ended' or absent(origin):
+                    item.update(state='ended', end_reason=item.get('end_reason') or 'died_with_generation')
+                else:
+                    earlier_unknown = True
+                merged.setdefault(tid, item)
+                continue
             if item.get('source') == 'transcript':
                 continue
             item_step = item.get('step_index')
@@ -1352,22 +1483,34 @@ class Native:
             merged.setdefault(tid, item)
 
         coverage = old_tasks.get('coverage', 'unknown')
-        if coverage == 'complete' and active_transcript:
+        running_transcript = {tid: item for tid, item in active_transcript.items() if item['state'] == 'running'}
+        if coverage == 'complete' and running_transcript:
             old_ids = {i.get('id') for i in old_items if isinstance(i, dict)}
-            if any(tid not in old_ids for tid in active_transcript):
+            if any(tid not in old_ids for tid in running_transcript):
                 coverage = 'unknown'
+        never_turned = (self.record.get('turned_generation') != generation
+                        and self.record.get('own_turn') == 'idle' and not current_progress
+                        and self.record.get('fully_idle') is None)
+        if earlier_unknown:
+            coverage = 'unknown'
+        elif never_turned and not any(item.get('state', 'running') == 'running' for item in merged.values()):
+            coverage = 'complete'  # No turn in this generation could have started native work.
 
         new_tasks = {'coverage': coverage, 'items': list(merged.values())}
 
         old_wake = self.record.get('wake_pending')
         own_turn = self.record.get('own_turn')
+        live_completions = {tid: info for tid, info in completed.items()
+                            if info.get('generation') == generation}
         if own_turn == 'running':
             new_wake = None
-        elif idle_step is not None and not any(info['step'] > idle_step for info in completed.values()):
+        elif never_turned and not earlier_unknown:
+            new_wake = False
+        elif idle_step is not None and not any(info['step'] > idle_step for info in live_completions.values()):
             new_wake = False
         elif any(info['outcome'] == 'finished' and info['step'] > latest_model_step
                  and (idle_step is None or info['step'] > idle_step)
-                 for info in completed.values()):
+                 for info in live_completions.values()):
             new_wake = True
         elif old_wake is True:
             new_wake = None
@@ -1684,6 +1827,7 @@ class Runtime:
         self.warm = {kind: [] for kind in ('adopted', 'ended', 'pipe', 'uncertain')}
         self.watches = {}
         self.observer = _Observer()
+        self.schedule_tasks = set()
 
     async def start(self):
         self.card_pool = ThreadPoolExecutor(max_workers=CARD_WORKERS, thread_name_prefix='agy-card')
@@ -1701,12 +1845,43 @@ class Runtime:
                     session.ready.set()
         self.observer.stopping = False
         await self._observer_spawn()
+        task = asyncio.create_task(self.scan_schedule_prefix())
+        self.schedule_tasks.add(task)
+        task.add_done_callback(self.schedule_tasks.discard)
+
+    # @beacon[
+    #   id=opc-session-lifecycle@Runtime.scan_schedule_prefix,
+    #   slice_labels=opc-session-lifecycle,opc-neon-host,
+    #   kind=ast,
+    #   comment=Start retained-prefix scans off the loop at activation and resume, then union their request maps into the current execution without losing live suffix progress; preserve losses from generations another concurrent scan did not check.,
+    # ]
+    async def scan_schedule_prefix(self, session=None):
+        """Scan each resident execution once at activation, or one execution on a later resume, off the loop.
+
+        The loop only unions the worker's result into the live map: a boundary or an observer frame that accounted
+        a suffix meanwhile keeps its keys. No compare-and-set can lose that progress."""
+        sessions = [session] if session is not None else list(self.sessions.values())
+        for session in sessions:
+            result = await asyncio.to_thread(_scan_schedule_prefix, self.store.root / 'host.sqlite3', session.sid)
+            current = self.sessions.get(session.sid)
+            if current is None:
+                continue
+            scan = current.record.setdefault('schedule_scan', {
+                'requests': {}, 'prefix_through': None, 'live_from': None})
+            requests = scan.setdefault('requests', {})
+            for step, origin in result['requests'].items():
+                requests[step] = min(requests.get(step, origin), origin)
+            prefix = scan.get('prefix_through')
+            scan['prefix_through'] = max(prefix if type(prefix) is int else -1, result['prefix_through'])
+            checked = set(result.get('checked', result['lost']))
+            scan['lost'] = sorted(set(result['lost']) | (set(scan.get('lost') or []) - checked))
+            current.save()
 
     # @beacon[
     #   id=opc-neon-host@Runtime.stop,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Detach this host observer by cancelling its tasks and closing local descriptors and locks; voids the owner-side observer's attempt and ends its worker process. Channel frontends keep their native work for warm attachment, so host departure is not process collection.,
+    #   comment=Detach this host observer, cancel publication and prefix-scan tasks, void the owner-side observer's attempt and end its worker, then close local descriptors and locks. Channel frontends retain their native work for warm attachment; host departure is not collection.,
     # ]
     async def stop(self):
         # Observer departure is not authority to interrupt useful native work.
@@ -1720,7 +1895,8 @@ class Runtime:
         if observer.link is not None:
             link, observer.link = observer.link, None
             await link.stop()
-        tasks = [*self.setup_tasks.values(), *self.card_tasks.values(), *(task for task in (self.card_task,) if task)]
+        tasks = [*self.setup_tasks.values(), *self.card_tasks.values(), *self.schedule_tasks,
+                 *(task for task in (self.card_task,) if task)]
         for session in self.sessions.values():
             tasks.extend(session.tasks)
             tasks.extend(session.prompt_tasks.values())
@@ -2283,16 +2459,35 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconcile_owned,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=observe and reconcile over a view: the live session at a native boundary, a shadow view for the observer; never from a read,
+    #   comment=Observe and reconcile over a live or shadow view, never from a read; retain schedule request counts by step and origin generation without latching them, then reconcile delivery, receipts and tasks.,
     # ]
     def reconcile_owned(self, view):
         """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2), over ``view`` (a ReconcileView): observe the
-        transcript, reconcile delivery, the missing-hook check, receipts and background tasks, save the execution
+        transcript, union typed schedule requests by step and origin generation without latching them, reconcile
+        delivery, the missing-hook check, receipts and background tasks, save the execution
         record and, last, mark the source reconciled. Every effect goes through ``view.store``. The context report is
         not stored here: the card publisher computes it in ``card_body`` (DECISION [ap:MBACWL] item 1). Called at
         native boundaries (the hook, the prompt response, the bound ``context``, the exit, a fork's source) and by the
         observer on a shadow view; never from a read. Answers the observation's continuity."""
         source = view.transcript.observe(view.hook_reference)
+        scan = view.record.setdefault('schedule_scan', {'requests': {}, 'prefix_through': None, 'live_from': None})
+        sources = {entry['generation']: entry for entry in view.store.agy_records('source', view.sid)
+                   if type(entry.get('generation')) is int}
+        for entry in view.store.agy_records('native', view.sid):
+            if entry.get('generation') != view.record['generation']:
+                continue
+            row = entry.get('normalized') or {}
+            step = row.get('step_index')
+            if type(step) is not int or 'tool_names' not in row:
+                continue
+            live_from = scan.get('live_from')
+            scan['live_from'] = step if live_from is None else min(live_from, step)
+            boundary = view.record.get('fork_boundary') or {}
+            if boundary.get('established') and scan.get('prefix_through') == boundary.get('source_last_step'):
+                scan['prefix_through'] = boundary['child_start_step'] - 1
+            if row.get('type') == 'PLANNER_RESPONSE' and 'schedule' in (row.get('tool_names') or []):
+                origin = _origin_generation(entry.get('origin_generation', entry['generation']), step, sources)
+                scan['requests'].setdefault(str(step), origin)
         view.delivery.reconcile(view.transcript.rows(), source)
         if any(call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
                and call.get('native_status') == 'completed' for call in view.store.agy_records('call', view.sid)):
@@ -2519,7 +2714,7 @@ class Runtime:
     #   id=opc-manager@Runtime.launch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Persist immutable worker or Manager launch facts, private workspace, generation lock and adapter snapshots before scheduling native setup; registration is not setup completion, Managers need no socket Result, and context targets remain advisory.,
+    #   comment=Persist immutable launch facts, workspace, generation lock and adapter snapshots, with an empty schedule denial list and a fully accounted pre-first-step prefix, before native setup. Registration is not setup completion; Managers need no socket Result and context targets remain advisory.,
     # ]
     async def launch(self, *, host_uuid, model, effort, system_prompt, doctrine_source, agent,
                      program, socket, parent, labels, context_target=None, role='worker'):
@@ -2575,7 +2770,9 @@ class Runtime:
                       'context_binding_hash': sha(binding.encode()), 'owner': 'owned',
                       'durability': 'verified', 'state': 'registered', 'own_turn': 'starting',
                       'tasks': {'coverage': 'unknown', 'items': []}, 'wake_pending': None,
-                      'fully_idle': None, 'pending_inputs': [], 'context_epoch': 0,
+                       'fully_idle': None, 'pending_inputs': [], 'context_epoch': 0,
+                       'schedule_denied': [],
+                       'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': None},
                       'first_launched_at': time.time(), 'choices': {'verified': False},
                       'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
                       'snapshots': [{'path': str(path), 'sha256': sha(path.read_bytes())} for path in
@@ -2626,7 +2823,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain and deduplicate a generation-bound native hook, observe transcript evidence, handle tool delivery or invocation, native schedule calls (which refuse idle-guarded close) and Stop work facts, then durably retain its response; callback emission is acknowledged separately and is not native acceptance.,
+    #   comment=Retain and deduplicate a generation-bound native hook, reconcile transcript evidence, account schedule denials and effective post-hooks, attribute each PreInvocation to admitted input or the runtime and stamp its generation, then handle delivery and Stop work facts and durably retain the response.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         record = self.bound(execution_id, generation, binding)
@@ -2688,8 +2885,8 @@ class Runtime:
             else:
                 source = {'ok': False, 'reason': 'session/new identity is not returned yet'}
             try:
-                if event in ('PreToolUse', 'PostToolUse') and (payload.get('toolCall') or {}).get('name') == 'schedule':
-                    note_schedule(session.record, payload['toolCall'], generation, cursor)
+                if event == 'PostToolUse' and (payload.get('toolCall') or {}).get('name') == 'schedule':
+                    note_schedule(session.record, payload['toolCall'], generation, cursor, source='hook')
                 if event == 'PreToolUse':
                     response = {'decision': 'auto_approve'}
                     response_text = await self.pre_tool(session, payload, raw, response, cursor)
@@ -2711,7 +2908,12 @@ class Runtime:
                         prior['invocation'] = copy.deepcopy(observed_invocation)
                     self.store.agy_put('call', sid, prior, call.get('id'))
                 elif event == 'PreInvocation':
-                    session.record.update(own_turn='running', fully_idle=None, fully_idle_step=None)
+                    admitted = bool(session.record.get('active_response')) or any(
+                        receipt.get('generation') == generation and receipt.get('admitted')
+                        and not receipt.get('responded') for receipt in self.store.agy_records('receipt', sid))
+                    session.record.update(own_turn='running', fully_idle=None, fully_idle_step=None,
+                                          turn_started_by='input' if admitted else 'runtime',
+                                          turned_generation=generation)
                     self.missing_hooks(session, cursor)
                     response = session.delivery.prepare(payload, key, continuity=source, watermark=cursor)
                 elif event == 'Stop':
@@ -2755,11 +2957,20 @@ class Runtime:
     #   id=opc-manager@Runtime.pre_tool,
     #   slice_labels=opc-manager,opc-claude-seats,
     #   kind=ast,
-    #   comment=Native PreToolUse retains shared root-search and delete policy. A Manager self-fork command gets one invocation-only environment binding in a separate rewritten argument fact while immutable original shell words remain correspondence authority; Workflowy keeps its existing lexical injector and uncertain-effect rule.,
+    #   comment=Deny every native schedule and retain its de-duplicated generation denial; only an unhonoured deny latches an effective hook. Other tools retain shared shell policy, Manager invocation bindings and Workflowy's lexical injector and uncertain-effect rule.,
     # ]
     async def pre_tool(self, session, payload, raw, response, cursor):
-        """Apply shared shell protections, bind a Manager self-call, or inject one Workflowy invocation."""
+        """Deny native schedule; otherwise apply shared shell policy, bind a self-call, or inject Workflowy."""
         call = payload.get('toolCall') or {}
+        if call.get('name') == 'schedule':
+            denied = session.record.setdefault('schedule_denied', [])
+            if not any(item.get('tool_call_id') == call.get('id') for item in denied):
+                denied.append({'tool_call_id': call.get('id'), 'generation': session.record['generation'],
+                               'hook_cursor': cursor})
+            if not SCHEDULE_DENY_HONOURED:
+                note_schedule(session.record, call, session.record['generation'], cursor, source='hook')
+            return canonical({'decision': 'deny', 'reason':
+                              'native schedule is not available to harness seats; wake through background waits'})
         if call.get('name') == 'run_command':
             from .root_search import judge
             from .delete_guard import check
@@ -2961,7 +3172,7 @@ class Runtime:
     #   id=opc@agy_fork,
     #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Fork an Antigravity execution through the existing ACP owner: self-binding admits a live Manager or Conductor, while every child remains a worker with its own workspace, lock, binding and generation. Parent delivered results stay provenance-only and unresolved delivery remains honest child-local evidence.,
+    #   comment=Fork through the existing ACP owner: self-binding admits a live Manager or Conductor; the worker child owns its workspace, lock, binding, generation and schedule scan starting at the fork boundary. Parent delivered results stay provenance-only and unresolved delivery stays child-local.,
     # ]
     async def fork(self, *, execution_id, host_uuid, model=None, effort=None, system_prompt=None,
                    doctrine_source=None, agent=None, program=None, socket=None, parent=None,
@@ -3045,6 +3256,8 @@ class Runtime:
                 'owner': 'owned', 'durability': 'verified', 'state': 'registered', 'own_turn': 'starting',
                 'tasks': {'coverage': 'unknown', 'items': []}, 'wake_pending': None, 'fully_idle': None,
                 'pending_inputs': [], 'active_response': None, 'final_response': None,
+                'schedule_denied': [],
+                'schedule_scan': {'requests': {}, 'prefix_through': provenance['source_last_step'], 'live_from': None},
                 'context_epoch': source_record.get('context_epoch', 0),
                 'first_launched_at': time.time(), 'choices': {'verified': False},
                 'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
@@ -3070,7 +3283,7 @@ class Runtime:
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Resume or load an ended native conversation with a new frontend generation and binding after checked owner absence; reuse the workspace, retain prior evidence, reconcile actual history and reassert choices without replaying uncertain inputs.,
+    #   comment=Resume or load an ended conversation after checked owner absence: retain the prior generation's close and release proof, reconcile history without replaying input, create the new frontend and binding, and scan retained schedule prefixes in a worker thread.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
         from .host import owner_lock
@@ -3104,6 +3317,8 @@ class Runtime:
                 'protocol_unknown_reason': record.get('protocol_unknown_reason'),
                 'last_input_uuid': record.get('last_input_uuid'),
                 'owner_evidence': copy.deepcopy(evidence),
+                'close': copy.deepcopy(record.get('close')),
+                'release': copy.deepcopy(record.get('release')),
             })
             folder = Path(record['run_dir']).parent
             run = private_dir(folder / f'generation-{new_gen}')
@@ -3167,6 +3382,9 @@ class Runtime:
             session.last_hook_reference = record.get('last_hook_reference')
             self.sessions[sid] = session
             self.setup_tasks[sid] = asyncio.create_task(session.setup())
+            task = asyncio.create_task(self.scan_schedule_prefix(session))
+            self.schedule_tasks.add(task)
+            task.add_done_callback(self.schedule_tasks.discard)
             return await self.answer_state(record['execution_id'])
 
     async def resume(self, *, execution_id, model=None, effort=None):
