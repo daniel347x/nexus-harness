@@ -825,8 +825,9 @@ class RememberedHostRows:
 class Sources:
     """Read-only source access, injectable in tests; every host read is one of the host's questions (host_list)."""
 
-    def __init__(self, projects=None, *, metrics=None, host_db=None, remembered=None):
+    def __init__(self, projects=None, *, metrics=None, host_db=None, remembered=None, antigravity_root=None):
         self.projects = Path(projects) if projects else Path.home() / '.claude/projects'
+        self.antigravity_root = Path(antigravity_root) if antigravity_root else Path.home() / '.gemini/antigravity-cli'
         self.metrics = metrics or Metrics()
         # Send receipts (their stamps) are read from the host database, read-only; a fixture tree reads none.
         self.host_db = Path(host_db) if host_db else HOST_DB if projects is None else None
@@ -964,6 +965,15 @@ class Sources:
             if not page.get('has_more'):
                 return list(rows.values())
             since = page['version']
+
+    def antigravity_select(self, by, value):
+        """Stored Neon execution cards by index (program, execution_id, role, socket, parent), paged via oc_agy.pages."""
+        import oc_agy
+        rows = []
+        for page in oc_agy.pages(lambda **cursor: self._antigravity_call(
+                'antigravity', operation='select', by=by, value=value, **cursor)):
+            rows.extend(page['rows'])
+        return rows
 
     def antigravity_reduce(self, record):
         """The one reducer for both archival capture and memory's current live words."""
@@ -2697,79 +2707,686 @@ def _publish_original(path, members):
     return path.stat().st_size
 
 
+NEON_REINSTATE_PAGE_ROWS = 200
+NEON_REINSTATE_PAGE_BYTES = (1 << 20) - 4096
+# N1's live restore measurement slot (P4 §6.1): None until measured, overridden by host reinstate/health booleans.
+NEON_RESTORE_RESUMABLE = None
+
+
+def _neon_card1(card_or_answer, *, store_identity=None):
+    """Project a Neon stored card row or `card` operation answer into seam 1's card/1."""
+    if not isinstance(card_or_answer, dict):
+        return None
+    if card_or_answer.get('format') == 'card/1':
+        return card_or_answer
+    import session_card
+    if 'card' in card_or_answer and 'execution_id' not in card_or_answer:
+        body = card_or_answer.get('card') or {}
+        return session_card.from_neon_body(
+            body,
+            version=card_or_answer.get('version'),
+            card_version=card_or_answer.get('card_version'),
+            card_pending=bool(card_or_answer.get('card_pending')),
+            store_identity=card_or_answer.get('store') or store_identity,
+        )
+    return session_card.from_neon_body(
+        card_or_answer,
+        version=card_or_answer.get('version'),
+        card_version=card_or_answer.get('card_version'),
+        card_pending=bool(card_or_answer.get('card_pending')),
+        store_identity=store_identity,
+    )
+
+
+def _neon_forgotten(card_or_answer):
+    """Return 'complete', 'pending', or None for a Neon card, card-operation answer, or record (P4 §6.1 N1.2)."""
+    if not isinstance(card_or_answer, dict):
+        return None
+    if 'card' in card_or_answer and 'execution_id' not in card_or_answer:
+        if card_or_answer.get('card_pending'):
+            return None
+        ver, cver = card_or_answer.get('version'), card_or_answer.get('card_version')
+        if type(ver) is int and type(cver) is int and cver < ver:
+            return None
+        body = card_or_answer.get('card')
+        if not isinstance(body, dict):
+            return None
+    else:
+        if card_or_answer.get('card_pending'):
+            return None
+        ver, cver = card_or_answer.get('version'), card_or_answer.get('card_version')
+        if type(ver) is int and type(cver) is int and cver < ver:
+            return None
+        body = card_or_answer
+    top = body.get('forgotten')
+    c1 = body.get('card1') if isinstance(body.get('card1'), dict) else None
+    c1_f = c1.get('forgotten') if c1 else None
+    if not top and not c1_f:
+        return None
+    pending = bool(body.get('forget_pending'))
+    if isinstance(top, dict) and top.get('pending'):
+        pending = True
+    if isinstance(c1_f, dict) and c1_f.get('pending'):
+        pending = True
+    return 'pending' if pending else 'complete'
+
+
+def _neon_closed_with_proof(card_or_answer, *, store_identity=None):
+    """P4 §6.1 / seam 7 [binding]: current card/1 (not writer.behind/stalled), process.state=='absent',
+    process.absence_proved is True, and close.state != 'closing'."""
+    c1 = _neon_card1(card_or_answer, store_identity=store_identity)
+    if not isinstance(c1, dict) or c1.get('format') != 'card/1':
+        return False
+    writer = c1.get('writer') if isinstance(c1.get('writer'), dict) else {}
+    if writer.get('behind') is True or writer.get('stalled') is True:
+        return False
+    if type(c1.get('generation')) is not int:
+        return False
+    process = c1.get('process') if isinstance(c1.get('process'), dict) else {}
+    close = c1.get('close') if isinstance(c1.get('close'), dict) else {}
+    return (process.get('state') == 'absent'
+            and process.get('absence_proved') is True
+            and close.get('state') != 'closing')
+
+
+def _neon_live(card_or_answer, *, store_identity=None):
+    """True when Neon's card/1 phase reports active or waiting work."""
+    import session_card
+    c1 = _neon_card1(card_or_answer, store_identity=store_identity)
+    if not isinstance(c1, dict):
+        return False
+    return session_card.phase(c1) in ('starting', 'running', 'waiting', 'recovering')
+
+
+def _neon_ended(card_or_answer, *, store_identity=None):
+    """True only when Neon's current generation is closed with proof on seam 1."""
+    return _neon_closed_with_proof(card_or_answer, store_identity=store_identity)
+
+
+def _neon_run_folder(record, state_root, eid):
+    """Neon execution root (every generation + workspace): record['run_dir']'s parent, else <state_root>/antigravity/<uuid>."""
+    if isinstance(record, dict) and record.get('run_dir'):
+        return Path(record['run_dir']).parent
+    return Path(state_root) / 'antigravity' / eid.removeprefix('agy-') if state_root else None
+
+
+def _neon_safe_native_id(value):
+    return isinstance(value, str) and bool(value) and '/' not in value and '\\' not in value and value not in ('.', '..')
+
+
+def _neon_native_files(native_root, native_session_id):
+    """Return [(archive_member_name, disk_path), ...] for a Neon native conversation (empty when absent)."""
+    if not native_root or not _neon_safe_native_id(native_session_id):
+        return []
+    root = Path(native_root)
+    cid = native_session_id
+    found = []
+    conv_dir = root / 'conversations'
+    for suffix in ('.db', '.db-wal', '.db-shm'):
+        path = conv_dir / (cid + suffix)
+        if path.exists() and not path.is_symlink() and path.is_file():
+            found.append(('native/conversations/' + path.name, path))
+    brain_dir = root / 'brain' / cid
+    if brain_dir.is_dir() and not brain_dir.is_symlink():
+        for path in sorted(brain_dir.rglob('*')):
+            if path.is_symlink() or not path.is_file():
+                continue
+            found.append(('native/brain/' + cid + '/' + path.relative_to(brain_dir).as_posix(), path))
+    return found
+
+
+def _neon_native_bytes(native_root, native_session_id):
+    return sum(_trim_file_bytes(path) for _, path in _neon_native_files(native_root, native_session_id))
+
+
+def _neon_export_original(host, eid, *, max_attempts=3):
+    """Read every stored agy_records and agy_events page of `eid` under one consistent `cut` (P1 rev 13 §5.3)."""
+    host_uuid = eid.removeprefix('agy-')
+    for _attempt in range(max_attempts):
+        records_rows, events_rows, cut, record = [], [], None, None
+        changed = False
+        after = None
+        while True:
+            params = {'operation': 'export_original', 'execution_id': eid, 'part': 'records', 'limit': 200}
+            if after is not None:
+                params['after'] = after
+            page = host.call('antigravity', wait=False, **params)
+            if page is None:
+                raise OriginalChanged(eid + ' is gone since it was verified')
+            if not isinstance(page, dict) or page.get('execution_id') != eid or page.get('part') != 'records':
+                raise ValueError(f'{eid}: malformed export_original records page')
+            page_cut = page.get('cut')
+            if not isinstance(page_cut, dict) or not isinstance(page.get('rows'), list):
+                raise ValueError(f'{eid}: malformed export_original records page')
+            if cut is None:
+                cut = page_cut
+                record = page.get('record')
+                if not isinstance(record, dict):
+                    raise OriginalChanged(eid + ' export_original returned no execution record')
+                if record.get('forgotten'):
+                    raise OriginalChanged(eid + ' is already forgotten on the host; live copy kept')
+            elif page_cut != cut:
+                changed = True
+                break
+            records_rows.extend(page['rows'])
+            if not page.get('has_more'):
+                break
+            nxt = page.get('next_after')
+            if nxt is None or nxt == after:
+                raise ValueError(f'{eid}: export_original records cursor did not advance')
+            after = nxt
+        if changed:
+            continue
+        after = None
+        while True:
+            params = {'operation': 'export_original', 'execution_id': eid, 'part': 'events', 'limit': 200}
+            if after is not None:
+                params['after'] = after
+            page = host.call('antigravity', wait=False, **params)
+            if page is None:
+                raise OriginalChanged(eid + ' is gone since it was verified')
+            if not isinstance(page, dict) or page.get('execution_id') != eid or page.get('part') != 'events':
+                raise ValueError(f'{eid}: malformed export_original events page')
+            page_cut = page.get('cut')
+            if not isinstance(page_cut, dict) or not isinstance(page.get('rows'), list):
+                raise ValueError(f'{eid}: malformed export_original events page')
+            if page_cut != cut:
+                changed = True
+                break
+            events_rows.extend(page['rows'])
+            if not page.get('has_more'):
+                break
+            nxt = page.get('next_after')
+            if nxt is None or nxt == after:
+                raise ValueError(f'{eid}: export_original events cursor did not advance')
+            after = nxt
+        if changed:
+            continue
+        exec_rows = [r for r in records_rows if isinstance(r, dict)
+                     and r.get('kind') == 'execution' and r.get('record_key') == '']
+        if len(exec_rows) != 1 or exec_rows[0].get('body') != record:
+            raise ValueError(f'{eid}: export_original missing matching execution record row')
+        if record.get('execution_id') != eid or record.get('host_uuid') != host_uuid:
+            raise ValueError(f'{eid}: export_original execution record identity mismatch')
+        return record, records_rows, events_rows, cut
+    raise OriginalChanged(f'{eid} changed while reading export_original; live copy kept')
+
+
+def _neon_original_members(main, *, sources, host, state_root=None):
+    """Build the three-part Neon original file list (run folder, native files, agy_records + agy_events)."""
+    health = host.call('health', wait=False)
+    if not isinstance(health, dict) or 'export_original' not in (health.get('antigravity_operations') or ()):
+        raise OriginalChanged('host does not advertise export_original; live copy kept')
+    eid = main['id']
+    host_uuid = eid.removeprefix('agy-')
+    record, records_rows, events_rows, _cut = _neon_export_original(host, eid)
+    now = int(time.time())
+    files = []
+    run_root = _neon_run_folder(record, state_root or health.get('state_root'), eid)
+    if run_root and run_root.is_dir():
+        prefix = 'run/' + host_uuid + '/'
+        for path in sorted(run_root.rglob('*')):
+            if path.is_symlink() or not path.is_file():
+                continue
+            data, mtime = _read_unchanged(path)
+            files.append((prefix + path.relative_to(run_root).as_posix(), str(path), data, mtime))
+    native_id = record.get('native_session_id')
+    if native_id is not None and native_id != '':
+        if not _neon_safe_native_id(native_id):
+            raise OriginalChanged(f'{eid}: invalid native_session_id {native_id!r}; live copy kept')
+        for member_name, path in _neon_native_files(sources.antigravity_root, native_id):
+            data, mtime = _read_unchanged(path)
+            files.append((member_name, str(path), data, mtime))
+    if sources.live_witness(main) != main['witness']:
+        raise OriginalChanged(main['key'] + ' changed since it was verified')
+    files.append(('agy-records.json', 'host antigravity export_original records ' + eid, _original_json(records_rows), now))
+    files.append(('agy-events.json', 'host antigravity export_original events ' + eid, _original_json(events_rows), now))
+    return files
+
+
+def _neon_read_original(manifest, members, mtimes, names, damaged, missing):
+    """Validate and decode a format-1 Antigravity full original (P4 rev 2.7 §6.2)."""
+    import uuid
+    key, ident = manifest['key'], manifest['id']
+    host_uuid = ident.removeprefix('agy-')
+    try:
+        if str(uuid.UUID(host_uuid)) != host_uuid:
+            damaged('Antigravity id is not a canonical agy- UUID')
+    except ValueError:
+        damaged('Antigravity id is not a canonical agy- UUID')
+    if 'agy-records.json' not in members:
+        missing('agy-records.json')
+    if 'agy-events.json' not in members:
+        missing('agy-events.json')
+    records_rows = json.loads(members['agy-records.json'])
+    events_rows = json.loads(members['agy-events.json'])
+    if not isinstance(records_rows, list) or any(
+            not isinstance(r, dict) or not isinstance(r.get('kind'), str)
+            or not isinstance(r.get('record_key'), str) or 'body' not in r for r in records_rows):
+        missing('agy-records.json list of {kind, record_key, body}')
+    if not isinstance(events_rows, list) or any(
+            not isinstance(e, dict) or type(e.get('seq')) is not int
+            or type(e.get('generation')) is not int or not isinstance(e.get('kind'), str)
+            or 'body' not in e for e in events_rows):
+        missing('agy-events.json list of {seq, generation, time, kind, body}')
+    exec_rows = [r for r in records_rows if r['kind'] == 'execution' and r['record_key'] == '']
+    if len(exec_rows) != 1 or not isinstance(exec_rows[0]['body'], dict):
+        missing('execution record row in agy-records.json')
+    record = exec_rows[0]['body']
+    if record.get('execution_id') != ident or record.get('host_uuid') != host_uuid:
+        missing('execution record execution_id/host_uuid equal to manifest id')
+    native_id = record.get('native_session_id')
+    if native_id is not None and native_id != '' and not _neon_safe_native_id(native_id):
+        damaged('invalid native_session_id in execution record')
+    conv_allowed = ({native_id + s for s in ('.db', '.db-wal', '.db-shm')} if native_id else set())
+    for name in names:
+        parts = name.split('/')
+        allowed = (
+            name in ('agy-records.json', 'agy-events.json')
+            or (len(parts) >= 3 and parts[0] == 'run' and parts[1] == host_uuid)
+            or (bool(native_id) and parts[0] == 'native' and len(parts) == 3
+                and parts[1] == 'conversations' and parts[2] in conv_allowed)
+            or (bool(native_id) and parts[0] == 'native' and len(parts) >= 4
+                and parts[1] == 'brain' and parts[2] == native_id)
+        )
+        if not allowed:
+            damaged('invalid Antigravity member ' + name)
+    witnesses = manifest.get('witnesses')
+    if not isinstance(witnesses, dict) or key not in witnesses:
+        missing('manifest witnesses for the main key')
+    return {
+        'manifest': manifest, 'members': members, 'mtimes': mtimes,
+        'record': record, 'records': records_rows, 'events': events_rows,
+        'run_folder': any(name.startswith('run/' + host_uuid + '/') for name in names),
+        'native_files': [name for name in names if name.startswith('native/')],
+    }
+
+
+def _neon_reinstate_pages(rows, *, limit=NEON_REINSTATE_PAGE_ROWS, max_bytes=NEON_REINSTATE_PAGE_BYTES):
+    """Yield pages of `rows` in order, each at most `limit` rows and `max_bytes` UTF-8 JSON bytes (at least 1 row)."""
+    batch, size = [], 0
+    for row in rows:
+        encoded = len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 1
+        if batch and (len(batch) >= limit or size + encoded > max_bytes):
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += encoded
+    if batch:
+        yield batch
+
+
+def _neon_read_card(host, eid, health, *, wait=False):
+    ops = health.get('antigravity_operations') or () if isinstance(health, dict) else ()
+    if 'card' in ops:
+        return host.call('antigravity', operation='card', execution_id=eid, wait=wait)
+    return host.call('antigravity', operation='state', execution_id=eid, wait=wait)
+
+
+def _restore_antigravity(original, sources, host, item):
+    """Restore a Neon original's run folder and native files without replacement, then call paged reinstate (P4 §6.1 N1.3)."""
+    if host is None:
+        from oc_backend import HostConnection, host_socket
+        host = HostConnection(host_socket())
+    health = host.call('health', wait=True)
+    manifest, record = original['manifest'], original['record']
+    eid = manifest['id']
+    host_uuid = eid.removeprefix('agy-')
+    card_ans = _neon_read_card(host, eid, health, wait=True)
+    forgotten_state = _neon_forgotten(card_ans)
+    if forgotten_state == 'pending':
+        item.update(outcome='forget-pending',
+                    detail="forget is still removing this conversation's files; restore again when it is done")
+        return []
+    already_live = card_ans is not None and forgotten_state is None
+
+    plans = []
+    for name, data in original['members'].items():
+        if name in ('manifest.json', 'agy-records.json', 'agy-events.json'):
+            continue
+        parts = name.split('/')
+        if parts[0] == 'run':
+            target = Path(health['state_root']).joinpath('antigravity', *parts[1:])
+        else:
+            target = Path(sources.antigravity_root).joinpath(*parts[1:])
+        mtime_ns = int(original['mtimes'][name] * 1000000000)
+        plans.append((target, data, mtime_ns))
+    for target, data, _ in plans:
+        if _restore_file_matches(target, data, False) == 'conflict':
+            item.update(outcome='conflict', detail='existing target differs; nothing written: ' + str(target))
+            return []
+    written = []
+    for target, data, mtime_ns in plans:
+        if _restore_file_matches(target, data, False) == 'equal':
+            continue
+        status = _restore_link_file(target, data, mtime_ns, False)
+        if status == 'conflict':
+            item.update(outcome='conflict', detail='a target appeared with differing bytes: ' + str(target),
+                        files_written=written)
+            return []
+        if status == 'written':
+            written.append(str(target))
+    for target, data, _ in plans:
+        if _restore_file_matches(target, data, False) != 'equal':
+            item.update(outcome='conflict', detail='target changed after writing: ' + str(target),
+                        files_written=written)
+            return []
+    item['files_written'] = written
+    item['cwd'] = record.get('cwd')
+
+    implemented = set(health.get('implemented') or ())
+    if not ({'reinstate', 'forget_neon'} <= implemented):
+        item.update(outcome='waiting-for-host-restart', detail=(
+            'files are back; the host needs N1 (forget_neon and Neon reinstate) via the Manager\'s guarded restart; '
+            'then run the same command again'))
+        return []
+
+    answer = None
+    if not already_live:
+        live_early = False
+        non_exec = [r for r in original['records'] if not (r['kind'] == 'execution' and r['record_key'] == '')]
+        for batch in _neon_reinstate_pages(non_exec):
+            page_ans = host.call('reinstate', execution_id=eid, part='records', rows=batch, wait=True)
+            if isinstance(page_ans, dict) and page_ans.get('reinstated') is False and page_ans.get('from') == 'live':
+                live_early = True
+                answer = page_ans
+                break
+        if not live_early:
+            for batch in _neon_reinstate_pages(original['events']):
+                page_ans = host.call('reinstate', execution_id=eid, part='events', rows=batch, wait=True)
+                if isinstance(page_ans, dict) and page_ans.get('reinstated') is False and page_ans.get('from') == 'live':
+                    live_early = True
+                    answer = page_ans
+                    break
+        if not live_early:
+            answer = host.call('reinstate', execution_id=eid, commit={'record': record}, wait=True)
+        item['host'] = answer
+
+    after = _neon_read_card(host, eid, health, wait=True)
+    if after is None or _neon_forgotten(after) is not None:
+        item['detail'] = 'files are back; host did not verify the lifted Neon execution; run the same command again'
+        return []
+    reinstated = bool(isinstance(answer, dict) and answer.get('reinstated'))
+    item['outcome'] = 'restored' if written or reinstated else 'already-restored'
+    resumable = (answer.get('resumable') if isinstance(answer, dict) and isinstance(answer.get('resumable'), bool)
+                 else health.get('antigravity_restore_resumable')
+                 if isinstance(health.get('antigravity_restore_resumable'), bool)
+                 else False if (not original.get('run_folder')
+                                or (record.get('native_session_id') and not original.get('native_files')))
+                 else NEON_RESTORE_RESUMABLE)
+    if resumable is True:
+        item['resumability'] = 'resumable'
+        item['detail'] = 'resumable: the next input loads it through session/load'
+    else:
+        item['resumability'] = 'readable, not resumable'
+        item['detail'] = 'readable, not resumable: the conversation reads from History and the original; start a fresh seat for new work'
+    return list(manifest['witnesses'])
+
+
+class _TrimAdapter:
+    """Per-backend trim interface (P4 rev 2.7 §6.2): Claude, OpenCode and Neon implement the same surface."""
+    backend = ''
+
+    def __init__(self, *, sources=None, host=None, records=None, by_id=None, status=None,
+                 agy_cards=None, health=None, archived=None):
+        self.sources = sources
+        self.host = host
+        self.records = records if records is not None else {}
+        self.by_id = by_id if by_id is not None else {}
+        self.status = status if status is not None else {}
+        self.agy_cards = agy_cards if agy_cards is not None else {}
+        self.health = health if health is not None else {}
+        self.archived = archived if archived is not None else {}
+
+    def witness(self, row):
+        return self.sources.live_witness(row)
+
+    def can_trim(self, row):
+        return True, None, None, None
+
+
+class _ClaudeTrimAdapter(_TrimAdapter):
+    backend = 'claude'
+
+    def members(self, core):
+        return [r for r in self.sources.host_list(programs=[core]) if list_program(r) == core]
+
+    def live(self, row):
+        from oc_backend import seat_busy
+        record = self.records.get(row['id'])
+        return record is not None and bool(seat_busy(record))
+
+    def ended(self, row):
+        record = self.records.get(row['id'])
+        return record is not None and bool(owner_proved_gone(record))
+
+    def activity(self, row):
+        recency = list_recency(self.records[row['id']]) if row['id'] in self.records else None
+        return recency * 1000 if recency is not None else None
+
+    def socket(self, row):
+        return (self.records.get(row['id']) or {}).get('socket') or None
+
+    def labels(self, row):
+        raw = (self.records.get(row['id']) or {}).get('labels')
+        return raw if isinstance(raw, dict) else {}
+
+    def bytes(self, row):
+        if row.get('kind') == 'subagent':
+            return {}
+        return {
+            'claude_transcripts': _trim_file_bytes(row.get('transcript_path')),
+            'claude_subagents': _trim_file_bytes(Path(row['transcript_path']).with_suffix('')) if row.get('transcript_path') else 0,
+            'claude_runs': _trim_file_bytes(_claude_run_folder(self.records[row['id']], self.health.get('state_root'), row['id'])),
+        }
+
+    def can_forget(self, plan_host):
+        return bool(plan_host.get('forget'))
+
+    def original_members(self, main, row, keys, witnesses, *, state_root=None):
+        now = int(time.time())
+        record = self.host.call('state', execution_id=main['id'], wait=False)
+        transcript = Path(row['transcript_path']) if row.get('transcript_path') else None
+        files, folders, seen = [], [], set()
+        if transcript:
+            prefix = 'projects/' + transcript.parent.name + '/'
+            if transcript.exists() or witnesses[main['key']].get('kind') == 'claude-transcript':
+                if witnesses[main['key']].get('kind') != 'claude-transcript':
+                    raise OriginalChanged(f'{transcript} appeared since {main["key"]} was verified')
+                data, mtime = _read_unchanged(transcript, witnesses[main['key']])
+                files.append((prefix + transcript.name, str(transcript), data, mtime))
+            seen.add(main['key'])
+            folders.append((transcript.with_suffix(''), prefix + transcript.stem + '/'))
+        elif witnesses[main['key']].get('kind') != 'claude-transcript':
+            seen.add(main['key'])
+        run = _claude_run_folder(record, state_root, main['id'])
+        folders += [(run, 'run/' + run.name + '/')] if run else []
+        for folder, name in folders:
+            for path in sorted(folder.rglob('*')) if folder.is_dir() else []:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                key = None
+                if path.parent == folder / 'subagents' and path.suffix == '.jsonl' and name.startswith('projects/'):
+                    key = main['key'] + '/' + path.stem
+                    if key not in witnesses:  # forget would delete a conversation History lacks
+                        raise OriginalChanged(f'{path} appeared since {main["key"]} was verified')
+                    seen.add(key)
+                data, mtime = _read_unchanged(path, witnesses.get(key))
+                files.append((name + path.relative_to(folder).as_posix(), str(path), data, mtime))
+        if set(keys) - seen:
+            raise OriginalChanged('no transcript for ' + ', '.join(sorted(set(keys) - seen)))
+        files.append(('host-record.json', 'host state ' + main['id'], _original_json(record), now))
+        return files
+
+    def observe(self, row):
+        record = self.host.call('state', execution_id=row['id'], wait=False)
+        return bool(record.get('archived') and not record.get('forget_pending'))
+
+    def restore(self, original, sources, host, item):
+        return _restore_claude(original, sources, host, item)
+
+
+class _OpenCodeTrimAdapter(_TrimAdapter):
+    backend = 'opencode'
+
+    def members(self, core):
+        return [info for info in self.by_id.values() if _core((info.get('metadata') or {}).get('program')) == core]
+
+    def live(self, row):
+        return self.status.get(row['id'], 'idle') != 'idle'
+
+    def ended(self, row):
+        return not self.live(row)
+
+    def activity(self, row):
+        updated = ((self.by_id.get(row['id']) or {}).get('time') or {}).get('updated')
+        return updated if type(updated) in (int, float) else None
+
+    def socket(self, row):
+        meta = (self.by_id.get(row['id']) or {}).get('metadata')
+        return (meta.get('socket') or None) if isinstance(meta, dict) else None
+
+    def labels(self, row):
+        meta = (self.by_id.get(row['id']) or {}).get('metadata')
+        return meta if isinstance(meta, dict) else {}
+
+    def bytes(self, row):
+        return {'opencode': self.archived[row['key']]['raw_bytes']}
+
+    def can_forget(self, plan_host):
+        return True
+
+    def original_members(self, main, row, keys, witnesses, *, state_root=None):
+        now = int(time.time())
+        try:
+            info = self.sources.opencode_session(main['id'])  # clocks BEFORE messages, as archived
+            messages = self.sources.opencode_messages(main['id'])
+        except oc_client.OpenCodeError as error:
+            if error.status == 404:
+                raise OriginalChanged(main['key'] + ' is gone since it was verified') from None
+            raise
+        if opencode_witness(info, messages) != main['witness']:
+            raise OriginalChanged(main['key'] + ' changed since it was verified')
+        return [('session.json', 'GET /api/session/' + main['id'], _original_json(info), now),
+                ('messages.json', 'GET /api/session/' + main['id'] + '/message', _original_json(messages), now)]
+
+    def observe(self, row):
+        return True
+
+    def restore(self, original, sources, host, item):
+        return _restore_opencode(original, sources, item)
+
+
+# @beacon[
+#   id=opc-history@_NeonTrimAdapter,
+#   slice_labels=opc-history,opc-stores,
+#   kind=ast,
+#   comment=Self-contained Neon trim adapter (P4 rev 2.7 §6.2): selects stored program members, judges live/ended by seam 1 card/1 closed-with-proof, gates eligibility on host export_original and forget_neon, reads 3-part originals via P1 export_original, observes tombstones via card forgotten without pending, and restores via paged reinstate.,
+# ]
+class _NeonTrimAdapter(_TrimAdapter):
+    backend = 'antigravity'
+
+    def members(self, core):
+        return [c for c in self.sources.antigravity_select('program', f'[ap:{core}]')
+                if isinstance(c, dict) and c.get('execution_id') and _core(c.get('program')) == core]
+
+    def live(self, row):
+        card = self.agy_cards.get(row['id'])
+        return _neon_live(card)
+
+    def ended(self, row):
+        card = self.agy_cards.get(row['id'])
+        return _neon_ended(card)
+
+    def activity(self, row):
+        card = self.agy_cards.get(row['id']) or {}
+        raw = (card.get('recency') or card.get('last_input_at') or card.get('updated_at')
+               or card.get('created') or card.get('first_launched_at'))
+        return stamp_ms(raw)
+
+    def socket(self, row):
+        card = self.agy_cards.get(row['id']) or {}
+        if card.get('socket'):
+            return card['socket']
+        c1 = card.get('card1') if isinstance(card.get('card1'), dict) else {}
+        return ((c1.get('identity') or {}).get('socket') or None) if isinstance(c1.get('identity'), dict) else None
+
+    def labels(self, row):
+        raw = (self.agy_cards.get(row['id']) or {}).get('labels')
+        return raw if isinstance(raw, dict) else {}
+
+    def bytes(self, row):
+        card = self.agy_cards.get(row['id']) or {}
+        run = _neon_run_folder(card, self.health.get('state_root'), row['id'])
+        return {
+            'antigravity_runs': _trim_file_bytes(run),
+            'antigravity_native': _neon_native_bytes(self.sources.antigravity_root, card.get('native_session_id')),
+        }
+
+    def can_trim(self, row):
+        ops = self.health.get('antigravity_operations') or ()
+        if 'export_original' not in ops:
+            return False, 'R3', 'host does not advertise export_original', row['key']
+        if 'forget_neon' not in (self.health.get('implemented') or ()):
+            return False, 'R3', 'host does not advertise forget_neon', row['key']
+        return True, None, None, None
+
+    def can_forget(self, plan_host):
+        return bool(plan_host.get('forget_neon'))
+
+    def original_members(self, main, row, keys, witnesses, *, state_root=None):
+        return _neon_original_members(main, sources=self.sources, host=self.host, state_root=state_root)
+
+    def observe(self, row):
+        ans = _neon_read_card(self.host, row['id'], self.health, wait=False)
+        return _neon_forgotten(ans) == 'complete'
+
+    def restore(self, original, sources, host, item):
+        return _restore_antigravity(original, sources, host, item)
+
+
+_TRIM_ADAPTERS = {
+    'claude': _ClaudeTrimAdapter,
+    'opencode': _OpenCodeTrimAdapter,
+    'antigravity': _NeonTrimAdapter,
+}
+
+
+def _trim_adapters(**context):
+    return {name: cls(**context) for name, cls in _TRIM_ADAPTERS.items()}
+
+
 # @beacon[
 #   id=opc-history@write_originals,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Write and read back full Claude or OpenCode originals before deletion, preserving exact witnesses and hashes; native Antigravity originals are not implemented and its live copy stays exempt. Source changes or original failures keep the conversation live without limiting archival capture or verification.,
+#   comment=Write and read back full Claude, OpenCode or Neon originals before deletion through the per-backend trim adapters, preserving exact witnesses and hashes; Neon holds run folder, native conversation files and P1 export_original agy_records/agy_events under one cut. Source changes or original failures keep the conversation live without limiting archival capture or verification.,
 # ]
 def write_originals(con, settings, row, removed, *, sources, host, state_root=None):
     """Everything one deletion removes, compressed beside the backups; returns the verified files.
 
     OpenCode: one file per removed session (session.json, messages.json). Claude: one file for
     the main conversation, holding its transcript, its folder and run folder, and host-record.json.
+    Neon: one file for the execution, holding its run folder, native conversation files
+    (conversations/<id>.db with -wal/-shm and brain/<id>/ when a native_session_id exists), and
+    agy-records.json + agy-events.json from P1's export_original under one cut.
     Each file carries manifest.json (keys, stored witnesses, sources, sizes, SHA-256).
     The host-state observation stays fast even on a supplied required connection.
-    Neon is trim-exempt until its complete native original and restore path exist.
     """
-    if row['backend'] == 'antigravity':
-        raise OriginalChanged('Antigravity originals and native restore are not implemented; live copy kept')
     stored = {r['key']: dict(r) for r in con.execute(
-        f"SELECT key,backend,id,program_core,title,created_at,witness FROM sessions WHERE key IN "
+        f"SELECT key,backend,id,program_core,title,created_at,witness,source_json FROM sessions WHERE key IN "
         f"({','.join('?' for _ in removed)})", tuple(removed))}
     missing = sorted(set(removed) - set(stored))
     if missing:
         raise OriginalChanged('not archived: ' + ', '.join(missing))
-    groups = [[key] for key in removed] if row['backend'] == 'opencode' else [[row['key']] + [
-        key for key in removed if key != row['key']]]
+    groups = ([[key] for key in removed] if row['backend'] in ('opencode', 'antigravity')
+              else [[row['key']] + [key for key in removed if key != row['key']]])
+    adapters = _trim_adapters(sources=sources, host=host)
     written = []
     for keys in groups:
-        main, files, now = stored[keys[0]], [], int(time.time())
+        main, now = stored[keys[0]], int(time.time())
         witnesses = {key: json.loads(stored[key]['witness']) for key in keys}
-        if main['backend'] == 'opencode':
-            try:
-                info = sources.opencode_session(main['id'])  # clocks BEFORE messages, as archived
-                messages = sources.opencode_messages(main['id'])
-            except oc_client.OpenCodeError as error:
-                if error.status == 404:
-                    raise OriginalChanged(main['key'] + ' is gone since it was verified') from None
-                raise
-            if opencode_witness(info, messages) != main['witness']:
-                raise OriginalChanged(main['key'] + ' changed since it was verified')
-            files += [('session.json', 'GET /api/session/' + main['id'], _original_json(info), now),
-                      ('messages.json', 'GET /api/session/' + main['id'] + '/message', _original_json(messages), now)]
-        else:
-            record = host.call('state', execution_id=main['id'], wait=False)
-            transcript = Path(row['transcript_path']) if row.get('transcript_path') else None
-            folders, seen = [], set()
-            if transcript:
-                prefix = 'projects/' + transcript.parent.name + '/'
-                if transcript.exists() or witnesses[main['key']].get('kind') == 'claude-transcript':
-                    if witnesses[main['key']].get('kind') != 'claude-transcript':
-                        raise OriginalChanged(f'{transcript} appeared since {main["key"]} was verified')
-                    data, mtime = _read_unchanged(transcript, witnesses[main['key']])
-                    files.append((prefix + transcript.name, str(transcript), data, mtime))
-                seen.add(main['key'])
-                folders.append((transcript.with_suffix(''), prefix + transcript.stem + '/'))
-            elif witnesses[main['key']].get('kind') != 'claude-transcript':
-                seen.add(main['key'])
-            run = _claude_run_folder(record, state_root, main['id'])
-            folders += [(run, 'run/' + run.name + '/')] if run else []
-            for folder, name in folders:
-                for path in sorted(folder.rglob('*')) if folder.is_dir() else []:
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    key = None
-                    if path.parent == folder / 'subagents' and path.suffix == '.jsonl' and name.startswith('projects/'):
-                        key = main['key'] + '/' + path.stem
-                        if key not in witnesses:  # forget would delete a conversation History lacks
-                            raise OriginalChanged(f'{path} appeared since {main["key"]} was verified')
-                        seen.add(key)
-                    data, mtime = _read_unchanged(path, witnesses.get(key))
-                    files.append((name + path.relative_to(folder).as_posix(), str(path), data, mtime))
-            if set(keys) - seen:
-                raise OriginalChanged('no transcript for ' + ', '.join(sorted(set(keys) - seen)))
-            files.append(('host-record.json', 'host state ' + main['id'], _original_json(record), now))
+        files = adapters[main['backend']].original_members(main, row, keys, witnesses, state_root=state_root)
         manifest = {'format': 'session-history-original', 'format_version': 1, 'key': main['key'],
                     'backend': main['backend'], 'id': main['id'], 'program_core': main['program_core'],
                     'title': main['title'], 'created_at': main['created_at'], 'written_at': now_ms(),
@@ -2838,6 +3455,7 @@ def _waited_on(ident, socket, targets):
 # Session ids a program's own state may name: a Claude id whole or by its first 8 hex, a bare native UUID, an OpenCode
 # id whole or by a prefix of at least 8 characters after ses_.
 _NAMED_CC = re.compile(r'(?<![0-9A-Za-z])cc-([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)(?![0-9a-f])')
+_NAMED_AGY = re.compile(r'(?<![0-9A-Za-z])agy-([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)(?![0-9a-f])')
 _NAMED_UUID = re.compile(r'(?<![0-9A-Za-z-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Za-z])')
 _NAMED_SES = re.compile(r'(?<![0-9A-Za-z_])ses_[0-9A-Za-z]{8,}')
 
@@ -2848,6 +3466,7 @@ def _state_names(texts):
     for text in texts:
         text = html.unescape(text or '')
         names.update('cc-' + m.group(1) for m in _NAMED_CC.finditer(text))
+        names.update('agy-' + m.group(1) for m in _NAMED_AGY.finditer(text))
         names.update('cc-' + m.group(0) for m in _NAMED_UUID.finditer(text))
         names.update(m.group(0) for m in _NAMED_SES.finditer(text))
     return names
@@ -3010,12 +3629,12 @@ def program_trim_state(wanted, workflowy_factory):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The one R1-R7 trim rule holds sealed programs by Keep or their program star, as Dan ruled, and uses the later of their configured seal-age deadline and the fixed seven-day meta.keep_rule_since grace. New programs are not starred at birth. An unreadable or lineage-less star store still holds everything; session stars retain their unsealed and freestanding holds. Fresh verification remains unchanged; Antigravity stays exempt until its adapter and full original land.,
+#   comment=The one R1-R7 trim rule holds sealed programs by Keep or their program star, as Dan ruled, and uses the later of their configured seal-age deadline and the fixed seven-day meta.keep_rule_since grace. New programs are not starred at birth. An unreadable or lineage-less star store still holds everything; session stars retain their unsealed and freestanding holds. Backend decisions route through per-backend trim adapters (Claude, OpenCode, Neon); Neon is judged by R1-R7 behind closed-with-proof (seam 1), host export_original and forget_neon.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
               programs=None, automatic=False, keeps=None, program_states=None, relay_cache=None):
-    """Plan R1..R7 without writes; keep Antigravity live until originals and native restore are proven.
+    """Plan R1..R7 without writes across Claude, OpenCode and Neon through per-backend trim adapters.
 
     A freestanding conversation (no program) is judged here too: ended on its backend, idle at least
     trim_freestanding_days, not starred, and not one freestanding_keeps names (``keeps`` reuses the
@@ -3029,7 +3648,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     that is not sealed. Workflowy is read only for programs with a candidate, and
     ``program_states`` reuses that observation in the executor's recheck.
 
-    Cheap excluded programs use the archive/OC census: their Claude members are
+    Cheap excluded programs use the archive/OC census: their Claude and Neon members are
     labelled archive-only, not claimed to be a live enumeration. recheck_key is
     the executor's projection: R3/R4 still see the whole program, while R7 reads
     only the conversations that this deletion would remove. program_facts holds
@@ -3045,9 +3664,10 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     sealed or of no program, never a sealed program's. Eligibility uses the
     configured seal-age deadline and a fixed seven-day keep_rule_since grace,
     written by the first Keep sweep; an age override changes only the seal age.
-    R4's place after R2/R3 and the other rules is unchanged.
+    Neon rows follow R1..R7 once closed with proof on seam 1 and while the host
+    advertises both export_original and forget_neon.
     """
-    from oc_backend import HostConnection, host_socket, seat_busy
+    from oc_backend import HostConnection, host_socket
     from oc_socket_wait import canonical
     start = time.perf_counter()
     now, settings, sources = now if now is not None else now_ms(), settings or oc_history_settings.load(), sources or Sources()
@@ -3106,6 +3726,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         # A program with no seal-ledger line is not sealed: its conversations are judged one by one (R2).
         unsealed = sorted(core for core in all_cores if core not in ledger)
         records, host_errors, health = {}, {}, {}
+        agy_cards, agy_errors, agy_loose_error, agy_listing = {}, {}, None, None
         status_ok, status = True, {}
         loose_error, listing = None, None
         if loose and (not recheck_key or recheck_key.startswith('claude:')):
@@ -3121,7 +3742,21 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             except Exception as error:
                 loose_error = str(error)
                 failures.append({'source': 'claude', 'core': None, 'reason': str(error)})
-        loose_live = loose and (records or any(r['evidence'] == 'live' and not r.get('program_core') for r in rows.values()))
+        if loose and (not recheck_key or recheck_key.startswith('antigravity:')):
+            try:
+                if recheck_key:
+                    found = sources.antigravity_select('execution_id', recheck_key.removeprefix('antigravity:'))
+                else:
+                    agy_listing = sources.antigravity_list()
+                    found = agy_listing
+                for card in found:
+                    if isinstance(card, dict) and card.get('execution_id') and _core(card.get('program')) is None:
+                        agy_cards[card['execution_id']] = card
+            except Exception as error:
+                agy_loose_error = str(error)
+                failures.append({'source': 'antigravity', 'core': None, 'reason': str(error)})
+        loose_live = loose and (bool(records) or bool(agy_cards)
+                                or any(r['evidence'] == 'live' and not r.get('program_core') for r in rows.values()))
         if unsealed:
             # Every host record of the programs not sealed, tombstones included: the whole listing when it was read.
             try:
@@ -3131,11 +3766,24 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             except Exception as error:
                 host_errors.update(dict.fromkeys(unsealed, str(error)))
                 failures.append({'source': 'claude', 'core': None, 'reason': 'programs not sealed: ' + str(error)})
+            if agy_listing is not None and not recheck_key:
+                for card in agy_listing:
+                    if isinstance(card, dict) and card.get('execution_id') and _core(card.get('program')) in set(unsealed):
+                        agy_cards[card['execution_id']] = card
+            else:
+                for core in unsealed:
+                    try:
+                        for card in sources.antigravity_select('program', f'[ap:{core}]'):
+                            if isinstance(card, dict) and card.get('execution_id') and _core(card.get('program')) == core:
+                                agy_cards[card['execution_id']] = card
+                    except Exception as error:
+                        agy_errors[core] = str(error)
+                        failures.append({'source': 'antigravity', 'core': core, 'reason': str(error)})
         unsealed_opencode = any(r['evidence'] == 'live' and r['backend'] == 'opencode' and r.get('program_core') in unsealed
                                 for r in rows.values())
         if viable or loose_live or unsealed_opencode:
             status_ok, status = sources.opencode_status() if oc_error is None else (False, {})
-        if viable or loose_live:
+        if viable:
             for core in viable:
                 try:
                     for record in sources.host_list(programs=[core]):
@@ -3144,6 +3792,14 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 except Exception as error:
                     host_errors[core] = str(error)
                     failures.append({'source': 'claude', 'core': core, 'reason': str(error)})
+                try:
+                    for card in sources.antigravity_select('program', f'[ap:{core}]'):
+                        if isinstance(card, dict) and card.get('execution_id') and _core(card.get('program')) == core:
+                            agy_cards[card['execution_id']] = card
+                except Exception as error:
+                    agy_errors[core] = str(error)
+                    failures.append({'source': 'antigravity', 'core': core, 'reason': str(error)})
+        if viable or loose_live or bool(agy_cards):
             try:
                 host = host or HostConnection(host_socket())
                 health = host.call('health', wait=False)
@@ -3168,6 +3824,18 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                         'id': child_key.removeprefix('claude:'), 'backend': 'claude', 'unit_key': unit,
                         'program_core': core, 'parent_key': key, 'kind': 'subagent', 'role': 'subagent',
                         'title': child.stem, 'evidence': 'live', 'delete_with': key, 'transcript_path': str(child)}
+        for eid, card in agy_cards.items():
+            core, key = _core(card.get('program')), 'antigravity:' + eid
+            unit = 'program:' + core if core else archived.get(key, {}).get('unit_key') or 'session:' + key
+            forgotten_state = _neon_forgotten(card)
+            rows[key] = {**archived.get(key, {}), 'key': key, 'id': eid, 'backend': 'antigravity',
+                         'unit_key': unit, 'program_core': core, 'parent_key': None,
+                         'kind': 'session', 'role': card.get('role'),
+                         'title': (card.get('labels') or {}).get('title') or archived.get(key, {}).get('title') or eid,
+                         'evidence': 'live', 'already_archived': forgotten_state is not None,
+                         'forget_pending': forgotten_state == 'pending'}
+        adapters = _trim_adapters(sources=sources, host=host, records=records, by_id=by_id, status=status,
+                                  agy_cards=agy_cards, health=health, archived=archived)
         live = {key: r for key, r in rows.items() if r['evidence'] == 'live'}
         selected = set(_trim_descendants(live, recheck_key)) if recheck_key else set(rows)
         groups = []
@@ -3197,23 +3865,32 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             return key
 
         def activity(row):
-            """A conversation's last activity in ms: the host record's newest moment, or OpenCode's updated time."""
-            if row['backend'] == 'claude':
-                recency = list_recency(records[row['id']]) if row['id'] in records else None
-                return recency * 1000 if recency is not None else None
-            updated = ((by_id.get(row['id']) or {}).get('time') or {}).get('updated')
-            return updated if type(updated) in (int, float) else None
+            """A conversation's last activity in ms, delegated to its per-backend trim adapter."""
+            return adapters[row['backend']].activity(row)
 
         def socket_of(row):
-            if row['backend'] == 'claude':
-                return (records.get(row['id']) or {}).get('socket') or None
-            meta = (by_id.get(row['id']) or {}).get('metadata')
-            return (meta.get('socket') or None) if isinstance(meta, dict) else None
+            return adapters[row['backend']].socket(row)
+
+        def verify_and_admit(row):
+            ok_cap, cap_rule, cap_reason, cap_by = adapters[row['backend']].can_trim(row)
+            if not ok_cap:
+                exclude(row, cap_rule, cap_reason, cap_by)
+                return
+            ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
+            row['verification'] = reason
+            if ok:
+                row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
+            else:
+                exclude(row, 'R7', reason)
 
         # A session some other session was forked from (a pre-pass, a seat or a seat base) can be forked again.
         fork_bases = set()
         for record in listing if listing is not None else records.values():
             labels = record.get('labels') if isinstance(record, dict) and isinstance(record.get('labels'), dict) else {}
+            if labels.get('seat_base'):
+                fork_bases.add(labels['seat_base'])
+        for card in agy_listing if agy_listing is not None else agy_cards.values():
+            labels = card.get('labels') if isinstance(card, dict) and isinstance(card.get('labels'), dict) else {}
             if labels.get('seat_base'):
                 fork_bases.add(labels['seat_base'])
         for info in by_id.values():
@@ -3237,6 +3914,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             problem = None
             if core in host_errors:
                 problem = ('R3', 'Claude live membership is unavailable: ' + host_errors[core], 'claude:program:' + core)
+            elif core in agy_errors:
+                problem = ('R3', 'Neon live membership is unavailable: ' + agy_errors[core], 'antigravity:program:' + core)
             elif oc_error or (opencode and not status_ok):
                 problem = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
             elif relay_error:
@@ -3251,40 +3930,36 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 return
             points = [list_recency(record) * 1000 for record in records.values()
                       if list_program(record) == core and list_recency(record) is not None]
-            points += [activity(r) for r in members if r['backend'] == 'opencode' and r['evidence'] == 'live']
+            points += [activity(r) for r in members if r['backend'] != 'claude' and r['evidence'] == 'live']
             newest, woke = program_newest(points, member_days, now)
             group.update(newest_activity=newest, woke=woke)
             cutoff = newest - member_days * 86400000 if newest is not None else None
             conductors = [r for r in mains if r['evidence'] == 'live' and str(r.get('role') or '').lower() == 'conductor']
 
             def number(row):
-                fields = ((records.get(row['id']) or {}).get('labels') or {}) if row['backend'] == 'claude' else (
-                    (by_id.get(row['id']) or {}).get('metadata') or {})
+                fields = adapters[row['backend']].labels(row)
                 value = fields.get('registry_n') if isinstance(fields, dict) else None
                 return value if type(value) is int else -1
             newest_conductors = ({max(conductors, key=lambda r: (number(r), activity(r) or 0))['id'],
                                   max(conductors, key=lambda r: activity(r) or 0)['id']} if conductors else set())
             for row in mains:
                 root = rows[tree_root(row['key'])]
-                claude, ident = root['backend'] == 'claude', root['id']
-                record = records.get(ident) if claude else None
-                info = None if claude else by_id.get(ident)
-                meta = (info or {}).get('metadata') if isinstance((info or {}).get('metadata'), dict) else {}
-                labels = (record or {}).get('labels') if isinstance((record or {}).get('labels'), dict) else {}
+                adapter, ident = adapters[root['backend']], root['id']
+                fields = adapter.labels(root)
                 hold = None
                 if row['evidence'] != 'live' or row.get('already_archived') or root['evidence'] != 'live':
                     hold = ('R7', 'source-gone', None)
-                elif claude and (seat_busy(record) or not owner_proved_gone(record)):
-                    hold = ('R3', 'live or waiting work' if seat_busy(record) else 'not ended on the host', root['key'])
-                elif not claude and any(status.get(r['id'], 'idle') != 'idle' for r in (root, row)):
+                elif adapter.live(root) or (root['backend'] == 'opencode' and adapter.live(row)):
                     hold = ('R3', 'live or waiting work', root['key'])
+                elif not adapter.ended(root):
+                    hold = ('R3', 'not ended on the host', root['key'])
                 elif current := kept(ident):
                     hold = ('R5' if is_manager(root) else 'R3' if current[0] == 'R3' else 'R2', current[1], None)
                 elif _waited_on(ident, socket_of(root), keeps['targets']):
                     hold = ('R3', 'watched by a live wait', None)
-                elif meta.get('kind') == 'warm':
+                elif fields.get('kind') == 'warm':
                     hold = ('R2', 'a parked seat base', None)
-                elif labels.get('pre_pass') or meta.get('pre_pass') or ident in fork_bases:
+                elif fields.get('pre_pass') or ident in fork_bases:
                     hold = ('R2', 'a pre-pass or fork base the program can fork again', None)
                 elif ident in newest_conductors:
                     hold = ('R2', "the program's newest Conductor", None)
@@ -3328,13 +4003,18 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 problem = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
             elif core in host_errors:
                 problem = ('R3', 'Claude live membership is unavailable: ' + host_errors[core], 'claude:program:' + core)
+            elif core in agy_errors:
+                problem = ('R3', 'Neon live membership is unavailable: ' + agy_errors[core], 'antigravity:program:' + core)
             else:
                 for row in members:
-                    record = records.get(row['id']) if row['backend'] == 'claude' and row['kind'] != 'subagent' else None
-                    if row['evidence'] == 'live' and (row['backend'] == 'opencode' and status.get(row['id'], 'idle') != 'idle'
-                            or record is not None and (seat_busy(record) or not owner_proved_gone(record))):
-                        problem = ('R3', 'program has live or waiting work' if record is None or seat_busy(record)
-                                   else 'not ended on the host', row['key'])
+                    if row['evidence'] != 'live' or row.get('delete_with') or row.get('already_archived'):
+                        continue
+                    adapter = adapters[row['backend']]
+                    if adapter.live(row):
+                        problem = ('R3', 'program has live or waiting work', row['key'])
+                        break
+                    if not adapter.ended(row):
+                        problem = ('R3', 'not ended on the host', row['key'])
                         break
             if problem is None:
                 if standing['state'] != 'ok':
@@ -3362,12 +4042,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 elif automatic and row.get('restored_at') is not None:
                     exclude(row, 'R7', 'restored by hand; automatic trimming keeps it live')
                 elif row['key'] in selected:
-                    ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
-                    row['verification'] = reason
-                    if ok:
-                        row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
-                    else:
-                        exclude(row, 'R7', reason)
+                    verify_and_admit(row)
             if recheck_key:
                 group['sessions'] = [r for r in members if r['key'] in selected]
         # R2 pass 2, programs not sealed: only a program with a candidate is read (its state, then candidates' sockets).
@@ -3399,12 +4074,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 elif socket and seen[socket]:
                     exclude(row, 'R2', 'its socket is ' + seen[socket], socket)
                 elif row['key'] in selected:
-                    ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
-                    row['verification'] = reason
-                    if ok:
-                        row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
-                    else:
-                        exclude(row, 'R7', reason)
+                    verify_and_admit(row)
         for group in groups:
             # A Claude subagent goes only with its main conversation: verified when the main goes, else kept with it.
             for row in group['sessions'] if group.get('unsealed') else ():
@@ -3416,27 +4086,21 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 elif row['evidence'] != 'live':
                     exclude(row, 'R7', 'source-gone')
                 elif row['key'] in selected:
-                    ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
-                    row['verification'] = reason
-                    if ok:
-                        row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
-                    else:
-                        exclude(row, 'R7', reason)
+                    verify_and_admit(row)
         freestanding = [r for r in rows.values() if not r.get('program_core') and r['key'] in selected] if loose else []
 
         for row in freestanding:
-            # A tree (a Claude conversation with its subagents, an OpenCode root with its children) is judged by its
-            # root conversation; each OpenCode child is also checked for its own live work.
+            # A tree (a Claude conversation with its subagents, an OpenCode root with its children, or a Neon execution)
+            # is judged by its root conversation through its per-backend adapter.
             root = rows[tree_root(row['key'])]
-            claude = root['backend'] == 'claude'
-            ident = root['id']
-            record = records.get(ident) if claude else None
-            info = None if claude else by_id.get(ident)
-            meta = (info or {}).get('metadata') if isinstance((info or {}).get('metadata'), dict) else {}
+            adapter, ident = adapters[root['backend']], root['id']
+            fields = adapter.labels(root)
             hold = None
-            if claude and loose_error:
+            if root['backend'] == 'claude' and loose_error:
                 hold = ('R3', 'Claude live membership is unavailable: ' + loose_error, 'claude:*')
-            elif not claude and (oc_error or not status_ok):
+            elif root['backend'] == 'antigravity' and agy_loose_error:
+                hold = ('R3', 'Neon live membership is unavailable: ' + agy_loose_error, 'antigravity:*')
+            elif root['backend'] == 'opencode' and (oc_error or not status_ok):
                 hold = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
             elif row['evidence'] != 'live' or row.get('already_archived') or root['evidence'] != 'live':
                 hold = ('R7', 'source-gone', None)
@@ -3445,22 +4109,21 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 hold = ('R1', f'its program is unclear ({unclear})', None)
             elif current := kept(ident):
                 hold = ('R5' if is_manager(root) else current[0], current[1], None)
-            elif _waited_on(ident, (record or {}).get('socket') or meta.get('socket'), keeps['targets']):
+            elif _waited_on(ident, socket_of(root), keeps['targets']):
                 hold = ('R3', 'watched by a live wait', None)
-            elif meta.get('kind') == 'warm':
+            elif fields.get('kind') == 'warm':
                 hold = ('R1', 'a parked seat base', None)
-            elif claude and (seat_busy(record) or not owner_proved_gone(record)):
-                hold = ('R3', 'live or waiting work' if seat_busy(record) else 'not ended on the host', root['key'])
-            elif not claude and any(status.get(r['id'], 'idle') != 'idle' for r in (root, row)):
+            elif adapter.live(root) or (root['backend'] == 'opencode' and adapter.live(row)):
                 hold = ('R3', 'live or waiting work', root['key'])
+            elif not adapter.ended(root):
+                hold = ('R3', 'not ended on the host', root['key'])
             elif standing['state'] != 'ok':
                 hold = ('R4', f"★ store {standing['state']}: {standing['path']}"
                         + (f" ({standing['detail']})" if standing['detail'] else ''), 'star-store')
             elif 'session:' + root['key'] in pinned:
                 hold = ('R4', 'conversation is starred', 'session:' + root['key'])
             else:
-                recency = list_recency(record) if claude else None
-                last = (recency * 1000 if recency is not None else None) if claude else ((info or {}).get('time') or {}).get('updated')
+                last = activity(root)
                 if type(last) not in (int, float):
                     hold = ('R1', 'no activity time', None)
                 elif last > now - free_days * 86400000:
@@ -3470,15 +4133,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             if hold:
                 exclude(row, *hold)
                 continue
-            ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
-            row['verification'] = reason
-            if ok:
-                row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
-            else:
-                exclude(row, 'R7', reason)
-        for row in rows.values():
-            if row['backend'] == 'antigravity':
-                exclude(row, 'R7', 'Antigravity full originals and native restore are not implemented; live copy kept')
+            verify_and_admit(row)
         for row in live.values():
             if row['key'] not in selected or not row.get('eligible'):
                 continue
@@ -3497,21 +4152,19 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             try:  # the forget verb and the run-folder root, asked only once something not sealed can go
                 host = host or HostConnection(host_socket())
                 health = host.call('health', wait=False)
+                for adapter in adapters.values():
+                    adapter.health = health
             except Exception as error:
                 failures.append({'source': 'host-health', 'reason': str(error)})
         offered = [r for group in groups for r in group['sessions']] + freestanding
-        totals = dict.fromkeys(('opencode', 'claude_transcripts', 'claude_subagents', 'claude_runs'), 0)
+        totals = dict.fromkeys(('opencode', 'claude_transcripts', 'claude_subagents', 'claude_runs',
+                                'antigravity_runs', 'antigravity_native'), 0)
         for row in offered:
             if not row.get('eligible'):
                 continue
             sizes = dict.fromkeys(totals, 0)
             try:
-                if row['backend'] == 'opencode':
-                    sizes['opencode'] = archived[row['key']]['raw_bytes']
-                elif row['kind'] != 'subagent':
-                    sizes['claude_transcripts'] = _trim_file_bytes(row.get('transcript_path'))
-                    sizes['claude_subagents'] = _trim_file_bytes(Path(row['transcript_path']).with_suffix('')) if row.get('transcript_path') else 0
-                    sizes['claude_runs'] = _trim_file_bytes(_claude_run_folder(records[row['id']], health.get('state_root'), row['id']))
+                sizes.update(adapters[row['backend']].bytes(row))
             except OSError as error:
                 row['bytes_error'] = str(error)  # an estimate failure never prevents a plan
             row['bytes'] = sizes
@@ -3520,9 +4173,15 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         eligible = [r for r in offered if r.get('eligible')]
         reasons = Counter(r['rule'] for r in offered if not r.get('eligible'))
         implemented = health.get('implemented') or []
+        agy_ops = health.get('antigravity_operations') or []
         forget = 'forget' in implemented
+        forget_neon = 'forget_neon' in implemented
         hold_advertised = 'hold' in implemented
-        originals = sum(not r.get('delete_with') and (r['backend'] == 'opencode' or forget) for r in eligible)
+        host_caps = {'forget': forget, 'forget_neon': forget_neon, 'hold': hold_advertised,
+                     'export_original': 'export_original' in agy_ops,
+                     'antigravity_operations': list(agy_ops),
+                     'state_root': health.get('state_root')}
+        originals = sum(not r.get('delete_with') and adapters[r['backend']].can_forget(host_caps) for r in eligible)
         return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
                 'keep_rule_since': keep_since or None,
                 'trim_freestanding_days': free_days, 'trim_program_idle_days': member_days, 'keeps': keeps,
@@ -3539,7 +4198,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                                                     if 'session:' + rows[tree_root(r['key'])]['key'] in pinned}),
                                'unverified_sessions': sum(r.get('verification') != 'ok' for r in eligible)},
                     'excluded_by_rule': dict(reasons)},
-                'host': {'forget': forget, 'hold': hold_advertised, 'state_root': health.get('state_root')},
+                'host': host_caps,
                 'originals': {'dir': settings.originals_dir, 'files': originals},
                 'program_facts': facts, 'source_failures': failures, 'metrics': json.loads(compact(vars(sources.metrics))),
                 'duration_seconds': time.perf_counter() - start,
@@ -3563,6 +4222,7 @@ def print_trim_plan(plan, *, dry_run=True):
         print(f"★ store {plan['stars']['state']}: {plan['stars']['path']}")
     print(f"OpenCode: {summary['backends'].get('opencode', 0)} conversations; estimated {sizes['opencode']:,} bytes of message JSON (archive raw_bytes, not measured database pages).")
     print(f"Claude: {summary['backends'].get('claude', 0)} conversations; {sizes['claude_transcripts']:,} transcript bytes + {sizes['claude_subagents']:,} subagent-folder bytes + {sizes['claude_runs']:,} run-folder bytes. Host database space is not measured.")
+    print(f"Neon: {summary['backends'].get('antigravity', 0)} conversations; {sizes.get('antigravity_runs', 0):,} run-folder bytes + {sizes.get('antigravity_native', 0):,} native-conversation bytes. Host database space is not measured.")
     print('Database files do not shrink: deleted pages are reused; no VACUUM.')
     originals = plan['originals']
     print(f"Full originals: {originals['files']} compressed files would be written to {originals['dir']}/YYYY-MM/ and read back before their conversations are deleted; a conversation whose original cannot be written stays live.")
@@ -3718,7 +4378,7 @@ class OriginalUnusable(ValueError):
 #   id=opc-history@read_original,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Read a format-1 full original in r:gz only: unique regular members, exact manifest sizes/hashes and backend paths, then the fields/transcripts/prompt needed for native restore; the run folder's prompt.md is required only when the original holds its run folder (one lost before the trim is archived without it: run_folder false). Damaged and missing stay distinct HALT reasons.,
+#   comment=Read a format-1 full original in r:gz only: unique regular members, exact manifest sizes/hashes and backend paths for OpenCode, Claude and Neon, then the fields/transcripts/prompt/rows needed for native restore; Claude's prompt.md is required only when the original holds its run folder. Damaged and missing stay distinct HALT reasons.,
 # ]
 def read_original(path):
     """Return manifest, member bytes/mtimes and parsed native data; never extract or write."""
@@ -3746,11 +4406,13 @@ def read_original(path):
                 type(manifest.get('format_version')) is not int or manifest['format_version'] != 1):
             damaged('not a format-1 session-history-original')
         key, backend, ident = (manifest.get(k) for k in ('key', 'backend', 'id'))
-        if backend not in ('opencode', 'claude') or not isinstance(ident, str) or (
+        if backend not in ('opencode', 'claude', 'antigravity') or not isinstance(ident, str) or (
                 '/' in ident or ident in ('', '.', '..') or key != backend + ':' + ident or
                 path.name != key.replace(':', '-') + '.tar.gz'):
             damaged('key, backend, id and filename disagree')
-        if backend == 'opencode' and not ident.startswith('ses_') or backend == 'claude' and not ident.startswith('cc-'):
+        if (backend == 'opencode' and not ident.startswith('ses_')
+                or backend == 'claude' and not ident.startswith('cc-')
+                or backend == 'antigravity' and not ident.startswith('agy-')):
             damaged('id does not belong to its backend')
         files = manifest.get('files')
         if not isinstance(files, list) or not all(isinstance(f, dict) and isinstance(f.get('name'), str) for f in files):
@@ -3762,6 +4424,8 @@ def read_original(path):
             data = members[f['name']]
             if len(data) != f.get('bytes') or hashlib.sha256(data).hexdigest() != f.get('sha256'):
                 damaged('size or SHA-256 mismatch: ' + f['name'])
+        if backend == 'antigravity':
+            return _neon_read_original(manifest, members, mtimes, names, damaged, missing)
         if backend == 'opencode':
             if set(names) != {'session.json', 'messages.json'}:
                 damaged('OpenCode needs exactly session.json and messages.json')
@@ -3827,11 +4491,15 @@ def _restore_key(key):
         key = 'opencode:' + key
     elif key.startswith('cc-'):
         key = 'claude:' + key
+    elif key.startswith('agy-'):
+        key = 'antigravity:' + key
     if key.startswith('claude:cc-'):
         return key.split('/')[0]
     if key.startswith('opencode:ses_') and '/' not in key:
         return key
-    raise ValueError('KEY must be opencode:ses_… or claude:cc-… (native ids also work)')
+    if key.startswith('antigravity:agy-') and '/' not in key:
+        return key
+    raise ValueError('KEY must be opencode:ses_…, claude:cc-… or antigravity:agy-… (native ids also work)')
 
 
 def _restore_rows(con, key, sources):
@@ -3839,7 +4507,7 @@ def _restore_rows(con, key, sources):
     rows = {r['key']: dict(r) for r in con.execute('SELECT * FROM sessions')}
     if key not in rows:
         raise ValueError('History has no row for ' + key)
-    if rows[key]['backend'] == 'claude':
+    if rows[key]['backend'] in ('claude', 'antigravity'):
         return [rows[key]]
     ancestors, current = [], rows[key].get('parent_key')
     while current:
@@ -4071,7 +4739,7 @@ def _restore_claude(original, sources, host, item):
 #   id=opc-history@restore,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Restore by permanent History key through shared original_path and a verified read-only original; native control semantics stay unchanged, host reads/reinstate wait out restarts, and verified keys alone reconcile trim marks and heal exports. Completed no-ops report already-restored; no replacement or rollback.,
+#   comment=Restore OpenCode, Claude or Neon by permanent History key through per-backend trim adapters, shared original_path and a verified read-only original; Neon puts run and native files back without replacement and calls paged reinstate (N1.3). Native control semantics stay unchanged, host reads/reinstate wait out restarts, and verified keys alone reconcile trim marks and heal exports. Completed no-ops report already-restored; no replacement or rollback.,
 # ]
 def restore(con, settings, key, *, sources=None, host=None):
     """Parent-first native restore; reconcile or healing its image is restored, a completed re-run is not.
@@ -4079,6 +4747,7 @@ def restore(con, settings, key, *, sources=None, host=None):
     Publication recovery changes only the outcome label, never the writer rule or native data.
     """
     sources = sources or Sources()
+    adapters = _trim_adapters(sources=sources, host=host)
     result = {'key': key, 'conversations': [], 'history_cleared': [], 'exports': {'exported': [], 'failures': []}}
     try:
         key = result['key'] = _restore_key(key)
@@ -4095,10 +4764,7 @@ def restore(con, settings, key, *, sources=None, host=None):
         result['conversations'].append(item)
         try:
             original = read_original(path)
-            if row['backend'] == 'opencode':
-                verified_keys.extend(_restore_opencode(original, sources, item))
-            else:
-                verified_keys.extend(_restore_claude(original, sources, host, item))
+            verified_keys.extend(adapters[row['backend']].restore(original, sources, host, item))
         except Exception as error:
             item['detail'] = str(error) + '; any completed native writes remain; run the same command again'
             if isinstance(error, OriginalUnusable):
@@ -4161,16 +4827,17 @@ def _moved_since_verified(con, sources, rows, removed):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions: serialize maintenance, not captures. Lock each removal closure through fresh verification originals deletion and stamping; reread OpenCode time.updated just before its unconditional DELETE, keeping changed sources and enlarged closures. Pass History's typed decider('history', 'trim:<plan id>') to Host.forget when the host advertises hold. Pack a program's bookkeeping after all its conversations are observed trimmed. Preserve hand-restore protection children-first actions observed completion and snapshot exports; explicit forget waits and tombstone observations stay fast.,
+#   comment=The ONE trim executor for prune/sweep/sessions across Claude, OpenCode and Neon: serialize maintenance, not captures. Lock each removal closure through fresh verification, originals, deletion/forget (Claude and Neon route to Host.forget passing History's typed decider('history', 'trim:<plan id>') when hold is advertised; Neon observes tombstone card forgotten without pending) and stamping; reread OpenCode time.updated just before DELETE. Pack a program's bookkeeping after all its conversations are observed trimmed.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
     """Execute the one plan and pack fully trimmed programs, or write only its dry run. No confirmation or cap.
 
-    Claude completion is observed once through state after forget; an unfinished
-    background job stays pending and the next run observes its tombstone again.
-    Accepting a job is never recorded as a completed deletion (L-04). Explicit forget
-    waits before connect; observations do not inherit that required wait.
+    Claude and Neon completion are observed once after forget (Claude: state shows archived without
+    forget_pending; Neon: card shows forgotten without pending); an unfinished background job stays
+    pending and the next run observes its tombstone again. Accepting a job is never recorded as a
+    completed deletion (L-04). Explicit forget waits before connect; observations do not inherit that
+    required wait.
     The same Library star store is passed to every per-action recheck, which
     reads fresh standing and skips if the star list broke after planning.
     automatic is set only by sweep; explicit commands may trim restored rows.
@@ -4214,7 +4881,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
         path = write_trim_plan(plan, settings)
         result = {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
                   'waiting': [], 'failures': [], 'originals': [],
-                  'pruned_at_policy': 'OpenCode: DELETE returned; Claude: state by id shows archived and no forget_pending (this run or the next)',
+                  'pruned_at_policy': 'OpenCode: DELETE returned; Claude: state by id shows archived and no forget_pending; Neon: card by id shows forgotten without pending (this run or the next)',
                   'exports': {'exported': [], 'failures': []}}
         if print_report:
             print_trim_plan(plan, dry_run=dry_run)
@@ -4222,6 +4889,12 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
         if dry_run:
             return result
         rows, blocked = _trim_rows(plan), {}
+        adapters = _trim_adapters(sources=sources, host=host, health={
+            'implemented': (['forget'] if plan['host'].get('forget') else [])
+                           + (['forget_neon'] if plan['host'].get('forget_neon') else []),
+            'antigravity_operations': plan['host'].get('antigravity_operations') or [],
+            'state_root': plan['host'].get('state_root'),
+        })
 
         def skip(key, reason, failing=None):
             failing = failing or key
@@ -4233,8 +4906,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                 current = rows.get(current, {}).get('parent_key')
 
         def observe(row, removed):
-            record = host.call('state', execution_id=row['id'], wait=False)
-            if not record.get('archived') or record.get('forget_pending'):
+            if not adapters[row['backend']].observe(row):
                 return False
             result['deleted'].extend(_mark_pruned(con, removed))
             return True
@@ -4242,9 +4914,9 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
         # A previous run may have returned while forget was still working.
         # Only a completed tombstone, freshly observed by exact id, closes it.
         for row in rows.values():
-            if row['backend'] == 'claude' and row['kind'] != 'subagent' and row.get('already_archived') and row.get('pruned_at') is None:
+            if row['backend'] in ('claude', 'antigravity') and not row.get('delete_with') and row.get('already_archived') and row.get('pruned_at') is None:
                 try:
-                    removed = _trim_descendants({key: dict(r) for key, r in rows.items() if r['backend'] == 'claude'}, row['key'])
+                    removed = _trim_descendants({key: dict(r) for key, r in rows.items() if r['backend'] == row['backend']}, row['key'])
                     with history_session_locks(settings, removed, 'prune', wait_seconds=HISTORY_LOCK_WAIT_SECONDS):
                         if not observe(row, removed):
                             result['pending'].append({'key': row['key'], 'reason': 'forget is still pending'})
@@ -4263,8 +4935,9 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
             if key in blocked:
                 skip(key, **{'reason': blocked[key]['reason'], 'failing': blocked[key]['blocked_by']})
                 continue
-            if row['backend'] == 'claude' and not plan['host']['forget']:
-                result['waiting'].extend({'key': member, 'reason': "waiting for the host's `forget` verb"}
+            if not adapters[row['backend']].can_forget(plan['host']):
+                verb = 'forget_neon' if row['backend'] == 'antigravity' else 'forget'
+                result['waiting'].extend({'key': member, 'reason': f"waiting for the host's `{verb}` verb"}
                     for member in _trim_descendants(rows, key) if member in plan['eligible'])
                 continue
             try:
@@ -4329,8 +5002,12 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                             from claude_headless.errors import UNKNOWN_METHOD, error_code
                             if error_code(error) != UNKNOWN_METHOD or getattr(error, 'lost', False):
                                 raise
-                            plan['host']['forget'] = False
-                            result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget` verb"})
+                            if row['backend'] == 'antigravity':
+                                plan['host']['forget_neon'] = False
+                                result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget_neon` verb"})
+                            else:
+                                plan['host']['forget'] = False
+                                result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget` verb"})
                             continue
                         refusal = next((r for r in answer.get('skipped', []) if r['id'] == row['id']), None)
                         if refusal:

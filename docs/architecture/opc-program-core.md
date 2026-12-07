@@ -178,17 +178,28 @@ queue rows and key index commit together: a stop between the Meta commit and the
 intake replays the rows on the next pass, without a second admission. OpenCode's
 intake follows A before any host call; host cards follow B. Only items whose card
 disposition is null are open. Queue dispositions never change a host's item:
-`clear_item` records the cause ending and removes the key when the producer ends it.
+`clear_item` records the cause ending and removes the key when a current producer
+card proves it ended. Stale, pending or absent item evidence leaves the indexed
+cause, original age and disposition unchanged; an unknown-work lifecycle can still
+carry current item and hold evidence.
 The intake also raises Program Core's `socket_unresolved`, OpenCode's bounded
 `work_unknown` and `never_started`, and the hold step's `hold_orphaned`.
 
 `engine.seats.watch` owns the queue's dispositions and their terms. A `stay` ends at
-its expiry or when its hold no longer stands; `dan`, `owner`, `steer` and `todo` last
+its expiry or when current hold evidence proves its hold no longer stands; a
+missing publication cannot release it early or extend its explicit expiry.
+`dan`, `owner`, `steer` and `todo` last
 seven days, except the reasons P3 §4.6 gives no term. A still-indexed cause then
 reopens with a fresh nudge and 24-hour age, keeping its earlier disposition as
 history. The existing watch role has one more `nudge` duty, not a new seat or duty
 kind. Its holder alone disposes items through `oc.sh standing item watch`; host
 refusals leave the item new.
+
+The Switchboard's `owned_watch_counts` is the one count owner. It resolves an
+indexed program's current Conductor through Meta; an unindexed or unreadable
+program uses only its own indexed Conductor fallback, never a recursive cold
+program read. Released cold row conversions retain their enclosing store and
+reader rather than opening the default live store for each idle Claude row.
 
 A row's default is not fixed at intake (P3 rev 2.5, L4): after tx B, Meta hands
 `watch.judge` its facts for each new row (the session's class; its program's state as

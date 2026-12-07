@@ -436,7 +436,7 @@ def private_dir(path):
     return path
 
 
-AGY_KINDS = ('execution', 'receipt', 'control', 'hook', 'call', 'result', 'batch', 'source', 'native')
+AGY_KINDS = ('execution', 'receipt', 'control', 'hook', 'hook_sha', 'call', 'result', 'batch', 'source', 'native')
 
 
 def agy_execution_facts(record):

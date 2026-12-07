@@ -256,6 +256,86 @@ def test_seat_map_and_no_map_are_exclusive(seat_cli):
     assert seat_cli.starts == []
 
 
+PACK = "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/fixture/worker-standing-pack.md"
+
+
+@pytest.fixture
+def job_note(monkeypatch):
+    """The socket's note as a fresh seat's map default reads it (once, reused by inference); every read is counted."""
+    state = SimpleNamespace(text=None, reads=[])
+
+    def read(socket):
+        state.reads.append(socket)
+        return state.text
+    monkeypatch.setattr(oc_seat, "socket_job_text", read, raising=False)
+    return state
+
+
+def test_standing_pack_prompt_starts_with_no_map_and_says_so(seat_cli, job_note, monkeypatch, capsys):
+    monkeypatch.setattr(oc_seat, "program_quick_maps", lambda p: seat_cli.defaults.append(p) or [A, B])
+    job_note.text = f"## Task\nRead the standing pack `{PACK}` instead of the Project Map.\n"
+    assert seat_cli.cli("--program", "[ap:PROG]") == 0
+    assert seat_cli.starts[-1]["map_handles"] == []
+    assert "map_levels" not in seat_cli.starts[-1]
+    assert seat_cli.defaults == seat_cli.inferred == seat_cli.resolved == []
+    assert job_note.reads == ["[ap:JOB]"]
+    assert ("🗺️ no Project Map added (the job names a standing pack); --map or --map-levels to add one"
+            in capsys.readouterr().out.splitlines())
+
+
+@pytest.mark.parametrize("flags,levels", [(("--map", "fixture-a"), None), (("--map-levels", "1"), 1),
+                                          (("--map", "fixture-a", "--map-levels", "3"), 3)])
+def test_an_explicit_map_flag_wins_over_the_standing_pack(seat_cli, job_note, monkeypatch, flags, levels):
+    monkeypatch.setattr(oc_seat, "program_quick_maps", lambda p: [A, B] if p == "[ap:PROG]" else [])
+    job_note.text = f"Read `{PACK}`."
+    assert seat_cli.cli("--program", "[ap:PROG]", *flags) == 0
+    assert seat_cli.starts[-1]["map_handles"] == [A, B]
+    assert seat_cli.starts[-1].get("map_levels") == levels
+    assert job_note.reads == []                       # an explicit flag decides: no socket read for the default
+
+
+def test_map_levels_with_no_map_is_refused_before_any_start(seat_cli, job_note):
+    with pytest.raises(SystemExit) as exc:
+        seat_cli.cli("--no-map", "--map-levels", "1")
+    assert "--map-levels" in str(exc.value.code) and "--no-map" in str(exc.value.code)
+    assert seat_cli.starts == [] and job_note.reads == []
+
+
+@pytest.mark.parametrize("level", ["0", "5", "x"])
+def test_map_levels_are_one_to_four(seat_cli, level):
+    with pytest.raises(SystemExit) as exc:
+        seat_cli.cli("--map-levels", level)
+    assert exc.value.code == 2
+    assert seat_cli.starts == []
+
+
+def test_default_without_a_standing_pack_is_unchanged_and_reads_the_job_once(seat_cli, job_note, monkeypatch):
+    job_note.text = "Change `/mnt/z/fixture/repo/src/module.py`; a standing-pack is talked about, no pack file named."
+    assert seat_cli.cli() == 0
+    assert seat_cli.starts[-1]["map_handles"] == [A]
+    assert "map_levels" not in seat_cli.starts[-1]
+    assert seat_cli.inferred == [((job_note.text,), {"socket": "[ap:JOB]"})]   # inference reuses the one read
+    monkeypatch.setattr(oc_seat, "program_quick_maps", lambda p: [A, B] if p == "[ap:PROG]" else [])
+    assert seat_cli.cli("--program", "[ap:PROG]") == 0
+    assert seat_cli.starts[-1]["map_handles"] == [A, B]
+    assert job_note.reads == ["[ap:JOB]", "[ap:JOB]"]
+
+
+def test_an_unreadable_job_keeps_the_old_default(seat_cli, job_note):
+    assert seat_cli.cli() == 0                         # job_note.text None: the read failed
+    assert seat_cli.starts[-1]["map_handles"] == [A]
+    assert seat_cli.inferred == [((), {"socket": "[ap:JOB]"})]
+
+
+def test_fork_routes_refuse_map_levels(seat_cli, job_note):
+    with pytest.raises(SystemExit) as exc:
+        seat_cli.cli("--fork-from", "ses_manager", "--map-levels", "1")
+    assert "--map-levels" in str(exc.value.code) and seat_cli.starts == []
+    with pytest.raises(SystemExit) as exc:
+        oc_seat.cmd_quick(SimpleNamespace(fork_self=True, title="x", socket=None, map_levels=1))
+    assert "--map-levels" in str(exc.value.code) and seat_cli.starts == []
+
+
 @pytest.mark.parametrize("route", ["fresh", "fork", "scouted"])
 @pytest.mark.parametrize("omit", [False, True])
 def test_quick_program_infers_before_writes_records_maps_and_passes_fresh_route(repos, tmp_path, monkeypatch,
