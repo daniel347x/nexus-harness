@@ -191,6 +191,16 @@ cards an older writer left unpublished are backfilled. The card's context report
 decodes every retained native record of that one execution, in the publisher's
 thread, not on the loop.
 
+The owner-side observer (part 1 §5.6, [ap:4T4TPY]) writes through the same funnel, one frame per loop step:
+`Store.agy_put_encoded` executes a frame's already-encoded puts in one transaction with `agy_put`'s
+write-on-change (`_agy_write`, the one statement that writes `agy_records`; a test pins that list).
+`agy_versions.records_version` is moved by three triggers on `agy_records` (insert, update, delete), so every
+writer of an execution's records moves it and a card publication does not; the frame guard compares it.
+`Store.agy_file_put` is the one seam for Delivery's retained originals and manifests (immutable; the observer's
+apply creates exclusively and reads nothing, its sync handed to the Syncer's round under group sync), and
+`Store.agy_raw_append` appends a transcript capture at its committed offset after cutting any uncommitted tail,
+synced inline as today (R5 defers it).
+
 ## Retention and permanent copies
 
 ```mermaid
@@ -332,11 +342,13 @@ yet exist on `main`.
 - `scripts/claude_headless/store.py`: `Store`, `batch`, `commit`, `put`,
   `append_bytes`, `event`, `event_head`, `replay`, `raw`, `raw_frames`,
   `permission`, `incident`, `incidents`, `request_raw`, `retire_stream_batch`,
-  `working_store_status`, `reclaim_pages`, `agy_put`, `agy_records`,
+  `working_store_status`, `reclaim_pages`, `agy_put`, `agy_put_encoded`,
+  `agy_file_put`, `agy_raw_append`, `agy_records_version_schema`, `agy_records`,
   `agy_event`, `mark_underived_agy`, `record_forget_tombstone`, `forget_batch`.
 - `scripts/claude_headless/agy_reads.py`: every Neon read statement, `card_body`,
   `stored_state`, `answer`; `antigravity.py`: `Runtime.card_publisher`,
-  `store_card`, `backfill_tick`.
+  `store_card`, `backfill_tick`; the observer's `Runtime.observer_tick`, `apply_frame`,
+  `agy_shadow.py` and `agy_observer_worker.py`.
 - `scripts/claude_headless/syncer.py`: `attach`, `_Records`, `Syncer`,
   `_sync_hook`, `_inline`, `_log_round`, `durable`, `reader_fence`,
   `wait_fence`, `_checkpoints`, `_fall_back`.

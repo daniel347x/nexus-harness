@@ -190,6 +190,42 @@ The planning reference is 498,303 tokens, with advisory preparation at 0.90 and 
 landing concern at 0.95 unless the launch supplies its own preparation target.
 The separate usage topic owns account observations and the pooled token diagnostic.
 
+## The owner-side observer: evidence after the last boundary
+
+Part 1 §5.6 ([ap:NQ6Z23] rev 12; built by H1 R2-observer, [ap:4T4TPY]). `Runtime.reconcile_owned(view)` is the
+one observe-and-reconcile sequence. A native boundary runs it on the live session, on the loop. Evidence that
+lands after a session's last boundary (a last line completed, a page left `more to observe`, a task finished in
+its artifact) is completed by the observer, which never runs a step of the sequence on the loop.
+
+```mermaid
+flowchart LR
+    Tick["Host.lifecycle_tick → Runtime.observer_tick: one request a tick, next candidate round-robin; no stat, no stored record decoded"]
+    Worker["agy_observer_worker (one process): stat and due check; read-only snapshot; reconcile_owned on agy_shadow.shadow_view"]
+    Shadow["ShadowStore: snapshot overlaid with the job's puts; agy_put, agy_raw_append, agy_file_put only buffer"]
+    Frames["frames: observation unit, effect units, closing unit; ≤ 200 puts and 1 MiB, or one indivisible unit"]
+    Apply["Runtime.apply_frame, one loop step: attempt, generation, records_version and record-key digests checked; files (exclusive create), capture append, agy_put_encoded"]
+    Store["agy_records; triggers move agy_versions.records_version"]
+    Tick -->|"(sid, generation, attempt), reference, baseline, dues"| Worker
+    Worker --> Shadow --> Frames
+    Frames -->|"non-blocking pipe reads"| Apply --> Store
+    Apply -.->|"a write between frames: the rest is void, the session stays due"| Tick
+```
+
+- **Candidates** (in memory, from the last run's facts): `pending`, `prefix_ok` false, `reconciled` false, a running
+  own turn or task, `observation_pending`, or attached at reconstruction and not yet observed. Due on a stat change
+  once the last boundary is 10 s old, a retry (1, 2, 4 … 60 s while a run ends incomplete), `more to observe`,
+  `reconciled: false`, a running task every 30 s, or adoption. A job that brings nothing new applies nothing.
+- **Unfinished reads unfinished:** `Transcript.observe` writes `source.reconciled: false` with new rows or a changed
+  continuity, the first of several frames carries it, and only the closing frame (or a boundary's run) sets `true`.
+- **Pages:** the observer's observation takes at most 199 rows and 512 KiB, cut after a row or a whole parallel
+  batch; a boundary observes everything, as before. A capture tail beyond the committed offset is cut.
+- **Lifetime:** `Runtime.start` starts the worker, `Runtime.stop` voids the attempt and ends it; a job silent for
+  120 s is retired by a pidfd kill and the worker restarted. `health.antigravity.observer` reports `worker`
+  (`running`, `slow`, `stalled` after five retirements in a row; `starting` between a death and its restart), the
+  counts and the frame maxima, and `loop_ms_max` over the last hour.
+- **What stays history-sized:** the sequence at the four boundaries, the hook's duplicate scan, `missing_hooks` at a
+  hook, attach and start-up reconstruction (P2's H3). The worker's own run reads the whole transcript each job.
+
 ## Every Antigravity operation and its cost
 
 All rows below enter `Runtime.dispatch` on the host core loop. Cost classes describe
