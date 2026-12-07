@@ -179,6 +179,8 @@ def test_build_receipt_counts_all_writer_skips_without_a_durable_cursor(db, tmp_
     import usage_db_lines
     import usage_db_phases
     import usage_db_quota
+    import usage_db_horizon
+    monkeypatch.setattr(usage_db_horizon, "run_daily", lambda *a, **k: None)
     monkeypatch.setattr(command, "open_source", lambda _: nullcontext(None))
     monkeypatch.setattr(command, "classify_sessions", lambda *a: {})
     monkeypatch.setattr(oc_claude_usage, "read_host", lambda *a, **k: {})

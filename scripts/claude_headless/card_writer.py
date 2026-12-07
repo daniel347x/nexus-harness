@@ -189,7 +189,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon from the execution and stored source; maps pending inputs work observation and schedule, whole witness or census-proved absence, per-generation release and summarized delivery faults without a file or clock read.,
+#   comment=The one writer of card/1 for Neon from the execution and stored source; maps pending inputs to open episodes and host terminal tasks to ended, work and schedule coverage, whole witness or census-proved absence, per-generation release and summarized delivery faults without a file or clock read.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5), never observe, reconcile or decide a phase.
@@ -204,8 +204,10 @@ def neon_card(record, *, source, delivery=None):
     Episodes use the execution's active response, pending input IDs and last input ID; a pending input reads open,
     as approved for this additive landing in [ap:IDO1IF]. Distinguishing an unanswered receipt from a responded but
     unconsumed receipt needs a later stored receipt summary, not an extra input or store read in this writer.
-    The constructors own the shape, list caps and defaults; this writer only maps the host's facts."""
-    from .antigravity import _is_current_turn_result, terminal_error
+    Host terminal task states map to ended; all other host statuses map to running, as the host's task reader treats
+    them. Existing ended entries, end reasons and coverage are preserved. The constructors own the shape, list caps
+    and defaults; this writer only maps the host's facts."""
+    from .antigravity import _TERMINAL_TASK_STATES, _is_current_turn_result, terminal_error
 
     source = source if isinstance(source, dict) else {}
     generation = record.get('generation')
@@ -253,7 +255,11 @@ def neon_card(record, *, source, delivery=None):
         episode = {'state': 'none', 'input': None, 'outcome': None}
 
     tasks = record.get('tasks') or {}
-    task_items = tasks.get('items') or []
+    task_items = []
+    for row in tasks.get('items') or ():
+        task_state = str(row.get('state', 'running')).strip().lower()
+        task_items.append({**row, 'state': 'ended' if task_state in _TERMINAL_TASK_STATES or task_state == 'ended'
+                           else 'running'})
     native_idle = True if record.get('turned_generation') != generation else record.get('fully_idle')
     work = {'coverage': tasks.get('coverage', 'unknown'), 'tasks': task_items,
             'running': sum(row.get('state', 'running') == 'running' for row in task_items),

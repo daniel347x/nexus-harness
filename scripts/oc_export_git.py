@@ -31,7 +31,7 @@ class Busy(RuntimeError):
 #   id=oc-export-git@Repo,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; what is committed is read from the object store (ls-tree, show, grep HEAD); one writer at a time (a lock in .git/nexus-export); a file is written beside, then renamed; init once with no line-ending conversion and gc.auto 0; the nightly sweep runs housekeeping in the foreground under its writer lock.,
+#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; what is committed is read from the object store (ls-tree, show, grep HEAD); one writer at a time: lock() is an exclusive flock on .git/nexus-export/writer.lock with no queue, turn or priority, raising Busy at once when held (every waiter polls it itself); a file is written beside, then renamed; init once with no line-ending conversion and gc.auto 0; the nightly sweep runs housekeeping (git gc, up to 3600 s) in the foreground under its writer lock.,
 # ]
 class Repo:
     def __init__(self, path: Path):

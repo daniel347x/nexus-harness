@@ -12,6 +12,7 @@
     oc.sh usage_db query 'SELECT * FROM calls LIMIT 5'
     oc.sh usage_db backup                      # one compressed copy into the Manager Library
     oc.sh usage_db retire_tap                  # activation: retire the single tap after old proxy writers drain
+    oc.sh usage_db horizon [--apply]            # daily detail fold; a plan unless --apply is given
     oc.sh usage_db phases                      # stamp phase and activity on every loaded call
     oc.sh usage_db lines [--program '[ap:X]']  # relabel every session's program shape, line, kind and component
     oc.sh usage_db backfill                  # once: turns and tool calls of past sessions (minutes; run it in the background)
@@ -60,7 +61,7 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=The usage ledger's one build loads a gap-complete interval, preserves per-session folded prefixes and records skip counts. After committing ingest offsets it deletes drained seven-day tap files; the reader seam and ledger fold are not activated by this prerequisite.,
+#   comment=The ledger's one build loads a gap-complete interval under its CLI lock, preserves folded prefixes and records skips. Committed offsets authorize seven-day tap deletion; the final daily horizon step folds sessions atomically and waits for the App's reader commit only on its first live pass.,
 # ]
 def build(db, args, since, until):
     """Build telemetry and its writer skip receipt, then publish the existing evidence cutoff in one commit."""
@@ -131,9 +132,18 @@ def build(db, args, since, until):
     db.commit()
     # Only a committed ingest can authorize deleting its source bytes.
     removed = retire_tap_files(db, args.tap)
+    changed_receipt = bool(removed)
     if removed:
         receipt["tap"]["deleted_day_files"] = removed
-        db.execute("UPDATE builds SET receipt=? WHERE id=?", (json.dumps(receipt), build_id))
+    from usage_db_horizon import run_daily
+    horizon = run_daily(db, now=started)
+    if horizon is not None:
+        receipt["horizon"] = horizon
+        changed_receipt = True
+    if changed_receipt:
+        receipt["seconds"] = time.time() - started
+        db.execute("UPDATE builds SET receipt=?,completed_at=? WHERE id=?",
+                   (json.dumps(receipt), time.time(), build_id))
         db.commit()
     return receipt
 
@@ -300,7 +310,7 @@ EXIT_LOCKED = 75
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The usage database CLI retains build sample report and maintenance commands and adds retire_tap for explicit single-file retirement after old proxy writers drain. Committed builds keep the nonfatal meter coverage alert; SQLite BUSY/LOCKED errors retain exit 75.,
+#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; horizon defaults to a read-only plan, and retire_tap is an explicit activation act. Committed builds keep the nonfatal meter coverage alert and SQLite lock errors keep exit 75.,
 # ]
 def main(argv=None):
     """Dispatch ledger commands, including explicit tap retirement, and check coverage after committed builds."""
@@ -312,7 +322,7 @@ def main(argv=None):
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
     for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed", "backfill",
-                 "reclass", "import_rows", "lines", "retire_tap"):
+                 "reclass", "import_rows", "lines", "retire_tap", "horizon"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
@@ -358,6 +368,8 @@ def main(argv=None):
                                   help="oc_seat's Claude quota-guard refusal journal (seat-refusals.jsonl)")
         if name == "retire_tap":
             command.add_argument("--tap", type=Path, default=TAP)
+        if name == "horizon":
+            command.add_argument("--apply", action="store_true")
         if name == "report":
             for option in ("role", "model", "level", "account", "provider"):
                 command.add_argument("--" + option)
@@ -383,7 +395,19 @@ def main(argv=None):
         return timers("install" if args.install else "uninstall" if args.uninstall else "status")
     now = time.time()
     try:
+        if args.command == "horizon" and not args.apply:
+            from usage_db_horizon import fold
+            with sqlite3.connect(args.db.expanduser().resolve().as_uri() + "?mode=ro", uri=True, timeout=60) as db:
+                db.row_factory = sqlite3.Row
+                print(json.dumps(fold(db), indent=2))
+            return 0
         with connect(args.db) as db:
+            if args.command == "horizon":
+                from usage_db_horizon import build_lock, fold
+                with build_lock(args.db):
+                    result = fold(db, apply=True)
+                print(json.dumps(result, indent=2))
+                return 0 if result["ok"] else 2
             if args.command == "retire_tap":
                 result = retire_legacy_tap(db, args.tap)
                 print(json.dumps(result, indent=2) if args.json else
@@ -467,7 +491,9 @@ def main(argv=None):
                 since = stamp(args.since, until)
                 if since >= until:
                     parser.error("--since must precede --until")
-                result = build(db, args, since, until)
+                from usage_db_horizon import build_lock
+                with build_lock(args.db):
+                    result = build(db, args, since, until)
                 from oc_meter_check import after_build
                 result["meter_check"] = after_build(args.db)
                 if args.json:

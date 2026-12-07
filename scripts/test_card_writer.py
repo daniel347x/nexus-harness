@@ -406,6 +406,37 @@ def test_neon_work_counts_all_tasks_and_deduplicates_pending_inputs():
     assert work['tasks'][0] == tasks[0]
 
 
+@pytest.mark.parametrize('host_state,expected,coverage', [
+    ('completed', 'ended', 'complete'),
+    ('finished', 'ended', 'complete'),
+    ('done', 'ended', 'complete'),
+    ('canceled', 'ended', 'complete'),
+    ('cancelled', 'ended', 'complete'),
+    ('killed', 'ended', 'complete'),
+    ('failed', 'ended', 'complete'),
+    ('error', 'ended', 'complete'),
+    (' FINISHED ', 'ended', 'complete'),
+    ('running', 'running', 'complete'),
+    (' RUNNING ', 'running', 'complete'),
+    ('pending', 'running', 'complete'),
+    ('paused', 'running', 'complete'),
+    ('awaiting input', 'running', 'complete'),
+    ('unknown', 'running', 'unknown'),
+    ('unfamiliar native status', 'running', 'unknown'),
+    ('ended', 'ended', 'complete'),
+])
+def test_neon_normalizes_host_task_states(host_state, expected, coverage):
+    task = {'id': 'native task', 'generation': 1, 'state': host_state,
+            'end_reason': 'died_with_generation' if host_state == 'ended' else None}
+    record = neon_record(tasks={'coverage': coverage, 'items': [task]})
+    before = copy.deepcopy(record)
+    work = build_neon(record)['work']
+    assert work['tasks'] == [{**task, 'state': expected}]
+    assert work['running'] == (1 if expected == 'running' else 0)
+    assert work['coverage'] == coverage
+    assert record == before
+
+
 def test_neon_faults_are_typed_and_delivery_is_current_turn_only():
     record = neon_record()
     record.update(terminal_error={'category': 'interrupted', 'message': 'The native turn was cancelled'},
