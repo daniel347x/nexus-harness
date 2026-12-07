@@ -2821,8 +2821,7 @@ class Host:
             self.supervisor.incident(None, 'reconstruction_failed', 'escalate', attention=True, sid=sid,
                 key='undecodable-session-record', detail={'reason': 'session record cannot be decoded: ' + error,
                     'execution_action': 'none; bytes untouched; repair the row so a compatible host can adopt it'})
-        for record in self.store.agy_records('execution'):
-            self.reconstruct(record)
+        self.antigravity.reconstruct_startup()
         self.startup['reconstruct_ms'] = round((time.monotonic() - reconstruct_at) * 1000, 3)
         self.startup['stream_ends_seeded'] = self.store.db.execute(
             'SELECT COALESCE(MAX(rowid), 0) FROM stream_ends').fetchone()[0] - stream_ends_before

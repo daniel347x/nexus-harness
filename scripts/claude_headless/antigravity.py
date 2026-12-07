@@ -4102,7 +4102,7 @@ class Runtime:
     def reconstruct_startup(self):
         """Reconstruct only owned, unknown, closing, or setup-failed executions at start; leave gone untouched."""
         rows = self.store.db.execute(
-            "SELECT body FROM agy_records "
+            "SELECT body FROM agy_records INDEXED BY agy_records_by_startup "
             "WHERE kind='execution' AND record_key='' "
             "AND json_extract(body,'$.forgotten') IS NULL "
             "AND ("

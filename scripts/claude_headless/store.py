@@ -710,6 +710,18 @@ class Store:
         CREATE INDEX IF NOT EXISTS agy_records_by_role
           ON agy_records(json_extract(body,'$.role'),host_uuid)
           WHERE kind='execution' AND record_key='';
+        CREATE INDEX IF NOT EXISTS agy_records_by_startup
+          ON agy_records(host_uuid)
+          WHERE kind='execution' AND record_key=''
+          AND json_extract(body,'$.forgotten') IS NULL
+          AND (
+            COALESCE(json_extract(body,'$.owner'),'') != 'gone'
+            OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup failed')
+            OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing'
+            OR COALESCE(json_extract(body,'$.close_pending'),'') != ''
+            OR (json_type(body,'$.start_failure') = 'object'
+                AND COALESCE(json_extract(body,'$.start_failure.closed'),0) = 0)
+          );
         CREATE TABLE IF NOT EXISTS agy_events(
           seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
           generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL,

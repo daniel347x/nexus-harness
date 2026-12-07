@@ -184,6 +184,26 @@ def test_startup_reconstructs_live_unknown_closing_and_setup_failed_only(tmp_pat
             rec_setup.update(owner='gone', state='setup failed', start_failure={'reason': 'boom', 'closed': False})
             store.agy_put('execution', sid_setup, rec_setup)
 
+            sid_forgotten = str(uuid.uuid4())
+            rec_forgotten = _gone_record(root, sid_forgotten, pipe=False)
+            rec_forgotten.update(owner='gone', state='exited',
+                                 forgotten={'at': 1.0, 'decider': {'kind': 'history', 'ref': None, 'attested': False}})
+            store.agy_put('execution', sid_forgotten, rec_forgotten)
+            gone_ids.append(sid_forgotten)
+
+        plan = [row[3] for row in store.db.execute(
+            "EXPLAIN QUERY PLAN SELECT body FROM agy_records INDEXED BY agy_records_by_startup "
+            "WHERE kind='execution' AND record_key='' AND json_extract(body,'$.forgotten') IS NULL "
+            "AND (COALESCE(json_extract(body,'$.owner'),'') != 'gone' "
+            "OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup failed') "
+            "OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing' "
+            "OR COALESCE(json_extract(body,'$.close_pending'),'') != '' "
+            "OR (json_type(body,'$.start_failure') = 'object' "
+            "AND COALESCE(json_extract(body,'$.start_failure.closed'),0) = 0)) "
+            "ORDER BY host_uuid"
+        ).fetchall()]
+        assert any('agy_records_by_startup' in line for line in plan), plan
+
         gone_before = {
             sid: (store.agy_get('execution', sid),
                   store.db.execute('SELECT version FROM agy_versions WHERE host_uuid=?', (sid,)).fetchone()[0])
