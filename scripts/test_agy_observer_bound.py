@@ -78,6 +78,9 @@ class DeferredFiles:
         with os.fdopen(fd, 'wb') as handle:
             handle.write(data)
 
+    async def durable(self):
+        pass  # every commit here is already synced (inline)
+
 
 class Fixture:
     """One Neon execution in a real Store, its native transcript and run folder on disk."""
@@ -1149,5 +1152,82 @@ def test_a_partial_apply_reads_unfinished_and_fails_without_the_reconciled_write
     _apply_first_frame_only(fx)
     try:
         assert fx.store.agy_get('source', fx.sid, 1)['reconciled'] is False
+    finally:
+        fx.close()
+
+
+def _send_between_frames(tmp_path, *, guard=True):
+    """A pending transition over 300 results (several frames); between the first and the second frame a ``send``
+    goes through ``Runtime.dispatch`` (the real admission path: receipt, record, pending input)."""
+    fx = Fixture(tmp_path, record_extra=RUNNING)
+    for i in range(300):
+        fx.result(f'r{i:05d}', completion_cursor=i)
+    rows = base_rows(3)
+    tail = line(row(5))
+    fx.write(rows, tail[:-1])
+    fx.boundary()
+    fx.write(rows, tail)
+    mid = str(uuid.uuid4())
+
+    async def scenario():
+        if not guard:  # the per-frame check switched off: only the attempt and generation are checked
+            fx.runtime.store.agy_records_version = lambda sid: fx.runtime.observer.job.records_version \
+                if fx.runtime.observer.job and fx.runtime.observer.job.records_version is not None else None
+        await fx.runtime._observer_spawn()
+        held, release = _hold_frames(fx)
+        await fx.runtime.observer_tick()
+        while not held or len(held[0].frames) < 2:
+            await asyncio.sleep(0.002)
+        job = held[0]
+        header, payload = job.frames.popleft()
+        if not guard:
+            job.records_version = header['records_version']
+        assert fx.runtime.apply_frame(header, payload)
+        receipt = await fx.runtime.dispatch('send', execution_id=fx.record['execution_id'], generation=1,
+                                            message_uuid=mid, original='hello', submitted='hello')
+        for task in fx.session.prompt_tasks.values():
+            task.cancel()
+        assert receipt['accepted']
+        release()
+        while fx.runtime.observer.job is not None:
+            await asyncio.sleep(0.002)
+        after_job = (fx.store.agy_get('execution', fx.sid)['pending_inputs'], dict(fx.runtime.observer.outcomes))
+        if not guard:
+            del fx.runtime.store.agy_records_version
+        outcomes = await settle(fx)
+        await stop(fx)
+        return outcomes, after_job
+    outcomes, after_job = run(scenario())
+    return fx, mid, outcomes, after_job
+
+
+def test_a_writer_between_frames_voids_the_rest(tmp_path):
+    fx, mid, outcomes, after_job = _send_between_frames(tmp_path)
+    try:
+        assert after_job == ([mid], {'void': 1})
+        assert 'applied' in outcomes  # the next job completes
+        assert fx.store.agy_get('execution', fx.sid)['pending_inputs'] == [mid]  # the input stays pending
+        assert fx.store.agy_get('receipt', fx.sid, mid)['status'] == 'accepted'
+        assert not any(r.get('observation_pending') for r in fx.store.agy_records('result', fx.sid))
+    finally:
+        fx.close()
+
+
+def test_a_writer_between_frames_fails_without_the_per_frame_check(tmp_path):
+    fx, mid, outcomes, after_job = _send_between_frames(tmp_path, guard=False)
+    try:
+        assert after_job == ([], {'applied': 1})  # the stale closing frame landed: the input dropped out
+    finally:
+        fx.close()
+
+
+def test_the_loop_spies_see_a_sequence_run_on_the_loop(tmp_path):
+    """The spies' own check: a run of the sequence on the loop thread (a boundary) is recorded."""
+    fx = form_increment(tmp_path, N, 1)
+    try:
+        with LoopSpies(fx) as spies:
+            fx.boundary()
+        names = {name for name, _ in spies.calls}
+        assert {'reconcile_owned', 'observe', 'reconcile', 'context_report'} <= names
     finally:
         fx.close()
