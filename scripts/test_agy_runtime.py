@@ -241,10 +241,11 @@ class Harness:
         return facts, session
 
     async def finish(self):
-        for session in self.host.antigravity.sessions.values():
+        from claude_headless import close_task
+        for session in list(self.host.antigravity.sessions.values()):
             if session.process is not None and session.process.returncode is None:
                 if session.record.get('native_session_id'):
-                    await session.close()
+                    await close_task.start(self.host.antigravity, session)
                 else:
                     session.process.stdin.close()
                     await session.process.wait()

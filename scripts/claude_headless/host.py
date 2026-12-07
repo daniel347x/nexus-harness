@@ -697,6 +697,7 @@ class NativeSession:
         self.settlement_probe = None
         self.close_revision = None
         self.close_settled_since = None
+        self.input_ended = asyncio.Event()
 
     def update(self, **values):
         self.record.update(values)
@@ -733,17 +734,24 @@ class NativeSession:
     #   id=opc@NativeSession.close_input,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=The shared-predicate EOF admission point. Login expiry may disregard only its own scheduled handoff; native work or a cancelled or superseded handoff revokes the authorization before the writer closes input.,
+    #   comment=Admit the runtime's EOF through the shared blockers, journal its close and decider, and queue the one writer; its stdin_closed hands the end of input to the shared host-owned close task, whose 30 second wait starts there.,
     # ]
     def close_input(self, *, reason='manual', settled_age=None):
+        if (self.record.get('close') or {}).get('state') in ('closing', 'closed'):
+            return
         blockers = self.close_blockers(self.record, reason)
         if blockers:
             raise RuntimeError('cannot close input with unsettled work: ' + '; '.join(blockers))
-        self.event('input_close_authorized', {'reason': reason, 'settled_age_seconds': settled_age})
+        from session_card import decider
+        decided = decider('collector', 'collected', attested=True) if reason == 'collected' else decider('unknown')
+        self.event('input_close_authorized', {'reason': reason, 'settled_age_seconds': settled_age,
+                                            'decider': decided})
         self.close_revision = self.work_revision
         self.close_settled_since = self.settled_since
         self.update(state='input_closing', close_reason=reason, collected_settled_age_seconds=settled_age,
-                    collection_proof=None)
+                    collection_proof=None, close={'state': 'closing', 'step': 'rpc', 'generation': self.generation,
+                        'timed_out': False, 'finished_by': None, 'decider': decided,
+                        'requested_at': time.time(), 'closed_at': None})
         self.writes.put_nowait('close_input')
 
     def close_blockers(self, record, reason):
@@ -1056,7 +1064,8 @@ class NativeSession:
                 await self.process.connect()
             except OSError as error:
                 self.failed_storage(error)
-        revoked = {'close_reason': None, 'collected_settled_age_seconds': None, 'collection_proof': None}
+        revoked = {'close_reason': None, 'collected_settled_age_seconds': None, 'collection_proof': None,
+                   'close': {'state': 'none', 'generation': self.generation}}
 
         def readiness():  # 147: what a close that did not end input returns to, by adoption's rule once released
             return adoption.restored_state({**self.record, 'infrastructure_error': None}, False)
@@ -1068,6 +1077,11 @@ class NativeSession:
 
         def closed():  # the close's evidence once its input has ended (H1: on channels after its end_session's write)
             self.event('stdin_closed')
+            from . import close_task
+            if not hasattr(self, 'input_ended'):
+                self.input_ended = asyncio.Event()
+            self.input_ended.set()
+            close_task.start(self.host, self)
             if self.record.get('close_reason') == 'collected':
                 age = (max(0, self.host.monotonic() - self.close_settled_since)
                     if self.close_settled_since is not None else self.record.get('collected_settled_age_seconds'))
@@ -2248,6 +2262,7 @@ class NativeSession:
     #   comment=Await channel pidfd once (pipes keep their PID-exit observer), then journal exit before drain EOF with adopted unknown codes explicitly null; close only local input/owned UUID fd and release the settled owner, never a timeout-driven kill.,
     # ]
     async def exited(self):
+        self._exit_task = asyncio.current_task()
         if self.on_channels:
             await self.process.wait()  # pidfd wakes once; no idle per-session polling on channels
         # asyncio Process.wait can wait for pipe EOF as well as PID exit. A tool
@@ -2256,6 +2271,9 @@ class NativeSession:
         while self.process.returncode is None:
             await asyncio.sleep(.05)
         code = self.process.returncode
+        from . import close_task
+        self.record['exited_at'] = time.time()
+        close_task.begin_release(self.host, self)
         exit_values = {'exit_code': code}
         if self.on_channels and self.process.exit_code_unknown:
             exit_values = {'exit_code': None, 'exit_code_unknown': True}
@@ -2279,6 +2297,8 @@ class NativeSession:
         except Exception as error:
             self.failed_storage(error)
         finally:
+            from . import close_task
+            await close_task.census_once(self.host, self)
             await asyncio.gather(self.tasks[1], self.tasks[2])
             if not self.infrastructure_error:
                 try:
@@ -2288,6 +2308,7 @@ class NativeSession:
                     self.failed_storage(error)
             if self.lock_fd is not None:
                 os.close(self.lock_fd)
+                self.lock_fd = None
             self.writes.put_nowait(None)
             if not self.infrastructure_error:
                 try:
@@ -5059,6 +5080,10 @@ class Host:
     async def lifecycle_tick(self):
         if self.stopping:
             return
+        from . import close_task
+        close_task.release_tick(self)
+        if getattr(self, 'antigravity', None) is not None:
+            close_task.release_tick(self.antigravity)
         # Line E (slice 6, [ap:BQKQDF] 89, 95 and 116): the start's notes (and an old-path inventory a test or stand-in
         # filled) live only while the Catalog cannot answer; once it serves with no build or restage owed they go, and
         # the heap pages they freed go back to the system once. That same moment stamps the cards' settled as judged by
@@ -5197,7 +5222,7 @@ class Host:
     #   id=opc@Host.release_ended,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Reclaims the resident session and channel descriptors only after journaled owner absence and successful drain storage; collection does not remove its durable evidence.,
+    #   comment=Starts the idempotent generation release checklist after journaled owner absence and drains; the census, tasks, channel readers, Syncer watches, registry and owner descriptor are named until released, without deleting evidence.,
     # ]
     def release_ended(self, session):
         """Host.sessions holds live owners only. A session whose process exited, whose drains settled and whose exit
@@ -5206,11 +5231,9 @@ class Host:
         if (self.sessions.get(session.sid) is not session or session.process.returncode is None
                 or session.infrastructure_error or session.record.get('owner') != 'gone'):
             return
-        del self.sessions[session.sid]
-        if self.catalog is not None:
-            self.catalog.touch(session.sid)  # the card is no longer resident (contract rev 1 §2)
-        if isinstance(session.process, channels.Process):
-            session.process.close_readers()
+        from . import close_task
+        asyncio.create_task(close_task.terminal(self, session,
+            finished_by=(session.record.get('close') or {}).get('finished_by') or 'natural_exit'))
         for phase in ('silence', 'collection'):
             self.supervisor.session_passed(session.sid, phase)
 

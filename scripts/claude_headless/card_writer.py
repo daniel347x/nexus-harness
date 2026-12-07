@@ -189,7 +189,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: pending inputs read as an open episode; map work and unfinished observation, the whole absence proof, effective schedule counts and scan coverage, and summarized current-turn delivery faults without a file or clock read; card_body adds it to the stored card off the loop.,
+#   comment=The one writer of card/1 for Neon from the execution and stored source; maps pending inputs work observation and schedule, whole witness or census-proved absence, per-generation release and summarized delivery faults without a file or clock read.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5), never observe, reconcile or decide a phase.
@@ -216,6 +216,14 @@ def neon_card(record, *, source, delivery=None):
               evidence.get('generation') == generation and bool(record.get('run_dir')) and
               evidence.get('run_dir') == record['run_dir'] and evidence.get('process_checked') is True and
               evidence.get('process_absent') is True and evidence.get('lock_held') is False)
+    if isinstance(evidence, dict) and evidence.get('census_checked') is True:
+        same = evidence.get('generation') == generation and bool(record.get('run_dir')) and (
+            evidence.get('run_dir') == record['run_dir'])
+        no_frontend = (not witness and (record.get('close') or {}).get('finished_by') in ('no_process', 'abandoned'))
+        witnessed_absent = (bool(witness) and evidence.get('process_witness') == witness and
+                            evidence.get('process_absent') is True and evidence.get('lock_held') is not True)
+        absent = absent or bool(same and evidence.get('binding_processes') == 0 and
+                                (no_frontend or witnessed_absent))
     process_state = ('absent' if owner == 'gone' else
                      'starting' if owner == 'owned' and state in ('registered', 'starting', 'initializing') and
                      not record.get('start_failure') else 'alive' if owner == 'owned' else 'unknown')
@@ -227,7 +235,8 @@ def neon_card(record, *, source, delivery=None):
         'witness': witness, 'absence_proved': absent,
         'released': (release.get('released_at') is not None
                      if owner == 'gone' and release.get('generation') == generation else None),
-        'unreleased_generations': int(bool(release.get('outstanding'))),
+        'unreleased_generations': int(bool(release.get('outstanding'))) + sum(
+            bool(previous.get('outstanding')) for previous in release.get('previous') or ()),
         'transport': 'channels' if record.get('channels') is not None else 'pipe' if witness else None}
     turn_state = ('in_progress' if record.get('own_turn') == 'running' or record.get('active_response') else
                   'idle' if record.get('own_turn') == 'idle' else 'unknown')

@@ -253,6 +253,9 @@ def build(host, record, alive):
                 values['observation_transition'] = None
                 if not closing:
                     values.update(close_reason=None, collected_settled_age_seconds=None, collection_proof=None)
+                    if (record.get('close') or {}).get('state') == 'closing':
+                        values['close'] = {'state': 'none', 'generation': generation}
+                        session.event('close_not_written', {'reason': 'no stdin_closed journal; nothing is reissued'})
                     if record.get('state_before_infrastructure_error') == 'input_closing':
                         # H1: a storage failure's release target is no close that never ended input either (147)
                         values['state_before_infrastructure_error'] = restored_state(
@@ -298,6 +301,10 @@ def start(host):
             session.control_tasks.add(task)
             task.add_done_callback(session.control_tasks.discard)
         session.start()
+        if (session.record.get('close') or {}).get('state') == 'closing':
+            from . import close_task
+            session.input_ended.set()  # build proved this generation's stdin_closed; never a second EOF
+            close_task.start(host, session)
 
 
 def committed_frame(session, cursor):

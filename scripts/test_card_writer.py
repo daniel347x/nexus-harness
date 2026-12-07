@@ -383,6 +383,16 @@ def test_neon_never_turned_and_an_end_without_stop():
         assert build_neon({**record, 'fully_idle': False, **facts})['work']['coverage'] == 'complete'
 
 
+@pytest.mark.parametrize('binding_processes,proved', [(0, True), (1, False)])
+def test_p2_h23_census_proves_an_unwitnessed_setup_absent(binding_processes, proved):
+    record = neon_record()
+    record['run_dir'] = '/fixture/generation-1'
+    record.update(owner='gone', process_witness=None, close={'state': 'closed', 'finished_by': 'no_process'},
+        owner_evidence={'generation': record['generation'], 'run_dir': record['run_dir'],
+            'census_checked': True, 'binding_processes': binding_processes})
+    assert build_neon(record)['process']['absence_proved'] is proved
+
+
 def test_neon_work_counts_all_tasks_and_deduplicates_pending_inputs():
     record = neon_record()
     tasks = [{'id': f'task {n}', 'generation': 1, 'state': 'running', 'end_reason': None} for n in range(23)]

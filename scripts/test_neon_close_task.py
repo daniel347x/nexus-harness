@@ -1,0 +1,272 @@
+"""P2 H2.3: the host owns an admitted close, its census and its generation's release."""
+import asyncio
+import copy
+import hashlib
+from pathlib import Path
+import signal
+from types import SimpleNamespace
+
+import pytest
+
+from claude_headless import census, close_task, host
+from claude_headless.antigravity import Native
+from test_agy_feed import execution, feed, put  # noqa: F401
+
+
+PROOF = {'pid': 424242, 'start_ticks': '12345', 'boot_id': 'fixture boot'}
+
+
+class Process:
+    def __init__(self):
+        self.pid, self.returncode = PROOF['pid'], None
+        self.gone = asyncio.Event()
+        self.stdin = SimpleNamespace(close=lambda: None)
+        self.readers_closed = False
+
+    async def wait(self):
+        await self.gone.wait()
+        return self.returncode
+
+    def exit(self):
+        self.returncode = 0
+        self.gone.set()
+
+    def close_readers(self):
+        self.readers_closed = True
+
+
+def native(feed, monkeypatch, tmp_path):
+    record = execution(process_witness=copy.deepcopy(PROOF), pid=PROOF['pid'], run_dir=str(tmp_path),
+                       labels={'kind': 'seat'}, schedule_scan={'requests': {}, 'prefix_through': -1},
+                       schedule_denied=[],
+                       turned_generation=1)
+    put(feed, record)
+    feed.host.changed, feed.host.syncer = asyncio.Event(), None
+    session = Native(feed, record, None, None)
+    session.process = Process()
+    feed.sessions[session.sid] = session
+    calls = []
+
+    async def rpc(method, params):
+        calls.append(method)
+        return {}
+
+    session.rpc = rpc
+    monkeypatch.setattr(host, 'witness', lambda pid: PROOF if session.process.returncode is None else None)
+    monkeypatch.setattr(census, 'by_binding', lambda *a, **k: {
+        'processes': [], 'defunct_children': [], 'lock_holders': []})
+    monkeypatch.setattr(census, 'end_orphans', lambda record: [])
+    return session, calls
+
+
+def test_a_caller_timeout_does_not_cancel_the_host_close(feed, monkeypatch, tmp_path):
+    async def scenario():
+        session, calls = native(feed, monkeypatch, tmp_path)
+        entered, leave = asyncio.Event(), asyncio.Event()
+
+        async def rpc(method, params):
+            calls.append(method)
+            entered.set()
+            await leave.wait()
+            return {}
+
+        session.rpc = rpc
+        signals = []
+
+        def send_signal(proof, sig):
+            signals.append(sig)
+            session.process.exit()
+            return True
+
+        monkeypatch.setattr(close_task, '_signal', send_signal)
+        answer = await feed.close(session.record['execution_id'], timeout=.001)
+        assert entered.is_set()
+        assert answer['timed_out'] and not answer['closed']
+        assert answer['close']['state'] == 'closing' and 'state' not in answer
+        with pytest.raises(host.SendBusy, match='closing'):
+            await session.send(1, '00000000-0000-4000-8000-000000000003', 'Input.', 'Input.')
+        task = feed.close_tasks[session.sid]
+        assert not task.cancelled()
+        second = await feed.close(session.record['execution_id'], timeout=.001)
+        assert second['close']['state'] == 'closing' and calls == ['session/close']
+        leave.set()
+        await task
+        assert session.record['close']['state'] == 'closed'
+        assert session.record['close']['finished_by'] == 'sigterm'
+        assert signals == [signal.SIGTERM]
+        assert session.sid not in feed.sessions
+        assert session.record['release']['outstanding'] == []
+        assert session.process.readers_closed
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('survives_kill', [False, True])
+def test_the_host_escalates_once_then_waits_without_more_signals(feed, monkeypatch, tmp_path, survives_kill):
+    async def scenario():
+        session, _ = native(feed, monkeypatch, tmp_path)
+        waits, signals = [], []
+        original = close_task._wait_exit
+
+        async def wait_exit(owner, session, seconds):
+            waits.append(seconds)
+            return session.process.returncode is not None
+
+        def send_signal(proof, sig):
+            signals.append(sig)
+            if sig == signal.SIGKILL and not survives_kill:
+                session.process.exit()
+            return True
+
+        monkeypatch.setattr(close_task, '_wait_exit', wait_exit)
+        monkeypatch.setattr(close_task, '_signal', send_signal)
+        task = close_task.start(feed, session)
+        for _ in range(1000):
+            await asyncio.sleep(.001)
+            if task.done() or any(i['reason'] == 'close_stuck' for i in session.record.get('items', [])):
+                break
+        assert signals == [signal.SIGTERM, signal.SIGKILL]
+        assert waits[:2] == [10, 10]
+        if survives_kill:
+            assert session.record['close']['state'] == 'closing'
+            assert len([i for i in session.record['items'] if i['reason'] == 'close_stuck']) == 1
+            assert not task.done()
+            session.process.exit()
+        await task
+        assert session.record['close']['state'] == 'closed'
+        assert session.sid not in feed.sessions
+        monkeypatch.setattr(close_task, '_wait_exit', original)
+    asyncio.run(scenario())
+
+
+def test_a_reentered_close_never_reissues_the_rpc(feed, monkeypatch, tmp_path):
+    async def scenario():
+        session, calls = native(feed, monkeypatch, tmp_path)
+        monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (session.process.exit() or True))
+        await close_task.start(feed, session, first_step='terminate')
+        assert calls == []
+        assert session.record['close']['state'] == 'closed'
+    asyncio.run(scenario())
+
+
+def test_a_changed_start_witness_receives_no_signal(monkeypatch):
+    monkeypatch.setattr(host, 'witness', lambda pid: {**PROOF, 'start_ticks': '999'})
+    monkeypatch.setattr(close_task.os, 'kill', lambda *a: pytest.fail('A reused pid was signalled.'))
+    assert close_task._signal(PROOF, signal.SIGTERM) is False
+
+
+def test_census_matches_the_hash_not_a_pid_tree(tmp_path, monkeypatch):
+    proc = tmp_path / 'proc'
+    proc.mkdir()
+    binding = 'A private fixture binding'
+    for pid, value in ((101, binding), (102, 'another binding')):
+        folder = proc / str(pid)
+        folder.mkdir()
+        (folder / 'environ').write_bytes(b'AGY_CONTEXT_BINDING=' + value.encode() + b'\0OTHER=value\0')
+        (folder / 'stat').write_text(f'{pid} (fixture command) S 1 ' + '0 ' * 17 + '12345 0')
+    monkeypatch.setattr(census, 'PROC', proc)
+    result = census.by_binding(hashlib.sha256(binding.encode()).hexdigest(), env_name='AGY_CONTEXT_BINDING')
+    assert [row['pid'] for row in result['processes']] == [101]
+    assert binding not in repr(result)
+
+
+def test_cancelling_the_caller_during_durability_still_starts_the_close(feed, monkeypatch, tmp_path):
+    async def scenario():
+        session, calls = native(feed, monkeypatch, tmp_path)
+        in_fence, durable = asyncio.Event(), asyncio.Event()
+
+        async def fence():
+            in_fence.set()
+            await durable.wait()
+
+        session.durable = fence
+        monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (session.process.exit() or True))
+        caller = asyncio.create_task(feed.close(session.record['execution_id']))
+        await in_fence.wait()
+        assert session.command_lock.locked() and calls == []
+        caller.cancel()
+        durable.set()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        task = feed.close_tasks.get(session.sid)
+        if task:
+            await asyncio.wait_for(asyncio.shield(task), 2)
+        assert calls == ['session/close'] and session.record['close']['state'] == 'closed'
+    asyncio.run(scenario())
+
+
+def test_natural_exit_during_the_fence_skips_rpc_and_signals(feed, monkeypatch, tmp_path):
+    async def scenario():
+        session, calls = native(feed, monkeypatch, tmp_path)
+
+        async def fence():
+            session.process.exit()
+
+        session.durable = fence
+        monkeypatch.setattr(close_task, '_signal', lambda *a: pytest.fail('An exited frontend was signalled.'))
+        answer = await feed.close(session.record['execution_id'])
+        assert answer['closed'] and calls == []
+        assert answer['close']['finished_by'] == 'natural_exit'
+    asyncio.run(scenario())
+
+
+def test_a_forced_unknown_owner_uses_witnesses_and_not_the_rpc(feed, monkeypatch, tmp_path):
+    async def scenario():
+        session, calls = native(feed, monkeypatch, tmp_path)
+        session.record['owner'] = 'unknown'
+        session.save()
+        feed.sessions.pop(session.sid)
+        with pytest.raises(host.SendBusy, match='owner'):
+            await feed.close(session.record['execution_id'])
+        monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (session.process.exit() or True))
+        answer = await feed.close(session.record['execution_id'], force=True, authority='Fixture operator')
+        assert answer['closed'] and calls == []
+        assert answer['card']['process']['absence_proved']
+    asyncio.run(scenario())
+
+
+def test_an_absent_unknown_frontend_is_never_force_closed(feed, monkeypatch, tmp_path):
+    async def scenario():
+        session, _ = native(feed, monkeypatch, tmp_path)
+        session.record['owner'] = 'unknown'
+        session.save()
+        feed.sessions.pop(session.sid)
+        session.process.exit()
+        monkeypatch.setattr(close_task, '_signal', lambda *a: pytest.fail('An absent frontend was forced.'))
+        with pytest.raises(host.SendBusy, match='absent'):
+            await feed.close(session.record['execution_id'], force=True, authority='Fixture operator')
+        assert not feed.close_tasks
+    asyncio.run(scenario())
+
+
+def test_census_ends_only_confirmed_binding_orphans(monkeypatch):
+    rows = [{'pid': 101, 'start_ticks': '123', 'state': 'S'}]
+    record = {'host_uuid': 'fixture', 'context_binding_hash': 'hash', 'pid': PROOF['pid'],
+              'process_witness': PROOF}
+    monkeypatch.setattr(host, 'witness', lambda pid: None)
+    monkeypatch.setattr(census, 'snapshot', lambda record: {'processes': rows, 'lock_holders': [
+        {'pid': 101, 'binding': True}, {'pid': 102, 'binding': False}], 'defunct_children': []})
+    alive = {101: dict(rows[0])}
+    monkeypatch.setattr(census, '_stat', lambda pid: alive.get(pid))
+    monkeypatch.setattr(census, '_bound', lambda pid, *a: pid == 101)
+    signals = []
+
+    def kill(pid, sig):
+        signals.append((pid, sig))
+        alive.pop(pid, None)
+
+    monkeypatch.setattr(census.os, 'kill', kill)
+    assert census.end_orphans(record) == [{'pid': 101, 'start_ticks': '123', 'outcome': 'ended'}]
+    assert signals == [(101, signal.SIGTERM)]
+    alive[101] = {**rows[0], 'start_ticks': '999'}
+    assert census.end_orphans(record) == []
+    assert signals == [(101, signal.SIGTERM)]  # no signal to a reused pid or an unbound lock holder
+
+
+def test_a_defunct_child_is_reaped_only_after_an_hour_and_without_a_live_transport(monkeypatch):
+    row = {'pid': 101, 'start_ticks': '123', 'state': 'Z', 'ppid': census.os.getpid(), 'age_s': 3601}
+    monkeypatch.setattr(census, '_stat', lambda pid: row)
+    reaped = []
+    monkeypatch.setattr(census.os, 'waitpid', lambda pid, flags: (reaped.append(pid) or (pid, 0)))
+    assert census.reap_defunct([row], live_pids=[101]) == []
+    assert census.reap_defunct([{**row, 'age_s': 3599}]) == []
+    assert census.reap_defunct([row]) == [101] and reaped == [101]

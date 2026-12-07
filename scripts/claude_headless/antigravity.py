@@ -674,10 +674,10 @@ class Native:
     #   id=opc-neon-host@Native.setup,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Spawn one witnessed frontend and its observer tasks, open the requested native conversation through ACP and verify applied choices; close a positively logged MCP preload failure before input, without claiming a certified tool catalog.,
+    #   comment=Spawn one witnessed frontend and its observer tasks, open ACP and verify choices; every setup failure before ready hands the generation to the host-owned close at terminate, with no input replay.,
     # ]
     async def setup(self):
-        """Bind the native session, close a logged preload failure, then verify choices before any prompt."""
+        """Bind and verify before any prompt; every failed setup ends through the same host-owned close."""
         try:
             self.record.update(state='starting')
             self.save()
@@ -753,7 +753,6 @@ class Native:
                     # session/close on the parent's native_session_id.
                     self.record['protocol_unknown_reason'] = 'fork returned parent or missing native_session_id'
                     self.save()
-                    await self.close()
                     raise RuntimeError('native session/fork did not return a distinct child conversation identity')
                 self.record.update(native_session_id=native)
                 for res in self.store.agy_records('result', self.sid):
@@ -799,13 +798,12 @@ class Native:
                     'code': 'mcp_preload_failed', 'never_written': True, 'closed': False,
                     'native_session_id': native, 'reason': self.record['mcp_preload']['reason']}
                 self.save()
-                await self.close()
-                evidence = self.record.get('owner_evidence') or {}
-                self.record['start_failure']['closed'] = (
-                    self.record.get('owner') == 'gone' and evidence.get('process_absent') is True
-                    and evidence.get('lock_held') is False)
-                self.record['state'] = 'setup failed'
+                from . import close_task
+                self.record['close'] = {'state': 'closing', 'generation': self.record['generation'],
+                    'decider': __import__('session_card').decider('collector', 'setup_failed', attested=True)}
                 self.save()
+                await self.durable()
+                close_task.start(self.runtime, self, first_step='terminate')
                 return
             await self.ensure_choices(opened)
             if config.get('workflowy_url'):
@@ -824,7 +822,15 @@ class Native:
         except Exception as error:
             self.record.update(state='setup failed', terminal_error=terminal_error(
                 type(error).__name__ + ': ' + str(error)))
+            from . import close_task
+            from session_card import decider
+            self.record['start_failure'] = {'code': 'setup_failed', 'never_written': True, 'closed': False,
+                                            'reason': type(error).__name__ + ': ' + str(error)}
+            self.record['close'] = {'state': 'closing', 'generation': self.record['generation'],
+                                   'decider': decider('collector', 'setup_failed', attested=True)}
             self.save()
+            await self.durable()
+            close_task.start(self.runtime, self, first_step='terminate')
         finally:
             self.ready.set()
 
@@ -1199,22 +1205,27 @@ class Native:
     #   id=opc-neon-host@Native.exited,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Wait for the frontend and both output drains, record exit and checked owner evidence, and fail unresolved RPC waiters without replay; retain session history and the registered observer object rather than reaping it.,
+    #   comment=Witness frontend exit, retain final projection and unresolved RPC facts, then start the generation's census and idempotent release checklist on every terminal path; the registry and readers are released, never retained as live history.,
     # ]
     async def exited(self):
+        from . import close_task
+        self._exit_task = asyncio.current_task()
         code = await self.process.wait()
         # Exit and full output retention are separate facts. No next owner can
         # inherit an unobserved suffix as though it had been projected.
-        await asyncio.gather(*self.tasks[1:3], return_exceptions=True)
         self.record.update(exit_code=None if getattr(self.process, 'exit_code_unknown', False) else code,
                            exit_code_unknown=getattr(self.process, 'exit_code_unknown', False),
                            exited_at=time.time(), owner='gone')
+        close_task.begin_release(self.runtime, self)
+        found = await close_task.census_once(self.runtime, self)
+        await asyncio.gather(*self.tasks[1:3], return_exceptions=True)
         if not self.record.get('setup_complete') or self.record.get('pending_inputs'):
             self.record['protocol_unknown_reason'] = 'native frontend exited with unresolved setup or input facts'
         if self.lock_fd is not None:
             os.close(self.lock_fd)
             self.lock_fd = None
-        evidence = self.record['owner_evidence'] = owner_evidence(self.record)
+        evidence = self.record['owner_evidence'] = await asyncio.to_thread(owner_evidence, self.record)
+        evidence.update(census_checked=True, binding_processes=len(found['processes']))
         failure = self.record.get('start_failure')
         if not self.adopted and isinstance(failure, dict):
             failure['closed'] = (
@@ -1227,6 +1238,8 @@ class Native:
             if not future.done():
                 future.set_exception(RuntimeError('native process exited; uncertain input is not replayed'))
         self.pending.clear()
+        await close_task.terminal(self.runtime, self,
+            finished_by=(self.record.get('close') or {}).get('finished_by') or 'natural_exit')
 
     def idle_blocker(self, *, include_tasks=False):
         """Thin 1-line delegate to pure module-level idle_blocker."""
@@ -1444,14 +1457,13 @@ class Native:
                 if boundary is not None and previous.get('result_boundary') != boundary:
                     raise ValueError('same message UUID has different result boundary')
                 return previous
+            if (self.record.get('state') == 'closing' or self.record.get('close_pending')
+                    or (self.record.get('close') or {}).get('state') == 'closing'):
+                raise SendBusy('closing', 'the native frontend is closing; the next input resumes a new generation')
             if self.record.get('owner') != 'owned':
                 raise RuntimeError('native ownership is uncertain; no input was sent')
             if self.record.get('durability') != 'verified':
                 raise RuntimeError('native logging durability is unknown; no durable input can be admitted')
-            if self.record.get('state') == 'closing':
-                if only_if_idle:
-                    raise SendBusy('not_ready', 'native frontend is closing')
-                raise RuntimeError('native frontend is closing; no input was sent')
             if only_if_idle:
                 blocker = self.idle_blocker()
                 if blocker is not None:
@@ -1575,41 +1587,6 @@ class Native:
         else:
             self.reconcile_receipts()
 
-    # @beacon[
-    #   id=opc-neon-host@Native.close,
-    #   slice_labels=opc-neon-host,
-    #   kind=ast,
-    #   comment=Explicitly close the native conversation, close local input and terminate the exact channel frontend whose O_RDWR FIFO cannot receive local EOF; await exit and drains without deleting retained evidence or acting as an idle reaper.,
-    # ]
-    async def close(self):
-        """Explicit internal lifecycle close for the owned frontend, never a semantic retry.
-
-        On channels, stdin.fifo is opened O_RDWR in the child so local writer closure
-        does not send EOF and session/close retires only the conversation worker;
-        terminate the witnessed frontend so process exit and drains commit owner gone.
-        """
-        if self.process is None:
-            return
-        if self.process.returncode is None:
-            if self.record.get('native_session_id'):
-                await self.rpc('session/close', {'sessionId': self.record['native_session_id']})
-            if self.process.stdin is not None:
-                self.process.stdin.close()
-            if self.on_channels and self.process.returncode is None:
-                try:
-                    self.process.terminate()
-                except ProcessLookupError:
-                    pass
-            await self.process.wait()
-        elif self.process.stdin is not None:
-            self.process.stdin.close()
-        if self.tasks:
-            self.tasks[0].cancel()
-            await asyncio.gather(*self.tasks, return_exceptions=True)
-        if self.on_channels:
-            self.process.close_readers()
-
-
 class _Watch:
     """The owner-side observer's in-memory view of one held execution ([ap:NQ6Z23] §5.6, its trigger). The loop
     decodes no stored record for it: these facts come from the last run of the sequence, a boundary's or a job's."""
@@ -1695,6 +1672,7 @@ class Runtime:
     def __init__(self, host, builder=None):
         self.host, self.store, self.builder = host, host.store, builder
         self.sessions, self.setup_tasks = {}, {}
+        self.close_tasks, self.release_tasks, self.releasing = {}, {}, {}
         # The card publisher (§5.7): started and stopped with the Runtime; the marks themselves persist in the store.
         self.cards_woken, self.card_tasks, self.card_retry = set(), {}, {}
         self.card_wake = self.card_pool = self.card_task = self.backfill_task = None
@@ -1713,13 +1691,14 @@ class Runtime:
         if self.cards_woken:
             self.card_wake.set()
         self.card_task = asyncio.create_task(self.card_publisher())
-        for session in self.sessions.values():
+        for session in list(self.sessions.values()):
             if session.adopted:
                 await session.start_io()
                 # A finite suffix already present at attachment is projected
                 # before this host binds; ongoing native work is not awaited.
                 await asyncio.gather(*(event.wait() for event in session.catchup.values()))
-                session.ready.set()
+                if (session.record.get('close') or {}).get('state') != 'closing' and not session.record.get('close_pending'):
+                    session.ready.set()
         self.observer.stopping = False
         await self._observer_spawn()
 
@@ -2167,7 +2146,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Reattach the same frontend and generation only after matching process, inherited lock, channel identities and committed offsets; retain uncertain inputs without replay and keep legacy pipe ownership distinct from warm attachment. Writes source reconciled false for each adopted session and seeds the observer: every attached session is observed once.,
+    #   comment=Reattach the same witnessed generation without input replay and mark source reconciled false; closing records finish from terminate after start, while failed setups are marked close_pending for the post-serve collector and are never readied.,
     # ]
     def reconstruct(self, record):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
@@ -2175,6 +2154,16 @@ class Runtime:
         if sid in self.sessions and record.get('channels') is not None:
             return  # Reconstruction cannot install a second writer in this host.
         self.retract_identity_mismatch(record)
+        failed_setup = record.get('state') == 'setup failed' or (
+            isinstance(record.get('start_failure'), dict) and not record['start_failure'].get('closed'))
+        if failed_setup:
+            record['close_pending'] = 'setup_failed'  # B4: mark only; no census or terminal act before serve
+        elif record.get('state') == 'closing':
+            from session_card import decider
+            record.setdefault('close', {'state': 'closing', 'generation': record['generation'],
+                                       'decider': decider('unknown')})
+        if (record.get('close') or {}).get('state') == 'closing' and not record.get('close_pending'):
+            record['close_pending'] = 'reconstruct'
         evidence = record['owner_evidence'] = owner_evidence(record)
         alive = bool(record.get('process_witness') and evidence.get('observed_process') == record['process_witness'])
         held = evidence['lock_held'] is True
@@ -2242,6 +2231,10 @@ class Runtime:
                 if process is not None:
                     process.close_readers()
                 record.update(owner='unknown', ownership_reason='same-owner attachment is unverified: ' + str(error))
+        if record.get('close_pending') and sid not in self.sessions:
+            # The post-serve collector owns the act, even when no channel writer can be adopted.
+            self.sessions[sid] = Native(self, record, None, None)
+            self.sessions[sid].adopted = False
         self.store.agy_put('execution', sid, record)
         self.warm[category].append(record['execution_id'])
 
@@ -2669,6 +2662,14 @@ class Runtime:
             'event': event, 'offset': offset, 'bytes': len(raw.encode()) + 1, 'callback_id': key})
         hook = {'callback_id': key, 'instance_id': instance_id, 'raw_sha256': fingerprint, 'generation': generation,
                 'event': event, 'payload': payload, 'cursor': cursor, 'state': 'observed'}
+        if record.get('state') in ('closing', 'closed') or (record.get('close') or {}).get('state') in ('closing', 'closed'):
+            from session_card import add_item, item
+            target = session.record if session is not None else record
+            target['items'] = add_item(target.get('items'), item(
+                target['execution_id'], generation, 'work_cut_by_close', raised_at=time.time(),
+                detail={'event': event, 'turn': target.get('active_response'), 'hook_cursor': cursor}))
+            if session is None:
+                self.store.agy_put('execution', sid, target)
         response, response_text = {}, None
         if session is None:
             hook['reason'] = 'native owner is not adopted after the observer gap; no insertion or input replay'
@@ -2832,12 +2833,15 @@ class Runtime:
     #   id=opc@agy_close,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Bound explicit Native.close by a timeout and the existing idle or operator-authority admission; report closed only after frontend absence and unheld owner lock, remove the attached observer when gone, and retain stored history and files.,
+    #   comment=Admit a close under the command lock through its durable closing record, then hand it to the host-owned close task; a caller waits with shield, a timeout cancels no close, and every answer carries card/1 rather than full state.,
     # ]
     async def close(self, execution_id, *, generation=None, only_if_idle=True, force=False,
                     authority=None, timeout=30.0):
-        """Bounded close around Native.close; leaves pipes unchanged and never replaces an unknown owner."""
+        """Admission is the only refusal point; the host owns every step after the durable closing record."""
         from .host import SendBusy
+        from . import close_task
+        from .card_writer import neon_card
+        from session_card import may_close, decider
         sid = host_id(execution_id)
         if type(only_if_idle) is not bool or type(force) is not bool:
             raise ValueError('only_if_idle and force must be booleans')
@@ -2851,57 +2855,53 @@ class Runtime:
         if generation is not None and (type(generation) is not int or generation != record['generation']):
             raise ValueError('Antigravity generation does not match')
         session = self.sessions.get(sid)
+
+        def answer(current):
+            source = self.store.agy_get('source', sid, current['generation']) or {}
+            closing = copy.deepcopy(current.get('close') or {})
+            card = neon_card(current, source=source)
+            return {'execution_id': current['execution_id'], 'generation': current['generation'],
+                    'closed': closing.get('state') == 'closed' and card['process']['absence_proved'],
+                    'timed_out': closing.get('timed_out', False), 'close': closing, 'card': card}
+
+        if (record.get('close') or {}).get('state') in ('closing', 'closed'):
+            return answer(session.record if session is not None else record)  # no second admission
+        if record.get('owner') == 'gone':
+            return answer(record)
         if session is None:
-            if record.get('owner') == 'gone':
-                evidence = record.get('owner_evidence') or {}
-                closed = bool(evidence.get('process_absent') is True and evidence.get('lock_held') is False)
-                return {'execution_id': record['execution_id'], 'generation': record['generation'],
-                        'closed': closed, 'timed_out': False, 'already_gone': True,
-                        'owner': 'gone', 'owner_evidence': copy.deepcopy(evidence),
-                        'state': await self.answer_state(record['execution_id'])}
-            raise RuntimeError('native owner is not attached to this host; inspect and settle manually, '
-                               'never replace an unknown owner')
+            if not force:
+                raise SendBusy('owner_uncertain', 'the native owner is not attached to this host')
+            if not await asyncio.to_thread(close_task._alive, record):
+                raise SendBusy('gone', 'the witnessed frontend is absent; its census and owner re-read end it by rule')
+            session = Native(self, record, None, None)  # terminate by witness, never a second native writer
         async with session.command_lock:
-            if session.record.get('owner') == 'gone':
-                self.sessions.pop(sid, None)
-                evidence = session.record.get('owner_evidence') or {}
-                closed = bool(evidence.get('process_absent') is True and evidence.get('lock_held') is False)
-                return {'execution_id': session.record['execution_id'], 'generation': session.record['generation'],
-                        'closed': closed, 'timed_out': False, 'already_gone': True,
-                        'owner': 'gone', 'owner_evidence': copy.deepcopy(evidence),
-                        'state': await self.answer_state(session.record['execution_id'])}
-            if session.record.get('owner') != 'owned':
-                raise RuntimeError('native ownership is uncertain; cannot close')
-            if only_if_idle and not force:
-                blocker = session.idle_blocker(include_tasks=True)
-                if blocker is not None:
-                    raise SendBusy(*blocker)
-            session.record.update(state='closing', close_requested_at=time.time(),
-                                  close_authority=authority.strip() if isinstance(authority, str) and authority.strip() else None)
+            record = session.record
+            if (record.get('close') or {}).get('state') in ('closing', 'closed'):
+                return answer(record)
+            gate = may_close(neon_card(record, source=session.transcript.source()),
+                             mode='forced' if force or not only_if_idle else 'operator')
+            if not gate['ok']:
+                raise SendBusy(gate['code'], 'the session close gate refuses: ' + gate['code'])
+            record.update(state='closing', close={
+                'state': 'closing', 'step': 'rpc', 'generation': record['generation'], 'timed_out': False,
+                'finished_by': None, 'decider': decider('unknown'), 'requested_at': time.time(), 'closed_at': None})
+            session.event('close_admitted', {'decider': record['close']['decider']})
             session.save()
-            await session.durable()  # the closing record is on disk before ACP session/close (part 1 R5)
+            fence = asyncio.create_task(session.durable())
             try:
-                await asyncio.wait_for(session.close(), timeout=timeout)
-            except TimeoutError:
-                session.record['close_timed_out'] = True
-                session.save()
-                return {'execution_id': session.record['execution_id'], 'generation': session.record['generation'],
-                        'closed': False, 'timed_out': True, 'already_gone': False,
-                        'owner': session.record.get('owner'),
-                        'owner_evidence': copy.deepcopy(session.record.get('owner_evidence') or {}),
-                        'state': await self.answer_state(session.record['execution_id'])}
-            evidence = session.record.get('owner_evidence') or {}
-            closed = bool(session.record.get('owner') == 'gone' and evidence.get('process_absent') is True
-                          and evidence.get('lock_held') is False)
-            if session.record.get('owner') == 'gone':
-                self.sessions.pop(sid, None)
-            if closed:
-                session.record['state'] = 'closed'
-                session.save()
-            return {'execution_id': session.record['execution_id'], 'generation': session.record['generation'],
-                    'closed': closed, 'timed_out': False, 'already_gone': False,
-                    'owner': session.record.get('owner'), 'owner_evidence': copy.deepcopy(evidence),
-                    'state': await self.answer_state(session.record['execution_id'])}
+                await asyncio.shield(fence)
+            except asyncio.CancelledError:
+                # Admission already wrote closing: a lost caller cannot strand it during the fence.
+                await fence
+                close_task.start(self, session, first_step='rpc' if session.process is not None else 'terminate')
+                raise
+            task = close_task.start(self, session, first_step='rpc' if session.process is not None else 'terminate')
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout)
+        except TimeoutError:
+            record['close']['timed_out'] = True
+            session.save()
+        return answer(record)
 
     def missing_hooks(self, session, cursor):
         """Record or verify Workflowy calls that had no PostToolUse hook; every effect goes through the session's (or

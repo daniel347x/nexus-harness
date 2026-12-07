@@ -118,8 +118,14 @@ some as advisories instead. Pending escalation review itself is not native
 work and does not prevent collection.
 
 The writer uses native `end_session` on channels or stdin EOF on pipes.
-Collection never signals the process. `input_close_queued` proves only
-admission; `process_exit` and `process_drains_settled` prove subsequent exit.
+P2 H2.3 ([ap:DSXMTG] rev 2.4; implementation [ap:0LDEJ5], branch only until H2
+activation) hands that actual end of input to the same `close_task.run` used by Neon.
+The task waits 30 s from the writer's journaled `stdin_closed`, then confirms the
+process witness and sends SIGTERM, waits 10 s, sends SIGKILL after another witness
+check, and waits 10 s. A survivor raises one `close_stuck` and is only waited for:
+no further signal or retry. Ordinary EOF exit records `natural_exit` with no signal.
+`input_close_queued` proves only admission; `process_exit` and
+`process_drains_settled` prove subsequent exit.
 There is no native atomic idle-and-close lease. The qualified envelope
 excludes cron and invisible detached work; arbitrary external descendants
 are not certified by an empty native task registry.
@@ -152,12 +158,22 @@ automatic continuation.
 their effects; observer retirement is an explicit maintenance operation,
 not the automatic collector.
 
-At native exit `NativeSession.exited` closes local stdin, waits for drains,
-closes the UUID lock descriptor and calls `Host.release_ended`, which removes
-the resident session and closes channel readers/pidfd. `channels.Process`
+At native exit `NativeSession.exited` closes local stdin, runs the generation's
+binding census on a worker thread, waits for drains, closes the UUID lock descriptor
+and calls `Host.release_ended`. It starts the idempotent release checklist: registry,
+generation tasks, channel readers/pidfd, Syncer watch and owner descriptor.
+The one-second lifecycle tick drives outstanding entries; five minutes outstanding
+raises `release_stuck`. The census detects binding orphans and defunct children;
+only an absent frontend's confirmed binding orphans are ended by `end_orphans`.
+`channels.Process`
 waits on a pidfd and reaps only its own child; an adopted owner's exit code
 can be explicitly unknown. Child-held pipes can delay reclamation without
 keeping the original native PID alive.
+
+Adoption distinguishes the close's journal evidence. `stdin_closed` keeps it closing
+and re-enters the shared task's 30 s wait without another EOF. Only
+`input_close_authorized`, with no actual end journal, restores the prior readiness,
+resets `close` to `none` and records `close_not_written`; nothing is reissued.
 
 Collection keeps the host session record, operating journals (`receipts`,
 `controls`, `permissions`, `incidents`, `recoveries`, `results`), retained

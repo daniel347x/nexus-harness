@@ -49,60 +49,57 @@ def test_u3_lifecycle_tick_checks_only_the_claude_registry(feed, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_u3_explicit_close_releases_the_registered_owner(feed):
+def test_u3_explicit_close_releases_the_registered_owner(feed, tmp_path, monkeypatch):
     async def scenario():
-        record = execution()
-        eid = put(feed, record)
-        feed.host.changed = asyncio.Event()
-        native = Native(feed, record, None, None)
-        native.process = SimpleNamespace(returncode=None)
-        feed.sessions[native.sid] = native
-        called = []
-
-        async def close():
-            called.append('native close')
-            record.update(owner='gone', owner_evidence={'process_absent': True, 'lock_held': False})
-            native.save()
-
-        native.close = close
-        answer = await feed.close(eid)
-        assert called == ['native close']
-        assert answer['closed'] and not answer['already_gone'] and not answer['timed_out']
-        assert native.sid not in feed.sessions
-        assert feed.store.agy_get('execution', native.sid)['state'] == 'closed'
+        from claude_headless import close_task
+        from test_neon_close_task import native as make_native
+        session, calls = make_native(feed, monkeypatch, tmp_path)
+        monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (session.process.exit() or True))
+        answer = await feed.close(session.record['execution_id'])
+        assert calls == ['session/close']
+        assert answer['closed'] and not answer['timed_out'] and 'state' not in answer
+        assert session.sid not in feed.sessions
+        assert feed.store.agy_get('execution', session.sid)['state'] == 'closed'
 
     asyncio.run(scenario())
 
 
-def test_u3_timed_out_close_keeps_closing_and_refuses_send(feed):
+def test_u3_timed_out_close_keeps_closing_and_refuses_send(feed, tmp_path, monkeypatch):
+    """Flipped on purpose by P2 §4.3 / H2.3: only the caller times out; the host finishes the close."""
     async def scenario():
-        record = execution()
-        eid = put(feed, record)
-        feed.host.changed = asyncio.Event()
-        native = Native(feed, record, None, None)
-        native.process = SimpleNamespace(returncode=None)
-        feed.sessions[native.sid] = native
+        from claude_headless import close_task
+        from test_neon_close_task import native as make_native
+        native, calls = make_native(feed, monkeypatch, tmp_path)
+        record = native.record
+        leave = asyncio.Event()
 
-        async def close():
-            # Exercise the owner's TimeoutError branch without a clock budget,
-            # a real process, or a sleeping test.
-            raise TimeoutError('Synthetic native close did not finish.')
+        async def rpc(method, params):
+            calls.append(method)
+            await leave.wait()
+            return {}
 
-        native.close = close
-        answer = await feed.close(eid)
+        native.rpc = rpc
+        monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (native.process.exit() or True))
+        answer = await feed.close(record['execution_id'], timeout=.001)
         assert answer['timed_out'] and not answer['closed']
-        assert record['state'] == 'closing' and record['close_timed_out']
+        assert record['state'] == 'closing' and record['close']['timed_out']
         assert feed.sessions[native.sid] is native
         before = feed.store.agy_version()
         with pytest.raises(SendBusy, match='closing'):
             await native.send(1, str(uuid.uuid4()), 'Fixture input.', 'Fixture input.', only_if_idle=True)
         assert feed.store.agy_version() == before
         assert feed.store.agy_records('receipt', native.sid) == []
+        task = feed.close_tasks[native.sid]
+        leave.set()
+        await task
+        assert record['close']['state'] == 'closed'
+        assert native.sid not in feed.sessions and calls == ['session/close']
 
     asyncio.run(scenario())
 
 
-def test_u3_failed_setup_without_a_spawn_keeps_the_registry_and_setup_task(feed):
+def test_u3_failed_setup_without_a_spawn_releases_the_generation(feed):
+    """P2 rev 2.4: failed setup owns its terminal act too, even before a frontend exists."""
     async def scenario():
         record = execution(state='registered', setup_complete=False, choices={'verified': False})
         put(feed, record)
@@ -118,19 +115,24 @@ def test_u3_failed_setup_without_a_spawn_keeps_the_registry_and_setup_task(feed)
         task = asyncio.create_task(native.setup())
         feed.setup_tasks[native.sid] = task
         await task
+        closing = feed.close_tasks.get(native.sid)
+        if closing:
+            await closing
         assert native.process is None and native.tasks == []
         assert native.ready.is_set() and task.done()
-        assert record['state'] == 'setup failed' and record['owner'] == 'owned'
+        assert record['state'] == 'closed' and record['owner'] == 'gone'
         assert record['terminal_error'] == {
             'category': 'runtime', 'message': 'RuntimeError: Synthetic setup failure before spawn.'}
-        assert feed.sessions[native.sid] is native
-        assert feed.setup_tasks[native.sid] is task
-        assert feed.store.agy_get('execution', native.sid)['state'] == 'setup failed'
+        assert native.sid not in feed.sessions
+        assert record['close']['finished_by'] == 'no_process'
+        assert record['close']['decider']['ref'] == 'setup_failed'
+        assert feed.store.agy_get('execution', native.sid)['state'] == 'closed'
 
     asyncio.run(scenario())
 
 
 def test_u3_natural_exit_keeps_native_registered_until_runtime_close(feed, tmp_path, monkeypatch):
+    """Flipped on purpose by P2 §4.9 / H2.3: natural exit releases without an operator close."""
     async def scenario():
         run = tmp_path / 'fixture generation'
         run.mkdir()
@@ -151,7 +153,7 @@ def test_u3_natural_exit_keeps_native_registered_until_runtime_close(feed, tmp_p
         async def wait():
             return 0
 
-        native.process = SimpleNamespace(wait=wait)
+        native.process = SimpleNamespace(wait=wait, returncode=0)
         native.tasks = [None, asyncio.create_task(drain('stdout')),
                         asyncio.create_task(drain('stderr'))]
         monkeypatch.setattr(host, 'witness', lambda pid: None)
@@ -162,12 +164,13 @@ def test_u3_natural_exit_keeps_native_registered_until_runtime_close(feed, tmp_p
             assert record['owner'] == 'gone' and record['exit_code'] == 0
             assert record['owner_evidence']['process_absent'] is True
             assert record['owner_evidence']['lock_held'] is False
-            assert feed.sessions[native.sid] is native
+            assert native.sid not in feed.sessions
+            assert record['release']['outstanding'] == [] and record['release']['released_at'] is not None
             retained = list(feed.store.db.execute(
                 'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=?',
                 (native.sid,)))
             result = await feed.close(eid, generation=1)
-            assert result['closed'] and result['already_gone'] and not result['timed_out']
+            assert result['closed'] and not result['timed_out']
             assert native.sid not in feed.sessions
             assert list(feed.store.db.execute(
                 'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=?',
