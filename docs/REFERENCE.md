@@ -1615,7 +1615,8 @@ Program Core's observations: `seat.started`, `seat.ended` (phase done · attenti
 (with its cause), `leg.changed` (a landed leg's with the `episode` its landing is attributed to), `conductor.seated`,
 `conductor.gone`, and the coarse lifecycle facts the state machine reads, never rung and never in the inbox's log
 (`oc_inbox_agent.RECORD_ONLY`, beside `pause.changed`): `session.closed` (its `proof` and typed `decider`),
-`session.captured`, `session.forgotten` (its `decider`). The Switchboard's verdicts and decisions:
+`session.captured`, `session.forgotten` (its `decider`), and the hold step's `hold.admitted`, `hold.released`,
+`hold.refused`, `hold.orphaned`. The Switchboard's verdicts and decisions:
 `socket.landed`, `seat.halted`, `seat.gone`, `seat.failed`, `seat.rested`, `seat.stalled`, `seat.waiting` (the
 watches' turn-end verdicts, classed by the delivery table), `timer.fired`, `commitment.changed`, `action.done`. Each row
 is written by the store for the module that records it, inside that module's own transaction; an unknown kind, or a
@@ -1694,11 +1695,22 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   only a 404 is `gone`; the step reads OpenCode before the Claude host and an idle session's inbox when it is updated
   (CF-06). Session rows take a store-wide `version` under an index identity (`index.session_changes`). Each start
   stamps `lifetime_class` (`vocab`, a Manager's launch labels `manager`; SessionView reads it, `unknown` unstamped);
-  `Meta.claims(ids)` reads standing, base and watch claims, none admitted as a hold; `engine.meta.holds.decider` is
-  the typed decider. The step records `session.closed` when a Claude card's owner turns `gone` or a Neon card's
-  absence is proved (decider: the card's typed `decider`, else `collector` for `close_reason: collected`, else
-  `unknown`) and `session.forgotten` (decider `unknown`) for a session gone with no History prune; the hourly
-  housekeeping records History's captures and prunes past its `history.facts` cursor (decider `history`).
+  `Meta.claims(ids)` reads standing, base and watch claims (a base claim only while the session is a value in the
+  seat-base map `packages/seatbases.json`, P3 [ap:Y1I5DT] E1.4); `engine.meta.holds.decider(kind, ref, attested)` is
+  the typed decider (`attested` true only where the host proved the caller; `keeper` is the engine's own rule). The
+  step records `session.closed` when a Claude card's owner turns `gone` or a Neon card's absence is proved (decider:
+  the card's typed `decider`, carried unchanged, else `collector` for `close_reason: collected`, else `unknown`) and
+  `session.forgotten` (decider `unknown`) for a session gone with no History prune; the hourly housekeeping records
+  History's captures and prunes past its `history.facts` cursor (decider `history`).
+- **Holds** (P3 E1.5, E1.6): after each step the keeper's `Meta.admit_holds` admits tenure, then base claims of
+  Claude and Neon sessions as holds on their cards (`seat_turn.hold`; a watch claim never), releases a hold whose claim
+  ended with a record (a handover or stand-down; leaving the seat-base map) with decider `keeper`, and records a hold
+  whose claim is gone with no record on two passes as `hold.orphaned`. It does nothing until the host lists `hold`
+  (`health.implemented`, `antigravity_operations`); `seat_turn.hold`, `release` and `close` answer `not_advertised`
+  until then, with no fallback, and refuse OpenCode (`no_holds`, `no_process`). `oc.sh seat close ID [--force]
+  [--why REF] [--decider dan|manager]` is the by-hand close: the calling session's decider, its private binding passed
+  for the host to prove; with no calling session `--decider` is required. Every start that names a socket stamps
+  `oc_landing.result_boundary` (Neon's starts and both quick starts so far) and keeps it with its first-input record.
 - **The files:** each program's diary (`events.jsonl`, its journal events, appended) and shape (`shape.json`) under
   `‹library_dir›/engine/programs/‹program›/`, written by the keeper's Program Core step. They are exports, rebuildable,
   never read to decide anything; backed up as group L ([backup](backup.md)).
