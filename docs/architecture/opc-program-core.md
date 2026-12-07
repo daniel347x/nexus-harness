@@ -139,11 +139,19 @@ flowchart LR
     H -->|"hold_orphaned after two passes without a claim or ending record"| IT
     CEN["Daily census: standing item raise / clear --json"] --> WQ
     IT --> WQ["watch role: seats_items and seats_item_keys<br/>disposed keys stay indexed until their cause ends"]
+    TXB -->|"after tx B: facts per row (class, program state, Conductor, holds, boundary)"| JD["watch.judge: the default judged again;<br/>part 2's final-close deadline"]
+    JD --> WQ
     WQ -->|"items nudge, 30 min undisposed"| WS["Existing watch holder"]
     WS -->|"close / stay / release, typed watch_seat item:N"| HOST
     WS -->|"dan disposition"| DAN["Classed watch-item card: inbox batch to Dan"]
-    WQ -->|"new for 24 h: keeper, undisposed:24h"| DAN
-    WQ -->|"stay ends or dan / steer / todo reaches 7 days<br/>cause still indexed"| WQ
+    WS -->|"owner disposition"| OWN["Owner card: terminal act and deadline"]
+    OWN -->|"a job's live Conductor: oc_steer's program relay, Standing seats writes"| CON["Program's Conductor"]
+    OWN -->|"else the Manager on duty; a Manager's: the Desk, else Dan"| DAN
+    WQ -->|"new for 24 h, default close or owner: keeper, undisposed:24h"| OWN
+    WQ -->|"new for 24 h, default dan (close_stuck, release_stuck)"| DAN
+    WQ -->|"new for 24 h, hold_orphaned: keeper, orphaned:24h"| HOST
+    WQ -->|"OpenCode item at its deadline: OpenCode's own abort, keeper final:reason"| OC["OpenCode service"]
+    WQ -->|"stay ends or dan / owner / steer / todo reaches 7 days<br/>cause still indexed"| WQ
     K --> HOUR["Hourly housekeeping"]
     HOUR --> PRUNE["index.prune: quiet session rows"]
     HOUR --> HIST["_history_facts: session.captured and session.forgotten, decider history"]
@@ -175,14 +183,28 @@ The intake also raises Program Core's `socket_unresolved`, OpenCode's bounded
 `work_unknown` and `never_started`, and the hold step's `hold_orphaned`.
 
 `engine.seats.watch` owns the queue's dispositions and their terms. A `stay` ends at
-its expiry or when its hold no longer stands; `dan`, `steer` and `todo` last seven
-days. A still-indexed cause then reopens with a fresh nudge and 24-hour age, keeping
-its earlier disposition as history. The existing watch role has one more `nudge`
-duty, not a new seat or duty kind. Its holder alone disposes items through
-`oc.sh standing item watch`; host refusals leave the item new. Both deliberate
-`dan` cards and the keeper's 24-hour cards use the existing classifying
+its expiry or when its hold no longer stands; `dan`, `owner`, `steer` and `todo` last
+seven days, except the reasons P3 §4.6 gives no term. A still-indexed cause then
+reopens with a fresh nudge and 24-hour age, keeping its earlier disposition as
+history. The existing watch role has one more `nudge` duty, not a new seat or duty
+kind. Its holder alone disposes items through `oc.sh standing item watch`; host
+refusals leave the item new.
+
+A row's default is not fixed at intake (P3 rev 2.5, L4): after tx B, Meta hands
+`watch.judge` its facts for each new row (the session's class, its program's status,
+version and Conductor, its holds and last native boundary), and the owner judges the
+default again when they change, at a reopen and at the 24-hour step. An `owner` card
+goes to the session's nearest live owner: a job's live Conductor through oc_steer's
+program relay, labelled `Standing seats writes:`; else the Manager on duty; a
+Manager's to the Desk, else Dan. It names the terminal act (`oc.sh seat close ‹id›
+--force`; for OpenCode `oc.sh seat cancel ‹ses_…›`) and part 2's final-close deadline.
+Cards to the Manager, the Desk and Dan use the existing classifying
 `oc_inbox_agent.alert` ingress and the `watch-item` batch row in `delivery.toml`
-(Conductor ruling [ap:38FV1L]), with no new Switchboard event.
+(Conductor ruling [ap:38FV1L]), never `Seats.deliver`, with no new Switchboard event.
+The keeper's 24-hour step sends a `close` or `owner` default to that owner, a `dan`
+default to Dan, and releases an orphaned hold itself; an OpenCode item's cause that
+still stands at its deadline gets OpenCode's own abort from the keeper, never on a
+Manager, a held session or one active within 48 hours, and never a close.
 
 `Meta._records` re-reads tracked roots and already indexed leg nodes on journal
 writes. `_read_children` reads the stored record kinds of the listing once

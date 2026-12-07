@@ -1,12 +1,22 @@
-"""The existing watch role's item duty (P3 [ap:Y1I5DT] §4.5 to §4.8, E2).
+"""The existing watch role's item duty (P3 [ap:Y1I5DT] §4.5 to §4.8, E2; rev 2.5).
 
 Every producer uses one key index in the role queue. Dispositions are this queue's facts, never written back to a
 host. An indexed key stays admitted while disposed; only its producer clearing the cause removes the key.
+
+Rev 2.5 (DECISION [ap:GMDYNE]): a row's default is judged again from Meta's facts (``judge``, L4). ``owner`` hands an
+item to its session's nearest live owner (``owner_of``) through the classed ingress, never ``Seats.deliver``: oc_steer's
+program relay to a Conductor, ``oc_inbox_agent.alert`` to the Manager on duty or the Desk. The keeper's 24-hour step
+(``escalate``) goes to that owner, releases an orphaned hold itself, and an OpenCode item ends by OpenCode's own abort,
+the keeper's at its deadline (``final_abort``): every item ends.
 """
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import json
+import os
+import re
+import tempfile
 import time
 
 from session_card import decider
@@ -17,28 +27,37 @@ from .clock import Refused
 ROLE = "watch"
 DAY = 86400
 TERM = 7 * DAY
+FINAL_S = 2 * DAY   # part 2 §4.1's final bound (its §3.3 FINAL_S): 48 h with no native boundary
 SOURCES = ("card", "program_core", "census")
-DISPOSITIONS = ("close", "stay", "dan", "release", "steer", "todo")
-# The operator gate refuses unknown work, runtime turns and schedules even on a completed job. Those defaults
-# explicitly force; never_started and class_unknown are accepted by the operator gate without force.
+DISPOSITIONS = ("close", "stay", "dan", "owner", "release", "steer", "todo")
+TERMED = ("dan", "owner", "steer", "todo")   # §4.5: seven days while the cause stays open (owner's term is dan's)
+# §4.6: once, with no term: no live session to come back to, or a cause only the kernel or a restart ends
+NO_TERM = ("class_unknown", "work_cut_by_close", "envelope_unreviewed", "close_stuck", "release_stuck")
+# §4.6's first two rows: close for a job of a done or sealed program or of none, else the session's owner. Forced where
+# the operator gate refuses (part 2 §4.8.1): an advisory and a collection refusal bind the collector only.
+FORCED = {"stalled": True, "work_unknown": True, "self_started_turn": True, "schedule": True,
+          "schedule_unknown": True, "never_started": False, "collection_refused": False}
+STUCK = (*FORCED, "owner_uncertain")   # a session whose own one of these stands is stuck: no owner of another's item
+OPENCODE_ITEMS = ("work_unknown", "never_started")   # Program Core's own OpenCode items (§4.7)
+# The rest of §4.6's table: reasons whose default no session fact moves (None: no default, it ends by part 2's rule)
 DEFAULTS = {
-    "work_unknown": {"how": "close", "force": True},
-    "self_started_turn": {"how": "close", "force": True},
-    "schedule": {"how": "close", "force": True},
-    "schedule_unknown": {"how": "close", "force": True},
-    "never_started": {"how": "close", "force": False},
-    "class_unknown": {"how": "close", "force": False},
-    "owner_uncertain": {"how": "dan"},
+    "class_unknown": {"how": "todo"},
     "close_stuck": {"how": "dan"},
     "release_stuck": {"how": "dan"},
-    "defunct_child": {"how": "dan"},
-    "orphan_descendant": {"how": "dan"},
+    "defunct_child": {"how": None},
+    "orphan_descendant": {"how": None},
     "work_cut_by_close": {"how": "steer"},
     "hold_orphaned": {"how": "release"},
-    "socket_unresolved": {"how": "close", "force": False},
     "envelope_unreviewed": {"how": "todo"},
 }
+# Meta's facts a judgment compares (``judge``); the deadline's inputs are refreshed at a reopen, the 24-hour step and
+# a passed deadline, so a busy session's boundary never rewrites its row each pass
+JUDGED = ("class", "program", "program_status", "version", "conductor", "conductor_live", "held", "frontend",
+          "lock_holders")
+TO_WORDS = {"conductor": "its program's Conductor", "manager": "the Manager on duty",
+            "desk": "the Desk, acting for Dan (else Dan)"}
 INTAKE_CURSOR = "meta:cards"   # the watch owner commits this cursor with the items each Meta page projected
+_SESSION = re.compile(r"(?:cc-|agy-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_\w+")
 
 
 class ActFailed(RuntimeError):
@@ -60,10 +79,32 @@ def key_text(key: list) -> str:
     return json.dumps(key, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def default_for(item: dict, *, source: str) -> dict:
-    """P3 §4.6's default, from typed identity and the program's status, or the census line's first move."""
+def _opencode(subject) -> bool:
+    return str(subject).startswith("ses_")
+
+
+def _session(subject) -> bool:
+    return bool(_SESSION.fullmatch(str(subject or "")))
+
+
+def _facts(entry_or_item: dict, judged: dict | None = None) -> dict:
+    """An item's detail with Meta's latest facts over it (a fact Meta could not read leaves the detail's)."""
+    item = entry_or_item.get("item", entry_or_item)
+    judged = entry_or_item.get("judged") if judged is None and "item" in entry_or_item else judged
+    return {**(item.get("detail") or {}), **{k: v for k, v in (judged or {}).items() if v is not None}}
+
+
+# @beacon[
+#   id=engine-watch@default_for,
+#   slice_labels=opc-engine,opc-watch-items,
+#   kind=ast,
+#   comment=P3 rev 2.5 §4.5/§4.6: DEFAULTS as a function of the item, its session's class and its program's Program Core state, never fixed at intake. A stuck job of a done/sealed program or of none closes (forced where the operator gate refuses); any other stuck session, an OpenCode item and an unknown owner go to its owner; class_unknown is a to-do; an absent frontend's owner_uncertain, defunct_child and orphan_descendant have none; close_stuck/release_stuck are Dan's; census lines keep their first move.,
+# ]
+def default_for(item: dict, *, source: str, facts: dict | None = None) -> dict:
+    """P3 §4.6's default: a function of the item, its session's class and its program's Program Core state (§4.5,
+    L4), never a value fixed at intake. ``facts`` is Meta's latest judgment (``judge``), over the item's own detail."""
     reason = item["reason"]
-    detail = item.get("detail") or {}
+    detail = _facts(item, facts)
     subject = item["key"][0]
     if source == "census":
         # The census producer sets this explicit seam after the destination declares arrival. There is no arrival
@@ -71,15 +112,25 @@ def default_for(item: dict, *, source: str) -> dict:
         if str(subject).startswith("workflowy") or detail.get("after_arrival") is True:
             return {"how": "dan"}
         return {"how": "steer", "target": detail["owner"]} if detail.get("owner") else {"how": "dan"}
-    base = reason.split(":", 1)[0]
-    default = copy.deepcopy(DEFAULTS.get(base, {"how": "dan"}))
-    if base in ("work_unknown", "self_started_turn", "schedule", "schedule_unknown", "never_started", "class_unknown"):
-        if detail.get("class") != "job" or (detail.get("program") and
-                                            detail.get("program_status") not in ("done", "sealed")):
-            return {"how": "dan"}
-    if base == "socket_unresolved" and detail.get("class") != "job":
-        return {"how": "dan"}
-    return default
+    base, _, code = reason.partition(":")
+    cls = detail.get("class")
+    finished = not detail.get("program") or detail.get("program_status") in ("done", "sealed")
+    if base in FORCED:
+        if _opencode(subject):   # OpenCode has no process to close (no_process): its owner's abort ends it (§4.6)
+            return {"how": "owner"}
+        if cls == "job" and finished:
+            return {"how": "close", "force": FORCED[base] and not (base == "stalled" and code == "advisory")}
+        return {"how": "owner"}
+    if base == "owner_uncertain":
+        if detail.get("frontend") == "absent":   # ends by rule (part 2 §4.1, §4.9), unless a foreign process holds its lock
+            foreign = any(h.get("binding") is not True for h in detail.get("lock_holders") or ())
+            return {"how": "owner", "recovery": "lock"} if foreign else {"how": None}
+        if cls == "job" and finished and detail.get("frontend") == "alive":
+            return {"how": "close", "force": True}   # terminate by witness (part 2 §4.3)
+        return {"how": "owner"}
+    if base == "socket_unresolved":
+        return {"how": "close", "force": False} if cls == "job" else {"how": "dan"}
+    return copy.deepcopy(DEFAULTS.get(base, {"how": "dan"}))
 
 
 def prepare_intake(store) -> None:
@@ -255,7 +306,7 @@ def reconcile(store, subject, items, *, source: str, at: float, reasons=None) ->
 #   id=engine-watch@reopen,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=Reopen an indexed cause when its disposition's term ends: stay at expiry or the card's early hold release, dan/steer/todo after seven days. Reset the queue's nudge and 24-hour age to reopened_at while keeping the old disposition as history; a cleared cause never reopens.,
+#   comment=Reopen an indexed cause when its disposition's term ends: stay at expiry or the card's early hold release, dan/owner/steer/todo after seven days (P3 rev 2.5 E2.2: the check includes owner), except a reason §4.6 gives no term (class_unknown, work_cut_by_close, envelope_unreviewed, close_stuck, release_stuck). Reset the queue's nudge and 24-hour age to reopened_at while keeping the old disposition as history; a cleared cause never reopens.,
 # ]
 def reopen(store, cards: dict, *, at: float) -> list[int]:
     """Reopen only settled, still-indexed causes whose term has ended. Missing card evidence decides no early release."""
@@ -266,7 +317,8 @@ def reopen(store, cards: dict, *, at: float) -> list[int]:
             if entry["state"] != "settled" or not disposed:
                 continue
             how = disposed.get("how")
-            ended = how in ("dan", "steer", "todo") and at >= float(disposed["at"]) + TERM
+            ended = (how in TERMED and entry["item"]["reason"].split(":", 1)[0] not in NO_TERM
+                     and at >= float(disposed["at"]) + TERM)
             if how == "stay":
                 expiry = entry.get("until")
                 ended = expiry is not None and at >= float(expiry)
@@ -281,6 +333,85 @@ def reopen(store, cards: dict, *, at: float) -> list[int]:
     return reopened
 
 
+def stuck(store) -> set:
+    """The sessions whose own stuck cause stands in the queue (§4.6: a Conductor itself stuck owns no one's item)."""
+    return {e["item"]["key"][0] for e in indexed(store) if e["item"]["reason"].split(":", 1)[0] in STUCK}
+
+
+# @beacon[
+#   id=engine-watch@owner_of,
+#   slice_labels=opc-engine,opc-watch-items,
+#   kind=ast,
+#   comment=P3 rev 2.5 §4.6: the nearest live owner above an item's session that is not the session itself. A job goes to its program's Conductor unless that Conductor is the session, closed or itself stuck; then, and for a Conductor or a standing, base or unknown session, the Manager on duty; a Manager to the Desk (else Dan's card, by the batch's own Desk offer). A census line's owner is its default's program; None when no owner can be named.,
+# ]
+def owner_of(entry: dict, *, stuck: set | frozenset = frozenset()) -> dict | None:
+    """P3 §4.6's responsible owner → ``{to: conductor | manager | desk, program, session}``, or None when no owner can
+    be named (no session subject, or no class). ``stuck``: the sessions whose own stuck cause stands (``stuck``)."""
+    item = entry["item"]
+    facts = _facts(entry)
+    subject, program = item["key"][0], facts.get("program")
+    if entry.get("source") == "census":
+        target = (entry.get("default") or {}).get("target")
+        return {"to": "conductor", "program": target, "session": None} if target else None
+    cls = facts.get("class")
+    if not cls or not _session(subject):
+        return None
+    if cls == "manager":
+        return {"to": "desk", "program": program, "session": None}
+    conductor = facts.get("conductor")
+    if (cls == "job" and program and conductor and conductor != subject and facts.get("conductor_live")
+            and conductor not in stuck):
+        return {"to": "conductor", "program": program, "session": conductor}
+    return {"to": "manager", "program": program, "session": None}
+
+
+def deadline(entry: dict) -> float:
+    """Part 2 §4.1's final-close deadline as last judged (``judge``): FINAL_S after the latest of the raising, a stays
+    release naming the item and the session's last native boundary; the raising alone before any judgment. Its inputs
+    only move later, so a stored deadline is never later than the collector's."""
+    judged = entry.get("judged") or {}
+    return float(judged["deadline"]) if judged.get("deadline") is not None else \
+        float(entry["item"]["raised_at"]) + FINAL_S
+
+
+# @beacon[
+#   id=engine-watch@judge,
+#   slice_labels=opc-engine,opc-watch-items,opc-program-core,
+#   kind=ast,
+#   comment=P3 rev 2.5 §4.5 (L4): Meta hands its facts for each row (session class, program state and version, Conductor and its liveness, holds, last native boundary, a stays release, the host's owner evidence); the owner judges the default again and computes part 2 §4.1's deadline, written only when the facts changed, at a reopen, at the 24-hour step or past a stored deadline, in one seats transaction. So an item filed while its program ran becomes close once the program is done.,
+# ]
+def judge(store, facts: dict, *, at: float) -> list[int]:
+    """``facts``: {n: Meta's facts for that row} → the rows judged again (their ``judged`` and ``default`` written)."""
+    if not facts:
+        return []
+    written = []
+    with queue.edit(store, ROLE) as doc:
+        for n, found in facts.items():
+            entry = doc["items"].get(str(n))
+            if entry is None:
+                continue
+            old = entry.get("judged") or {}
+            last = float(old.get("at") or 0)
+            since = float(entry.get("reopened_at", entry["item"]["raised_at"]))
+            due = (not old or any(old.get(k) != found.get(k) for k in JUDGED)
+                   or float(entry.get("reopened_at") or 0) > last                    # reopened since its last judgment
+                   or at >= since + DAY > last                                        # its 24-hour step
+                   or (old.get("deadline") is not None and at >= float(old["deadline"]) > last))   # a passed deadline
+            if not due:
+                continue
+            latest = max(float(entry["item"]["raised_at"]), float(found.get("stays_released_at") or 0),
+                         float(found.get("boundary_at") or 0))
+            judged = {**{k: found.get(k) for k in JUDGED}, "boundary_at": found.get("boundary_at"),
+                      "stays_released_at": found.get("stays_released_at"), "deadline": latest + FINAL_S, "at": at}
+            entry.update(judged=judged, default=default_for(entry["item"], source=entry["source"], facts=judged))
+            written.append(int(n))
+    return written
+
+
+def _when(ts) -> str:
+    return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
 def _item_words(entry: dict) -> str:
     item = entry["item"]
     subject, generation, reason = item["key"]
@@ -290,20 +421,109 @@ def _item_words(entry: dict) -> str:
             "The watch seat asks Dan to decide this item.")
 
 
-def _dan(seats, entry: dict):
-    # Conductor ruling [ap:38FV1L]: use the one classifying ingress, not an unclassed Seats.deliver("manager").
+def _owner_words(entry: dict, route: dict, *, by: str) -> str:
+    """The owner's card (§4.6): the item, the terminal act and the final-close deadline as part 2 §4.1 computes it."""
+    item = entry["item"]
+    subject, generation, reason = item["key"]
+    facts = _facts(entry)
+    cls = facts.get("class") or "unknown"
+    detail = json.dumps(item.get("detail") or {}, ensure_ascii=False, sort_keys=True)
+    if entry.get("source") == "census":   # a census line names no session: its first move is its owning program's
+        to = ("so its first move is yours" if route["to"] == "conductor" else
+              f"and no Conductor of it took this, so it comes to {TO_WORDS[route['to']]}")
+        return (f"Watch item {entry['n']} (watch-item:{key_text(item['key'])}): census line {subject}, {reason}, "
+                f"generation {generation}. Raised at {_when(item['raised_at'])}. Detail: {detail}. It names "
+                f"{route['program']} as its owner, {to} (by {by}).")
+    if _opencode(subject):
+        act = (f"`oc.sh seat cancel {subject} --note \"watch item {entry['n']}\"`, OpenCode's own abort of its turn "
+               "(it closes nothing)")
+        end = (f"If nobody acts, the keeper sends that abort itself, not before {_when(deadline(entry))} (48 h with no "
+               "native boundary; never on a Manager or a held session).")
+    else:
+        act = f"`oc.sh seat close {subject} --force`"
+        end = ("A Manager and a held session are never final-closed: it ends only by its owner's act."
+               if cls == "manager" or facts.get("held") else
+               f"If nobody acts, part 2's collector closes it at its final bound, not before {_when(deadline(entry))} "
+               "(48 h with no native boundary, from the latest of the raising, a stays release and its last boundary).")
+    if (entry.get("default") or {}).get("recovery") == "lock":   # part 2 §4.8.1: a foreign owner-lock holder
+        act = ("check the owner-lock holder named in the detail and stop it by hand if it is not the harness's; the "
+               f"next re-read then proves absence (else {act})")
+    program = f", program {facts['program']}" if facts.get("program") else ""
+    return (f"Watch item {entry['n']} (watch-item:{key_text(item['key'])}): {subject}, generation {generation}, "
+            f"{reason}, class {cls}{program}. Raised at {_when(item['raised_at'])}. Detail: {detail}. For "
+            f"{TO_WORDS[route['to']]}, its responsible owner, by {by}. Its terminal act: {act}. {end}")
+
+
+def _alert(entry: dict, text: str):
+    # Conductor ruling [ap:38FV1L]: the one classifying ingress, never an unclassed Seats.deliver("manager").
     import oc_inbox_agent
     from .handover import STANDING_SENDER
     detail = entry["item"].get("detail") or {}
-    return oc_inbox_agent.alert(_item_words(entry), kind="watch-item", program=detail.get("program"),
-                                sender=STANDING_SENDER)
+    return oc_inbox_agent.alert(text, kind="watch-item", program=detail.get("program"), sender=STANDING_SENDER)
+
+
+def _dan(seats, entry: dict):
+    return _alert(entry, _item_words(entry))
+
+
+def _relay(program: str, text: str) -> bool:
+    """One card to a program's Conductor through oc_steer's program relay, in this process, under the engine's own
+    label (``Standing seats writes:``, stamped engine · script; never the caller's, never Dan's) → whether it was
+    handed over (sent, or bound and unconfirmed: never resent). False only when nothing went out."""
+    import oc_inbox_agent
+    from ..door import ClaudeAdapter
+    from .handover import STANDING_SENDER
+    seen: dict = {}
+    fd, path = tempfile.mkstemp(prefix="watch-owner-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        rc, _ = oc_inbox_agent.steer([program, "--asks", "--file", path, "--deliver-wait",
+                                      f"{ClaudeAdapter.STEER_WATCH:g}"], engine=STANDING_SENDER,
+                                     on_dispatch=lambda info: seen.setdefault("dispatched", info),
+                                     on_delivered=lambda info: seen.setdefault("delivered", info))
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return rc == 0 or bool(seen)
+
+
+# @beacon[
+#   id=engine-watch@_owner,
+#   slice_labels=opc-engine,opc-watch-items,
+#   kind=ast,
+#   comment=P3 rev 2.5 §4.6's delivery: a Conductor's card through oc_steer's program relay under the engine's own label; one no Conductor took passes to the next owner up, the Manager on duty; the Manager's and the Desk's through oc_inbox_agent.alert (kind watch-item, batch), never Seats.deliver. The card names the terminal act and part 2 §4.1's deadline. Returns the route taken.,
+# ]
+def _owner(entry: dict, route: dict, *, by: str) -> dict:
+    """Hand the item to its owner → the route taken."""
+    if route["to"] == "conductor":
+        if _relay(route["program"], _owner_words(entry, route, by=by)):
+            return route
+        route = {**route, "to": "manager", "session": None}   # no Conductor took it: the next owner up
+    _alert(entry, _owner_words(entry, route, by=by))
+    return route
+
+
+def _release(entry: dict, by: dict) -> None:
+    """Release each hold an orphaned-hold item names, through the owner's router; a refusal records nothing."""
+    import seat_turn
+    subject, detail = entry["item"]["key"][0], entry["item"].get("detail") or {}
+    refs = [h["ref"] for h in detail.get("holds") or () if h.get("ref") is not None]
+    if not refs and detail.get("ref") is not None:
+        refs = [detail["ref"]]
+    for ref in dict.fromkeys(refs):
+        asked = seat_turn.release(subject, ref, by)
+        if not asked.get("ok"):
+            raise ActFailed(asked)
 
 
 # @beacon[
 #   id=engine-watch@act,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=The watch holder's disposition verb: Seats.holds supplies the existing refusal; close, stays hold and release route through seat_turn with watch_seat item:N attribution, dan is the classed batch card, steer/todo record the seat's own cited act. A failed owner act records no disposition; force and departures require why as P3 specifies.,
+#   comment=The watch holder's disposition verb: Seats.holds supplies the existing refusal; close, stays hold and release route through seat_turn with watch_seat item:N attribution, dan is the classed batch card, owner the card to the session's nearest live owner (§4.6, rev 2.5; Dan's card when no owner can be named, recording the path taken), steer/todo record the seat's own cited act. A failed owner act records no disposition; force and departures require why as P3 specifies.,
 # ]
 def act(seats, n: int, *, session: str, how: str, at: float | None = None,
         until: float | None = None, force: bool = False, why: str | None = None) -> dict:
@@ -317,7 +537,8 @@ def act(seats, n: int, *, session: str, how: str, at: float | None = None,
     default = entry["default"]
     how = default["how"] if how == "default" else how
     if how not in DISPOSITIONS:
-        raise ValueError(f"an item's disposition is one of {', '.join(DISPOSITIONS)}")
+        raise ValueError(f"an item's disposition is one of {', '.join(DISPOSITIONS)}"
+                         + ("; this item has no default: part 2's rule ends it" if default.get("how") is None else ""))
     if force and not why:
         raise ValueError("--force needs --why")
     if how != default["how"] and not why:
@@ -329,6 +550,7 @@ def act(seats, n: int, *, session: str, how: str, at: float | None = None,
     at = time.time() if at is None else at
     subject = entry["item"]["key"][0]
     by = decider("watch_seat", f"item:{n}")
+    route = None
     import seat_turn
     if how == "close":
         asked = seat_turn.close(subject, by, force=bool(force or (default.get("force") if default["how"] == how else False)))
@@ -339,18 +561,16 @@ def act(seats, n: int, *, session: str, how: str, at: float | None = None,
         if not asked.get("ok"):
             raise ActFailed(asked)
     elif how == "release":
-        detail = entry["item"].get("detail") or {}
-        refs = [h["ref"] for h in detail.get("holds") or () if h.get("ref") is not None]
-        if not refs and detail.get("ref") is not None:
-            refs = [detail["ref"]]
-        for ref in dict.fromkeys(refs):
-            asked = seat_turn.release(subject, ref, by)
-            if not asked.get("ok"):
-                raise ActFailed(asked)
-    elif how == "dan":
-        if entry["state"] == "settled" and (entry["item"].get("disposed") or {}).get("how") == "dan":
-            return entry
-        _dan(seats, entry)
+        _release(entry, by)
+    elif how in ("dan", "owner"):
+        if entry["state"] == "settled" and (entry["item"].get("disposed") or {}).get("how") == how:
+            return entry   # already handed on: a second one sends nothing
+        route = owner_of(entry, stuck=stuck(seats.store)) if how == "owner" else None
+        if route is None:   # Dan's card, or no owner can be named (E2.5's rule for the same case): the path taken
+            _dan(seats, entry)
+            how = "dan"
+        else:
+            route = _owner(entry, route, by="the watch seat's disposition")
     with seats.store.write("seats"):
         with queue.edit(seats.store, ROLE) as doc:
             current = doc["items"][str(n)]
@@ -358,6 +578,8 @@ def act(seats, n: int, *, session: str, how: str, at: float | None = None,
                 current["until"] = until
             if why:
                 current["why"] = why
+            if how == "owner":
+                current["owner"] = route
         return dispose(seats.store, n, by=by, how=how, at=at)
 
 
@@ -365,16 +587,79 @@ def act(seats, n: int, *, session: str, how: str, at: float | None = None,
 #   id=engine-watch@escalate,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=Each keeper pass, send still-new watch items aged 24 hours by the same classed Dan card path, then dispose them with keeper, undisposed:24h and attested false. Reopened items count from their new term; failed delivery leaves the item new for the next pass.,
+#   comment=P3 rev 2.5 E2.5, each keeper pass: a watch item still new 24 hours after it was raised or reopened goes by its current default: close or owner (and a census line's steer) to its responsible owner by the owner path, else Dan's card when no owner can be named; a dan default (close_stuck, release_stuck, the dan rows) by Dan's card; an orphaned hold released by the keeper itself (keeper, orphaned:24h). None, steer and to-do defaults are not escalated. Disposed keeper undisposed:24h with the path taken; a failure leaves its item new and the others go on.,
 # ]
-def escalate(seats, *, at: float) -> list[int]:
-    """The 24-hour rule, run by ``Seats.step`` independently of its declared duty kinds."""
-    sent = []
+def escalate(seats, *, at: float, failed: list | None = None) -> list[int]:
+    """The 24-hour rule, run by ``Seats.step`` independently of its declared duty kinds → the items handed on. A
+    failed item is named in ``failed`` and stays new for the next pass."""
+    sent, standing = [], stuck(seats.store)
     for entry in queue.open_items(queue.read(seats.store, ROLE)):
         since = entry.get("reopened_at", entry["item"]["raised_at"])
         if entry["state"] != "new" or at < float(since) + DAY:
             continue
-        _dan(seats, entry)
-        dispose(seats.store, entry["n"], by=decider("keeper", "undisposed:24h"), how="dan", at=at)
+        how = (entry.get("default") or {}).get("how")
+        census_steer = entry.get("source") == "census" and how == "steer"
+        if how not in ("close", "owner", "dan", "release") and not census_steer:
+            continue
+        try:
+            route = None
+            if how == "release":   # the keeper releases an orphaned hold itself (rev 2.5)
+                by = decider("keeper", "orphaned:24h")
+                _release(entry, by)
+                path = "release"
+            else:
+                by = decider("keeper", "undisposed:24h")
+                route = owner_of(entry, stuck=standing) if how != "dan" else None
+                if route is None:
+                    _dan(seats, entry)
+                    path = "dan"
+                else:
+                    route = _owner(entry, route, by="the keeper's 24-hour rule")
+                    path = "owner"
+            with seats.store.write("seats"):
+                if route is not None:
+                    with queue.edit(seats.store, ROLE) as doc:
+                        doc["items"][str(entry["n"])]["owner"] = route
+                dispose(seats.store, entry["n"], by=by, how=path, at=at)
+        except Exception as error:  # noqa: BLE001 — one item's failure never stops another's
+            if failed is not None:
+                failed.append(f"item {entry['n']}: {type(error).__name__}: {' '.join(str(error).split())[:160]}")
+            continue
         sent.append(entry["n"])
     return sent
+
+
+# @beacon[
+#   id=engine-watch@final_abort,
+#   slice_labels=opc-engine,opc-watch-items,
+#   kind=ast,
+#   comment=P3 rev 2.5 §4.6 Every item ends, E2.5: an OpenCode item (work_unknown, never_started) whose cause still stands at its final deadline gets OpenCode's own abort from the keeper (oc_client.oc_interrupt; decider keeper, ref final:reason), once per deadline, under part 2 §4.1's exclusions exactly: never a manager-class session, never a held session, never one with a native boundary in the last 48 h (Meta's judged facts; none judged, none sent). It aborts a turn and never closes a session (NP6).,
+# ]
+def final_abort(seats, *, at: float, failed: list | None = None) -> list[int]:
+    """The keeper's OpenCode abort at an item's deadline → the items it was sent for."""
+    done = []
+    for entry in indexed(seats.store):
+        subject, reason = entry["item"]["key"][0], entry["item"]["reason"]
+        judged = entry.get("judged") or {}
+        if not _opencode(subject) or reason not in OPENCODE_ITEMS or not judged:
+            continue
+        final = deadline(entry)
+        if _facts(entry).get("class") == "manager" or judged.get("held") or at < final \
+                or entry.get("final_at") == final:
+            continue
+        try:
+            import oc_client
+            status, answer = oc_client.oc_interrupt(subject)
+            if not 200 <= int(status or 0) < 300:
+                raise ActFailed({"code": f"http_{status}", "reason": f"OpenCode answered {status}: {answer}"})
+            by = decider("keeper", f"final:{reason}")
+            with seats.store.write("seats"):
+                with queue.edit(seats.store, ROLE) as doc:
+                    doc["items"][str(entry["n"])]["final_at"] = final
+                dispose(seats.store, entry["n"], by=by, how="cancel", at=at)
+        except Exception as error:  # noqa: BLE001 — one item's failure never stops another's
+            if failed is not None:
+                failed.append(f"item {entry['n']}: {type(error).__name__}: {' '.join(str(error).split())[:160]}")
+            continue
+        done.append(entry["n"])
+    return done

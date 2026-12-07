@@ -193,9 +193,10 @@ def test_failed_act_records_nothing(monkeypatch):
 
 
 def test_card_for_dan_after_24h(monkeypatch):
+    # rev 2.5 (E2.5): Dan's card is the 24-hour step's path only for close_stuck, release_stuck or no nameable owner
     import oc_inbox_agent
     w, seats = watch(), held_seats()
-    n = w.raise_item(seats.store, item(), source="card")
+    n = w.raise_item(seats.store, item("close_stuck"), source="card")
     calls = []
     monkeypatch.setattr(oc_inbox_agent, "alert", lambda *a, **kw: calls.append((a, kw)) or {"delivery": "batch"})
     assert not w.escalate(seats, at=T0 + 86400 - 1)
@@ -392,12 +393,12 @@ def test_a_second_dan_is_quiet_but_a_reopened_item_can_send_again(monkeypatch):
     n = w.raise_item(seats.store, item("owner_uncertain"), source="card")
     calls = []
     monkeypatch.setattr(oc_inbox_agent, "alert", lambda *a, **kw: calls.append((a, kw)) or {"delivery": "batch"})
-    w.act(seats, n, session=C1, how="dan", at=T0)
-    w.act(seats, n, session=C1, how="dan", at=T0 + 1)
+    w.act(seats, n, session=C1, how="dan", why="[ap:RULE01]", at=T0)   # rev 2.5: its default is owner, so a departure
+    w.act(seats, n, session=C1, how="dan", why="[ap:RULE01]", at=T0 + 1)
     assert len(calls) == 1
     w.reopen(seats.store, {}, at=T0 + 7 * 86400)
     assert not w.escalate(seats, at=T0 + 7 * 86400)
-    w.act(seats, n, session=C1, how="dan", at=T0 + 7 * 86400 + 1)
+    w.act(seats, n, session=C1, how="dan", why="[ap:RULE01]", at=T0 + 7 * 86400 + 1)
     assert len(calls) == 2
 
 

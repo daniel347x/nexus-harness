@@ -1477,22 +1477,36 @@ engine check.
 - `oc.sh standing items watch [--json]`: open session and census items, each with its
   default disposition. The same watch holder gets an `items` nudge every 30 minutes
   while work remains undisposed; a key is raised once until its cause ends.
-- `oc.sh standing item watch N --as close|stay|dan|release|steer|todo|default
+- `oc.sh standing item watch N --as close|stay|dan|owner|release|steer|todo|default
   [--until ISO] [--force] [--why REF]`: only the watch holder disposes. `stay` needs
   an expiry; `steer` and `todo` record an act the holder already performed and need
-  its handle in `--why`. A departure from the default, and explicit `--force`,
-  needs `--why`. An owner refusal records nothing. A stay whose hold ends, or a
-  `dan`, `steer` or `todo` seven days old, reopens if its cause remains.
+  its handle in `--why`. `owner` sends a card naming the terminal act and the
+  final-close deadline to the session's nearest live owner: a job's live Conductor
+  (as `Standing seats writes:`), else the Manager on duty; a Manager's goes to the
+  Desk, else Dan. A departure from the default, and explicit `--force`, needs
+  `--why`. An owner refusal records nothing. A stay whose hold ends, or a `dan`,
+  `owner`, `steer` or `todo` seven days old, reopens if its cause remains, except
+  `close_stuck`, `release_stuck`, `class_unknown`, `work_cut_by_close` and
+  `envelope_unreviewed`, which have no term. A default is judged again when its
+  program's state changes, so a job's item becomes `close` once its program is done.
 - `oc.sh standing item raise|clear --json FILE|-`: the census's one JSON array of
   items or keys, with an opaque scalar generation. An unopenable store exits
   non-zero and writes nothing. Census reasons do not use the session catalogue.
   The census producer sets `detail.after_arrival: true` once the destination
   declares arrival: `dan` then replaces the default steer to `detail.owner`;
   Workflowy lines always default to `dan`. No arrival registry is added.
-- The keeper sends a still-new watch item to Dan after 24 hours and disposes it as
-  `keeper`, reference `undisposed:24h`, unattested. Deliberate `dan` cards and this
-  rule both enter the inbox's existing batch under the delivery-table kind
+- After 24 hours the keeper hands a still-new watch item on by its default: `close`
+  or `owner` to the session's owner, as `owner` does, else to Dan when no owner can
+  be named; `dan` (such as `close_stuck` and `release_stuck`) to Dan. It disposes it
+  as `keeper`, reference `undisposed:24h`, unattested, with the path taken. It
+  releases an orphaned hold itself (`keeper`, `orphaned:24h`). An item with no
+  default ends by the host's rule. An OpenCode item still standing at its deadline
+  (48 hours with no boundary) gets OpenCode's own abort from the keeper, never on a
+  Manager, a held session or one active within 48 hours. Cards to the Manager, the
+  Desk and Dan enter the inbox's existing batch under the delivery-table kind
   `watch-item`; they do not wake the inbox model.
+- `oc.sh seat cancel ses_… --note TEXT`: OpenCode's own abort of the session's turn
+  (the owner card's OpenCode terminal act); it never closes or deletes the session.
 - `oc.sh managers` prints `Reaping:`: the host's `health.lifecycle` resident and
   past-grace counts beside Meta's watch queue count and oldest current item age.
   Missing readings show `unknown`, never zero. Neon's stall and context watchdog

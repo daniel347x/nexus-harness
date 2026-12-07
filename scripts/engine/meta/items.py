@@ -2,7 +2,8 @@
 
 The tiny hooks follow tx A and tx B. The watch owner commits its cursor and keys together, so an interruption between
 a Meta commit and its intake is replayed from ``index.session_changes`` on the next hook, without admitting twice.
-Meta projects the source observations; every queue transaction and intake-memory write belongs to Seats.
+Meta projects the source observations; every queue transaction and intake-memory write belongs to Seats. Rev 2.5
+(L4): after tx B, Meta hands the watch owner its facts for each row (``judge``), which judges the default again.
 """
 from __future__ import annotations
 
@@ -12,7 +13,8 @@ from session_card import QUIET, item, phase
 
 from ..seats.watch import (finding, finding_keys, findings, indexed, intake_cursor, intake_page, prepare_intake, reconcile,
                            record_finding, reopen)
-from . import index, vocab
+from ..seats.watch import judge as judge_rows
+from . import index, rules, vocab
 
 CORE = "core:"
 SOCKET = "socket:"
@@ -41,9 +43,74 @@ def detail_of(meta, row: dict) -> dict:
     facts = row.get("facts") or {}
     labels = card.get("labels") or (facts.get("metadata") or {}) or facts.get("labels") or {}
     cls = card.get("class") or facts.get("class") or labels.get("lifetime_class") or vocab.class_of(facts)
+    if cls == "unknown" and row.get("backend") == "opencode" and rules.is_manager(facts):
+        # P3 rev 2.5 E2.1 (B5): no launcher stamps an OpenCode Manager, so its class is derived from the one Manager
+        # test, oc_running.is_manager_session (its agent, and no ownership stamp), never from a title
+        cls = "manager"
     program = row.get("program")
     p = index.program(meta.store, program) if program else None
     return {"class": cls, "program": program, "program_status": (p or {}).get("status")}
+
+
+def _released_at(hold: dict) -> float | None:
+    released = hold.get("released")
+    if isinstance(released, dict):
+        released = released.get("at")
+    return float(released) if isinstance(released, (int, float)) and not isinstance(released, bool) else None
+
+
+def facts_of(meta, entry: dict) -> dict | None:
+    """Meta's facts for one watch row's judgment (P3 §4.5, L4; §4.6): its session's class (B5 for OpenCode), its
+    program's Program Core state (status, version) and current Conductor with its liveness, whether a hold stands, its
+    last native boundary (the card's ``turn.boundary_at``; an OpenCode session's own update time), a ``stays`` release
+    naming the item, and the owner evidence the host's current item names. None: its subject is no indexed session."""
+    row = index.session(meta.store, entry["item"]["key"][0])
+    if row is None:
+        return None
+    own = detail_of(meta, row)
+    program = own["program"] or (entry["item"].get("detail") or {}).get("program")
+    p = index.program(meta.store, program) if program else None
+    conductor = (p or {}).get("conductor")
+    known = index.session(meta.store, conductor) if conductor else None
+    card = card_of(row) or (row.get("facts") or {})
+    holds = [h for h in card.get("holds") or () if isinstance(h, dict)]
+    boundary = ((card.get("turn") or {}).get("boundary_at") or {}).get("at") \
+        if isinstance((card.get("turn") or {}).get("boundary_at"), dict) else None
+    if boundary is None and row.get("backend") == "opencode":
+        boundary = row.get("recency")
+    named = f"item:{entry['n']}"
+    current = next((i for i in card.get("items") or () if isinstance(i, dict)
+                    and list(i.get("key") or ()) == list(entry["item"]["key"])), None)
+    evidence = (current or entry["item"]).get("detail") or {}
+    return {"class": own["class"], "program": program, "program_status": (p or {}).get("status"),
+            "version": (p or {}).get("version"), "conductor": conductor,
+            "conductor_live": bool(conductor) and (known is None or _live(known)),
+            "held": any(h.get("released") is None for h in holds),
+            "frontend": evidence.get("frontend"), "lock_holders": evidence.get("lock_holders"),
+            "boundary_at": boundary,
+            "stays_released_at": max((t for h in holds if h.get("class") == "stays" and h.get("ref") == named
+                                      and (t := _released_at(h)) is not None), default=None)}
+
+
+# @beacon[
+#   id=engine-meta-items@judge,
+#   slice_labels=opc-program-core,opc-watch-items,
+#   kind=ast,
+#   comment=P3 rev 2.5 §4.5 (L4), each keeper pass after tx B: Meta's facts for every new watch row whose subject is a session, and for OpenCode's own items in any state (the keeper's deadline abort reads fresh facts), handed to the watch owner's judge, which judges the default again when its program's state or the session's facts changed, at a reopen and at the 24-hour step. Local index reads only; no host read.,
+# ]
+def judge(meta, now: float) -> list[int]:
+    """Hand the watch owner Meta's facts for the rows it judges → the rows it judged again."""
+    facts = {}
+    for entry in indexed(meta.store):
+        subject, reason = entry["item"]["key"][0], entry["item"]["reason"]
+        if entry["source"] == "census":
+            continue
+        if entry["state"] != "new" and not (str(subject).startswith("ses_") and reason in CORE_REASONS):
+            continue
+        found = facts_of(meta, entry)
+        if found is not None:
+            facts[entry["n"]] = found
+    return judge_rows(meta.store, facts, at=now)
 
 
 def _core(meta, row: dict, now: float) -> None:
@@ -74,7 +141,7 @@ def _core(meta, row: dict, now: float) -> None:
 #   id=engine-meta-items@sync,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=After Meta tx A and tx B, project committed session changes through the watch owner's intake_page transaction and cursor. Only open card items enter; OpenCode's own unknown/never-started causes use program_core and the shared QUIET bound. The owner alone writes its queue and intake memory; dispositions and replay behavior stay unchanged, with no host read.,
+#   comment=After Meta tx A and tx B, project committed session changes through the watch owner's intake_page transaction and cursor. Only open card items enter; OpenCode's own unknown/never-started causes use program_core and the shared QUIET bound. After tx B, reopen ended terms, then hand the owner Meta's facts so each new row's default is judged again (P3 rev 2.5 L4). The owner alone writes its queue and intake memory; dispositions and replay behavior stay unchanged, with no host read.,
 # ]
 def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
     """Project after a Meta commit; the watch owner commits the page and its cursor in its own transaction."""
@@ -120,6 +187,7 @@ def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
                     if (card is not None or "holds" in facts) and observed_at >= disposed_at:
                         cards[sid] = card if card is not None else facts
             reopen(meta.store, cards, at=now)
+            judge(meta, now)   # P3 rev 2.5 L4: after a reopen, so a reopened row is judged again in the same pass
     except Exception as error:  # one intake miss is retried from the seats-side cursor, not lost at the feed cursor
         report["errors"].append(f"watch intake: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
 

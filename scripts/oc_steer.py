@@ -1900,7 +1900,7 @@ async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str |
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve a program, explicit session or current standing agent page and send on OpenCode, Claude, or Antigravity (agy- via run_agy). A --note --note-id request goes to run_note before any of that (a record-only note, sent nowhere) unless it is Dan's words, a ruling or a relayed question, which take the send below. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A --desk NNN caller is the memory's Desk, ruling only under DESK_PERMISSION (refused before any routing, a Manager target included) and never Dan's. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
+#   comment=Resolve a program, explicit session or current standing agent page and send on OpenCode, Claude, or Antigravity (agy- via run_agy). A --note --note-id request goes to run_note before any of that (a record-only note, sent nowhere) unless it is Dan's words, a ruling or a relayed question, which take the send below. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A --desk NNN caller is the memory's Desk, ruling only under DESK_PERMISSION (refused before any routing, a Manager target included) and never Dan's. The engine's own card (code-only engine, the watch's owner path, P3 §4.6) speaks as its fixed label, never as the keeper's unknown caller or Dan. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on OpenCode, Claude, or Antigravity; --allocator never relays Dan or needs a Manager stamp.
@@ -1936,6 +1936,9 @@ async def run(args: argparse.Namespace) -> int:
             return 1
         who = {**who, "kind": "desk", "label": f"Desk-{int(args.desk):03d}", "reply": "oc.sh steer --manager",
                "manager": False, "fork": False, "stamp": None, "program": None, "socket": None}
+    if getattr(args, "engine", None):   # the engine's own card (code only: P3 §4.6's owner path), never the caller's
+        who = {**who, "kind": "engine", "label": args.engine, "reply": None, "manager": False, "fork": False,
+               "stamp": None, "program": None, "socket": None}
     if getattr(args, "manager", None):
         return await run_manager(args, text, args.manager)
     kind = oc_managers.kind_of(who)

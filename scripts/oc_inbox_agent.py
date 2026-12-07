@@ -784,18 +784,19 @@ def reply(n: int, text: str, *, rules: bool = False, session: str | None = None,
 # ----------------------------------------------------------------------------- one steer, in this process
 
 def steer(argv: list[str], *, relay: dict | None = None, on_delivered=None, on_dispatch=None,
-          quiet: bool = True) -> tuple[int, str]:
+          quiet: bool = True, engine: str | None = None) -> tuple[int, str]:
     """One `oc.sh steer` in this process, so the label and route come from oc_steer itself and the caller's identity
     is this session's own → (exit code, its printed output). `relay` (the primary's number, authority and this inbox's
     title), `on_dispatch` (the exact native message bound before the first possible write: conversation, backend,
-    message id) and `on_delivered` (the delivered conversation and message id) are reachable from code only."""
+    message id), `on_delivered` (the delivered conversation and message id) and `engine` (the engine's own label, for
+    the watch's owner card: P3 §4.6) are reachable from code only."""
     import oc_steer
     buf = io.StringIO()
     stream = buf if quiet else sys.stdout
     with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
         try:
             ns = oc_steer.build_parser().parse_args(argv)
-            ns.relay, ns.on_delivered, ns.on_dispatch = relay, on_delivered, on_dispatch
+            ns.relay, ns.on_delivered, ns.on_dispatch, ns.engine = relay, on_delivered, on_dispatch, engine
             rc = asyncio.run(oc_steer.run(ns))
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else 1

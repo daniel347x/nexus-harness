@@ -228,8 +228,9 @@ META_IMPORT_SEAMS = {
     },
     "meta/items.py": {
         # P3 E2.2 and section 4.5: source projection calls the watch owner; that owner keeps every write and cursor.
+        # P3 rev 2.5 section 4.5 (L4): judge, Meta's facts handed to the owner, which judges each row's default again.
         "engine.seats.watch": {"prepare_intake", "finding", "finding_keys", "findings", "record_finding",
-                               "intake_cursor", "intake_page", "indexed", "reconcile", "reopen"},
+                               "intake_cursor", "intake_page", "indexed", "reconcile", "reopen", "judge"},
     },
     "meta/__init__.py": {
         "engine.seats.watch": {"reaping"},  # P3 section 4.8 and E2.6: the queue owner's read-only reaping answer.
