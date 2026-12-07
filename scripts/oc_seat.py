@@ -1519,7 +1519,7 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Route native base forks by backend; an OpenCode sb base or completed lead pre-pass copies history into a new session then restamps every relationship and sends its new socket under existing model admission. Keep actual inherited model and level unless explicitly changed; a History-trimmed base reports exit 3 rather than relaunching it. --self (a Conductor forking itself) and --return-action (the engine's armed return-fork action) go to their own doors, cmd_fork_self and cmd_fork_return.,
+#   comment=Route native base forks by backend; verify a completed OpenCode pre-pass through the central stored-card verdict before copying history and restamping its relationships. Keep inherited model and level unless changed; History-trimmed bases report exit 3. Self forks and armed return forks retain their own doors, cmd_fork_self and cmd_fork_return.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
@@ -1567,7 +1567,8 @@ def cmd_fork(a) -> int:
     if conversation:
         if oc_backend.same_socket(oc_socket_wait.canonical(a.socket), oc_socket_wait.canonical(md.get("socket") or "")):
             raise SystemExit(f"❌ {a.socket} is the base's own socket: give the fork a new job socket")
-        turn = _turn_end(base)   # a pre-pass whose turn ended on an error is not a completed reading: never forked
+        import seat_turn
+        turn = seat_turn.turn_end(base)   # a pre-pass whose turn ended on an error is not a completed reading
         if turn.phase != "done":
             raise SystemExit(f"❌ pre-pass {base} is {turn.phase}, not completed: "
                              f"{'; '.join(turn.reasons) or 'reading or inbox work has not ended at idle'}. "
@@ -6393,87 +6394,15 @@ UNSENT_GRACE = 120.0
 
 
 # @beacon[
-#   id=oc-seat@wait_phase,
-#   slice_labels=opc-seat-lifecycle,opc-opencode-sessions,
-#   kind=ast,
-#   comment=One fresh observation of an OpenCode session through Program Core's card writer (engine.meta.opencode.observe, E7O4O0 §2.5): this reads the session and the active map, then hands observe its inbox, history, own-location shells and owned-watch reads. Archive is a fact, never gone (404 only); a pending inbox reads waiting; an unreadable inbox, history or shell registry reads unknown; a last execution with no closing idle marker reads unknown. Empty history keeps its 120 s starting grace.,
-# ]
-def wait_phase(sid: str) -> tuple[str, list[dict] | None, str, dict | None]:
-    """One read of an OpenCode session → ``(phase, messages, reason, session)``, decided by Program Core's OpenCode
-    card writer (``engine.meta.opencode.observe``: the one decision, so a waiter's fresh observation and the card agree).
-
-    ``session`` is populated on every answer but ``gone`` (404) and an unreachable server.
-    ``messages`` is ``None`` while an execution or a pending input decided (no history read), else a ``list``.
-    Archive is a separate fact (the session's ``time.archived``): an archived session that runs reads ``running``.
-    An unreadable inbox, history or shell registry reads ``unknown`` (never idle); an unreadable watch count is zero.
-    """
-    try:
-        session = oc_get(f"/api/session/{sid}", timeout=20)
-        active = oc_get("/api/session/active", timeout=20) or {}
-    except OpenCodeError as e:
-        if e.status == 404:
-            return ("gone", [],
-                    "the OpenCode server no longer has this session (deleted?); nothing more will happen there", None)
-        return "unknown", [], f"the OpenCode server answered {e.status} {e.tag}", None
-    except Exception as e:  # noqa: BLE001 — unreachable, timed out, refused: a restart or an outage
-        why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
-        return "unknown", [], f"the OpenCode server is unreachable ({why})", None
-    from engine.meta.opencode import observe
-
-    def watched() -> int:
-        try:
-            from engine.switchboard import owned_watches
-            return owned_watches(sid)
-        except Exception:  # noqa: BLE001 — without the engine nothing is owned
-            return 0
-
-    seen = observe(session if isinstance(session, dict) else {}, active=sid in (active if isinstance(active, dict)
-                                                                                 else {}),
-                   inbox=lambda: oc_inbox(sid), messages=lambda: oc_messages(sid),
-                   shells=lambda: own_shells(sid, session=session), watched=watched)
-    if seen.phase == "gone":
-        return "gone", seen.messages or [], seen.reason, None
-    msgs = seen.messages if seen.messages is not None or seen.phase in ("running", "waiting") else []
-    reason = shell_reason(seen.shells) if seen.phase == "waiting" and seen.shells else seen.reason
-    return seen.phase, msgs, reason, session
-
-
-# @beacon[
-#   id=oc-seat@_turn_end,
-#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
-#   kind=ast,
-#   comment=Adapt one wait_phase read into TurnEnd with session messages and closing idle evidence; preserve shell or watch waiting and zero-input attention, then promote a recorded final-turn error from done to attention. This turn verdict is not a permanent native session state.,
-# ]
-def _turn_end(sid: str):
-    """``seat_turn.turn_end`` for an OpenCode session, from one ``wait_phase`` read."""
-    from seat_turn import TurnEnd
-    got = wait_phase(sid)
-    if len(got) == 4:
-        phase, msgs, reason, session = got
-    else:
-        phase, msgs, reason = got
-        session = None
-    reasons = (reason,) if reason else ()
-    idle_marker = msgs[-1] if isinstance(msgs, list) and msgs and msg_type(msgs[-1]) == "idle" else None
-    evidence = {"session": session, "messages": msgs, "idle": idle_marker}
-    if phase == "running" and reason:
-        return TurnEnd("waiting", None, reasons, evidence)
-    error = _turn_error(msgs) if phase == "done" and isinstance(msgs, list) else None
-    if error:
-        return TurnEnd("attention", error, (f"its turn ended on an error: {error['text']}", *reasons), evidence)
-    return TurnEnd(phase, None, reasons, evidence)
-
-
-# @beacon[
 #   id=oc-seat@do_wait,
 #   role=do_wait,
 #   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=Poll OpenCode TurnEnd and proxy facts after an initial 3 s and then 5 s gaps; every waiter repeats session and global active reads and takes one extra settling lap after waiting. Preserve own-turn accounting and 0/2/4/5/9 outcomes. Proxy facts are diagnostics; this waiter never interrupts, archives or deletes the session.,
+#   comment=Follow OpenCode's stored card versions and the one verdict with no timer or repeated live-state observation. Retain one terminal messages read and own-turn accounting, proxy diagnostics, final text and exits 0, 2, 4, 5 and 9; check the Manager doorbell after yields and empty held returns. Never interrupt, archive or delete the session.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
             result_text: list[str] | None = None) -> int:
-    """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
+    """Follow to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
     `after` own turns, so only the follow-up's turns/cost/text are reported. Any cache account remains explicitly
     the original fork's first NEW call, derived before slicing, not a follow-up warmth claim.
     While busy, prints the proxy's retry state whenever it changes; every return but done prints the one relay
@@ -6487,18 +6416,18 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
     Callers that need typed end facts read seat_turn.turn_end; no prompt text binds an outcome."""
     from oc_relay_marker import relay_marker
     from oc_stream_status import retry_lines
+    import seat_turn
     t0 = time.time()
-    time.sleep(3)
+    deadline = time.monotonic() + max_s
     seen, said, rs, phase = None, None, None, None
-    noted, settle = None, False
+    noted = None
+    observer = seat_turn._hold_observer.set(lambda: seat_turn._check_handover(superseded))
     try:
-        while True:
+        seat_turn._check_handover(superseded)
+        for current in seat_turn.follow(sid, deadline=deadline):
             rs = proxy_retry_state(sid)  # still one short read per lap, also available on handover/gone returns
-            gone = superseded() if superseded else None
-            if gone:
-                print(gone, flush=True)
-                return oc_backend.EXIT_HANDED_OVER
-            turn = _turn_end(sid)     # the adapter's turn end: one wait_phase read
+            seat_turn._check_handover(superseded)
+            turn = seat_turn.turn_end(sid, record=current)
             phase, msgs = turn.phase, turn.evidence.get("messages") or []
             reason = "; ".join(turn.reasons[1:] if turn.error else turn.reasons)   # an error's own line: once, below
             if phase == "gone":
@@ -6509,28 +6438,27 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
                 print(f"{'⚙️ ' if phase in ('running', 'waiting') else '  '} {sid} {reason}", flush=True)
             if phase != "unknown":
                 noted = reason
-            settle = settle or phase == "waiting"   # its own shell ran: confirm the end once
             said = reason if phase == "unknown" else None
             lines = tuple(retry_lines(rs, sid, since=t0 - 60))
             if lines and lines != seen:
                 for line in lines:
                     print(line, flush=True)
                 seen = lines
-            if phase in ("done", "attention") and settle:
-                settle = False             # a shell that just ended resumes the session: one more lap sees that turn
-            elif phase in ("done", "attention"):
+            if phase in ("done", "attention"):
                 break
-            if time.time() - t0 > max_s:
-                for line in retry_lines(rs, sid, only_backoff=True):
-                    print(line)
-                if phase == "unknown":
-                    print(f"❓ {sid} UNKNOWN after {max_s}s: {reason}. Never treat it as done; read its socket for landed "
-                          f"work, and call `{SEAT_HINT} wait {sid} --max {max_s}` again.")
-                    return oc_backend.EXIT_UNKNOWN
-                print(f"⏳ {sid} still {phase} after {max_s}s" + (f" ({reason})" if reason else "")
-                      + f" — call `{SEAT_HINT} wait {sid} --max {max_s}` again")
-                return 2
-            time.sleep(5)
+        else:
+            turn = seat_turn._card_turn(current, evidence=turn.evidence, watched=seat_turn._watched(sid))
+            phase = turn.phase
+            reason = "; ".join(turn.reasons[1:] if turn.error else turn.reasons)
+            for line in retry_lines(rs, sid, only_backoff=True):
+                print(line)
+            if phase == "unknown":
+                print(f"❓ {sid} UNKNOWN after {max_s}s: {reason}. Never treat it as done; read its socket for landed "
+                      f"work, and call `{SEAT_HINT} wait {sid} --max {max_s}` again.")
+                return oc_backend.EXIT_UNKNOWN
+            print(f"⏳ {sid} still {phase} after {max_s}s" + (f" ({reason})" if reason else "")
+                  + f" — call `{SEAT_HINT} wait {sid} --max {max_s}` again")
+            return 2
         api_err = turn.error["text"] if turn.error else None
         if api_err:
             print(f"❌ {sid} idle on {api_err}")
@@ -6573,7 +6501,11 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
         if phase == "attention" or (manager and (outcome_of(msgs) == "interrupted" or not final)):
             return oc_backend.EXIT_ATTENTION
         return 0
+    except seat_turn._HandedOver as error:
+        print(str(error), flush=True)
+        return oc_backend.EXIT_HANDED_OVER
     finally:
+        seat_turn._hold_observer.reset(observer)
         marker = relay_marker(rs, sid) if phase not in ("done", "attention", "gone") else None
         if marker:
             print(marker, flush=True)
@@ -7146,7 +7078,7 @@ forklift_wait = fork_wait   # the older name
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=Route blocking waits by native ID socket or fork through each backend's own polling owner; ses_ reaches do_wait. Retain Manager doorbells and mirrored Switchboard waiting rows; a top-level seat needs an armed waiter rather than an automatic parent completion event.,
+#   comment=Route blocking waits by native ID socket or fork through the backend presenters on seat_turn.follow; ses_ reaches do_wait. Retain Manager doorbells and mirrored Switchboard waiting rows; ID-less socket observation keeps its separate note owner.,
 # ]
 def cmd_wait(a) -> int:
     """Re-arm either runtime's session/socket/fork bell. --tail applies to either backend (default 1500, a
@@ -7340,7 +7272,7 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 #   id=oc-seat@cmd_state,
 #   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Read one shared cross-backend lifecycle verdict and emit seat-state/1 JSON or its canonical line; OpenCode uses the existing wait_phase adapter rather than proxy silence or result prose. Known phases including gone return 0, unknown returns 5 and handle errors return 1.,
+#   comment=Read one stored-card lifecycle verdict through read_state and turn_end and emit seat-state/1 JSON or its canonical line; no backend phase adapter or proxy silence decides it. Known phases including gone return 0, unknown returns 5 and handle errors return 1.,
 # ]
 def cmd_state(a) -> int:
     """Read-only, non-blocking lifecycle state for any Claude, OpenCode, or Antigravity seat."""
@@ -7378,7 +7310,7 @@ def cmd_state(a) -> int:
 #   role=cmd_info,
 #   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Publish independent OpenCode proxy facts before the single shared lifecycle read, then print canonical state and secondary model accounting error and text diagnostics. Reuse captured session/messages where present; fetching a running session's history adds diagnostics without deciding its phase again.,
+#   comment=Publish independent OpenCode proxy facts before the single stored-card read through read_state and turn_end, then print canonical state and secondary accounting and text diagnostics. Reuse stored session and terminal-message evidence; diagnostic history never decides phase.,
 # ]
 def cmd_info(a) -> int:
     """Print the canonical lifecycle verdict via seat_turn.read_state, then secondary backend diagnostics.

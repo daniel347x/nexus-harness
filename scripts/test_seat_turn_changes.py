@@ -139,3 +139,19 @@ def test_large_selections_are_split_not_refused(monkeypatch, name, count, limit)
     monkeypatch.setattr(st, "_host_client", lambda: Chunks(), raising=False)
     st.changes(None, ids=ids, hold_s=0)
     assert sorted(map(len, (p["ids"] for p in calls))) == [1, limit]
+
+
+def test_empty_hold_refreshes_only_writer_metadata_without_a_heartbeat(monkeypatch):
+    now = [0.0]
+    initial = fixture_card(AGY, "neon")
+    initial["writer"] = {"tick_age_ms": 1, "stalled": False}
+    monkeypatch.setattr(st, "card", lambda sid: copy.deepcopy(initial))
+    def held(cursor, *, ids, hold_s):
+        now[0] = 10
+        return {"cursor": cursor, "cards": [], "reset": {},
+                "writers": {"antigravity": {"tick_age_ms": 11000, "stalled": True}}}
+    monkeypatch.setattr(st, "changes", held)
+    monkeypatch.setattr(st, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    cards = list(st.follow(AGY, deadline=10))
+    assert len(cards) == 1 and cards[0]["version"] == 7
+    assert sc.phase(cards[0]) == "unknown"

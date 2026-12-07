@@ -6338,7 +6338,7 @@ def _utc(value, *, milliseconds=False):
 #   id=conductor-bookkeeping@seat_return_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read the existing native terminal classifier and exact input result, Antigravity input receipt with its host generation and RPC cursor, or own idle marker for one stable seat completion episode; unavailable clocks and identities stay unavailable and no wait or model is started.,
+#   comment=Read the shared card verdict and retained terminal evidence for one stable seat completion episode: Claude exact result, Antigravity input receipt with generation and RPC cursor, or OpenCode own idle marker. Unavailable clocks and identities stay unavailable; no private phase reader, wait or model is started.,
 # ]
 def seat_return_evidence(target, *, program):
     """Native evidence only; repeated stopped-seat reads retain the same generation and clock. An Antigravity seat
@@ -6377,9 +6377,10 @@ def seat_return_evidence(target, *, program):
                 "returned_at": clock, "kind": "seat", "target_session": target,
                 "completion_basis": "Claude own terminal result cursor and host last_activity_at observation",
                 "completion_input_id": record["last_input_uuid"], "completion_cursor": result["cursor"]}
-    import oc_seat
+    import seat_turn
     from oc_client import oc_get, msg_type
-    phase, messages, reason, *_ = oc_seat.wait_phase(target)
+    turn = seat_turn.turn_end(target)
+    phase, messages, reason = turn.phase, turn.evidence.get("messages"), "; ".join(turn.reasons)
     if phase != "done" or not messages:
         return None
     session = oc_get(f"/api/session/{target}")

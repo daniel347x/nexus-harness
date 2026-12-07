@@ -28,9 +28,13 @@ flowchart TD
 
     subgraph COMMANDS["Separate CLI processes"]
         WAIT["oc_seat.cmd_wait"]
-        CW["oc_claude.wait: 5 s sleep between observations"]
-        AW["oc_agy.wait / wait_turn: 5 s sleep"]
-        OW["oc_seat.do_wait: initial 3 s, then 5 s sleep"]
+        CW["oc_claude.wait: stored evidence and unchanged presentation"]
+        AW["oc_agy.wait / wait_turn: collection or stored reply"]
+        OW["oc_seat.do_wait: terminal accounting"]
+        ASK["oc_ask.wait_agy and oc_steer.agy_queue"]
+        FOLLOW["seat_turn.follow: one held version loop"]
+        CARD["seat_turn.card and changes: stored cards and independent cursors"]
+        ENGINE_READ["engine Store.reader: Meta cards and data_version"]
         SOCKET["oc_socket_wait.watch: note and holder reads every 90 s"]
         BOOM["oc_socket_wait.boom_wait: local receipt every 5 s"]
         HISTORY["oc_history capture / sweep / archive"]
@@ -76,8 +80,14 @@ flowchart TD
     FACADE --> IPC
     TELEMETRY_MEMO -.->|"at most one run a minute; recent 120 s demand"| TELEMETRY
     TELEMETRY --> TELEMETRY_SOURCES
-    CW --> IPC
-    AW --> IPC
+    CW --> FOLLOW
+    AW --> FOLLOW
+    OW --> FOLLOW
+    ASK --> FOLLOW
+    FOLLOW --> CARD
+    CARD -->|"Claude and Neon Reader held feeds"| IPC
+    CARD -->|"OpenCode"| ENGINE_READ
+    CARD -.->|"stale or unindexed OpenCode only: one shared writer observation"| OC
     HISTORY --> IPC
     META --> IPC
     WATCH --> IPC
@@ -88,7 +98,6 @@ flowchart TD
     SOCKET --> WF
     SOCKET -->|"Claude Manager holder inventory"| IPC
     BOOM --> LOCAL
-    OW --> OC
     META --> OC
     IPC --> FRONT
     FRONT -->|"supported Claude reads"| READER
@@ -123,11 +132,11 @@ browser page, archive child or keeper has its own budget and cursor.
 | Context meters, `m.js:phoneReadContexts` | One empty events page per eligible Claude Manager; separate OpenCode manager API | Every 10 s after completion per execution; parallel fan-out | Native Neon Managers are excluded from this meter lane |
 | Refine/context, `ClaudeFacade._agy_context` | Two exact state checks around a full events walk of pages of 200 | Each context action reads all pages before selecting budgeted prose; no length-based page cap | User/action driven, not an independent recurring poll |
 | Tool inspector, `tool-inspector.js:readInspection` | One held tool-record snapshot, including source-dependent host reads | Success waits 2 s on a 700 ms tick; exponential failure waits 3, 6, 12 and 15 s | Stops for terminal, History, disconnected or hidden views; phone tool disclosures instead refresh on open and conversation patches |
-| Claude seat wait, `oc_claude.wait` | `state`, conditional recovery, receipt and undelivered-input reads | One selected session per loop, then 5 s sleep; new connection wrapper reads health once and after a gap | Stops on a terminal verdict or observer deadline; waiting background work remains observable |
-| Neon seat wait, `oc_agy.wait` / `wait_turn` | `antigravity state`; terminal collection or `turn_reply` | One selected execution per loop, then 5 s sleep; `wait_ready` uses 0.25 s during launch only | Stops on done, attention, gone or deadline; unknown is not success |
-| Native ask wait, `oc_ask.wait_agy` | Receipt plus state while unfinished; receipt plus turn reply when complete | Direct asks sleep 2 s between looks, normally two requests per look; keeper batch calls use an immediate deadline for one look per pass | Continues while the exact answer is owed; no new Send or idle reaping |
-| Native steer queue, `oc_steer.agy_queue` | Outer state plus nested `oc_agy.wait` state reads | Default 3 s nested window includes immediate and deadline observations, normally roughly three state reads per blocked 3 s cycle; early nested returns change this | Only an explicitly queued command; no hidden host input queue or Send in the observer |
-| OpenCode seat wait, `oc_seat.do_wait` | Session record, active inventory, inbox, messages, shells and owned watches; proxy retry read | Initial 3 s delay, then 5 s sleep; global active inventory is repeated by each waiter | A background shell or watch keeps the waiter alive; one extra settle lap follows waiting |
+| Claude seat wait, `oc_claude.wait` | Stored card through `follow`; Catalog record, recovery and exact receipt for presentation | Initial card, then held Catalog changes with numeric `wait`, at most 25 s per hold; no timer in the wait | Stops on a terminal verdict or deadline; doorbell checks also run after empty holds |
+| Neon seat wait, `oc_agy.wait` / `wait_turn` | Stored card and held changes; terminal collection or exact `turn_reply`; existing delivery pages | Initial card, then Reader `hold_ms`, at most 25 s per hold; no state read or timer in either wait; launch-local `wait_ready` stays separate | Socket collection and required delivery remain conditions for success; done never closes the process |
+| Native ask wait, `oc_ask.wait_agy` | Stored card through `follow`, exact receipt and stored turn reply | Initial card, then held changes; immediate-deadline keeper calls inspect once | The exact question's answer is retained, never replaced by a later turn |
+| Native steer queue, `oc_steer.agy_queue` | Stored card verdict and existing local Manager/send-admission policy | Initial card, then held changes; no nested wait and no state loop | Only an explicitly queued command; no Send in this observer |
+| OpenCode seat wait, `oc_seat.do_wait` | Meta card through `follow`, proxy diagnostics, one terminal native message read and accounting | Local engine component holds on autocommit `PRAGMA data_version` checks every 0.5 s; no repeated live state reads or timer in the wait | Stale or unindexed cards use the writer's one shared fresh observation, never persisted; terminal history does not decide phase |
 | Socket fallback, `oc_socket_wait.watch` | One Workflowy note and possible Claude Manager holder inventory | Every 90 s; local handover check between reads every 5 s | Stable Result/PARTIAL on two reads is collection evidence, not native process exit |
 | Typed boom wait, `oc_socket_wait.boom_wait` | Local run receipt, with socket fallback if it disappears | Every 5 s | Observes publication, not session idleness |
 | Keeper Meta feed, `Meta.step` | Claude changes and inventory, OpenCode sessions and messages, Neon changes/select/inputs, NEXUS journal | Keeper targets a 5 s pass; backend pages and changed-session input reads multiply requests | Continues when no model turn is active; unavailable feeds remain unknown |
@@ -245,6 +254,9 @@ History's Claude summary inventory uses `session`, `inventory`, and remembered
 stored-only and do not launch, wake, close or reap native execution.
 
 ## State and collection are different evidence
+
+The W1 caller changes are recorded at `[ap:BP7FXY]`, on the stored-read foundation
+`3cd4f633`. They activate together only after `card1` is live in all three stores.
 
 `seat_turn.turn_end` dispatches by backend and returns a typed `TurnEnd`.
 It does not poll by itself. CLI waits, fresh Meta reads, return lanes and

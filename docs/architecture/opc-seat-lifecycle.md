@@ -1,13 +1,14 @@
 # Seat lifecycle architecture
 
 - **Beacon slice tag:** `opc-seat-lifecycle`
-- **Contract:** `[ap:GKMXW8]` (`📐 Spec P22 · Seat lifecycle as one typed answer · rev 1 · LOCKED`)
+- **Contract:** P3 `[ap:Y1I5DT]` rev 2.5, W1; build record `[ap:BP7FXY]`. The stored-read foundation is commit `3cd4f633`; activation waits for `card1` in all three stores.
 - **Scope:** How callers learn a seat's lifecycle, occupancy, or send-admission state across all three backends — Claude Code (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`) — converging on one deep lifecycle module (`scripts/seat_turn.py`) and one non-blocking CLI (`oc.sh seat state ‹id› [--json]`), while keeping writer-exclusion occupancy (`oc_agy.socket_occupied`) and send-admission gating (`antigravity.idle_blocker` / `oc_steer.agy_gate`) cleanly separated as distinct invariants.
 
 ## Key
 
 - **Single deep lifecycle module (`scripts/seat_turn.py`):** One frozen `TurnEnd(phase, error, reasons, evidence, owner, resumable, delivery_attention)` verdict (`live` property derived from `LIVE_PHASES`), one typed handle resolver (`seat_turn.read_state`), one JSON projection (`seat-state/1` via `state_dict`), and one canonical Line 1 headline (`format_state_line`).
-- **Primary CLI (`oc.sh seat state ‹id› [--json]`):** Non-blocking lifecycle verdict across Claude, OpenCode, and Antigravity (exit `0` for known phases including `gone`, `5` for `unknown`, `1` for `HandleError`). It observes existing execution and does not start or stop it; a Neon state observation can reconcile and write retained evidence. `oc.sh seat info` calls `seat_turn.read_state` once, prints its canonical lifecycle headline after any independent OpenCode proxy observations, and delegates secondary diagnostics with `turn=turn`.
+- **Primary CLI (`oc.sh seat state ‹id› [--json]`):** Non-blocking stored-card verdict across the three runtimes (exit `0` for known phases including `gone`, `5` for `unknown`, `1` for `HandleError`). `read_state` reaches `turn_end`, then `session_card.phase` and the predicates; no caller-side backend phase adapter remains. Info adds secondary diagnostics, never a second phase decision.
+- **One wait loop:** `seat_turn.follow` yields the current card and new versions, holding through `changes`. The five wait owners retain their presentation and collection rules. Empty holds refresh read-path writer age and check Manager doorbells without inventing heartbeat versions. OpenCode terminal message evidence is read once for accounting and completion identity, not for phase.
 - **Three distinct Antigravity invariants:** (1) lifecycle (`antigravity.phase`), (2) writer-exclusion occupancy (`oc_agy.socket_occupied`), and (3) send-admission gating (`antigravity.idle_blocker` + `has_background_work`).
 
 ---
@@ -28,15 +29,20 @@ flowchart TD
         C_SB["Switchboard (Watches._facts / _native, return_lanes._snapshot; death.stalled agy- deferred)"]
         C_PRE["oc_preflight (prior_session & other_busy_conductors; _agy_state_busy DELETED)"]
         C_STEER["oc_steer.agy_gate & oc_ask (send-admission callers)"]
+        C_AWAIT["oc_ask.wait_agy: exact question receipt and stored reply"]
+        C_QWAIT["oc_steer.agy_queue: local route authority and send gate"]
     end
 
     subgraph ORACLE["Single Deep Lifecycle Module (scripts/seat_turn.py)"]
         RS["seat_turn.read_state (typed handle resolution, zero prose match, zero OpenCode list fetch)"]
-        ST["seat_turn.turn_end (dispatches agy-, cc-, else ses_)"]
+        ST["seat_turn.turn_end: card/1, plus stored evidence"]
+        FO["seat_turn.follow(session, deadline): one held version loop"]
+        FEEDS["Host Reader held feeds:<br/>Claude changes(wait), Neon changes(hold_ms)"]
+        PURE["session_card.phase and predicates;<br/>rules.reading(card, watched=n) for Program Core's watch fact"]
         TE["TurnEnd (phase, live, owner, resumable, delivery_attention, error, reasons, evidence; .word DELETED)"]
         FMT["seat_turn.state_dict & format_state_line (seat-state/1 JSON + canonical Line 1)"]
         RS --> ST
-        ST --> TE
+        ST --> PURE --> TE
         TE --> FMT
     end
 
@@ -49,26 +55,24 @@ flowchart TD
 
     subgraph CLAUDE["Backend 1: Claude Code (cc-)"]
         CL_WAIT["oc_claude.wait (uses TurnEnd.phase directly; 0/2/4/5/9 intact)"]
-        CL_TURN["oc_claude._turn_end -> _read_turn (BACKGROUND_BUSY_KINDS: bg tasks, wake_pending & watches -> waiting; sets owner & resumable)"]
-        CL_PHASE["oc_claude._seat_phase_typed + _busy_items + owned_watches (_seat_phase DELETED; draining -> running)"]
+        CL_TURN["Reader: Catalog session(fields=card), flat row unchanged;<br/>stored record, receipt and recovery for evidence"]
         CL_RULES["catalog/rules.is_busy, is_waiting & card_of (Meta card busy & waiting parity)"]
-        CL_WAIT --> CL_TURN
-        CL_TURN --> CL_PHASE
-        CL_TURN --> CL_RULES
+        CL_WAIT --> FO
+        CL_TURN --> PURE
     end
 
     subgraph OPENCODE["Backend 2: OpenCode (ses_)"]
-        OC_WAIT["oc_seat.do_wait (prints still phase honestly; blocking-only post-shell settle lap)"]
-        OC_TURN["oc_seat._turn_end (single OpenCode adapter; evidence always carries session)"]
-        OC_PHASE["oc_seat.wait_phase (session archived/404, active, inbox, 0-msg grace, idle marker, own_shells fail-closed -> unknown, owned_watches)"]
-        OC_WAIT --> OC_TURN
-        OC_TURN --> OC_PHASE
+        OC_WAIT["oc_seat.do_wait: terminal accounting and final text"]
+        OC_TURN["Store.reader: Meta facts.card1 and recorded watch count"]
+        OC_PHASE["index.session_changes; autocommit data_version every 0.5 s;<br/>stale or unindexed only: one shared writer observation"]
+        OC_WAIT --> FO
+        OC_TURN --> PURE
     end
 
     subgraph AGY["Backend 3: Antigravity / Neon (agy-) — 3 Distinct Invariants (_live_work DELETED)"]
-        AG_WAIT["oc_agy.wait & wait_turn (polls _turn_end directly; _live_work DELETED)"]
+        AG_WAIT["oc_agy.wait & wait_turn: socket collection or exact turn reply"]
         AG_COLL["oc_agy.collection (called after done: delivery + landing + attribution; refuses result_required=false)"]
-        AG_TURN["oc_agy._turn_end (Runtime.state + owned_watches + owner/delivery_attention/normalized error)"]
+        AG_TURN["Reader: stored Neon card and held changes;<br/>select, receipt and turn_reply for terminal evidence"]
         AG_STATE["antigravity.Runtime.state & Runtime.hook (transcript observe + receipts + post-handler reconcile_background_tasks)"]
         AG_BG["agy_context.Transcript.background_settlement + task_completion -> Native.reconcile_background_tasks (populates record.tasks & wake_pending)"]
         AG_CARD["antigravity.Runtime.card (stored-only; carries reconciled tasks, wake_pending, delivery_attention, occupied)"]
@@ -76,10 +80,10 @@ flowchart TD
         AG_OCC["Invariant 2 — Writer Exclusion: oc_agy.socket_occupied (fail-closed owner_evidence & empty work)"]
         AG_GATE["Invariant 3 — Send Admission: antigravity.idle_blocker & has_background_work (shared by Native.idle_blocker 1-line delegate & oc_steer.agy_gate; admits waiting)"]
 
-        AG_WAIT --> AG_TURN
+        AG_WAIT --> FO
         AG_WAIT --> AG_COLL
         AG_COLL --> LAND
-        AG_TURN --> AG_STATE
+        AG_TURN --> PURE
         AG_STATE --> AG_BG
         AG_STATE --> AG_PHASE
         AG_CARD --> AG_PHASE
@@ -100,7 +104,7 @@ flowchart TD
     %% Primary lifecycle reads use shared adapters; projections and admission remain distinct
     C_STATE --> RS
     C_INFO --> RS
-    C_CSTAT --> CL_TURN
+    C_CSTAT --> ST
     C_WAIT -->|"cc-"| CL_WAIT
     C_WAIT -->|"ses_"| OC_WAIT
     C_WAIT -->|"agy-"| AG_WAIT
@@ -112,6 +116,11 @@ flowchart TD
     ST -->|"cc-"| CL_TURN
     ST -->|"ses_"| OC_TURN
     ST -->|"agy-"| AG_TURN
+    C_AWAIT --> FO
+    C_QWAIT --> FO
+    FO -->|"initial card, then new versions"| ST
+    FO --> FEEDS
+    FO -->|"OpenCode component"| OC_PHASE
 
     %% Standing, Preflight, Steer & Switchboard
     C_STAND -->|"all 3 backends via TurnEnd.phase/owner/resumable"| ST
@@ -202,10 +211,10 @@ flowchart LR
 
 The topic covers entry points, lifecycle decisions, occupancy/send gates and evidence parsers. The original core has 35 symbols; scoped hydration adds handle resolution, vocabulary translation, native collection and ownership evidence without tagging every helper:
 
-- **Shared oracle (`scripts/seat_turn.py`):** `TurnEnd`, `turn_end`, `read_state`
-- **CLI routers & OpenCode (`scripts/oc_seat.py`):** `wait_phase`, `_turn_end`, `do_wait`, `cmd_wait`, `socket_wait`, `cmd_state`, `cmd_info`
-- **Claude adapter & CLI (`scripts/oc_claude.py`, `scripts/claude_headless/catalog/rules.py`):** `_seat_phase_typed`, `_read_turn`, `status`, `wait`, `is_busy`, `is_waiting`
-- **Antigravity/Neon adapter, host & invariants (`scripts/oc_agy.py`, `scripts/claude_headless/antigravity.py`, `scripts/claude_headless/agy_context.py`, `scripts/oc_steer.py`):** `_turn_end`, `socket_occupied`, `collection`, `wait`, `_phase_with_flags`, `idle_blocker`, `Native.reconcile_background_tasks`, `Runtime.state`, `Runtime.card`, `Transcript.background_settlement`, `agy_gate`, `owner_evidence`, `Native.exited`, `Runtime.reconstruct`
+- **Shared oracle (`scripts/seat_turn.py`):** `TurnEnd`, `card`, `changes`, `follow`, `turn_end`, `_card_turn`, `read_state`
+- **CLI routers & OpenCode (`scripts/oc_seat.py`):** `do_wait`, `cmd_wait`, `socket_wait`, `cmd_state`, `cmd_info`; `wait_phase` and `_turn_end` are deleted.
+- **Claude adapter & CLI (`scripts/oc_claude.py`, `scripts/claude_headless/catalog/rules.py`):** `_read_turn` is a thin central-verdict delegate, `status`, `wait`, `is_busy`, `is_waiting`; `_turn_end` is deleted and `_seat_phase_typed` is no longer called from a read.
+- **Antigravity/Neon adapter, host & invariants (`scripts/oc_agy.py`, `scripts/claude_headless/antigravity.py`, `scripts/claude_headless/agy_context.py`, `scripts/oc_steer.py`):** `socket_occupied`, `collection`, `wait`, `wait_turn`, `idle_blocker`, `Native.reconcile_background_tasks`, `Runtime.state`, `Runtime.card`, `Transcript.background_settlement`, `agy_gate`, `owner_evidence`, `Native.exited`, `Runtime.reconstruct`; the caller's `_turn_end` is deleted.
 - **Socket note doorbells (`scripts/oc_socket_wait.py`, `scripts/oc_landing.py`):** `watch`, `read_landing`
 - **Engine Meta, Switchboard & Standing (`scripts/engine/meta/__init__.py`, `scripts/engine/meta/feeds.py`, `scripts/engine/switchboard/watches.py`, `scripts/engine/switchboard/death.py`, `scripts/engine/switchboard/return_lanes.py`, `scripts/oc_standing.py`):** `Meta.session`, `Meta._busy_now`, `_state`, `_agy_state`, `_ended`, `Watches._facts`, `Watches._native`, `stalled`, `_snapshot`, `read_session`
 - **Operator-run measurement entry points (`scripts/lifecycle_probes/`):** `claude_probe.Probe.run`, `claude_probe.main`, `neon_probe.main`, `opencode_probe.census` and `opencode_probe.run_probe` also carry this tag. These explicitly invoked commands measure probe lifecycles and read-only fleet counts across host metrics epochs; they are not additional resident lifecycle owners. The Claude probe measures an owned Haiku launch or native reattachment through idle follow-up and normal close; the native Neon watch defaults to 5 s process observations and 30 s host observations and follows host incarnation changes while its close uses the supplied execution id; OpenCode observations follow an explicit two-turn timeline and deletion of the id that probe allocated.

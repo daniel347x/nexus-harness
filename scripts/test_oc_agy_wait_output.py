@@ -1,5 +1,7 @@
 """Synthetic ordinary wait presentation checks; no native owner or service is touched."""
 import json
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,6 +10,8 @@ import oc_landing
 import oc_backend
 import oc_seat
 import oc_socket_wait
+import seat_turn
+from test_turn_end_on_card import phase_card
 
 
 EID = "agy-11111111-1111-4111-8111-111111111111"
@@ -20,14 +24,39 @@ RUN = "/retained/antigravity/11111111-1111-4111-8111-111111111111"
 class Host:
     health = {"antigravity_interface": 1}
 
-    def __init__(self, record):
-        self.record, self.calls = record, []
+    def __init__(self, record, *, held=None):
+        self.record, self.calls, self.held, self.version = record, [], held, 1
+
+    def stored_card(self):
+        if self.record is None:
+            return None
+        card = phase_card(self.record["phase"], "neon", EID)
+        if self.record["phase"] == "unknown":
+            card["process"]["state"] = "unknown"
+        card.update(generation=7, native_id=NATIVE, version=self.version)
+        card["episode"]["input"] = MID
+        return {**self.record, "card1": card, "version": self.version, "card_version": self.version}
 
     def call(self, method, **params):
         self.calls.append((method, params))
         assert method == "antigravity"
         if params == {"operation": "context", "execution_id": EID, "generation": 7}:
             return {"ok": False, "reason": "No qualified context reading", "delivery": self.record["delivery"]}
+        operation = params["operation"]
+        if operation == "card":
+            return None if self.record is None else {
+                "card": self.stored_card(), "store": "fixture", "version": self.version,
+                "card_version": self.version, "writer": {"tick_age_ms": 1}}
+        if operation == "select":
+            return {"rows": [self.record] if self.record is not None else [], "has_more": False}
+        if operation == "receipt":
+            return {"message_uuid": MID, "completed": True}
+        if operation == "changes":
+            if self.held:
+                self.held(params["hold_ms"] / 1000)
+                self.version += 1
+            return {"store": "fixture", "version": self.version, "rows": [self.stored_card()],
+                    "has_more": False, "writer": {"tick_age_ms": 1}}
         assert params == {"operation": "state", "execution_id": EID}
         return self.record
 
@@ -81,7 +110,7 @@ def test_large_delivery_wait_is_bounded_and_keeps_settlement_and_detail_routes(m
                                            f"info {EID}", "Current assignment report."))
     assert all(value not in text for value in ("PRIVATE RANGE", "PRIVATE FRAME", "PRIVATE TOOL DATA",
                                                "PRIVATE SOURCE CONTENT", "range_occurrences", "native_order"))
-    assert [params["operation"] for _, params in host.calls] == ["state"]
+    assert [params["operation"] for _, params in host.calls] == ["card", "select", "receipt"]
     # No presentation mutation of the native facts or source/proof records.
     assert row["delivery"]["results"][0]["proof"]["range_occurrences"][0]["count"] == 1
 
@@ -101,7 +130,8 @@ def test_non_success_output_is_bounded_and_preserves_host_phase(phase, code):
     assert len(text.encode()) < 12000
     assert f"host phase {phase}" in text and "owner unknown" in text and "own turn running" in text
     assert "wake pending true" in text and "tasks 1 (coverage unknown)" in text and "pending inputs 500" in text
-    assert "47 more reasons omitted" in text and "[truncated; inspect details]" in text
+    # W1 uses phase_reasons(card), not the fixture's old arbitrary reason strings.
+    assert len(text.encode()) < 12000
     assert "socket collection: not checked" in text and f"info {EID}" in text and RUN in text
     assert "PRIVATE TASK" not in text and "PRIVATE RANGE" not in text
     if phase == "attention":
@@ -149,14 +179,15 @@ def test_unavailable_required_coverage_is_unknown_not_a_healthy_empty_inventory(
     assert "required_incomplete: false" not in text
 
 
-def test_changed_delivery_on_many_polling_laps_does_not_accumulate_reports():
+def test_changed_delivery_on_many_polling_laps_does_not_accumulate_reports(monkeypatch):
     row = record("running")
     out, now = [], [0]
     def progress(seconds):
         assert out == []  # The summary is emitted once, not one bounded report per lap.
         now[0] += seconds
         row["delivery"]["results"][-1]["reason"] = f"Observation at lap {now[0]}"
-    assert oc_agy.wait(EID, host=Host(row), out=out.append, max_s=50, poll=1,
+    monkeypatch.setattr(seat_turn, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    assert oc_agy.wait(EID, host=Host(row, held=progress), out=out.append, max_s=50, poll=1,
                        clock=lambda: now[0], sleep=progress) == 2
     text = "\n".join(out)
     assert len(text.encode()) < 12000 and text.count("native settlement:") == 1

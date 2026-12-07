@@ -444,49 +444,6 @@ def _owned_watches(execution_id: str | None) -> int:
         return 0
 
 
-# @beacon[
-#   id=oc-agy@_turn_end,
-#   slice_labels=opc-seat-lifecycle,
-#   kind=ast,
-#   comment=Antigravity adapter for seat_turn.turn_end: reads Runtime.state unless supplied, maps absence to gone, checks owned watches on owned done seats, and propagates phase owner delivery_attention and normalized errors. A gone owner with its retained native conversation and no start failure exposes same-execution resumability to existing callers, without another lifecycle reader.,
-# ]
-def _turn_end(eid: str, *, host=None, record=None, receipt=None) -> TurnEnd:
-    """Project the host phase and retained native resume identity; never infer lifecycle from silence."""
-    try:
-        if record is None:
-            host = host or connect(wait=False)
-            eid = resolve_id(eid, host)
-            record = state(host, eid)
-        if record is None:
-            return TurnEnd("gone", reasons=("No such Antigravity host record.",))
-        if record.get("execution_id") != eid:
-            return TurnEnd("unknown", reasons=("The supplied host record belongs to another execution.",))
-        phase = record.get("phase")
-        phase = phase if phase in PHASES else "unknown"
-        reasons = record.get("reasons") or []
-        reasons = [reasons] if isinstance(reasons, str) else list(reasons)
-        owner = record.get("owner")
-        if owner == "owned" and phase == "done":
-            watched = _owned_watches(eid)
-            if watched > 0:
-                phase = "waiting"
-                reasons.append(f"idle, waiting on {watched} open Switchboard watch(es): the Switchboard wakes it")
-        raw_err = record.get("terminal_error")
-        error = ({"category": str(raw_err.get("category") or "unknown"),
-                  "text": str(raw_err.get("text") or raw_err.get("message") or "")}
-                 if isinstance(raw_err, dict) else None)
-        delivery_attention = bool(record.get("delivery_attention")) and phase in LIVE_PHASES
-        return TurnEnd(phase, error, tuple(map(str, reasons)), {"record": record, "receipt": receipt},
-                       owner=owner, resumable=bool(owner == "gone" and record.get("native_session_id")
-                                                   and not record.get("start_failure")),
-                       delivery_attention=delivery_attention)
-    except (SeatError, OSError) as error:
-        from claude_headless.errors import EXECUTION_NOT_FOUND
-        if isinstance(error, SeatError) and error.code == EXECUTION_NOT_FOUND and not error.lost:
-            return TurnEnd("gone", reasons=(str(error),))
-        return TurnEnd("unknown", reasons=(str(error),))
-
-
 def delivery_results(host, eid: str) -> list[dict]:
     """Every stored delivery result of one execution, from the host's `delivery` pages (P1 §5.8): the detail behind
     the stored card's capped delivery summary. Only for a host that advertises `delivery`; display, never a decision."""
@@ -830,133 +787,140 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
 #   id=oc-agy@wait,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=Read one live Neon state then sleep 5 seconds by default while running, waiting or unknown; done additionally needs attributed socket collection and required delivery, compact output does not reduce host reconciliation cost, and no process is closed.,
+#   comment=Follow stored Neon card versions through the one card verdict, with no state observation or timer. Done still requires attributed socket collection and complete required delivery; retain compact summaries and check the Manager doorbell on each yield and held return. Never close the process.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None) -> int:
-    """Wait on existing host truth; only the final presentation is compact, never the collected Result."""
-    start, eid = clock(), exact_id(execution_id)
-    while True:
-        if superseded and (line := superseded()):
+    """Follow existing stored truth; the socket collection rule remains the condition for done."""
+    import seat_turn
+    start, eid = clock(), exact_id(execution_id) or execution_id
+    try:
+        with seat_turn._watch_holds(superseded, host=host, clock=clock):
+            if host is None:
+                try:
+                    host = connect(wait=False)
+                except (SeatError, OSError):
+                    pass
+            if exact_id(execution_id) is None:
+                host = host or connect(wait=False)
+                eid = resolve_id(execution_id, host)
+            for current in seat_turn.follow(eid, deadline=start + max_s):
+                seat_turn._check_handover(superseded)
+                turn = seat_turn.turn_end(eid, record=current, host=host)
+                record = turn.evidence.get("record")
+                phase = turn.phase
+                if phase == "gone":
+                    out(f"❌ no Antigravity host session {eid or execution_id}")
+                    return EXIT_ERROR
+                if phase == "done":
+                    code, text = collection(record or {})
+                    icon = "✅" if code == 0 else "❌" if code == EXIT_ERROR else "❓" if code == EXIT_UNKNOWN else "⚠️"
+                    label = "done" if code == 0 else "NOT COLLECTED" if code == EXIT_ERROR else "UNKNOWN" if code == EXIT_UNKNOWN else "NEEDS ATTENTION"
+                    out(f"{icon} {eid} {label}")
+                    out(text[-tail:] if code == 0 else _wait_scalar(text))
+                    if record:
+                        for line in wait_summary(record, host=host, socket_collection=(
+                                "collected; current execution/input attributed Result" if code == 0 else "not collected; " + text)):
+                            out(line)
+                    if result_text is not None and code == 0:
+                        result_text.append(text)
+                    return code
+                if phase == "attention":
+                    out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
+                    if record:
+                        for line in wait_summary(record, host=host, socket_collection="not checked; native attention"):
+                            out(line)
+                    return EXIT_ATTENTION
+    except seat_turn._HandedOver as error:
+        out(str(error))
+        return oc_backend.EXIT_HANDED_OVER
+    turn = seat_turn._card_turn(current, evidence=turn.evidence, watched=seat_turn._watched(eid))
+    phase = turn.phase
+    code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
+    if record:
+        for line in wait_summary(record, host=host, socket_collection="not checked; native " + phase):
             out(line)
-            return oc_backend.EXIT_HANDED_OVER
-        record = None
-        try:
-            host = host or connect(wait=False)
-            eid = eid or resolve_id(execution_id, host)
-            record = state(host, eid)
-            turn = _turn_end(eid, record=record, host=host) if record is not None else TurnEnd("gone")
-        except (SeatError, OSError) as error:
-            if isinstance(error, SeatError) and error.exit_code == EXIT_ERROR:
-                out(_wait_scalar(str(error)))
-                return EXIT_ERROR
-            turn = TurnEnd("unknown", reasons=(str(error),))
-            host = None
-        phase = turn.phase
-        if phase == "gone":
-            out(f"❌ no Antigravity host session {eid or execution_id}")
-            return EXIT_ERROR
-        if phase == "done":
-            code, text = collection(record)
-            icon = "✅" if code == 0 else "❌" if code == EXIT_ERROR else "❓" if code == EXIT_UNKNOWN else "⚠️"
-            label = "done" if code == 0 else "NOT COLLECTED" if code == EXIT_ERROR else "UNKNOWN" if code == EXIT_UNKNOWN else "NEEDS ATTENTION"
-            out(f"{icon} {eid} {label}")
-            out(text[-tail:] if code == 0 else _wait_scalar(text))
-            for line in wait_summary(record, host=host, socket_collection=(
-                    "collected; current execution/input attributed Result" if code == 0 else "not collected; " + text)):
-                out(line)
-            if result_text is not None and code == 0:
-                result_text.append(text)
-            return code
-        if phase == "attention":
-            out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
-            for line in wait_summary(record, host=host, socket_collection="not checked; native attention"):
-                out(line)
-            return EXIT_ATTENTION
-        if clock() - start >= max_s:
-            code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
-            if record:
-                for line in wait_summary(record, host=host, socket_collection="not checked; native " + phase):
-                    out(line)
-            out(f"{'❓ UNKNOWN' if code == EXIT_UNKNOWN else '⏳ Still ' + phase}: {eid or execution_id}"
-                f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait {eid or execution_id} --max {max_s:.0f}`. "
-                "Native work was not stopped.")
-            return code
-        sleep(max(0, min(poll, max_s - (clock() - start))))
+    out(f"{'❓ UNKNOWN' if code == EXIT_UNKNOWN else '⏳ Still ' + phase}: {eid or execution_id}"
+        f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait {eid or execution_id} --max {max_s:.0f}`. "
+        "Native work was not stopped.")
+    return code
 
 
 # @beacon[
 #   id=oc-agy@wait_turn,
 #   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Poll one socketless Neon state with 5 second sleeps, then collect its stored turn_reply on done with required delivery complete; this observes a turn rather than closing or reaping the native session.,
+#   comment=Follow one socketless Neon's stored card versions with no state read or timer, then collect its exact stored turn_reply on done with required delivery complete. Check the Manager doorbell on yields and held returns; observing a turn never closes or reaps the session.,
 # ]
 def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
               sleep=time.sleep, clock=time.monotonic, superseded=None, tail: int = 1500,
               result_text=None, message_uuid: str | None = None) -> int:
-    """Wait for a socketless Antigravity turn (Conductor fork) and return its committed turn_reply text."""
-    start, eid = clock(), exact_id(execution_id)
-    while True:
-        if superseded and (line := superseded()):
-            out(line)
-            return oc_backend.EXIT_HANDED_OVER
-        record = None
-        try:
-            host = host or connect(wait=False)
-            eid = eid or resolve_id(execution_id, host)
-            record = state(host, eid)
-            turn = _turn_end(eid, record=record, host=host) if record is not None else TurnEnd("gone")
-        except (SeatError, OSError) as error:
-            if isinstance(error, SeatError) and error.exit_code == EXIT_ERROR:
-                out(_wait_scalar(str(error)))
-                return EXIT_ERROR
-            turn = TurnEnd("unknown", reasons=(str(error),))
-            host = None
-        phase = turn.phase
-        if phase == "gone":
-            out(f"❌ no Antigravity host session {eid or execution_id}")
-            return EXIT_ERROR
-        if phase == "done":
-            delivery = record.get("delivery") if isinstance(record, dict) else None
-            if not isinstance(delivery, dict) or type(delivery.get("required_incomplete")) is not bool:
-                out(f"❓ {eid} UNKNOWN: required delivery coverage is unavailable")
-                return EXIT_UNKNOWN
-            if delivery["required_incomplete"]:
-                out(f"⚠️ {eid} NEEDS ATTENTION: required tool delivery is incomplete")
-                for line in wait_summary(record, host=host, socket_collection="socketless turn; required delivery incomplete"):
-                    out(line)
-                return EXIT_ATTENTION
-            target_mid = message_uuid or record.get("last_input_uuid")
-            try:
-                reply = turn_reply(host, eid, target_mid)
-            except (SeatError, OSError) as error:
-                out(f"❓ {eid} UNKNOWN: could not read turn reply ({error})")
-                return EXIT_UNKNOWN
-            text = (reply or {}).get("text") if isinstance(reply, dict) and reply.get("completed") else ""
-            text = text.strip() if isinstance(text, str) else ""
-            if not text:
-                out(f"⚠️ {eid} NEEDS ATTENTION: turn completed without committed assistant reply text")
-                for line in wait_summary(record, host=host, socket_collection="socketless turn; no committed reply text"):
-                    out(line)
-                return EXIT_ATTENTION
-            out(f"✅ {eid} done")
-            out(text[-tail:])
-            for line in wait_summary(record, host=host, socket_collection="socketless turn; committed turn_reply collected"):
-                out(line)
-            if result_text is not None:
-                result_text.append(text)
-            return 0
-        if phase == "attention":
-            out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
-            for line in wait_summary(record, host=host, socket_collection="socketless turn; native attention"):
-                out(line)
-            return EXIT_ATTENTION
-        if clock() - start >= max_s:
-            code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
-            out(f"{'❓ UNKNOWN' if code == EXIT_UNKNOWN else '⏳ Still ' + phase}: {eid or execution_id}"
-                f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait --fork {eid or execution_id} --max {max_s:.0f}`.")
-            return code
-        sleep(max(0, min(poll, max_s - (clock() - start))))
+    """Follow a socketless turn and return its committed, exact-input reply."""
+    import seat_turn
+    start, eid = clock(), exact_id(execution_id) or execution_id
+    try:
+        with seat_turn._watch_holds(superseded, host=host, clock=clock):
+            if host is None:
+                try:
+                    host = connect(wait=False)
+                except (SeatError, OSError):
+                    pass
+            if exact_id(execution_id) is None:
+                host = host or connect(wait=False)
+                eid = resolve_id(execution_id, host)
+            for current in seat_turn.follow(eid, deadline=start + max_s):
+                seat_turn._check_handover(superseded)
+                turn = seat_turn.turn_end(eid, record=current, host=host)
+                record = turn.evidence.get("record")
+                phase = turn.phase
+                if phase == "gone":
+                    out(f"❌ no Antigravity host session {eid or execution_id}")
+                    return EXIT_ERROR
+                if phase == "done":
+                    delivery = record.get("delivery") if isinstance(record, dict) else None
+                    if not isinstance(delivery, dict) or type(delivery.get("required_incomplete")) is not bool:
+                        out(f"❓ {eid} UNKNOWN: required delivery coverage is unavailable")
+                        return EXIT_UNKNOWN
+                    if delivery["required_incomplete"]:
+                        out(f"⚠️ {eid} NEEDS ATTENTION: required tool delivery is incomplete")
+                        for line in wait_summary(record, host=host, socket_collection="socketless turn; required delivery incomplete"):
+                            out(line)
+                        return EXIT_ATTENTION
+                    target_mid = message_uuid or record.get("last_input_uuid")
+                    try:
+                        reply = turn_reply(host or connect(wait=False), eid, target_mid)
+                    except (SeatError, OSError) as error:
+                        out(f"❓ {eid} UNKNOWN: could not read turn reply ({error})")
+                        return EXIT_UNKNOWN
+                    text = (reply or {}).get("text") if isinstance(reply, dict) and reply.get("completed") else ""
+                    text = text.strip() if isinstance(text, str) else ""
+                    if not text:
+                        out(f"⚠️ {eid} NEEDS ATTENTION: turn completed without committed assistant reply text")
+                        for line in wait_summary(record, host=host, socket_collection="socketless turn; no committed reply text"):
+                            out(line)
+                        return EXIT_ATTENTION
+                    out(f"✅ {eid} done")
+                    out(text[-tail:])
+                    for line in wait_summary(record, host=host, socket_collection="socketless turn; committed turn_reply collected"):
+                        out(line)
+                    if result_text is not None:
+                        result_text.append(text)
+                    return 0
+                if phase == "attention":
+                    out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
+                    if record:
+                        for line in wait_summary(record, host=host, socket_collection="socketless turn; native attention"):
+                            out(line)
+                    return EXIT_ATTENTION
+    except seat_turn._HandedOver as error:
+        out(str(error))
+        return oc_backend.EXIT_HANDED_OVER
+    turn = seat_turn._card_turn(current, evidence=turn.evidence, watched=seat_turn._watched(eid))
+    phase = turn.phase
+    code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
+    out(f"{'❓ UNKNOWN' if code == EXIT_UNKNOWN else '⏳ Still ' + phase}: {eid or execution_id}"
+        f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait --fork {eid or execution_id} --max {max_s:.0f}`.")
+    return code
 
 
 def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print, tail=1500) -> dict | None:

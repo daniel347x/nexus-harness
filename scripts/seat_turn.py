@@ -33,16 +33,17 @@ fallback to the old close.
 - ``evidence``: backend-specific evidence held for callers so nothing is read twice (OpenCode ``session``, ``messages``,
   ``idle``; Claude ``record``, ``receipt``, ``recovery``, ``result``, ``busy_kinds``; Antigravity ``record``, ``receipt``).
 
-Three private adapters stand behind ``turn_end``: ``oc_agy._turn_end`` (Antigravity/Neon), ``oc_claude._turn_end``
-(Claude Code: ``_seat_phase_typed``, ``_read_turn``, ``_last_result``, ``_wake_result``, ``_turn_error``), and
-``oc_seat._turn_end`` (OpenCode: ``wait_phase``, ``_turn_error``). ``turn_end`` never raises for an unreachable backend
-(returns ``TurnEnd("unknown", ...)``).
+``turn_end`` reads ``card/1`` and delegates its verdict to ``session_card``. Stored evidence preserves existing
+callers' diagnostic and completion identities. A supplied card is reused without rereading it; a supplied Claude
+receipt still names that exact input, never a later wake-up turn. The three private phase adapters are removed.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import asyncio
 import copy
+from contextvars import ContextVar
+from contextlib import closing, contextmanager
 import queue
 import re
 import threading
@@ -102,29 +103,132 @@ class TurnEnd:
 #   id=seat-turn@turn_end,
 #   slice_labels=opc-engine,opc-claude-seats,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=One lifecycle observation for CLI state and info, fresh Meta reads, standing holders, return lanes and preflight; routes agy- and cc- to their host adapters and other ids to OpenCode. Callers own cadence and supplied host records avoid rereads; incompatible explicit OpenCode evidence raises TypeError.,
+#   comment=One TurnEnd from card/1 through session_card and Program Core's watched-session rule; retain stored backend evidence for diagnostics and completion identity. Reuse a supplied card without rereading it, and keep receipt-only Claude questions bound to their exact input; no private backend phase reader remains.,
 # ]
 def turn_end(session_id: str, *, host=None, record: dict | None = None, receipt: dict | None = None) -> TurnEnd:
-    """How ``session_id``'s newest turn ended (see the module's docstring for the shape and what may be passed)."""
-    import oc_backend
-    if oc_backend.is_agy_handle(session_id):
-        import oc_agy
-        return oc_agy._turn_end(session_id, host=host, record=record, receipt=receipt)
-    if oc_backend.is_claude_handle(session_id):
+    """Read the card verdict, or the explicitly supplied Claude input's own receipt."""
+    session_id = _execution_id(session_id)
+    if receipt is not None and _backend_of(session_id) == "claude":
         import oc_claude
-        return oc_claude._turn_end(session_id, host=host, record=record, receipt=receipt)
-    if host is not None or record is not None or receipt is not None:
-        raise TypeError(f"turn_end({session_id!r}): host, record and receipt are a Claude session's (cc-…); an "
-                        "OpenCode turn end is read from its server")
-    import oc_seat
-    return oc_seat._turn_end(session_id)
+        return oc_claude._input_turn(receipt)
+    supplied = isinstance(record, dict) and record.get("format") == "card/1"
+    if isinstance(record, dict) and (record.get("execution_id") or record.get("id")) not in (None, session_id):
+        return _card_turn(_unknown(session_id, "record_identity"))
+    client = host
+    if host is not None:
+        from oc_backend import HostConnection
+        client = host.client if isinstance(host, HostConnection) else host
+    token = _reader_client.set(client) if client is not None else None
+    try:
+        current = record if supplied else card(session_id)
+    finally:
+        if token is not None:
+            _reader_client.reset(token)
+    evidence = _stored_evidence(session_id, current, host=host, record=None if supplied else record, receipt=receipt)
+    return _card_turn(current, evidence=evidence, watched=_watched(session_id))
+
+
+def _watched(session: str) -> int:
+    """Program Core's recorded open-watch count, not another watch census or card fact."""
+    from engine.store import Store
+    from engine.meta import index
+    try:
+        with Store.reader() as store:
+            row = index.session(store, session) or {}
+        count = (row.get("facts") or {}).get("watched")
+        return count if type(count) is int and count > 0 else 0
+    except Exception:
+        return 0
+
+
+def _card_turn(current: dict, *, evidence: dict | None = None, watched: int = 0) -> TurnEnd:
+    """The one verdict of an already read card; transports and waiters never decide a phase."""
+    import session_card
+    phase = session_card.phase(current)
+    reasons = tuple(session_card.phase_reasons(current))
+    if watched and phase == "done":
+        from engine.meta import rules
+        if rules.reading(current, watched=watched) == "waiting" and phase == "done":
+            phase = "waiting"
+            reasons += (f"idle, waiting on {watched} open Switchboard watch(es): the Switchboard wakes it",)
+    process, work = current.get("process") or {}, current.get("work") or {}
+    runtime = current.get("runtime")
+    state = process.get("state")
+    owner = (None if runtime == "opencode" else "gone" if state == "absent" else
+             ("host" if runtime == "claude" else "owned") if state in ("alive", "starting") else
+             "draining" if state == "draining" else "unknown")
+    faults = current.get("faults") or []
+    terminal = next((f for f in faults if f.get("code") == "terminal_error"), None)
+    outcome = (current.get("episode") or {}).get("outcome")
+    raw = terminal.get("detail") if terminal is not None else None
+    error = None
+    if terminal is not None or outcome in ("failed", "interrupted"):
+        detail = raw if isinstance(raw, dict) else {}
+        error = {"category": str(detail.get("category") or outcome or "unknown"),
+                 "text": str(detail.get("text") or detail.get("message")
+                             or (str(raw) if raw is not None else "; ".join(reasons)))}
+    kinds = tuple(name for name, holds in (
+        ("background_tasks", bool(work.get("running"))), ("wake_pending", work.get("wake") == "pending"),
+        ("pending_inputs", bool(work.get("pending_inputs"))), ("retry", bool(work.get("retry"))),
+        ("recovery", bool(work.get("recovery"))), ("watches", bool(watched))) if holds)
+    held = {"session": None, "messages": None, "idle": None, "record": None, "receipt": None,
+            "recovery": None, "result": None, "busy_kinds": kinds,
+            "input_id": (current.get("episode") or {}).get("input"), **(evidence or {}), "card": current}
+    return TurnEnd(phase, error, reasons, held, owner=owner,
+                   resumable=bool(session_card.may_send(current).get("resume")),
+                   delivery_attention=bool(phase in LIVE_PHASES and
+                                           any(f.get("code") == "delivery_incomplete" for f in faults)))
+
+
+def _stored_evidence(session: str, current: dict, *, host=None, record=None, receipt=None) -> dict:
+    """Fill the census keys from stored reads only; terminal OpenCode messages never judge phase."""
+    name = _store_of(session)
+    held = {}
+    try:
+        if name == "engine":
+            from engine.store import Store
+            from engine.meta import index
+            try:
+                with Store.reader() as store:
+                    row = index.session(store, session) or {}
+                held["session"] = row.get("facts")
+            except Exception:
+                held["session"] = None
+            import session_card
+            if session_card.phase(current) in ("done", "attention"):
+                from oc_client import oc_messages, msg_type
+                messages = oc_messages(session)
+                held["messages"] = messages
+                held["idle"] = messages[-1] if messages and msg_type(messages[-1]) == "idle" else None
+            return held
+        from oc_backend import HostConnection
+        client = host.client if isinstance(host, HostConnection) else host or _host_client()
+        if name == "claude":
+            answer = client.call("session", id=session, fields="record", include=["recovery", "last_receipt", "synthetic"])
+            raw = record if record is not None else answer.get("row")
+            held.update(record=raw, receipt=receipt if receipt is not None else answer.get("last_receipt"),
+                        recovery=answer.get("recovery"))
+            import oc_claude
+            held["result"] = oc_claude._wake_result(raw or {}) or oc_claude._last_result(held["receipt"])
+        else:
+            if record is None:
+                answer = client.call("antigravity", operation="select", by="execution_id", value=session, limit=200)
+                record = next(iter(answer.get("rows") or []), None)
+            held["record"] = record
+            mid = (record or {}).get("last_input_uuid")
+            held["receipt"] = (receipt if receipt is not None else
+                               client.call("antigravity", operation="receipt", execution_id=session,
+                                           message_uuid=mid) if mid else None)
+    except Exception as error:
+        held["unavailable"] = str(error)
+    return held
 
 
 # @beacon[
 #   id=seat-turn@read_state,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Resolve backend handles into canonical identity and one TurnEnd without prose matching or an OpenCode session-list fetch; malformed or ambiguous handles raise HandleError while unavailable backend observations remain unknown.,
+#   comment=Resolve backend handles into canonical identity and one stored-card TurnEnd without prose matching or an OpenCode session-list fetch; malformed or ambiguous handles raise HandleError and unavailable cards remain unknown. State and info share this path.,
 # ]
 def read_state(handle: str, *, host=None) -> tuple[str, str, TurnEnd]:
     """Resolve ``handle`` across all three backends without word-matching prose or OpenCode full-list fetches.
@@ -231,6 +335,38 @@ ENGINE_VERSION_CHECK_S = 0.5
 _STORES = ("claude", "antigravity", "engine")
 _fresh_cards: dict = {}
 _fresh_lock = threading.Lock()
+_reader_client = ContextVar("seat_turn_reader_client", default=None)
+_hold_observer = ContextVar("seat_turn_hold_observer", default=None)
+_follow_clock = ContextVar("seat_turn_follow_clock", default=None)
+
+
+class _HandedOver(Exception):
+    """An existing Manager doorbell, checked without inventing a heartbeat card."""
+
+
+def _check_handover(superseded):
+    line = superseded() if superseded else None
+    if line:
+        raise _HandedOver(line)
+
+
+@contextmanager
+def _watch_holds(superseded, *, host=None, clock=None):
+    """Keep callers' existing host and injected clock, checking held returns without heartbeat cards."""
+    token = _hold_observer.set(lambda: _check_handover(superseded))
+    from oc_backend import HostConnection
+    client = host.client if isinstance(host, HostConnection) else host
+    reader = _reader_client.set(client) if client is not None else None
+    clock_token = _follow_clock.set(clock) if clock is not None else None
+    try:
+        _check_handover(superseded)
+        yield
+    finally:
+        _hold_observer.reset(token)
+        if reader is not None:
+            _reader_client.reset(reader)
+        if clock_token is not None:
+            _follow_clock.reset(clock_token)
 
 
 def _store_of(session: str) -> str:
@@ -240,6 +376,9 @@ def _store_of(session: str) -> str:
 
 def _host_client():
     """Raw Reader transport: numeric Catalog ``wait`` is a parameter, never a connect policy."""
+    supplied = _reader_client.get()
+    if supplied is not None:
+        return supplied
     from claude_headless.client import Client
     from oc_backend import host_socket
     return Client(host_socket())
@@ -298,7 +437,7 @@ def _history_prune(session: str) -> dict | None:
     if not path.exists():
         return None
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as db:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
             row = db.execute("SELECT pruned_at FROM sessions WHERE backend='opencode' AND id=? "
                              "AND pruned_at IS NOT NULL", (session,)).fetchone()
         return ({"at": row[0] / 1000, "decider": session_card.decider("history", "pruned:" + session)}
@@ -563,6 +702,9 @@ def changes(cursor: dict | None, *, ids: list[str] | None = None, hold_s: float 
                     break
         finally:
             stop.set()
+    observer = _hold_observer.get()
+    if observer is not None:
+        observer()
     return result
 
 
@@ -570,27 +712,33 @@ def changes(cursor: dict | None, *, ids: list[str] | None = None, hold_s: float 
 #   id=seat-turn@follow,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=The one version follower: yield the session's initial card before holding, then each new store identity or version until the caller's monotonic deadline. Holds only through changes and never sleeps or yields a heartbeat; verdict and doorbell policy belong to its consumers.,
+#   comment=The one version follower: yield the initial card, then new store identities or versions until the monotonic deadline. Empty holds refresh only the yielded card's read-path writer metadata, never its stored facts or version, so the final verdict sees writer stalls without a heartbeat yield. Holds only through changes; no timer of its own.,
 # ]
 def follow(session: str, *, deadline: float) -> Iterator[dict]:
-    """Yield now and each new card version; an empty hold is not a new version."""
+    """Yield versions only; writer metadata remains read-path evidence, refreshed on empty holds."""
     session = _execution_id(session)
+    clock = _follow_clock.get() or time.monotonic
     initial = card(session)
+    latest = initial
     yield initial
     name = _store_of(session)
     store = initial.get("store") or {}
     identity_key = "identity" if name == "engine" else "store"
     cursor = {name: {identity_key: store.get("identity"), "version": initial.get("version", 0)}}
     seen = (store.get("identity"), initial.get("version", 0))
-    while time.monotonic() < deadline:
-        answer = changes(cursor, ids=[session], hold_s=min(HOLD_S_MAX, max(0, deadline - time.monotonic())))
+    while clock() < deadline:
+        answer = changes(cursor, ids=[session], hold_s=min(HOLD_S_MAX, max(0, deadline - clock())))
         cursor = answer["cursor"]
+        writer = (answer.get("writers") or {}).get(name)
+        if writer is not None:
+            latest["writer"] = _writer(latest, writer)["writer"]
         for current in answer["cards"]:
             if current.get("id") != session:
                 continue
             token = ((current.get("store") or {}).get("identity"), current.get("version", 0))
             if token[0] != seen[0] or token[1] > seen[1]:
                 seen = token
+                latest = current
                 yield current
 
 
