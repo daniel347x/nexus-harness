@@ -884,13 +884,14 @@ class Meta:
     #   id=engine-meta@_owners,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Build the shared ownership ladder from recorded registry bindings, typed launch metadata and linked ancestors. Cold reads may fetch missing ancestors from their backends through the bounded link walk; indexed passes do not. Conflicting facts remain problems, and titles never establish program ownership.,
+    #   comment=Build the shared ownership ladder from recorded registry bindings, typed launch metadata and linked ancestors. Cold reads may fetch missing ancestors through the bounded link walk using this Meta's feeds and pure stored-card row converter, never a per-row live watch reader; indexed passes do not. Conflicting facts remain problems, and titles never establish program ownership.,
     # ]
     def _owners(self, rows: dict[str, dict], *, roots: dict[str, list] | None = None,
                 fetch: bool = False) -> rules.RunningOwners:
         """The ownership ladder over ``rows`` (``{id: row}``), their linked ancestors (the index's; with ``fetch``, read
         from their backend when the index lacks them) and every program's registry bindings: the index's, overlaid by
-        ``roots`` (``{handle: registry rows}`` read now). The step and the cold reads judge a session by it alike."""
+        ``roots`` (``{handle: registry rows}`` read now). The step and cold reads judge a session by it alike; fetched
+        rows use this Meta's feeds and the pure stored-card converter, not a per-row live watch reader."""
         sessions = {sid: row.get("facts") or {} for sid, row in rows.items()}
         pending = {p for f in sessions.values() for p in rules.links(f)} - set(sessions)
         for _ in range(LINK_DEPTH):
@@ -2079,7 +2080,8 @@ class Meta:
         """The sessions every offered backend holds on this socket now, judged by the one ladder → (rows, each
         backend's typed coverage entry: ``ok`` or ``silent``), a done host session's watches claimed beside its card
         (``_claim``, one batch of the owner's counts). A handle with no ``[ap:]`` core names none
-        (``rules.socket_core``): no backend is asked, and the coverage says why."""
+        (``rules.socket_core``): no backend is asked, and the coverage says why. The pure row converters never open a
+        default live reader; the watch overlay uses this Meta's batch-scoped owner reader."""
         if rules.socket_core(socket) is None:
             return [], {"sessions": coverage_entry("none_named", why=NO_SOCKET_CORE)}
         out, read, owned = [], {}, _owned_reader(self)
@@ -2103,7 +2105,7 @@ class Meta:
     #   id=engine-meta@_fresh_program,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Read one program from its records and all three backend selections, then join indexed, registry-bound and linked sessions through the shared ownership ladder; the program view subsequently adds History members. Missing registry sessions and ancestors can require exact-id reads. Read at most FRESH_NOTES open-leg notes, preserving coverage for unavailable evidence. Fresh source answers never write the index.,
+    #   comment=Read one program from its records and all three backend selections, then join indexed, registry-bound and linked sessions through the shared ownership ladder using pure stored-card row converters, never per-row live watch readers. The accepted cold whole-program display exception remains: no watched overlay here. The program view adds History members. Missing registry sessions and ancestors can require exact-id reads. Read at most FRESH_NOTES open-leg notes, preserving unavailable coverage. Fresh source answers never write the index.,
     # ]
     def _fresh_program(self, handle: str) -> dict:
         """One program from its sources now: its root and registry, its legs (every listed socket over its index row and
@@ -2111,7 +2113,8 @@ class Meta:
         launch stamps name on both backends, the sessions its registry binds (read by id) and the index's members, each
         judged by the one ladder (``_owners``, with this registry) as the step judges it. Its row's records, waits,
         milestones and stop included (U04), are ``_program_row``'s over this read's card, the index row's records its
-        previous. Nothing is written."""
+        previous. Row converters remain pure; this cold whole-program display keeps its documented exception of no
+        watched overlay. Nothing is written."""
         read = {}
         try:
             root = self.feeds["records"].root(handle)

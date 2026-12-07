@@ -936,13 +936,15 @@ class Switchboard:
 #   id=engine-sb@owned_watch_counts,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The one batch reader of open stage-2 watches for Meta and every runtime, with the existing switch, delivery and armed-commitment filters. Resolve each readable program's current Conductor once. A failed program read keeps only that program's indexed Conductor sessions waiting; an old Conductor may temporarily stay waiting too, withholding a ring until the program is readable. No writes or extra control path; an unavailable store still supplies no counts.,
+#   comment=The one batch reader of open stage-2 watches for Meta and every runtime, with the existing switch, delivery and armed-commitment filters. Resolve each indexed readable program's current Conductor once, never initiating a whole-program cold read. An unindexed or unreadable program keeps only its own indexed Conductor sessions waiting; an old Conductor may temporarily stay waiting too until the program is readable. No writes or extra control path; an unavailable store still supplies no counts.,
 # ]
 def owned_watch_counts(*, store: Store | None = None, meta=None, session: str | None = None) -> dict[str, int]:
     """Open stage-2 watches per session (VXED27 section 18; P3 E2.1), read once for a batch.
 
-    ``session`` narrows the answer to one session. Readable programs retain exact current-Conductor attribution.
-    On a failed program read, Meta's indexed members whose ``conductor == id`` retain that program's watches:
+    ``session`` narrows the answer to one session. Indexed readable programs retain exact current-Conductor
+    attribution. Never ask Meta.program for an unindexed program: that would load sources and can re-enter this
+    owner through a cold row builder. On a missing index or failed program read, indexed members whose
+    ``conductor == id`` retain that program's watches:
     this includes a successor, even when the watch was opened by its predecessor. No other program is affected.
     ``store`` and ``meta`` inject the readers; without a store, use the live file if present. Never writes or raises.
     """
@@ -974,14 +976,17 @@ def owned_watch_counts(*, store: Store | None = None, meta=None, session: str | 
                                # watches count as owned work themselves (contract YTGG90 §6.11)
                 if r["owner"].startswith("conductor:"):
                     if core not in conductors:
+                        from ..meta import index
                         try:
-                            if meta is None:
-                                from ..meta import Meta
-                                meta = Meta(store)
-                            current = (meta.program(f"[ap:{core}]").conductor or {}).get("session")
-                            conductors[core] = (current,) if current else ()
+                            if index.program(store, f"[ap:{core}]") is not None:
+                                if meta is None:
+                                    from ..meta import Meta
+                                    meta = Meta(store)
+                                current = (meta.program(f"[ap:{core}]").conductor or {}).get("session")
+                                conductors[core] = (current,) if current else ()
                         except Exception:  # noqa: BLE001 — only this program's attribution is unread
-                            from ..meta import index
+                            pass
+                        if core not in conductors:   # unindexed and unreadable share the existing local fallback
                             try:
                                 conductors[core] = tuple(row["id"] for row in index.sessions(
                                     store, program=f"[ap:{core}]") if row.get("conductor") == row["id"])

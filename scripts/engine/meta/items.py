@@ -19,6 +19,7 @@ from . import index, rules, vocab
 CORE = "core:"
 SOCKET = "socket:"
 CORE_REASONS = ("work_unknown", "never_started")
+UNAVAILABLE_CARD = frozenset(("card_stale", "card_pending", "card1_missing", "card_unreadable"))
 
 
 def preserve(row: dict, raw: dict) -> dict:
@@ -35,6 +36,23 @@ def card_of(row: dict) -> dict | None:
     facts = row.get("facts") or {}
     card = facts.get("card1")
     return card if isinstance(card, dict) else None
+
+
+def _levels(row: dict, name: str) -> dict | None:
+    """The current item or hold evidence, not an unavailable publication's empty or carried-old levels.
+
+    Lifecycle unknowns (including real unknown work) do not make these lists unknown. Older released rows may carry
+    the lists directly in facts; a missing list or the Neon row's ``holds: None`` is not positive absence evidence.
+    """
+    facts = row.get("facts") or {}
+    source = card_of(row)
+    source = source if source is not None else facts
+    if not isinstance(source.get(name), list):
+        return None
+    if UNAVAILABLE_CARD.intersection(source.get("unknown") or ()) \
+            or UNAVAILABLE_CARD.intersection(facts.get("reasons") or ()) or (source.get("writer") or {}).get("behind"):
+        return None
+    return source
 
 
 def generation(row: dict):
@@ -163,10 +181,13 @@ def _core(meta, row: dict, now: float) -> None:
 #   id=engine-meta-items@sync,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=After Meta tx A and tx B, project committed session changes through the watch owner's intake_page transaction and cursor. Only open card items enter; OpenCode's own unknown/never-started causes use program_core and the shared QUIET bound. After tx B, reopen ended terms, then hand the owner Meta's facts so each new row's default is judged again (P3 rev 2.5 L4). The owner alone writes its queue and intake memory; dispositions and replay behavior stay unchanged, with no host read.,
+#   comment=After Meta tx A and tx B, project committed session changes through the watch owner's intake_page transaction and cursor. Only current item evidence raises or clears a card cause; stale, pending or absent evidence keeps its key and disposition. A stay releases early only on current hold evidence, while explicit expiry still reopens without a card. OpenCode's own causes use program_core and the shared QUIET bound. After tx B, reopen ended terms and hand the owner facts for rejudgment (P3 rev 2.5 L4). The owner alone writes its queue and intake memory; no host read.,
 # ]
 def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
-    """Project after a Meta commit; the watch owner commits the page and its cursor in its own transaction."""
+    """Project current item/hold evidence after a Meta commit; unavailable evidence ends neither cause nor stay.
+
+    The watch owner commits the page and its cursor in its own transaction. Explicit term expiry needs no card.
+    """
     prepare_intake(meta.store)
     try:
         state = intake_cursor(meta.store)
@@ -177,9 +198,9 @@ def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
 
         def project(row):
             changed.add(row["id"])
-            facts, card = row.get("facts") or {}, card_of(row)
-            if row.get("backend") != "opencode" and (card is not None or "items" in facts):
-                entries = (card if card is not None else facts).get("items") or []
+            evidence = _levels(row, "items")
+            if row.get("backend") != "opencode" and evidence is not None:
+                entries = evidence["items"]
                 if entries or row["id"] in held:
                     enriched = [{**entry, "detail": {**detail_of(meta, row), **(entry.get("detail") or {})}}
                                 for entry in entries]
@@ -206,14 +227,13 @@ def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
                 sid = entry["item"]["key"][0]
                 row = index.session(meta.store, sid)
                 if row:
-                    card = card_of(row)
-                    facts = row.get("facts") or {}
+                    evidence = _levels(row, "holds")
                     # A disposition just admitted a hold; the index may still contain the pre-admission card. That
                     # is not evidence its hold was released early. Expiry remains readable without a newer card.
-                    observed_at = (card or {}).get("updated_at") or row.get("updated_at") or 0
+                    observed_at = (evidence or {}).get("updated_at") or row.get("updated_at") or 0
                     disposed_at = (entry["item"].get("disposed") or {}).get("at") or 0
-                    if (card is not None or "holds" in facts) and observed_at >= disposed_at:
-                        cards[sid] = card if card is not None else facts
+                    if evidence is not None and observed_at >= disposed_at:
+                        cards[sid] = evidence
             reopen(meta.store, cards, at=now)
             judge(meta, now)   # P3 rev 2.5 L4: after a reopen, so a reopened row is judged again in the same pass
     except Exception as error:  # one intake miss is retried from the seats-side cursor, not lost at the feed cursor

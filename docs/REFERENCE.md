@@ -1498,6 +1498,9 @@ engine check.
   `close_stuck`, `release_stuck`, `class_unknown`, `work_cut_by_close` and
   `envelope_unreviewed`, which have no term. A default is judged again when its
   program's state changes, so a job's item becomes `close` once its program is done.
+  Stale, pending or absent card evidence ends neither a cause nor a stay: only a
+  current card can prove removal or early hold release. Explicit `--until` expiry
+  still reopens a stay without a current card.
 - `oc.sh standing item raise|clear --json FILE|-`: the census's one JSON array of
   items or keys, with an opaque scalar generation. An unopenable store exits
   non-zero and writes nothing. Census reasons do not use the session catalogue.
