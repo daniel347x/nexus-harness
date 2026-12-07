@@ -408,7 +408,7 @@ class Exporter:
     #   id=oc-export@export_unit,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=One program or tagged Dock brought up to date, always under its caller's writer lock (tick, sweep, now): the daemon's records and render (Source), files written beside and renamed on E:, exact add and rm, then at most two commits (a promotion's move first). A failure resets staging and commits nothing of the unit; a unit gone from Workflowy keeps its files.,
+    #   comment=One program or tagged Dock brought up to date, always under its caller's writer lock (tick, sweep, now): the daemon's records and render (Source), files written beside and renamed on E:, exact add and rm, then at most two commits (a promotion's move first). A failure resets staging (files already written stay; not a rollback); a promotion's move committed before the failure stays, its Journal-Through computed without this unit's own changes. A unit gone from Workflowy keeps its files.,
     # ]
     async def export_unit(self, unit: Unit, *, paths=None, deletes=(), reason: str, journal_through: str | None,
                           full: bool = False, extra_written=(), archived=None, leaving: dict | None = None) -> Outcome:
