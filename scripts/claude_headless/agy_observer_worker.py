@@ -1,8 +1,8 @@
 """The owner-side observer's one worker process ([ap:NQ6Z23] §5.6).
 
-The host loop sends it one request at a time: a candidate execution, its transcript reference, its baseline and
-the time-based dues that hold. The worker takes the transcript's ``stat`` and answers ``idle`` when the candidate
-is not due. Otherwise it opens a read-only snapshot of ``host.sqlite3``, reads the execution record and its
+The host loop sends it one request at a time: a candidate execution, its transcript reference, its baseline, the
+time-based dues that hold and, for a generation that has ended, its owner facts. The worker proves such an owner
+gone or not first, then takes the transcript's ``stat`` and answers ``idle`` when the candidate is not due. Otherwise it opens a read-only snapshot of ``host.sqlite3``, reads the execution record and its
 ``records_version`` from that one commit, runs ``Runtime.reconcile_owned`` on a shadow view
 (:mod:`claude_headless.agy_shadow`), and streams the changed records back as frames. The loop applies each frame in
 one step, checked against ``records_version``; this process writes nothing.
@@ -166,23 +166,72 @@ def _sequence_owner(store):
     return owner
 
 
+def _unavailable(record, reason, transcript=None):
+    """End a gone owner's obligation on ``record`` (§5.6, rev 13): ``observation_unavailable``, scoped to its
+    generation (``Runtime._attach`` drops it for the next one; ``Runtime.reconstruct`` compares it)."""
+    record['observation_unavailable'] = {'generation': record['generation'], 'reason': reason, 'at': time.time(),
+                                         'transcript': transcript}
+
+
+def _closing_only(record, reason, transcript=None):
+    """The frame that ends the obligation with no run of the sequence (no reference, or the transcript absent): one
+    closing unit holding the execution record with ``observation_unavailable``."""
+    from .agy_shadow import _key_entries
+    from .store import agy_execution_facts
+    before = json.loads(json.dumps(record))
+    _unavailable(record, reason, transcript)
+    return {'puts': [('execution', record['host_uuid'], '', json.dumps(record, ensure_ascii=False),
+                      agy_execution_facts(record))],
+            'files': [], 'raw': None, 'keys': _key_entries(before, record), 'units': ['closing'], 'oversize': False}
+
+
+def _unfinished_for_good(store, facts, record):
+    """After a run that began once the owner was proved gone: why its facts stay unfinished for good, or None.
+
+    None when the facts are finished (the obligation ends by itself), while pages are left (``more to observe``:
+    applied first), and when the run did not read the transcript (its read failed: a recoverable source keeps its
+    backoff). A source whose continuity is already lost is never read again, so its run is final too."""
+    from .agy_context import MORE_TO_OBSERVE
+    from .antigravity import _task_running
+    if facts['pending'] and facts['reason'] == MORE_TO_OBSERVE:
+        return None
+    source = store.agy_get('source', record['host_uuid'], record['generation']) or {}
+    if (store.observation or {}).get('stat') is None and not source.get('continuity_lost'):
+        return None
+    if facts['prefix_ok'] is not True or facts['pending']:
+        return facts['reason'] or 'the native transcript prefix is unfinished'
+    if facts['observation_pending']:
+        return 'delivery evidence is still pending its native observation'
+    if record.get('own_turn') == 'running':
+        return 'its own turn was running when its owner ended; that generation can no longer end it'
+    if _task_running(record):
+        return 'a task was running when its owner ended; that generation can no longer end it'
+    return None
+
+
 # @beacon[
 #   id=opc-neon-host@agy_observer_worker.run_job,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=One observer job in the worker: the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, nothing, gone, error); writes nothing.,
+#   comment=One observer job in the worker: the owner's proof first (an ended generation only), the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, nothing, error); writes nothing. A gone owner's obligation ends with observation_unavailable for its generation: no reference, the transcript absent, or one run that read it to its end left the facts unfinished.,
 # ]
 def run_job(request, send, stopped=lambda: False):
-    """Answer one request through ``send(header, payload)``. Answers ``idle``, ``nothing``, ``error`` or frames."""
-    from .agy_shadow import ShadowStore, frames as plan_frames, shadow_view, _key_entries
+    """Answer one request through ``send(header, payload)``. Answers ``idle``, ``nothing``, ``error`` or frames.
+
+    The owner's evidence is taken first, off the loop, before the stat, the snapshot and the run (§5.6, rev 13): a
+    run that begins after the proof reads a dead frontend's final bytes, so its outcome is final. The loop sends the
+    owner facts only for a generation its record no longer calls owned. A proved-gone owner makes the job due."""
+    from .agy_shadow import ShadowStore, frames as plan_frames, shadow_view
     from .antigravity import owner_evidence
-    from .store import agy_execution_facts
     sid, generation, attempt = request['sid'], request['generation'], request['attempt']
     base = {'sid': sid, 'generation': generation, 'attempt': attempt}
+    owner = request.get('owner')
+    evidence = owner_evidence(dict(owner, generation=generation)) if owner is not None else {}
+    gone = evidence.get('process_absent') is True and evidence.get('lock_held') is False
     reference = request.get('reference')
     stat, stat_error = (take_stat(reference['transcriptPath']) if reference and reference.get('transcriptPath')
                         else (None, None))
-    due = bool(request.get('dues')) or (request.get('quiet') and stat != request.get('baseline'))
+    due = gone or bool(request.get('dues')) or (request.get('quiet') and stat != request.get('baseline'))
     if reference is not None and not due:
         send(dict(base, type='idle', stat=stat))
         return
@@ -193,35 +242,39 @@ def run_job(request, send, stopped=lambda: False):
         if record is None or record.get('generation') != generation:
             send(dict(base, type='error', reason='the execution is not at this generation in the snapshot'))
             return
+        ending = None
         if reference is None:
             reference = _reference(store, record)
-            if reference is None:
+            if reference is None and gone:  # a setup that failed before SessionStart: ends at once
+                ending = _closing_only(record, 'no native transcript reference: the generation never produced '
+                                       'one, and its owner is proved gone')
+            elif reference is None:
                 send(dict(base, type='error', reason='no native transcript reference is known yet'))
                 return
-            stat, stat_error = take_stat(reference['transcriptPath'])
-            if not (request.get('dues') or (request.get('quiet') and stat != request.get('baseline'))):
-                send(dict(base, type='idle', stat=stat))
-                return
+            else:
+                stat, stat_error = take_stat(reference['transcriptPath'])
+                if not (gone or request.get('dues') or (request.get('quiet') and stat != request.get('baseline'))):
+                    send(dict(base, type='idle', stat=stat))
+                    return
+        if ending is None and gone and stat_error == 'ENOENT':
+            # The source is permanently gone: the obligation ends with a stated fact, never a guess.
+            ending = _closing_only(record, 'native transcript is absent and its owner is proved gone',
+                                   reference.get('transcriptPath'))
+        if ending is not None:
+            send(encode_frame(dict(base, index=0, last=True, records_version=records_version, stat=None,
+                                   complete=False, facts={'gone': True}), ending), raw=True)
+            return
         snapshot = json.loads(json.dumps(record))
-        if stat_error == 'ENOENT':
-            evidence = owner_evidence(record)
-            if evidence.get('process_absent') is True and evidence.get('lock_held') is False:
-                # The source is permanently gone: the obligation ends with a stated fact, never a guess.
-                record['observation_unavailable'] = {
-                    'reason': 'native transcript is absent and its owner is proved gone',
-                    'at': time.time(), 'transcript': reference.get('transcriptPath')}
-                frame = {'puts': [('execution', sid, '', json.dumps(record, ensure_ascii=False),
-                                   agy_execution_facts(record))],
-                         'files': [], 'raw': None, 'keys': _key_entries(snapshot, record),
-                         'units': ['closing'], 'oversize': False}
-                send(encode_frame(dict(base, index=0, last=True, records_version=records_version, stat=None,
-                                       complete=False, facts={'gone': True}), frame), raw=True)
-                return
         view = shadow_view(store, record, reference)
         _sequence_owner(store).reconcile_owned(view)
+        facts = _facts(store, sid, generation)
+        reason = _unfinished_for_good(store, facts, record) if gone else None
+        if reason is not None:
+            # Its closing frame is written though nothing else changed (an earlier run stored prefix_ok false).
+            _unavailable(record, reason, reference.get('transcriptPath'))
+            facts['gone'] = True
         planned = plan_frames(store, view, snapshot)
         observed = store.observation or {}
-        facts = _facts(store, sid, generation)
         complete = (store.observation is not None and not facts['pending'] and facts['prefix_ok'] is True)
         seen = observed.get('stat') or stat
     finally:
