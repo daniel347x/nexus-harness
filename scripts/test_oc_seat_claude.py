@@ -141,6 +141,35 @@ def test_fresh_first_message_names_every_supplied_map(host, monkeypatch, maps, s
     assert text == base + " " + sentence + attributed(sid)
 
 
+@pytest.mark.parametrize("maps,levels,sentence", [
+    (["[ap:MAP001]"], 1, "Your Project Map is [ap:MAP001], at reading level 1 only: render it in full once before you "
+                         "act; its standing rules bind you. Go no deeper unless your prompt asks."),
+    (["[ap:MAP001]", "[ap:MAP002]"], 1, "Your Project Maps are [ap:MAP001] and [ap:MAP002], at reading level 1 only: "
+                                        "render each in full once before you act; their standing rules bind you. Go no "
+                                        "deeper unless your prompt asks."),
+    (["[ap:MAP001]"], 3, "Your Project Map is [ap:MAP001], at reading levels 1 to 3: render it in full once before you "
+                         "act, then read it to level 3 as §3 of your instructions says; its standing rules bind you. Go "
+                         "no deeper unless your prompt asks."),
+    (["[ap:MAP001]"], 4, "Your Project Map is [ap:MAP001], at reading levels 1 to 4: render it in full once before you "
+                         "act, then read it to level 4 as §3 of your instructions says; its standing rules bind you."),
+], ids=["one-map-level-1", "two-maps-level-1", "one-map-levels-1-3", "one-map-levels-1-4"])
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_fresh_first_message_assigns_the_map_levels(host, monkeypatch, maps, levels, sentence, backend):
+    created, sent = opencode_start_recorded(monkeypatch)
+    sid, _ = run(oc_seat.start_quick, agent="quick-opus55-high" if backend == "claude" else "quick-ds41-flash",
+                 socket="[ap:JOB]", program="[ap:ROOT]", map_handles=maps, map_levels=levels)
+    text = host.sent[-1] if backend == "claude" else sent[-1]
+    base = oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False,
+                               as_said="as your instructions say" if backend == "claude" else "as your instructions file says")
+    assert text == base + " " + sentence + attributed(sid)
+    assert oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False, map_handles=maps,
+                                map_levels=None) == oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]",
+                                                                         helper=False, map_handles=maps)
+    assert oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False, map_handles=[],
+                                map_levels=levels) == base.replace("as your instructions say",
+                                                                   "as your instructions file says")
+
+
 # ------------------------------------------------------------------------------------ the first-message attachment
 
 # The boom's attachment at its size (tool mode, contract [ap:547BDB] §1 and §6): about 900K characters, lines far past
