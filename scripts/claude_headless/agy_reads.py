@@ -18,7 +18,7 @@ import uuid
 from oc_agy import socket_occupied  # at import: the Reader's processes read no module from disk (reader._NoDiskImport)
 
 from .catalog.rules import socket_core
-from .errors import LIMIT_TOO_LARGE, ORDER_PENDING, UNFILTERED_LIST, coded
+from .errors import EVENT_NOT_RETAINED, LIMIT_TOO_LARGE, ORDER_PENDING, UNFILTERED_LIST, coded
 
 LIST_LIMIT = 200  # rows one filtered `list` answers (§5.3); more is refused, never cropped
 ID_LIST_CAP = 200  # ids a stored delivery report keeps per list, its full length under <name>_count (§5.5)
@@ -216,10 +216,11 @@ def resolve(conn, prefix):
 
 
 def marked(conn, limit, skip=()):
-    """Executions whose card is marked for publication (``agy_backfill.card = 0``), newest write first."""
+    """Executions whose card is marked for publication (``agy_backfill.card = 0``), newest write first; a forgotten
+    execution (``agy_backfill.forgotten``, P4 N1.2) is never one: its tombstone card is published by its forget."""
     rows = conn.execute(
         'SELECT b.host_uuid FROM agy_backfill AS b JOIN agy_versions AS v ON v.host_uuid=b.host_uuid '
-        'WHERE b.card=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
+        'WHERE b.card=0 AND b.forgotten=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
         (limit + len(skip),)).fetchall()
     return [row[0] for row in rows if row[0] not in skip][:limit]
 
@@ -333,10 +334,11 @@ def order_backfill_rows(conn):
 
 
 def unordered(conn, limit, skip=()):
-    """Executions whose kept order is owed (``agy_backfill.ordered = 0``), newest write first."""
+    """Executions whose kept order is owed (``agy_backfill.ordered = 0``), newest write first; never a forgotten one
+    (P4 N1.2: nothing rebuilds a tombstone's order)."""
     rows = conn.execute(
         'SELECT b.host_uuid FROM agy_backfill AS b JOIN agy_versions AS v ON v.host_uuid=b.host_uuid '
-        'WHERE b.ordered=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
+        'WHERE b.ordered=0 AND b.forgotten=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
         (limit + len(skip),)).fetchall()
     return [row[0] for row in rows if row[0] not in skip][:limit]
 
@@ -442,6 +444,18 @@ def _execution_fields(conn, sid):
     return conn.execute("SELECT json_extract(body,'$.execution_id'), json_extract(body,'$.generation'), "
                         "json_extract(body,'$.last_input_uuid') FROM agy_records "
                         "WHERE kind='execution' AND host_uuid=? AND record_key=''", (sid,)).fetchone()
+
+
+def refuse_forgotten(conn, sid):
+    """A forgotten execution's stored conversation rows are deleted (P4 rev 2.7 §6.1 N1.2): a range read of it answers
+    the typed ``event_not_retained`` with ``reason: conversation_forgotten``, never an empty page or a crash. Its
+    tombstone record and card stay readable (``state``, ``card``)."""
+    row = conn.execute("SELECT json_extract(body,'$.forgotten.pending') FROM agy_records WHERE kind='execution' "
+                       "AND host_uuid=? AND record_key='' AND json_type(body,'$.forgotten')='object'", (sid,)).fetchone()
+    if row is not None:
+        raise coded(ValueError(f'agy-{sid} was forgotten: its stored conversation rows are deleted; its tombstone '
+                               'and card remain'), EVENT_NOT_RETAINED,
+                    {'reason': 'conversation_forgotten', 'execution_id': 'agy-' + sid, 'forget_pending': bool(row[0])})
 
 
 def _kept_epoch(conn, sid):
@@ -591,6 +605,7 @@ def events_page(conn, execution_id, offset=0, limit=100):
     fields = _execution_fields(conn, sid)
     if fields is None:
         return None
+    refuse_forgotten(conn, sid)
     epoch = _kept_epoch(conn, sid)
     last = order_last(conn, sid, epoch)
     total = last[0] + 1 if last else 0
@@ -623,6 +638,7 @@ def inputs_page(conn, execution_id, seen=None, newest=None, after=None, limit=LI
     answer = {'complete': False, 'inputs': [], 'has_more': False, 'next_after': None, 'version': head(conn)}
     if _execution_fields(conn, sid) is None:
         return answer
+    refuse_forgotten(conn, sid)
     low = _receipt_position(conn, sid, seen) if seen is not None else None
     high = _receipt_position(conn, sid, newest) if newest is not None else None
     if (seen is not None and low is None) or (newest is not None and high is None):
@@ -659,6 +675,7 @@ def turn_reply_page(conn, execution_id, message_uuid=None):
     fields = _execution_fields(conn, sid)
     if fields is None:
         return None
+    refuse_forgotten(conn, sid)
     mid = message_uuid if message_uuid is not None else fields[2]
     if mid is None:
         return None
@@ -781,6 +798,8 @@ def card_body(store_like, record):
     the report never lags the boundary's own handling and its history-sized decode never runs on the loop."""
     if getattr(_reading, 'depth', 0):
         READ_COUNTS['card_computes_on_read'] += 1  # §7 T3: computed under a read (never, by N1)
+    if record.get('forgotten'):
+        return tombstone_card(record)  # P4 N1.2: a tombstone's card reads no row its forget deletes
     from .agy_context import context_report
     from .agy_delivery import Delivery
     from .antigravity import work_status
@@ -801,6 +820,61 @@ def card_body(store_like, record):
             'delivery_report': _bounded(report),
             'context': context_report(store_like, record, delivery),
             'card1': neon_card(record, source=source, delivery=report)}
+
+
+# @beacon[
+#   id=opc-neon-host@agy_reads.tombstone_card,
+#   slice_labels=opc-neon-host,opc-stores,
+#   kind=ast,
+#   comment=A forgotten execution's card from its tombstone record alone (P4 N1.2): record fields, archived, top-level forgotten {at, decider, pending} and forget_pending (History's prune completes on forgotten without pending), an unknown delivery report and context, and card1 with forgotten; reads no row the forget deletes.,
+# ]
+def tombstone_card(record):
+    """The card of a forgotten execution (P4 rev 2.7 §6.1 N1.2), from the tombstone record only, cheap enough for the
+    forget's own transaction: today's fields with ``archived``, the tombstone's ``forgotten`` (with ``pending`` while
+    the deleter runs) and ``forget_pending``, no delivery or context report, and ``card1`` with ``forgotten``."""
+    from .antigravity import work_status
+    from .card_writer import neon_card
+    forgotten = copy.deepcopy(record['forgotten'])
+    reason = 'forgotten: this execution was forgotten; its stored rows are deleted and its tombstone remains'
+    status = work_status(record, _NO_REPORT)
+    status.update(delivery_attention=None, reasons=[reason])
+    return {**_record_fields(record), **status, 'archived': True, 'busy': False,
+            'delivery': {'complete': None, 'required_incomplete': None, 'observation_pending': None,
+                         'hook_coverage_known': None, 'incomplete_count': None, 'source': 'stored host delivery report'},
+            'delivery_report': {'complete': None, 'required_incomplete': None, 'incomplete_result_ids': [],
+                                'incomplete_result_ids_count': 0, 'observation_pending': None,
+                                'observation_reason': None, 'hook_coverage_known': None, 'reason': reason,
+                                'total_results': None, 'states': {}, 'source': 'stored host delivery report'},
+            'context': {'ok': False, 'reason': reason, 'generation': record.get('generation')},
+            'forgotten': forgotten, 'forget_pending': bool(forgotten.get('pending')),
+            'card1': neon_card(record, source={}, delivery=None)}
+
+
+def closed_with_proof(conn, host_uuid):
+    """Seam 7 [binding] (P4 rev 2.7 §6.1): the execution's current ``card/1`` (not ``writer.behind`` or stalled) names
+    its current generation, ``process.state == 'absent'`` with ``absence_proved``, and ``close.state`` is not
+    ``closing``. Read from the stored card only, as History's ``_neon_closed_with_proof`` reads it."""
+    from session_card import from_neon_body
+    answer = stored_card_answer(conn, 'agy-' + host_uuid)
+    record = get(conn, 'execution', host_uuid)
+    if answer is None or record is None or not isinstance(answer.get('card'), dict) or answer.get('card_pending'):
+        return False  # no card published yet: nothing reads closed
+    try:
+        c1 = from_neon_body(answer['card'], version=answer['version'], card_version=answer['card_version'],
+                            card_pending=False, store_identity=answer['store'])
+    except ValueError:
+        return False  # a card body card/1 cannot read is not proof
+    if not isinstance(c1, dict) or c1.get('format') != 'card/1':
+        return False
+    writer = c1.get('writer') if isinstance(c1.get('writer'), dict) else {}
+    if writer.get('behind') is True or writer.get('stalled') is True:
+        return False
+    if type(c1.get('generation')) is not int or c1['generation'] != record.get('generation'):
+        return False
+    process = c1.get('process') if isinstance(c1.get('process'), dict) else {}
+    close = c1.get('close') if isinstance(c1.get('close'), dict) else {}
+    return (process.get('state') == 'absent' and process.get('absence_proved') is True
+            and close.get('state') != 'closing')
 
 
 def _card_context(record, card):

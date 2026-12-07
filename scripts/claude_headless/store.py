@@ -25,6 +25,24 @@ FORGET_TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', '
                  'stream_ends', 'task_inputs', 'working_store')
 JUNK_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 LEGACY_CHILD_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+# An agy- forget's rows (P4 rev 2.7 §6.1 N1.2), by host_uuid: every agy_records row but the execution row (the
+# tombstone stays), and every agy_events row. The Claude forget's FORGET_TABLES never name them.
+NEON_FORGET_TABLES = ('agy_records', 'agy_events')
+# N2 piece 2 (P4 rev 2.7 §12): observations sit under sid='' and name their owner session; a forget deletes them by
+# owner ('cc-' + sid, as observations.py stores it) through this partial expression index. The json_valid guard keeps
+# a body another writer stored unreadable insertable (the agenda reads such a row as owing nothing), where a bare
+# json_extract index would refuse the write; every query names this exact expression so the index serves it.
+OBSERVATION_OWNER = "(CASE WHEN json_valid(body) THEN json_extract(body,'$.owner.session') END)"
+# N2 piece 1 (P4 rev 2.7 §12): the 12-07 01:13Z restart's sequence floor, per store identity. Its start receipt
+# (host-start-receipt.json, operation 6fb025bc, host pid 755362) names no floor; the store does: that host's first
+# event is seq 107408740 (generation_adopted, 01:13:32.79Z, after the transition's SIGTERM of the old host at
+# 01:13:31.42Z), and the old host's last retained event is 107408718 (read on the 20261207T0520Z-6h-host copy).
+# observation_inventoried rows below it were written before 861d5ca1 (written only on change) was loaded. A store this
+# map does not name has no floor, and the slice does nothing there.
+INVENTORY_DUPLICATES_FLOOR = {'41da7651e0a0464890ff145693434c94': 107408740}
+INVENTORY_DUPLICATES_RANGE = 250  # events rows one downward range reads (one range per maintenance tick)
+INVENTORY_DUPLICATES_SEEN = 'inventory_duplicates_seen'  # the walk's side table; dropped when the walk ends
+RECOVERY_KEEP_SECONDS = 30 * 86400  # N2 piece 3: a finished observer_recoveries row goes 30 days after it finished
 HOST_WAL_LIMIT = 64 * 1024 * 1024  # host.sqlite3's PRAGMA journal_size_limit (Desk-344)
 
 
@@ -608,6 +626,8 @@ class Store:
     rows_open_mode = 'inline'
     journal_hook = None
     journal_commit_hook = None
+    observations_indexed = False  # N2: set by observations_owner_index at open; a stand-in store offers no owner deletes
+    observations_index_error = None
 
     def __init__(self, root):
         opened_at = time.monotonic()
@@ -722,6 +742,8 @@ class Store:
         INSERT OR IGNORE INTO agy_meta VALUES ('derived_version','0');
         ''')
         self.agy_records_version_schema()
+        self.agy_forgotten_schema()
+        self.observations_owner_index()
         self.seed_agy_versions()
         self.mark_underived_agy()
         indexing = None if indexed else round(time.monotonic() - started, 3)
@@ -1191,9 +1213,9 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.forget_batch,
-    #   slice_labels=opc-basic,opc-rows,opc-host-store,
+    #   slice_labels=opc-basic,opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Delete one exact sid with indexed 64-rowid steps and rowid-only outer DELETEs, at most 2000 rows and a 2 ms work budget per committed batch; bounded deleted-event witnesses keep row-health debt exact until row_sets itself is forgotten, then the worker yields.,
+    #   comment=Delete one exact sid with indexed 64-rowid steps and rowid-only outer DELETEs, at most 2000 rows and a 2 ms work budget per committed batch; bounded deleted-event witnesses keep row-health debt exact until row_sets itself is forgotten, then the worker yields. The same slice deletes an agy- forget's agy_records (never its execution row, the tombstone) and agy_events by host_uuid, and a forgotten session's observations by owner through observations_by_owner (N2).,
     # ]
     def forget_batch(self, table, sid, limit=2000):
         """One committed deletion slice; the caller yields before asking for another.
@@ -1206,14 +1228,29 @@ class Store:
         Keep sid equality in the LIMIT subquery, NOT redundantly on the outer
         DELETE: with a composite sid index SQLite otherwise scans all 13.48 M
         empty-sid diagnostics even when deleting a single selected rowid.
+
+        ``sid`` names the owner in each table's own terms: a Claude native sid for ``FORGET_TABLES``; an Antigravity
+        host_uuid for ``NEON_FORGET_TABLES`` (``agy_records`` keeps the execution row, the tombstone; its indexes are
+        ``agy_records_by_owner`` and ``agy_events_by_owner``); the owner's execution id (``'cc-' + sid``) for
+        ``observations``, read through ``observations_by_owner`` (P4 rev 2.7 §12 piece 2).
         """
-        if table not in FORGET_TABLES:
+        if table in FORGET_TABLES:
+            where = 'sid=?'
+        elif table == 'agy_records':
+            where = "host_uuid=? AND NOT (kind='execution' AND record_key='')"
+        elif table == 'agy_events':
+            where = 'host_uuid=?'
+        elif table == 'observations' and self.observations_indexed:
+            where = f"sid='' AND {OBSERVATION_OWNER}=?"
+        else:
             raise ValueError('unsupported forget table')
         if self.depth:
             raise RuntimeError('forget requires its own Store.batch')
+        if not sid and table not in FORGET_TABLES:
+            raise ValueError('forget names no owner')  # '' is the junk job's, and only for Claude's row tables
         limit = min(max(int(limit), 1), 2000)
         started, deleted = time.monotonic(), 0
-        with self.batch():
+        with self.batch(defer_sync=table in NEON_FORGET_TABLES):  # every Neon write is deferred (part 1 R5)
             while deleted < limit:
                 step = min(64, limit - deleted)
                 if sid and table == 'events' and self._rows_counters is not None:
@@ -1223,7 +1260,7 @@ class Store:
                             '(SELECT rowid FROM events WHERE sid=? LIMIT ?)', (sid, step)).fetchall()
                         self.rows_deleted[sid] = self.rows_deleted.get(sid, 0) + sum(r[0] > previous[1] for r in removed)
                 changed = self.db.execute(f'DELETE FROM {table} WHERE rowid IN '
-                    f'(SELECT rowid FROM {table} WHERE sid=? LIMIT ?)', (sid, step)).rowcount
+                    f'(SELECT rowid FROM {table} WHERE {where} LIMIT ?)', (sid, step)).rowcount
                 if sid and table in ('events', 'row_sets') and changed and not self.rows_in_file():
                     self.rows_changed.add(sid)
                 deleted += changed
@@ -1289,6 +1326,26 @@ class Store:
           UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=OLD.host_uuid; END;
         ''')
 
+    def agy_forgotten_schema(self):
+        """``agy_backfill.forgotten`` (P4 rev 2.7 §6.1 N1.2; P1 §5.4 and §5.7 by seam 7): an additive column, 1 for an
+        execution whose forget was admitted, so the publisher's backfill, the kept order's rebuild and the rollback's
+        re-marking skip it. An older store gains it with 0."""
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(agy_backfill)')}
+        if 'forgotten' not in columns:
+            self.db.execute('ALTER TABLE agy_backfill ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0')
+
+    def observations_owner_index(self):
+        """N2 piece 2 (P4 rev 2.7 §12): ``observations_by_owner``, a partial expression index on the owner session of
+        the ``sid=''`` observations, so a forget deletes a session's rows by owner. Built once, by the first open that
+        lacks it (one read of the table). A body SQLite cannot parse as JSON refuses the index; the store still opens,
+        and the owner deletes are then not offered (``observations_indexed`` False) rather than scanned."""
+        try:
+            self.db.execute(f"CREATE INDEX IF NOT EXISTS observations_by_owner ON observations({OBSERVATION_OWNER}) "
+                            "WHERE sid=''")
+            self.observations_indexed, self.observations_index_error = True, None
+        except sqlite3.OperationalError as error:
+            self.observations_indexed, self.observations_index_error = False, str(error)[:200]
+
     def agy_records_version(self, host_uuid):
         """An execution's records_version (None for an execution with no versions row)."""
         row = self.db.execute('SELECT records_version FROM agy_versions WHERE host_uuid=?', (host_uuid,)).fetchone()
@@ -1305,8 +1362,10 @@ class Store:
         derived = int(self.db.execute("SELECT value FROM agy_meta WHERE key='derived_version'").fetchone()[0])
         head = self.agy_version()
         if head > derived:
+            # A forgotten execution's tombstone card stays as published and nothing rebuilds its order (N1.2).
             self.db.execute('INSERT INTO agy_backfill(host_uuid, card, ordered) SELECT host_uuid, 0, 0 FROM agy_versions '
-                            'WHERE version>? ON CONFLICT(host_uuid) DO UPDATE SET card=0, ordered=0', (derived,))
+                            'WHERE version>? ON CONFLICT(host_uuid) DO UPDATE SET card=0, ordered=0 '
+                            'WHERE agy_backfill.forgotten=0', (derived,))
             self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(head),))
 
     # @beacon[
@@ -1403,8 +1462,13 @@ class Store:
         (``agy_reads.order_plan``, computed off the loop) starts a build; ``delta`` (``agy_reads.order_delta``) hands
         over a catch-up the flip found too large for one transaction. Answers ``'building'`` (call again next
         tick), ``'delta'`` (compute the delta off the loop and pass it), ``'flipped'``, ``'refused'`` (a row arrived
-        that sorts before the new epoch's end: start again from a new snapshot) or ``'idle'`` (no build)."""
+        that sorts before the new epoch's end: start again from a new snapshot) or ``'idle'`` (no build). A forgotten
+        execution (P4 N1.2) is never rebuilt: a plan computed before its forget is dropped here, ``'idle'``."""
         started = time.monotonic()
+        forgotten = self.db.execute('SELECT forgotten FROM agy_backfill WHERE host_uuid=?', (host_uuid,)).fetchone()
+        if forgotten is not None and forgotten[0]:
+            self.order_builds.pop(host_uuid, None)
+            return 'idle'
         if plan is not None:
             self.order_builds[host_uuid] = OrderBuild(host_uuid, plan)
         build = self.order_builds.get(host_uuid)
@@ -1563,6 +1627,77 @@ class Store:
             self._order_step('sweep', host_uuid, epoch, len(rowids), started, None)
             return len(rowids)
         return 0
+
+    def _agy_publish(self, host_uuid, body):
+        """Inside the caller's transaction: ``body`` as ``host_uuid``'s card at a new ``agy_versions.version`` (P1's
+        publication, as ``Runtime.store_card`` writes it), its mark cleared; a held ``changes`` wakes on it."""
+        self.db.execute("UPDATE agy_meta SET value=CAST(value AS INTEGER)+1 WHERE key='version'")
+        published = self.agy_version()
+        self.db.execute('UPDATE agy_versions SET version=? WHERE host_uuid=?', (published, host_uuid))
+        self.db.execute('INSERT OR REPLACE INTO agy_cards VALUES (?,?,?)',
+                        (host_uuid, published, json.dumps(body, ensure_ascii=False)))
+        self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(published),))
+        self.db.execute('UPDATE agy_backfill SET card=1 WHERE host_uuid=?', (host_uuid,))
+        return published
+
+    # @beacon[
+    #   id=opc-neon-host@Store.agy_forget_admit,
+    #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=N1.2's admission transaction for an agy- forget: the execution record becomes its tombstone (forgotten {at, decider, pending: true}), its tombstone card is published at a new agy_versions.version, its agy_event_order rows are deleted and its agy_backfill row is marked forgotten (no card or order owed, no build), all in one transaction; the in-memory build and stray epochs are dropped.,
+    # ]
+    def agy_forget_admit(self, host_uuid, record):
+        """One transaction (P4 rev 2.7 §6.1 N1.2): ``record`` (already carrying ``forgotten``) written as the tombstone,
+        its card republished from it, the kept order's rows deleted and the backfill row marked ``forgotten``. Answers
+        the published version. The deleter removes everything else later, in batches."""
+        if self.depth:
+            raise RuntimeError('a forget admission is its own transaction')
+        body = agy_reads.tombstone_card(record)
+        with self.deferred(), self.batch(defer_sync=True):
+            self.agy_put('execution', host_uuid, record)
+            published = self._agy_publish(host_uuid, body)
+            self.db.execute('DELETE FROM agy_event_order WHERE host_uuid=?', (host_uuid,))
+            self.db.execute('UPDATE agy_backfill SET forgotten=1, card=1, ordered=1, building_epoch=NULL '
+                            'WHERE host_uuid=?', (host_uuid,))
+        self.order_builds.pop(host_uuid, None)
+        self.order_strays = deque(item for item in self.order_strays if item[0] != host_uuid)
+        return published
+
+    # @beacon[
+    #   id=opc-neon-host@Store.agy_forget_finish,
+    #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=The agy- forget's last batch: in one transaction it deletes any agy_records (never the execution row) and agy_events rows still left, and only when none were left clears forgotten.pending on the tombstone and republishes its card at a new version, so History's prune observes the forget complete.,
+    # ]
+    def agy_forget_finish(self, host_uuid, record):
+        """The deleter's last batch (N1.2): ``pending`` is cleared in the transaction that finds no row left. Answers
+        True when it cleared it, False when rows were still there (they are deleted here; the deleter asks again)."""
+        if self.depth:
+            raise RuntimeError('a forget batch is its own transaction')
+        with self.deferred(), self.batch(defer_sync=True):
+            left = 0
+            for table in NEON_FORGET_TABLES:
+                where = ("host_uuid=? AND NOT (kind='execution' AND record_key='')" if table == 'agy_records'
+                         else 'host_uuid=?')
+                left += self.db.execute(f'DELETE FROM {table} WHERE rowid IN '
+                                        f'(SELECT rowid FROM {table} WHERE {where} LIMIT 64)', (host_uuid,)).rowcount
+            if left:
+                return False
+            self.agy_put('execution', host_uuid, record)
+            self._agy_publish(host_uuid, agy_reads.tombstone_card(record))
+        return True
+
+    def agy_forgotten_pending(self):
+        """The host_uuids of every tombstone whose forget is still ``pending`` (a start resumes each): the backfill
+        rows marked ``forgotten``, then each execution's pending flag by one keyed read."""
+        rows = self.db.execute('SELECT host_uuid FROM agy_backfill WHERE forgotten=1 ORDER BY host_uuid').fetchall()
+        pending = []
+        for (host_uuid,) in rows:
+            flag = self.db.execute("SELECT json_extract(body,'$.forgotten.pending') FROM agy_records "
+                                   "WHERE kind='execution' AND host_uuid=? AND record_key=''", (host_uuid,)).fetchone()
+            if flag is not None and flag[0]:
+                pending.append(host_uuid)
+        return pending
 
     def agy_file_put(self, path, data, *, exclusive=False, deferred=None):
         """The one seam for the files Delivery retains (its originals and manifests, [ap:NQ6Z23] §5.6). The file is
@@ -2716,6 +2851,158 @@ class Store:
             'limitations': limitations,
             'storage': storage,
         }
+
+    def inventory_duplicates_state(self):
+        """N2 piece 1's persisted walk (``meta.inventory_duplicates``), or None before its first range."""
+        row = self.db.execute("SELECT value FROM meta WHERE key='inventory_duplicates'").fetchone()
+        try:
+            state = json.loads(row[0]) if row else None
+        except ValueError:
+            return None
+        return state if isinstance(state, dict) else None
+
+    # @beacon[
+    #   id=opc@Store.drop_inventory_duplicates,
+    #   slice_labels=opc-rows,opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=N2 piece 1, one range per call: walks events downward by primary key from the 12-07 01:13Z restart's floor, 250 rows at a time, keeps the first (newest) observation_inventoried row met for each observation_id in a persisted side table and deletes every older row of a recorded id; each touched session's working_store revision, retired_through and retired_kinds record the loss (raw_events incomplete) and the global compacted_through advances, so a by-seq read answers event_not_retained. Cursor and counts persist in meta; the side table is dropped when the walk ends.,
+    # ]
+    def drop_inventory_duplicates(self, floor, *, limit=INVENTORY_DUPLICATES_RANGE, skip=None, defer_sync=True):
+        """One downward range of the duplicate walk (P4 rev 2.7 §12 piece 1). ``floor``: the first sequence the
+        01:13Z host wrote; rows at or above it are never read. ``skip(sid)`` True leaves a row alone (a session whose
+        forget is under way: the forget deletes it). A row whose ``observation_id`` cannot be read is kept. Answers
+        ``{status: 'running' | 'done', examined, removed, kept, cursor}``."""
+        if self.depth or self.db.in_transaction:
+            raise RuntimeError('drop_inventory_duplicates requires no open transaction or Store.batch')
+        if type(floor) is not int or floor <= 0:
+            raise ValueError('the duplicate walk needs a positive sequence floor')
+        state = self.inventory_duplicates_state() or {
+            'floor': floor, 'cursor': floor, 'done': False, 'examined': 0, 'removed': 0, 'kept': 0, 'sessions': 0}
+        if state.get('floor') != floor:
+            raise ValueError('the duplicate walk was started at another floor')
+        if state.get('done'):
+            return {'status': 'done', 'examined': 0, 'removed': 0, 'kept': 0, 'cursor': state.get('cursor')}
+        rows = self.db.execute(
+            "SELECT seq, sid, CASE WHEN kind='observation_inventoried' THEN detail END FROM events "
+            'WHERE seq < ? ORDER BY seq DESC LIMIT ?', (int(state['cursor']), int(limit))).fetchall()
+        doomed, kept = {}, 0
+        with self.batch(defer_sync=defer_sync):
+            self.db.execute(f'CREATE TABLE IF NOT EXISTS {INVENTORY_DUPLICATES_SEEN}(observation_id TEXT PRIMARY KEY)')
+            for seq, sid, detail in rows:
+                if detail is None or (skip is not None and skip(sid)):
+                    continue
+                try:
+                    observation = json.loads(detail).get('observation_id')
+                except (ValueError, AttributeError, TypeError):
+                    observation = None
+                if not isinstance(observation, str) or not observation:
+                    continue
+                if self.db.execute(f'SELECT 1 FROM {INVENTORY_DUPLICATES_SEEN} WHERE observation_id=?',
+                                   (observation,)).fetchone():
+                    doomed.setdefault(sid, []).append(seq)
+                else:
+                    self.db.execute(f'INSERT INTO {INVENTORY_DUPLICATES_SEEN} VALUES (?)', (observation,))
+                    kept += 1
+            removed = 0
+            if doomed:
+                g = self._global_working_store()
+                for sid, seqs in doomed.items():
+                    self.db.executemany('DELETE FROM events WHERE seq=?', [(seq,) for seq in seqs])
+                    removed += len(seqs)
+                    if self._rows_counters is not None:
+                        previous = self._rows_counters.states.get(sid)
+                        if previous is not None:
+                            self.rows_deleted[sid] = self.rows_deleted.get(sid, 0) + sum(s > previous[1] for s in seqs)
+                    if sid and not self.rows_in_file():
+                        self.rows_changed.add(sid)
+                    ws = self._working_store_row(sid)
+                    ws['revision'] = int(ws.get('revision', 0)) + 1
+                    ws['retired_through'] = max(int(ws.get('retired_through', 0) or 0), max(seqs))
+                    ws['reason'] = ws.get('reason') or 'finalized_stream_compaction'
+                    ws['complete'] = {**{'rows': True, 'activity': True, 'inputs': True, 'incidents': True},
+                                      **(ws.get('complete') or {}), 'raw_events': False}
+                    kinds = ws.setdefault('retired_kinds', [])
+                    if 'observation_inventoried' not in kinds:
+                        kinds.append('observation_inventoried')
+                    c = ws.setdefault('counters', _default_working_store()['counters'])
+                    c['events_removed'] = int(c.get('events_removed', 0)) + len(seqs)
+                    self.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
+                                    (sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
+                g['revision'] = int(g.get('revision', 0)) + 1
+                g['compacted_through'] = max(int(g.get('compacted_through', 0) or 0),
+                                             max(max(seqs) for seqs in doomed.values()))
+                gc_ = g.setdefault('counters', _default_global_working_store()['counters'])
+                gc_['events_removed'] = int(gc_.get('events_removed', 0)) + removed
+                self._save_global_working_store(g)
+            state.update(cursor=rows[-1][0] if rows else 0, examined=int(state['examined']) + len(rows),
+                         removed=int(state['removed']) + removed, kept=int(state['kept']) + kept,
+                         sessions=int(state.get('sessions', 0)) + len(doomed))
+            if len(rows) < limit:
+                state['done'] = True
+                self.db.execute(f'DROP TABLE IF EXISTS {INVENTORY_DUPLICATES_SEEN}')
+            self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
+                            ('inventory_duplicates', json.dumps(state, separators=(',', ':'))))
+        return {'status': 'done' if state['done'] else 'running', 'examined': len(rows), 'removed': removed,
+                'kept': kept, 'cursor': state['cursor']}
+
+    def observation_owners_after(self, after, limit=16):
+        """N2 piece 2's one pass: the next ``limit`` distinct owner sessions of the ``sid=''`` observations after
+        ``after``, in owner order, read through ``observations_by_owner`` (never the table)."""
+        if not self.observations_indexed:
+            return []
+        return [row[0] for row in self.db.execute(
+            f"SELECT DISTINCT {OBSERVATION_OWNER} AS owner FROM observations INDEXED BY observations_by_owner "
+            f"WHERE sid='' AND {OBSERVATION_OWNER} > ? ORDER BY owner LIMIT ?", (after or '', int(limit)))]
+
+    # @beacon[
+    #   id=opc@Store.expire_finished_recovery,
+    #   slice_labels=opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=N2 piece 3, one observer_recoveries row per call after a rowid cursor: its last write (updated_at) and the agenda's own rule (agenda.derive owes nothing: publication confirmed or off, no open notice, transition released) are read by SQL from the stored body; a finished row 30 days past its last write is deleted. Answers the next cursor (None when the table is walked).,
+    # ]
+    def expire_finished_recovery(self, after, now, *, keep=RECOVERY_KEEP_SECONDS):
+        """One row of N2 piece 3 (P4 rev 2.7 §12). ``after`` is a rowid cursor; ``now`` wall-clock seconds. A row is
+        finished when the agenda derives no entry from it (``agenda.derive``: the rule the agenda keeps open rows by),
+        and goes once its last write is ``keep`` seconds old. Answers ``(next_after or None, deleted)``."""
+        from .agenda import derive
+        if self.depth or self.db.in_transaction:
+            raise RuntimeError('expire_finished_recovery requires no open transaction or Store.batch')
+        row = self.db.execute(
+            "SELECT rowid, rid, json_extract(body,'$.updated_at') FROM observer_recoveries "
+            "WHERE sid='' AND rowid > ? ORDER BY rowid LIMIT 1", (int(after or 0),)).fetchone()
+        if row is None:
+            return None, False
+        rowid, rid, updated = row
+        if type(updated) not in (int, float) or now - updated < keep:
+            return rowid, False
+        facts = self.db.execute(
+            "SELECT json_extract(body,'$.publication_enabled'), json_type(body,'$.publication'), "
+            "json_extract(body,'$.publication.status'), json_extract(body,'$.publication.last_attempt_at'), "
+            "json_extract(body,'$.conductor_notices'), json_type(body,'$.transition'), "
+            "json_type(body,'$.transition.service'), json_extract(body,'$.transition.service.state'), "
+            "json_extract(body,'$.transition.host_stop_intended'), "
+            "json_extract(body,'$.transition.requested_transition') FROM observer_recoveries WHERE rowid=?",
+            (rowid,)).fetchone()
+        enabled, publication_type, status, last, notices, transition_type, service_type, service_state, \
+            stop_intended, requested = facts
+        body = {'publication_enabled': (False if enabled == 0 else enabled)}
+        if publication_type == 'object':
+            body['publication'] = {'status': status, 'last_attempt_at': last}
+        try:
+            body['conductor_notices'] = json.loads(notices) if notices else None
+        except ValueError:
+            return rowid, False
+        if transition_type is not None and transition_type != 'null':
+            # Any shape the agenda's rule would not read as released is kept as a non-dict, so the row stays.
+            transition = {'host_stop_intended': bool(stop_intended), 'requested_transition': requested}
+            if service_type is not None:
+                transition['service'] = {'state': service_state} if service_type == 'object' else service_type
+            body['transition'] = transition if transition_type == 'object' else transition_type
+        if derive('observer_recoveries', body):
+            return rowid, False
+        with self.batch(defer_sync=True):
+            self.db.execute("DELETE FROM observer_recoveries WHERE rowid=? AND sid='' AND rid=?", (rowid, rid))
+        return rowid, True
 
     # @beacon[
     #   id=opc@Store.reclaim_pages,
