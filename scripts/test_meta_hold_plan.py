@@ -217,3 +217,37 @@ def test_unreadable_map_changes_nothing():
     meta.admit_holds(T0 + 5)
     assert sorted(port.calls) == sorted([("hold", C2, "base", "retained base"),
                                          ("release", C1, "retained base", decider("keeper", "seatbases:b1"))])
+
+
+def test_unlisted_hold_reads_the_hosts_lists_once_a_minute(monkeypatch):
+    """The Conductor's ruling [ap:TELNDI] 4: while the host lists no ``hold`` (or does not answer), ``HostHolds`` reads
+    its lists at most once a minute, not once a pass; once ``hold`` is listed, once a pass again."""
+    import seat_turn
+    from engine.meta.feeds import HostHolds
+    clock, reads = {"now": 100.0}, []
+    host = SimpleNamespace(health={"implemented": ["state"], "antigravity_operations": ["select"]})
+
+    def connect(backend):
+        reads.append(clock["now"])
+        if host.health is None:
+            raise ConnectionError("no host")
+        return host
+    monkeypatch.setattr(seat_turn, "_connect", connect)
+    holds = HostHolds(clock=lambda: clock["now"])
+    for _ in range(12):                                                      # a minute of 5 s passes, inert
+        assert not holds.advertised("claude") and not holds.advertised("antigravity")
+        clock["now"] += 5
+    assert reads == [100.0]
+    clock["now"] = 161.0                                                     # past the minute: read again
+    host.health = {"implemented": ["state", "hold", "release"], "antigravity_operations": ["select"]}
+    assert holds.advertised("claude") and not holds.advertised("antigravity")
+    assert reads == [100.0, 161.0]
+    for _ in range(3):                                                       # listed: once a pass
+        clock["now"] += 5
+        assert holds.advertised("claude")
+    assert reads == [100.0, 161.0, 166.0, 171.0, 176.0]
+    host.health = None                                                       # the host stops answering
+    clock["now"] += 5
+    assert not holds.advertised("claude")
+    clock["now"] += 30
+    assert not holds.advertised("claude") and reads[-1] == 181.0             # no host: kept a minute too

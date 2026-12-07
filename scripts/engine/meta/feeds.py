@@ -989,25 +989,37 @@ class LibraryHistory:
                            "max(archived_at, coalesce(pruned_at, 0)) LIMIT ?", (since, since, int(limit)))
 
 
+# @beacon[
+#   id=engine-meta@HostHolds,
+#   slice_labels=opc-program-core,opc-host-callers,
+#   kind=ast,
+#   comment=The hold step's owner verbs (P3 Y1I5DT E1.5) through seat_turn's routers. advertised(backend) reads the host's lists (health.implemented for cc-, antigravity_operations for agy-) from one health answer: once a pass while either lists hold, at most once a minute while neither does or no host answers (the Conductor's ruling TELNDI 4), so the inert step asks the host as little as it can. hold and release ask the owner; nothing here decides.,
+# ]
 class HostHolds:
     """The hold step's owner verbs (P3 [ap:Y1I5DT] E1.5), through ``seat_turn``'s routers: ``advertised(backend)``
-    reads the host's lists (``health.implemented``, ``antigravity_operations``) from one health answer a pass, and
-    ``hold`` / ``release`` ask the owner. Nothing here decides; ``Meta.admit_holds`` does."""
+    reads the host's lists (``health.implemented``, ``antigravity_operations``) from one health answer, and ``hold`` /
+    ``release`` ask the owner. Nothing here decides; ``Meta.admit_holds`` does. While no list carries ``hold`` (or no
+    host answers), the answer is kept a minute (``UNLISTED_SECONDS``, [ap:TELNDI] 4): the step is inert then, and a
+    host's new ``hold`` is seen within a minute and a pass."""
 
     LIST_SECONDS = 2.0       # one health answer serves both backends' checks within a pass
+    UNLISTED_SECONDS = 60.0  # while neither list carries hold: the host's lists read at most once a minute
 
-    def __init__(self):
-        self._health, self._at = None, 0.0
+    def __init__(self, clock=time.monotonic):
+        self._health, self._at, self._clock = None, 0.0, clock
 
     def advertised(self, backend: str) -> bool:
         import seat_turn
-        if self._health is None or time.monotonic() - self._at > self.LIST_SECONDS:
+        listed = self._health is not None and any(
+            seat_turn._advertised(b, type("Listed", (), {"health": self._health})()) for b in ("claude", "antigravity"))
+        keep = self.LIST_SECONDS if listed else self.UNLISTED_SECONDS
+        if self._health is None or self._clock() - self._at > keep:
             try:
                 host = seat_turn._connect("claude")
             except Exception:  # noqa: BLE001 — no host: nothing is advertised
-                self._health, self._at = {}, time.monotonic()
+                self._health, self._at = {}, self._clock()
                 return False
-            self._health, self._at = dict(getattr(host, "health", None) or {}), time.monotonic()
+            self._health, self._at = dict(getattr(host, "health", None) or {}), self._clock()
         return seat_turn._advertised(backend, type("Listed", (), {"health": self._health})())
 
     def hold(self, session: str, cls: str, ref: str) -> dict:
