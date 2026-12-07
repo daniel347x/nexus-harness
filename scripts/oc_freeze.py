@@ -678,8 +678,7 @@ def live_sessions(program, registry=()):
                     agy_mine[sid] = record
             if oc_agy.supports_operation(agy_host, "select"):
                 canonical_prog = f"[ap:{core.upper()}]" if ap_core(program) else program
-                selected = oc_agy.call(agy_host, "select", by="program", value=canonical_prog)
-                for record in (selected.get("rows") if isinstance(selected, dict) else None) or ():
+                for record in oc_agy.select(agy_host, "program", canonical_prog):
                     if isinstance(record, dict) and record.get("execution_id"):
                         agy_mine.setdefault(record["execution_id"], record)
     except Exception as error:  # noqa: BLE001 - an unread Antigravity host is unclear, never idle

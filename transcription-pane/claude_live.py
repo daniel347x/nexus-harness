@@ -51,6 +51,7 @@ from claude_headless.client import HostNotSent, connect_host_socket, list_all  #
 from claude_headless.errors import (INVALID_LIST_CURSOR, OPERATION_FAILED, READER_UNAVAILABLE, UNKNOWN_METHOD,  # noqa: E402
                                     decode_error, error_code, error_dict)
 from oc_backend import seat_busy  # noqa: E402
+from oc_agy import pages as agy_pages  # noqa: E402
 from universe import UniverseEvidence, session_key  # noqa: E402
 
 from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
@@ -461,7 +462,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._fill,
     #   slice_labels=opc-programs,
     #   kind=ast,
-    #   comment=The follower's full refill, run when there is no snapshot, the host store or version moved back, or the host reports questions: a version probe, list(role=Manager), the Neon Manager select, then one host list per wanted view (_load_view: week and month windows, all, live). Each answer is held as evidence; rows and membership are rebuilt after it.,
+    #   comment=The follower's full refill, run when there is no snapshot, the host store or version moved back, or the host reports questions: a version probe, list(role=Manager), the Neon Manager select (every page, oc_agy.pages), then one host list per wanted view (_load_view: week and month windows, all, live). Each answer is held as evidence; rows and membership are rebuilt after it.,
     # ]
     def _fill(self, touched, views, *, reset=False):
         self._state('filling')
@@ -490,8 +491,10 @@ class ClaudeList:
                 agy_store, agy_version = agy_probe.get('store'), agy_probe.get('version')
                 if type(agy_version) is int and agy_store is not None:
                     self.agy_store, self.agy_version = agy_store, agy_version
-                agy_selected = self._read('antigravity', operation='select', by='role', value='Manager')
-                agy_rows = [normalize_agy_record(r) for r in (agy_selected.get('rows') or ())
+                agy_rows = [normalize_agy_record(r)
+                            for agy_selected in agy_pages(lambda **cursor: self._read(
+                                'antigravity', operation='select', by='role', value='Manager', **cursor))
+                            for r in (agy_selected.get('rows') or ())
                             if isinstance(r, dict) and r.get('role') == 'Manager']
                 self.manager_selection.update(r.get('execution_id') for r in agy_rows if r.get('execution_id'))
                 self._hold(agy_rows, touched)

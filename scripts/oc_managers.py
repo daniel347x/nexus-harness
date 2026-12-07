@@ -164,10 +164,7 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
     try:
         import oc_agy
         host = oc_agy.connect(os.environ.get("AGY_CONTEXT_HOST_SOCKET") or None, wait=False)
-        selected = oc_agy.call(host, "select", by="role", value="Manager")
-        if not isinstance(selected, dict) or not isinstance(selected.get("rows"), list):
-            raise ValueError("unexpected stored Manager selection")
-        for eid, scope in oc_doorbells.manager_scopes(selected["rows"], names,
+        for eid, scope in oc_doorbells.manager_scopes(oc_agy.select(host, "role", "Manager"), names,
                                                       session_numbers=session_numbers).items():
             r = scope["record"]
             convs[eid] = conversation(eid, "antigravity", scope, *agy_status(r), r.get("recency") or r.get("created"))

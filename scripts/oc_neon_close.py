@@ -356,9 +356,8 @@ def turn_ended(host, card: dict) -> float | None:
 
 def fresh_card(host, eid: str) -> dict | None:
     """One session's stored card again, by exact id (indexed select; no transcript read)."""
-    answer = oc_agy.call(host, "select", by="execution_id", value=eid)
-    rows = answer.get("rows") if isinstance(answer, dict) else None
-    return rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else None
+    rows = oc_agy.select(host, "execution_id", eid)
+    return rows[0] if len(rows) == 1 else None
 
 
 def judge(host, cards, log, *, now, programs, facts, pipe_ids, grace_minutes, lag_stop_ms, sleep=time.sleep):

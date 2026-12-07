@@ -1024,10 +1024,7 @@ def main(argv=None, *, environ=None):
         try:
             import oc_agy
             agy_host = oc_agy.connect(env.get("AGY_CONTEXT_HOST_SOCKET") or None, wait=False)
-            selected = oc_agy.call(agy_host, "select", by="role", value="Manager")
-            if not isinstance(selected, dict) or not isinstance(selected.get("rows"), list):
-                raise ValueError("unexpected stored native Manager selection")
-            agy_records = selected["rows"]
+            agy_records = oc_agy.select(agy_host, "role", "Manager")
             agy_scopes = manager_scopes(agy_records, session_names.all(),
                                         session_numbers=session_names.manager_sessions())
         except (oc_backend.SeatError, OSError, ValueError) as error:
@@ -1072,8 +1069,7 @@ def main(argv=None, *, environ=None):
             notes.extend(native_notes)
             # Exact parent selection reuses the stored feed; no new native inventory or lifecycle oracle.
             for eid in agy_managers:
-                children = oc_agy.call(agy_host, "select", by="parent", value=eid)
-                agy_records.extend((children or {}).get("rows") or [])
+                agy_records.extend(oc_agy.select(agy_host, "parent", eid))
         registry = registered_waiters(env.get("OC_DOORBELL_DIR") or None) if opencode_selected or agy_managers else []
         for eid in claude_managers + agy_managers:
             if not args.all and not {**scopes, **agy_scopes}[eid]["numbers"]:

@@ -778,7 +778,7 @@ class ServerOpenCode:
 #   id=engine-meta@HostAntigravity,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Read stored Antigravity cards and input boundaries through one lazy connection wrapper per Meta lifetime: changes is paged by the feed reader, select answers keyed membership, and inputs reads stored receipts. Session is an exact-id select; phase selects a card and uses the shared lifecycle projection without observing state. Missing feed capability is rechecked through health and reported as not offered; each IPC request still opens its own socket.,
+#   comment=Read stored Antigravity cards and input boundaries through one lazy connection wrapper per Meta lifetime: changes is paged by the feed reader, select answers keyed membership, and inputs reads stored receipts; select and inputs follow the host's pages through oc_agy.pages (one request against a host that answers whole). Session is an exact-id select; phase selects a card and uses the shared lifecycle projection without observing state. Missing feed capability is rechecked through health and reported as not offered; each IPC request still opens its own socket.,
 # ]
 class HostAntigravity:
     """The live host's stored Antigravity cards (one connection per Meta, as ``HostClaude``); ``host``: a connection
@@ -808,11 +808,17 @@ class HostAntigravity:
 
     def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         """The inputs after ``seen`` through ``newest`` from their stored receipts, oldest first, each with its send
-        stamp (read: its receipt was read); a boundary the host does not hold is the doubt rule: the newest, unread."""
-        got = self._call("inputs", execution_id=sid, seen=seen, newest=newest)
-        listed = got.get("inputs") if isinstance(got, dict) else None
-        if not isinstance(listed, list) or got.get("complete") is not True:
-            return ([{"id": newest, "stamp": None, "read": False}] if newest else []), False
+        stamp (read: its receipt was read), every page of the interval (``oc_agy.pages``; Meta's ``after``, a
+        recency, is never the host's page cursor); a boundary the host does not hold is the doubt rule: the newest,
+        unread."""
+        import oc_agy
+        listed = []
+        for got in oc_agy.pages(lambda **cursor: self._call("inputs", execution_id=sid, seen=seen, newest=newest,
+                                                            **cursor)):
+            page = got.get("inputs") if isinstance(got, dict) else None
+            if not isinstance(page, list) or got.get("complete") is not True:
+                return ([{"id": newest, "stamp": None, "read": False}] if newest else []), False
+            listed.extend(page)
         return [{"id": i.get("id"), "stamp": i.get("stamp"), "read": True, "consumed": i.get("consumed")}
                 for i in listed if isinstance(i, dict)], True
 
@@ -830,10 +836,13 @@ class HostAntigravity:
         return rows[0] if rows else None
 
     def select(self, by: str, value: str) -> list[dict]:
-        got = self._call("select", by=by, value=value)
-        rows = got.get("rows") if isinstance(got, dict) else None
-        if not isinstance(rows, list):
-            raise ValueError("the host's Antigravity select answer is malformed")
+        import oc_agy
+        rows = []
+        for got in oc_agy.pages(lambda **cursor: self._call("select", by=by, value=value, **cursor)):
+            page = got.get("rows") if isinstance(got, dict) else None
+            if not isinstance(page, list):
+                raise ValueError("the host's Antigravity select answer is malformed")
+            rows.extend(page)
         return [r for r in rows if isinstance(r, dict) and _matches(r, by, value)]
 
 

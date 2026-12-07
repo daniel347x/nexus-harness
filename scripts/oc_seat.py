@@ -3952,7 +3952,7 @@ def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> li
     and existing occupancy projection, never Claude input-failure markers or another lifecycle rule."""
     if manager.startswith("agy-"):
         if rows is None:
-            rows = (oc_agy.call(host, "select", by="parent", value=manager) or {}).get("rows") or []
+            rows = oc_agy.select(host, "parent", manager)
         return [r for r in rows if (
             (r.get("forked_from") or (r.get("labels") or {}).get("forked_from")) == manager
             and (r.get("occupied") if "occupied" in r else oc_agy.socket_occupied(r)))]
@@ -3989,8 +3989,7 @@ def fork_precheck(me: str, call: str, *, cap: int | None, beside: list | None = 
     inside their existing per-Manager start and claim lock."""
     def precheck(h) -> None:
         """Inside the start lock: one read (fork_rows) for live forks and one fork per call."""
-        rows = ((oc_agy.call(h, "select", by="parent", value=me) or {}).get("rows") or []
-                if me.startswith("agy-") else fork_rows(h))
+        rows = oc_agy.select(h, "parent", me) if me.startswith("agy-") else fork_rows(h)
         if beside is not None:   # §6: the door only tells the base and the new fork
             try:
                 beside[:] = [r for r in live_manager_forks(h, me, rows)
@@ -6668,7 +6667,7 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
             native_host = oc_agy.connect(wait=False)
             native_rows = []
             for role in ("worker", "conductor"):
-                native_rows.extend((oc_agy.call(native_host, "select", by="role", value=role) or {}).get("rows") or [])
+                native_rows.extend(oc_agy.select(native_host, "role", role))
             for record in native_rows:
                 labels = record.get("labels") or {}
                 if labels.get("launched_by") != fork or "conductor" not in (

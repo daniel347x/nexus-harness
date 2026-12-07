@@ -71,28 +71,62 @@ def call(host, operation: str, **params):
     return host.call("antigravity", operation=operation, **params)
 
 
+# @beacon[
+#   id=oc-agy@pages,
+#   slice_labels=opc-host-callers,
+#   kind=ast,
+#   comment=C1's one page follower for the stored Neon reads the host pages (select, list, inputs, delivery; P1 NQ6Z23 §5.8): the first request carries no cursor, so a host that does not page sees today's request; it follows has_more with after = next_after and stops at an answer without has_more (today's whole answers, the array list). No retry, cache or limit of its own; a page that does not advance its cursor is malformed.,
+# ]
+def pages(read):
+    """Yield every answer of one paged stored Antigravity read, in order (P1 [ap:NQ6Z23] §5.8; C1 of its R6).
+
+    `read(**cursor)` asks for one page: the first with no cursor at all, so a host that does not page sees exactly the
+    request it always saw; then `after=next_after` for as long as an answer says `has_more`. An answer without
+    `has_more` is the last: today's host answers `select` and `inputs` whole and a filtered `list` as an array, and
+    H1's last page says `has_more: false`. Each page is bounded by the host's own limit. A page that says `has_more`
+    without a new `next_after` is malformed: following it would repeat forever."""
+    cursor: dict = {}
+    while True:
+        answer = read(**cursor)
+        yield answer
+        if not isinstance(answer, dict) or not answer.get("has_more"):
+            return
+        after = answer.get("next_after")
+        if after is None or after == cursor.get("after"):
+            raise SeatError("❓ Antigravity page did not advance its cursor (malformed page)", EXIT_UNKNOWN)
+        cursor = {"after": after}
+
+
 def records(host, **params) -> list[dict]:
-    """The host's live `list`, filtered: by `socket` or `execution_ids`, never all at once. An unfiltered `list` runs
-    `state` for every stored execution on the host's one loop (replies up to ~14 MB); ask `select` or page `changes`."""
+    """The host's live `list`, filtered: by `socket` or `execution_ids`, never all at once, every page of it. An
+    unfiltered `list` runs `state` for every stored execution on the host's one loop (replies up to ~14 MB); ask
+    `select` or page `changes`."""
     if not params.get("socket") and not params.get("execution_ids"):
         raise SeatError("❌ an unfiltered Antigravity `list` is retired (it reads every stored session's state on the "
                         "host loop): select by program, socket, parent or id, or page `changes`", code="unfiltered_list")
-    rows = call(host, "list", **params)
-    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-        raise SeatError("❓ Antigravity inventory is unavailable or malformed, not an empty list", EXIT_UNKNOWN)
+    rows = []
+    for answer in pages(lambda **cursor: call(host, "list", **params, **cursor)):
+        # R7 deletes the array branch: today's host answers a filtered `list` as one array; H1 pages it.
+        page = answer if isinstance(answer, list) else answer.get("rows") if isinstance(answer, dict) else None
+        if not isinstance(page, list) or not all(isinstance(r, dict) for r in page):
+            raise SeatError("❓ Antigravity inventory is unavailable or malformed, not an empty list", EXIT_UNKNOWN)
+        rows.extend(page)
     return rows
 
 
 def select(host, by: str, value: str) -> list[dict]:
     """Stored cards selected by the host's index (program, socket, parent, role or execution_id): no `state`, no
-    transcript read. A host that does not offer `select` is refused, never answered with an unfiltered `list`."""
+    transcript read, every page of them. A host that does not offer `select` is refused, never answered with an
+    unfiltered `list`."""
     if not supports_operation(host, "select"):
         raise SeatError("❌ this host does not offer the Antigravity `select` read; activate the current host "
                         "(the unfiltered `list` fallback is retired)", EXIT_NO_HOST)
-    answer = call(host, "select", by=by, value=value)
-    rows = answer.get("rows") if isinstance(answer, dict) else None
-    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-        raise SeatError("❓ Antigravity select response is malformed", EXIT_UNKNOWN)
+    rows = []
+    for answer in pages(lambda **cursor: call(host, "select", by=by, value=value, **cursor)):
+        page = answer.get("rows") if isinstance(answer, dict) else None
+        if not isinstance(page, list) or not all(isinstance(r, dict) for r in page):
+            raise SeatError("❓ Antigravity select response is malformed", EXIT_UNKNOWN)
+        rows.extend(page)
     return rows
 
 
@@ -444,11 +478,31 @@ def _turn_end(eid: str, *, host=None, record=None, receipt=None) -> TurnEnd:
         return TurnEnd("unknown", reasons=(str(error),))
 
 
-def delivery_lines(record: dict) -> list[str]:
-    """Explicit info inspection keeps the complete host delivery report, not ordinary wait output."""
-    report = record.get("delivery")
+def delivery_results(host, eid: str) -> list[dict]:
+    """Every stored delivery result of one execution, from the host's `delivery` pages (P1 §5.8): the detail behind
+    the stored card's capped delivery summary. Only for a host that advertises `delivery`; display, never a decision."""
+    results = []
+    for answer in pages(lambda **cursor: call(host, "delivery", execution_id=eid, **cursor)):
+        page = answer.get("results") if isinstance(answer, dict) else None
+        if not isinstance(page, list):
+            raise SeatError("❓ Antigravity delivery page is malformed", EXIT_UNKNOWN)
+        results.extend(page)
+    return results
+
+
+def delivery_lines(record: dict, *, host=None) -> list[str]:
+    """Explicit info inspection keeps the complete host delivery report, not ordinary wait output. Where the host
+    advertises `delivery`, the stored report (id lists capped, full lengths under `*_count`, no results) is shown with
+    its results read from those pages; R7 deletes the other branch, today's host returning every result in `state`."""
+    report, unread = record.get("delivery"), []
+    # R7 deletes the old-host branch (no `delivery` advertised): today's host returns every result in `state`.
+    if isinstance(report, dict) and host is not None and supports_operation(host, "delivery"):
+        try:
+            report = {**report, "results": delivery_results(host, record["execution_id"])}
+        except (SeatError, OSError) as error:
+            unread = [f"delivery results: unread from the host's delivery pages ({_wait_scalar(str(error))})"]
     return ["delivery: " + (json.dumps(report, ensure_ascii=False, sort_keys=True)
-                            if report is not None else "unknown; no host delivery report")]
+                            if report is not None else "unknown; no host delivery report")] + unread
 
 
 def _wait_scalar(value, limit=240) -> str:
@@ -473,10 +527,11 @@ def _wait_reasons(reasons) -> str:
 #   id=oc-agy@wait_summary,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Format one bounded ordinary wait settlement from existing host facts with delivery counts three priority samples and retained artifact or explicit info pointers; never classify lifecycle or serialize bulk proof arrays.,
+#   comment=Format one bounded ordinary wait settlement from existing host facts with delivery counts three priority samples and retained artifact or explicit info pointers; never classify lifecycle or serialize bulk proof arrays. Where the host advertises delivery, results and proofs come from its delivery pages and the incomplete count from incomplete_result_ids_count; otherwise today's output byte for byte (R7 deletes that branch).,
 # ]
-def wait_summary(record: dict, *, socket_collection: str) -> list[str]:
-    """Presentation only: exact identities, qualified host facts and at most three result samples."""
+def wait_summary(record: dict, *, socket_collection: str, host=None) -> list[str]:
+    """Presentation only: exact identities, qualified host facts and at most three result samples. `host`: the
+    connection the wait read through; where it advertises `delivery`, the results are read from those pages."""
     scalar = _wait_scalar
     tasks = record.get("tasks")
     tasks = tasks if isinstance(tasks, dict) else {}
@@ -499,15 +554,28 @@ def wait_summary(record: dict, *, socket_collection: str) -> list[str]:
         lines.append("delivery: unknown; no usable host delivery report")
     else:
         results = report.get("results")
-        results = results if isinstance(results, list) else []
         incomplete = report.get("incomplete_result_ids")
+        incomplete_count = len(incomplete) if isinstance(incomplete, list) else "unknown"
+        unread = None
+        if host is not None and supports_operation(host, "delivery"):
+            # The stored report caps its id lists (full lengths under `*_count`) and carries no results: they are read
+            # from the host's `delivery` pages. R7 deletes the other branch: today's host returns them all in `state`.
+            count = report.get("incomplete_result_ids_count")
+            incomplete_count = count if type(count) is int else incomplete_count
+            try:
+                results = delivery_results(host, record["execution_id"])
+            except (SeatError, OSError) as error:
+                unread = f"delivery results: unread from the host's delivery pages ({scalar(str(error))})"
+        results = results if isinstance(results, list) else []
         lines.append(
             f"delivery: total {scalar(report.get('total_results', len(results)))}"
             f" · required_incomplete: {scalar(report.get('required_incomplete'))}"
-            f" · required incomplete count {len(incomplete) if isinstance(incomplete, list) else 'unknown'}"
+            f" · required incomplete count {incomplete_count}"
             f" · complete {scalar(report.get('complete'))}"
             f" · hook coverage known {scalar(report.get('hook_coverage_known'))}"
             f" · observation pending {scalar(report.get('observation_pending'))}")
+        if unread:
+            lines.append(unread)
         states = report.get("states")
         if not isinstance(states, dict):
             states = {}
@@ -790,7 +858,7 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
             label = "done" if code == 0 else "NOT COLLECTED" if code == EXIT_ERROR else "UNKNOWN" if code == EXIT_UNKNOWN else "NEEDS ATTENTION"
             out(f"{icon} {eid} {label}")
             out(text[-tail:] if code == 0 else _wait_scalar(text))
-            for line in wait_summary(record, socket_collection=(
+            for line in wait_summary(record, host=host, socket_collection=(
                     "collected; current execution/input attributed Result" if code == 0 else "not collected; " + text)):
                 out(line)
             if result_text is not None and code == 0:
@@ -798,13 +866,13 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
             return code
         if phase == "attention":
             out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
-            for line in wait_summary(record, socket_collection="not checked; native attention"):
+            for line in wait_summary(record, host=host, socket_collection="not checked; native attention"):
                 out(line)
             return EXIT_ATTENTION
         if clock() - start >= max_s:
             code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
             if record:
-                for line in wait_summary(record, socket_collection="not checked; native " + phase):
+                for line in wait_summary(record, host=host, socket_collection="not checked; native " + phase):
                     out(line)
             out(f"{'❓ UNKNOWN' if code == EXIT_UNKNOWN else '⏳ Still ' + phase}: {eid or execution_id}"
                 f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait {eid or execution_id} --max {max_s:.0f}`. "
@@ -851,7 +919,7 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
                 return EXIT_UNKNOWN
             if delivery["required_incomplete"]:
                 out(f"⚠️ {eid} NEEDS ATTENTION: required tool delivery is incomplete")
-                for line in wait_summary(record, socket_collection="socketless turn; required delivery incomplete"):
+                for line in wait_summary(record, host=host, socket_collection="socketless turn; required delivery incomplete"):
                     out(line)
                 return EXIT_ATTENTION
             target_mid = message_uuid or record.get("last_input_uuid")
@@ -864,19 +932,19 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
             text = text.strip() if isinstance(text, str) else ""
             if not text:
                 out(f"⚠️ {eid} NEEDS ATTENTION: turn completed without committed assistant reply text")
-                for line in wait_summary(record, socket_collection="socketless turn; no committed reply text"):
+                for line in wait_summary(record, host=host, socket_collection="socketless turn; no committed reply text"):
                     out(line)
                 return EXIT_ATTENTION
             out(f"✅ {eid} done")
             out(text[-tail:])
-            for line in wait_summary(record, socket_collection="socketless turn; committed turn_reply collected"):
+            for line in wait_summary(record, host=host, socket_collection="socketless turn; committed turn_reply collected"):
                 out(line)
             if result_text is not None:
                 result_text.append(text)
             return 0
         if phase == "attention":
             out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
-            for line in wait_summary(record, socket_collection="socketless turn; native attention"):
+            for line in wait_summary(record, host=host, socket_collection="socketless turn; native attention"):
                 out(line)
             return EXIT_ATTENTION
         if clock() - start >= max_s:
@@ -914,7 +982,15 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         f"generation {record.get('generation')} · cwd {record.get('cwd')}")
     for key in ("choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
         out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
-    for line in delivery_lines(record):
+    report = record.get("delivery")
+    if host is None and isinstance(report, dict) and "results" not in report:
+        # A stored report without its results (H1): ask the host whether it pages them. Today's report holds every
+        # result, so today's info opens no connection for it (R7 deletes this check with the old-host branch).
+        try:
+            host = connect(wait=False)
+        except (SeatError, OSError):
+            host = None
+    for line in delivery_lines(record, host=host):
         out(line)
     ctx = record.get("context")
     if ctx is not None:

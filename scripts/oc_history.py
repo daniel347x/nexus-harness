@@ -276,7 +276,7 @@ def add_turn(reduced, value):
 #   id=opc-history@reduce_antigravity,
 #   slice_labels=opc-history,opc-memory,opc-host-callers,
 #   kind=ast,
-#   comment=Shared History and memory reducer reads every stored Neon events page of 200 rows then inputs and one receipt per automation-stamped input before comparing the archive witness; retains exact committed-prefix identities clocks and synthetic attribution without live state observation or native wake.,
+#   comment=Shared History and memory reducer reads every stored Neon events page of 200 rows then every inputs page (oc_agy.pages) and one receipt per automation-stamped input before comparing the archive witness; retains exact committed-prefix identities clocks and synthetic attribution without live state observation or native wake.,
 # ]
 def reduce_antigravity(call, execution_id, *, record=None, page_size=200):
     """Reduce stored host pages, never parse native transcripts or reinterpret native row types."""
@@ -303,14 +303,16 @@ def reduce_antigravity(call, execution_id, *, record=None, page_size=200):
             raise ValueError('native stored conversation prefix is incomplete')
         offset = page['next_offset']
     automated = set()
-    inputs = call('antigravity', operation='inputs', execution_id=execution_id)
-    for item in inputs.get('inputs', []):
-        stamp = item.get('stamp') or {}
-        if stamp.get('sender_kind') in ('script', 'engine', 'desk', 'inbox', 'allocator',
-                                        'worker', 'helper', 'conductor', 'seat'):
-            receipt = call('antigravity', operation='receipt', execution_id=execution_id, message_uuid=item['id'])
-            if receipt and receipt.get('consumed') and type(receipt.get('consumption_step')) is int:
-                automated.add((receipt['generation'], receipt['consumption_step']))
+    import oc_agy
+    for inputs in oc_agy.pages(lambda **cursor: call('antigravity', operation='inputs', execution_id=execution_id,
+                                                     **cursor)):
+        for item in inputs.get('inputs', []):
+            stamp = item.get('stamp') or {}
+            if stamp.get('sender_kind') in ('script', 'engine', 'desk', 'inbox', 'allocator',
+                                            'worker', 'helper', 'conductor', 'seat'):
+                receipt = call('antigravity', operation='receipt', execution_id=execution_id, message_uuid=item['id'])
+                if receipt and receipt.get('consumed') and type(receipt.get('consumption_step')) is int:
+                    automated.add((receipt['generation'], receipt['consumption_step']))
     for row in rows:
         if row.get('kind') not in ('user', 'assistant') or row.get('isMeta'):
             continue
@@ -944,12 +946,17 @@ class Sources:
     #   id=opc-host-callers@Sources.antigravity_list,
     #   slice_labels=opc-host-callers,
     #   kind=ast,
-    #   comment=History native census uses stored select for one role or drains changes pages of 200 from version zero on each archive run; no retained Neon cursor no live state observation and no native process wake.,
+    #   comment=History native census uses stored select for one role (every page, oc_agy.pages) or drains changes pages of 200 from version zero on each archive run; no retained Neon cursor no live state observation and no native process wake.,
     # ]
     def antigravity_list(self, role=None):
         """List committed execution cards, optionally by typed role; drain the existing changes pages."""
         if role is not None:
-            return self._antigravity_call('antigravity', operation='select', by='role', value=role)['rows']
+            import oc_agy
+            rows = []
+            for page in oc_agy.pages(lambda **cursor: self._antigravity_call(
+                    'antigravity', operation='select', by='role', value=role, **cursor)):
+                rows.extend(page['rows'])
+            return rows
         rows, since = {}, 0
         while True:
             page = self._antigravity_call('antigravity', operation='changes', since=since, limit=200)
