@@ -11,8 +11,8 @@ What a caller learns (the same from Python and from ``oc.sh switchboard``, ``scr
     sb.status(program=None, since=None, mirror=False)
     sb.off(by=, why=, program=None) · sb.on(by=, why=, program=None)  # P12's switch; on --program opts a program in
     sb.step(now) · sb.settle(key) · sb.housekeeping(now)               # the keeper's
-    owned_watches(session) → int                  # stage 2's "has open watches counts as working" (§18), read by
-                                                  # TE's two turn-end adapters (oc_claude.busy_reasons, oc_seat.wait_phase)
+    owned_watch_counts() → {session: count}        # one read per Meta batch, through its named read-only seam
+    owned_watches(session) → int                  # the same reader narrowed to one session (§18, stage 2)
 
 Stage 2 is opt-in and off by default: no program is delivered to, and no commitment is armed, until ``on --program``
 names it (§18, §30.6). Before that every watch is mirrored (stage 1) and ``commit`` refuses.
@@ -43,7 +43,7 @@ from . import rules as _rules                # and checks.CHECKS before the rule
 from . import watches
 from .watches import cause
 
-__all__ = ["Switchboard", "cause", "SwitchboardError", "owned_watches", "waiting"]
+__all__ = ["Switchboard", "cause", "SwitchboardError", "owned_watch_counts", "owned_watches", "waiting"]
 
 CURSOR_SCHEMA = ("sb.cursor", (("CREATE TABLE sb_cursor(name TEXT PRIMARY KEY, value TEXT, at REAL NOT NULL)",),))
 SWITCH_SCHEMA = ("sb.switch", (("CREATE TABLE sb_switch(scope TEXT PRIMARY KEY, off INTEGER NOT NULL DEFAULT 0, "
@@ -933,32 +933,37 @@ class Switchboard:
 
 
 # @beacon[
-#   id=engine-sb@owned_watches,
+#   id=engine-sb@owned_watch_counts,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Count a session's open delivered watches and return watches as owned background work, using indexed current-Conductor ownership and switch state. Commitment watches count only while armed; Manager-duty and mirrored waiter rows do not count. Claude, OpenCode and Antigravity lifecycle adapters consume this count. An unavailable store contributes no confirmed watch rather than hiding a stop.,
+#   comment=The one batch reader of open stage-2 watches for Meta and every runtime, with the existing switch, delivery and armed-commitment filters. Resolve each readable program's current Conductor once. A failed program read keeps only that program's indexed Conductor sessions waiting; an old Conductor may temporarily stay waiting too, withholding a ring until the program is readable. No writes or extra control path; an unavailable store still supplies no counts.,
 # ]
-def owned_watches(session: str | None, *, store: Store | None = None, meta=None) -> int:
-    """How many open stage-2 watches ``session`` owns now (see the beacon); reads only, never raises. ``store`` and
-    ``meta`` (tests) replace the live store's reader and Meta on it."""
-    if not session:
-        return 0
+def owned_watch_counts(*, store: Store | None = None, meta=None, session: str | None = None) -> dict[str, int]:
+    """Open stage-2 watches per session (VXED27 section 18; P3 E2.1), read once for a batch.
+
+    ``session`` narrows the answer to one session. Readable programs retain exact current-Conductor attribution.
+    On a failed program read, Meta's indexed members whose ``conductor == id`` retain that program's watches:
+    this includes a successor, even when the watch was opened by its predecessor. No other program is affected.
+    ``store`` and ``meta`` inject the readers; without a store, use the live file if present. Never writes or raises.
+    """
     try:
         own = store is None
         if own:
             from ..store import default_path
             if not default_path().exists():
-                return 0
+                return {}
             store = Store.reader()
         try:
+            mine = "owner=?" if session else "owner LIKE 'session:%'"
             rows = store.read("SELECT id, owner, program, rule FROM sb_watches WHERE state IN ('open','rang') AND "
-                              "mode='deliver' AND (owner=? OR owner LIKE 'conductor:%')", (f"session:{session}",))
+                              f"mode='deliver' AND ({mine} OR owner LIKE 'conductor:%')",
+                              (f"session:{session}",) if session else ())
             if not rows:
-                return 0
+                return {}
             switch = {r["scope"]: (r["off"], r["opted_in"]) for r in store.read("SELECT * FROM sb_switch")}
             armed = {r["watch"] for r in store.read("SELECT watch FROM sb_commitments WHERE state='armed'")}
             conductors: dict = {}
-            n = 0
+            counts: dict[str, int] = {}
             for r in rows:
                 core = _core(r["program"])
                 off, opted = switch.get(core or "", (0, 0))
@@ -969,18 +974,42 @@ def owned_watches(session: str | None, *, store: Store | None = None, meta=None)
                                # watches count as owned work themselves (contract YTGG90 §6.11)
                 if r["owner"].startswith("conductor:"):
                     if core not in conductors:
-                        from ..meta import Meta
-                        conductors[core] = ((meta or Meta(store)).program(f"[ap:{core}]").conductor or {}).get(
-                            "session")
-                    if conductors[core] != session:
-                        continue
-                n += 1
-            return n
+                        try:
+                            if meta is None:
+                                from ..meta import Meta
+                                meta = Meta(store)
+                            current = (meta.program(f"[ap:{core}]").conductor or {}).get("session")
+                            conductors[core] = (current,) if current else ()
+                        except Exception:  # noqa: BLE001 — only this program's attribution is unread
+                            from ..meta import index
+                            try:
+                                conductors[core] = tuple(row["id"] for row in index.sessions(
+                                    store, program=f"[ap:{core}]") if row.get("conductor") == row["id"])
+                            except Exception:  # noqa: BLE001 — no indexed owner; the other programs still count
+                                conductors[core] = ()
+                    owners = conductors[core]
+                else:
+                    owners = (r["owner"][len("session:"):],)
+                for owner in owners:
+                    if owner and (session is None or owner == session):
+                        counts[owner] = counts.get(owner, 0) + 1
+            return counts
         finally:
             if own:
                 store.close()
-    except Exception:  # noqa: BLE001 — unreadable: nothing is hidden behind a watch nobody can confirm
-        return 0
+    except Exception:  # noqa: BLE001 — the watch store itself is unavailable
+        return {}
+
+
+# @beacon[
+#   id=engine-sb@owned_watches,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The Switchboard's batch watch-count reader narrowed to one session, for the Claude, OpenCode and Antigravity lifecycle adapters. All filtering and per-program unreadable attribution belong to owned_watch_counts.,
+# ]
+def owned_watches(session: str | None, *, store: Store | None = None, meta=None) -> int:
+    """``owned_watch_counts`` narrowed to one session; zero for an absent session or unavailable watch store."""
+    return owned_watch_counts(store=store, meta=meta, session=session).get(session, 0) if session else 0
 
 
 def _why(action: dict | None) -> str:

@@ -234,6 +234,8 @@ META_IMPORT_SEAMS = {
     },
     "meta/__init__.py": {
         "engine.seats.watch": {"reaping"},  # P3 section 4.8 and E2.6: the queue owner's read-only reaping answer.
+        # VXED27 section 18, stage 2; P3 E2.1: Meta applies the watch owner's read-only batch count, never its actions.
+        "engine.switchboard": {"owned_watch_counts"},
     },
 }
 WRITE_VERBS = {"edit", "etch", "capture", "point.capture", "append_note", "prepend_note", "move", "delete", "complete",
@@ -337,6 +339,11 @@ def test_meta_imports_no_control_code(planted, line):
     ("meta/items.py", "from ..seats import Seats"),
     ("meta/items.py", "from ..seats.watch import act"),
     ("meta/__init__.py", "from ..seats.watch import dispose"),
+    ("meta/__init__.py", "import engine.switchboard"),
+    ("meta/__init__.py", "from ..switchboard import Switchboard"),
+    ("meta/__init__.py", "from ..switchboard import owned_watches"),
+    ("meta/feeds.py", "from ..switchboard import owned_watch_counts"),
+    ("meta/items.py", "from ..switchboard import owned_watch_counts"),
 ])
 def test_p3_owner_seams_do_not_allow_other_imports_in_the_same_file(planted, where, line):
     """A sanctioned call never exempts its whole file, whole module, or another imported name."""

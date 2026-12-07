@@ -200,9 +200,10 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    seal-node creation time is not the age. The seal note is the one the index
    line names (for an archived root, in the seals Dock), else the root pointer's;
    both notes are HTML-unescaped before parsing, since some are stored with
-   `&quot;`. The age starts at the later of `sealed_at` and `meta.keep_rule_since`,
-   which the first Keep sweep writes once. Older sealed programs therefore get
-   seven days from activation; the plan prints each sealed program's `eligible_at`.
+   `&quot;`. Eligibility is the later of the configured seal-age deadline and
+   seven days after `meta.keep_rule_since`, which the first Keep sweep writes
+   once. The activation grace stays seven days even when `--older-than` overrides
+   the seal age. The plan prints each sealed program's `eligible_at`.
    **A program that is not sealed** (no ledger line: never sealed, or reopened)
    is trimmed one conversation at a time: **a conversation goes once it has ended
    and its last activity is at least `trim_program_idle_days` (7) before the

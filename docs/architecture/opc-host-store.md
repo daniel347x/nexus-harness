@@ -226,7 +226,7 @@ flowchart TD
     Images["Manager Library monthly JSONL gzip images<br/>reduced bodies and optional compact facts"]
     Viewer["HistoryArchive<br/>read-only lists, glance and events<br/>no live runtime authority"]
     Sweep["oc-history-sweep.timer, daily<br/>Keep clock and one-time dated Manager notice<br/>trim-status.json for the census"]
-    Plan["History trim_plan / verified / prune<br/>sealed age from max(seal, Keep activation),<br/>Keep or program star; no birth stars,<br/>native ended evidence, fresh witness and backup"]
+    Plan["History trim_plan / verified / prune<br/>max(seal-age deadline, activation + 7 days),<br/>Keep or program star; no birth stars,<br/>native ended evidence, fresh witness and backup"]
     Originals["Library full originals, read back before deletion<br/>Claude transcript, run files and host record<br/>or OpenCode session and all message parts"]
     Forget["Claude Host.forget<br/>proved-gone owner only<br/>archived tombstone and forget_pending"]
     Delete["OpenCode native DELETE<br/>History outer plan orders children first<br/>(oc_history._trim_descendants); native<br/>Session.remove removes parent before children"]
@@ -256,13 +256,22 @@ facts do not block capture or trim verification. A compact archive can exist
 while its source is running; neither archive existence nor the History
 view's read-only presentation proves native termination.
 
+Neon telemetry reads every generation's hook payloads from that generation's
+`hooks.bin`, using the retained `agy_events` native-hook byte pointers, never
+the redundant working hook rows. Its probe and cache share the generation-file
+signature. Missing, short or mismatched bytes are counted: readable steps carry
+partial coverage; no readable invocation is explicitly unavailable, and a
+forgotten execution says it was trimmed. The pure hook-to-step reducer is
+unchanged. These reads introduce no History delete or restore path.
+
 History's `host-rows.sqlite3` is a separate derived inventory cache, not
 another display-row database or permanent archive. The App's
 `conversation_rows` semantics and optional `lean_rows.lean_page` outline run
 after source readers; reducing wire bodies does not avoid their upstream
 raw reads or reclaim persistent storage.
 
-The daily system timer runs without the App. Its first Keep sweep writes
+The daily system timer runs without the App (S1: `4b5148fb`; build record
+[ap:6VEZ55]). Its first Keep sweep writes
 `meta.keep_rule_since`, so already-sealed programs get seven days from that
 clock; an active Keep or a program ★ holds a sealed program. New programs are
 not starred automatically, and old birth stars remain Dan's to clear.
