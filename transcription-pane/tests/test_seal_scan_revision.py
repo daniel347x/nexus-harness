@@ -341,3 +341,44 @@ def test_failed_child_keeps_the_mark_and_the_last_answer(rig):
     rig.now[0] += 1800
     pane.run_once()
     assert rig.child_calls[-1][rig.child_calls[-1].index('--changed-since') + 1] == mark
+
+
+@pytest.mark.parametrize('mark', ['not a MARK', 'bnVsbA==', 'eyJQMDAwMDAiOm51bGx9'])
+def test_unreadable_mark_is_a_full_scan_not_an_error(rig, mark):
+    rig.listing()
+    rig.wf.calls.clear()
+    answer = rig.listing(mark)
+    assert answer['ok'] and answer['changed_since'] and len(rig.wf.calls) == 100
+
+
+def test_a_program_absent_from_the_mark_is_read(rig):
+    import base64
+
+    first = rig.listing()
+    marked = json.loads(base64.urlsafe_b64decode(first['changed_since']))
+    del marked[rig.cores[0]]
+    mark = base64.urlsafe_b64encode(json.dumps(marked).encode()).decode()
+    rig.wf.calls.clear()
+    rig.listing(mark)
+    assert rig.wf.calls == [f'[ap:{rig.cores[0]}]']
+
+
+def test_failed_root_read_is_not_a_kept_root(rig, monkeypatch):
+    first = rig.listing()
+    core = rig.cores[0]
+    rig.bump(core)
+    read_root = status.read_root
+
+    async def failed(wf, handle):
+        if handle == f'[ap:{core}]':
+            return {'error': 'transient', 'detail': 'A fixture read failed', 'archived': None}
+        return await read_root(wf, handle)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(status, 'read_root', failed)
+        second = rig.listing(first['changed_since'])
+    assert second['programs'][0]['error'] == 'transient'
+    assert core not in json.loads(rig.cache.read_text())
+    rig.wf.calls.clear()
+    third = rig.listing(second['changed_since'])
+    assert rig.wf.calls == [f'[ap:{core}]'] and third['programs'][0]['error'] is None
