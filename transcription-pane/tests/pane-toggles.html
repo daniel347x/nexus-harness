@@ -26,7 +26,7 @@
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
     // One store per page that outlives a reload of that page (the browser's localStorage, as far as this test needs).
-    window.inert={requests:[],channels:[],viewSrcs:[],stores:{editor:new Map(),viewer:new Map()},stars:{},starsRev:0,gone:new Set()};
+    window.inert={requests:[],channels:[],viewSrcs:[],clipboard:[],stores:{editor:new Map(),viewer:new Map()},stars:{},starsRev:0,gone:new Set()};
     const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
       scope:'main',source:'host',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,title:'Fixture Manager',role:'Manager',generation:1,
       executionId:'cc-11111111-1111-4111-8111-111111111111',contextIdentity:ref('C'),capabilities:{history:true,nativeInput:false,controls:false}};
@@ -61,6 +61,7 @@
     const mock=owner=>`
       window.fixture={errors:[],owner:${JSON.stringify(owner)}};addEventListener('error',e=>fixture.errors.push(e.message));
       const inert=top.inert,store=inert.stores[${JSON.stringify(owner)}];window.fetch=(...args)=>inert.transport(...args);
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{inert.clipboard.push(text);if(inert.clipboardFailure)throw Error('Fixture clipboard unavailable');}}});
       Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       window.BroadcastChannel=class{constructor(){inert.channels.push(this);}postMessage(data){for(const other of inert.channels)if(other!==this)queueMicrotask(()=>other.onmessage?.({data}));}close(){}};
     `;
@@ -117,6 +118,17 @@
       group.previousElementSibling===d.querySelector('header .title')&&group.nextElementSibling===el('status')&&!el('glimpse-link')&&
       PANES.every((p,i)=>group.children[i]===button(p)&&!button(p).disabled&&button(p).classList.contains('mini'))&&pressed().join()==='dictation,tool,sidebar,conversation'&&
        button('sidebar').textContent==='☰ Programs'&&/Programs pane/.test(button('sidebar').title)&&button('rounds').textContent==='🔔 Rounds'&&button('view').textContent==='📄 View'&&button('stars').textContent==='★ Starred'&&!/View/.test(button('conversation').title));
+    const login=el('neon-login-copy');
+    check('Neon sign-in stays visible under the title with its WSL hint while Usage is collapsed',
+      shown(login)&&login.closest('.title')===group.previousElementSibling&&login.textContent.includes('agy acp --login')&&login.textContent.includes('(WSL)')&&el('account-usage').hidden&&!login.disabled);
+    login.click();await sleep(0);
+    check('one Neon sign-in click copies only the exact command',inert.clipboard.length===1&&inert.clipboard[0]==='agy acp --login');
+    el('usage-toggle').click();
+    check('expanding Usage leaves Neon sign-in visible outside the account group',shown(login)&&!el('account-usage').hidden&&!el('account-usage').contains(login));
+    el('usage-toggle').click();
+    inert.clipboardFailure=true;login.click();await sleep(0);inert.clipboardFailure=false;
+    check('a failed Neon clipboard write reports the command through the existing error status',
+      el('status').classList.contains('err')&&el('status').textContent==='clipboard unavailable: type agy acp --login in a WSL terminal');
     const v0=visible();
     check('default Claude layout is today\'s: the four panes and three dividers shown; View, ★ Starred, their dividers and View\'s page not there, the ★ list not mounted',v0.dictation&&v0.tool&&v0.sidebar&&v0.conversation&&!v0.view&&!v0.stars&&
       shown(el('tool-divider'))&&shown(el('main-divider'))&&shown(he('sessions-divider'))&&!shown(he('view-divider'))&&!shown(he('stars-divider'))&&!hd.documentElement.classList.contains('view-on')&&

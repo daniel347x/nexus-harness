@@ -103,6 +103,11 @@
       check(width + ' px: title, toggles, account widgets and Help share one row',
         ['.title', '#pane-toggles', '#usage-toggle', '#account-usage', '#help-open']
           .every(selector => rect(d.querySelector(selector)).top < rect(header).top + 12));
+      const login = d.getElementById('neon-login-copy'), title = d.querySelector('.title');
+      check(width + ' px: the complete Neon login command stays visible inside the title width',
+        login && login.dataset.copy === 'agy acp --login' && login.textContent.includes('(WSL)') &&
+        rect(login).width > 0 && rect(login).left >= rect(title).left && rect(login).right <= rect(title).right &&
+        rect(login).bottom <= rect(header).bottom);
       if (width !== 2560) await shot('closed-' + width);
       const before = headerFixture.requests.length;
       await click(chip);

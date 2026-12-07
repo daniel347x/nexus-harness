@@ -29,7 +29,8 @@ shows View, and View's Show in conversation shows a hidden conversation again. E
 **DICTATION · TOOL · PROGRAMS · CONVERSATION · ROUNDS · STARRED · VIEW**: small bold capitals in one bright amber (`#ffbb00`, a colour
 nothing else uses) over a thin rule across the pane, all seven in one line (`.pane-title`, the same in `style.css` and
 `sessions.css`; the sessions frame starts at its top for it; Rounds and ★ Starred's lists keep their own headings off there).
-**Usage**, right of the header's **Status**, shows or hides the Claude
+**agy acp --login (WSL)**, under the desktop header's title and always visible, copies the Neon sign-in command
+in one click; paste it in a WSL terminal. **Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
 Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **?** after ☀
 at the end of the top row), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.

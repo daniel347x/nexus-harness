@@ -4349,7 +4349,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The unchanged desktop main drafts controls recovery and shortcuts surround shared core Reply. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery goes directly through its retained-id adapter without staging desktop words. Only non-Manager OpenCode follow/manual transfers to the legacy owner until desktop migration. Main RA&S held Send and dictation actions stay unchanged.,
+//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The header's Neon login button copies its command through copyText and logs the result through status. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery goes directly through its retained-id adapter without staging desktop words. Only non-Manager OpenCode follow/manual transfers to the legacy owner until desktop migration. Main RA&S held Send and dictation actions stay unchanged.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -4458,6 +4458,11 @@ function wire() {
     button.dataset.paneToggle === 'view' && !document.body?.classList?.contains('claude-mode') ? desktopOpenInView() : paneToggles(button.dataset.paneToggle);
   $('claude-sessions-frame')?.addEventListener?.('load', () => paneToggles()); // a (re)loaded sessions page gets its hide-*/view-on marks again
   if ($('usage-toggle')) { $('usage-toggle').onclick = () => usageToggle(true); usageToggle(); }
+  if ($('neon-login-copy')) $('neon-login-copy').onclick = async () => {  // the header's Neon sign-in command, copied for a WSL terminal
+    const command = $('neon-login-copy').dataset.copy;
+    const copied = await copyText(command);
+    status(copied ? 'copied: ' + command + ' · paste it in a WSL terminal' : 'clipboard unavailable: type ' + command + ' in a WSL terminal', copied ? 'ok' : 'err');
+  };
   // 📊 Tokens docks under every pane; its bar is the band's top edge, so dragging it up makes the band taller (fromRight).
   columnDivider($('tokens-divider'), document.body, '--tokens-split', K.tokensSplit, 40, 10, 85, true, {axis: 'y', pane: $('tokens-dock')});
   if ($('tokens-open')) { $('tokens-open').onclick = () => tokensDock(true); tokensDock(); }

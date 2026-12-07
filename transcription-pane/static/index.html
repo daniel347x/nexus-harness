@@ -22,7 +22,10 @@
 </head>
 <body>
   <header>
-    <div class="title">🎙️ Manager App</div>
+    <div class="title">🎙️ Manager App
+      <!-- Neon sign-in stays visible under the title, outside the collapsed Usage group. -->
+      <button id="neon-login-copy" type="button" class="mini" data-copy="agy acp --login" title="Copy agy acp --login, the Neon sign-in command. Paste it in a WSL terminal and sign in on the Google page it gives you">agy acp --login <span class="dim">(WSL)</span></button>
+    </div>
     <!-- Pane toggles (app.js paneToggles; Claude mode): pressed = shown. A hidden pane is hidden, never reloaded, and the panes left take its room.
          📄 View starts hidden; in OpenCode mode it opens View over this pane instead (the sheet below). -->
     <span id="pane-toggles" class="pane-toggles" role="group" aria-label="Show or hide panes">
