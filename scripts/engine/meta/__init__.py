@@ -822,13 +822,14 @@ class Meta:
     #   id=engine-meta@_owners,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Build the shared ownership ladder from recorded registry bindings, typed launch metadata and linked ancestors. Cold reads may fetch missing ancestors from their backends through the bounded link walk; indexed passes do not. Conflicting facts remain problems, and titles never establish program ownership.,
+    #   comment=Build the shared ownership ladder from recorded registry bindings, typed launch metadata and linked ancestors. Cold reads may fetch missing ancestors through the bounded link walk, converting them with this Meta's store and watch reader; indexed passes do not. Conflicting facts remain problems, and titles never establish program ownership.,
     # ]
     def _owners(self, rows: dict[str, dict], *, roots: dict[str, list] | None = None,
                 fetch: bool = False) -> rules.RunningOwners:
         """The ownership ladder over ``rows`` (``{id: row}``), their linked ancestors (the index's; with ``fetch``, read
         from their backend when the index lacks them) and every program's registry bindings: the index's, overlaid by
-        ``roots`` (``{handle: registry rows}`` read now). The step and the cold reads judge a session by it alike."""
+        ``roots`` (``{handle: registry rows}`` read now). The step and cold reads judge a session by it alike; fetched
+        rows keep this Meta's store and watch reader."""
         sessions = {sid: row.get("facts") or {} for sid, row in rows.items()}
         pending = {p for f in sessions.values() for p in rules.links(f)} - set(sessions)
         for _ in range(LINK_DEPTH):
@@ -838,7 +839,7 @@ class Meta:
             for parent in sorted(pending - set(found)) if fetch else ():
                 got = _quiet(lambda p: self._port(rules.backend_of(p)).session(p), parent)
                 if got:      # an unread parent: the ladder says so (session/parent absent)
-                    found[parent] = _row_of(rules.backend_of(parent), got).get("facts") or {}
+                    found[parent] = _row_of(rules.backend_of(parent), got, store=self.store, meta=self).get("facts") or {}
             sessions.update(found)
             pending = {p for f in found.values() for p in rules.links(f)} - set(sessions)
         registries = {p["handle"]: (p.get("name"), p.get("registry") or []) for p in index.programs(self.store)}
@@ -2057,7 +2058,8 @@ class Meta:
     def _fresh_on_socket(self, socket: str) -> tuple[list[dict], dict]:
         """The sessions every offered backend holds on this socket now, judged by the one ladder → (rows, each
         backend's typed coverage entry: ``ok`` or ``silent``). A handle with no ``[ap:]`` core names none
-        (``rules.socket_core``): no backend is asked, and the coverage says why."""
+        (``rules.socket_core``): no backend is asked, and the coverage says why. Row conversions keep this Meta's
+        store and watch reader, never a default live reader."""
         if rules.socket_core(socket) is None:
             return [], {"sessions": coverage_entry("none_named", why=NO_SOCKET_CORE)}
         out, read = [], {}
@@ -2071,7 +2073,7 @@ class Meta:
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = coverage_entry("silent", why=type(error).__name__, fresh=True)
                 continue
-            out.extend(_row_of(backend, s) for s in found)
+            out.extend(_row_of(backend, s, store=self.store, meta=self) for s in found)
         owners = self._owners({r["id"]: r for r in out}, fetch=True) if out else None
         for r in out:
             _own(r, owners.owner(r["id"]))
@@ -2081,7 +2083,7 @@ class Meta:
     #   id=engine-meta@_fresh_program,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Read one program from its records and all three backend selections, then join indexed, registry-bound and linked sessions through the shared ownership ladder; the program view subsequently adds History members. Missing registry sessions and ancestors can require exact-id reads. Read at most FRESH_NOTES open-leg notes, preserving coverage for unavailable evidence. Fresh source answers never write the index.,
+    #   comment=Read one program from its records and all three backend selections, then join indexed, registry-bound and linked sessions through the shared ownership ladder; every row conversion uses this Meta's store and watch reader, never a new live reader. The program view subsequently adds History members. Missing registry sessions and ancestors can require exact-id reads. Read at most FRESH_NOTES open-leg notes, preserving unavailable coverage. Fresh source answers never write the index.,
     # ]
     def _fresh_program(self, handle: str) -> dict:
         """One program from its sources now: its root and registry, its legs (every listed socket over its index row and
@@ -2089,7 +2091,7 @@ class Meta:
         launch stamps name on both backends, the sessions its registry binds (read by id) and the index's members, each
         judged by the one ladder (``_owners``, with this registry) as the step judges it. Its row's records, waits,
         milestones and stop included (U04), are ``_program_row``'s over this read's card, the index row's records its
-        previous. Nothing is written."""
+        previous. Row conversions use this Meta's store and watch reader. Nothing is written."""
         read = {}
         try:
             root = self.feeds["records"].root(handle)
@@ -2100,7 +2102,7 @@ class Meta:
         for backend in BACKENDS:
             try:
                 for s in self._port(backend).select("program", handle):
-                    row = _row_of(backend, s)
+                    row = _row_of(backend, s, store=self.store, meta=self)
                     rows[row["id"]] = row
                 read[backend] = coverage_entry("ok", fresh=True)
             except _feeds.FeedUnsupported as why:   # not offered: record explicitly so cold never_read is never left behind
@@ -2128,7 +2130,7 @@ class Meta:
             known = index.session(self.store, sid)
             if known is None:
                 got = _quiet(lambda s: self._port(backend).session(s), sid)
-                known = _row_of(backend, got) if got else None
+                known = _row_of(backend, got, store=self.store, meta=self) if got else None
             if known:     # an unstamped Conductor is a member by its binding, as on the index
                 rows[sid] = known
         # the sessions the index links to these (a child by its parent, transitively): the step judged a child once,
