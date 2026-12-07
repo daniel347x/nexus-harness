@@ -91,6 +91,9 @@ def test_durable_manager_send_duplicate_busy_and_stored_events(tmp_path, monkeyp
             next_mid = str(uuid.uuid4())
             await rig.client.acall('antigravity', operation='send', **{**args, 'message_uuid': next_mid})
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, next_mid).get('completed'))
+            from claude_headless import agy_reads
+            # Background publication settles first: a publication is a version change, not the read's.
+            await until(lambda: not agy_reads.marked(rig.host.store.db, 1) and not rig.host.antigravity.card_tasks)
 
             before = rig.host.store.agy_version()
             monkeypatch.setattr(Transcript, 'observe', lambda *a, **k: pytest.fail('events observed native files'))
