@@ -182,6 +182,12 @@ class Rooms:
                 self._host_error = crop(error, 120)
         return self._host
 
+    # @beacon[
+    #   id=oc-engage@Rooms.reading,
+    #   slice_labels=opc-engage,opc-addressing,
+    #   kind=ast,
+    #   comment=Reads one session's context room for oc.sh engage: splits cc- (Claude host context_report) vs else oc_recent_messages (OpenCode); currently has no agy- (Antigravity/Neon) branch.,
+    # ]
     def reading(self, session: dict) -> tuple[dict | None, str]:
         """(reading or None, why it is unknown)."""
         sid = session["id"]
@@ -217,6 +223,12 @@ def room_of(reading: dict | None, why: str = "") -> dict:
 
 # ----------------------------------------------------------------------------- the sessions
 
+# @beacon[
+#   id=oc-engage@live_status,
+#   slice_labels=opc-engage,opc-addressing,
+#   kind=ast,
+#   comment=Maps one session in the 2-backend NOW window to (mid-turn | background | idle | gone | unknown, why). Case 3 fault: hardcodes claude = sid.startswith('cc-') else 'opencode', so any live Antigravity/Neon (agy-) Conductor absent from window reads 'gone · no longer on the OpenCode server'.,
+# ]
 def live_status(window, session: dict | None, sid: str) -> tuple[str, str]:
     """(mid-turn | background | idle | gone | unknown, why) for one session the window may or may not hold."""
     import oc_claude_view
@@ -260,6 +272,12 @@ def is_conductor(session: dict, numbers: dict) -> bool:
     return is_conductor_session(session, numbers)
 
 
+# @beacon[
+#   id=oc-engage@conductor_card,
+#   slice_labels=opc-engage,opc-addressing,
+#   kind=ast,
+#   comment=Builds the Conductor section of an engage card: gets LIVE/NOT_LIVE/SEALED/UNKNOWN from Meta's 3-backend rules.acting_conductor(view), then overwrites liveness by calling 2-backend live_status(window, session, sid) (causing live agy- Conductors to report gone and open resume).,
+# ]
 def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms, view_error: str | None = None) -> dict:
     """The card's Conductor. Who it is: Meta's one answer (``rules.acting_conductor`` over the program's view: the
     newest bound registry row, if its session is live, never an older row; UNKNOWN while its backend cannot be read);
@@ -485,9 +503,9 @@ def moves_of(card: dict) -> list[dict]:
 
 # @beacon[
 #   id=oc-engage@build_card,
-#   slice_labels=opc-engage,
+#   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=One program's engagement card from its Workflowy look, Meta's view of the program and the shared NOW inventory: the Conductor as Meta answers it (conductor_card: the newest bound registry row, if its session is live, never an older row; with nobody home that row reads gone, even while it says running; UNKNOWN while its backend cannot be read), its workers (Meta's members of the program, program(p).members, each read from the NOW inventory; unknown when Meta could not answer) with askable-now and room, the card, the newest five questions, company-facing, the state line and the nine moves, each open with its exact launcher command or closed with what would open it. Reads only; nothing sent or written.,
+#   comment=One program's engagement card from its Workflowy look, Meta's view and the 2-backend NOW inventory: builds `every` only from window.claude + window.sessions (omitting Antigravity/Neon Conductors and workers), passes them to conductor_card and workers_of, and derives state and moves.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
                questions=None, view=None, view_error: str | None = None) -> dict:

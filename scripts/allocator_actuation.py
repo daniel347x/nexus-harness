@@ -180,9 +180,9 @@ def _steer_receipt(result, record) -> dict:
 
 # @beacon[
 #   id=allocator-actuation@send_steer,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-addressing,
 #   kind=ast,
-#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends.,
+#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends. Note: _steer_receipt currently classifies backend only for cc- and ses_, returning None for agy-.,
 # ]
 def send_steer(program, decision, *, test=False, record=True) -> dict:
     """Send once as Seat allocator with --allocator, never with a borrowed session identity.

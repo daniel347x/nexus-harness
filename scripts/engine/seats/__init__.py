@@ -34,7 +34,7 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 
 # @beacon[
 #   id=engine-seats@Seats,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
 #   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices; housekeeping prunes ended work. Watch dispositions use the existing holder refusal and the classed ingress (oc_steer's program relay, the classifying Manager alert).,
 # ]

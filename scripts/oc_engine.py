@@ -1803,7 +1803,7 @@ def _seat_busy(session: str) -> bool:
 
 # @beacon[
 #   id=oc-engine@daily,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
 #   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): the daily pass Dan asked for ([ap:ZHTJD0]) on top of the minute check. Writes a run folder beside the engine's store (daily/DP-‹UTC stamp›: run.json, brief.md) and starts ONE fresh frontier-model Claude seat (Opus 5.5 xhigh) through the Desk's launcher, memory.seats.start_seat, kind engine-daily (its system prompt is the doctrine agents/memory/engine-daily.md: documentation only, never a script; tell the inbox with oc.sh steer --manager when something is really wrong; write report.md), then returns. Its first message (daily_brief) says where to look and what to check: the system up and documented, the docs against the scripts, the scripts against their files, the files against the databases, the listed sentinels, the health of the six with no systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the Windows tasks, the NEXUS daemon) through their own status commands, landed-vs-live drift (installed unit templates, root-installed pinned copies oc-tripwire and oc-memory-cap, startup-pinned resident daemon commit lag verified by component path diff, and expired dated policy exceptions), the runs, Git, the archives and the sizes, with the minute check's word at its last look. Starts nothing while the previous pass's seat is busy, another start holds the lock, or the tripwire's halt stands; a seat that cannot start is its record's failure and exit 3 (the minute check then tells the primary). --dry-run prints the brief, starting and writing nothing.,
 # ]

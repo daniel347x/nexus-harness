@@ -54,7 +54,7 @@ def numbers(value):
 #   id=opc-memory@build_parser,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Declares current-memory reads, explicit compact conversion or backup-copy proof, and the explicit one-off prune-misfiled-l2 cleanup; search keeps its event-since lower bound with no upper or as-of mode.,
+#   comment=Declares current-memory reads (search defaults to 4 hits/level in text and config top in --json), explicit compact conversion or backup-copy proof, and the explicit one-off prune-misfiled-l2 cleanup; search keeps its event-since lower bound with no upper or as-of mode.,
 # ]
 def build_parser():
     """Declare memory commands; compact is explicit and never an ingest action."""
@@ -80,7 +80,7 @@ def build_parser():
              "undated notes remain included")
     p.add_argument("--history", action="store_true",
         help="include old words without recency discount, not earlier memory versions")
-    p.add_argument("--top", type=int)
+    p.add_argument("--top", type=int, help="hits per level (default 4 in text, config default in --json)")
     p.add_argument("--no-vectors", action="store_true")
     live = p.add_mutually_exclusive_group()
     live.add_argument("--live", action="store_true", default=None)
@@ -102,7 +102,7 @@ def build_parser():
     p.add_argument("--source")
     p.add_argument("--session")
     p.add_argument("--json", action="store_true")
-    p = sub.add_parser("status")
+    p = sub.add_parser("status", help="show memory index health, level counts, last run and timers")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("ingest")
     p.add_argument("--levels", type=numbers)
@@ -366,6 +366,194 @@ def status_data(db, cfg):
             "embed_space": space.name, "embed_dimensions": space.dimensions}
 
 
+DEFAULT_SEARCH_TOP = 4
+SHOW_CONTEXT_CAP = 300
+
+
+def _fmt_ts(ts_ms, *, with_tz: bool = True) -> str | None:
+    if ts_ms is None:
+        return None
+    try:
+        fmt = "%Y-%m-%d %H:%M %Z" if with_tz else "%Y-%m-%d %H:%M"
+        return datetime.fromtimestamp(int(ts_ms) / 1000, search.NY).strftime(fmt)
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _summarize_last_run(data: dict) -> str:
+    run = None
+    last_runs = data.get("last_runs") or []
+    if last_runs:
+        run = last_runs[-1]
+    else:
+        raw_last = (data.get("watermarks") or {}).get("last_ingest")
+        if isinstance(raw_last, str):
+            try:
+                parsed = json.loads(raw_last)
+                if isinstance(parsed, dict):
+                    run = parsed
+            except ValueError:
+                pass
+    if not isinstance(run, dict):
+        return "last run: none"
+    parts = [_fmt_ts(run.get("at")) or "time unknown", str(run.get("command") or "ingest")]
+    if run.get("skipped"):
+        parts.append("skipped")
+    elif run.get("error"):
+        parts.append(f"failed ({str(run['error'])[:80]})")
+    elif run.get("exit_code") not in (None, 0):
+        parts.append(f"exit {run['exit_code']}")
+    else:
+        parts.append("ok")
+    if isinstance(run.get("seconds"), (int, float)):
+        parts.append(f"{run['seconds']:.1f}s")
+    levels = run.get("levels")
+    if isinstance(levels, dict):
+        deltas = []
+        for lvl in sorted(levels, key=lambda k: int(k) if str(k).isdigit() else 99):
+            info = levels[lvl]
+            if not isinstance(info, dict):
+                continue
+            if str(lvl) == "1":
+                added = info.get("changed") if "changed" in info else info.get("kept", 0)
+                added = (added or 0) + (info.get("live_changed") or 0)
+                deleted = info.get("deleted") or 0
+            elif str(lvl) == "3":
+                hist = info.get("history") if isinstance(info.get("history"), dict) else {}
+                added = ((info.get("documents") or 0) + (info.get("stream_documents") or 0)
+                         + (hist.get("changed") or 0))
+                deleted = ((info.get("deleted") or 0) + (info.get("stream_deleted") or 0)
+                           + (hist.get("deleted") or 0))
+            else:
+                added = info.get("documents") or 0
+                deleted = info.get("deleted") or 0
+            if added or deleted:
+                delta = f"L{lvl}:"
+                if added:
+                    delta += f"+{added}"
+                if deleted:
+                    delta += (f"/-{deleted}" if added else f"-{deleted}")
+                deltas.append(delta)
+        if deltas:
+            parts.append(" ".join(deltas))
+        elif not run.get("skipped") and levels:
+            parts.append("no doc changes")
+    elif isinstance(levels, list) and levels:
+        parts.append("levels " + ",".join(f"L{n}" for n in levels))
+    app_notes = run.get("app_notes")
+    if isinstance(app_notes, dict) and app_notes.get("changed"):
+        parts.append(f"notes:+{app_notes['changed']}")
+    embed = run.get("embed")
+    if isinstance(embed, dict):
+        chunks = embed.get("chunks") or 0
+        failed = embed.get("failed_requests") or 0
+        if chunks or failed:
+            parts.append(f"embed {chunks} chunks" + (f" ({failed} failed)" if failed else ""))
+    elif run.get("command") == "embed" and isinstance(run.get("counts"), dict):
+        chunks = run["counts"].get("chunks") or 0
+        parts.append(f"embed {chunks} chunks")
+    prune = run.get("prune")
+    if isinstance(prune, dict) and prune.get("documents"):
+        parts.append(f"pruned {prune['documents']}")
+    dollars = run.get("dollars")
+    if isinstance(dollars, (int, float)) and dollars > 0:
+        parts.append(f"${dollars:.3f}")
+    return "last run: " + " · ".join(parts)
+
+
+def _summarize_watermarks(watermarks: dict) -> str:
+    if not watermarks:
+        return "watermarks: none"
+    parts = []
+    l1 = _fmt_ts(watermarks.get("l1_archived_at"), with_tz=False)
+    l3_hist = _fmt_ts(watermarks.get("l3_history_archived_at"), with_tz=False)
+    if l1 and l3_hist == l1:
+        parts.append(f"L1/hist {l1}")
+    else:
+        if l1:
+            parts.append(f"L1 {l1}")
+        if l3_hist:
+            parts.append(f"hist {l3_hist}")
+    l2 = _fmt_ts(watermarks.get("l2_scan_at"), with_tz=False)
+    if l2:
+        parts.append(f"L2 {l2}")
+    commit = watermarks.get("l3_commit") or watermarks.get("l45_commit")
+    if commit:
+        parts.append(f"nexus {str(commit)[:8]}")
+    schema = watermarks.get("schema_version")
+    enc = watermarks.get("vector_encoding")
+    if schema or enc:
+        label = f"schema v{schema}" if schema else "schema"
+        if enc:
+            label += f" ({enc})"
+        parts.append(label)
+    if not parts:
+        return f"watermarks: {len(watermarks)} keys"
+    return "watermarks: " + " · ".join(parts)
+
+
+def _summarize_retention(retention_days: dict | None) -> str:
+    if not isinstance(retention_days, dict) or not retention_days:
+        return "retention: none"
+    windowed = []
+    unwindowed = []
+    for lvl in sorted(retention_days, key=lambda k: int(k) if str(k).isdigit() else 99):
+        days = retention_days[lvl]
+        if days is None:
+            unwindowed.append(f"L{lvl}")
+        else:
+            windowed.append(f"L{lvl} {days}d")
+    if not windowed:
+        return "retention: none"
+    tail = f" (none: {', '.join(unwindowed)})" if unwindowed else ""
+    return "retention: " + " · ".join(windowed) + tail
+
+
+def _summarize_timers(timers) -> str:
+    if isinstance(timers, dict) and isinstance(timers.get("units"), dict):
+        units = timers["units"]
+        timer_parts = []
+        issues = []
+        for name, row in units.items():
+            if not isinstance(row, dict):
+                continue
+            if name.endswith(".timer"):
+                timer_parts.append(f"{name} {row.get('active', '?')} ({row.get('enabled', '?')})")
+            if not row.get("installed"):
+                issues.append(f"{name} not installed")
+            elif not row.get("matches", True):
+                issues.append(f"{name} mismatch")
+            if row.get("need_daemon_reload") == "yes":
+                issues.append(f"{name} needs reload")
+        summary = " · ".join(timer_parts) if timer_parts else json.dumps(timers, ensure_ascii=False)
+        if issues:
+            summary += " · WARN: " + ", ".join(issues)
+        return "timers: " + summary
+    if isinstance(timers, dict) and "state" in timers:
+        return f"timers: {timers['state']}"
+    if isinstance(timers, dict) and "text" in timers:
+        return f"timers: {timers['text']}"
+    return "timers: " + json.dumps(timers, ensure_ascii=False)
+
+
+def _clip_preview(text: str, limit: int = SHOW_CONTEXT_CAP) -> str:
+    if len(text) <= limit:
+        return text
+    collapsed = " ".join(text[:limit + 80].split())
+    if len(collapsed) > limit:
+        collapsed = collapsed[:limit].rstrip()
+    remaining = len(text) - len(collapsed)
+    if remaining <= 0:
+        return text
+    return f"{collapsed}… (+{remaining} chars)"
+
+
+# @beacon[
+#   id=opc-memory@cmd_status,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Prints L1-L6 level counts plus concise last-run, watermark, retention, timer and embed summaries; --json keeps the full status_data contract.,
+# ]
 def cmd_status(args, cfg):
     data = status_data(args.store, cfg)
     if args.json:
@@ -376,10 +564,11 @@ def cmd_status(args, cfg):
                 "%Y-%m-%d %H:%M %Z") if row["newest_event_ts"] is not None else "not filled")
             print(f"L{level} · {labels.LEVELS[int(level)]} · {row['documents']} documents · "
                   f"{row['chunks']} chunks · {row['vectors']} vectors · newest {newest}")
-        print("watermarks: " + json.dumps(data["watermarks"], ensure_ascii=False))
-        print("last runs: " + json.dumps(data["last_runs"], ensure_ascii=False))
+        print(_summarize_last_run(data))
+        print(_summarize_watermarks(data["watermarks"]))
+        print(_summarize_retention(data.get("retention_days")))
         print("pending intent: " + json.dumps(data["pending_intent"], ensure_ascii=False))
-        print("timers: " + json.dumps(data["timers"], ensure_ascii=False))
+        print(_summarize_timers(data["timers"]))
         print(f"embed mode: {data['embed_mode']} · {data['embed_space']} · "
               f"{data['embed_dimensions']} dimensions")
     return 0
@@ -389,7 +578,7 @@ def cmd_status(args, cfg):
 #   id=opc-memory@mem_show,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Shows current indexed chunks and edges plus named Reply sources from History without a date window; authors and unknown dates stay explicit.,
+#   comment=Shows current indexed chunks and edges plus named Reply sources from History without a date window; text output caps preceding/context text at 300 chars and compacts edge lines while keeping source refs and full --json schema; authors and unknown dates stay explicit.,
 # ]
 def cmd_show(args, cfg):
     hit = args.store.chunk_by_ref(args.ref)
@@ -408,7 +597,7 @@ def cmd_show(args, cfg):
     linked = [dict(e) for e in args.store.execute(
         "SELECT * FROM edges WHERE src IN (?,?) OR dst IN (?,?)",
         (hit["ref"], hit["doc_key"], hit["ref"], hit["doc_key"]))]
-    answering, sources = None, []
+    answering, sources, source_hows = None, [], []
     if hit["level"] == 1:
         from memory.manager_turns import history_turns
         by_session = {}
@@ -426,6 +615,7 @@ def cmd_show(args, cfg):
                 "source assistant, not Dan" if original.get("role") == "assistant" else "source author unknown")
             sources.append({"ref": target, "text": text[:6000], "author": author,
                             "relation": edges.relation_label(edge["rel"], edge["how"])})
+            source_hows.append(edge["how"])
         answering = "\n\n".join(s["text"] for s in sources if s["text"]) or None
     data = {"hit": labels.hit_json(hit), "chunks": chunks, "answering": answering,
             "answering_author": sources[0]["author"] if sources else None,
@@ -435,12 +625,24 @@ def cmd_show(args, cfg):
     else:
         print(labels.hit_header(hit))
         for chunk in chunks:
-            print(f"¶{chunk['seq']}" + (" (context)" if chunk["class"] == "context" else "") + " · " + chunk["text"])
-        for source in sources:
-            print(f"{source['relation']} · author {source['author']} · ref {source['ref']}:\n{source['text']}")
+            text = _clip_preview(chunk["text"]) if chunk["class"] == "context" else chunk["text"]
+            print(f"¶{chunk['seq']}" + (" (context)" if chunk["class"] == "context" else "") + " · " + text)
+        shown_reply_targets = set()
+        for source, how in zip(sources, source_hows):
+            shown_reply_targets.add(source["ref"])
+            preview = _clip_preview(source["text"])
+            print(f"{source['relation']} ({how}) · author {source['author']} · ref {source['ref']}:\n{preview}")
+        self_refs = {hit["ref"], hit["doc_key"]}
         for edge in linked:
-            print(f"{edge['src']} -- {edges.relation_label(edge['rel'], edge['how'])} "
-                  f"({edge['how']}) → {edge['dst']}")
+            if edge["rel"] == "replies_to" and edge["src"] == hit["doc_key"] and edge["dst"] in shown_reply_targets:
+                continue
+            rel_label = edges.relation_label(edge["rel"], edge["how"])
+            if edge["src"] in self_refs:
+                print(f"→ {rel_label} ({edge['how']}) {edge['dst']}")
+            elif edge["dst"] in self_refs:
+                print(f"← {rel_label} ({edge['how']}) {edge['src']}")
+            else:
+                print(f"{edge['src']} -- {rel_label} ({edge['how']}) → {edge['dst']}")
         print("ref " + hit["ref"])
     return 0
 
@@ -620,6 +822,8 @@ def main(argv=None):
     try:
         if args.command == "search":
             fields = {name: getattr(args, name) for name in search.Query.__dataclass_fields__ if hasattr(args, name)}
+            if fields.get("top") is None and not args.json:
+                fields["top"] = DEFAULT_SEARCH_TOP
             answer = search.search(db, search.Query(**fields), cfg)
             print(search.render_json(answer) if args.json else search.render_text(answer))
             return 0

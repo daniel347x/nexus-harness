@@ -94,9 +94,9 @@ def claude_login(sid, records_lookup) -> str | None:
 
 # @beacon[
 #   id=oc-running-accounts@session_pool,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=One session's pool and follows_active from evidence only: Claude logins from the host record, ChatGPT from the live active account (follows_active even when the label is unknown), plan families from model provider plus registry label; anything unmapped stays null.,
+#   comment=One session's pool and follows_active from evidence only: Claude logins from the host record, ChatGPT from the live active account, OpenCode plan families from model provider plus registry label; no Antigravity/Neon (agy-) pool mapping today (returns None).,
 # ]
 def session_pool(session, records_lookup, chatgpt_active=None, plan_labels=None) -> tuple[str | None, bool]:
     """(pool, follows_active) for one session; unknown pools are (None, …), never a guess."""
@@ -214,9 +214,9 @@ def error_envelope(message: str, now_ms=None) -> dict:
 
 # @beacon[
 #   id=oc-running-accounts@build_running_json,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=One running observation projected as the allocator's envelope: every active session with pool and follows_active, usage-ledger fields where the database has them, the accounts block of sessions in flight by seat role, and Manager conversations included and counted; null stays unknown, no model call.,
+#   comment=Projects collect_running into the view --running --json envelope with pool, usage-ledger fields, and accounts block; hardcodes backend as 'claude' if cc- else 'opencode' (L263), mislabeling any agy- session as opencode.,
 # ]
 def build_running_json(inventory, active, notes=(), pools=None, context=None, db=None, records_lookup=None,
                        now_ms=None) -> dict:

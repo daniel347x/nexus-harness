@@ -312,7 +312,7 @@ def _delta_parts(run: dict, title: str, target: str, prompt: str) -> dict:
 
 # @beacon[
 #   id=oc-view-answer@prepare_answer,
-#   slice_labels=opc-boom,
+#   slice_labels=opc-boom,opc-addressing,
 #   kind=ast,
 #   comment=Prepare the answering brief clauses and material with the question last. Dan receives answer.md, not chat; unchecked.md marks important unchecked work and is shown verbatim. Preserve the writer's rules asking and read-only scope, and the delta's merge-never-append brief. Each fallback has its own output directory.,
 # ]

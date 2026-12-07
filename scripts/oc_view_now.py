@@ -226,7 +226,7 @@ def display_status(window: Window) -> dict:
 
 # @beacon[
 #   id=oc-view-now@program_sessions,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-addressing,
 #   kind=ast,
 #   comment=Every session of these programs, any age (spec VXED27 §5 M3): which sessions are a program's is Meta's answer (oc_meta.members: program(p).members, its index as a display reader reads it, else its fresh read, on a worker thread), each read from OpenCode's database by id (one read per hundred) or from the given Claude sessions; a program Meta could not answer, or an unreadable database read, qualifies the window (or a caller's failed list) rather than pretending its older sessions do not exist.,
 # ]
@@ -262,7 +262,7 @@ def program_sessions(handles, claude=(), *, window=None, failed=None) -> list[di
 
 # @beacon[
 #   id=oc-view-now@window_inventory,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
 #   comment=The shared NOW inventory: read-only OpenCode window with API fallback and all-age named programs plus the Claude sessions asked for, never every record (v1's window back to the cut with its kept and archived-inside records, the named programs at any age, the durability failures; Window.claude_for widens it on demand) and their live status; one shared loaded-location shell read; idle shell owners join as bg-wait. Retain per-backend coverage and unreadable busy rows so text and JSON never infer idle from an unavailable source.,
 # ]

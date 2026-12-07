@@ -146,6 +146,12 @@ def ap_core(handle) -> str | None:
     return m.group(1).upper() if m else None
 
 
+# @beacon[
+#   id=engine-seats@reply_target,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Extracts (target, sid) from an inbox item's reply address (role:, program:, socket:, or legacy 'oc.sh steer [ap:P] --sid S' strings). Strips the 'socket:' prefix before relay, losing the socket discriminator so bare [ap:S] fails as a program root in oc_steer.,
+# ]
 def reply_target(item: dict) -> tuple[str | None, str | None]:
     """(where the answer to this item goes, an exact worker session) from its reply address, else its program.
     An address is ``role:allocator``, ``program:[ap:P]``, ``socket:[ap:S]``; an item admitted before the engine
@@ -639,6 +645,12 @@ def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: floa
     return {"format": "desk-batch/1", "batch": batch_id, "source": "engine", "made_at": _iso(now), "items": items}
 
 
+# @beacon[
+#   id=engine-seats@as_offered,
+#   slice_labels=opc-engine,opc-desk-delivery,opc-addressing,
+#   kind=ast,
+#   comment=Shapes one inbox item for offer_to_desk; leaves the stored item as role:allocator and puts 'oc.sh steer "[ap:<page>]"' only in the offered Desk copy because oc_desk.steer_argv refuses role: targets (oc_steer.standing_role still redirects any tenure's page to the current holder, so this is an adapter workaround rather than a stale-holder failure).,
+# ]
 def _as_offered(seats, item: dict) -> dict | None:
     """The item as the Desk's offer carries it, or None when it is not the Desk's. An item with an address (a program or
     a reply address) that no standing role answers (``_role_of``) goes as stored. The allocator's own notice, whose
@@ -1649,6 +1661,12 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
             + (" (held by the primary)" if hold_all else ""))
 
 
+# @beacon[
+#   id=engine-seats@relay_one,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Relays one Manager batch reply line once: standing role: addresses go through seats.deliver (Door), while program/worker targets call oc_inbox_agent.relay_send forwarding any stored --sid.,
+# ]
 def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     """One answer line to its target, once: a standing role's address through seats.deliver (the Door), anything
     else (a program, a worker's socket) through oc_steer's relay, under the store's once-only key. A standing holder
