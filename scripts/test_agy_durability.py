@@ -5,7 +5,7 @@ from pathlib import Path
 import uuid
 
 from claude_headless import syncer
-from test_agy_runtime import Harness, until
+from test_agy_runtime import Harness, settled_state, until
 
 
 def test_real_group_syncer_covers_setup_input_and_hook_responses(tmp_path):
@@ -52,7 +52,7 @@ def test_real_group_syncer_covers_setup_input_and_hook_responses(tmp_path):
             await until(lambda: rig.host.store.agy_get('receipt', native.sid, mid).get('completed'))
             await native.durable()
             assert native.record.get('terminal_error') is None
-            assert rig.host.antigravity.state(native.record['execution_id'])['phase'] == 'done'
+            assert settled_state(rig.host.antigravity, native.record['execution_id'])['phase'] == 'done'
             controls = rig.host.store.agy_records('control', native.sid)
             assert all(row.get('status') == 'responded' for row in controls
                        if row.get('method') in ('initialize', 'session/new', 'session/set_config_option', 'session/prompt'))

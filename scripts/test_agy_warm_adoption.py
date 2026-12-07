@@ -17,7 +17,7 @@ from claude_headless import channels
 from claude_headless.antigravity import Native
 from claude_headless.host import Host, witness
 from claude_headless.client import Client
-from test_agy_runtime import Harness, PEER, until
+from test_agy_runtime import Harness, PEER, settled_state, until
 from test_agy_delivery import post
 from test_agy_context import model_row, source_at
 
@@ -138,7 +138,7 @@ def test_redirected_stdio_keeps_the_same_live_acp_owner(tmp_path, monkeypatch, s
             committed = copy.deepcopy(first.record['acp_offsets'])
             await rig.depart()
             await rig.replace()
-            state = rig.host.antigravity.state(first.record['execution_id'])
+            state = settled_state(rig.host.antigravity, first.record['execution_id'])
             assert state['owner'] == 'owned', state['reasons']
             second = rig.host.antigravity.sessions[first.sid]
             assert {key: second.record[key] for key in identity} == identity
@@ -152,7 +152,7 @@ def test_redirected_stdio_keeps_the_same_live_acp_owner(tmp_path, monkeypatch, s
             assert len(controls(rig.host.store, first.sid, 'session/set_config_option')) == 2
             (tmp_path / 'continue').write_text('Continue the original fixture.')
             await until(lambda: rig.host.store.agy_get('receipt', first.sid, mid).get('completed'))
-            assert rig.host.antigravity.state(first.record['execution_id'])['phase'] == 'done'
+            assert settled_state(rig.host.antigravity, first.record['execution_id'])['phase'] == 'done'
         finally:
             # Also collect the peer when the fail-first baseline cannot adopt it.
             (tmp_path / 'continue').touch()
@@ -191,7 +191,7 @@ def test_redirected_channel_mismatch_installs_no_writer(tmp_path, fault):
             before = (run / 'stdin.bin').read_bytes()
             await rig.depart()
             await rig.replace()
-            state = rig.host.antigravity.state(first.record['execution_id'])
+            state = settled_state(rig.host.antigravity, first.record['execution_id'])
             assert state['owner'] == 'unknown' and state['phase'] == 'unknown'
             assert first.sid not in rig.host.antigravity.sessions
             assert rig.host.antigravity.warm['uncertain'] == [first.record['execution_id']]
@@ -335,10 +335,10 @@ def test_delivery_and_callback_provenance_survive_attachment(tmp_path, status):
                     if status == 'delivered':
                         prefix.append(model_row(4))
                     source_at(tmp_path, first.record, prefix)
-                    rig.host.antigravity.state(first.record['execution_id'])
+                    settled_state(rig.host.antigravity, first.record['execution_id'])
             # Compare equivalent observations of the same native prefix on each
             # side, not a pre-observation record against its later reconciliation.
-            rig.host.antigravity.state(first.record['execution_id'])
+            settled_state(rig.host.antigravity, first.record['execution_id'])
             results = copy.deepcopy(first.delivery.results())
             batches = copy.deepcopy(rig.host.store.agy_records('batch', first.sid))
             sources = [(row['artifact_path'], Path(row['artifact_path']).read_bytes()) for row in results]
@@ -395,7 +395,7 @@ def test_uncertain_attachment_never_installs_another_writer(tmp_path, fault):
             store.db.close()
             await rig.replace()
             assert first.sid not in rig.host.antigravity.sessions
-            state = rig.host.antigravity.state(record['execution_id'])
+            state = settled_state(rig.host.antigravity, record['execution_id'])
             assert state['owner'] == 'unknown' and state['phase'] == 'unknown'
             assert rig.host.antigravity.warm['uncertain'] == [record['execution_id']]
             health = await rig.client.acall('health')
@@ -436,7 +436,7 @@ def test_unwritten_input_is_qualified_and_never_requeued(tmp_path, possible):
             stored = rig.host.store.agy_get('receipt', first.sid, mid)
             assert stored['status'] == ('uncertain' if possible else 'not written')
             assert not stored['written'] and not stored['consumed'] and not stored['completed']
-            assert rig.host.antigravity.state(first.record['execution_id'])['phase'] == 'unknown'
+            assert settled_state(rig.host.antigravity, first.record['execution_id'])['phase'] == 'unknown'
             assert second.writes.empty() and not second.prompt_tasks
             assert Path(first.record['run_dir'], 'stdin.bin').read_bytes() == before
         finally:
@@ -507,7 +507,7 @@ def test_channel_projection_failure_keeps_the_committed_offset(tmp_path, monkeyp
             stored = rig.host.store.agy_get('execution', first.sid)
             assert stored['acp_offsets'] == committed and first.process.paused
             assert not rig.host.store.agy_get('call', first.sid, 'failed projection')
-            assert rig.host.antigravity.state(first.record['execution_id'])['phase'] == 'unknown'
+            assert settled_state(rig.host.antigravity, first.record['execution_id'])['phase'] == 'unknown'
             monkeypatch.setattr(rig.host.store, 'agy_put', original)
         finally:
             await rig.finish()

@@ -13,6 +13,7 @@ import uuid
 
 import pytest
 
+from claude_headless import agy_reads
 from claude_headless.antigravity import Runtime
 from claude_headless.errors import error_code, failure_envelope
 from claude_headless.host import Host
@@ -128,9 +129,8 @@ def test_unfiltered_list_is_refused(feed, monkeypatch):
     with feed.store.batch():
         for _ in range(300):
             put(feed, execution())
-    monkeypatch.setattr(feed, 'state', lambda *args, **kwargs: pytest.fail('an unfiltered list ran state'))
-    monkeypatch.setattr(feed.store, 'agy_records', lambda *args, **kwargs: pytest.fail('an unfiltered list read records'))
-    monkeypatch.setattr(feed.store, 'agy_select', lambda *args, **kwargs: pytest.fail('an unfiltered list selected'))
+    for name in ('stored_state', 'records', 'get', 'socket_members', 'selected'):
+        monkeypatch.setattr(agy_reads, name, lambda *args, **kwargs: pytest.fail('an unfiltered list read'))
 
     async def refused(params):
         started = time.perf_counter()
@@ -153,7 +153,7 @@ def test_unfiltered_list_is_refused(feed, monkeypatch):
 
 def test_filtered_list_reads_only_its_rows(feed, monkeypatch):
     """N7: execution_ids by key and socket by the agy_versions_by_socket index with Catalog normalization; each row is
-    still today's state until R2, at most 200 of them; no whole-kind walk of execution records."""
+    the stored state (R2), at most 200 of them; no whole-kind walk of execution records."""
     sock = [execution(socket='[ap:SOCK]') for _ in range(3)] + [execution(socket='Label [ap:SOCK] text')]
     other = [execution(socket='[ap:ELSE]') for _ in range(5)]
     big = [execution(socket='[ap:BIG]') for _ in range(201)]
@@ -161,10 +161,11 @@ def test_filtered_list_reads_only_its_rows(feed, monkeypatch):
         for record in sock + other + big:
             put(feed, record)
     walks, states = [], []
-    records, state = feed.store.agy_records, feed.state
-    monkeypatch.setattr(feed.store, 'agy_records',
-                        lambda kind, host_uuid=None: walks.append((kind, host_uuid)) or records(kind, host_uuid))
-    monkeypatch.setattr(feed, 'state', lambda execution_id: states.append(execution_id) or state(execution_id))
+    records, state = agy_reads.records, agy_reads.stored_state
+    monkeypatch.setattr(agy_reads, 'records',
+                        lambda conn, kind, host_uuid=None: walks.append((kind, host_uuid)) or records(conn, kind, host_uuid))
+    monkeypatch.setattr(agy_reads, 'stored_state',
+                        lambda conn, execution_id: states.append(execution_id) or state(conn, execution_id))
 
     def listed(**params):
         return asyncio.run(feed.dispatch('list', **params))
@@ -175,7 +176,7 @@ def test_filtered_list_reads_only_its_rows(feed, monkeypatch):
     rows = listed(execution_ids=wanted)
     expected = sorted([other[1], sock[0]], key=lambda record: record['host_uuid'])
     assert [row['execution_id'] for row in rows] == [record['execution_id'] for record in expected]
-    assert all({'work', 'context', 'delivery', 'usage'} <= set(row) for row in rows)  # today's state, until R2
+    assert all({'work', 'context', 'delivery', 'usage', 'version', 'card_version'} <= set(row) for row in rows)
     assert set(states) <= set(wanted) and len(states) == 3  # keyed: the two rows and the one missing id
 
     states.clear()
@@ -190,7 +191,7 @@ def test_filtered_list_reads_only_its_rows(feed, monkeypatch):
     assert listed(execution_ids=[]) == [] and listed(socket='[ap:NONE]') == []
     assert states == [sock[0]['execution_id']]
 
-    # At most 200 rows until R2: more ids, or a socket holding more, is refused before any state runs.
+    # At most 200 rows (paging is R4's): more ids, or a socket holding more, is refused before any state runs.
     states.clear()
     for params in ({'execution_ids': [record['execution_id'] for record in big]}, {'socket': '[ap:BIG]'}):
         with pytest.raises(ValueError) as caught:

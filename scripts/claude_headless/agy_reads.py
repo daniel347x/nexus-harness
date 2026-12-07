@@ -1,0 +1,379 @@
+"""Stored Neon reads: part 1 of the destination build, the host read path ([ap:NQ6Z23] §5.5, §5.7; N1–N3).
+
+One card function (``card_body``, the only writer of ``agy_cards.body``, run by the card publisher off the loop), the
+stored ``state`` (``stored_state``), the one answer for every stored operation (``answer``), and every Neon read SQL
+statement (N3): ``Store``'s Neon read methods are one-line delegates to these. Nothing here writes, observes a
+transcript, reconciles or computes a card or a delivery report for a read (N1). The caller's connection gives the one
+read transaction: on the core nothing commits between these statements; a read-only connection wraps its call.
+"""
+import copy
+import json
+
+from .catalog.rules import socket_core
+from .errors import LIMIT_TOO_LARGE, UNFILTERED_LIST, coded
+
+LIST_LIMIT = 200  # rows one filtered `list` answers (§5.3); more is refused, never cropped
+ID_LIST_CAP = 200  # ids a stored delivery report keeps per list, its full length under <name>_count (§5.5)
+CARD_PENDING, CARD_STALE = 'card_pending', 'card_stale'
+NO_BOUNDARY = {'ok': False, 'reason': 'no boundary yet'}
+OPERATIONS = ('state', 'list', 'changes', 'select', 'context')
+_RECORD_KEYS = ('execution_id', 'host_uuid', 'native_session_id', 'generation', 'role', 'agent', 'model', 'effort',
+                'program', 'socket', 'parent', 'last_input_uuid', 'last_input_at', 'owner', 'durability',
+                'state', 'own_turn', 'fully_idle', 'wake_pending')
+_NO_REPORT = {'results': [], 'complete': None, 'required_incomplete': False, 'observation_pending': False,
+              'incomplete_result_ids': []}
+
+
+# ---------------------------------------------------------------------------------------------- the read SQL (N3)
+
+def record_text(conn, kind, host_uuid, key=''):
+    """One stored Neon record's JSON text, by its primary key; None when absent."""
+    row = conn.execute('SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
+                       (kind, host_uuid, str(key))).fetchone()
+    return row[0] if row else None
+
+
+def get(conn, kind, host_uuid, key=''):
+    text = record_text(conn, kind, host_uuid, key)
+    return json.loads(text) if text is not None else None
+
+
+def records(conn, kind, host_uuid=None):
+    """Complete matching records in rowid order, or an explicit decode error; never a cropped inventory. Without a
+    host_uuid this walks the whole kind: no Neon reply is built that way (N4)."""
+    sql, args = 'SELECT body FROM agy_records WHERE kind=?', (kind,)
+    if host_uuid is not None:
+        sql += ' AND host_uuid=?'
+        args += (host_uuid,)
+    return [json.loads(row[0]) for row in conn.execute(sql + ' ORDER BY rowid', args)]
+
+
+def head(conn):
+    """The Antigravity store's complete-through version."""
+    return int(conn.execute("SELECT value FROM agy_meta WHERE key='version'").fetchone()[0])
+
+
+def identity(conn):
+    return conn.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
+
+
+def versions_page(conn, since=0, limit=200):
+    """One indexed page of changed executions, by (version, host_uuid): ``(entries, more)``, each entry
+    ``{record, version, updated_at}``."""
+    if type(since) is not int or since < 0:
+        raise ValueError('since is a nonnegative Antigravity version')
+    if type(limit) is not int or limit < 1:
+        raise ValueError('limit is a positive integer')
+    rows = conn.execute(
+        "SELECT r.body, v.version, v.updated_at FROM agy_versions AS v INDEXED BY agy_versions_by_version "
+        "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
+        'WHERE v.version>? ORDER BY v.version,v.host_uuid LIMIT ?', (since, limit + 1)).fetchall()
+    entries = [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows[:limit]]
+    return entries, len(rows) > limit
+
+
+def selected(conn, by, value):
+    """Executions by indexed stored role or launch identity: program and parent verbatim, socket by Catalog
+    normalization, execution_id by key. Entries ``{record, version, updated_at}`` in host_uuid order."""
+    if by not in ('role', 'program', 'socket', 'parent', 'execution_id'):
+        raise ValueError('select is by role, program, socket, parent or execution_id')
+    if not isinstance(value, str):
+        raise ValueError('select value is text')
+    if by == 'role':
+        rows = conn.execute(
+            "SELECT r.body, v.version, v.updated_at FROM agy_records AS r INDEXED BY agy_records_by_role "
+            "JOIN agy_versions AS v ON v.host_uuid=r.host_uuid "
+            "WHERE r.kind='execution' AND r.record_key='' AND json_extract(r.body,'$.role')=? "
+            'ORDER BY r.host_uuid', (value,)).fetchall()
+        return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
+    if by == 'execution_id':
+        from .antigravity import host_id
+        column, key = 'host_uuid', host_id(value)
+    else:
+        column, key = by, socket_core(value) if by == 'socket' else value
+    index = '' if by == 'execution_id' else f' INDEXED BY agy_versions_by_{by}'
+    rows = conn.execute(
+        f"SELECT r.body, v.version, v.updated_at FROM agy_versions AS v{index} "
+        "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
+        f'WHERE v.{column}=? ORDER BY v.host_uuid', (key,)).fetchall()
+    return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
+
+
+def socket_members(conn, socket):
+    """The host_uuids on one socket, by the agy_versions_by_socket index and Catalog normalization."""
+    if not isinstance(socket, str):
+        raise ValueError('select value is text')
+    return [row[0] for row in conn.execute(
+        'SELECT host_uuid FROM agy_versions INDEXED BY agy_versions_by_socket WHERE socket=? ORDER BY host_uuid',
+        (socket_core(socket),))]
+
+
+def version_of(conn, host_uuid):
+    """``(version, updated_at)`` of one execution, or ``(None, None)``."""
+    row = conn.execute('SELECT version, updated_at FROM agy_versions WHERE host_uuid=?', (host_uuid,)).fetchone()
+    return (row[0], row[1]) if row else (None, None)
+
+
+def stored_card(conn, host_uuid):
+    """``(card_version, body)`` of one execution's stored card, or ``(None, None)``."""
+    row = conn.execute('SELECT version, body FROM agy_cards WHERE host_uuid=?', (host_uuid,)).fetchone()
+    return (row[0], json.loads(row[1])) if row else (None, None)
+
+
+def marked(conn, limit, skip=()):
+    """Executions whose card is marked for publication (``agy_backfill.card = 0``), newest write first."""
+    rows = conn.execute(
+        'SELECT b.host_uuid FROM agy_backfill AS b JOIN agy_versions AS v ON v.host_uuid=b.host_uuid '
+        'WHERE b.card=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
+        (limit + len(skip),)).fetchall()
+    return [row[0] for row in rows if row[0] not in skip][:limit]
+
+
+def card_owed(conn, host_uuid):
+    """Whether this execution's card is marked for publication."""
+    row = conn.execute('SELECT card FROM agy_backfill WHERE host_uuid=?', (host_uuid,)).fetchone()
+    return row is not None and row[0] == 0
+
+
+def newest_first(conn, host_uuids):
+    """The given executions ordered newest record write first (``agy_versions.updated_at``)."""
+    host_uuids = list(host_uuids)
+    if not host_uuids:
+        return []
+    marks = ','.join('?' * len(host_uuids))
+    return [row[0] for row in conn.execute(
+        f'SELECT host_uuid FROM agy_versions WHERE host_uuid IN ({marks}) '
+        'ORDER BY updated_at IS NULL, updated_at DESC, host_uuid', host_uuids)]
+
+
+def pending_counts(conn):
+    """``{cards_pending, order_pending}`` for ``health.antigravity.backfill``."""
+    row = conn.execute('SELECT COALESCE(SUM(card=0),0), COALESCE(SUM(ordered=0),0) FROM agy_backfill').fetchone()
+    return {'cards_pending': row[0], 'order_pending': row[1]}
+
+
+class StoredRecords:
+    """The Neon records of one connection, shaped as the store a card computation reads (``agy_get``,
+    ``agy_records``): the publisher's worker thread runs ``card_body`` over its own read-only connection with it."""
+
+    def __init__(self, conn):
+        self.db = conn
+
+    def agy_get(self, kind, host_uuid, key=''):
+        return get(self.db, kind, host_uuid, key)
+
+    def agy_records(self, kind, host_uuid=None):
+        return records(self.db, kind, host_uuid)
+
+
+# ------------------------------------------------------------------------------------------------ the card
+
+def _record_fields(record):
+    """The card's fields that come from the execution record alone (cheap, no report)."""
+    from oc_agy import socket_occupied
+    tasks = record.get('tasks') or {}
+    items = tasks.get('items')
+    return {**{key: record.get(key) for key in _RECORD_KEYS},
+            'id': record['execution_id'], 'backend': 'antigravity', 'created': record.get('first_launched_at'),
+            'labels': copy.deepcopy(record.get('labels') or {}), 'archived': False,
+            'occupied': socket_occupied(record),
+            'tasks': {'coverage': tasks.get('coverage', 'unknown'),
+                      'count': len(items) if isinstance(items, list) else None},
+            'pending_inputs': list(record.get('pending_inputs') or [])}
+
+
+def _bounded(report):
+    """A delivery report's scalar fields and id lists, each list capped at ID_LIST_CAP ids with its full length
+    under ``<name>_count``; no per-result rows and no nested proof (§5.5)."""
+    bounded = {}
+    for key, value in report.items():
+        if key == 'results':
+            continue
+        if isinstance(value, list):
+            bounded[key], bounded[key + '_count'] = copy.deepcopy(value[:ID_LIST_CAP]), len(value)
+        else:
+            bounded[key] = copy.deepcopy(value)
+    return bounded
+
+
+# @beacon[
+#   id=opc@agy_card,
+#   slice_labels=opc-neon-host,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The one card function and the only writer of agy_cards.body, run by the card publisher in a worker thread over its own read-only connection: record identity and writer occupancy, the work_status projection of a full stored delivery report (an unreconciled source reads observation_pending), that report bounded to scalars and id lists, and the stored context report; never run for a read.,
+# ]
+def card_body(store_like, record):
+    """One execution's card from its stored records (§5.5): today's card without ``version``, ``agy_version``,
+    ``updated_at`` and ``recency`` (a read adds those from ``agy_versions``), plus ``delivery_report`` and
+    ``context``. A pure function of the execution's stored records."""
+    from .agy_delivery import Delivery
+    from .antigravity import work_status
+    report = Delivery(store_like, record, create=False).report()
+    source = store_like.agy_get('source', record['host_uuid'], record['generation']) or {}
+    if source.get('reconciled') is False:
+        # A partial observation never reads settled (§5.6): the observer has not finished applying it.
+        report.update(observation_pending=True, complete=False,
+                      observation_reason=report.get('observation_reason') or 'native observation is not reconciled yet')
+    status = work_status(record, report)
+    return {**_record_fields(record), **status, 'busy': status['phase'] in ('starting', 'running'),
+            'delivery': {**{key: report[key] for key in (
+                'complete', 'required_incomplete', 'observation_pending', 'hook_coverage_known')},
+                'incomplete_count': len(report['incomplete_result_ids']),
+                'source': 'stored host delivery report'},
+            'delivery_report': _bounded(report),
+            'context': copy.deepcopy(record.get('context_report') or NO_BOUNDARY)}
+
+
+def _unsettled(record, card, reason):
+    """The card a read answers while the stored one is stale or absent (§5.7): phase unknown, delivery.complete null,
+    and the record-derived fields from the record. Never a computed card."""
+    from .antigravity import work_status
+    status = work_status(record, _NO_REPORT)
+    status.update(phase='unknown', delivery_attention=None, reasons=[reason])
+    summary = dict((card or {}).get('delivery') or {'required_incomplete': None, 'observation_pending': None,
+                                                     'hook_coverage_known': None, 'incomplete_count': None,
+                                                     'source': 'stored host delivery report'})
+    summary['complete'] = None
+    report = dict((card or {}).get('delivery_report') or {
+        'required_incomplete': None, 'incomplete_result_ids': [], 'incomplete_result_ids_count': None,
+        'observation_pending': None, 'observation_reason': None, 'hook_coverage_known': None,
+        'reason': reason, 'total_results': None, 'states': {}, 'source': 'stored host delivery report'})
+    report['complete'] = None
+    return {**_record_fields(record), **status, 'busy': False, 'delivery': summary, 'delivery_report': report,
+            'context': copy.deepcopy(record.get('context_report') or NO_BOUNDARY), 'card_pending': card is None}
+
+
+def card_row(conn, record, version, updated_at):
+    """One changes/select/list row: the stored card at the record's version, or the unsettled card, with the four
+    version fields and ``card_version``."""
+    card_version, card = stored_card(conn, record['host_uuid'])
+    if card is not None and card_version == version:
+        row = card
+    else:
+        row = _unsettled(record, card, CARD_STALE if card is not None else CARD_PENDING)
+    moments = [value for value in (record.get('first_launched_at'), record.get('last_input_at'), updated_at)
+               if type(value) in (int, float)]
+    row.update(version=version, agy_version=version, updated_at=updated_at,
+               recency=max(moments) if moments else None, card_version=card_version)
+    return row
+
+
+# ------------------------------------------------------------------------------------------ the stored state
+
+# @beacon[
+#   id=opc-neon-host@agy_reads.stored_state,
+#   slice_labels=opc-neon-host,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=state from the stored record, card and one receipt; no observation,
+# ]
+def stored_state(conn, execution_id):
+    """``state`` from stored data alone (§5.5): the record without ``system_prompt``, the last input's result
+    boundary from that one receipt, ``delivery`` from the stored card's delivery report, the card's ``work_status``
+    fields (computed when the card was written), ``pending_message_uuids``, the stored ``context`` report, ``work``
+    and ``usage``; plus ``version`` and ``card_version``. A stale or absent card answers ``phase: unknown`` with
+    ``card_stale`` or ``card_pending`` and ``delivery.complete: null`` (§5.7). None for an unknown execution."""
+    from .antigravity import host_id
+    sid = host_id(execution_id)
+    record = get(conn, 'execution', sid)
+    if record is None:
+        return None
+    version, _ = version_of(conn, sid)
+    card_version, card = stored_card(conn, sid)
+    last_mid = record.get('last_input_uuid')
+    last_receipt = get(conn, 'receipt', sid, last_mid) if last_mid else None
+    if card is None or card_version != version:
+        card = _unsettled(record, card, CARD_STALE if card is not None else CARD_PENDING)
+    answer = copy.deepcopy(record)
+    answer.pop('system_prompt', None)
+    answer.pop('context_report', None)
+    if last_receipt and isinstance(last_receipt.get('result_boundary'), dict):
+        answer['last_input_result_boundary'] = copy.deepcopy(last_receipt['result_boundary'])
+    answer['delivery'] = card['delivery_report']
+    projected = {key: card[key] for key in ('phase', 'delivery_attention', 'terminal_error', 'reasons', 'ready')}
+    # terminal_error's accepted additive correction is the only new state field shape.
+    answer.update({key: value for key, value in projected.items()
+                   if key != 'terminal_error' or 'terminal_error' in record})
+    answer['pending_message_uuids'] = list(record.get('pending_inputs') or [])
+    answer['context'] = card['context'] if 'context' in card else copy.deepcopy(NO_BOUNDARY)
+    answer['work'] = {key: record.get(key) for key in (
+        'own_turn', 'tasks', 'wake_pending', 'fully_idle', 'active_response', 'owner', 'terminal_error')}
+    answer['work']['pending_message_uuids'] = answer['pending_message_uuids']
+    answer['work']['terminal_error'] = projected['terminal_error']
+    answer['usage'] = {key: answer['context'].get(key) for key in (
+        'input_tokens', 'cache_read_tokens', 'output_tokens', 'invocation', 'as_of', 'age_seconds')}
+    answer['usage'].update(scope='one previous completed native invocation; not a sum or bill',
+                           qualified=answer['context']['ok'],
+                           native_prompt_aggregate=record.get('native_prompt_usage'))
+    answer.update(version=version, card_version=card_version)
+    if card.get('card_pending'):
+        answer['card_pending'] = True
+    return answer
+
+
+# -------------------------------------------------------------------------------------------------- the answer
+
+def _listed(conn, execution_ids=None, socket=None, **_):
+    """``list``: only by filter, never every execution (N7). Ids by key, socket by its index; at most LIST_LIMIT
+    rows, each the stored ``state``; more is refused ``limit_too_large``, neither filter ``unfiltered_list``."""
+    if execution_ids is None and socket is None:
+        raise coded(ValueError('an unfiltered Antigravity list is refused: name execution_ids or a socket, '
+                               'or page changes'), UNFILTERED_LIST)
+    wanted = None
+    if execution_ids is not None:
+        from .antigravity import host_id
+        if not isinstance(execution_ids, list):
+            raise ValueError('execution_ids is a list of exact agy- execution ids')
+        if len(execution_ids) > LIST_LIMIT:
+            raise coded(ValueError(f'list names at most {LIST_LIMIT} execution_ids'), LIMIT_TOO_LARGE)
+        wanted = set()
+        for execution_id in execution_ids:
+            try:
+                wanted.add(host_id(execution_id))
+            except ValueError:
+                pass  # not an exact agy- id, so it names no execution
+    if socket is not None:
+        members = set(socket_members(conn, socket))
+        wanted = members if wanted is None else wanted & members
+        if len(wanted) > LIST_LIMIT:
+            raise coded(ValueError(f'socket {socket!r} holds more than {LIST_LIMIT} executions'), LIMIT_TOO_LARGE)
+    rows = []
+    for sid in sorted(wanted):
+        state = stored_state(conn, 'agy-' + sid)
+        if state is not None:
+            rows.append(state)
+    return rows
+
+
+def _context(conn, execution_id, generation, **_):
+    """``context`` from any caller but the generation's own helper: the stored report, never an observation."""
+    from .antigravity import host_id
+    record = get(conn, 'execution', host_id(execution_id))
+    if record is None or type(generation) is not int or generation != record['generation']:
+        raise ValueError('Antigravity context names no current generation')
+    return copy.deepcopy(record.get('context_report') or NO_BOUNDARY)
+
+
+# @beacon[
+#   id=opc-neon-host@agy_reads.answer,
+#   slice_labels=opc-neon-host,opc-host-core,
+#   kind=ast,
+#   comment=The one answer for every stored Neon operation (state, list, changes, select, unbound context), on the core until the Reader routes it: today's reply shapes from stored rows; never writes, never computes a card or report, refuses an unfiltered list; a stale or absent card answers phase unknown,
+# ]
+def answer(conn, operation, **params):
+    """The one answer for a stored Neon operation (``state``, ``list``, ``changes``, ``select``, unbound
+    ``context``) over ``conn``, today's reply shapes from stored rows: never a write, an observation, a card or a
+    report computation."""
+    if operation == 'state':
+        return stored_state(conn, params['execution_id'])
+    if operation == 'list':
+        return _listed(conn, **params)
+    if operation == 'changes':
+        entries, more = versions_page(conn, params.get('since', 0), params.get('limit', 200))
+        return {'store': identity(conn), 'version': entries[-1]['version'] if more else head(conn),
+                'has_more': more, 'rows': [card_row(conn, **entry) for entry in entries]}
+    if operation == 'select':
+        return {'store': identity(conn),
+                'rows': [card_row(conn, **entry) for entry in selected(conn, params['by'], params['value'])]}
+    if operation == 'context':
+        return _context(conn, **params)
+    raise ValueError('not a stored Antigravity read')

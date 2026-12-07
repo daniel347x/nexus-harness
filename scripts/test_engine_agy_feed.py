@@ -24,6 +24,7 @@ from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, Memor
 from engine.store import Store
 from engine.switchboard import death
 from engine.switchboard import watches as W
+from test_agy_runtime import stored
 
 T0 = 1_800_000_000.0
 AGY = "agy-ce8ae5de-bd72-4258-98d6-7037333bcdf9"      # Desk-189's programless reproduction ([ap:E99ZCX])
@@ -147,7 +148,9 @@ class RuntimeHost:
             return self.health
         op = params.pop("operation")
         assert op in ("changes", "select", "inputs"), op
-        return getattr(self.runtime, op)(**params)
+        if op == "inputs":
+            return self.runtime.inputs(**params)
+        return stored(self.runtime, op, **params)  # part 1 R2: stored reads, once the card publisher has run
 
 
 def test_the_double_card_and_reads_have_the_merged_hosts_shapes(tmp_path):
@@ -155,15 +158,17 @@ def test_the_double_card_and_reads_have_the_merged_hosts_shapes(tmp_path):
     host's; HostAntigravity decodes the real host's answers (a store of the merged host code, no live service)."""
     store, runtime, eid = _runtime(tmp_path)
     try:
-        real = runtime.changes(0, 10)
+        real = stored(runtime, "changes", since=0, limit=10)
         mem = F.MemoryAntigravity()
         mem.take_input(AGY, MID, LAUNCH, at=11.0)
         mine = mem.call("antigravity", operation="changes", since=0, limit=10)
         assert set(mine) == set(real) == {"store", "version", "has_more", "rows"}
-        assert set(mine["rows"][0]) == set(real["rows"][0])
+        # Part 1 R2 adds the stored card's fields to the host's card ([ap:NQ6Z23] §5.5, §5.7); the double has the rest.
+        assert set(real["rows"][0]) - set(mine["rows"][0]) == {"card_version", "delivery_report", "context"}
+        assert set(mine["rows"][0]) <= set(real["rows"][0])
         assert set(mine["rows"][0]["delivery"]) == set(real["rows"][0]["delivery"])
         assert set(mem.call("antigravity", operation="select", by="execution_id", value=AGY)) == \
-            set(runtime.select("execution_id", eid)) == {"store", "rows"}
+            set(stored(runtime, "select", by="execution_id", value=eid)) == {"store", "rows"}
         got, want = (mem.call("antigravity", operation="inputs", execution_id=AGY),
                      runtime.inputs(eid))
         assert set(got) == set(want) and set(got["inputs"][0]) == set(want["inputs"][0])

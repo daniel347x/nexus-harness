@@ -25,7 +25,7 @@ import oc_backend
 import oc_socket_wait
 from test_agy_context import model_row, record_at, source_at
 from test_agy_delivery import post
-from test_agy_runtime import Harness, PEER, until
+from test_agy_runtime import Harness, PEER, observe_then_read, settled_state, until
 from test_agy_warm_adoption import WarmHarness
 
 
@@ -693,7 +693,7 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
 
         # First: missing_hooks fires mid-turn BEFORE step 6's consuming invocation lands -> records unresolved failure
         runtime.missing_hooks(session, 10)
-        mid_turn_state = runtime.state(record['execution_id'])
+        mid_turn_state = observe_then_read(runtime, session)
         assert mid_turn_state['phase'] == 'running'
         assert mid_turn_state['delivery_attention'] is True
         assert mid_turn_state['own_turn'] == 'running'
@@ -706,7 +706,7 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
         class LiveHost:
             def call(self, method, **params):
                 assert method == 'antigravity' and params.pop('operation') == 'state'
-                return runtime.state(**params)
+                return settled_state(runtime, params['execution_id'])  # a stored read: it never observes
 
         def advance(_):
             laps.append(1)
@@ -723,7 +723,7 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
                 ])
                 source_at(tmp_path, record, prefix)
                 # Observe & verify both deliveries before the later true step gap
-                st_mid = runtime.state(record['execution_id'])
+                st_mid = observe_then_read(runtime, session)
                 assert st_mid['context']['source']['ok'] is True, st_mid['context']['source']
                 assert st_mid['context']['source']['last_step'] == 7
                 assert st_mid['delivery']['required_incomplete'] is False
@@ -750,7 +750,7 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
         assert exit_code == 0, '\n'.join(out)
         assert len(laps) == 2
         assert 'Adopted turn finished cleanly.' in '\n'.join(out)
-        final_state = runtime.state(record['execution_id'])
+        final_state = settled_state(runtime, record['execution_id'])
         assert final_state['phase'] == 'done'
         # Earlier proven deliveries inside intact prefix [0..7] were NOT discarded to unknown!
         assert final_state['delivery']['required_incomplete'] is False
@@ -807,7 +807,7 @@ def test_c6_honesty_guards_truncated_unhooked_and_post_gap_results_stay_attentio
             'native_status': 'completed', 'native_update': {'rawOutput': banner},
         }, 'call_truncated_lost')
         runtime.missing_hooks(session, 5)
-        st = runtime.state(record['execution_id'])
+        st = observe_then_read(runtime, session)
         assert st['phase'] == 'attention'
         assert st['delivery']['required_incomplete'] is True
 
