@@ -62,6 +62,7 @@ class Rig:
         # A service-started host carries no caller session context (L5's finding [ap:O8J0FP]).
         for name in [n for n in os.environ if n.startswith(('CLAUDE', 'CC_CONTEXT_', 'AGY_CONTEXT_'))]:
             monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv('OC_CLAUDE_HOST_SOCKET', str(self.sock))
         self.root.mkdir(parents=True)
         health = kit.start_host(self.root, self.sock, reader='off', timeout=120)
         self.host_pid = health['host_pid']
