@@ -114,12 +114,11 @@ def _print_status(out: dict) -> None:
 
 
 def _message_verb(a) -> int:
-    """U2's message surface (contract [ap:YTGG90] §§5.3, 6.7): ``note``, ``return-message`` and
-    ``return-message-receipt``, each a thin adapter over ``ReturnLanes`` on the one engine store. Exit 0 · 2 · 3 · 4
-    as the module says; the receipt is JSON (``note`` without ``--json``: one line)."""
+    """U2's request-file verbs: validate JSON before opening the store, then call the existing ReturnLanes owner.
+    Unreadable or malformed files exit 2; message receipts are JSON, note and arming receipts honor --json."""
     from conductor_return_rules import ReturnRuleError
     from engine.switchboard import Switchboard, return_lanes
-    as_json = a.verb != "note" or a.json
+    as_json = a.verb in ("return-message", "return-message-receipt") or a.json
 
     def say(value: dict, line: str) -> None:
         print(json.dumps(value, ensure_ascii=False, default=str) if as_json else line)
@@ -131,7 +130,11 @@ def _message_verb(a) -> int:
                                   code="malformed_rule", field="file") from None
         sb = Switchboard.open()
         by = _caller() or "terminal"
-        if a.verb == "note":
+        if a.verb == "return-arm":
+            got = sb.returns.arm(request, by=by)
+            say(got, f"↩ armed {got['operation']}: {len(got['watches'])} watch(es), {len(got['commitments'])} "
+                     f"commitment(s); " + "; ".join(str(sorted(r)) for r in got["receipts"]))
+        elif a.verb == "note":
             if not isinstance(request, dict) or return_lanes._core(request.get("program")) != \
                     return_lanes._core(a.program) or request.get("id") != a.note_id:
                 raise ReturnRuleError("--program and --id must name the request file's own program and note id.",
@@ -179,6 +182,51 @@ def _return_fork_proof(sb, a) -> int:
     else:
         print(f"🍴 return-fork action {got['action']} attempt {got['attempt']} bound to {got['candidate']} "
               f"({len(got['returns'])} return(s), base {(got.get('base') or {}).get('id')})")
+    return 0
+
+
+# @beacon[
+#   id=oc-switchboard@return_fork_manual,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The adopted manual native door's internal engine boundary: query delivered episodes, transfer the exact wake through ForkLane.manual_entry, read its serial action status and submit its native launch receipt. The seat process holds no store connection across launch or waiting; malformed request files exit 2. No new public fork flag or second handler.,
+# ]
+def _return_fork_manual(a) -> int:
+    """The manual native door's engine boundary: delivery lookup, transfer, status and launch receipt."""
+    from engine.store import default_path
+    from engine.switchboard import Switchboard, conductor_forks, return_lanes
+
+    try:
+        with open(a.file, encoding="utf-8") as source:
+            request = json.load(source)
+        if not isinstance(request, dict):
+            raise ValueError("the manual fork request must be a mapping")
+        operation = request.get("operation")
+        if operation not in ("has-deliveries", "transfer", "status", "launched"):
+            raise ValueError("the manual fork operation is not recognized")
+    except (OSError, ValueError) as error:
+        print(json.dumps({"error": str(error)}))
+        return 2
+    if not default_path().exists():
+        print(json.dumps({"delivered": False} if operation == "has-deliveries" else None))
+        return 0
+    sb = Switchboard.open()
+    lane = conductor_forks.ForkLane(sb)
+    if operation == "has-deliveries":
+        got = {"delivered": conductor_forks.has_deliveries(sb.store, request.get("program"), request.get("base"))}
+    elif operation == "transfer":
+        got = lane.manual_entry(request["program"], request["base"], request["input_id"],
+                                tenure=request.get("tenure"), proof=request["proof"],
+                                policy_reader=lambda p: return_lanes._policy_map(p)[0])
+    elif operation == "status":
+        row = conductor_forks._row(sb.store, request["action"]) or {}
+        evidence = row.get("evidence") or {}
+        got = {"state": row.get("state"), "phase": evidence.get("phase"), "attempt": evidence.get("attempt"),
+               "manual_launch": evidence.get("manual_launch"), "record": lane.manual_record(request["action"])}
+    else:
+        got = lane.manual_launched(request["action"], request["attempt"], request["native_id"],
+                                   state=request.get("state", "launched"), why=request.get("why"))
+    print(json.dumps(got, ensure_ascii=False, default=str))
     return 0
 
 
@@ -235,14 +283,18 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--attempt", required=True, type=int, help="the action's current attempt (1 or 2)")
     rp.add_argument("--candidate", required=True, help="that attempt's reserved candidate creation key")
     rp.add_argument("--json", action="store_true")
+    manual = sub.add_parser("return-fork-manual", help="the adopted manual fork's internal engine boundary")
+    manual.add_argument("--file", required=True, help="the manual door's request file")
     a = ap.parse_args(argv)
 
+    if a.verb == "return-fork-manual":
+        return _return_fork_manual(a)
     if a.verb == "return-action":
         # U2's detached action child (contract YTGG90 §6.11): its own already-intended action, nothing else from argv.
         from engine.switchboard import return_actions
         print(json.dumps(return_actions.run(int(a.id)), ensure_ascii=False, default=str))
         return 0
-    if a.verb in ("note", "return-message", "return-message-receipt"):
+    if a.verb in ("return-arm", "note", "return-message", "return-message-receipt"):
         return _message_verb(a)
 
     from conductor_return_rules import ReturnRuleError   # as return_lanes does: engine.switchboard never exported it
@@ -252,13 +304,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.verb == "return-fork-proof":
             return _return_fork_proof(sb, a)
-        if a.verb == "return-arm":
-            request = json.loads(open(a.file, encoding="utf-8").read())
-            got = sb.returns.arm(request, by=by)
-            print(json.dumps(got, ensure_ascii=False, default=str) if a.json else
-                  f"↩ armed {got['operation']}: {len(got['watches'])} watch(es), {len(got['commitments'])} "
-                  f"commitment(s); " + "; ".join(str(sorted(r)) for r in got["receipts"]))
-            return 0
         if a.verb == "return-status":
             got = sb.returns.status(a.program)
             print(json.dumps(got, ensure_ascii=False, default=str, indent=1) if a.json else

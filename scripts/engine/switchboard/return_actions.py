@@ -212,9 +212,8 @@ def owned(store: Store, key: str) -> dict | None:
 
 
 def settle(store: Store, key: str, *, alive=None, spawner=None, now: float | None = None) -> str:
-    """The narrow U2 settlement (contract §6.11), read in the pass and dispatched outside it: a claimant (or spawned
-    child) still alive is pending. A delivered escalation waits on its Conductor without a respawn; otherwise a
-    dead child's settlement is dispatched under the same identity, never a replacement effect."""
+    """Dispatch dead-child settlement under the same identity, never a replacement effect. A live child, delivered
+    escalation or route awaiting its recipient condition stays pending without respawning."""
     row = _row(store, key)
     if row is None:
         return f"{key}: no action row"
@@ -224,8 +223,11 @@ def settle(store: Store, key: str, *, alive=None, spawner=None, now: float | Non
     if parent is None:
         return f"{key}: no owning action child"
     evidence = parent.get("evidence") or {}
-    if (evidence.get("continuation") or {}).get("owner") == "conductor":
-        return f"{key}: pending judgment with its Conductor; its escalation was delivered"
+    owner = (evidence.get("continuation") or {}).get("owner")
+    if owner in ("conductor", "recipient"):
+        why = ("judgment with its Conductor; its escalation was delivered" if owner == "conductor"
+               else "its current recipient; the original route is retained")
+        return f"{key}: pending {why}"
     if parent["kind"] == "fork_return":   # U3 P3's program serialization: a queued action waits, never spawned
         from . import conductor_forks
         behind = conductor_forks.waiting_behind(store, parent)

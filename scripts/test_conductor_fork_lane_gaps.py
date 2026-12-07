@@ -20,7 +20,7 @@ from test_conductor_bookkeeping_forms import run_block
 from test_engine_switchboard import T0
 from test_oc_seat_conductor_fork import CON, PROGRAM, RET, conducting, fork  # noqa: F401
 from test_switchboard_conductor_forks import (BASE, P, env, episode_of, fork_page, fork_rows, land,  # noqa: F401
-                                              qualify, run_child)
+                                              qualify, run_child, switchboard_verb)
 
 
 class FakeWorkflowy:
@@ -131,6 +131,7 @@ def manual_setup(env, conducting, monkeypatch, tmp_path, *, policy):
     monkeypatch.setattr(Switchboard, "open", lambda *a, **k: env.sb)
     from engine import store as engine_store       # the door checks the store exists; here it is this test's board
     monkeypatch.setattr(engine_store, "default_path", lambda: tmp_path)
+    monkeypatch.setattr("oc_switchboard.VERB", switchboard_verb)
     return rid, lane2
 
 
