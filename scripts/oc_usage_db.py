@@ -34,7 +34,7 @@ import sqlite3
 import sys
 import time
 
-from usage_db_store import DEFAULT_DB, connect, state_get, state_put, update_session_bounds
+from usage_db_store import DEFAULT_DB, connect, fold_skip_counts, state_get, state_put, update_session_bounds
 from usage_db_login import BUILD_KEY
 from usage_db_sources import (OC_DB, HOST_DB, TAP, BILLING, NOT_PERSISTED, open_source, classify_sessions,
                               ingest_opencode, ingest_tap, ingest_billing)
@@ -59,10 +59,10 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=The usage ledger's one writer (oc.sh usage_db build, every 15 minutes from its user timer): loads every source's new calls over a gap-complete interval (OpenCode's database read-only, Claude transcripts, the payload tap, billing, Neon planner history), then prices, quota samples, login evidence and derived lines, in one ledger. It never writes a source store and deletes no ledger row by age.,
+#   comment=The usage ledger's one build loads a gap-complete interval from read-only sources, prices and labels it, and records each table's per-session fold skips in the build receipt. Source writers preserve the folded prefix; this prerequisite landing enables no retention deletion.,
 # ]
 def build(db, args, since, until):
-    """Build telemetry including recoverable Neon history and publish the existing evidence cutoff in one commit."""
+    """Build telemetry and its writer skip receipt, then publish the existing evidence cutoff in one commit."""
     from claude_headless.call_timing import TIMING_DIR
     from oc_claude_usage import read_host
     from usage_db_claude import ingest_claude
@@ -71,6 +71,7 @@ def build(db, args, since, until):
     from usage_db_quota import import_history, sample
     from usage_db_turns import ingest_turns, reclass
     started = time.time()
+    skipped_before = fold_skip_counts(db)
     requested_since = since
     last = db.execute("SELECT MAX(until) FROM builds WHERE completed_at IS NOT NULL AND until<=?", (until,)).fetchone()[0]
     if last is not None:
@@ -121,6 +122,7 @@ def build(db, args, since, until):
     receipt["quota"] = sample(db)
     receipt["new_calls"] = db.execute("SELECT count(*) FROM calls").fetchone()[0] - before
     receipt["total_calls"] = db.execute("SELECT count(*) FROM calls").fetchone()[0]
+    receipt["skipped_folded_rows"] = dict(fold_skip_counts(db) - skipped_before)
     receipt["seconds"] = time.time() - started
     db.execute("INSERT INTO builds(started_at,completed_at,since,until,program,receipt) VALUES (?,?,?,?,?,?)",
                (started, time.time(), since, until, args.program, json.dumps(receipt)))
