@@ -144,6 +144,7 @@ def test_archive_verify_export_rebuild_and_overlap_use_one_native_witness(native
 
 
 def test_native_rows_are_explicitly_exempt_from_every_trim(native, tmp_path):
+    """Without closed-with-proof / export_original / forget_neon, Neon rows stay held under R3 and write_originals keeps live."""
     populate(native)
     settings = h.oc_history_settings.load()
     sources = NativeSources(tmp_path / 'projects', native)
@@ -157,7 +158,7 @@ def test_native_rows_are_explicitly_exempt_from_every_trim(native, tmp_path):
         key = 'antigravity:' + native.record['execution_id']
         assert key not in plan['eligible']
         row = next(r for r in plan['freestanding'] if r['key'] == key)
-        assert row['rule'] == 'R7' and 'native restore' in row['reason']
+        assert row['rule'] == 'R3' and 'not ended on the host' in row['reason']
         with pytest.raises(h.OriginalChanged, match='live copy kept'):
             h.write_originals(con, settings, row, [key], sources=sources, host=host)
         result = h.prune(con=con, settings=settings, sources=sources, host=host, pins=pins,

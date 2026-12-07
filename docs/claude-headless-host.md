@@ -2006,6 +2006,10 @@ before writes; duplicate nodes collapse in first-seen order. `policy.maps` recor
 acting, on both backends; the scouted Conductor also renders each map, and OpenCode fork workers cross-check each.
 `oc.sh seat quick --map …` accepts the same forms without `--fork-from`; with `--program` it defaults to the program's
 maps. Without supplied/program maps, a top-level fresh seat infers them from the repositories named in its socket.
+A fresh seat whose socket names a standing pack (a path ending `standing-pack.md`) gets no default map, with one line
+saying so; `--map` or `--map-levels N` still give one. `--map-levels N` (1–4) assigns the seat's maps reading levels
+1 to N in its first message (1: render each once, its standing rules bind, nothing deeper unless the prompt asks);
+`--no-map` and the fork routes refuse it.
 `oc.sh quick` infers on every route when `--map` is omitted, before writes, and records the result in the policy
 (`--dry-run` shows it). Inference reads `system.config.get` → `project_maps_location`, then searches each direct map
 under that location for the exact repository root path, in WSL or Windows form; paths to files/subdirectories and

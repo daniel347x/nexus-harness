@@ -389,11 +389,16 @@ def test_w1_the_docs_prepass_example_arms_and_starts_on_the_prepass_id(lanes_boa
 
 
 def test_w1_a_matched_start_settles_its_source_watch_and_releases_its_claim(lanes_board, child_on_lanes_board,
-                                                                            opencode):
+                                                                             opencode):
     """[ap:IQMLLR] F9(a)'s probe: after a matched start the returned worker's watch closes through the closure rule
     (``_finish_delivery``), its base's wait claim is released and the Conductor is no longer counted as waiting on
     it; the started worker's watch opens on its native session."""
     sb, store, meta, seats, adapter, notes, runs, spawns = lanes_board
+    # This fixture's scripted Meta is a readable indexed program, not a cold-source reader.
+    from engine.meta import index
+    index.ensure(store)
+    with store.write("meta") as tx:
+        index.put_program(tx, {"handle": P, "conductor": COND})
     NEXT = "[ap:NEXT01]"
     prepared(notes, NEXT)
     wid, = arm(sb, "op-settle", [start_rule("next", NEXT)])["watches"]

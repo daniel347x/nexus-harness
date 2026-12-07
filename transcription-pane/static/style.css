@@ -17,6 +17,44 @@ header { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .title { display: flex; flex-direction: column; align-items: flex-start; align-self: flex-start; gap: 1px; font-weight: 700; font-size: 15px; line-height: 1.1; }
 .neon-login-actions { display: flex; align-items: center; gap: 2px; }
 #neon-login-copy, #neon-open-check { padding: 1px 2px; font-size: 10px; line-height: 1.2; font-weight: 400; white-space: nowrap; }
+#neon-login-copy[data-neon-glow="true"] {
+  --g: var(--neon-glow, 0);
+  position: relative;
+  z-index: 2;
+  padding: 1px calc(2px + var(--g) * 1px);
+  font-size: calc(10px + var(--g) * 1.2px);
+  letter-spacing: calc(var(--g) * -0.02em);
+  line-height: 1.08;
+  font-weight: 650;
+  color: #fff6e8;
+  border-color: rgba(255, 152, 40, calc(0.55 + var(--g) * 0.45));
+  background: linear-gradient(135deg, rgba(255, 138, 28, calc(0.22 + var(--g) * 0.72)), rgba(255, 82, 0, calc(0.18 + var(--g) * 0.78)));
+  box-shadow: 0 0 calc(4px + var(--g) * 14px) rgba(255, 115, 0, calc(0.30 + var(--g) * 0.65)),
+              0 0 calc(2px + var(--g) * 6px) rgba(255, 195, 65, calc(0.20 + var(--g) * 0.50));
+  text-shadow: 0 0 calc(var(--g) * 6px) rgba(255, 232, 175, calc(var(--g) * 0.65));
+  transform-origin: left bottom;
+  transform: scale(calc(1 + var(--g) * 0.05));
+}
+#neon-login-copy[data-neon-glow="true"] .dim { color: rgba(255, 242, 218, 0.9); }
+#neon-login-copy[data-neon-pulse="true"] {
+  font-weight: 700;
+  animation: neon-login-pulse 1.3s ease-in-out infinite;
+}
+@keyframes neon-login-pulse {
+  0%, 100% {
+    filter: brightness(1);
+    border-color: #ff9c2a;
+    box-shadow: 0 0 14px rgba(255, 110, 0, 0.85), 0 0 6px rgba(255, 195, 65, 0.65);
+  }
+  50% {
+    filter: brightness(1.24);
+    border-color: #ffe39e;
+    box-shadow: 0 0 24px rgba(255, 125, 0, 1), 0 0 11px rgba(255, 224, 110, 0.9);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #neon-login-copy[data-neon-pulse="true"] { animation: none; border-color: #ffe39e; }
+}
 .neon-session-report { inset: 48px auto auto 12px; margin: 0; width: min(620px, calc(100vw - 24px)); max-height: 75vh; overflow: auto; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font: 13px/1.4 system-ui, sans-serif; overflow-wrap: anywhere; }
 #neon-session-summary { display: block; margin-bottom: 8px; font-size: 22px; }
 #neon-session-list { padding-left: 20px; } #neon-session-list:empty { display: none; }

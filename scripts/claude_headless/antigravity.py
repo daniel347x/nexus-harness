@@ -732,6 +732,32 @@ def mcp_preload_outcome(record):
         return {**result, 'reason': 'Native preload log unavailable: ' + type(error).__name__}
 
 
+# @beacon[
+#   id=opc-neon-host@open_workflowy_calls,
+#   slice_labels=opc-neon-host,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Keep the execution's open Workflowy call ids at hook and ACP boundaries, including ACP-only missing-hook candidates; build a legacy execution's set once and never walk its closed calls again.,
+# ]
+def open_workflowy_calls(view, call=None):
+    """The missing-hook candidates, seeded once from legacy calls; a supplied call updates just its membership."""
+    def candidate(item):
+        return (workflowy_call({'name': item.get('tool_name'), 'args': item.get('tool_args')})
+                and not item.get('post_hook') and not item.get('native_verified_without_post_hook'))
+
+    if 'open_calls' not in view.record:
+        view.record['open_calls'] = [item['tool_call_id'] for item in view.store.agy_records('call', view.sid)
+                                     if candidate(item)]
+    identities = view.record['open_calls']
+    if call is not None:
+        identity = call['tool_call_id']
+        if candidate(call):
+            if identity not in identities:
+                identities.append(identity)
+        elif identity in identities:
+            identities.remove(identity)
+    return identities
+
+
 class ReconcileView:
     """What Runtime.reconcile_owned runs over ([ap:NQ6Z23] §5.6): a live session at a native boundary
     (``Native.view``), or a shadow view the observer builds in its worker. Every effect of the sequence goes through
@@ -1284,10 +1310,10 @@ class Native:
     #   id=opc-neon-host@Native.project,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Stamp the native frame boundary and project correlated ACP responses and typed updates in order; bind identity before later updates, retain usage and tool facts, and keep loaded history separate from new spend or delivery.,
+    #   comment=Stamp the native frame boundary and project correlated ACP responses and typed session updates in frame order; bind native identity before later updates, retain usage and tool facts, maintain open Workflowy candidates including ACP-only calls, and keep loaded history separate from new spend or delivery.,
     # ]
     def project(self, frame, cursor):
-        """Bind session/new in frame order; ACP updates never establish native identity or acknowledge input."""
+        """Bind session/new in frame order and keep open call membership; ACP updates never acknowledge input."""
         self.native_boundary()
         identity = frame.get('id')
         control = (self.store.agy_get('control', self.sid, identity)
@@ -1375,6 +1401,7 @@ class Native:
                          tool_args=update.get('args', update.get('rawInput')), native_status=update.get('status'),
                          native_cursor=cursor, native_update=update)
             self.store.agy_put('call', self.sid, prior, call_id)
+            open_workflowy_calls(self, prior)
             # An ACP observation independently exposes absent tool hooks. Final
             # classification waits for the native boundary, not an arbitrary timer.
         elif kind == 'agent_message_chunk':
@@ -2595,7 +2622,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconcile_owned,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Observe and reconcile over a live or shadow view, never from a read; retain schedule request counts by step and origin generation without latching them, then reconcile delivery, receipts and tasks.,
+    #   comment=Observe and reconcile over a live or shadow view, never from a read; retain schedule request counts by step and origin generation without latching them, read keyed open calls only for missing hooks, then reconcile delivery, receipts and tasks.,
     # ]
     def reconcile_owned(self, view):
         """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2), over ``view`` (a ReconcileView): observe the
@@ -2604,7 +2631,8 @@ class Runtime:
         record and, last, mark the source reconciled. Every effect goes through ``view.store``. The context report is
         not stored here: the card publisher computes it in ``card_body`` (DECISION [ap:MBACWL] item 1). Called at
         native boundaries (the hook, the prompt response, the bound ``context``, the exit, a fork's source) and by the
-        observer on a shadow view; never from a read. Answers the observation's continuity."""
+        observer on a shadow view; never from a read. The missing-hook predicate reads only open calls by key.
+        Answers the observation's continuity."""
         source = view.transcript.observe(view.hook_reference)
         scan = view.record.setdefault('schedule_scan', {'requests': {}, 'prefix_through': None, 'live_from': None})
         sources = {entry['generation']: entry for entry in view.store.agy_records('source', view.sid)
@@ -2625,8 +2653,9 @@ class Runtime:
                 origin = _origin_generation(entry.get('origin_generation', entry['generation']), step, sources)
                 scan['requests'].setdefault(str(step), origin)
         view.delivery.reconcile(view.transcript.rows(), source)
-        if any(call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
-               and call.get('native_status') == 'completed' for call in view.store.agy_records('call', view.sid)):
+        if any(call and call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
+               and call.get('native_status') == 'completed' for call in
+               (view.store.agy_get('call', view.sid, identity) for identity in open_workflowy_calls(view))):
             self.missing_hooks(view, 0)
         Native.reconcile_receipts(view)
         Native.reconcile_background_tasks(view)
@@ -2959,9 +2988,10 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain and deduplicate a generation-bound hook, reconcile evidence, account schedule denials and effective post-hooks, attribute PreInvocation and Stop, and retain the durable response; a hook from a closing or closed generation raises work_cut_by_close.,
+    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, attribute PreInvocation and Stop, raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
+        """Keep the existing response owner by keyed generation and raw SHA, and update open calls at tool hooks."""
         record = self.bound(execution_id, generation, binding)
         sid = record['host_uuid']
         session = self.sessions.get(sid)
@@ -2975,8 +3005,19 @@ class Runtime:
         elif payload.get('conversationId') != record.get('native_session_id'):
             raise ValueError('native hook conversation does not match its private execution binding')
         fingerprint = sha(raw.encode())
-        duplicate = next((hook for hook in self.store.agy_records('hook', sid) if
-                          hook.get('raw_sha256') == fingerprint and hook.get('generation') == generation), None)
+        if record.get('hook_index') != 1:
+            current = session.record if session is not None else record
+            with self.store.batch(defer_sync=True):
+                indexed = set()
+                for previous in self.store.agy_records('hook', sid):
+                    previous_key = f'{previous.get("generation")}:{previous.get("raw_sha256")}'
+                    if previous_key not in indexed:
+                        self.store.agy_put('hook_sha', sid, {'callback_id': previous['callback_id']}, previous_key)
+                        indexed.add(previous_key)  # the old scan's first matching row still wins
+                self.store.agy_put('execution', sid, {**current, 'hook_index': 1})
+            current['hook_index'] = record['hook_index'] = 1
+        index_key = f'{generation}:{fingerprint}'
+        duplicate = self.store.agy_get('hook_sha', sid, index_key)
         key = duplicate['callback_id'] if duplicate else sha(canonical([
                              generation, payload.get('conversationId'), record.get('context_epoch', 0),
                              event, payload.get('initialNumSteps'), payload.get('invocationNum'), sha(raw.encode())]).encode())
@@ -3045,6 +3086,7 @@ class Runtime:
                     if observed_invocation is not None:
                         prior['invocation'] = copy.deepcopy(observed_invocation)
                     self.store.agy_put('call', sid, prior, call.get('id'))
+                    open_workflowy_calls(session, prior)
                 elif event == 'PreInvocation':
                     admitted = bool(session.record.get('active_response')) or any(
                         receipt.get('generation') == generation and receipt.get('admitted')
@@ -3086,7 +3128,9 @@ class Runtime:
             session.save()
         hook['response_text'] = response_text if response_text is not None else canonical(response)
         hook['response_sha256'] = sha(hook['response_text'].encode())
-        self.store.agy_put('hook', sid, hook, key)
+        with self.store.batch(defer_sync=True):
+            self.store.agy_put('hook', sid, hook, key)
+            self.store.agy_put('hook_sha', sid, {'callback_id': key}, index_key)
         if self.host.syncer is not None:
             await self.host.syncer.durable()  # the response, before it is returned (R5)
         return {'callback_id': key, 'response_text': hook['response_text']}
@@ -3095,10 +3139,10 @@ class Runtime:
     #   id=opc-manager@Runtime.pre_tool,
     #   slice_labels=opc-manager,opc-claude-seats,
     #   kind=ast,
-    #   comment=Deny every native schedule and retain its de-duplicated generation denial; only an unhonoured deny latches an effective hook. Other tools retain shared shell policy, Manager invocation bindings and Workflowy's lexical injector and uncertain-effect rule.,
+    #   comment=Deny every native schedule and retain its de-duplicated generation denial (only an unhonoured deny latches an effective hook); retain shared shell policy, Manager invocation bindings, and Workflowy's lexical injector, uncertain-effect rule and open call native step tracking.,
     # ]
     async def pre_tool(self, session, payload, raw, response, cursor):
-        """Deny native schedule; otherwise apply shared shell policy, bind a self-call, or inject Workflowy."""
+        """Deny native schedule; otherwise apply shared shell policy, bind a self-call, or inject and track one open Workflowy invocation."""
         call = payload.get('toolCall') or {}
         if call.get('name') == 'schedule':
             denied = session.record.setdefault('schedule_denied', [])
@@ -3160,8 +3204,10 @@ class Runtime:
         prior = self.store.agy_get('call', session.sid, call['id']) or {}
         prior.update(tool_call_id=call['id'], tool_name=call['name'], tool_args=call.get('args'),
                      pre_hook=True, invocation=invocation, pre_hook_cursor=cursor,
+                     native_step_index=payload.get('stepIdx'),
                      pre_hook_overwrote_args=bool(updated is not None and updated != input_raw))
         self.store.agy_put('call', session.sid, prior, call['id'])
+        open_workflowy_calls(session, prior)
         if updated is None:
             # An uncertain upstream effect must not become a fresh unkeyed write.
             # This is the existing Workflowy receipt constraint, not a new policy.
@@ -3253,14 +3299,27 @@ class Runtime:
             close_task._save(session)  # a newer generation may already own the execution record.
         return answer(record)
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.missing_hooks,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Read only keyed open Workflowy calls, including ACP-only candidates; failed or unfinished calls read no transcript, and completed calls verify only their kept-order native step range on the live or shadow view.,
+    # ]
     def missing_hooks(self, session, cursor):
-        """Record or verify Workflowy calls that had no PostToolUse hook; every effect goes through the session's (or
-        view's) store, never this runtime's."""
+        """Record or verify missing PostToolUse hooks from open calls and completed calls' native ranges.
+
+        Every effect goes through the live session's or shadow view's store. Legacy open membership is built once;
+        an ACP-only call with no known step retains the full current trajectory as its verification range."""
         store = session.store
-        rows = session.transcript.rows()
-        for call in store.agy_records('call', session.sid):
+        identities = open_workflowy_calls(session)
+        for identity in list(identities):
+            call = store.agy_get('call', session.sid, identity)
+            if call is None:
+                identities.remove(identity)
+                continue
             native = {'name': call.get('tool_name'), 'args': call.get('tool_args')}
             if not workflowy_call(native) or call.get('post_hook') or call.get('native_verified_without_post_hook'):
+                open_workflowy_calls(session, call)
                 continue
             status = call.get('native_status')
             if status == 'failed':
@@ -3275,10 +3334,14 @@ class Runtime:
                     call['missing_hook_recorded'] = True
                     store.agy_put('call', session.sid, call, call['tool_call_id'])
             elif status == 'completed':
+                step = call.get('native_step_index')
+                rows = agy_reads.native_rows_range(store, session.record,
+                                                  start_step=step if type(step) is int else 0)
                 if rows and session.delivery.verify_without_post_hook(
                         call, rows, cursor, existing_result_id=call.get('missing_hook_result_id')):
                     call['native_verified_without_post_hook'] = True
                     store.agy_put('call', session.sid, call, call['tool_call_id'])
+                    open_workflowy_calls(session, call)
                 elif not call.get('missing_hook_recorded'):
                     failure = session.delivery.failure(
                         {'conversationId': session.record['native_session_id'],

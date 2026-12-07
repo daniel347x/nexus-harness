@@ -172,6 +172,17 @@ class FakeSources(h.Sources):
     def antigravity_list(self, role=None):
         return []
 
+    def antigravity_select(self, by, value):
+        rows = self.antigravity_list()
+        if by == 'program':
+            target = h._core(value)
+            return [r for r in rows if isinstance(r, dict) and h._core(r.get('program')) == target]
+        if by == 'execution_id':
+            return [r for r in rows if isinstance(r, dict) and r.get('execution_id') == value]
+        if by == 'role':
+            return [r for r in rows if isinstance(r, dict) and r.get('role') == value]
+        return []
+
     def opencode_session(self, sid):
         self.info_reads.append(sid)
         info = next((r for r in self.infos if r['id'] == sid), None)
@@ -1657,7 +1668,8 @@ def test_trim_plan_eligible_rows_bytes_checks_and_two_workflowy_reads(trim_env):
     assert set(plan['eligible']) == {CC, OC}
     assert plan['summary']['checks'] == dict.fromkeys(('managers', 'unsealed_programs', 'held_units', 'unverified_sessions'), 0)
     assert plan['summary']['bytes'] == {'opencode': e.con.execute('SELECT raw_bytes FROM sessions WHERE key=?', (OC,)).fetchone()[0],
-        'claude_transcripts': e.path.stat().st_size, 'claude_subagents': 0, 'claude_runs': 10}
+        'claude_transcripts': e.path.stat().st_size, 'claude_subagents': 0, 'claude_runs': 10,
+        'antigravity_runs': 0, 'antigravity_native': 0}
     assert e.wf.calls == [('read_note', '[ap:ABC123]'), ('read_note', '[ap:SEALED]')]
     assert e.sources.metrics.host_calls[-1] == {'programs': ['ABC123']}
     assert plan['programs'][0]['name'] == 'Fixture program'
