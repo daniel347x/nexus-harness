@@ -25,11 +25,14 @@ What a caller learns:
   (an identical repeat adopts; a different candidate is an input conflict). The doors keep reading the arm through
   P2's read-only ``conductor_fork_return.resolve_return_action``; automatic arms live in the return watch's body, and
   a manual action's automatic retry arm lives on its ``sb_actions`` row (since its lane-2 watch closed at delivery).
-- The packet (P4, contract §§6.7–6.8): ``conductor_loads.packet_material`` against the base's recorded inventory —
+- The packet (P4, contract §§6.4, 6.7–6.8): ``conductor_loads.packet_material`` against the base's recorded inventory —
   the baton identified or replaced whole, standing-source deltas only, and §6.8's one act chunk; the inventory used
-  is kept on the action and reused for the same base, never updated by a fork's reads. Warmth (§6.10) is U2's own
-  reconciler (``return_lanes._warm``: ``retain_wait`` / ``release_wait``) after the page's execution and settlement;
-  the one sender stays ``oc_base_warm.tick_one``.
+  is kept on the action and reused for the same base, never updated by a fork's reads. Each return's output is read
+  at its current Result/PARTIAL/Continuation boundary — never the preserved instruction prompt — with its
+  report-detail children in source order (§6.4 item 2); a required return or baton that cannot be obtained hands
+  the return to the base (``RequiredSourceGap``), never a packet with the gap named inside it. Warmth (§6.10) is
+  U2's own reconciler (``return_lanes._warm``: ``retain_wait`` / ``release_wait``) after the page's execution and
+  settlement; the one sender stays ``oc_base_warm.tick_one``.
 - ``head`` / ``waiting_behind`` — program serialization: the program's oldest unfinished handling action is the only
   one with a running child; U2's settler leaves the others pending (``return_actions.settle``'s narrow fork case).
 - ``fork_cost_fields(evidence)`` — what a settled action adds to its episode's ``returns.jsonl`` record for T7 (§6.11):
@@ -84,6 +87,13 @@ MATERIAL = None       # (program, material context) → the same context with ``
                       # U1's context reader and whole-note point.reads, read-only)
 BASE_INVENTORY = None  # (program, base) → the base's recorded inventory or None (default: carried from the context
                        # or from this base's newest earlier fork action; never updated by a fork's reads)
+CHILDREN = None        # handle → [{"handle", "title"}]: a node's direct children in source order (default: the
+                       # Workflowy client's own children reader; an unreadable inventory is a required-source gap)
+
+
+class RequiredSourceGap(RuntimeError):
+    """A packet source §6.4 requires could not be obtained (contract [ap:1AJIEE] §6.4): the owned action hands the
+    return to the base instead of launching an apparently complete packet with a gap inside it."""
 
 
 def _lanes():
@@ -97,6 +107,16 @@ def _core(handle):
 
 def _sha(text) -> str:
     return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+
+def _note_lines(note: str) -> list:
+    """A note's lines as the shared landing reader numbers them (CRLF and lone CR read as LF); its final newline ends
+    the last line and opens no empty one."""
+    from oc_landing import scan_note
+    lines = list(scan_note(note or "")[0])
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
 
 
 def _row(store: Store, action_id) -> dict | None:
@@ -694,9 +714,15 @@ class ForkLane:
         return False, why
 
     def _phase_queued(self, row, act) -> tuple:
-        packet, witness, inventory = self._packet(row)
+        try:
+            packet, witness, inventory = self._packet(row)
+        except RequiredSourceGap as gap:
+            # §6.4's required-source rule: retain the gap and route the owned failure to the base, never launch a
+            # packet that names its own hole and looks complete
+            _merge(self.store, row["id"], packet_gap=str(gap)[:400])
+            return self._transfer(row, act, f"its packet cannot be assembled: {gap}")
         self._phase(row, "arm", packet=packet, packet_sha256=_sha(packet), attempt=1, packet_witness=witness,
-                    base_inventory=inventory)
+                    base_inventory=inventory, packet_gap=None)
         return True, f"packet assembled ({len(packet)} characters)"
 
     def _phase_arm(self, row, act) -> tuple:
@@ -1309,49 +1335,198 @@ class ForkLane:
             return {"handle": state.get("handle"), "note": state.get("note") or found["root"].get("note")}
         return asyncio.run(go())
 
+    def _contexts(self, ev) -> list:
+        """The action's ReturnContexts in order (§6.4 item 2): ``evidence.contexts`` when the action carries one per
+        return (an adopted manual self-call's transferred returns, U2U3-L8), else the one ``evidence.context``."""
+        contexts = ev.get("contexts")
+        if isinstance(contexts, list) and contexts:
+            return [context if isinstance(context, dict) else {} for context in contexts]
+        return [ev.get("context") if isinstance(ev.get("context"), dict) else {}]
+
+    def _packet_sources(self, ev) -> list:
+        """§6.4 item 2: each return's current output, with its report-detail children, in source order.
+
+        Each context's ``target`` names its output (its socket, else its series). The note is sliced at its current
+        Result/PARTIAL/Continuation boundary by the shared landing reader, so a preserved instruction prompt is never
+        passed off as new output; an output two returns share is carried once. Each entry carries one
+        ``conductor_loads``-shaped span (identity, digest, revision, line boundary, text) and its children's spans.
+        Anything that cannot be obtained raises ``RequiredSourceGap``."""
+        from oc_landing import read_landing
+        contexts = self._contexts(ev)
+        returns = ev.get("returns") or []
+        if isinstance(ev.get("contexts"), list) and ev["contexts"] and len(contexts) != len(returns):
+            raise RequiredSourceGap(f"{len(returns)} return(s) name {len(contexts)} context(s): a return's output is "
+                                    "not named")
+        order, found = [], {}
+        for index, context in enumerate(contexts):
+            target = context.get("target") or {}
+            handle = target.get("socket") or target.get("series")
+            if not isinstance(handle, str) or not handle.strip():
+                raise RequiredSourceGap(f"return {index + 1} names no output handle")
+            handle = handle.strip()
+            if handle in found:
+                found[handle]["returns"].append(index + 1)
+                continue
+            found[handle] = {"handle": handle, "returns": [index + 1], "page": context.get("page")}
+            order.append(found[handle])
+        documents = self._documents([item["handle"] for item in order])
+        for item in order:
+            document = documents.get(item["handle"])
+            note = document.get("text") if isinstance(document, dict) else ""
+            if not isinstance(note, str) or not note.strip():
+                raise RequiredSourceGap(f"its output {item['handle']} could not be read")
+            landing = read_landing(note)
+            if landing.line is None:
+                raise RequiredSourceGap(f"its output {item['handle']} has no current Result, PARTIAL or Continuation; "
+                                        "its preserved prompt is not new output")
+            lines = _note_lines(note)
+            state = {"result": "Result", "partial": "PARTIAL", "none": "Continuation"}[landing.state]
+            item["span"] = {"source": item["handle"], "source_digest": _sha(note),
+                            "revision_or_modified": document.get("revision_or_modified"),
+                            "start_line": landing.line + 1, "end_line": len(lines),
+                            "selector": {"kind": f"return {'+'.join(str(n) for n in item['returns'])} · "
+                                                 f"current {state}"},
+                            "text": "\n".join(lines[landing.line:])}
+            item["children"] = self._report_details(item["handle"])
+        return order
+
+    def _report_details(self, handle) -> list:
+        """The output's report-detail children in source order, each as a whole-note span with its own handle, title,
+        revision and digest. The inventory is itself a required source: an unreadable one is a gap, never an empty
+        list."""
+        rows = self._children(handle)
+        documents = self._documents([row["handle"] for row in rows])
+        spans = []
+        for row in rows:
+            document = documents.get(row["handle"])
+            if not isinstance(document, dict):
+                raise RequiredSourceGap(f"its report-detail child {row['handle']} could not be read")
+            note = document.get("text") if isinstance(document.get("text"), str) else ""
+            lines = _note_lines(note)
+            spans.append({"source": row["handle"], "source_digest": _sha(note),
+                          "revision_or_modified": document.get("revision_or_modified"),
+                          "start_line": 1, "end_line": max(len(lines), 1),
+                          "selector": {"kind": "report detail", "heading": row["title"]},
+                          "text": "\n".join(lines)})
+        return spans
+
+    def _documents(self, handles) -> dict:
+        """Whole live notes with their revision witnesses (``conductor_loads.point_document`` over the same
+        ``anchor.point.read`` the material uses) → ``{handle: record}``; a record is None when the read failed.
+        Without a Workflowy client the packet's own note reader supplies the text and no revision witness."""
+        import conductor_loads as loads
+        wanted = [handle for handle in dict.fromkeys(handles) if isinstance(handle, str) and handle]
+        found = {}
+        if wanted:
+            try:
+                async def go():
+                    if WORKFLOWY is not None:
+                        client = WORKFLOWY()
+                    else:
+                        from oc_seal import SealClient
+                        client = SealClient()
+                    async with client as wf:
+                        return {handle: loads.point_document(await wf.call(
+                            "anchor", "point.read", {"node_handle": handle, "max_lines": 0,
+                                                     "with_line_numbers": False}), handle)
+                                for handle in wanted}
+                found = asyncio.run(go())
+            except Exception:  # noqa: BLE001 — no client here: the note reader below reads the same text
+                found = {}
+        for handle in wanted:
+            if not isinstance(found.get(handle), dict):
+                try:
+                    note = _lanes()._note(self.sb, handle)
+                except Exception:  # noqa: BLE001 — unreadable and an acknowledged empty note are different facts
+                    note = None
+                found[handle] = ({"identity": handle, "text": note, "revision_or_modified": None}
+                                 if isinstance(note, str) else None)
+        return found
+
+    def _children(self, handle) -> list:
+        """A node's direct children in source order as ``[{"handle", "title"}]``, through the client's own children
+        reader. An inventory that cannot be read is a required-source gap, never an empty list."""
+        if CHILDREN is not None:
+            try:
+                return [{"handle": str(row["handle"]), "title": str(row.get("title") or "")}
+                        for row in CHILDREN(handle) or [] if isinstance(row, dict) and row.get("handle")]
+            except Exception as error:  # noqa: BLE001 — its report detail is unobtainable: the action hands back
+                raise RequiredSourceGap(f"its report-detail children at {handle} could not be listed "
+                                        f"({type(error).__name__}: {error})") from None
+        try:
+            async def go():
+                if WORKFLOWY is not None:
+                    client = WORKFLOWY()
+                else:
+                    from oc_seal import SealClient
+                    client = SealClient()
+                async with client as wf:
+                    return await wf.children(handle)
+            rows = asyncio.run(go())
+        except Exception as error:  # noqa: BLE001 — its report detail is unobtainable: the action hands back
+            raise RequiredSourceGap(f"its report-detail children at {handle} could not be listed "
+                                    f"({type(error).__name__}: {error})") from None
+        out = []
+        for row in rows or []:
+            name = str((row or {}).get("name") or "")
+            found = _lanes()._ap_of(name) or (row or {}).get("uuid")
+            if found:
+                title = re.sub(r"^(?:\[name: not editable\]\s*)?(?:\[ap:[A-Za-z0-9]+\]\s*)?", "", name).strip()
+                out.append({"handle": str(found), "title": title or name})
+        return out
+
+    @staticmethod
+    def _source_witness(span) -> dict:
+        """One packet source's exact witness: identity, digest, revision and line boundary."""
+        return {key: span.get(key) for key in ("source", "source_digest", "revision_or_modified", "start_line",
+                                               "end_line")}
+
     # @beacon[
     #   id=engine-sb@ForkLane._packet,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The fork's packet, assembled once per action (contract 1AJIEE §§6.4, 6.7–6.8): the return's output note with its sha256, the baton, the pending digest lines (read, never taken), the standing sources changed since the base's recorded inventory, the previous job's For the next seat and the act's one mechanical chunk. Baton, deltas and chunk come from conductor_loads.packet_material against _base_inventory (the ReturnContext's, the base's startup record, else an earlier fork action's; none presumes nothing resident); when that material cannot be assembled, U1's whole baton and the self-fetch backstop with the gap named. → text, witness and the inventory used, kept on the action.,
+    #   comment=The fork's packet, assembled once per action (contract 1AJIEE §6.4): each return's current Result/PARTIAL/Continuation, never its preserved prompt, followed by its report-detail children and exact source witnesses. Carry the material projection's baton or U1's whole state when that projection lacks it, the untaken digest, standing-source changes, prior jobs and act chunk. Only an unobtainable required source raises RequiredSourceGap and hands the action to the base; missing act material keeps its focused self-fetch backstop.,
     # ]
     def _packet(self, row) -> tuple:
         """The stored packet (§6.4 items 2–6) → (text, packet witness, the base inventory it was assembled against).
-        P4's material (baton rule, standing deltas, act chunk) when it can be assembled; otherwise P3's whole baton
-        and the focused self-fetch, with the reason named — never an apparently complete packet."""
+
+        The returns are each context's output at its current report boundary with its report-detail children; the
+        baton is P4's material or U1's whole state, including when the material projection lacks its state source.
+        A required return or baton that cannot be obtained raises
+        ``RequiredSourceGap`` (``_phase_queued`` hands the return to the base); a missing act chunk keeps the focused
+        self-fetch backstop."""
         import conductor_bookkeeping as bookkeeping
-        lanes = _lanes()
+        import conductor_loads as loads
         ev = row["evidence"]
-        try:
-            material, inventory = self._material(row, ev)
-        except Exception as error:  # noqa: BLE001 — a named gap; P3's whole baton and the backstop still go
-            material, inventory = None, None
-            material_gap = f"{type(error).__name__}: {error}"[:300]
-        context = ev.get("context") or {}
+        sources = self._packet_sources(ev)
         program = row["program"]
         ids = [r["return_id"] for r in ev.get("returns") or []]
         base = ev.get("base") or {}
         out = [f"# Return packet · fork action {row['id']} · {program}",
                f"Returns, in order: {', '.join(ids)}. Base: {base.get('id')} (Conductor -{base.get('number')}). "
                f"Entry: {ev.get('entry')}. Selection: {(ev.get('selection') or {}).get('reason') or 'manual'}.", ""]
-        target = context.get("target") or {}
-        handle = target.get("socket") or target.get("series")
         out.append("## The return")
-        if handle:
-            note = self._read(handle)
-            out += [f"Output {handle} · sha256 {_sha(note)}", note if note else "(its note could not be read: a gap)"]
-        else:
-            out.append("(the return names no output handle: a gap)")
+        out += [loads._render([item["span"], *item["children"]]) for item in sources]
+        try:
+            material, inventory = self._material(row, ev)
+            if (material.get("baton") or {}).get("state") == "unavailable":
+                raise RequiredSourceGap("the material projection names no current baton")
+        except Exception as error:  # noqa: BLE001 — a named gap; U1's whole baton and the backstop still go
+            material, inventory = None, None
+            material_gap = f"{type(error).__name__}: {error}"[:300]
+        out += ["", "## The current baton (whole)"]
         if material is not None:
-            out += ["", "## The current baton (whole)", material["sections"]["The current baton (whole)"]]
+            out.append(material["sections"]["The current baton (whole)"])
         else:
-            out += ["", "## The current baton (whole)"]
             try:
                 state = self._state(program)
-                out += [f"State {state.get('handle')} · sha256 {_sha(state.get('note'))}", state.get("note") or ""]
-            except Exception as error:  # noqa: BLE001 — a named gap, never an apparently complete packet
-                out.append(f"(the current state could not be read: {type(error).__name__}: {error}; fetch it before "
-                           "writing)")
+            except Exception as error:  # noqa: BLE001 — a required source: the base handles the return
+                raise RequiredSourceGap(f"the current baton could not be read ({type(error).__name__}: {error})") \
+                    from None
+            note = state.get("note") if isinstance(state, dict) else None
+            if not isinstance(note, str) or not note.strip():
+                raise RequiredSourceGap("the current baton could not be read: U1 names no current state note")
+            out += [f"State {state.get('handle')} · sha256 {_sha(note)}", note]
         out += ["", "## Pending decisions since the base's last accepted delivery (read here; not taken)"]
         queued = digest.queued(self.store, program)
         out += [f"- {q.get('source_key') or q['id']}: {q['text']}" for q in queued] or ["- none"]
@@ -1359,30 +1534,34 @@ class ForkLane:
             title = "Standing sources since your base's recorded inventory"
             out += ["", f"## {title}", material["sections"][title]]
         out += ["", "## The previous job on this thread"]
-        page = context.get("page")
-        if page:
-            note = self._read(page)
-            try:
-                section = bookkeeping.parse_return_page(note, page)["sections"]["For the next seat"]
-                out += [f"From {page} · sha256 {_sha(note)}", section]
-            except Exception as error:  # noqa: BLE001
-                out.append(f"(its instruction at {page} could not be read as a U1 page: {type(error).__name__}; "
-                           f"read {page} directly)")
+        pages = list(dict.fromkeys(page for page in (c.get("page") for c in self._contexts(ev))
+                                   if isinstance(page, str) and page.strip()))
+        if pages:
+            for page in pages:
+                note = self._read(page)
+                try:
+                    section = bookkeeping.parse_return_page(note, page)["sections"]["For the next seat"]
+                    out += [f"From {page} · sha256 {_sha(note)}", section]
+                except Exception as error:  # noqa: BLE001 — its handle is named; never an invented precedent
+                    out.append(f"(its instruction at {page} could not be read as a U1 page: {type(error).__name__}; "
+                               f"read {page} directly)")
         else:
             out.append("(no previous job is named for this thread)")
+        required = {"returns": [self._source_witness(item["span"]) for item in sources],
+                    "report_details": [self._source_witness(span) for item in sources for span in item["children"]]}
         if material is not None:
             title = "The act's mechanical material (§6.8)"
             out += ["", f"## {title}", material["sections"][title]]
-            witness = material["witness"]
+            witness = {**material["witness"], **required}
         else:
             out += ["", "## The act's mechanical material (§6.8)",
                     f"Not assembled ({material_gap}): read what the act needs as INDEX directs (the focused "
                     "self-fetch backstop); nothing is presumed resident."]
-            witness = {"unavailable": material_gap}
+            witness = {"unavailable": material_gap, **required}
         return "\n".join(out) + "\n", witness, inventory
 
     def _read(self, handle) -> str:
         try:
             return _lanes()._note(self.sb, str(handle)) or ""
-        except Exception:  # noqa: BLE001 — the packet names the gap
+        except Exception:  # noqa: BLE001 — its caller names the gap
             return ""

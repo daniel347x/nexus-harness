@@ -239,8 +239,10 @@ Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._attempt_done,F
 
 ## The packet
 
-`ForkLane._packet` assembles, once per action: the return's output note with its
-SHA-256; the current baton; the decisions queued since the base's last accepted
+`ForkLane._packet` assembles, once per action: every return's current
+Result/PARTIAL/Continuation, never its preserved prompt, with its report-detail
+children in source order and their handles, revisions, digests and line boundaries;
+the current baton; the decisions queued since the base's last accepted
 delivery (read, not taken); the standing sources that changed since the base's
 recorded inventory; the previous job's *For the next seat* section from the
 thread's page; and the act's mechanical material. The baton, the standing deltas
@@ -254,14 +256,16 @@ resident. The packet's witness and the inventory it used are kept on the action,
 and a fork's reads never update the base's inventory. When that material cannot
 be assembled, the packet carries the whole baton from U1's state and says the act's
 material was not assembled, so the fork reads what the act needs as its index
-directs. A section that cannot be read is named as a gap, never left looking
-complete. The door wraps the stored packet unchanged in the fork's one first
+directs. If a required return, its detail inventory or the whole baton cannot be
+obtained, `_phase_queued` records `packet_gap` and hands the owned return to the
+base through `_transfer`, without launching an incomplete packet. The door wraps
+the stored packet unchanged in the fork's one first
 message (`conductor_fork_return_prompt`): the fork's identity as the current
 Conductor for those returns above it, and below it the one work instruction (judge
 the return, write one return page, stop) ending in the `CONDUCTOR PAGE · [ap:PAGE]`
 transport line.
 
-Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._packet,ForkLane._material,ForkLane._material_context,ForkLane._base_inventory,ForkLane._live_relay,ForkLane._state,ForkLane._read,record_base_inventory,startup_record`;
+Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._packet,ForkLane._packet_sources,ForkLane._report_details,ForkLane._documents,ForkLane._children,ForkLane._phase_queued,RequiredSourceGap,ForkLane._material,ForkLane._material_context,ForkLane._base_inventory,ForkLane._live_relay,ForkLane._state,ForkLane._read,record_base_inventory,startup_record`;
 `scripts/conductor_loads.py:packet_material,startup_material`;
 `scripts/oc_conductor_loads.py:main`;
 `scripts/conductor_fork_return.py:conductor_fork_return_prompt`.

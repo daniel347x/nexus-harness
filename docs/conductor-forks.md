@@ -101,21 +101,29 @@ return page and stop, ending with `CONDUCTOR PAGE · [ap:PAGE]`; no nested fork,
 start, registry rewrite, map refresh, self-resume or Manager question.
 
 The packet (`conductor_loads.packet_material`, rendered with `chunk_text`) holds
-the return's output with its SHA-256; the current ConductorState, identified by
-its inherited whole-copy witness when the base's recorded inventory holds that
-exact version, else whole with prior and current witnesses; the decisions queued
-since the Conductor's last delivery (read, not taken); the previous job's *For
-the next seat*; any changed, new or withdrawn standing source as an identified
-complete replacement; and §6.8's act chunk with resident spans subtracted. The
-base's inventory comes from the context's `base_inventory` or from that base's
-earlier fork actions; its startup record is written by `oc.sh conductor_loads
-summary PROGRAM --record`, run in the base's own turn (INIT's minimal base). A
-base with neither gets a packet that says its inventory is unrecorded: the baton
+each return's current Result, PARTIAL or Continuation — sliced at its boundary by
+the shared landing reader, never the preserved instruction prompt — with its
+report-detail children in source order, each under its own handle, revision and
+source boundary (an action carrying one context per return reads them in that
+order); the current ConductorState, identified by its inherited whole-copy
+witness when the base's recorded inventory holds that exact version, else whole
+with prior and current witnesses; the decisions queued
+since the Conductor's last delivery (read, not taken); each context's previous
+job's *For the next seat*; any changed, new or withdrawn standing source as an
+identified complete replacement; and §6.8's act chunk with resident spans
+subtracted. The base's inventory comes from the context's `base_inventory` or
+from that base's earlier fork actions; its startup record is written by `oc.sh
+conductor_loads summary PROGRAM --record`, run in the base's own turn (INIT's
+minimal base). A base with neither gets a packet that says its inventory is
+unrecorded: the baton
 goes whole, standing sources go as references with their current witnesses, and
-the chunk subtracts nothing. If the material cannot be assembled, the packet names why and
-keeps the whole baton and the focused self-fetch. The packet witness and the
-inventory used are recorded on the action. A retry's packet adds what each
-earlier attempt produced. Detail: [conductor-loads.md](conductor-loads.md).
+the chunk subtracts nothing. A required return or baton that cannot be obtained
+hands the return to the current Conductor with the gap named, and the action
+launches no apparently complete packet; a material failure that still yields the
+whole baton keeps it and the focused self-fetch, with the reason named. The
+packet witness and the inventory used are recorded on the action. A retry's
+packet adds what each earlier attempt produced. Detail:
+[conductor-loads.md](conductor-loads.md).
 
 ## The page and its control block
 

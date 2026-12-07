@@ -126,8 +126,11 @@ def env(monkeypatch, tmp_path):
     env = type("Env", (), {})()
     env.F, env.sb, env.store, env.meta, env.adapter, env.spawns, env.notes = F, sb, store, meta, adapter, spawns, notes_by
     env.native, env.ops, env.policy = Native(env), [], {"conductor_fork": "heavy"}
+    env.children = {}                     # {handle: [{"handle", "title"}]}: the packet's report-detail inventory
     monkeypatch.setattr(return_lanes, "BOARD", lambda s: sb)
     monkeypatch.setattr(return_lanes, "NOTE_READER", lambda handle: notes_by.get(handle, ""))
+    # the packet's report-detail inventory: no children in these fixtures unless a test names them
+    monkeypatch.setattr(F, "CHILDREN", lambda handle: env.children.get(handle, []), raising=False)
     # the fixture programs adopted the return loop by their own DECISION (the policy field) and are live in stage 2
     monkeypatch.setattr(return_lanes, "POLICY_READER", lambda program: {"return_loop": "adopted", **env.policy})
     monkeypatch.setattr(return_lanes, "OBSERVATION_FILE", lambda program: str(tmp_path / "returns.jsonl"))

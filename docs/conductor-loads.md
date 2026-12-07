@@ -106,8 +106,9 @@ time is the revision witness). The base's inventory is the newest of its U3
 records: its startup record (below) or the inventory an earlier fork action of
 it used. Each action keeps its packet witness and that inventory, unchanged, so
 a fork's reads never update its sleeping base. If the
-material cannot be assembled, the packet names why and keeps the whole baton
-and the focused self-fetch.
+material cannot be assembled, the whole baton and the focused self-fetch still
+go when the baton itself can be read; a required return or baton that cannot be
+obtained hands the return to the Conductor with the gap named.
 
 `oc.sh conductor_loads summary PROGRAM [--part N] [--json]` prints the startup
 material (`--init-model-page` supplies INIT's model rule; `--running-relay`
