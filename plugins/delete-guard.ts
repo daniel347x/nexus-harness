@@ -25,6 +25,12 @@ export function statePath(): string {
 
 /** The live switch (state mode.json), else the repository default (config/delete-guard.json), else off: read on
  * every call that holds a delete token, so a mode change needs no restart. */
+// @beacon[
+//   id=delete-guard@readMode,
+//   slice_labels=opc-claude-seats,opc-runtime-code,
+//   kind=ast,
+//   comment=Reads the live delete-guard switch (state mode.json) falling back to startup-pinned sourceRoot()/config/delete-guard.json on every OpenCode shell call matching PREFILTER.,
+// ]
 export async function readMode(paths = [join(statePath(), "mode.json"), join(sourceRoot(), "config/delete-guard.json")]): Promise<string> {
   for (const path of paths) {
     try {

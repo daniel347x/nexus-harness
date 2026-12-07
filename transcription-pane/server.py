@@ -5446,6 +5446,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(413, {"schemaVersion": 1, "status": "size", "error": "glimpse response exceeds 16 MiB wire limit"})
         return self._send(code, raw)
 
+    # @beacon[
+    #   id=opc-pane@Handler._resolve_commit_root,
+    #   slice_labels=opc-pane,opc-runtime-code,
+    #   kind=ast,
+    #   comment=Resolves a 40-hex commit root for /src/companion/<commit>/ or /src/nexus/<commit>/ from the server's startup-pinned source dict or already-materialized SourceStore directory without Git I/O.,
+    # ]
     def _resolve_commit_root(self, repository: str, commit: str, pinned_attr: str) -> pathlib.Path | None:
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
             return None
@@ -5496,6 +5502,12 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return self._glimpse_json(404, {"schemaVersion": 1, "status": "file", "error": "Cannot read NEXUS asset from published snapshot"})
 
+    # @beacon[
+    #   id=opc-pane@Handler._companion_asset_file,
+    #   slice_labels=opc-pane,opc-runtime-code,
+    #   kind=ast,
+    #   comment=Serves companion browser assets (transcription-pane/static files and shared watcher JS) from /src/companion/<commit>/ via _resolve_commit_root with immutable caching and origin guard on guarded assets; returns 404 for unknown or unmaterialized commits.,
+    # ]
     def _companion_asset_file(self, path):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
@@ -5670,9 +5682,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._dispatch,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-runtime-code,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends /oc/* and JSON /api/send through the existing _claude_origin policy before upstream access; stamps served HTML with commit-addressed /src/companion/<commit>/ and /src/nexus/<commit>/ asset URLs (serving pinned or already-materialized immutable commits, 404 unknown), exposes source identity on /api/pane-quiet, routes the explicit Neon process count to its read-only census funnel, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
+    #   comment=Desktop HTTP dispatch sends /oc/* and JSON /api/send through the existing _claude_origin policy before upstream access; HTML routes currently read HTML_ROUTE_MAP from the startup-pinned companion_source and stamp /src/companion/<commit>/ and /src/nexus/<commit>/ via asset_document, exposes source identity on /api/pane-quiet, routes the explicit Neon process count to its read-only census funnel, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
     # ]
     def _dispatch(self):
         parsed = urlsplit(self.path)
