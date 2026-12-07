@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from memory.store import get_meta, set_meta
 from memory.spaces import HOSTED, LOCAL, configured_space
+from memory import codec
 
 URL = "https://openrouter.ai/api/v1/embeddings"
 MODEL = HOSTED.model
@@ -249,14 +250,14 @@ def pending_documents(db, args, *, space=HOSTED, interval_minutes=60, record=Non
     now = int(time.time() * 1000) if now is None else now
     terms, values = ["c.retrievable=1",
         "(v.chunk_id IS NULL OR (d.level IN (1,2) AND v.page_sha IS NOT NULL AND v.page_sha!=d.page_sha))"], [
-        space.name, space.model, space.dimensions * 2]
+        space.name, space.model, *codec.index_sizes(db, space.dimensions)]
     for column, selected in (("level", getattr(args, "levels", None)),
                              ("kind", getattr(args, "kinds", None))):
         if selected:
             terms.append(f"d.{column} IN ({','.join('?' for _ in selected)})")
             values.extend(selected)
     sql = """SELECT c.chunk_id,c.doc_id,d.key,d.level,d.page_sha FROM chunks c JOIN docs d USING(doc_id)
-        LEFT JOIN vec v ON v.chunk_id=c.chunk_id AND v.space=? AND v.model=? AND length(v.v)=?
+        LEFT JOIN vec v ON v.chunk_id=c.chunk_id AND v.space=? AND v.model=? AND length(v.v) IN (?,?)
         WHERE """ + " AND ".join(terms)
     sql += " ORDER BY d.event_ts DESC,d.doc_id DESC,c.seq"
     limit = getattr(args, "limit", None)
@@ -313,19 +314,19 @@ def pending_documents(db, args, *, space=HOSTED, interval_minutes=60, record=Non
 #   id=opc-memory@observe_documents,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Records covered source pages and adopts legacy vector dates after ingest; observations never bypass the hourly cadence and a manual embed is not an ingest.,
+#   comment=Records covered source pages and adopts existing vector dates in float16 or compact storage after ingest; observations never bypass the hourly cadence and a manual embed is not an ingest.,
 # ]
 def observe_documents(db, args, *, space=HOSTED):
-    """Record covered pages after ingest without releasing an early settled refresh."""
+    """Record covered pages in either encoding without bypassing vector cadence."""
     levels = getattr(args, "levels", None) or list(range(1, 7))
     db.execute("""INSERT INTO embedding_docs(doc_key,space,embedded_ts,observed_sha)
         SELECT d.key,?,CASE WHEN EXISTS(
             SELECT 1 FROM chunks c JOIN vec v USING(chunk_id) WHERE c.doc_id=d.doc_id
-            AND v.space=? AND v.model=? AND length(v.v)=?) THEN d.ingested_ts END,d.page_sha
+            AND v.space=? AND v.model=? AND length(v.v) IN (?,?)) THEN d.ingested_ts END,d.page_sha
         FROM docs d WHERE d.level IN (""" + ",".join("?" for _ in levels) + """)
         ON CONFLICT(doc_key,space) DO UPDATE SET observed_sha=excluded.observed_sha
         WHERE embedding_docs.observed_sha IS NOT excluded.observed_sha""",
-        (space.name, space.name, space.model, space.dimensions * 2, *levels))
+        (space.name, space.name, space.model, *codec.index_sizes(db, space.dimensions), *levels))
     db.commit()
 
 
@@ -450,9 +451,16 @@ def make_client(cfg, provider=None):
     return HostedClient(cfg)
 
 
+# @beacon[
+#   id=opc-memory@save_vectors,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Stores witnessed vectors in this index's compact or pre-conversion encoding and marks a refresh complete only when every current target is present in the same named model space.,
+# ]
 def save_vectors(db, batch, matrix, model, partials=None, *, space=HOSTED):
-    """Commit witnessed vectors and stamp the interval only after a refresh completes."""
+    """Commit the index's vector encoding and stamp only a completed refresh."""
     np = numpy_module()
+    vector_sizes = codec.index_sizes(db, space.dimensions)
     if model != space.model or matrix.shape != (
             sum(len(page.texts) for page in batch), space.dimensions):
         raise EmbeddingError("embedding result does not match the named space")
@@ -469,7 +477,7 @@ def save_vectors(db, batch, matrix, model, partials=None, *, space=HOSTED):
                 continue
             vector = sum(weight * value.astype(np.float32) for weight, value in parts)
             vector /= np.linalg.norm(vector)
-            blob = vector.astype("<f2").tobytes()
+            blob = codec.for_index(db, vector)
             cur = db.execute("""INSERT OR REPLACE INTO vec(chunk_id,space,model,v,page_sha)
                 SELECT c.chunk_id,?,?,?,? FROM chunks c JOIN docs d USING(doc_id)
                 WHERE c.chunk_id=? AND c.retrievable=1 AND d.key=? AND d.page_sha=? AND c.norm_sha=?""",
@@ -484,12 +492,12 @@ def save_vectors(db, batch, matrix, model, partials=None, *, space=HOSTED):
                     WHERE doc_key=? AND space=? AND refresh_sha=? AND EXISTS(
                         SELECT 1 FROM docs d WHERE d.key=? AND d.page_sha=? AND NOT EXISTS(
                             SELECT 1 FROM chunks c LEFT JOIN vec v ON v.chunk_id=c.chunk_id
-                            AND v.space=? AND v.model=? AND length(v.v)=?
+                             AND v.space=? AND v.model=? AND length(v.v) IN (?,?)
                             WHERE c.doc_id=d.doc_id AND c.retrievable=1 AND
                             (v.chunk_id IS NULL OR (d.level IN (1,2) AND v.page_sha IS NOT NULL
                                                     AND v.page_sha!=d.page_sha))))""",
                     (int(time.time() * 1000), key, space.name, sha, key, sha,
-                     space.name, model, space.dimensions * 2))
+                      space.name, model, *vector_sizes))
         db.commit()
     except BaseException:
         db.rollback()
@@ -541,10 +549,10 @@ def probe(args, cfg) -> dict:
 #   id=opc-memory@embed_pending,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Keeps L1 and L2 immediate and first-seen documents current while limiting L3-L6 refreshes to the configured interval; retains unchanged text vectors and logs per-document choices with resumable named-space vectors and no local fallback.,
+#   comment=Keeps L1-L2 immediate and L3-L6 on their existing cadence with resumable named-space vectors in the index's storage encoding; compact rows remain current without paid re-embedding and no local fallback is added.,
 # ]
 def embed_pending(args, cfg) -> dict:
-    """Apply per-document cadence, resume unfinished pages, or maintain derived caches."""
+    """Resume named-space vectors in this index's encoding with unchanged cadence."""
     started, db, client = time.monotonic(), args.store, None
     record = {"at": int(time.time() * 1000), "command": "embed", "chunks": 0, "requests": 0,
               "failed_requests": 0, "tokens": 0, "dollars": 0, "exit_code": 0,
@@ -552,6 +560,7 @@ def embed_pending(args, cfg) -> dict:
     try:
         numpy_module()
         space = configured_space(cfg)
+        vector_sizes = codec.index_sizes(db, space.dimensions)
         record.update(space=space.name, dimensions=space.dimensions)
         if getattr(args, "rebuild_cache", False) or getattr(args, "retire_space", None):
             from memory.vectors import maintain
@@ -624,9 +633,9 @@ def embed_pending(args, cfg) -> dict:
             record["remaining_selected"] = sum(1 for ids in documents.values() for cid in ids
                 if not db.execute("""SELECT 1 FROM vec v JOIN chunks c USING(chunk_id)
                     JOIN docs d USING(doc_id) WHERE v.chunk_id=? AND v.space=?
-                    AND v.model=? AND length(v.v)=? AND
+                    AND v.model=? AND length(v.v) IN (?,?) AND
                     (d.level NOT IN (1,2) OR v.page_sha IS NULL OR v.page_sha=d.page_sha)""",
-                    (cid, space.name, space.model, space.dimensions * 2)).fetchone())
+                    (cid, space.name, space.model, *vector_sizes)).fetchone())
     except Exception as exc:
         record.update(reason="embedding failed: " + failure_name(exc), exit_code=1)
     finally:
