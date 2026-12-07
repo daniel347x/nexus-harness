@@ -640,7 +640,12 @@ class Meta:
             backend = _backend(row)
             # its card (P3 [ap:Y1I5DT] E2.1): a host row brings its own (the feed's card, part 2's adapter); an OpenCode
             # one is written here by Program Core's writer (never for history read late: _card_backfill's)
-            observed = backend != "opencode" or row.get("backfill") or backend in silent \
+            # observed only when it changed: busy (running, no read), first seen or cardless, turned idle, updated, or
+            # a turn end read again (UNREAD, waiting); a session the list re-lists at its own cursor is read no more
+            moved_on = (row.get("busy") or old is None or _card(old) is None or old.get("busy")
+                        or (old.get("phase") in (UNREAD, "waiting"))
+                        or float(row.get("recency") or 0) > float(old.get("recency") or 0))
+            observed = backend != "opencode" or row.get("backfill") or backend in silent or not moved_on \
                 or self._write_card(sid, row, report) is not None
             if _card(row) is None and _card(old) is not None:      # its last card stands until its writer's next
                 row["facts"] = {**(row.get("facts") or {}), "card1": _card(old)}

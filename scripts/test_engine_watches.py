@@ -538,44 +538,61 @@ def test_a_stall_after_a_managers_steer_with_no_background_wait_rings_once(targe
     assert kinds(store)[-1] == ("seat.stalled", "manager")
 
 
-def test_both_runtimes_report_an_idle_turn_on_its_own_background_work_as_waiting(monkeypatch):
-    """Meta's production phase readers: busy_reasons for Claude (background tasks, native idle, no pending input),
-    wait_phase's own-shell rule for OpenCode (idle marker, its own running shell): both are `waiting`, never a turn end
-    that could stall."""
-    import oc_seat
-    from engine.meta.feeds import HostClaude, ServerOpenCode
+def opencode_shell_world(monkeypatch, shells):
+    """OpenCode's API faked at its edge (``oc_client``'s own reads, which the card writer makes): one session in /work
+    whose newest message is the closing idle marker, its running shells as given."""
+    import oc_client
+    monkeypatch.setattr(oc_client, "oc_session",
+                        lambda sid: {"id": "ses_I", "location": {"directory": "/work"}})
+    monkeypatch.setattr(oc_client, "oc_get",
+                        lambda path, timeout=None: {} if path == "/api/session/active" else
+                        {"id": "ses_I", "location": {"directory": "/work"}})
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    monkeypatch.setattr(oc_client, "oc_recent_messages", lambda sid, n=20, **kw: [
+        {"id": "msg_idle", "type": "idle", "outcome": "succeeded"}, {"id": "msg_a", "type": "assistant"},
+        {"id": "msg_m", "type": "user"}])                    # newest first, as the server answers
+    monkeypatch.setattr(oc_client, "oc_running_shells",
+                        lambda **kw: {"ses_I": list(shells)} if kw.get("directories") else {})
 
-    class Host:
-        def __call__(self, verb, **kw):
-            return {"owner": "host", "state": "ready", "generation": 3, "last_input_uuid": "u9",
-                    "native_session_state": "idle", "background_tasks": {"b1": {}}, "native_state_required": True}
-    claude = HostClaude()
-    claude._call = Host()
-    assert claude.phase(COND)[0] == "waiting"
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("running", [], "idle, waiting on its own background shell "
-                                                                       "sh1 `oc.sh seat wait ses_W`"))
-    assert ServerOpenCode().phase("ses_dd30f9d92ffek3uCv4qcgVhdMy")[0] == "waiting"
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("done", [], ""))
-    assert ServerOpenCode().phase("ses_dd30f9d92ffek3uCv4qcgVhdMy")[0] == "done"
+
+def test_both_runtimes_report_an_idle_turn_on_its_own_background_work_as_waiting(monkeypatch):
+    """P3 [ap:Y1I5DT] E2.1: the two production card writers, not a phase read. Claude's card_writer.claude_card over a
+    host record idle on its background task (the part 2 fixtures build it) and ServerOpenCode.card over the server's
+    own-shell rule (an idle marker, its own running shell): both cards read `waiting`, never a turn end that could
+    stall; with the shell gone the OpenCode card reads done."""
+    from claude_headless.card_writer import claude_card
+    from engine.meta.feeds import ServerOpenCode
+    from test_session_card import CLAUDE_BASE
+
+    record = {**CLAUDE_BASE, "background_tasks": {"task one": {"status": "running"}}}
+    card = claude_card(record, live=(1, None, 0, None))                  # resident: its own background task runs
+    assert rules.reading(card) == "waiting"
+
+    shell = {"id": "sh_1", "status": "running", "command": "bash oc_seat.sh wait ses_W --max 3000",
+             "metadata": {"sessionID": "ses_I"}}
+    opencode_shell_world(monkeypatch, [shell])
+    assert rules.reading(ServerOpenCode().card("ses_I")) == "waiting"
+    opencode_shell_world(monkeypatch, [])
+    assert rules.reading(ServerOpenCode().card("ses_I")) == "idle"
 
 
 def test_an_opencode_conductor_idle_on_its_own_background_shell_is_waiting_logged_and_never_rung(monkeypatch):
-    """The OpenCode half of "waiting" from its production reader to the verdict: ServerOpenCode.phase over
-    oc_seat.wait_phase's own-shell rule (OpenCode's API faked at its edge, test_oc_doorbell.shell_world), decided by
-    the watches with the shipped table: seat.waiting, log only, naming the shell."""
+    """The OpenCode half of "waiting" from its production card writer to the verdict (P3 [ap:Y1I5DT] E2.1):
+    ServerOpenCode.card over the server's own-shell rule (OpenCode's API faked at its edge, ``oc_client``'s reads),
+    decided by the watches with the shipped table: seat.waiting, log only, naming the background work it waits on."""
     from engine.meta.feeds import MemoryOpenCode, ServerOpenCode
-    from test_oc_doorbell import shell_world
     shell = {"id": "sh_1", "status": "running", "command": "bash oc_seat.sh wait ses_W --max 3000",
              "metadata": {"sessionID": "ses_I"}}
-    shell_world(monkeypatch, shells=[shell])
-    monkeypatch.setattr(MemoryOpenCode, "phase", lambda self, sid: ServerOpenCode().phase(sid))
+    opencode_shell_world(monkeypatch, [shell])
+    monkeypatch.setattr(MemoryOpenCode, "card", lambda self, sid, **kw: ServerOpenCode().card(
+        sid, session=None, **{k: v for k, v in kw.items() if k != "session"}))   # the server's record, read at its edge
     store, world = Store.memory(), World("ses_I")
     sb = W.Watches(store)
     watched(store, target="ses_I")
     run(sb, world.turn("done"), T0)                                      # its idle marker, its own shell running
     waiting = [e for e in store.events() if e["kind"] == "seat.waiting"]
     assert world.rings == [] and kinds(store)[-1] == ("seat.waiting", "resume") and waiting[-1]["delivery"] == "log only"
-    assert waiting[-1]["said"] == "idle, waiting on its own background shell sh_1 `bash oc_seat.sh wait ses_W --max 3000`"
+    assert waiting[-1]["said"] == "1 background task running"   # P3 E2.1: the card's reason, never the host's words
 
 
 def test_a_self_resumed_conductor_is_followed_never_rung_even_when_the_registry_lags_its_stop():

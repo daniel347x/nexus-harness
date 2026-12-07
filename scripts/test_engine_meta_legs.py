@@ -87,7 +87,9 @@ def feeds(recs: MemoryRecords | None = None, *, cards=()) -> dict:
 
 
 def worker_card(**kw) -> dict:
-    return card(WORKER, program=PROG, socket=LIVE, busy=True, created=T0 - 600, **kw)
+    # P3 E2.1: the worker's ignition fact (it took its launch input) is what makes its leg a running line; its card/1
+    # is the feed's now, so a row written from a raw host card alone reads unknown (the earlier engine's did).
+    return card(WORKER, program=PROG, socket=LIVE, busy=True, created=T0 - 600, last_input_uuid="u1", **kw)
 
 
 def earlier_engine(store: Store, sockets=(STOP, DONE, LIVE)) -> Store:

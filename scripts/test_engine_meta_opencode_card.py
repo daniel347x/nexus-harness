@@ -63,26 +63,30 @@ def opencode_session(updated: float) -> dict:
 
 
 def test_cf06_an_idle_session_listed_again_has_its_inbox_read_and_a_parked_input_reads_waiting():
+    """Ledger BTDR9K CF-06, re-expressed on card/1 (P3 [ap:Y1I5DT] E2.1): an idle session listed again is not read; one
+    updated while idle has its inbox read inside the card writer's one observation (``card_reads``, never ``pending``),
+    which names an unreadable read and changes nothing; a parked input makes its card read waiting, and no turn ends."""
     meta, f, _ = build()
     f["opencode"].write(opencode_session(T0))
     assert meta.step(T0)["errors"] == []
     assert meta.step(T0 + 5)["errors"] == []                             # re-listed at the cursor, not updated: no read
-    assert meta.session(SID).state.value == "idle" and f["opencode"].inbox_reads == []
+    assert meta.session(SID).state.value == "idle" and f["opencode"].card_reads == [SID]
+    assert f["opencode"].inbox_reads == []                               # the card writer's observation, not pending()
     events = len(meta.changes().events)
-    reader = f["opencode"].pending
+    writer = f["opencode"].card
 
-    def down(_sid):
+    def down(*_a, **_k):
         raise ConnectionError("inbox unreadable")
-    f["opencode"].pending = down
+    f["opencode"].card = down
     f["opencode"].write(opencode_session(T0 + 8))
     report = meta.step(T0 + 8)
-    assert any(line.startswith(f"inbox {SID}") for line in report["errors"])   # named; nothing else changes
+    assert any(line.startswith(f"card {SID}") for line in report["errors"])   # named; nothing else changes
     assert meta.session(SID).state.value == "idle"
-    f["opencode"].pending = reader
+    f["opencode"].card = writer
     f["opencode"].inboxes[SID] = [{"id": "msg_queued"}]                 # the App's queued send (resume=False)
     f["opencode"].write(opencode_session(T0 + 10))
     assert meta.step(T0 + 10)["errors"] == []
-    assert f["opencode"].inbox_reads == [SID]
+    assert f["opencode"].card_reads == [SID, SID]                       # the first pass's and this update's
     assert meta.session(SID).state.value == "waiting"
     assert len(meta.changes().events) == events                         # no turn ended: nothing announced
 
@@ -116,7 +120,10 @@ def test_the_opencode_observation_is_read_before_the_claude_hosts():
 
 def test_a_failed_location_makes_only_its_sessions_unknown(monkeypatch):
     """§2.5: each loaded location's shell registry is read on its own; a failure there leaves that location's sessions
-    unknown and the others stand (the production reader, then the fresh batch through it)."""
+    unknown and the others stand (the production reader, then the fresh batch through it). P3 [ap:Y1I5DT] E2.1: the
+    fresh batch's reading is the card writer's — a session on the failed location gets an unknown card (production:
+    ``ServerOpenCode.card`` raises from the failed read, ``opencode.observe`` keeping it unknown), so the double's
+    card writer is scripted with that same unknown card by its phase."""
     import oc_client
     from engine.meta.feeds import ServerOpenCode
 
@@ -135,7 +142,7 @@ def test_a_failed_location_makes_only_its_sessions_unknown(monkeypatch):
         f["opencode"].write({**opencode_session(T0), "id": sid, "location": {"directory": where}})
     assert meta.step(T0)["errors"] == []
     f["opencode"].running_shells = {"ses_good0001": [{"id": "sh_1", "status": "running"}]}
-    f["opencode"].failed_locations = {"/bad"}
+    f["opencode"].phases["ses_bad00001"] = ("unknown", "its background shells could not be read (503 location)")
     got = meta.sessions(["ses_good0001", "ses_bad00001", "ses_good0002"], fresh=True)
     assert {sid: view.state.value for sid, view in got.items()} == {
         "ses_good0001": "waiting", "ses_bad00001": "UNKNOWN", "ses_good0002": "idle"}

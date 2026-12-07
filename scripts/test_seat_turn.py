@@ -312,19 +312,20 @@ def test_one_public_call_and_the_readers_private_to_their_adapter():
 
 def test_the_live_event_rings_through_a_real_keeper_and_the_one_call(monkeypatch):
     """[ap:RVDI86]: Meta.step and Switchboard.step with the fix's live event ([ap:FEJ9TL]-004, input_too_large) give
-    the fix's ring (seat.failed, the batch, nobody waiting), and every turn end they read came from seat_turn.turn_end."""
+    the fix's ring (seat.failed, the batch, nobody waiting). P3 E2.1: the turn end comes from the session's card/1 (the
+    one call is now phase(card) through rules' table), so Meta never calls seat_turn.turn_end."""
     import test_engine_keeper as K
     asked = []
     real = seat_turn.turn_end
     monkeypatch.setattr(seat_turn, "turn_end", lambda sid, **kw: asked.append(sid) or real(sid, **kw))
     for target, ends in ((K.OC, K.transcript(K.T0, K.INPUT_TOO_LARGE)),
-                         (K.COND, {"record": K.ENDED_ON_U2, "receipts": {"u2": K.turn_receipt(K.PROMPT_TOO_LONG)}})):
+                         (K.COND, {"record": K.ENDED_ON_U2, "card": {"phase": "failed", "error": "Prompt is too long"}})):
         asked.clear()
         s, rings = K.a_conductor_after_a_peers_message(monkeypatch, K.T0, target=target, ends=ends)
         ended, verdicts = K.told(s)
         assert [p for p, _ in ended] == ["failed"] and verdicts == [("seat.failed", "peer", "batch")]
         assert [(r["kind"], r["event"], r["class"]) for r in rings] == [("failed", "seat.failed", "batch")]
-        assert asked and set(asked) == {target}
+        assert asked == []                                    # P3 E2.1: no turn end read of Meta's own
 
 
 # ------------------------------------------------------------------------------- P22: read_state, seat state CLI, single-read info, fail-closed shells
