@@ -84,9 +84,10 @@ def test_native_manager_fork_bell_uses_existing_socketless_turn_reply_wait(monke
 
 @pytest.mark.parametrize("reply", [
     "**Reading plan (Round 1):**\nRead the map, then the code.",
-    "[ap:RESULT99]\nROUTE: PROCEED\nPrograms:\n- none · No program was needed.",
     "[ap:RESULT99]\nROUTE: PROCEED\nWorker: native worker",
     "ROUTE: PROCEED\nWorker: native worker\nPrograms:\n- none · No program was needed.",
+    "[ap:RESULT99]\n**Reading plan:**\nI will read the map and report later.",
+    "[ap:RESULT99]\nROUTE: PROCEED\nWorker: native worker\nPrograms:\n",
 ])
 def test_native_bell_rejects_prose_or_incomplete_report_headers(monkeypatch, native_bell, capsys, reply):
     def wait(eid, **kwargs):
@@ -98,6 +99,22 @@ def test_native_bell_rejects_prose_or_incomplete_report_headers(monkeypatch, nat
     monkeypatch.setattr(oc_agy, "connect", lambda: host)
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=1, caller=None) == 4
     assert not host.sent and "fork done" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("body", [
+    "\nThe quick program is running.\n\nROUTE: PROCEED+NOTE\nComparison.\nWorker: native worker\n",
+    "\nThe independent audit is running. Its answer will arrive when the program stops.\n",
+    "ROUTE: PROCEED\n",
+])
+def test_native_bell_accepts_narrative_reports_with_optional_metadata(monkeypatch, native_bell, body):
+    report = "[ap:RESULT99]\n" + body + "\nPrograms:\n- none · The fork completed the job itself."
+
+    def wait(eid, **kwargs):
+        kwargs["result_text"].append(report)
+        return 0
+    monkeypatch.setattr(oc_agy, "wait_turn", wait)
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: pytest.fail("a reported fork needs no continuation"))
+    assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=1, caller=None) == 0
 
 
 @pytest.mark.parametrize("followup", ["report", "another plan", "still running"])
@@ -130,11 +147,40 @@ def test_zero_tool_native_fork_gets_one_receipt_keyed_continue_then_an_honest_be
     assert output.count("continuing once") == 1 and "✅" not in output
     assert ("fork done:" in output) == (followup == "report")
     if followup != "report":
-        # Re-arming cannot create a second continuation, even after an unrelated input.
-        host.records[EID2]["last_input_uuid"] = str(uuid.uuid4())
+        # Re-arming follows the existing continuation instead of treating its receipt as attention.
         waits.clear()
-        assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == 4
-        assert len(host.sent) == 1
+        assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == expected
+        assert len(host.sent) == 1 and len(waits) == 2
+        assert waits[1]["message_uuid"] == host.sent[0]["message_uuid"]
+
+
+@pytest.mark.parametrize("outcome", ["reported", "pending", "another plan"])
+def test_native_rearm_follows_admitted_continuation_after_collecting_an_older_plan(
+        monkeypatch, native_bell, outcome):
+    continuation = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{EID2}:manager fork plan continuation"))
+    host = ManagerHost(manager_record(
+        id=EID2, execution_id=EID2, labels={"kind": "fork", "fork_source": "manager"},
+        hook_coverage={"state": "observed", "counts": {"PreToolUse": 0}},
+        last_input_uuid=continuation))
+    host.receipts[(EID2, continuation)] = {"status": "accepted", "completed": False}
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
+    waited = []
+
+    def wait(eid, **kwargs):
+        waited.append(kwargs["message_uuid"])
+        if kwargs["message_uuid"] is None:
+            kwargs["result_text"].append("**Reading plan (Round 1):**")
+            return 0
+        assert kwargs["message_uuid"] == continuation
+        if outcome == "pending":
+            return 2
+        kwargs["result_text"].append(native_bell if outcome == "reported" else "Another reading plan.")
+        return 0
+    monkeypatch.setattr(oc_agy, "wait_turn", wait)
+    assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == {
+        "reported": 0, "pending": 2, "another plan": 4,
+    }[outcome]
+    assert waited == [None, continuation] and host.sent == []
 
 
 def test_targeted_native_turn_wait_does_not_collect_an_older_settled_card(monkeypatch, capsys):
