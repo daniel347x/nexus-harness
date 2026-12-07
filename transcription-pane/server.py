@@ -3601,7 +3601,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._marks_route,
     #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; a promised-batch kind's POST may carry an operationId, and its reply carries the kind's operation receipt (confirmed|uncertain, per-key prior/result values) additively. GET uncached=1 asks the kind to re-read past a matching stamp. item-favorites is the same ItemStars instance the item-stars alias uses, including when a test injects server.item_stars. A MarkError payload is merged into the failure envelope, so a failed promised-batch publication answers 502 with that receipt and the fresh entries when the read works; a MarkError with no payload answers the same bytes as before. Note-capable kinds extend their existing writes with C8 and expose only the on-demand key plus versions=1 query; stores still own every fresh read lock and canonical publication. No bespoke note route or replay authority.,
+    #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; item-favorites reads the shared ItemStars by revision and at most 200 entries per page with after and limit kept separate from its shard. GET uncached=1 rereads past a matching stamp. Promised-batch POST replies retain their operationId receipt and a MarkError payload merges into the same failure envelope. Note-capable kinds keep C8 and the on-demand key plus versions=1 query; stores own every fresh read lock and publication. No bespoke note route replay authority or second item store.,
     # ]
     def _marks_route(self, kind, query):
         """One route for every mark kind; the kind (marks.py) addresses, reads, validates and writes its documents."""
@@ -3622,8 +3622,10 @@ class Handler(BaseHTTPRequestHandler):
                         raise ReaderError(400, 'schema', 'note versions take exactly key= and versions=1 on a note kind')
                     return self._json(200, handler.note_versions(args['key']))
                 uncached = args.get('uncached') == '1'
-                return self._json(200, handler.read(handler.shard_of(args), None if uncached else args.get('rev'),
-                                                    uncached=uncached))
+                paging = {name: args[name] for name in ('after', 'limit') if name in args} if kind == 'item-favorites' else {}
+                revision = args.get('rev') if kind == 'item-favorites' or not uncached else None
+                return self._json(200, handler.read(handler.shard_of(args), revision,
+                                                    uncached=uncached, **paging))
             if self.command != 'POST':
                 raise ReaderError(405, 'method', 'marks are GET or POST only')
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':

@@ -38,6 +38,12 @@ def pane(tmp_path, monkeypatch):
                                              showcase=httpd.showcase, ledger=lambda: {})
     httpd.program_cards, httpd.history_archive = ProgramCards(), HistoryArchive()
     httpd.claude_reader, httpd.opencode_programs = RecordingFacade(), RecordingPrograms()
+    httpd.program_card_snapshot = server.pane_program_cards.SnapshotBuilder(
+        httpd.program_cards, httpd.session_pins, httpd.session_universe, interval=3600,
+        pauses=lambda cores: server.pane_program_cards.pauses(
+            httpd, httpd.program_cards, httpd.session_pins, httpd.session_universe),
+        seals=lambda: server.pane_program_cards.seal_block(httpd)).start()
+    httpd.program_card_snapshot.refresh(wait=True)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -46,11 +52,14 @@ def pane(tmp_path, monkeypatch):
         httpd.shutdown()
         httpd.server_close()
         thread.join()
+        httpd.program_card_snapshot.close()
         httpd.history_archive._close()
 
 
 def request(pane, route='/api/bookmarks', method='GET', data=None, headers=()):
     httpd, _ = pane
+    if route.split('?', 1)[0] == '/api/program-cards':
+        httpd.program_card_snapshot.refresh(wait=True)
     body = json.dumps(data).encode() if data is not None or method == 'POST' else None
     conn = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=15)
     # Keep duplicate fields intact to exercise the shared phone-origin guard.

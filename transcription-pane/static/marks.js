@@ -265,7 +265,7 @@
   //   id=opc-pane@opcMarks.openKind,
   //   slice_labels=opc-pane,opc-marks,opc-rounds,
   //   kind=ast,
-  //   comment=The one ordered marks core for both client forms. A read asked while a GET is in flight settles from one follow-up shared by that turn's calls and launched without waiting for the earlier GET; a superseded GET stays outstanding and cannot repaint, clear the newer read, settle its waiters, mark the kind unavailable, or advance the fence. A reply adopts only when it still owns the lane and is still the newest under the order fence and the watched generation; a late reply cannot repaint over a newer one. A failed read keeps the last good document and sets unavailable, quietly; only a 404 makes the kind gone. A keyed reply that carries no list leaves status, entries and the order fence alone, so a list read already in flight is still adopted. A failed or uncertain write re-reads without rev so a rollback cannot freeze behind unchanged. writesUsable is not gone; listKnown is a read that has succeeded. recoverRead asks for an uncached read so a same-size restore is visible. Operations keep their captured owner, chunks and previous values through watch changes.,
+  //   comment=The one ordered marks core for both client forms. Item favourites assemble revisioned pages within one existing read job and adopt only the complete same-revision document; a moved revision restarts the assembly and a superseded job stops fetching. The unchanged envelope and every existing adoption fence stay in place. A read asked during a GET shares one follow-up launched without waiting for the earlier GET; the superseded GET cannot repaint clear the newer lane settle its waiters or advance the fence. A failed read keeps the last good document quietly; only a 404 makes the kind gone. Keyed replies without a list leave status entries and the order fence alone. Failed writes reread without rev; recoverRead bypasses the stat witness. Operations keep their captured owner chunks and previous values through watch changes.,
   // ]
   function openKind(name, spec) {
     const sharded = spec.shape === 'sharded';
@@ -339,6 +339,37 @@
       else if (!job.fields && lane.revision) params.set('rev', lane.revision);
       return params.toString();
     };
+    if (name === 'item-favorites') {
+      // Keep the whole walk inside launchRead's one job. finishRead remains the sole adoption owner.
+      lane.fetch = async (initial, init) => {
+        if (init?.method && init.method !== 'GET') return call(initial, init);
+        const job = lane.inflight;
+        let url = initial, assembled = null;
+        for (;;) {
+          let page = await call(url);
+          if (lane.inflight !== job || job.seen !== lane.writes || job.gen !== lane.generation || job.scope !== lane.scope())
+            return page;  // finishRead's unchanged fence refuses this superseded or pre-write answer.
+          if (page?.unchanged) return page;
+          page = spec.normalize ? spec.normalize(page) : page;
+          if (!object(page?.entries)) throw new Error('unreadable item favourites page');
+          if (!assembled || assembled.revision !== page.revision) {
+            assembled = {...page, entries: {...page.entries}, retainedNotes: {...(page.retainedNotes || {})},
+              retainedNoted: {...(page.retainedNoted || {})}};
+          } else {
+            Object.assign(assembled.entries, page.entries);
+            Object.assign(assembled.retainedNotes, page.retainedNotes || {});
+            Object.assign(assembled.retainedNoted, page.retainedNoted || {});
+          }
+          assembled.nextAfter = page.nextAfter || null;
+          if (!assembled.nextAfter) return assembled;
+          const params = new URLSearchParams(initial.split('?')[1] || '');
+          params.delete('uncached'); // The first page already performed the deliberate fresh read.
+          params.set('rev', page.revision);
+          params.set('after', assembled.nextAfter);
+          url = route + '?' + params;
+        }
+      };
+    }
     lane.onRead = data => acceptRead(data);
     lane.onReadError = (error, job) => {
       const keyed = job.fields && Object.keys(job.fields).length;
