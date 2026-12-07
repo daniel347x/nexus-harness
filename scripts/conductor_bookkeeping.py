@@ -6185,6 +6185,17 @@ async def _handoff_seat(journal, *, runtime):
         if receipt.get("status") == "not sent" and receipt.get("not_sent") is True:
             receipt.update(await _await(runtime.launch_handoff(journal=journal, facts=journal.data["startup_facts"])))
             journal.save()
+        elif receipt.get("status") == "dead" and receipt.get("dead_before_input"):
+            # The stored successor is a Claude start the launch owner's own rule proves dead before any input:
+            # nothing of it exists to adopt or preserve, so seat a fresh one exactly as the un-sent intent case
+            # does. The dead ids stay on the receipt as the evidence they are; a start the rule cannot excuse
+            # never reaches this branch and keeps today's doubt (no replacement, no absence).
+            receipt["replaced_dead"] = {"ids": list(dict.fromkeys([
+                *(receipt.get("replaced_dead") or {}).get("ids", []), *receipt["dead_before_input"]])),
+                                        "basis": receipt.get("evidence", {}).get("basis")}
+            journal.save()
+            receipt.update(await _await(runtime.launch_handoff(journal=journal, facts=journal.data["startup_facts"])))
+            journal.save()
     if receipt.get("status") != "bound":
         if receipt.get("status") == "absent" and receipt.get("absence_proven"):
             journal.data["manual_resume"] = journal.plan["handoff"]["resume_sentence"]
@@ -6829,14 +6840,13 @@ class BookkeepingRuntime:
     #   id=conductor-bookkeeping@BookkeepingRuntime.arm_returns,
     #   slice_labels=opc-basic,opc-engine,
     #   kind=ast,
-    #   comment=U2 §6.3 wait hand-off for an adopted program: submits U1's exact arming request to oc.sh switchboard return-arm --file F --json through oc_switchboard.run_verb (never the engine store) and answers {armed, owner: Switchboard, watches} only when the Switchboard's receipts acknowledge every target; any other answer is armed False with its reason, so the caller keeps every bounded observer and its re-arm command.,
+    #   comment=U2 §6.3 custody acknowledgement through return-arm and the external-script verb boundary, never the engine store: require the same operation and receipts for every native or explicit wait target, or the synthetic clock-only target. A no-start operation with no obligations accepts the exact empty receipt, without an arming failure or caller wait. Missing custody keeps the existing bounded observers and their re-arm commands.,
     # ]
     async def arm_returns(self, request):
         """U2 §6.3 boundary: arm U1's exact targets with the return loop's owner, the Switchboard.
 
-        Custody is acknowledged only when the verb's receipts name every requested target
-        (``OPERATION:LABEL``, armed now or adopted from an earlier identical arming); otherwise
-        the answer is ``armed: False`` with the verb's own words, and U1 keeps its observers.
+        Acknowledge every requested native, explicit-wait or clock-only label, or exact empty custody for a
+        no-obligation operation. Otherwise U1 keeps its observers with the verb's own missing-custody reason.
         """
         import oc_switchboard
         handle, path = tempfile.mkstemp(prefix="oc-return-arm-", suffix=".json")
@@ -6851,10 +6861,19 @@ class BookkeepingRuntime:
         except ValueError:
             got = None
         operation = request.get("operation")
-        wanted = {f"{operation}:{t.get('label') or 'job:' + str(t.get('job'))}" for t in request.get("targets") or []}
+        from conductor_return_rules import parse_then
+        targets = request.get("targets") or []
+        then = parse_then(request.get("then"), jobs=[{"key": t["job"]} for t in targets if t.get("job") is not None])
+        labels = {t.get("label") or "job:" + str(t.get("job")) for t in targets}
+        labels.update(f"wait:{wait['key']}" for wait in then.get("waits") or [])
+        if not labels and any(rule["after"].get("kind") == "clock" and rule["action"]["kind"] in ("page", "start")
+                              for rule in then.get("rules") or []):
+            labels.add("clock")
+        wanted = {f"{operation}:{label}" for label in labels}
         named = {r.get("armed") or r.get("adopted") for r in (got or {}).get("receipts") or [] if isinstance(r, dict)}
-        if isinstance(got, dict) and wanted and wanted <= named and got.get("watches"):
-            return {"armed": True, "owner": "Switchboard", "watches": list(got["watches"]),
+        if isinstance(got, dict) and got.get("operation") == operation and wanted <= named and (
+                bool(got.get("watches")) if wanted else not got.get("watches") and not named):
+            return {"armed": True, "owner": "Switchboard", "watches": list(got.get("watches") or []),
                     "commitments": list(got.get("commitments") or []), "receipts": got.get("receipts")}
         missing = sorted(wanted - named)
         why = (f"oc.sh switchboard return-arm exit {code}: {' '.join(str(text).split())[-400:]}" if code != 0
@@ -7161,12 +7180,15 @@ class BookkeepingRuntime:
     #   id=conductor-bookkeeping@BookkeepingRuntime.reconcile_handoff,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Observe the stored self-resume through the complete registry native identity and accepted ignition evidence; adopt a bound successor finish archival through its owner or retain the exact existing recovery instructions. Unverified typed Conductor records never prove creation absence or permission to launch.,
+    #   comment=Observe self-resume through registry identity and accepted ignition evidence; adopt a bound successor or retain its existing recovery instructions. Reuse the launch owner's row identity and dead_before_input rule for inventoried, stored or bound Claude candidates: a proved no-input death is replaceable, not UNKNOWN or creation absence. The seat step retains the dead ids and uses the same operation without a new retry budget.,
     # ]
     async def reconcile_handoff(self, *, journal, receipt):
-        """Read evidence only: an unresolved native create or send never becomes a new launch."""
+        """Read evidence only: an unresolved native create or send never becomes a new launch, and a successor the
+        launch owner's row identity and death rule apply equally to inventoried, stored and bound candidates.
+        A proved no-input death is reported for replacement without a new retry budget."""
         from oc_binding import row_session_id
         from oc_common import ap_core
+        import oc_launch
         from oc_receipt import read_receipt
         from oc_registry import live_registry, read_registry, closed
         number = receipt["number"]
@@ -7200,6 +7222,7 @@ class BookkeepingRuntime:
                 return {**result, "error": "The stored native ids and registry binding disagree; preserve both and reconcile.",
                         "candidates": ids, "binding": row}
             target = target or receipt.get("target") or owner_session
+            dead = []
             if not target:
                 # Creation stamps these identities; a title is never read.
                 predecessor = row_session_id(journal.plan["session"])
@@ -7211,15 +7234,24 @@ class BookkeepingRuntime:
                         oc_launch.claude_records, None, required=True, program=journal.program)
                     _require(records is not None and not why, why or "The Claude inventory is unavailable.",
                              step="seat the successor", outcome="unknown")
-                    candidates = [r["execution_id"] for r in records.values() if
-                                  oc_launch.conductor_matches_row(r, program=journal.program, n=number, claude=True)]
-                    unverified = [r["execution_id"] for r in records.values()
-                                  if r["execution_id"] not in existing_sids and r["execution_id"] not in candidates
-                                  and oc_launch.conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))
-                                  and ((r.get("labels") or {}).get("launched_by") == predecessor
-                                       or ((r.get("labels") or {}).get("registry_n") is None
-                                           and (str((r.get("labels") or {}).get("program_core") or "").upper() == core
-                                                or (ap_core(str(r.get("program") or "")) or "").upper() == core)))]
+                    labelled = [r for r in records.values() if
+                                oc_launch.conductor_matches_row(r, program=journal.program, n=number, claude=True)]
+                    loose = [r for r in records.values()
+                             if r["execution_id"] not in existing_sids
+                             and not oc_launch.conductor_matches_row(r, program=journal.program, n=number, claude=True)
+                             and oc_launch.conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))
+                             and ((r.get("labels") or {}).get("launched_by") == predecessor
+                                  or ((r.get("labels") or {}).get("registry_n") is None
+                                      and (str((r.get("labels") or {}).get("program_core") or "").upper() == core
+                                           or (ap_core(str(r.get("program") or "")) or "").upper() == core)))]
+                    # A Claude start this row's own labels claim, which the launch owner's rule proves dead before
+                    # any input, is neither a successor to adopt nor a doubtful one: dead_before_input excuses that
+                    # exact record as no earlier Conductor and no clash (ff14711c), so the seat step replaces it.
+                    # The rule is applied on its own boundary, the row-stamped records; every other record, and
+                    # every row-stamped start the rule cannot excuse, keeps today's doubt (no absence, no replacement).
+                    dead = [r["execution_id"] for r in labelled if oc_launch.dead_before_input(r)]
+                    candidates = [r["execution_id"] for r in labelled if not oc_launch.dead_before_input(r)]
+                    unverified = [r["execution_id"] for r in loose]
                 elif predecessor.startswith("agy-"):
                     import oc_launch
                     _, records, why = await asyncio.to_thread(
@@ -7258,6 +7290,15 @@ class BookkeepingRuntime:
                     return {**result, "candidates": unverified,
                             "error": "An unverified native Conductor candidate remains without its row stamp; neither a successor binding nor its absence is established."}
                 elif receipt.get("child_finished"):
+                    # The owner finished and the complete native inventory holds no live successor. A start it
+                    # proves dead before any input is no absent successor either: it is the dead case the seat
+                    # step replaces, never creation absence (which prints the manual resume sentence and stops).
+                    if dead:
+                        return {**result, "status": "dead", "phase": "dead before input",
+                                "dead_before_input": dead, "lifecycle": "replaceable",
+                                "evidence": {"registry_row": row, "native_candidates": [],
+                                             "basis": "The owner finished; the only native start it names died before "
+                                                      "any input was accepted, which the launch owner's own rule excuses."}}
                     return {**result, "status": "absent", "phase": "no successor created", "absence_proven": True,
                             "evidence": {"registry_row": row, "native_candidates": [],
                                          "basis": "The owner finished and the complete native inventory has no successor identity."}}
@@ -7283,6 +7324,17 @@ class BookkeepingRuntime:
                      await self._handoff_native_evidence(target, number=number, program=journal.program))
             result["native_evidence"] = proof
             result["phase"] = "ignited" if proof.get("first_send") else "created"
+            # The stored successor is a Claude start the launch owner's own rule proves dead before any input: no
+            # input was ever accepted and nothing is pending, so this is no successor to preserve and no creation
+            # absence to report. oc_launch.dead_before_input is the one classification (ff14711c); reuse it.
+            if (target.startswith("cc-") and isinstance(proof.get("record"), dict)
+                    and oc_launch.conductor_matches_row(proof["record"], program=journal.program, n=number, claude=True)
+                    and oc_launch.dead_before_input(proof["record"])):
+                return {**result, "status": "dead", "phase": "dead before input",
+                        "dead_before_input": [target], "lifecycle": "replaceable",
+                        "evidence": {"registry_row": row, "native_candidates": [],
+                                     "basis": "The stored successor's Claude record proves it died before any input "
+                                              "was accepted; the launch owner's own rule excuses that start."}}
             if not (proof.get("identity_verified") and proof.get("first_send") and bound):
                 return {**result, "error": "The existing successor is not yet proved ignited and bound; follow the stored launch owner's recovery instructions.",
                         "binding": row}

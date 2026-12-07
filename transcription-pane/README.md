@@ -30,7 +30,14 @@ shows View, and View's Show in conversation shows a hidden conversation again. E
 nothing else uses) over a thin rule across the pane, all seven in one line (`.pane-title`, the same in `style.css` and
 `sessions.css`; the sessions frame starts at its top for it; Rounds and ★ Starred's lists keep their own headings off there).
 **agy acp --login (WSL)**, under the desktop header's title and always visible, copies the Neon sign-in command
-in one click; paste it in a WSL terminal. **Usage**, right of the header's **Status**, shows or hides the Claude
+in one click; paste it in a WSL terminal. The separate **#** button immediately to its left counts the machine's
+live processes whose executable is exactly `agy` or a path ending `/agy`, through `oc.sh neon_close --open --json`.
+It shows **0 Neon sessions open: safe to sign in**, or the nonzero count and **not safe to sign in**, in large text,
+then names each process by program handle and phrase, a known standing role, or **quick session**. An unmatched
+process says **not on the host's list**; host records enrich names but never decide the count. Each press reads
+again without a cache or timeout; an unreadable count is unavailable, never zero. Copy remains a separate plain
+copy, with no confirmation or state gate. This census endpoint needs the guarded pane-server restart after
+publication, then a desktop page reload. **Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
 Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **?** after ☀
 at the end of the top row), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.

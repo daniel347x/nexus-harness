@@ -66,6 +66,9 @@ acknowledged for every target, the receipt keeps `Wait owner: caller`, records
 with the bounded caller-owned waits above and their exact re-arm commands; no
 job is started again. A foreground timeout shorter than the bound ends only that
 observation, and the same command run in the background resumes the operation.
+A page that starts nothing acknowledges its clock-only or explicit-wait custody
+the same way; with no such obligations it acknowledges an empty watch list,
+without an `arming_failure` or a caller-owned wait.
 
 Wrapper exits: `0` completed or a successful preview; `2` malformed input or
 failed preflight; `3` incomplete or uncertain work requiring reconciliation;
@@ -497,6 +500,14 @@ proved successor, including unfinished predecessor archival; never replace it,
 retry blindly, use `--force` or paste into a fresh session while it is doubtful.
 The universal manual resume sentence is printed only after absence of any created
 successor is established.
+
+One case is proved rather than doubtful: a Claude start the launch owner's own
+`dead_before_input` rule excuses — its process exited, its owner is gone, no input
+was ever accepted and nothing is pending — is no successor to adopt and no
+creation absence. The seat step seats a fresh successor in its place and retains
+the dead ids on the receipt. Every start the rule cannot excuse keeps the existing
+reconciliation path; a later proven death can be retried by the same operation,
+without a new retry limit.
 
 ## Receipts and interruption
 

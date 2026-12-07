@@ -151,6 +151,31 @@ def test_a_tool_run_s_typed_marker_is_waited_on_like_an_ordinary_one():
     assert W.boom_marker(boom_note("unknown")) is None
 
 
+def test_a_pending_receipt_whose_owner_is_gone_ends_the_wait_instead_of_re_arming_forever():
+    pending = {"target": "[ap:PROGRM]", "mode": "tools", "state": "summarizing", "sessionId": "ses_idle"}
+    clk, lines = Clock(), []
+    code = W.boom_wait(SOCK, 10, read=reads(boom_note("tools")), receipt=lambda: pending, register=lambda *a: None,
+                       sleep=clk.sleep, clock=clk, out=lines.append, poll=1, gone=lambda run: True)
+    assert code == 4 and "owner process is gone" in "\n".join(lines) and "without --refresh" in "\n".join(lines)
+    assert boom_watch(boom_note("tools"), lambda: pending)[0] == 2   # a live owner (or an injected reader) still waits
+
+
+def test_owner_gone_is_proved_under_the_program_lock_and_never_by_an_unreadable_receipt(tmp_path):
+    import os
+    import oc_view_run as R
+    from oc_view_cache import Cache
+    cache = Cache("prog", root=tmp_path)
+    alive = {"ownerPid": os.getpid(), "ownerStart": R.process_start(os.getpid())}
+    receipt = {"runId": "b" * 32, "program": "prog", "state": "summarizing", "ownerPid": 2 ** 22 + 7, "ownerStart": "1"}
+    cache.save_run(receipt["runId"], receipt)
+    assert R.owner_gone(cache.load_run(receipt["runId"]), root=tmp_path) is True
+    assert R.owner_gone({**receipt, **alive}, root=tmp_path) is False             # a running owner
+    cache.save_run(receipt["runId"], {**receipt, **alive})                          # respawned under the lock meanwhile
+    assert R.owner_gone(receipt, root=tmp_path) is False
+    assert R.owner_gone({**receipt, "state": "failed"}, root=tmp_path) is False     # terminal
+    assert R.owner_gone({**receipt, "program": None}, root=tmp_path) is False       # unreadable is never proof
+
+
 def test_typed_boom_failed_unknown_and_ordinary_socket_fallthrough():
     failure = {"target": "[ap:PROGRM]", "mode": "summary", "state": "failed", "error": "Writer unavailable"}
     assert boom_watch(boom_note(), lambda: failure)[0] == 4

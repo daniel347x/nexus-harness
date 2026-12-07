@@ -724,8 +724,11 @@ The answering rung is resolved before the gatherer and keeps its existing Max qu
 Every role waits for typed done, attention or gone, then checks its actual deliverable: at least one usable item
 in the owner's manifest render, a nonblank `answer.md`, or parseable finder match/none lines.
 Usable output is used; attention or gone labels it incomplete with the typed category. A clean end without usable
-output gets one nudge on the same seat; otherwise the next open rung is tried once. Running and unknown
-observations re-arm, never fail or start another seat. Error words are diagnosis only. Claimed rows in
+output gets one nudge on the same seat; otherwise the next open rung is tried once. Running observations re-arm,
+never fail or start another seat. Unknown observations re-arm too, but not forever: a turn end that reads unknown
+without a break for 3 hours (`UNKNOWN_BOUND_SECONDS`; a live reading breaks the stretch, which survives an owner
+restart) ends as attention, category `turn end unknown`, and the rules above decide (a usable file is used labelled
+partial; otherwise the ladder, then the one-hour retry). Error words are diagnosis only. Claimed rows in
 `seats.gatherer`, `seats.answerer` and `seats.finder` are adopted after an owner restart; each role has at most two
 seats, and a second seat has its own child socket and output path. A trim is a further turn of the same gatherer;
 its typed end and size check return directly to oldest-first drops, spending no nudge or fallback.
@@ -1235,7 +1238,8 @@ The same `seat wait --socket` surface recognizes a typed `boom_view_run` before 
 Ordinary exit 0 means local account publication, or a completed metadata check that reused the known account;
 research exit 0 means an acknowledged answer publication, with its durable terminal AP as fallback. Marker
 completion alone, an idle gatherer and a model return are not success. Pending/re-arm is exit 0 for a Manager and 2 for other callers; 4 is terminal failure,
-5 unknown, and ordinary socket/SID handover and not-found semantics remain. After ready, rerun view without
+or a pending receipt whose owner process is gone (look again without `--refresh` to resume it), 5 unknown, and
+ordinary socket/SID handover and not-found semantics remain. After ready, rerun view without
 `--refresh`; an ordinary marker contains no account. JSON callers poll, and `--wait` callers wait on the local
 receipt, rather than create a wait AP.
 
