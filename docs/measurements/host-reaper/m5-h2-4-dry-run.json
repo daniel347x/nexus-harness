@@ -1,0 +1,96 @@
+{
+  "commit": "458dc628f254992b0c2ce36360d5909835cbdb7e",
+  "tree": "2141f2328b7a5ee6ff53cf70813b49d62fc3c25c",
+  "measurement": "M5",
+  "readings": {
+    "snapshot_source": "sqlite3 .backup from live host.sqlite3 opened mode=ro",
+    "observed_at_wall": 1796646284.8744888,
+    "observed_at_mono": 577861.383018558,
+    "boot_id": "f567f6e7-91f9-48e7-9dd6-132c25036afc",
+    "claude": {
+      "live_sessions": 281,
+      "by_class": {
+        "conductor": 32,
+        "job": 178,
+        "manager": 5,
+        "unknown": 66
+      },
+      "by_code": {
+        "advisory": 13,
+        "grace": 45,
+        "ok": 202,
+        "own_turn": 4,
+        "wake_due": 4,
+        "work_unknown": 13
+      },
+      "by_class_and_code": {
+        "conductor": {
+          "grace": 8,
+          "ok": 21,
+          "own_turn": 1,
+          "wake_due": 2
+        },
+        "job": {
+          "advisory": 13,
+          "grace": 2,
+          "ok": 154,
+          "own_turn": 1,
+          "wake_due": 1,
+          "work_unknown": 7
+        },
+        "manager": {
+          "grace": 1,
+          "ok": 3,
+          "wake_due": 1
+        },
+        "unknown": {
+          "grace": 34,
+          "ok": 24,
+          "own_turn": 2,
+          "work_unknown": 6
+        }
+      },
+      "ok_without_settled": 0,
+      "unknown_codes": [],
+      "collection_refusals": {},
+      "unreviewed_envelope_names": {
+        "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS": 281
+      }
+    },
+    "neon": {
+      "live_sessions": 40,
+      "by_class": {
+        "conductor": 8,
+        "job": 31,
+        "manager": 1
+      },
+      "by_code": {
+        "own_turn": 13,
+        "owner_uncertain": 1,
+        "schedule_unknown": 25,
+        "work_unknown": 1
+      },
+      "by_class_and_code": {
+        "conductor": {
+          "own_turn": 4,
+          "schedule_unknown": 4
+        },
+        "job": {
+          "own_turn": 8,
+          "owner_uncertain": 1,
+          "schedule_unknown": 21,
+          "work_unknown": 1
+        },
+        "manager": {
+          "own_turn": 1
+        }
+      },
+      "ok_without_settled": 0,
+      "unknown_codes": []
+    },
+    "total_live_sessions": 321,
+    "invariant_no_ok_without_settled": true,
+    "invariant_every_non_ok_in_section_4_8_1": true
+  },
+  "pass": true
+}
