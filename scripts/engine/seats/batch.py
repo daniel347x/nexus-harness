@@ -150,7 +150,7 @@ def ap_core(handle) -> str | None:
 #   id=engine-seats@reply_target,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Extracts (target, sid) from an inbox item's reply address (role:, program:, socket:, or legacy 'oc.sh steer [ap:P] --sid S' strings) so batch relays and Desk offers know where answers go.,
+#   comment=Extracts (target, sid) from an inbox item's reply address (role:, program:, socket:, or legacy 'oc.sh steer [ap:P] --sid S' strings). Strips the 'socket:' prefix before relay, losing the socket discriminator so bare [ap:S] fails as a program root in oc_steer.,
 # ]
 def reply_target(item: dict) -> tuple[str | None, str | None]:
     """(where the answer to this item goes, an exact worker session) from its reply address, else its program.
@@ -649,7 +649,7 @@ def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: floa
 #   id=engine-seats@as_offered,
 #   slice_labels=opc-engine,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Shapes one inbox item for offer_to_desk; currently materializes role:allocator notices into 'oc.sh steer "[ap:<page>]"' (current holder's page) because oc_desk.steer_argv refuses role: targets.,
+#   comment=Shapes one inbox item for offer_to_desk; leaves the stored item as role:allocator and puts 'oc.sh steer "[ap:<page>]"' only in the offered Desk copy because oc_desk.steer_argv refuses role: targets (oc_steer.standing_role still redirects any tenure's page to the current holder, so this is an adapter workaround rather than a stale-holder failure).,
 # ]
 def _as_offered(seats, item: dict) -> dict | None:
     """The item as the Desk's offer carries it, or None when it is not the Desk's. An item with an address (a program or

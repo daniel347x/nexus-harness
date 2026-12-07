@@ -4,8 +4,9 @@
 `opc-program-core` (Conductor bindings and registry history), `opc-seat-lifecycle` (`seat_turn` 3-backend lifecycle;
 [diagram](opc-seat-lifecycle.md)), `opc-desk-delivery` (inbox batch and Desk start; [diagram](opc-desk.md)),
 `opc-engage` (`oc.sh engage`), and `opc-runtime-code` (published snapshots; [diagram](opc-runtime-code.md)).
-**Drawn from:** `origin/main` at `4739e850`. This is the architecture as it is today, faults included; it draws no
-planned fix.
+**Drawn from:** `origin/main` at `24ff7a1a` (merged cleanly over `4739e850`; includes P3 E3.1's detached Desk offer
+wrapper `scripts/engine/seats/offer_wrapper.py` and monotonic CAS `confirm_offer`). This is the architecture as it is
+today, faults included; it draws no planned fix.
 **Scope:** (1) every path that turns a target or reply route into a delivery across standing roles, programs, worker
 sockets, raw sessions, Desk rulings, and scheduled wakes; (2) every reader that decides a program's current Conductor
 and session liveness across Claude (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`); and (3) how scripts
@@ -30,8 +31,8 @@ flowchart TD
         M_LINE["oc_managers.render + oc_allocator_agent.line / oc_inbox_agent.line<br/>prints raw cc-/ses_/agy- session IDs on Allocator:/Inbox: lines<br/>(oc_seat.py fork prompt tells forks to copy that id)"]
         M_ID["oc_managers.identity_of<br/>Conductor reply: oc.sh steer [ap:PROG]<br/>Worker/helper reply: oc.sh steer [ap:HOME] --sid SID (RAW INSTANCE)"]
         ST_OUT["oc_steer.run_standing / run_claude / run_agy / run_opencode<br/>prints raw holder.session / sid, never a reusable role/socket address"]
-        B_OFF["batch._as_offered<br/>rewrites role:allocator into oc.sh steer [ap:PAGE]<br/>(materializes holder page because oc_desk rejects role:)"]
-        EXT_T["Ad-hoc systemd timer (outside repo)<br/>desk-wake-FYTPUR-20261209.timer + FYTPUR-20261209.sh<br/>hardcodes oc.sh steer [ap:FYTPUR]"]
+        B_OFF["batch._as_offered<br/>stored item keeps role:allocator; offered Desk copy gets oc.sh steer [ap:PAGE]<br/>(adapter workaround because oc_desk rejects role:; oc_steer still redirects the page)"]
+        EXT_T["Ad-hoc systemd timer (outside repo)<br/>desk-wake-FYTPUR-20261209.timer + FYTPUR-20261209.sh.orig<br/>(.orig hardcoded [ap:FYTPUR]; Manager-374 hand-edited .sh to [ap:X0TAAY])"]
         LOCAL_T["oc_timer.main (oc.sh timer)<br/>local time.sleep in caller's own shell instance"]
     end
 
@@ -45,17 +46,17 @@ flowchart TD
 
     subgraph RES["Fragmented Resolvers"]
         SEATS["engine.seats.address.resolve + deliver<br/>Resolves manager, role:R, standing page/session -> current holder + .redirect<br/>Leaves program:, socket:, unknown cc-/ses_/agy- unresolved (never reads Meta)<br/>deliver refuses non-role (including literal manager)"]
-        S_COND["oc_steer.resolve_conductor<br/>Program -> Meta acting_conductor (+ legacy _agy_without_meta_feed)<br/>Explicit --sid -> BYPASSES Meta/currency (hits retired Conductor or ended worker)<br/>ZERO socket:[ap:S] target resolution (--socket only places --record AP)"]
+        S_COND["oc_steer.resolve_conductor (runs AFTER standing_role)<br/>Program -> Meta acting_conductor (+ legacy _agy_without_meta_feed)<br/>Explicit --sid (non-standing) -> BYPASSES Meta/currency (hits retired Conductor or ended worker)<br/>ZERO socket:[ap:S] target resolution (--socket only places --record AP)"]
         ASK_RES["oc_ask.resolve<br/>1. Raw cc-/ses_/agy- -> RETURNED VERBATIM (no Seats.resolve, no Meta)<br/>2. No role names (allocator/inbox/role:R/manager)<br/>3. oc_seat.socket_rows BEFORE oc_common.current_conductor<br/>(old standing page or ended worker socket hits old instance)"]
-        SB_RES["Switchboard._resolve (SECOND engine resolver)<br/>conductor:[ap:P] -> meta.program.conductor<br/>session:ID -> session else program Conductor on ended<br/>manager / role:R -> seats.resolve"]
+        SB_RES["Switchboard._resolve (SECOND engine resolver)<br/>conductor:[ap:P] -> meta.program.conductor<br/>session:ID -> program Conductor only on ended+program; unread/error returns ID<br/>manager / role:R -> seats.resolve"]
         RL_DEL["return_lanes.deliver<br/>Bypasses _resolve; calls acting_conductor on fresh Meta view"]
     end
 
-    subgraph FAIL["Observed Failure Modes Today"]
-        F1["FAULT - Case 1: oc.sh ask cc-0b902e77-...<br/>resumes retired Allocator-127 instead of redirecting to current allocator"]
-        F2["FAULT - Case 2: desk-wake-FYTPUR-20261209.sh<br/>exits 1 on SEALED [ap:FYTPUR], retries 6x600s, drops silently<br/>(deferred rows + seal carryover belong to Docket [ap:T10QLX])"]
-        F3["FAULT - Worker Desk ruling / inbox relay<br/>sends --sid SID --force to an ended/retired worker instance<br/>instead of socket:[ap:S] with Conductor fallback"]
-        F4["FAULT - Stale standing page via Desk<br/>batch._as_offered pinned [ap:PAGE] instead of role:allocator"]
+    subgraph FAIL["Observed Failure Modes and Adapter Seams Today"]
+        F1["FAULT - Case 1: oc.sh ask cc-0b902e77-...<br/>resumes/asks retired Allocator-127 instead of redirecting to current allocator"]
+        F2["FAULT - Case 2: desk-wake-FYTPUR-20261209.sh.orig<br/>would exit 1 on SEALED [ap:FYTPUR], retry 6x600s, drop silently<br/>(deferred rows + seal carryover belong to Docket [ap:T10QLX])"]
+        F3["FAULT - Worker Desk ruling / inbox relay<br/>sends --sid SID --force to an ended/retired worker instance;<br/>batch.reply_target also strips socket: prefix so bare [ap:S] fails as program root"]
+        F4["ADAPTER WORKAROUND - Desk allocator offer<br/>batch._as_offered puts [ap:PAGE] in offered copy (stored item keeps role:allocator);<br/>oc_steer.standing_role still redirects to current holder (no stale-holder delivery fault)"]
     end
 
     M_LINE --> ASK
@@ -84,11 +85,11 @@ flowchart TD
 ```
 
 **Verified gaps on the addressing surface:**
-- **Case 1 (`[ap:KHPR2J]`):** `oc_ask.resolve` (`scripts/oc_ask.py:310`) accepts any `cc-`/`ses_`/`agy-` verbatim without consulting `Seats.resolve` or Meta, accepts no role names (`allocator`, `inbox`, `manager`, `role:…`), and calls `oc_seat.socket_rows` before `oc_common.current_conductor`, so asking a retired standing session or page wakes the retired instance. Meanwhile `oc_managers.render` (via `oc_allocator_agent.line` / `oc_inbox_agent.line`), `oc_steer.run_standing`, and `oc_seat.py:3651` encourage copying raw session IDs instead of role addresses.
-- **Case 2 (`desk-wake-FYTPUR-20261209.timer` / `FYTPUR-20261209.sh`):** created ad-hoc outside the repository (`~/.local/state/opencode-companion/desk-wakes/`); hardcodes `oc.sh steer "[ap:FYTPUR]"`, fails on `SEALED`, retries 6×600 s, and exits 1 with no handover. Owning deferred sends as durable rows across seal/handover is Docket's seam (`[ap:T10QLX]`), while U06 owns the target-addressing rule it calls.
-- **No `socket:[ap:S]` target resolution in `oc_steer`:** `engine/seats/address.py:131`, `batch.reply_target:138`, and `oc_desk.target_of:125` all parse `socket:`, but `oc_steer` has zero `socket:` target lookup (`--socket` only chooses where `--record` files the Steer AP).
-- **Worker replies mint `--sid` instances:** `oc_managers.identity_of:342` sets `who["reply"] = f'oc.sh steer "{home}" --sid {sid}'` for every worker, lead seat, helper, and non-Conductor session; `oc_steer.run_inbox:2353` stores that verbatim; `oc_desk.steer_argv:339` emits `--sid <sid> --force`; `oc_steer.resolve_conductor:703` honors explicit `--sid` without checking Meta or tenure currency.
-- **Duplicate engine resolvers:** `engine.seats.address.resolve` only resolves standing roles; `Switchboard._resolve` (`scripts/engine/switchboard/__init__.py:744`) separately resolves `conductor:[ap:P]`, `session:<id>`, and `manager`/`role:<r>`; `return_lanes.deliver` bypasses both to call `acting_conductor` directly.
+- **Case 1 (`[ap:KHPR2J]`):** `oc_ask.resolve` (`scripts/oc_ask.py:316`) accepts any `cc-`/`ses_`/`agy-` verbatim without consulting `Seats.resolve` or Meta, accepts no role names (`allocator`, `inbox`, `manager`, `role:…`), and calls `oc_seat.socket_rows` before `oc_common.current_conductor`, so asking a retired standing session or page reaches the retired instance. Meanwhile `oc_managers.render` (via `oc_allocator_agent.line` / `oc_inbox_agent.line`), `oc_steer.run_standing`, and `oc_seat.py:3651` encourage copying raw session IDs instead of role addresses. (By contrast, `oc_steer.run:1980` calls `standing_role(args.sid or args.program)` **before** `resolve_conductor`, so steering a retired standing holder by old page OR explicit `--sid` already redirects via `Seats.resolve`.)
+- **Case 2 (`desk-wake-FYTPUR-20261209.timer` / `FYTPUR-20261209.sh.orig`):** created ad-hoc outside the repository (`~/.local/state/opencode-companion/desk-wakes/`, armed 2026-12-06 by Desk-311 `DK-20261206-141749` for `2026-12-09 14:10 UTC`); `.orig` hardcoded `oc.sh steer "[ap:FYTPUR]"`, which would exit 1 on `SEALED`, retry 6×600 s, and drop silently (Manager-Session-374 manually retargeted `FYTPUR-20261209.sh` to `[ap:X0TAAY]` on 2026-12-07). Owning deferred sends as durable rows across seal/handover is Docket's seam (`[ap:T10QLX]`), while U06 owns the target-addressing rule it calls.
+- **No `socket:[ap:S]` target resolution in `oc_steer`, and prefix loss in `batch.reply_target`:** `engine/seats/address.py:137`, `batch.reply_target:162`, and `oc_desk.target_of:125` all parse `socket:`, but `batch.reply_target` strips the `socket:` prefix before relay (`return route.split(":", 1)[1], None`), and `oc_steer` has zero `socket:` target lookup (`--socket` only places `--record` APs). Bare `[ap:S]` therefore reaches `resolve_conductor` as a program root and fails `no sessions registry rows` instead of finding the worker or falling back to its program's Conductor.
+- **Worker replies mint `--sid` instances; Desk allocator offer is an adapter workaround:** `oc_managers.identity_of:342` sets `who["reply"] = f'oc.sh steer "{home}" --sid {sid}'` for every worker, lead seat, helper, and non-Conductor session; `oc_steer.run_inbox:2353` stores that verbatim; `oc_desk.steer_argv:451` emits `--sid <sid> --force`; `oc_steer.resolve_conductor:703` honors explicit `--sid` for non-standing sessions without checking Meta or tenure currency. Separately, `batch._as_offered:654-675` leaves the stored inbox item as `role:allocator` and puts the holder's `[ap:PAGE]` only into the Desk offer copy because `oc_desk.steer_argv:442` refuses `role:`; when steered, `oc_steer.standing_role` still redirects any tenure's page to the current allocator, so that path has no stale-holder delivery failure today — only redundant page-syntax coupling across the Desk seam.
+- **Duplicate engine resolvers:** `engine.seats.address.resolve` only resolves standing roles; `Switchboard._resolve` (`scripts/engine/switchboard/__init__.py:750`) separately resolves `conductor:[ap:P]`, `session:<id>` (returning `sid` unchanged when `meta.session(sid)` raises or reads `UNKNOWN`), and `manager`/`role:<r>`; `return_lanes.deliver` bypasses both to call `acting_conductor` directly.
 
 ---
 
@@ -151,7 +152,7 @@ flowchart TD
 ```
 
 **Verified gaps on the liveness surface:**
-- **Case 3 (`[ap:HP182G]`, `[ap:2250HK]`):** `oc_engage.conductor_card` (`scripts/oc_engage.py:274-296`) receives `LIVE` from Meta's `acting_conductor(view)`, then discards it by calling `live_status(window, session=None, sid="agy-…")`. Because `oc_view_now.window_inventory` has only `claude` + `opencode`, `every` in `build_card` omits every `agy-` session, and `live_status` (`oc_engage.py:225-232`) splits `claude if sid.startswith("cc-") else "opencode"`, reporting `"gone · no longer on the OpenCode server"`. In the same file, `Rooms.reading` (`oc_engage.py:189-203`) also falls through to `oc_recent_messages` for `agy-`, and `workers_of` omits Neon workers entirely.
+- **Case 3 (`[ap:HP182G]`, `[ap:2250HK]`):** `oc_engage.conductor_card` (`scripts/oc_engage.py:274-296`) receives `LIVE` from Meta's `acting_conductor(view)`, then discards it by calling `live_status(window, session=None, sid="agy-…")`. Because `oc_view_now.window_inventory` has only `claude` + `opencode`, `every` in `build_card` omits every `agy-` session, and `live_status` (`oc_engage.py:225-232`) splits `claude if sid.startswith("cc-") else "opencode"`. When OpenCode inventory is `ok`, this reports `"gone · no longer on the OpenCode server"`, closing `ask`/`tell`/`offer`, switching `follow-up` to `resume`, and opening `resume` on a live Neon Conductor. When OpenCode inventory is unavailable (`window.source_status["opencode"] != "ok"` or `window is None`), `live_status` reports `"unknown · the OpenCode server did not answer in full"`, closing `ask`, `tell`, `follow-up`, `offer`, and `resume`. In the same file, `Rooms.reading` (`oc_engage.py:189-203`) also falls through to `oc_recent_messages` for `agy-`, and `workers_of` omits Neon workers entirely.
 - **Legacy conductor wrapper:** `engine/meta/rules.py:720` (`current_conductor`) checks only `claude` vs OpenCode `on_server`; `oc_common.py:383` (`current_conductor`) patches around it with a direct `oc_agy.state` call, and `oc_steer.py:664` still keeps the pre-Piece-D `_agy_without_meta_feed` shim.
 - **Sibling 2-backend splits:** `oc_managers._inbox_entry` & `inbox_conversation` (`L567, 596`), `oc_optimizer.ring_conductor` (`L1510`), `claude_headless/observer_recovery._route` (`L89`) & `conductor_notice.py` (`L192, 214`), `allocator_actuation._steer_receipt` (`L173`), `oc_registry.register` (`L849`), and caller detection in `engine/meta/__init__.py:2709` (`calling_session`) and `oc_switchboard.py:54` (`_caller`) which omit `AGY_CONTEXT_EXECUTION_ID`.
 
@@ -194,22 +195,23 @@ flowchart LR
     ASK_LIT -.-> CANON
 ```
 
-*(Note: internal same-snapshot child subprocess calls like `subprocess.run(["bash", str(HERE / "oc.sh"), ...])` stay
-consistent with their parent process's commit; the fault above is writing a snapshot path into prompts, sockets,
-messages, or printed commands that outlive the current invocation.)*
+*(Note: internal same-snapshot child subprocess calls like `subprocess.run(["bash", str(HERE / "oc.sh"), ...])` or
+P3 E3.1's `batch.LAUNCHER` passed to `offer_wrapper.py` stay consistent with their parent process's commit; the fault
+above is writing a snapshot path into prompts, sockets, messages, or printed commands that outlive the current
+invocation.)*
 
 ---
 
 ## 4. Curated `opc-addressing` beacon inventory
 
 Every symbol below carries `opc-addressing` (either newly beaconed or added alongside its existing topic tag) with
-comments describing today's exact behavior at `4739e850`:
+comments describing today's exact behavior at `24ff7a1a`:
 
 | Concern | File | Symbols | Current role / fault |
 | --- | --- | --- | --- |
 | Standing-role resolver | `scripts/engine/seats/address.py` | `resolve`, `deliver` | Redirects standing roles & tenures via `seats_tenures`; leaves `program:`/`socket:`/sessions unresolved; `deliver` refuses `manager` & non-roles. |
 | Standing-seat facade | `scripts/engine/seats/__init__.py` | `Seats` | Engine facade wrapping `address.resolve`/`deliver` and standing duties. |
-| Inbox batch routing | `scripts/engine/seats/batch.py` | `reply_target`, `_as_offered`, `_relay_one` | Parses legacy `--sid` reply routes; materializes `role:allocator` to `[ap:PAGE]` for Desk; forwards `--sid` on relay. |
+| Inbox batch routing | `scripts/engine/seats/batch.py` | `reply_target`, `_as_offered`, `_relay_one` | `reply_target` parses legacy `--sid` and strips `socket:` prefix before relay; `_as_offered` puts `[ap:PAGE]` only in the Desk offer copy (stored item keeps `role:allocator`; `oc_steer` still redirects); `_relay_one` forwards `--sid` on relay. |
 | Switchboard resolvers | `scripts/engine/switchboard/__init__.py` | `_resolve`, `_wake` | Second engine resolver (`conductor:`, `session:`, `manager`, `role:`); delivers wakes. |
 | Return-lane delivery | `scripts/engine/switchboard/return_lanes.py` | `deliver` | Bypasses `_resolve`; resolves current Conductor via fresh `Meta` + `acting_conductor`. |
 | Steer CLI | `scripts/oc_steer.py` | `standing_role`, `run_standing`, `resolve_conductor`, `run`, `run_manager`, `run_inbox` | Routes roles vs programs vs `--sid`; explicit `--sid` bypasses Meta; no `socket:` target lookup; prints raw session IDs; `run_inbox` stores `who["reply"]` and its `antigravity` branch is blocked by `_inbox_entry`. |
