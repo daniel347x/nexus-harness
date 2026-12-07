@@ -152,7 +152,7 @@ def test_events_preserve_first_source_across_resume_without_mutable_enrichment(t
         _native(store, record, 0, '<USER_REQUEST>\nExact request\n</USER_REQUEST>\nNative metadata',
                 kind='USER_INPUT', source='USER_EXPLICIT')
         _native(store, record, 1, 'Same answer')
-        first = runtime.events(eid)
+        first = agy_reads.answer(store.db, 'events', execution_id=eid)
         assert first['rows'][0]['text'] == 'Exact request'
         assert first['rows'][0]['textBytes'] == len('Exact request'.encode())
 
@@ -170,7 +170,7 @@ def test_events_preserve_first_source_across_resume_without_mutable_enrichment(t
                 kind='USER_INPUT', source='USER_EXPLICIT', payload=['Typed payload'])
         store.agy_put('call', sid, {'tool_call_id': 'late call', 'native_step_index': 1,
                                    'native_status': 'completed'}, 'late call')
-        second = runtime.events(eid)
+        second = agy_reads.answer(store.db, 'events', execution_id=eid)
         assert second['rows'][:2] == first['rows']
         assert second['epoch'] == first['epoch'] and second['generation'] == 2
         assert second['rows'][1]['text'] == second['rows'][2]['text']
@@ -179,13 +179,13 @@ def test_events_preserve_first_source_across_resume_without_mutable_enrichment(t
         assert all(row['isMeta'] and row['kind'] == 'meta' for row in second['rows'][3:5])
         assert second['rows'][5]['text'] == 'Typed payload'
         assert all(row['calls'] == [] for row in second['rows'])
-        assert runtime.events(eid, offset=50)['rows'] == []
-        assert runtime.events('agy-' + str(uuid.uuid4())) is None
+        assert agy_reads.answer(store.db, 'events', execution_id=eid, offset=50)['rows'] == []
+        assert agy_reads.answer(store.db, 'events', execution_id='agy-' + str(uuid.uuid4())) is None
         for args in ({'offset': -1}, {'offset': True}, {'limit': 0}, {'limit': True}):
             with pytest.raises(ValueError):
-                runtime.events(eid, **args)
+                agy_reads.answer(store.db, 'events', execution_id=eid, **args)
         version = store.agy_version()
-        assert runtime.events(eid) == second
+        assert agy_reads.answer(store.db, 'events', execution_id=eid) == second
         assert store.agy_version() == version
     finally:
         store.db.close()
@@ -302,7 +302,7 @@ def test_manager_native_self_fork_and_resume_keep_distinct_worker_and_original_r
 
             rig.turn_gate.touch()
             await until(lambda: rig.host.store.agy_get('receipt', sid, mid).get('completed'))
-            before = rig.host.antigravity.events(eid)
+            before = agy_reads.answer(rig.host.store.db, 'events', execution_id=eid)
             original = copy.deepcopy(rig.host.store.agy_get('receipt', sid, mid))
             assert original['generation'] == 1 and original['durable'] is True
             closed = await rig.client.acall('antigravity', operation='close', execution_id=eid,
@@ -315,7 +315,7 @@ def test_manager_native_self_fork_and_resume_keep_distinct_worker_and_original_r
             assert successor.record['role'] == 'Manager'
             assert successor.record['native_session_id'] == native
             assert successor.record['labels']['manager_session'] == '364-a'
-            assert rig.host.antigravity.events(eid)['rows'] == before['rows']
+            assert agy_reads.answer(rig.host.store.db, 'events', execution_id=eid)['rows'] == before['rows']
 
             follow_mid = str(uuid.uuid4())
             await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=2,
@@ -325,7 +325,7 @@ def test_manager_native_self_fork_and_resume_keep_distinct_worker_and_original_r
             historical = await rig.client.acall('antigravity', operation='receipt',
                                                execution_id=eid, message_uuid=mid)
             assert historical == original
-            after = rig.host.antigravity.events(eid)
+            after = agy_reads.answer(rig.host.store.db, 'events', execution_id=eid)
             assert after['rows'][:len(before['rows'])] == before['rows']
             assert after['epoch'] == before['epoch'] and after['generation'] == 2
             added = after['rows'][len(before['rows']):]

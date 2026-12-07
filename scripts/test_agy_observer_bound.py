@@ -398,7 +398,9 @@ def test_no_loop_step_grows_with_history(tmp_path, form, scale, record_property)
             assert form in ('big_row', 'large_record') or unit['puts'] > 200
         if form == 'big_row':
             assert health['oversize_units'] >= 1  # the 2 MiB row travels as a frame by itself
-            events = fx.runtime.events(fx.record['execution_id'], 0, 200)
+            from claude_headless import agy_reads
+            events = agy_reads.answer(fx.runtime.store.db, 'events', execution_id=fx.record['execution_id'],
+                                      offset=0, limit=200)
             assert any(r['textBytes'] == 2 * 1024 * 1024 for r in events['rows'])  # and reads whole
         if form == 'checkpoint_pages':
             assert outcomes.count('applied') >= 2  # a later page, completed by a later job

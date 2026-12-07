@@ -18,6 +18,7 @@ import oc_agy
 import oc_landing
 import oc_inbox_agent as inbox
 import oc_meta
+from claude_headless import agy_reads
 from engine.meta import Meta, rules
 from engine.meta import feeds as F
 from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
@@ -149,7 +150,7 @@ class RuntimeHost:
         op = params.pop("operation")
         assert op in ("changes", "select", "inputs"), op
         if op == "inputs":
-            return self.runtime.inputs(**params)
+            return agy_reads.answer(self.runtime.store.db, "inputs", **params)  # part 1 R3: Runtime.inputs is deleted
         return stored(self.runtime, op, **params)  # part 1 R2: stored reads, once the card publisher has run
 
 
@@ -170,8 +171,10 @@ def test_the_double_card_and_reads_have_the_merged_hosts_shapes(tmp_path):
         assert set(mem.call("antigravity", operation="select", by="execution_id", value=AGY)) == \
             set(stored(runtime, "select", by="execution_id", value=eid)) == {"store", "rows"}
         got, want = (mem.call("antigravity", operation="inputs", execution_id=AGY),
-                     runtime.inputs(eid))
-        assert set(got) == set(want) and set(got["inputs"][0]) == set(want["inputs"][0])
+                     agy_reads.answer(store.db, "inputs", execution_id=eid))
+        # Part 1 R3 pages inputs by the receipt index ([ap:NQ6Z23] §5.8): has_more, next_after and version beside.
+        assert set(want) - set(got) == {"has_more", "next_after", "version"} and set(got) <= set(want)
+        assert set(got["inputs"][0]) == set(want["inputs"][0])
         port = F.HostAntigravity(RuntimeHost(runtime))       # the production adapter on the real host's answers
         page = F.read_antigravity(port, None)
         assert [c["id"] for c in page.items] == [eid] and page.cursor["store"] == store.identity

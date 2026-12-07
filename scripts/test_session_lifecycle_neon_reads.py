@@ -54,9 +54,9 @@ def test_u2_stored_neon_reads_write_and_commit_nothing(observation_owner, monkey
         'state': lambda: agy_reads.answer(store.db, 'state', execution_id=eid),
         'changes': lambda: agy_reads.answer(store.db, 'changes'),
         'select': lambda: agy_reads.answer(store.db, 'select', by='execution_id', value=eid),
-        'inputs': lambda: runtime.inputs(eid),
-        'events': lambda: runtime.events(eid),
-        'turn_reply': lambda: runtime.turn_reply(eid, owner.mid),
+        'inputs': lambda: agy_reads.answer(store.db, 'inputs', execution_id=eid),  # part 1 R3: range reads
+        'events': lambda: agy_reads.answer(store.db, 'events', execution_id=eid),
+        'turn_reply': lambda: agy_reads.answer(store.db, 'turn_reply', execution_id=eid, message_uuid=owner.mid),
     }
     before = (store.agy_version(), store.commit_seq, store.db.total_changes,
               list(store.db.iterdump()), copy.deepcopy(record))

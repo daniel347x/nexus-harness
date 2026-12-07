@@ -3,7 +3,8 @@
 Beacon topic: `opc-neon-host`. Related topics reviewed: `opc-seat-lifecycle`
 ([lifecycle diagram](opc-seat-lifecycle.md)) and `opc-neon-usage`
 ([usage diagram](opc-neon-usage.md)). This describes existing behavior, not a target design.
-Source baseline: `6a9e1839` with part 1's leg R2-card ([ap:NQ6Z23] §6 R2: the stored card and read path).
+Source baseline: `6a9e1839` with part 1's legs R2 ([ap:NQ6Z23] §6 R2: the stored card and read path) and R3 (§6 R3:
+the kept order and the range reads).
 
 ## One host, a separate native owner
 
@@ -23,20 +24,21 @@ flowchart TD
     end
     DOOR["Host.dispatch: antigravity method, on the core loop"]
     subgraph CORE["Host core loop"]
-        AR["agy_reads.answer: state, list (filter required), changes, select, unbound context; stored rows only, never writes, never computes a card"]
+        AR["agy_reads.answer: state, list (filter required), changes, select, unbound context, inputs, events, turn_reply; stored rows and index ranges only, never writes, never computes a card, never sorts a history"]
         RT["Runtime.dispatch: launch, send, close, fork, resume, load, bound context, _hook, _hook_emitted"]
         RO["Runtime.reconcile_owned(view): the one observe-and-reconcile sequence: the live session at a native boundary; a shadow view for the observer"]
         OB["Runtime.observer_tick: one request a tick; Runtime.apply_frame applies a shadow job's frames, each checked against records_version"]
         SC["Runtime.store_card: compare-and-set on agy_versions.version"]
-        BF["Host.lifecycle_tick: Runtime.backfill_tick, one marked execution a tick"]
-        LEGACY["inputs, events, turn_reply, receipt: stored reads still on Runtime (R3, R4)"]
+        BF["Host.lifecycle_tick: Runtime.backfill_tick, one marked card a tick, and one kept-order step: a sweep batch, a build batch of at most 500 rows (Store.agy_order_rebuild) or its flip"]
+        LEGACY["receipt: a keyed read still on Runtime (R4)"]
     end
     PUB["Runtime.card_publisher: card_body and its context report in a worker thread, own read-only connection"]
     SH["agy_observer_worker process: the stat, then reconcile_owned on a shadow view (read-only snapshot, buffered puts); frames of at most 200 puts and 1 MiB; one job at a time; killed and restarted when a job stalls"]
     subgraph DB["host.sqlite3: one writer, the core"]
         T1["agy_records, agy_versions: written only on change; a changed write marks agy_backfill.card = 0; triggers move records_version"]
         T2["agy_cards: one stored card per execution, at its version"]
-        T3["agy_backfill: persistent card marks; agy_meta.derived_version"]
+        T3["agy_backfill: persistent card and order marks (ordered, order_epoch, building_epoch, schedule); agy_meta.derived_version"]
+        T4["agy_event_order: each execution's conversation in the pin's order, under order epochs; agy_receipts_by_acceptance index"]
     end
     Owner["Native: one ACP writer, stdout and stderr drains, exit observer"]
     Front["agy acp --process-per-session, its worker, context MCP and hooks"]
@@ -53,10 +55,13 @@ flowchart TD
     RT --> RO
     RT --> Owner
     Owner <-->|"ACP frames over FIFO and files, or legacy pipes"| Front
-    RO -->|"writes mark the card"| T1
+    RO -->|"writes mark the card; a native row's order row in the same transaction"| T1
+    T1 --- T4
+    AR -->|"events, turn_reply by order range; inputs by receipt index range"| T4
     Owner --> T1
     T3 -->|"marked, newest write first"| PUB
     BF --> PUB
+    BF -->|"plan or large catch-up computed in a worker thread; batches, flip and sweep written on the loop"| T4
     PUB --> SC --> T2
     SC -->|"new version; clears the mark"| T3
     OB -->|"next candidate"| SH
@@ -245,9 +250,9 @@ retained native history, R its result history, B its batches and U its input rec
 | `list` | Only its matches: `execution_ids` by key, or `socket` through the `agy_versions_by_socket` index (Catalog-normalized), then `stored_state` for each | None | No | At most 200 stored rows; neither filter is refused `unfiltered_list` before any read, and more than 200 ids or socket matches `limit_too_large` (part 1 R1, [ap:HD87GC]). `oc_agy.records` with a socket or id filter only: socket lookup. |
 | `changes` | Indexed changed execution page and each execution's stored card | None | No | Indexed page of stored cards; no report is built for a read. App list follower, Program Core feed and agy- prefix resolution (`oc_agy.resolve_id`, pages of 200). |
 | `select` | Indexed stored role/program/socket/parent/execution selection and stored cards | None | No | Selected rows of stored cards; no implicit cap (paging is R4's). App inventory, Program Core feed, and `oc_agy.select` for launches, Conductor forks and `seat forks`. |
-| `inputs` | Execution and all U receipts, sorted by acceptance and UUID | None | No | O(U log U) work and O(U) memory even for an interval. Program Core input observation. |
-| `events` | Execution and all N stored native rows across generations | None | No | O(N log N) sorting and O(N) memory before paging; empty call arrays in this baseline. App conversation and Refine; History adapter. |
-| `turn_reply` | Receipt plus receipt/native histories for turn boundaries and planner text | None | No | History decode and sorting, not a point read. `oc_agy.turn_reply` and socketless `wait_turn` / forks. |
+| `inputs` | `agy_reads.inputs_page`: the `agy_receipts_by_acceptance` index range after `seen` through `newest` | None | No | O(page), at most `limit` (default 200) receipts; `{complete, inputs, has_more, next_after, version}`, the caller continues with `after`. Answers before the kept order is built (Conductor's ruling [ap:YBGCZ7]). Program Core input observation, History. |
+| `events` | `agy_reads.events_page`: `agy_event_order` rows `offset` to `offset+limit` of the current order epoch, each native row by its key | None | No | O(page); the pin's rows byte for byte; `epoch` names the order epoch, so a pager restarts across a rebuild's flip. `order_pending` (retry 1 s) until the first build. App conversation and Refine; History adapter. |
+| `turn_reply` | `agy_reads.turn_reply_page`: the receipt, the next same-generation receipt by the receipt index, then the order's identity range between their steps | None | No | O(the turn's rows); `order_pending` for a completed turn until the first build. `oc_agy.turn_reply` and socketless `wait_turn` / forks. |
 | `receipt` | Exact execution/message receipt | None | No | Point read plus body size. Send reconciliation and App retained Send. |
 | `card` | One `agy_cards` row and its `agy_versions` row | None | No | O(1): the stored body as published, with `version`, `card_version` (equal means current) and `updated_at`; `card: null, card_pending: true` before its first publication; `None` for an unknown id. Seam 2's `card(session)` (P3), read by `session_card.from_neon_body`. |
 | `resolve` | `agy_versions` primary-key range of the prefix re-dashed to UUID form, `LIMIT 2` | None | No | At most two rows, never an inventory walk: `{execution_id}`, else `prefix_ambiguous` or `prefix_not_found` (8 to 32 hex). `oc_agy.resolve_id` (R6b). |
@@ -266,7 +271,19 @@ retained native history, R its result history, B its batches and U its input rec
 The card is stored (`agy_cards`); `card` answers it, and every other stored read answers it with
 `version` and `card_version` (equal means current).
 `close`, `fork`, `resume` and `load` answer the stored `state` the same way as `launch`.
-`health.antigravity.backfill` = `{cards_pending, order_pending, failures, last_error}`.
+`health.antigravity.backfill` = `{cards_pending, order_pending, failures, last_error, order_failures, order_last_error}`.
+
+**The kept order** (§6 R3). `Store.agy_put` writes a native row's `agy_event_order` row in the same transaction
+(`INSERT OR IGNORE` one past the epoch's last `ord`; the first source generation keeps an identity). A new execution
+starts with an empty, complete epoch 1. A row that does not provably sort after the last row marks
+`agy_backfill.ordered = 0`; it is appended all the same and reads keep that epoch. The backfill orders marked
+executions newest first, one at a time: `agy_reads.order_plan` computes the pin's order at a snapshot in a worker
+thread; `Store.agy_order_rebuild` writes it under a new epoch (`building_epoch`) in batches of at most 500 rows, then
+flips in one small transaction that catches up the native rows written since the snapshot's high-water mark (appended
+only if every one sorts after the new epoch's end, else refused and rebuilt from a new snapshot) and writes the
+`schedule` note. `Store.agy_order_sweep` deletes old and stray epochs in batches; its first call, in the first
+backfill tick, treats a `building_epoch` no build owns as interrupted. Stored native rows carry no typed tool name, so
+the schedule note reads `{"complete": false, "reason": "no typed tool name"}` for every execution with rows.
 
 ### Pollers and boundary triggers
 

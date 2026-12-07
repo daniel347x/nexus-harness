@@ -1,5 +1,6 @@
 """Append-only bytes + FULL-synchronous SQLite index/projections, private to the host."""
 import base64
+from collections import deque
 from contextlib import ExitStack, contextmanager
 import copy
 import errno
@@ -13,6 +14,7 @@ import time
 import uuid
 
 from . import agy_reads
+from .agy_reads import ORDER_BATCH
 from .errors import EVENT_NOT_RETAINED, RAW_UNAVAILABLE, coded, error_code
 from .lexical import parse_record
 from .wire import member_raw
@@ -443,6 +445,44 @@ def agy_execution_facts(record):
     return record.get('program'), socket_core(record.get('socket')), record.get('parent')
 
 
+def agy_order_facts(entry):
+    """A native row's kept-order facts, as ``agy_event_order`` keeps them: (generation, native_session_id,
+    step_index, cursor); None for a body without them, which has no place in a conversation (the kept order skips
+    it, as ``agy_reads.native_facts`` does)."""
+    normalized = entry.get('normalized') if isinstance(entry, dict) else None
+    facts = (entry.get('generation'), entry.get('native_session_id'),
+             *((normalized.get('step_index'), normalized.get('cursor')) if isinstance(normalized, dict) else (None, None))) \
+        if isinstance(entry, dict) else (None,) * 4
+    return facts if agy_reads.orderable(*facts) else None
+
+
+def agy_record_facts(kind, key, body):
+    """The facts a Neon write indexes beside its body, taken where the body is still decoded (``agy_put``, or the
+    observer's worker): an execution record's launch facts, a native row's order facts, else None."""
+    if kind == 'execution' and str(key) == '':
+        return agy_execution_facts(body)
+    if kind == 'native':
+        return agy_order_facts(body)
+    return None
+
+
+ORDER_STEP_S = 0.012  # a build batch stops writing past this, so its transaction stays well under 20 ms (§6 R3)
+
+
+class OrderBuild:
+    """One execution's kept order under construction ([ap:NQ6Z23] §6 R3), held in memory by its Store: the snapshot's
+    high-water mark, the planned rows not yet written, and what the catch-up compares against. A crash loses it; the
+    backfill then deletes its building epoch and builds again from the start."""
+
+    def __init__(self, host_uuid, plan):
+        self.host_uuid, self.mark, self.epoch = host_uuid, plan['mark'], None
+        self.rows = deque(plan['rows'])
+        self.conversations = dict(plan['conversations'])  # native session -> (index, its first canonical key)
+        self.schedule = {'complete': plan['schedule']['complete'], 'calls': list(plan['schedule']['calls'])}
+        self.next_ord, self.last = 0, None  # last: the newest row's (conversation, step)
+        self.delta, self.delta_mark = None, None  # a large catch-up computed off the loop
+
+
 def private_file(path, data):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'wb') as f:
@@ -668,6 +708,16 @@ class Store:
         CREATE TABLE IF NOT EXISTS agy_cards(host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agy_backfill(host_uuid TEXT PRIMARY KEY, card INTEGER NOT NULL,
           ordered INTEGER NOT NULL, order_epoch INTEGER NOT NULL DEFAULT 0, building_epoch INTEGER, schedule TEXT);
+        -- The kept order (§6 R3): each execution's conversation rows in the pin's order, under order epochs; reads
+        -- use agy_backfill.order_epoch (0: none yet). cursor holds the native cursor text, the pin's sort key.
+        CREATE TABLE IF NOT EXISTS agy_event_order(
+          host_uuid TEXT NOT NULL, epoch INTEGER NOT NULL, ord INTEGER NOT NULL, conversation INTEGER NOT NULL,
+          native_session_id TEXT NOT NULL, step_index INTEGER NOT NULL, generation INTEGER NOT NULL,
+          cursor INTEGER NOT NULL, record_key TEXT NOT NULL,
+          PRIMARY KEY(host_uuid, epoch, ord), UNIQUE(host_uuid, epoch, native_session_id, step_index));
+        CREATE INDEX IF NOT EXISTS agy_receipts_by_acceptance
+          ON agy_records(host_uuid, COALESCE(json_extract(body,'$.accepted_at'),0), record_key)
+          WHERE kind='receipt';
         INSERT OR IGNORE INTO agy_meta VALUES ('version','0');
         INSERT OR IGNORE INTO agy_meta VALUES ('derived_version','0');
         ''')
@@ -692,6 +742,10 @@ class Store:
         self.record_hook = None
         self.commit_hook = None
         self.agy_card_hook = None  # Part 1 §5.7: agy_card_hook(host_uuid) after a changed agy_put; wakes the card publisher
+        # Part 1 §6 R3, the kept order's rebuilds: the builds under way (in memory: a crash loses them, and the sweep
+        # deletes their epochs), the epochs owed a batched delete, and the newest steps' accounts (kind, rows, ms, epoch).
+        self.order_builds, self.order_strays, self.order_scanned = {}, deque(), False
+        self.order_steps = deque(maxlen=64)
         # Line E's seam (slice 9, contract rev 1 §9; None until the agenda attaches): journal_hook(table, sid, key, body,
         # rowid) runs inside a non-session row's own transaction, right after its write in put, the one write point of
         # the journal tables the agenda derives from. It never raises. journal_commit_hook(committed), the agenda's own
@@ -1259,24 +1313,23 @@ class Store:
     #   id=opc@Store.agy_put,
     #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically, marks the execution's card for publication (agy_backfill.card = 0, persistent) and derived_version in the same transaction, then wakes the card publisher; it never publishes. records_version is moved by the triggers on agy_records, not here. agy_put_encoded writes the observer's already-encoded puts through the same write. Execution writes also update indexed launch facts and last-write time. Deferred (part 1 R5): its own batch opens defer_sync=True, so under group sync the write is the next log round's and whoever acts on it awaits Syncer.durable first; no Claude session writes or Catalog hooks.,
+    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically, marks the execution's card for publication (agy_backfill.card = 0, persistent) and derived_version in the same transaction, then wakes the card publisher; it never publishes. A native row's kept-order row is written in that same transaction (one past the epoch's last; a row out of order marks agy_backfill.ordered = 0). records_version is moved by the triggers on agy_records, not here. agy_put_encoded writes the observer's already-encoded puts, their facts taken by the worker, through the same write. Execution writes also update indexed launch facts and last-write time. Deferred (part 1 R5): its own batch opens defer_sync=True, so under group sync the write is the next log round's and whoever acts on it awaits Syncer.durable first; no Claude session writes or Catalog hooks.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
-        """One transaction for the record, version, selectors and the card mark; events are not the change cursor. An
-        unchanged body (the same JSON text as the stored one, compared verbatim) writes nothing ([ap:NQ6Z23] N6). A
-        commit only marks; no commit publishes a card (§5.7)."""
+        """One transaction for the record, version, selectors, the card mark and a native row's kept order; events
+        are not the change cursor. An unchanged body (the same JSON text as the stored one, compared verbatim) writes
+        nothing ([ap:NQ6Z23] N6). A commit only marks; no commit publishes a card (§5.7)."""
         if kind not in AGY_KINDS:
             raise ValueError('unsupported Antigravity record kind')
         key = str(key)
-        self._agy_write(kind, host_uuid, key, json.dumps(body, ensure_ascii=False),
-                        agy_execution_facts(body) if kind == 'execution' and key == '' else None)
+        self._agy_write(kind, host_uuid, key, json.dumps(body, ensure_ascii=False), agy_record_facts(kind, key, body))
 
     def agy_put_encoded(self, puts):
         """One observer frame's puts, already encoded by its worker, in one transaction ([ap:NQ6Z23] §5.6 step 3):
-        ``puts`` is ``[(kind, host_uuid, key, text, facts)]``, ``facts`` the execution record's indexed launch facts
-        (``agy_execution_facts``) or None. Nothing here decodes or encodes a body; each put is the same
-        write-on-change as ``agy_put``, and marks the card as any write does. Deferred, as every Neon write (R5): the
-        frame's sync is the group round's, never the loop's."""
+        ``puts`` is ``[(kind, host_uuid, key, text, facts)]``, ``facts`` as ``agy_record_facts`` takes them in the
+        worker (an execution record's launch facts, a native row's order facts) or None. Nothing here decodes or
+        encodes a body; each put is the same write-on-change as ``agy_put``, and marks the card as any write does.
+        Deferred, as every Neon write (R5): the frame's sync is the group round's, never the loop's."""
         with self.batch(defer_sync=True):
             for kind, host_uuid, key, text, facts in puts:
                 if kind not in AGY_KINDS:
@@ -1291,16 +1344,225 @@ class Store:
             version = self.agy_version()
             self.db.execute('INSERT INTO agy_versions(host_uuid,version) VALUES (?,?) '
                             'ON CONFLICT(host_uuid) DO UPDATE SET version=excluded.version', (host_uuid, version))
-            if facts is not None:
+            if kind == 'execution' and facts is not None:
                 program, socket, parent = facts
                 self.db.execute('UPDATE agy_versions SET updated_at=?, program=?, socket=?, parent=? WHERE host_uuid=?',
                                 (time.time(), program, socket, parent, host_uuid))
             self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)', (kind, host_uuid, key, text))
-            self.db.execute('INSERT INTO agy_backfill(host_uuid, card, ordered) VALUES (?,0,0) '
+            # A new execution starts with an empty, complete kept order (epoch 1); an existing one keeps its marks.
+            self.db.execute('INSERT INTO agy_backfill(host_uuid, card, ordered, order_epoch) VALUES (?,0,1,1) '
                             'ON CONFLICT(host_uuid) DO UPDATE SET card=0', (host_uuid,))
+            if kind == 'native':
+                self._agy_order_put(host_uuid, key, facts)
             self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(version),))
         if self.agy_card_hook is not None:
             self.agy_card_hook(host_uuid)  # wake the publisher; it reads the committed mark
+
+    def _agy_order_put(self, host_uuid, key, facts):
+        """Inside a native write's own transaction ([ap:NQ6Z23] §6 R3): the row's place in the current kept order,
+        ``INSERT OR IGNORE`` at one past the epoch's last ``ord``, its conversation the first-appearance index of its
+        native session; the first source generation keeps an identity. A row that does not provably sort after the
+        last row in the pin's order (or that must displace an identity's first source) marks the order owed
+        (``agy_backfill.ordered = 0``): it is appended all the same, reads keep this epoch, and the backfill's rebuild
+        reorders it. With no current epoch yet, the first build catches the row up at its flip."""
+        if facts is None:
+            return  # a body without order facts (agy_order_facts) has no place in the conversation
+        generation, native, step, cursor = facts
+        epoch = agy_reads.order_state(self.db, host_uuid)[1]
+        if not epoch:
+            return
+        held = agy_reads.order_identity(self.db, host_uuid, epoch, native, step)
+        if held is not None:
+            if (held[0], held[1]) > (generation, cursor):
+                self.db.execute('UPDATE agy_backfill SET ordered=0 WHERE host_uuid=?', (host_uuid,))
+            return  # the first source generation keeps its identity (a rewrite of that row changes nothing here)
+        last = agy_reads.order_last(self.db, host_uuid, epoch)
+        conversation = agy_reads.order_conversation(self.db, host_uuid, epoch, native)
+        if last is None:
+            conversation, in_order = 0, True
+        elif conversation is None:
+            # A new native session: its first appearance follows every row only from a later generation.
+            conversation, in_order = agy_reads.order_next_conversation(self.db, host_uuid, epoch), generation > last[4]
+        else:
+            # The same session as the last row, a later step, no older generation: its first key is unchanged.
+            in_order = native == last[2] and step > last[3] and generation >= last[4]
+        self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?)',
+                        (host_uuid, epoch, 0 if last is None else last[0] + 1, conversation, native, step, generation,
+                         cursor, key))
+        if not in_order:
+            self.db.execute('UPDATE agy_backfill SET ordered=0 WHERE host_uuid=?', (host_uuid,))
+
+    # @beacon[
+    #   id=opc-neon-host@Store.agy_order_rebuild,
+    #   slice_labels=opc-neon-host,opc-host-store,
+    #   kind=ast,
+    #   comment=The one rebuild function of the kept order, one bounded step per backfill tick: a plan computed off the loop starts a build under a new epoch named by agy_backfill.building_epoch; each step writes at most 500 rows; the flip takes the native rows written since the snapshot's high-water mark in canonical order, appends them only if all sort after the new epoch's last row (else refused, rebuilt from a new snapshot), and in one small transaction with an empty delta sets order_epoch, ordered and the schedule note. Never renumbers in place; reads keep the old epoch until the flip.,
+    # ]
+    def agy_order_rebuild(self, host_uuid, plan=None, delta=None):
+        """One bounded step of ``host_uuid``'s new kept order, on the loop ([ap:NQ6Z23] §6 R3). ``plan``
+        (``agy_reads.order_plan``, computed off the loop) starts a build; ``delta`` (``agy_reads.order_delta``) hands
+        over a catch-up the flip found too large for one transaction. Answers ``'building'`` (call again next
+        tick), ``'delta'`` (compute the delta off the loop and pass it), ``'flipped'``, ``'refused'`` (a row arrived
+        that sorts before the new epoch's end: start again from a new snapshot) or ``'idle'`` (no build)."""
+        started = time.monotonic()
+        if plan is not None:
+            self.order_builds[host_uuid] = OrderBuild(host_uuid, plan)
+        build = self.order_builds.get(host_uuid)
+        if build is None:
+            return 'idle'
+        if delta is not None:
+            build.delta, build.delta_mark = deque(delta[0]), delta[1]
+        if build.rows:
+            written = 0
+            with self.deferred(), self.batch():
+                self._order_begin(build)
+                # At most ORDER_BATCH rows, and fewer when the step nears its time budget (at least one row).
+                while build.rows and written < ORDER_BATCH and (
+                        not written or time.monotonic() - started < ORDER_STEP_S):
+                    fact = build.rows.popleft()
+                    self._order_insert(build, [(build.conversations[fact.native][0], fact)])
+                    written += 1
+            return self._order_step('batch', host_uuid, build.epoch, written, started, 'building')
+        if build.delta:
+            chunk = [build.delta.popleft() for _ in range(min(ORDER_BATCH, len(build.delta)))]
+            accepted = self._order_accept(build, chunk)
+            if accepted is None:
+                return self._order_refuse(build, started)
+            with self.deferred(), self.batch():
+                self._order_begin(build)
+                self._order_insert(build, accepted)
+            agy_reads.schedule_scan(build.schedule, chunk)
+            if not build.delta:
+                build.mark, build.delta = build.delta_mark, None
+            return self._order_step('batch', host_uuid, build.epoch, len(accepted), started, 'building')
+        # The flip: the native rows written since the mark, in canonical order, in one small transaction.
+        facts = agy_reads.native_facts(self.db, host_uuid, after=build.mark, limit=ORDER_BATCH + 1)
+        if len(facts) > ORDER_BATCH:
+            return self._order_step('delta', host_uuid, build.epoch, 0, started, 'delta')
+        facts.sort(key=lambda fact: fact.canonical)
+        accepted = self._order_accept(build, facts)
+        if accepted is None:
+            return self._order_refuse(build, started)
+        agy_reads.schedule_scan(build.schedule, facts)
+        old = agy_reads.order_state(self.db, host_uuid)[1]
+        with self.deferred(), self.batch():
+            self._order_begin(build)
+            self._order_insert(build, accepted)
+            self.db.execute('UPDATE agy_backfill SET order_epoch=?, building_epoch=NULL, ordered=1, schedule=? '
+                            'WHERE host_uuid=?', (build.epoch, agy_reads.schedule_text(build.schedule), host_uuid))
+        del self.order_builds[host_uuid]
+        if old and old != build.epoch:
+            self.order_strays.append((host_uuid, old))  # the old epoch is deleted in batches by the sweep
+        return self._order_step('flip', host_uuid, build.epoch, len(accepted), started, 'flipped')
+
+    def _order_step(self, kind, host_uuid, epoch, rows, started, state):
+        self.order_steps.append({'kind': kind, 'host_uuid': host_uuid, 'epoch': epoch, 'rows': rows,
+                                 'ms': (time.monotonic() - started) * 1000})
+        return state
+
+    def _order_begin(self, build):
+        """In a build's first transaction: allocate its epoch past every epoch the execution holds, and name it in
+        ``agy_backfill.building_epoch`` (a crash then shows the build as interrupted)."""
+        if build.epoch is not None:
+            return
+        _, current, building = agy_reads.order_state(self.db, build.host_uuid)
+        held = agy_reads.order_epochs(self.db, build.host_uuid)
+        build.epoch = max([current or 0, building or 0, *held]) + 1
+        self.db.execute('INSERT INTO agy_backfill(host_uuid, card, ordered, building_epoch) VALUES (?,1,0,?) '
+                        'ON CONFLICT(host_uuid) DO UPDATE SET building_epoch=excluded.building_epoch',
+                        (build.host_uuid, build.epoch))
+        if building and building != build.epoch:
+            self.order_strays.append((build.host_uuid, building))
+
+    def _order_insert(self, build, rows):
+        """Append ``[(conversation, fact)]`` to the build's epoch, ``ord`` continuing."""
+        for conversation, fact in rows:
+            self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?)',
+                            (build.host_uuid, build.epoch, build.next_ord, conversation, fact.native, fact.step,
+                             fact.generation, fact.cursor, fact.key))
+            build.next_ord, build.last = build.next_ord + 1, (conversation, fact.step)
+
+    def _order_accept(self, build, facts):
+        """The catch-up's check, in canonical order: ``[(conversation, fact)]`` to append when every row that is not
+        already held sorts after the new epoch's last row (and keeps every conversation's first appearance), else
+        None. A row whose identity the epoch holds is skipped when the held row is the first source, else refused."""
+        accepted, added, last = [], {}, build.last
+        conversations = dict(build.conversations)
+        for fact in facts:
+            identity = (fact.native, fact.step)
+            held = added.get(identity) or (
+                agy_reads.order_identity(self.db, build.host_uuid, build.epoch, fact.native, fact.step)
+                if build.epoch is not None else None)
+            if held is not None:
+                if (held[0], held[1]) > (fact.generation, fact.cursor):
+                    return None
+                continue
+            known = conversations.get(fact.native)
+            if known is None:
+                if conversations and fact.canonical <= max(first for _, first in conversations.values()):
+                    return None
+                known = conversations[fact.native] = (len(conversations), fact.canonical)
+            elif fact.canonical <= known[1]:
+                return None
+            if last is not None and (known[0], fact.step) <= last:
+                return None
+            accepted.append((known[0], fact))
+            added[identity] = (fact.generation, fact.cursor)
+            last = (known[0], fact.step)
+        build.conversations = conversations
+        return accepted
+
+    def _order_refuse(self, build, started):
+        """A catch-up row sorts before the new epoch's end: the build is dropped (its epoch swept), never renumbered in
+        place; the backfill starts again from a new snapshot."""
+        self.order_builds.pop(build.host_uuid, None)
+        if build.epoch is not None:
+            with self.deferred(), self.batch():
+                self.db.execute('UPDATE agy_backfill SET building_epoch=NULL WHERE host_uuid=? AND building_epoch=?',
+                                (build.host_uuid, build.epoch))
+            self.order_strays.append((build.host_uuid, build.epoch))
+        return self._order_step('refused', build.host_uuid, build.epoch, 0, started, 'refused')
+
+    # @beacon[
+    #   id=opc-neon-host@Store.agy_order_sweep,
+    #   slice_labels=opc-neon-host,opc-host-store,
+    #   kind=ast,
+    #   comment=Delete one batch (at most 500 rows) of a kept-order epoch that is neither an execution's order_epoch nor its building_epoch; its first call (the start) finds every such epoch by indexed steps and treats a building_epoch no build in memory owns as interrupted, to be swept and rebuilt from the start.,
+    # ]
+    def agy_order_sweep(self):
+        """One batch of the stray kept-order epochs ([ap:NQ6Z23] §6 R3, after a crash): old epochs after a flip,
+        refused builds, and at the first call every epoch an execution holds beside its ``order_epoch`` and a live
+        build's ``building_epoch``. Answers the rows deleted (0: nothing to sweep)."""
+        started = time.monotonic()
+        if not self.order_scanned:
+            self.order_scanned = True
+            interrupted = []
+            for host_uuid, current, building in agy_reads.order_backfill_rows(self.db):
+                live = self.order_builds.get(host_uuid)
+                keep = {current, live.epoch if live is not None else None}
+                if building is not None and (live is None or live.epoch != building):
+                    interrupted.append(host_uuid)
+                self.order_strays.extend((host_uuid, epoch) for epoch in agy_reads.order_epochs(self.db, host_uuid)
+                                         if epoch not in keep)
+            if interrupted:
+                with self.deferred(), self.batch():
+                    self.db.executemany('UPDATE agy_backfill SET building_epoch=NULL, ordered=0 WHERE host_uuid=?',
+                                        [(host_uuid,) for host_uuid in interrupted])
+        while self.order_strays:
+            host_uuid, epoch = self.order_strays[0]
+            _, current, building = agy_reads.order_state(self.db, host_uuid)
+            if epoch in (current, building):
+                self.order_strays.popleft()  # current again, or under construction: never swept
+                continue
+            rowids = agy_reads.order_epoch_rows(self.db, host_uuid, epoch, ORDER_BATCH)
+            if not rowids:
+                self.order_strays.popleft()
+                continue
+            with self.deferred(), self.batch():
+                self.db.executemany('DELETE FROM agy_event_order WHERE rowid=?', [(rowid,) for rowid in rowids])
+            self._order_step('sweep', host_uuid, epoch, len(rowids), started, None)
+            return len(rowids)
+        return 0
 
     def agy_file_put(self, path, data, *, exclusive=False, deferred=None):
         """The one seam for the files Delivery retains (its originals and manifests, [ap:NQ6Z23] §5.6). The file is

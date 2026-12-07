@@ -28,6 +28,7 @@ EVENT_NOT_RETAINED = 'event_not_retained'
 RAW_UNAVAILABLE = 'raw_unavailable'
 UNFILTERED_LIST = 'unfiltered_list'
 LIMIT_TOO_LARGE = 'limit_too_large'
+ORDER_PENDING = 'order_pending'
 
 BUSY_CODES = frozenset((
     SEND_BUSY,
