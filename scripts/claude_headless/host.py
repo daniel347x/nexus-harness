@@ -2945,6 +2945,11 @@ class Host:
     # ]
     def reinstate(self, params):
         """The host alone reinstates its record, after the caller has restored native files."""
+        eid = params.get('execution_id')
+        if isinstance(eid, str) and eid.startswith('agy-'):
+            # P4 N1.3 (the Neon branch, its paged arguments) is a later build: a clear refusal, never a misreading.
+            raise ValueError('Neon reinstate (P4 N1.3) is not built on this host; the forgotten execution keeps its '
+                             'tombstone; restore again once the host has N1.3')
         if set(params) != {'execution_id', 'record', 'transcript_path'}:
             raise ValueError('reinstate requires exactly execution_id, record and transcript_path')
         record, transcript = params['record'], params['transcript_path']

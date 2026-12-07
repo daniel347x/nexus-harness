@@ -29,8 +29,10 @@ LEGACY_CHILD_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_
 # tombstone stays), and every agy_events row. The Claude forget's FORGET_TABLES never name them.
 NEON_FORGET_TABLES = ('agy_records', 'agy_events')
 # N2 piece 2 (P4 rev 2.7 §12): observations sit under sid='' and name their owner session; a forget deletes them by
-# owner ('cc-' + sid, as observations.py stores it) through this partial expression index.
-OBSERVATION_OWNER = "json_extract(body,'$.owner.session')"
+# owner ('cc-' + sid, as observations.py stores it) through this partial expression index. The json_valid guard keeps
+# a body another writer stored unreadable insertable (the agenda reads such a row as owing nothing), where a bare
+# json_extract index would refuse the write; every query names this exact expression so the index serves it.
+OBSERVATION_OWNER = "(CASE WHEN json_valid(body) THEN json_extract(body,'$.owner.session') END)"
 # N2 piece 1 (P4 rev 2.7 §12): the 12-07 01:13Z restart's sequence floor, per store identity. Its start receipt
 # (host-start-receipt.json, operation 6fb025bc, host pid 755362) names no floor; the store does: that host's first
 # event is seq 107408740 (generation_adopted, 01:13:32.79Z, after the transition's SIGTERM of the old host at

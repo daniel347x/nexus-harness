@@ -111,7 +111,7 @@ def observation(store, observation_id, owner, generation=1):
 
 def owners(store):
     return sorted(row[0] for row in store.db.execute(
-        "SELECT json_extract(body,'$.owner.session') FROM observations WHERE sid=''"))
+        f"SELECT {store_module.OBSERVATION_OWNER} FROM observations WHERE sid=''") if row[0] is not None)
 
 
 def test_observations_follow_their_session_by_owner_index(tmp_path):
@@ -121,13 +121,16 @@ def test_observations_follow_their_session_by_owner_index(tmp_path):
             assert store.observations_indexed
             plan = ' '.join(str(tuple(row)) for row in store.db.execute(
                 "EXPLAIN QUERY PLAN DELETE FROM observations WHERE rowid IN (SELECT rowid FROM observations "
-                "WHERE sid='' AND json_extract(body,'$.owner.session')=? LIMIT 64)", ('cc-' + A,)))
+                f"WHERE sid='' AND {store_module.OBSERVATION_OWNER}=? LIMIT 64)", ('cc-' + A,)))
             assert 'observations_by_owner' in plan
             for n in range(5):
                 observation(store, f'a-{n}', 'cc-' + A)
             observation(store, 'b-0', 'cc-' + B)
             store.put('sessions', A, {'native_uuid': A, 'execution_id': 'cc-' + A, 'generation': 1,
                                       'state': 'exited', 'owner': 'gone'})
+            # Another writer's unreadable body stays insertable under the index, and is never anyone's to delete.
+            store.db.execute("INSERT INTO observations VALUES ('', 'broken', 'not json')")
+            store.db.commit()
             host = Host.__new__(Host)
             host.store, host.root = store, store.root
             host.supervisor = SimpleNamespace(clock=lambda: 1_796_571_000)
@@ -138,6 +141,7 @@ def test_observations_follow_their_session_by_owner_index(tmp_path):
             await host.forget_task
             assert host.forget_status == 'complete'
             assert owners(store) == ['cc-' + B]  # A's rows went with A; B's stay
+            assert store.db.execute("SELECT body FROM observations WHERE rid='broken'").fetchone()[0] == 'not json'
         finally:
             store.db.close()
     asyncio.run(scenario())

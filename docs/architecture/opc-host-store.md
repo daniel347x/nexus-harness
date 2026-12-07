@@ -310,8 +310,14 @@ and `reason: 'conversation_forgotten'` loss fact with all domain flags `false`,
 and advancing the global `forgotten_through` frontier) and deletes exactly the
 16 per-session tables in `FORGET_TABLES` (now including `working_store`).
 `Host.reinstate` clears any tombstone `working_store` field when restoring a
-record. Forget does not delete global `quota_checks`, `observations` or
-`observer_recoveries`; those service journals have no age cleanup here. The
+record. Forget also deletes the session's `sid=''` `observations` rows by owner
+(`'cc-' + sid`, through the partial index `observations_by_owner`; P4 N2);
+`quota_checks` stay. `Host.maintain_working_store`'s N2 slices
+(`Host.maintain_once_slices`) remove, once, the stored duplicate
+`observation_inventoried` events below the 12-07 01:13Z restart's floor (the
+newest row of each observation kept; a by-seq read of a removed one answers
+`event_not_retained`), a forgotten session's observations in one pass, and a
+finished `observer_recoveries` row 30 days after its last write. The
 separate empty-sid selector deletes only the six derived row tables.
 Interrupted deletion retains its pending marker. The Projector confirms
 file-set deletion after its commit before the core removes source-side data.
@@ -391,7 +397,7 @@ What is now true on `main` after the working-store cleanup:
 | Permanent compact History | Yes (`reduce_claude`) | Yes (`reduce_antigravity`) | Yes (`reduce_opencode`) |
 | Full original / restore / whole-conversation delete | Yes: verified full originals, `Host.forget` (`FORGET_TABLES` + raw/transcript delete), `Host.reinstate` | **History side built (S2), gated on N1:** per-backend Neon trim adapter (`_NeonTrimAdapter`), 3-part verified original from P1 `export_original` + run folder + native files, `Host.forget` routing and paged `reinstate` restore (`antigravity:agy-…`). Neon rows stay held under R3 until the host advertises closed-with-proof `card/1`, `export_original` and `forget_neon` (N1) | Yes: verified full originals, restore, and native `DELETE` — History's outer plan orders removals children first (`oc_history._trim_descendants`), whereas native `Session.remove` removes the parent aggregate before recursively removing its native children (see [opc-opencode-sessions.md](opc-opencode-sessions.md)) |
 
-Claude and Neon share `host.sqlite3`'s physical durability and page-reclamation/compaction infrastructure; History's trim, verified full original, `forget` routing and paged `reinstate` restore now run through one per-backend adapter for Claude, OpenCode and Neon, while Neon's host-side closure point, `forget_neon` and `reinstate` branch await N1 activation. OpenCode remains in its separate native store.
+Claude and Neon share `host.sqlite3`'s physical durability and page-reclamation/compaction infrastructure; History's trim, verified full original, `forget` routing and paged `reinstate` restore now run through one per-backend adapter for Claude, OpenCode and Neon, while Neon's host-side forget (`forget_neon`, N1.2: a closed-with-proof card, then the tombstone and its card at a new version in one transaction; the deleter removes the other `agy_records` and `agy_events` rows, the run folder and the native conversation's own files by recorded id, never `conversation_summaries.db`) is built and live from the host's next warm restart, and its closure point (N1.1) and `reinstate` branch (N1.3) await their builds. OpenCode remains in its separate native store.
 
 ## Source owners
 
