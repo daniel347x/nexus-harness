@@ -59,8 +59,10 @@ def test_a_native_schedule_call_is_retained_once_with_its_timing():
     record = execution()
     call = {'id': 'call-1', 'name': 'schedule', 'args': {
         'CronExpression': '* * * * *', 'IsDaemon': True, 'MaxIterations': 1, 'Prompt': 'not retained'}}
-    note_schedule(record, call, 1, 'cursor-a')
-    note_schedule(record, call, 1, 'cursor-b')  # PreToolUse then PostToolUse of the same call
+    # P2 §4.5, H2.2: only effective hooks latch; a denied PreToolUse is counted separately.
+    note_schedule(record, call, 1, 'cursor-a', source='hook')
+    note_schedule(record, call, 1, 'cursor-b', source='hook')  # repeated PostToolUse of the same call
     assert record['native_schedules'] == [{'tool_call_id': 'call-1', 'generation': 1, 'hook_cursor': 'cursor-a',
+                                           'source': 'hook',
                                            'CronExpression': '* * * * *', 'IsDaemon': True, 'MaxIterations': 1}]
     assert idle_blocker(record) is None and idle_blocker(record, include_tasks=True)[0] == 'schedule'
