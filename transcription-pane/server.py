@@ -211,6 +211,7 @@ import backup_status  # noqa: E402  (💾 the backup warning box: oc.sh backup s
 import desk_history  # noqa: E402  (⚖️ the Desk's decisions: oc.sh desk history --json, a child off the request thread)
 import program_shape  # noqa: E402  (a pinned Running card's program shape: Meta's answer, read-only)
 from cloudflare_access import AccessDenied, AccessVerifier  # noqa: E402  (the Cloudflare door's own JWT check)
+from pane_sampler import PaneSampler  # noqa: E402  (every route timed, stacks past one core; started in main only)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -2513,12 +2514,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet: only errors reach the log
         pass
 
+    def log_request(self, code="-", size="-"):  # send_response's hook, quiet: every reply's status for _route's timing
+        self._reply_status = int(code) if isinstance(code, int) else None
+
     # ---- helpers
     # @beacon[
     #   id=opc-pane@Handler._send,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The one response writer keeps existing gzip negotiation and exact decoded bodies. Only a timed View route adds its generated scalar X-View-Trace header; conversation event pages other types and the oc relay retain their existing response behavior.,
+    #   comment=The one response writer keeps existing gzip negotiation and exact decoded bodies, and counts the body bytes it writes for _route's per-route timing. Only a timed View route adds its generated scalar X-View-Trace header; conversation event pages other types and the oc relay retain their existing response behavior.,
     # ]
     def _send(self, code: int, body: bytes, ctype: str = "application/json", cors: bool | str = False,
               cache_control: str = "no-store"):
@@ -2541,6 +2545,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+            self._reply_bytes = (getattr(self, "_reply_bytes", None) or 0) + len(body)
 
     def _gzip_accepted(self, ctype: str, body: bytes) -> bool:
         """An ordinary pane JSON answer worth compressing, to a request whose Accept-Encoding takes gzip."""
@@ -5033,23 +5038,39 @@ class Handler(BaseHTTPRequestHandler):
             self._json(502, {"error": f"OpenCode unreachable: {e}"})
 
     # ---- routes
+    # @beacon[
+    #   id=opc-pane@Handler._route,
+    #   slice_labels=opc-pane,opc-host-callers,
+    #   kind=ast,
+    #   comment=Every request's one entry (do_GET … do_HEAD), with the per-route timing (P3 W2.0): wall and its thread's CPU (time.thread_time) around the Cloudflare gate and _dispatch, then after the reply PaneSampler.record gets route, method, status, reply bytes, X-Pane-Tab and the thread count. Counts mutation POSTs for the quiet restart.,
+    # ]
     def _route(self):
+        started, cpu = time.monotonic(), time.thread_time()
+        self._reply_status = self._reply_bytes = None
         path = urlsplit(self.path).path
-        if self._cloudflare_bound():
-            # The Cloudflare door is an all-path gate: nothing on its Host, generic static files
-            # included, is served without a verified Access token, whatever Cloudflare's own setup.
-            try:
-                self._claude_origin(page=path.lstrip("/") in NAVIGATION_PAGES)
-            except ReaderError as e:
-                return self._json(e.code, envelope(status=e.status, error=str(e)))
-        counted = self.command == "POST" and (path in MUTATION_PATHS or path.startswith("/oc/"))
-        if counted:
-            _activity.begin(path)
         try:
-            return self._dispatch()
-        finally:
+            if self._cloudflare_bound():
+                # The Cloudflare door is an all-path gate: nothing on its Host, generic static files
+                # included, is served without a verified Access token, whatever Cloudflare's own setup.
+                try:
+                    self._claude_origin(page=path.lstrip("/") in NAVIGATION_PAGES)
+                except ReaderError as e:
+                    return self._json(e.code, envelope(status=e.status, error=str(e)))
+            counted = self.command == "POST" and (path in MUTATION_PATHS or path.startswith("/oc/"))
             if counted:
-                _activity.end(path)
+                _activity.begin(path)
+            try:
+                return self._dispatch()
+            finally:
+                if counted:
+                    _activity.end(path)
+        finally:
+            sampler = getattr(getattr(self, "server", None), "pane_sampler", None)
+            if sampler is not None:  # the reply is written: the witness costs the request nothing it waits for
+                sampler.record(path, self.command, self._reply_status, time.monotonic() - started,
+                               time.thread_time() - cpu, self._reply_bytes,
+                               self.headers.get("X-Pane-Tab") or self.headers.get("X-Four-Tab"),
+                               threading.active_count())
 
     def _activity_route(self, path, query):
         """GET /api/pane-quiet (loopback; start.sh restart) and POST /api/pane-activity (the page's leases)."""
@@ -5878,7 +5899,7 @@ class Handler(BaseHTTPRequestHandler):
 #   id=opc-pane@main,
 #   slice_labels=opc-runtime-code,opc-pane,opc-view,
 #   kind=ast,
-#   comment=Starts ThreadingHTTPServer and resident readers from the bound companion snapshot; each waiting View owns one request thread. Pins the published NEXUS renderer commit once at startup (honoring --nexus-commit) and exposes both source identities on /api/pane-quiet with zero checkout fallback; activation retains the quiet restart.,
+#   comment=Starts ThreadingHTTPServer, resident readers and the pane-sampler thread (PaneSampler, P3 W2.0) from the bound companion snapshot; each waiting View owns one request thread. Pins the published NEXUS renderer commit once at startup (honoring --nexus-commit) and exposes both source identities on /api/pane-quiet with zero checkout fallback; activation retains the quiet restart.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Transcription pane HTTP server")
@@ -5926,6 +5947,7 @@ def main(argv: list[str] | None = None) -> int:
     _pause_reader = program_cards.pauses  # U03: the cards answer's pauses, Program Core's index read-only
     _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
     _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes
+    httpd.pane_sampler = PaneSampler().start()  # the pane-sampler thread: every route timed, stacks past one core
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)
     try:
         httpd.serve_forever()

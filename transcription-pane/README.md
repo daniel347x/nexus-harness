@@ -4413,6 +4413,15 @@ View request timings go to `~/.local/state/opencode-companion/view-latency.jsonl
 App route to MCP construction, initialize, notification, response headers and complete body observations.
 The log contains scalar timings and explicit node handles, never credentials, headers or document bodies.
 
+The App's own sampler (`pane_sampler.py`, P3 W2.0) writes to `transcription-pane.log` too, so a CPU episode names
+its consumer. A request over 250 ms of wall time or 100 ms of its thread's CPU gets a `route {…}` line: the route
+(its path, ids written as `{commit}`, `{path}` or `{sessionID}`), method, status, wall and CPU ms, reply bytes, the
+`X-Pane-Tab` when sent, and the App's thread count. Each minute, one `route-minute {…}` line per route gives its
+count and its total and maximum wall and CPU. The `pane-sampler` thread reads `/proc/self/stat` every 5 s; when the
+last minute used more than one core it writes at most one block a minute: a `sampler {…}` line, a `sampler-thread`
+line for each of the twelve busiest threads (name, CPU seconds, top eight frames), and from 30 threads a
+`sampler-waiters` count by top frame. It only reads; it changes no answer.
+
 `server.py` serves the page, proxies `/oc/*` to the OpenCode service with its Basic auth (the password never
 reaches the page; base URL and password come from `scripts/oc_client.py`), and relays the watcher's reports
 (`/api/active-session`).
