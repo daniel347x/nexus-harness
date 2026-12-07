@@ -252,7 +252,7 @@ def _unfinished_for_good(store, facts, record):
 #   id=opc-neon-host@agy_observer_worker.run_job,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=One observer job in the worker: the owner's proof first (an ended generation only), the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, nothing, error); writes nothing. A live owner with no reference proves birth only for a ready never-turned generation with no committed native rows or receipts, running reconcile_background_tasks on its shadow into a checked birth-proof closing frame. A gone owner's obligation ends with observation_unavailable for its generation: no reference, the transcript absent, or one run that read it to its end left the facts unfinished.,
+#   comment=One observer job in the worker: the owner's proof first (an ended generation only), the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, checked nothing carrying records_version, error); writes nothing. A live owner with no reference proves birth only via shared never_turned_record plus birth-only live readiness, clean/absent source, and zero current-generation native/receipt rows, running reconcile_background_tasks on its shadow into a checked birth_proof frame or nothing. A gone owner's obligation ends with observation_unavailable for its generation.,
 # ]
 def run_job(request, send, stopped=lambda: False):
     """Answer one request through ``send(header, payload)``. Answers ``idle``, ``nothing``, ``error`` or frames.
@@ -317,7 +317,8 @@ def run_job(request, send, stopped=lambda: False):
             facts = _facts(store, sid, generation)
             frame = _birth_frame(snapshot, view.record)
             planned = [frame] if frame is not None else []
-            complete = True
+            complete = ((view.record.get('tasks') or {}).get('coverage') == 'complete'
+                        and view.record.get('wake_pending') is False)
             seen = None
         else:
             _sequence_owner(store).reconcile_owned(view)
@@ -334,7 +335,11 @@ def run_job(request, send, stopped=lambda: False):
     finally:
         store.close()  # the snapshot is released before any frame is sent
     if not planned:
-        send(dict(base, type='nothing', stat=seen, complete=complete, facts=facts))
+        nothing_header = dict(base, type='nothing', records_version=records_version,
+                              stat=seen, complete=complete, facts=facts)
+        if birth_proof:
+            nothing_header['birth_proof'] = True
+        send(nothing_header)
         return
     for index, frame in enumerate(planned):
         if stopped():

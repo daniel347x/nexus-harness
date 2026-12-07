@@ -116,6 +116,14 @@ def test_a_dry_run_prints_what_it_would_look_at_and_starts_writes_and_sends_noth
                   "and agent-ecosystem-start-after-reboot (the sign-in task: Ready means switched on",
                   "The NEXUS daemon: the Workflowy tools' system.ping and system.broker.status"):
         assert words in shown
+    # Landed-vs-live activation drift and dated policy expiry checks (item 11).
+    for words in ("11. Landed vs. live activation drift", "docs/architecture/opc-runtime-code.md",
+                  "history install-capture --dry-run", "tripwire status", "memory_cap --status",
+                  "GET /api/pane-quiet", "transcription-pane/static/", "opencode-companion.source/status",
+                  "GET /_proxy/status", "git log --oneline ‹C›..origin/main -- ‹component paths›",
+                  "git merge-base --is-ancestor ‹commit› ‹running_commit›",
+                  "SEAT LADDERS [ap:UM3CSW]", "CAST [ap:DDXU5A]", "expired dated policy exception"):
+        assert words in shown
     assert not oc_engine.daily_dir().exists()                         # no run folder, no lock, no record
     assert {p.name for p in oc_engine.daily_dir().parent.iterdir()} == before
 
@@ -139,6 +147,7 @@ def test_the_pass_may_fix_documentation_but_never_a_script(no_model):
     assert oc_engine.daily(T, start_seat=through_the_desks_launcher)["state"] == "started"
     system, first = launched["system_prompt"], launched["prompt"]
     assert system.startswith("# You are the engine's daily pass")
+    assert "not installed or down" in system
     assert "**Documentation only**" in system and "the repository's `docs/*.md`" in system
     assert "**Never a script**, a unit, a config file, a test, an agent file, a database" in system
     assert "A script that is wrong is not yours to fix: tell the inbox." in system

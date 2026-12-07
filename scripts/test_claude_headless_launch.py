@@ -451,10 +451,14 @@ PARENT_SESSION_ENVIRONMENT = {
     "CLAUDE_CODE_CHILD_NOTES_DIR": "/parent/notes-directory-sentinel",
     "CLAUDE_CODE_ENTRYPOINT": "parent-entrypoint-sentinel",
     "CLAUDE_CODE_EXECPATH": "/parent/runtime-sentinel",
+    "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS": "parent-launched-by-sentinel",
     "CLAUDE_CODE_MESSAGING_SOCKET": "/parent/messaging-sentinel.sock",
     "CLAUDE_CODE_MESSAGING_TOKEN": "parent-messaging-secret-sentinel",
     "CLAUDE_CODE_SESSION_ATTENDED": "parent-attended-sentinel",
     "CLAUDE_CODE_SESSION_ID": "parent-session-sentinel",
+    "CLAUDE_CODE_STARTER_MAY_HOLD_CONNECTOR_FILE": "parent-starter-connector-sentinel",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS": "parent-starter-reads-folder-settings-sentinel",
+    "CLAUDE_CODE_STARTER_SAVES_NOTHING": "parent-starter-saves-nothing-sentinel",
     "CLAUDE_EFFORT": "parent-effort-sentinel",
     "CLAUDE_PID": "987654321",
 }
@@ -566,6 +570,58 @@ def test_stripping_parent_context_does_not_qualify_unknown_features(tmp_path):
     envelope = result["safe"]["collector_envelope"]
     assert envelope["eligible"] is False
     assert envelope["facts"]["unknown_env_names"] == ["CLAUDE_CODE_FUTURE_FEATURE", "ENABLE_MONITOR"]
+
+
+def test_collection_refusal_rejudges_stored_unknown_env_names_against_current_lists():
+    """Adopted sessions launched before a leaked parent name was stripped become collectable without relaunch."""
+    from claude_headless.catalog import rules
+
+    def record_with(reasons):
+        return {
+            "generation": 1,
+            "launch": {"collector_envelope": {"eligible": False, "reasons": reasons}},
+            "native_effective_settings": {
+                "autoCompactEnabled": False,
+                "idleCompaction": False,
+                "autoMemoryEnabled": False,
+                "fastMode": False,
+                "env": {"DISABLE_CRON": "1", "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1"},
+            },
+            "native_effective_settings_generation": 1,
+        }
+
+    # Previously leaked 2.1.337 parent-session name now stripped -> collectable and not unreviewed.
+    rec1 = record_with(["unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"])
+    assert rules.collection_refusal(rec1) is None
+    assert rules.unreviewed_envelope_names(rec1) == []
+    # Multiple newly stripped parent names -> also cleared.
+    rec2 = record_with([
+        "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS, CLAUDE_CODE_STARTER_SAVES_NOTHING",
+    ])
+    assert rules.collection_refusal(rec2) is None
+    assert rules.unreviewed_envelope_names(rec2) == []
+    # A genuinely unreviewed name alongside a stripped one -> does not refuse (P2 §4.10 / N7) and surfaces only the unreviewed name.
+    rec3 = record_with([
+        "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS, CLAUDE_CODE_FUTURE_FEATURE",
+    ])
+    assert rules.collection_refusal(rec3) is None
+    assert rules.unreviewed_envelope_names(rec3) == ["CLAUDE_CODE_FUTURE_FEATURE"]
+    # A real proof reason alongside a cleared env name -> still refuses with typed code.
+    refusal = rules.collection_refusal(record_with([
+        "cron_gate_open: DISABLE_CRON is not '1'",
+        "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+    ]))
+    assert refusal == {
+        "code": "cron_gate_open",
+        "text": "launch envelope not collectable: cron_gate_open: DISABLE_CRON is not '1'",
+    }
+    # Native proof still binds even when the stored env reason clears.
+    bad_native = record_with(["unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"])
+    bad_native["native_effective_settings"]["env"]["DISABLE_CRON"] = "0"
+    assert rules.collection_refusal(bad_native) == {
+        "code": "cron_gate_open",
+        "text": "native effective env does not report DISABLE_CRON=1",
+    }
 
 
 @pytest.mark.parametrize("name", PARENT_SESSION_ENVIRONMENT)

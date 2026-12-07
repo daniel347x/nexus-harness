@@ -127,7 +127,7 @@ def build(root, n):
 
 def due(host):
     """Every cadence due now: the observer publication, the orphan recheck, collection and the notice scan."""
-    host.next_observer_publish = host.next_orphan_check = host.next_collection = 0
+    host.next_observer_publish = host.next_orphan_check = 0
     host.supervisor.conductor_notices.next_scan = 0
 
 

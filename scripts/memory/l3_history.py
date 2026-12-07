@@ -7,8 +7,9 @@ previews are ever passed to the chunker.
 from __future__ import annotations
 
 import json
+import time
 
-from memory import chunking, edges, manager_turns, store
+from memory import chunking, edges, manager_turns, retention, store
 
 
 # @beacon[
@@ -38,10 +39,11 @@ def document(conversation, entry):
 #   id=opc-memory@history_assistant_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Ingests every Manager assistant message's prose at L3 through manager_turns with its own History watermark; native message refs remain distinct and tool-only rows add nothing.,
+#   comment=Ingests every in-window Manager assistant message's prose at L3 through manager_turns with its own History watermark; expired turns are skipped at admission, native message refs remain distinct and tool-only rows add nothing.,
 # ]
 def ingest(args, cfg, *, conversations=None, read=None, archive_path=None):
     db = args.store
+    now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     after = 0 if getattr(args, "full", False) else int(store.get_meta(db, "l3_history_archived_at", 0))
     if conversations is None:
         conversations, _ = manager_turns.conversations(archive_path=archive_path, after=after, live=False)
@@ -54,6 +56,9 @@ def ingest(args, cfg, *, conversations=None, read=None, archive_path=None):
         counts["sessions"] += 1
         for entry in manager_turns.entries(conv, reduced, join_assistant=False):
             if entry.who != "manager":
+                continue
+            if retention.is_expired(3, entry.ts, None, now, cfg, admission=True):
+                counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
                 continue
             built = document(conv, entry)
             expected.add(built["key"])

@@ -3,6 +3,7 @@ import asyncio
 import base64
 from bisect import bisect_left
 from collections import deque
+import contextlib
 from contextlib import contextmanager
 import copy
 from datetime import datetime, timezone
@@ -29,8 +30,11 @@ import uuid
 from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS, EXECUTION_NOT_FOUND,
                      FORK_UNAVAILABLE, INPUT_PENDING, INVALID_LIST_CURSOR, NATIVE_NOT_READY, OPERATION_FAILED,
                      OWN_TURN_BUSY, QUESTIONS_NOT_READY, RECOVERY_ACTIVE, REPLY_CHANNEL_CLOSED, RETRY_ACTIVE,
-                     SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, coded, error_object, failure_envelope)
-from .store import (FORGET_TABLES, JUNK_TABLES, LEGACY_CHILD_TABLES, Store,
+                     SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, LIMIT_TOO_LARGE, coded, error_object,
+                     failure_envelope)
+from . import agy_reads
+from .store import (AGY_KINDS, FORGET_TABLES, INVENTORY_DUPLICATES_FLOOR, JUNK_TABLES, LEGACY_CHILD_TABLES,
+                    NEON_FORGET_TABLES, Store,
                     _CANDIDATE_END_OF_SID, _CANDIDATE_SET_BATCH, _compact_stream_retired,
                     _floor_compactable, _is_end_of_sid_key, _origin_seq, _parse_candidate_after,
                     _parse_parts_cursor, _retired_lookup, _row_pins_floor, _seed_min_pending,
@@ -700,6 +704,7 @@ class NativeSession:
         # or control written to it, from start() on. Never stored or restored; the record's last_activity_at dates the
         # session's own activity (supervision.activity_event).
         self.seen_at = None
+        self.boundary_mono = None  # P2 §4.1: monotonic stamp on native frames, admitted input and hold writes only
         self.work_revision = 0
         self.frame_number = 0
         self.collection_in_progress = False
@@ -736,6 +741,9 @@ class NativeSession:
         self.record['settled_since'] = self.settled_since
         self.record.pop('settled_age_seconds', None)
         self.store.put('sessions', self.sid, self.record)
+        collector = getattr(self.host, 'collector', None)
+        if collector is not None:
+            collector.note(self.record['execution_id'])
 
     def completed_call(self, call):
         """One completed primary model call: the context reading's basis; a fork's FIRST one is also kept
@@ -754,21 +762,39 @@ class NativeSession:
                 store.put('sessions', self.sid, self.record)
         if getattr(self.host, 'catalog', None) is not None:
             self.host.catalog.touch(self.sid)  # the card's settled_at when no record write ran (contract rev 1 §2)
+        collector = getattr(self.host, 'collector', None)
+        if collector is not None:
+            collector.note(self.record['execution_id'])
 
     # @beacon[
     #   id=opc@NativeSession.close_input,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Admit the runtime's EOF through the shared blockers, journal its close and decider, and queue the one writer; its stdin_closed hands the end of input to the shared host-owned close task, whose 30 second wait starts there.,
+    #   comment=Admit EOF with optional force and typed decider, journal its close and decider, and queue the one writer; its stdin_closed hands the end of input to the shared host-owned close task, whose 30 second wait starts there.,
     # ]
-    def close_input(self, *, reason='manual', settled_age=None):
+    def close_input(self, *, reason='manual', settled_age=None, decider_obj=None, force=False):
         if (self.record.get('close') or {}).get('state') in ('closing', 'closed'):
-            return
-        blockers = self.close_blockers(self.record, reason)
-        if blockers:
-            raise RuntimeError('cannot close input with unsettled work: ' + '; '.join(blockers))
+            return (self.record.get('close') or {}).get('decider')
+        if force and reason == 'manual':
+            reason = 'forced'
+        skip_blockers = bool(force or reason == 'final')
+        if skip_blockers:
+            if (self.record.get('owner') != 'host' or self.process is None
+                    or getattr(self.process, 'returncode', None) is not None):
+                raise RuntimeError('no owned live writer to close')
+        else:
+            blockers = self.close_blockers(self.record, reason)
+            if blockers:
+                raise RuntimeError('cannot close input with unsettled work: ' + '; '.join(blockers))
         from session_card import decider
-        decided = decider('collector', 'collected', attested=True) if reason == 'collected' else decider('unknown')
+        if decider_obj is not None:
+            decided = copy.deepcopy(decider_obj)
+        elif reason == 'collected':
+            decided = decider('collector', 'collected', attested=True)
+        elif reason in ('quota_halt', 'login_expiry'):
+            decided = decider('collector', reason, attested=True)
+        else:
+            decided = decider('unknown')
         self.event('input_close_authorized', {'reason': reason, 'settled_age_seconds': settled_age,
                                             'decider': decided})
         self.close_revision = self.work_revision
@@ -778,6 +804,7 @@ class NativeSession:
                         'timed_out': False, 'finished_by': None, 'decider': decided,
                         'requested_at': time.time(), 'closed_at': None})
         self.writes.put_nowait('close_input')
+        return decided
 
     def close_blockers(self, record, reason):
         from .settlement import settlement_blockers
@@ -1125,14 +1152,16 @@ class NativeSession:
                                               and item[3].get('request_id') == end.get('request_id'))
             try:
                 if item == 'close_input':
-                    blockers = self.close_blockers({**self.record, 'state': 'ready'}, self.record.get('close_reason'))
-                    if blockers or self.close_revision != self.work_revision:
-                        self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
-                        if self.infrastructure_error:  # P1: it stays storage-failed; its release restores readiness
-                            self.update(state_before_infrastructure_error=readiness(), **revoked)
-                        else:
-                            self.update(state=readiness(), **revoked)  # 147: a ready session's update is today's
-                        continue
+                    close_reason = self.record.get('close_reason')
+                    if close_reason not in ('forced', 'final'):
+                        blockers = self.close_blockers({**self.record, 'state': 'ready'}, close_reason)
+                        if blockers or self.close_revision != self.work_revision:
+                            self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
+                            if self.infrastructure_error:  # P1: it stays storage-failed; its release restores readiness
+                                self.update(state_before_infrastructure_error=readiness(), **revoked)
+                            else:
+                                self.update(state=readiness(), **revoked)  # 147: a ready session's update is today's
+                            continue
                     self.process.end_input()
                     if not channel:  # a pipe's input ends here; a channel's at its end_session's write, below (H1)
                         ending = self.store.commit_seq
@@ -1382,6 +1411,11 @@ class NativeSession:
         if kind == 'native_frame':
             detail['source_index'] = stream_header(text, event)
         cursor = self.event(kind, detail, _frame=data, _task_frame=event, **raw_ref)
+        if activity_event(kind, detail):
+            self.boundary_mono = self.host.monotonic()
+            from .collector import end_items_on_record
+            end_items_on_record(self.record, lambda row: row.get('reason', '').startswith('stalled:'),
+                                at=self.host.supervisor.clock())
         self.update(last_native_cursor=cursor, **self.dated(kind, detail, raw_ref))
         self.frame_number += 1
         if kind == 'unknown_frame' or unterminated:
@@ -2491,6 +2525,10 @@ class NativeSession:
                 # An input is the session's own activity (fix θ: its stdin_intent, journaled next, dates it in the
                 # journal) and supervision's clock sees it too.
                 self.seen_at = self.host.supervisor.clock()
+                self.boundary_mono = self.host.monotonic()
+                from .collector import end_items_on_record
+                end_items_on_record(self.record, lambda row: row.get('reason', '').startswith('stalled:'),
+                                    at=self.seen_at)
                 self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.seen_at,
                             **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': rate_info}),
                             last_input_uuid=mid, last_input_at=time.time(),
@@ -2608,21 +2646,16 @@ class Host:
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
-                 collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
+                 grace_override=None, host_lock_fd=None,
                  operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None,
                  login_observer=None, agy_launch_builder=None):
-        import math
         from .accounts import observe_login
         from .host_start import _identity_from_file
-        if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
-                not math.isfinite(collection_cadence) or collection_cadence <= 0):
-            raise ValueError('collection threshold must be finite nonnegative; cadence positive')
         self.source = _identity_from_file(__file__)
         self.monotonic = monotonic
-        self.collection_threshold, self.collection_cadence = collection_threshold, collection_cadence
+        self.grace_override = grace_override
         self.reconnect_locks = {}
-        self.collection_tasks = {}  # sid -> its running collection check (at most one per session)
-        self.next_collection = monotonic() + collection_cadence
+        self._hold_locks = {}
         self.next_orphan_check = monotonic() + 60
         self.next_observer_publish = 0  # due on the first lifecycle tick, then every OBSERVER_PUBLISH_CADENCE
         self.root, self.socket_path = Path(root), Path(socket_path)
@@ -2701,6 +2734,8 @@ class Host:
         self.antigravity = AntigravityRuntime(self, builder=agy_launch_builder)
         self.health_parts.append(self.antigravity.health)
         self.serve_parts.append(self.antigravity)
+        from .collector import Collector
+        self.collector = Collector(self, grace_override=grace_override)
         self.syncer = syncer.attach(self)  # line R2 (R2.2, R2.6): first, so a raised store_epoch precedes every other
         self.catalog = catalog.attach(self)
         self.metrics = metrics.attach(self)
@@ -2720,6 +2755,15 @@ class Host:
         self.forget_rows_deleted = self.forget_done = self.forget_batches = 0
         self.forget_failed = []
         self.forget_max_transaction_ms = 0
+        # N1.3 (P4 rev 2.8 §6.1): each Neon restore in progress, host_uuid -> {part, after, records, events}; the
+        # durable mark is the tombstone's forgotten.reinstating, and a start meets it with nothing here.
+        self.neon_reinstates = {}
+        # N2 (P4 rev 2.7 §12): the three once-only and never-forgotten slices' in-memory progress; the duplicate
+        # walk's and the observation pass's cursors persist in meta.
+        self._n2_duplicates_done = False
+        self._n2_observations = None  # {'after', 'done'} once loaded from meta.observations_owner_pass
+        self._n2_recovery_after, self._n2_recovery_next = None, 0.0
+        self.n2_counts = {'duplicates_removed': 0, 'observations_removed': 0, 'recoveries_removed': 0}
         self.rows_backfill_status = 'idle'
         self._ws_after = None
         self._ws_floor_scan = None
@@ -2903,32 +2947,49 @@ class Host:
 
     # @beacon[
     #   id=opc@Host.forget,
-    #   slice_labels=opc-basic,opc-rows,opc-claude-host-sessions,opc-host-store,opc-stores,
+    #   slice_labels=opc-basic,opc-rows,opc-claude-host-sessions,opc-host-store,opc-stores,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit exact proved-gone Claude conversations by committing an archived tombstone stamped with final local working_store revision/conversation_forgotten loss metadata (advancing global forgotten_through) and forget_pending before the single background deleter. History owns archive eligibility; this is admission rather than completion. The separate empty_sid selector queues only six derived row tables.,
+    #   comment=Admit exact proved-gone Claude conversations by committing an archived tombstone stamped with the typed decider (absent: unknown), final local working_store revision/conversation_forgotten loss metadata (advancing global forgotten_through) and forget_pending before the single background deleter; admit an agy- execution whose stored card reads closed with proof (History verifies its original before it asks) by forget_neon's one transaction stamped with the same typed decider. History owns archive eligibility; this is admission rather than completion. The separate empty_sid selector queues only six derived row tables.,
     # ]
     async def forget(self, params):
         """Answer with admissions, not deletion completion; no cap on requested IDs.
 
         The empty-sid job is represented by '' in accepted/current, never a session
         ID, tombstone or file path. Its meta marker is committed before admission.
+        An ``agy-`` id is a Neon execution (P4 rev 2.7 §6.1 N1.2): admitted when its stored card reads closed with
+        proof; its original is History's to verify before it asks (S2). ``decider`` (seam 4, ``{kind, ref}``) is
+        recorded unattested: the host does not prove its caller.
         """
+        from .collector import validate_decider
         if set(params) == {'empty_sid'} and params['empty_sid'] is True:
             with self.store.batch():
                 self.store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('forget_empty_sid',
                     json.dumps({'status': 'started', 'at': int(self.supervisor.clock() * 1000)})))
             return {'job': self.queue_forget(''), 'accepted': [''], 'skipped': []}
-        if set(params) != {'execution_ids'} or not isinstance(params['execution_ids'], list):
-            raise ValueError('forget requires exactly one of execution_ids (a list of exact IDs) or empty_sid: true')
+        if ('execution_ids' not in params or set(params) - {'execution_ids', 'decider'}
+                or not isinstance(params['execution_ids'], list)):
+            raise ValueError('forget requires execution_ids (a list of exact IDs, optional decider) or empty_sid: true')
+        decider = validate_decider(params.get('decider'), default_kind='unknown')
         ids = params['execution_ids']
         if not all(isinstance(eid, str) for eid in ids):
             raise ValueError('execution_ids must be a list of exact IDs')
-        sids = [native_id(eid) for eid in ids]  # validate the whole request before writing anything
+        from .antigravity import host_id
+        # validate the whole request before writing anything
+        sids = ['agy-' + host_id(eid) if eid.startswith('agy-') else native_id(eid) for eid in ids]
         accepted, skipped = [], []
         job = self.forget_job
         self.forget_admitting += 1
         try:
             for sid in sids:
+                if sid.startswith('agy-'):
+                    reason = await self.forget_neon(sid, decider)
+                    if reason:
+                        skipped.append({'id': sid, 'reason': reason})
+                    else:
+                        job = self.queue_forget(sid)
+                        accepted.append(sid)
+                    await asyncio.sleep(0)
+                    continue
                 eid = 'cc-' + sid
                 record = self.store.get('sessions', sid)
                 reason = ('unknown' if record is None else 'already-archived' if record.get('archived')
@@ -2938,7 +2999,8 @@ class Host:
                     await asyncio.sleep(0)
                     continue
                 record.update(state='exited', owner='gone', archived={
-                    'at': int(self.supervisor.clock() * 1000), 'key': 'claude:' + eid, 'by': 'forget'},
+                    'at': int(self.supervisor.clock() * 1000), 'key': 'claude:' + eid, 'by': 'forget',
+                    'decider': decider},
                     forget_pending=True)
                 with self.store.batch():
                     self.store.record_forget_tombstone(sid, record)
@@ -2955,10 +3017,14 @@ class Host:
     #   id=opc@Host.reinstate,
     #   slice_labels=opc-basic,opc-history,
     #   kind=ast,
-    #   comment=Lift a completed forget tombstone or insert the original host record without state overlays, clearing any tombstone working_store metadata; preserve ids/labels/cwd and rebase only run/transcript paths, seeding raw stream ends in the same batch so reconstruction never treats restored bytes as gaps. No file writes or derived-row rebuild.,
+    #   comment=Lift a completed forget tombstone or insert the original host record without state overlays, clearing any tombstone working_store metadata; preserve ids/labels/cwd and rebase only run/transcript paths, seeding raw stream ends in the same batch so reconstruction never treats restored bytes as gaps. No file writes or derived-row rebuild. An agy- id takes Neon's paged branch (reinstate_neon, P4 N1.3).,
     # ]
     def reinstate(self, params):
-        """The host alone reinstates its record, after the caller has restored native files."""
+        """The host alone reinstates its record, after the caller has restored native files. An ``agy-`` id is Neon's
+        paged restore (:meth:`reinstate_neon`, P4 rev 2.8 §6.1 N1.3)."""
+        eid = params.get('execution_id')
+        if isinstance(eid, str) and eid.startswith('agy-'):
+            return self.reinstate_neon(params)
         if set(params) != {'execution_id', 'record', 'transcript_path'}:
             raise ValueError('reinstate requires exactly execution_id, record and transcript_path')
         record, transcript = params['record'], params['transcript_path']
@@ -2998,6 +3064,189 @@ class Host:
         return {'reinstated': True, 'from': 'tombstone' if stored is not None else 'record',
                 'run_dir': base.get('run_dir'), 'native_transcript_path_expected': base.get('native_transcript_path_expected')}
 
+    @staticmethod
+    def _neon_restore_rows(part, rows):
+        """A restore page's rows checked and encoded for ``Store.agy_reinstate_page`` (P1 §5.3's shapes, ``body`` a
+        decoded JSON value), with each row's place in the original's order: ``(kind, record_key)`` or ``seq``. A page
+        is at most 200 rows and 1 MiB (a single larger row is a page by itself). Raises before any write."""
+        if not isinstance(rows, list):
+            raise ValueError('rows is a list')
+        if len(rows) > agy_reads.LIST_LIMIT:
+            raise coded(ValueError(f'a restore page holds at most {agy_reads.LIST_LIMIT} rows: page it'), LIMIT_TOO_LARGE)
+        shape = {'kind', 'record_key', 'body'} if part == 'records' else {'seq', 'generation', 'time', 'kind', 'body'}
+        encoded, places, size = [], [], 0
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != shape:
+                raise ValueError(f'a {part} row is exactly {{{", ".join(sorted(shape))}}} (P1 §5.3)')
+            text = json.dumps(row['body'], ensure_ascii=False)
+            size += len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 1
+            if part == 'records':
+                kind, key = row['kind'], row['record_key']
+                if kind not in AGY_KINDS or not isinstance(key, str):
+                    raise ValueError('a records row names an Antigravity record kind and a string record_key')
+                if kind == 'execution' and key == '':
+                    raise ValueError('the execution row is the commit\'s, never a page\'s')
+                encoded.append((kind, key, text))
+                places.append((kind, key))
+            else:
+                seq, generation, at, kind = row['seq'], row['generation'], row['time'], row['kind']
+                if (type(seq) is not int or seq < 1 or type(generation) is not int
+                        or type(at) not in (int, float) or not isinstance(kind, str)):
+                    raise ValueError('an events row is {seq: int, generation: int, time: number, kind: str, body}')
+                encoded.append((generation, at, kind, text))
+                places.append(seq)
+        if len(rows) > 1 and size > 1 << 20:
+            raise coded(ValueError('a restore page holds at most 1 MiB of rows: page it'), LIMIT_TOO_LARGE)
+        if any(later <= earlier for earlier, later in zip(places, places[1:])):
+            raise ValueError(f'a {part} page is in the original\'s order, each row after the one before')
+        return encoded, places
+
+    # @beacon[
+    #   id=opc-neon-host@Host.reinstate_neon,
+    #   slice_labels=opc-neon-host,opc-history,opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=N1.3's host side of a Neon restore, in pages (never one packet): {execution_id, part: records|events, rows} pages (at most 200 rows and 1 MiB, P1 §5.3 shapes, the original's order) each one transaction under the tombstone, the first marking forgotten.reinstating; then {execution_id, commit: {record}} puts the execution row back, clears forgotten and owes the card and kept order again. Answers from 'live' for an execution not forgotten, refuses a pending forget; a page that does not continue the half restore, or any page or commit that meets the mark after a host start, hands the half restore to the forget's deleter and is refused, so the restore starts again.,
+    # ]
+    def reinstate_neon(self, params):
+        """The host's side of a Neon restore (P4 rev 2.8 §6.1 N1.3; the index's seam 7 ``[binding]``), in pages:
+
+        * ``{"execution_id": "agy-‹uuid›", "part": "records" | "events", "rows": [...]}``, History sending the
+          original's rows in ``export_original``'s own pages and order (records, then events), every kind but the
+          execution row. Each page is one transaction under the tombstone; the first marks ``forgotten.reinstating``.
+          Events take new numbers at the end of the global sequence, in their ``seq`` order (``seq`` orders events
+          only). It answers the running totals of this restore, which a caller can compare with what it sent.
+        * ``{"execution_id", "commit": {"record": ‹the execution row's body›}}``: one small transaction puts the row back
+          without ``forgotten`` and sets ``agy_backfill`` to ``card = 0, ordered = 0, forgotten = 0``, so P1's
+          publisher and backfill rebuild what is derived. Answers ``{reinstated: true, from: 'tombstone', run_dir,
+          native_session_id}``.
+
+        An execution that is not forgotten answers ``{reinstated: false, from: 'live'}``; a forget still ``pending`` is
+        refused. Where the restore stands lives in this process (``neon_reinstates``) beside the durable mark: a page
+        that does not continue it (a new restore, or a page sent again), or a page or commit that meets the mark with
+        nothing in this process (a host start came between), hands the half restore to the forget's deleter, which
+        removes its rows in batches and clears the mark, and is refused: the restore starts again from its first page.
+        A commit with no mark is refused the same way. No file is read or written here."""
+        from .antigravity import host_id
+        sid = host_id(params.get('execution_id'))
+        if set(params) == {'execution_id', 'part', 'rows'} and params['part'] in ('records', 'events'):
+            part, commit = params['part'], None
+            rows, places = self._neon_restore_rows(part, params['rows'])
+        elif (set(params) == {'execution_id', 'commit'} and isinstance(params['commit'], dict)
+              and set(params['commit']) == {'record'} and isinstance(params['commit']['record'], dict)):
+            part, commit = None, params['commit']['record']
+            if commit.get('host_uuid') != sid or commit.get('execution_id') != 'agy-' + sid:
+                raise ValueError('the commit record\'s identity must match execution_id')
+        else:
+            raise ValueError('Neon reinstate takes pages {execution_id, part: records|events, rows}, then '
+                             '{execution_id, commit: {record}} (P4 N1.3); never one packet')
+        store = self.store
+        record = store.agy_get('execution', sid)
+        if record is None:
+            raise coded(ValueError(f'agy-{sid}: this host holds no record or tombstone to reinstate'),
+                        EXECUTION_NOT_FOUND)
+        forgotten = record.get('forgotten')
+        if not forgotten:
+            self.neon_reinstates.pop(sid, None)
+            return {'reinstated': False, 'from': 'live', 'run_dir': record.get('run_dir'),
+                    'native_session_id': record.get('native_session_id')}
+        if forgotten.get('pending'):
+            raise ValueError("forget is still removing this conversation's rows and run folder; restore again when "
+                             'it is done')
+        marked = forgotten.get('reinstating') is not None
+        state = self.neon_reinstates.get(sid)
+        if marked and (state is None or (part is not None and not self._neon_restore_continues(state, part, places))):
+            self.neon_reinstates.pop(sid, None)
+            self.queue_forget('agy-' + sid)  # the forget's deleter: the half restore's rows in batches, then the mark
+            raise ValueError(f'agy-{sid}: a restore stopped before its commit; its restored rows are being removed; '
+                             'restore again from the first page')
+        if commit is not None:
+            if not marked:
+                raise ValueError(f'agy-{sid}: no restore is in progress; send the original\'s pages first, then the '
+                                 'commit (an original with no other row sends one empty page)')
+            restored = {key: value for key, value in commit.items() if key != 'forgotten'}
+            store.agy_reinstate_commit(sid, restored)  # its agy_put wakes the card publisher
+            self.neon_reinstates.pop(sid, None)
+            order = getattr(self.antigravity, 'order', None)
+            if order is not None:  # a plan that met the tombstone parked it; the restored execution is owed its order
+                order.skip.discard(sid)
+                order.retry.pop(sid, None)
+            self.antigravity.card_retry.pop(sid, None)
+            self.changed.set()
+            return {'reinstated': True, 'from': 'tombstone', 'run_dir': restored.get('run_dir'),
+                    'native_session_id': restored.get('native_session_id')}
+        tombstone = None
+        if not marked:
+            tombstone = {**record, 'forgotten': {**forgotten, 'reinstating': {'at': self.supervisor.clock()}}}
+            state = {'part': 'records', 'after': None, 'records': 0, 'events': 0}
+        store.agy_reinstate_page(sid, part, rows, tombstone)
+        if tombstone is not None:
+            self.antigravity.cards_woken.discard(sid)  # its tombstone card was published in the page's transaction
+        if part != state['part']:
+            state = {**state, 'part': part, 'after': None}
+        state = {**state, part: state[part] + len(rows), 'after': places[-1] if places else state['after']}
+        self.neon_reinstates[sid] = state
+        return {'reinstated': False, 'reinstating': True, 'from': 'tombstone', 'part': part, 'rows': len(rows),
+                'restored': {'records': state['records'], 'events': state['events']}}
+
+    @staticmethod
+    def _neon_restore_continues(state, part, places):
+        """Whether a page continues the restore in progress, in the original's order: records pages, then events
+        pages, each row after the last one restored. An empty page continues its part."""
+        if state['part'] == 'events' and part == 'records':
+            return False
+        if part != state['part'] or not places or state['after'] is None:
+            return True
+        return places[0] > state['after']
+
+    @staticmethod
+    def _forget_label(sid):
+        """The queue entry's public id: '' (the junk job), an exact ``agy-`` execution id, or ``cc-`` + a Claude sid."""
+        return sid if not sid or sid.startswith('agy-') else 'cc-' + sid
+
+    # @beacon[
+    #   id=opc-neon-host@Host.forget_neon,
+    #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=N1.2's admission of one agy- execution: refuses unknown, already-forgotten and not-ended (its stored card/1 not closed with proof); under the host's launch lock (resume, load and launch take it) and the live session's command lock (close and send take it) it re-reads the record and commits the tombstone (forgotten {at, decider, pending: true}), its card at a new version, no kept order and agy_backfill.forgotten in one transaction. Never an original check: History verifies its original before it asks.,
+    # ]
+    async def forget_neon(self, eid, decider):
+        """Admit one ``agy-`` execution (P4 rev 2.7 §6.1 N1.2), or answer why not: ``unknown``, ``already-forgotten``
+        or ``not-ended`` (its card does not read closed with proof). Admission is the one transaction of
+        ``Store.agy_forget_admit``; the deleter removes everything else later."""
+        from .antigravity import host_id
+        sid, store = host_id(eid), self.store
+
+        def refusal():
+            record = store.agy_get('execution', sid)
+            if record is None:
+                return 'unknown', None
+            if record.get('forgotten'):
+                return 'already-forgotten', None
+            if not agy_reads.closed_with_proof(store.db, sid):
+                return 'not-ended', None
+            return None, record
+
+        reason, _ = refusal()
+        if reason:
+            return reason
+        runtime = self.antigravity
+        async with self.launch_lock:  # no launch, resume or load of this execution meanwhile
+            session = runtime.sessions.get(sid)
+            async with (session.command_lock if session is not None else contextlib.nullcontext()):
+                reason, record = refusal()  # read again under the locks
+                if reason:
+                    return reason
+                record['forgotten'] = {'at': self.supervisor.clock(), 'decider': decider, 'pending': True}
+                with store.deferred():
+                    store.agy_forget_admit(sid, record)
+                if session is not None:
+                    session.record = record  # a stale copy saved later must not lift the tombstone
+                    runtime.sessions.pop(sid, None)
+        runtime.cards_woken.discard(sid)
+        runtime.card_retry.pop(sid, None)
+        self.changed.set()
+        return None
+
     def queue_forget(self, sid):
         """One worker, with further calls joining its queue; tombstones are its durable work list."""
         if self.forget_task is None or self.forget_task.done():
@@ -3007,7 +3256,7 @@ class Host:
             self.forget_max_transaction_ms = 0
             self.forget_status = 'running'
             self.forget_task = asyncio.create_task(self.run_forgets())
-        if sid not in self.forget_queue and self.forget_current != ('cc-' + sid if sid else ''):
+        if sid not in self.forget_queue and self.forget_current != self._forget_label(sid):
             self.forget_queue.append(sid)
         return self.forget_job
 
@@ -3016,6 +3265,76 @@ class Host:
         return {'status': self.forget_status, 'queued': len(self.forget_queue), 'current': self.forget_current,
                 'rows_deleted': self.forget_rows_deleted, 'done': self.forget_done,
                 'failed': [dict(item) for item in self.forget_failed]}
+
+    # @beacon[
+    #   id=opc-neon-host@Host.remove_neon_files,
+    #   slice_labels=opc-neon-host,opc-stores,
+    #   kind=ast,
+    #   comment=Executor-only file step of an agy- forget: the execution's run folder claude-headless/antigravity/<host_uuid>/ and nothing else. Nothing under ~/.gemini is touched: the native conversation's .db, -wal, -shm, brain/<id>/ and Antigravity's shared files are N1.4's, not cleared, and a missing one is no failure. A folder already gone is success, so a retry after a crash mid-removal finishes; fails if the folder remains.,
+    # ]
+    def remove_neon_files(self, host_uuid):
+        """Run only in the executor (P4 rev 2.8 §6.1 N1.2): the execution's run folder, nothing else. The native
+        conversation under ``~/.gemini`` (its ``.db`` with ``-wal``/``-shm``, ``brain/‹id›/`` and Antigravity's shared
+        files) is never touched here: that deletion is N1.4, not cleared ([ap:CV9J3O]), so those files, present or
+        missing, are neither removed nor a failure. A missing folder is already gone. Answers the paths it removed;
+        raises when the folder is still there."""
+        path = self.root / 'antigravity' / host_uuid
+        removed = []
+        try:
+            if path.is_symlink() or not path.is_dir():
+                path.unlink()
+            else:
+                shutil.rmtree(path)
+            removed.append(str(path))
+        except FileNotFoundError:
+            pass  # already gone: a restart after removing it
+        if path.exists() or path.is_symlink():
+            raise RuntimeError('forget could not remove: ' + str(path))
+        return removed
+
+    # @beacon[
+    #   id=opc-neon-host@Host.run_neon_forget,
+    #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=The background deleter's agy- branch: the execution's other agy_records rows (every kind, hook_sha included) and its agy_events in measured Store.forget_batch slices, then remove_neon_files off the loop (the run folder only; nothing under ~/.gemini, N1.4 not cleared), then Store.agy_forget_finish clears pending in its last batch's transaction and republishes the tombstone card, which keeps the recorded native conversation id. For a tombstone marked forgotten.reinstating (a restore that stopped before its commit, N1.3) it removes the half restore's rows the same way and clears the mark in that last batch; no file is touched and the restore can start again.,
+    # ]
+    async def run_neon_forget(self, host_uuid):
+        """One admitted Neon forget, resumable from its tombstone at any point (P4 rev 2.8 §6.1 N1.2). ``pending`` stays
+        until the rows and the run folder are gone. The native conversation is not this forget's: its files stay in
+        Antigravity's store (N1.4, not cleared), and the tombstone keeps its recorded id (``native.conversation``).
+        A tombstone marked ``reinstating`` without its commit (N1.3) loses the half restore's rows and then the mark. A
+        restore in progress is never queued here: only a page that dropped it, or a start, queues a marked tombstone,
+        and no page or commit is admitted while the mark stands without its restore in this process."""
+        store = self.store
+        limit = 2000
+        for table in NEON_FORGET_TABLES:
+            while True:
+                deleted, elapsed = store.forget_batch(table, host_uuid, limit)
+                self.forget_rows_deleted += deleted
+                self.forget_batches += 1
+                self.forget_max_transaction_ms = max(self.forget_max_transaction_ms, elapsed)
+                limit = min(2000, max(1, int(limit * min(2, 3 / max(elapsed, .01)))))
+                for _ in range(8):
+                    await asyncio.sleep(0)
+                if not deleted:
+                    break
+        record = store.agy_get('execution', host_uuid)
+        forgotten = (record or {}).get('forgotten') or {}
+        if not forgotten.get('pending'):
+            if 'reinstating' in forgotten:  # N1.3: the half restore's rows are gone; the restore can start again
+                record['forgotten'] = {key: value for key, value in forgotten.items() if key != 'reinstating'}
+                while not store.agy_forget_finish(host_uuid, record):
+                    await asyncio.sleep(0)
+                self.changed.set()
+            return
+        conversation = record.get('native_session_id')
+        await asyncio.get_running_loop().run_in_executor(None, self.remove_neon_files, host_uuid)
+        record = store.agy_get('execution', host_uuid)
+        record['forgotten'] = {**{k: v for k, v in record['forgotten'].items() if k != 'pending'},
+                               'native': {'conversation': conversation}}
+        while not store.agy_forget_finish(host_uuid, record):
+            await asyncio.sleep(0)
+        self.changed.set()
 
     def remove_forget_files(self, record):
         """Run only in the executor: the complete run folder, transcript and native subagents."""
@@ -3053,14 +3372,21 @@ class Host:
                     await asyncio.sleep(0)
                     continue
                 sid = self.forget_queue.popleft()
-                self.forget_current = 'cc-' + sid if sid else ''
+                self.forget_current = self._forget_label(sid)
                 try:
+                    if sid.startswith('agy-'):
+                        await self.run_neon_forget(sid[4:])  # P4 N1.2: a Neon execution's own deleter
+                        self.forget_done += 1
+                        continue
                     if sid and self.projector is not None:
                         await self.projector.forget(sid)  # line R1 (R1.6): the rows file's set first, confirmed
                     limit = 2000
-                    for table in (FORGET_TABLES if sid else JUNK_TABLES):
+                    # N2 piece 2: the session's observations (sid '', found by owner) go with it.
+                    owned = ('observations',) if sid and self.store.observations_indexed else ()
+                    for table in ((*FORGET_TABLES, *owned) if sid else JUNK_TABLES):
+                        owner = 'cc-' + sid if table == 'observations' else sid
                         while True:
-                            deleted, elapsed = self.store.forget_batch(table, sid, limit)
+                            deleted, elapsed = self.store.forget_batch(table, owner, limit)
                             self.forget_rows_deleted += deleted
                             self.forget_batches += 1
                             self.forget_max_transaction_ms = max(self.forget_max_transaction_ms, elapsed)
@@ -3368,7 +3694,7 @@ class Host:
     #   id=opc@Host.maintain_working_store,
     #   slice_labels=opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Bounded core working-store maintenance on the existing event loop (250-entry/20 ms cooperative slice budget across both discovery and retirement, deferred durability under group sync, yielding to live I/O): fetches bounded candidate/legacy pages from Projector link in file mode or own backend inline, advances resumable selection keys through empty skipped/retired pages without advancing past unprocessed or deferred entries, finishes active in_progress streams without clobbering same-sid state, persists within-origin inline row_parts cursors, honors forget precedence and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
+    #   comment=Bounded core working-store maintenance on the existing event loop (250-entry/20 ms cooperative slice budget across both discovery and retirement, deferred durability under group sync, yielding to live I/O): fetches bounded candidate/legacy pages from Projector link in file mode or own backend inline, advances resumable selection keys through empty skipped/retired pages without advancing past unprocessed or deferred entries, finishes active in_progress streams without clobbering same-sid state, persists within-origin inline row_parts cursors, honors forget precedence, runs N2's three once-only slices (maintain_once_slices: the stored duplicate observation_inventoried rows below the 01:13Z floor, forgotten sessions' observations, finished observer_recoveries past 30 days) and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
     # ]
     async def maintain_working_store(self, *, limit=ROW_PAGE_EVENTS):
         """One bounded cooperative maintenance pass on the core event loop; never blocks startup or live I/O."""
@@ -3377,6 +3703,7 @@ class Host:
         self._ws_running = True
         deadline = self.monotonic() + (ROW_SLICE_MS / 1000.0)
         summary = {'events_removed': 0, 'legacy_deleted': 0, 'parts_removed': 0, 'parts_rewritten': 0,
+                   'duplicates_removed': 0, 'observations_removed': 0, 'recoveries_removed': 0,
                    'reclaimed_pages': 0, 'errors': []}
 
         def apply_stream_floors(floors):
@@ -3610,6 +3937,8 @@ class Host:
                                                   (cur_mid_sid, json.dumps(ws_cur, ensure_ascii=False, separators=(',', ':'))))
                     self._ws_parts_persisted = self._ws_parts_cursor
             if not self.stopping and self.monotonic() < deadline and not self.store.depth:
+                await self.maintain_once_slices(deadline, summary)  # N2's three slices, inside the same budget
+            if not self.stopping and self.monotonic() < deadline and not self.store.depth:
                 if self.store.db.execute('PRAGMA freelist_count').fetchone()[0] > 0:
                     with self.store.deferred():
                         rec = self.store.reclaim_pages(64)
@@ -3621,9 +3950,115 @@ class Host:
         finally:
             self._ws_running = False
 
+    def n2_health(self):
+        """N2's progress for ``health`` (P4 rev 2.7 §12): the duplicate walk's persisted state, the observation pass's
+        cursor, and this run's removals; no count of the rows being deleted."""
+        walk = self.store.inventory_duplicates_state()
+        return {'duplicates': {'floor': INVENTORY_DUPLICATES_FLOOR.get(self.store.identity),
+                               **({key: walk.get(key) for key in ('cursor', 'done', 'examined', 'removed', 'kept')}
+                                  if walk else {'done': False, 'started': False})},
+                'observations': dict(self._n2_observations or {'loaded': False}),
+                'observations_indexed': self.store.observations_indexed,
+                'removed_this_run': dict(self.n2_counts)}
+
+    # @beacon[
+    #   id=opc@Host.maintain_once_slices,
+    #   slice_labels=opc-rows,opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=N2's three bounded slices inside maintain_working_store's deadline: one 250-row downward range of the duplicate observation_inventoried walk below this store's 01:13Z floor (none on a store with no floor; sessions under forget skipped), one step of the one-time pass deleting forgotten sessions' observations by owner through observations_by_owner (cursor in meta), and one observer_recoveries row of an hourly pass that deletes a finished row 30 days after its last write.,
+    # ]
+    async def maintain_once_slices(self, deadline, summary):
+        """One bounded step of each N2 piece (P4 rev 2.7 §12), in order, while ``deadline`` allows; the store's own
+        transactions, deferred like the rest of maintenance; never across an await."""
+        store = self.store
+        floor = INVENTORY_DUPLICATES_FLOOR.get(store.identity)
+        if floor is not None and not self._n2_duplicates_done:
+            if self.projector is not None and self.syncer is not None:
+                await self.syncer.durable()  # file mode: as before any maintenance delete
+            if self.monotonic() < deadline:
+                active = {}
+
+                def skip(sid):
+                    if sid not in active:
+                        active[sid] = bool(sid) and self._forget_active_for(sid)
+                    return active[sid]
+                with store.deferred():
+                    walked = store.drop_inventory_duplicates(floor, skip=skip)
+                summary['duplicates_removed'] = walked['removed']
+                self.n2_counts['duplicates_removed'] += walked['removed']
+                self._n2_duplicates_done = walked['status'] == 'done'
+                if walked['removed']:
+                    self.changed.set()
+        if self.monotonic() < deadline:
+            self._forgotten_observations_slice(deadline, summary)
+        if self.monotonic() < deadline:
+            now = self.monotonic()
+            if self._n2_recovery_after is None and now >= self._n2_recovery_next:
+                self._n2_recovery_after = 0  # a pass starts: at most hourly, one row per tick
+            if self._n2_recovery_after is not None:
+                with store.deferred():
+                    after, gone = store.expire_finished_recovery(self._n2_recovery_after, self.supervisor.clock())
+                if gone:
+                    summary['recoveries_removed'] += 1
+                    self.n2_counts['recoveries_removed'] += 1
+                if after is None:
+                    self._n2_recovery_after, self._n2_recovery_next = None, now + 3600
+                else:
+                    self._n2_recovery_after = after
+
+    def _forgotten_observations_slice(self, deadline, summary):
+        """N2 piece 2's one pass for sessions already forgotten: owners in order through ``observations_by_owner``;
+        an owner whose session record is a finished forget tombstone (archived, not pending) loses its observations
+        in batches; a pending forget's own worker deletes them. The cursor (``meta.observations_owner_pass``) never
+        passes an owner with rows left."""
+        store = self.store
+        if not store.observations_indexed:
+            return
+        if self._n2_observations is None:
+            row = store.db.execute("SELECT value FROM meta WHERE key='observations_owner_pass'").fetchone()
+            try:
+                loaded = json.loads(row[0]) if row else None
+            except ValueError:
+                loaded = None
+            self._n2_observations = loaded if isinstance(loaded, dict) else {'after': '', 'done': False, 'removed': 0}
+        state = self._n2_observations
+        if state.get('done'):
+            return
+        before = dict(state)
+        owners = store.observation_owners_after(state['after'], 16)
+        if not owners:
+            state['done'] = True
+        for owner in owners:
+            if self.monotonic() >= deadline:
+                break
+            sid = owner[3:] if isinstance(owner, str) and owner.startswith('cc-') else None
+            try:
+                record = store.get('sessions', sid) if sid else None
+            except (ValueError, TypeError):
+                record = None
+            if record and record.get('archived') and not record.get('forget_pending'):
+                finished = False
+                while self.monotonic() < deadline:
+                    with store.deferred():  # maintenance commits are the Syncer's round, as every other slice
+                        deleted, _ = store.forget_batch('observations', owner, 200)
+                    state['removed'] = int(state.get('removed', 0)) + deleted
+                    summary['observations_removed'] += deleted
+                    self.n2_counts['observations_removed'] += deleted
+                    if deleted < 200:
+                        finished = True
+                        break
+                if not finished:
+                    break  # rows left: this owner again next tick
+            state['after'] = owner
+        if state != before:
+            with store.deferred(), store.batch(defer_sync=True):
+                store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
+                                 ('observations_owner_pass', json.dumps(state, separators=(',', ':'))))
+
     def resume_forgets(self):
-        """After bind only: pending tombstones (the cards' forget_pending index while the Catalog serves) and the junk
-        marker resume on the one worker."""
+        """After bind only: pending tombstones (the cards' forget_pending index while the Catalog serves), Neon
+        tombstones whose restore stopped before its commit (N1.3: the deleter removes its rows and clears the mark) and
+        the junk marker resume on the one worker."""
         for sid in self.cards_where('forget_pending=1'):
             try:
                 record = self.store.get('sessions', sid)
@@ -3631,6 +4066,10 @@ class Host:
                 continue  # undecodable: the inventory omits it, as before
             if record and record.get('archived') and record.get('forget_pending'):
                 self.queue_forget(sid)
+        for host_uuid in self.store.agy_forgotten_pending():  # N1.2: every Neon tombstone still pending
+            self.queue_forget('agy-' + host_uuid)
+        for host_uuid in self.store.agy_reinstating():  # N1.3: a restore that stopped before its commit
+            self.queue_forget('agy-' + host_uuid)
         junk = self.store.db.execute("SELECT value FROM meta WHERE key='forget_empty_sid'").fetchone()
         if junk and json.loads(junk[0]).get('status') == 'started':
             self.queue_forget('')
@@ -4737,6 +5176,8 @@ class Host:
                     'pending_recovery': pending_recovery,
                     'pending_escalations': (old or {}).get('pending_escalations', []),
                     'recovery_attempt_failed': (old or {}).get('recovery_attempt_failed', False),
+                    'holds': copy.deepcopy((old or {}).get('holds') or []),
+                    'items': copy.deepcopy((old or {}).get('items') or []),
                     'prompt_sha256': hashlib.sha256(system_prompt.encode()).hexdigest(),
                     'native_transcript_path_expected': str(Path.home() / '.claude/projects' /
                          re.sub(r'[^a-zA-Z0-9]', '-', cwd) / (sid + '.jsonl')),
@@ -5103,7 +5544,7 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,opc-host-core,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One-second lifecycle pass: drive both runtimes' outstanding release checklists, channel storage, bounded working-store and Neon backfill slices, the owner-side observer, agenda publication and the existing orphan and collection cadences; release startup notes once the Catalog serves.,
+    #   comment=One-second lifecycle pass: drive both runtimes' release checklists, channel storage, bounded working-store and Neon backfill/observer slices, agenda publication, orphan recheck, and the one Collector tick over Claude and Neon; no 180 s sweep.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
@@ -5143,20 +5584,9 @@ class Host:
         if now >= self.next_orphan_check:
             self.next_orphan_check = now + 60
             self.recheck_orphans()
-        if now < self.next_collection:
-            return
-        self.next_collection = now + self.collection_cadence
-        from .collection import collect_session
-        # Every live process each pass: an eligible one is closed within one cadence of its settled threshold,
-        # however many processes there are. Most checks return at once (busy, refused, not settled long enough);
-        # a readback runs in its own task, and a session still being checked is skipped, never checked twice.
-        for session in [s for s in self.sessions.values() if s.process.returncode is None]:
-            running = self.collection_tasks.get(session.sid)
-            if running is not None and not running.done():
-                continue
-            task = asyncio.create_task(collect_session(self, session))
-            self.collection_tasks[session.sid] = task
-            task.add_done_callback(lambda done, session=session: self.collection_finished(session, done))
+        collector = getattr(self, 'collector', None)
+        if collector is not None:
+            collector.tick()
 
     # @beacon[
     #   id=opc@Host.channel_storage_tick,
@@ -5232,20 +5662,6 @@ class Host:
                     pass  # publisher retains pending/uncertain identity and exact failure
             task.add_done_callback(finished)
 
-    def collection_finished(self, session, task):
-        if self.collection_tasks.get(session.sid) is task:
-            del self.collection_tasks[session.sid]
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            pass
-        except (OSError, sqlite3.Error) as error:
-            session.failed_storage(error)  # this session's own evidence could not be written
-        except Exception as error:
-            self.supervisor.session_failure(session.sid, 'collection', error)
-        else:
-            self.supervisor.session_passed(session.sid, 'collection')
-
     # @beacon[
     #   id=opc@Host.release_ended,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
@@ -5265,6 +5681,165 @@ class Host:
         for phase in ('silence', 'collection'):
             self.supervisor.session_passed(session.sid, phase)
 
+    async def hold(self, params):
+        """Admit a session hold (class tenure, base or stays) under command_lock; survives resume, refuses forgotten (§4.11)."""
+        from .card_writer import claude_card
+        from .collector import admit_hold_on_record
+        if set(params) - {'execution_id', 'class', 'ref', 'expiry', 'decider'}:
+            raise ValueError('unexpected hold parameters')
+        if 'execution_id' not in params or 'class' not in params or 'ref' not in params:
+            raise ValueError('hold requires execution_id, class and ref')
+        sid = native_id(params['execution_id'])
+        session = self.sessions.get(sid)
+        lock = session.command_lock if session is not None else self._hold_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            session = self.sessions.get(sid)
+            record = session.record if session is not None else self.store.get('sessions', sid)
+            if record is None:
+                raise coded(ValueError('unknown exact execution ID'), EXECUTION_NOT_FOUND)
+            if record.get('archived'):
+                raise coded(RuntimeError('session is forgotten'), 'forgotten')
+            now = self.supervisor.clock()
+            changed, entry = admit_hold_on_record(
+                record, hold_class=params['class'], ref=params['ref'],
+                expiry=params.get('expiry'), decider_obj=params.get('decider'), now=now)
+            if session is not None:
+                session.boundary_mono = self.monotonic()
+                session.settled_since = None
+                session.update()
+                if changed:
+                    session.event('hold_admitted', {'hold': entry})
+                live = (True, None, session.collection_in_progress, None)
+            else:
+                record['settled_since'] = None
+                self.store.put('sessions', sid, record)
+                if changed:
+                    self.store.event(sid, record.get('generation', 1), 'hold_admitted', {'hold': entry})
+                if getattr(self, 'catalog', None) is not None:
+                    self.catalog.touch(sid)
+                self.changed.set()
+                live = (False, None, False, None)
+            self.collector.note(record['execution_id'])
+            return {'hold': entry, 'card': claude_card(record, live=live)}
+
+    async def release(self, params):
+        """Release a standing hold matching ref under command_lock and restart the settled clock (§4.11)."""
+        from .card_writer import claude_card
+        from .collector import release_hold_on_record
+        if set(params) - {'execution_id', 'ref', 'decider'}:
+            raise ValueError('unexpected release parameters')
+        if 'execution_id' not in params or 'ref' not in params or 'decider' not in params:
+            raise ValueError('release requires execution_id, ref and decider')
+        sid = native_id(params['execution_id'])
+        session = self.sessions.get(sid)
+        lock = session.command_lock if session is not None else self._hold_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            session = self.sessions.get(sid)
+            record = session.record if session is not None else self.store.get('sessions', sid)
+            if record is None:
+                raise coded(ValueError('unknown exact execution ID'), EXECUTION_NOT_FOUND)
+            if record.get('archived'):
+                raise coded(RuntimeError('session is forgotten'), 'forgotten')
+            now = self.supervisor.clock()
+            released_ok, entry = release_hold_on_record(
+                record, ref=params['ref'], decider_obj=params['decider'], now=now)
+            if session is not None:
+                if released_ok:
+                    session.boundary_mono = self.monotonic()
+                    session.update()
+                    session.event('hold_released', {'hold': entry})
+                live = (True, None, session.collection_in_progress, None)
+            else:
+                if released_ok:
+                    self.store.put('sessions', sid, record)
+                    self.store.event(sid, record.get('generation', 1), 'hold_released', {'hold': entry})
+                    if getattr(self, 'catalog', None) is not None:
+                        self.catalog.touch(sid)
+                    self.changed.set()
+                live = (False, None, False, None)
+            self.collector.note(record['execution_id'])
+            card = claude_card(record, live=live)
+            if not released_ok:
+                return {'released': False, 'reason': 'no such hold', 'card': card}
+            return {'released': True, 'hold': entry, 'card': card}
+
+    def _start_claude_witness_close(self, sid, record, decided, *, reason):
+        """Terminate-by-witness close for an unattached Claude record whose owner is unknown and frontend is alive."""
+        from types import SimpleNamespace
+        from . import close_task
+        record.update(
+            state='input_closing',
+            close_reason=reason,
+            close={
+                'state': 'closing', 'step': 'terminate', 'generation': record['generation'],
+                'timed_out': False, 'finished_by': None, 'decider': copy.deepcopy(decided),
+                'requested_at': time.time(), 'closed_at': None,
+            },
+        )
+        self.store.put('sessions', sid, record)
+        self.store.event(sid, record['generation'], 'input_close_authorized',
+                         {'reason': reason, 'settled_age_seconds': None, 'decider': decided, 'by_witness': True})
+        if getattr(self, 'catalog', None) is not None:
+            self.catalog.touch(sid)
+        self.changed.set()
+        self.collector.note(record['execution_id'])
+
+        def update(**values):
+            record.update(values)
+            self.store.put('sessions', sid, record)
+            if getattr(self, 'catalog', None) is not None:
+                self.catalog.touch(sid)
+            self.changed.set()
+            self.collector.note(record['execution_id'])
+
+        def event(kind, detail=None, **raw):
+            result = self.store.event(sid, record['generation'], kind, detail, **raw)
+            self.changed.set()
+            return result
+
+        witness_session = SimpleNamespace(
+            sid=sid, host=self, store=self.store, record=record,
+            process=None, tasks=[], lock_fd=None,
+            update=update, event=event,
+        )
+        close_task.start(self, witness_session, first_step='terminate')
+        return decided
+
+    async def _collector_final_close(self, sid, generation, decider_obj):
+        """Collector's mode='final' close for Claude (§4.1, §4.3); never reachable as an operator verb."""
+        from session_card import may_close
+        from .card_writer import claude_card
+        from . import close_task
+        session = self.sessions.get(sid)
+        if session is not None and session.generation == generation:
+            async with session.command_lock:
+                if self.sessions.get(sid) is not session or session.generation != generation:
+                    return False
+                if (session.record.get('close') or {}).get('state') in ('closing', 'closed'):
+                    return False
+                live = (True, None, session.collection_in_progress, None)
+                card = claude_card(session.record, live=live)
+                if not may_close(card, mode='final')['ok']:
+                    return False
+                session.close_input(reason='final', decider_obj=decider_obj, force=True)
+                return True
+        lock = self._hold_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            if sid in self.sessions:
+                return False
+            record = self.store.get('sessions', sid)
+            if record is None or record.get('generation') != generation or record.get('owner') != 'unknown':
+                return False
+            if (record.get('close') or {}).get('state') in ('closing', 'closed'):
+                return False
+            card = claude_card(record, live=(False, None, False, None))
+            if not may_close(card, mode='final')['ok']:
+                return False
+            if not await asyncio.to_thread(close_task._alive, record):
+                return False
+            self._start_claude_witness_close(sid, record, decider_obj, reason='final')
+            return True
+
     def stored_session(self, sid):
         """A read-only stand-in for an ended session (record, store, pending) for readers written against a live
         one, or None for an unknown id."""
@@ -5279,12 +5854,15 @@ class Host:
         sid = native_id(execution_id)
         if sid in self.sessions:
             session = self.sessions[sid]
+            from session_card import lifetime_class
             from .collection import collection_refusal
             refusal = collection_refusal(session)
+            refusal_text = refusal['text'] if isinstance(refusal, dict) else refusal
+            cls = lifetime_class(session.record.get('labels'), session.record.get('role'))
             return {**session.record, 'settled_age_seconds': (max(0, self.monotonic() - session.settled_since)
                 if session.settled_since is not None else None),
-                'collection_threshold_seconds': self.collection_threshold,
-                'collection_eligible': refusal is None, 'collection_refusal': refusal,
+                'collection_threshold_seconds': self.collector.grace_for(cls),
+                'collection_eligible': refusal is None, 'collection_refusal': refusal_text,
                 'collection_check_in_progress': session.collection_in_progress,
                 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid, session.record)}
         record = self.store.get('sessions', sid)
@@ -5615,18 +6193,20 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch core requests and all Antigravity operations on this asyncio loop; an await of native dispatch is not read isolation. A Neon answer reporting an admission (an unwritten receipt, a row carrying a pending input: syncer.unsynced_acceptance by operation) waits at Syncer.durable first (part 1 R5). Health, controls, context, accounts and mutations stay here while eligible Claude reads use the front door.,
+    #   comment=Dispatch core requests and all Antigravity operations on this asyncio loop (admitting stored reads including events and tool_step while stopping); an await of native dispatch is not read isolation. A Neon answer reporting an admission (an unwritten receipt, a row carrying a pending input: syncer.unsynced_acceptance by operation) waits at Syncer.durable first (part 1 R5). Health, controls, context, accounts and mutations stay here while eligible Claude reads use the front door.,
     # ]
     async def dispatch(self, packet, reply=None):
-        """Dispatch each runtime to its owner; native stored reads remain available during a stop."""
+        """Dispatch each runtime to its owner; native stored reads including events and tool_step remain available during a stop."""
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(params, dict):
             raise ValueError('params must be object')
         if method == 'antigravity':
             operation = params.get('operation')
-            if self.stopping and operation not in (
-                    'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'turn_reply',
-                    'card', 'resolve', 'export_original'):
+            if self.stopping and not (
+                    operation in (
+                        'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'tool_step',
+                        'turn_reply', 'card', 'resolve', 'export_original')
+                    or (operation == 'neon_gate' and params.get('action') == 'status')):
                 raise RuntimeError('host stopping; mutating work not admitted')
             answer = await self.antigravity.dispatch(**params)
             barrier = getattr(self, 'syncer', None)
@@ -5643,12 +6223,13 @@ class Host:
                 'working_store_status', *catalog.QUESTIONS}:
             raise RuntimeError('host stopping; mutating work not admitted')
         if method == 'health':
+            from session_card import CLASSES, PAST_GRACE_SLACK
             from .collection import NATIVE_PROOF
             answer = {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path), 'source': self.source,
                      'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                          'replay', 'subscribe',
-                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
+                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'hold', 'release', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
                          'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
@@ -5656,11 +6237,12 @@ class Host:
                           'mcp_status', 'mcp_reconnect',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                             'quota_checks', 'quota_check_control', 'forget', 'reinstate', 'working_store_status',
-                            'use_account', 'account_status', 'admit_account', 'release_account_admission'],
+                             'quota_checks', 'quota_check_control', 'forget', 'forget_neon', 'reinstate', 'working_store_status',
+                            'use_account', 'account_status', 'admit_account', 'release_account_admission', 'drain'],
                     'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1, 'seat_fork_login': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
                     'forget': self.forget_health(),
+                    'working_store_once': self.n2_health(),
                     # What this start found: cc- ID lists, each generation in one of them, read by the warm restart.
                     'warm': {key: list(ids) for key, ids in self.warm.items()},
                     'row_schema': 1, 'rows_backfill': self.rows_health(),
@@ -5694,9 +6276,9 @@ class Host:
                     # oc_ask passes it only to a host advertising this, as with send_stamp.
                     'send_only_if_idle': 1,
                     'silence_observation_seconds': self.supervisor.silence_threshold,
-                    'collection_threshold_seconds': self.collection_threshold,
-                    'collection_cadence_seconds': self.collection_cadence,
-                    'collection_scope': 'every live process each pass',
+                    'collection_threshold_seconds': {cls: self.collector.grace_for(cls) for cls in CLASSES},
+                    'collection_cadence_seconds': PAST_GRACE_SLACK,
+                    'collection_scope': 'card-change and deadline collector over Claude and Neon',
                     # Everything one native read produces is one store transaction, after the raw bytes' fsync.
                     'store_transactions': 'one per native read',
                     'collection_basis': 'fresh native idle and empty registered tasks, qualified execution envelope; never silence',
@@ -5727,10 +6309,24 @@ class Host:
                     # Seat scripts (scripts/oc_claude.py) require this interface: launch labels,
                     # first_launched_at and last_input_uuid on records.
                     'seat_interface': 1,
+                    'lifecycle': self.collector.health(),
                     'pending_unit': {'seats': 'scripts/oc_claude.py core adapter (U1a); oc_seat wiring U1b+'}}
+            if 'lifecycle_memory' in params:
+                if type(params['lifecycle_memory']) is not bool:
+                    raise ValueError('lifecycle_memory must be a boolean')
+                if params['lifecycle_memory']:
+                    from .collector import measure_lifecycle_memory
+                    answer['lifecycle_memory'] = await asyncio.to_thread(
+                        measure_lifecycle_memory, self.collector.memory_snapshot_inputs())
             for part in self.health_parts:
                 answer.update(part())  # attached modules' health (contract rev 1 §6, §10)
+            if getattr(self, 'antigravity', None) is not None:
+                answer.setdefault('lifecycle', {})['neon'] = self.antigravity.neon_lifecycle_health()
+                if params.get('neon_quiet'):
+                    answer['neon_quiet'] = await self.antigravity.neon_quiet()
             return answer
+        if method == 'drain':
+            return await self.antigravity.drain(**params)
         if method == 'launch':
             return await self.launch(**params)
         if method == 'use_account':
@@ -5759,7 +6355,10 @@ class Host:
         if method == 'forget':
             return await self.forget(params)
         if method == 'reinstate':
-            return self.reinstate(params)
+            answer = self.reinstate(params)
+            if self.syncer is not None and str(params.get('execution_id') or '').startswith('agy-'):
+                await self.syncer.durable()  # part 1 R5: a Neon restore page or commit commits deferred; reply on disk
+            return answer
         if method == 'rows_switch':
             # Line R1 (R1.2): store the NEXT start's rows mode; this run's never changes. Nothing switches by itself.
             to = params.get('to', 'status')
@@ -5947,10 +6546,49 @@ class Host:
         if method == 'tool_snapshot':
             return self.tool_snapshot(**params)
         if method == 'close_input':
-            session = self.session(params['execution_id'], params['generation'])
-            async with session.command_lock:
-                session.close_input()
-            return {'status': 'input_close_queued', 'settlement': 'not_claimed'}
+            from .collector import resolve_close_decider
+            if set(params) - {'execution_id', 'generation', 'decider', 'force', 'binding'}:
+                raise ValueError('unexpected close_input parameters')
+            if 'execution_id' not in params or 'generation' not in params:
+                raise ValueError('close_input requires execution_id and generation')
+            force = params.get('force', False)
+            if type(force) is not bool:
+                raise ValueError('force must be a boolean')
+            decided = resolve_close_decider(self, params.get('decider'), binding=params.get('binding'), force=force)
+            sid = native_id(params['execution_id'])
+            generation = params['generation']
+            session = self.sessions.get(sid)
+            if session is not None and type(generation) is int and session.generation == generation:
+                async with session.command_lock:
+                    decided = session.close_input(
+                        reason='forced' if force else 'manual', decider_obj=decided, force=force)
+                return {'status': 'input_close_queued', 'settlement': 'not_claimed', 'decider': decided}
+            if force and type(generation) is int:
+                lock = self._hold_locks.setdefault(sid, asyncio.Lock())
+                async with lock:
+                    session = self.sessions.get(sid)
+                    if session is not None and session.generation == generation:
+                        async with session.command_lock:
+                            decided = session.close_input(reason='forced', decider_obj=decided, force=True)
+                        return {'status': 'input_close_queued', 'settlement': 'not_claimed', 'decider': decided}
+                    record = self.store.get('sessions', sid)
+                    if record is not None and record.get('generation') == generation:
+                        if (record.get('close') or {}).get('state') in ('closing', 'closed'):
+                            return {'status': 'input_close_queued', 'settlement': 'not_claimed',
+                                    'decider': (record.get('close') or {}).get('decider') or decided}
+                        if record.get('owner') == 'unknown':
+                            from . import close_task
+                            if not await asyncio.to_thread(close_task._alive, record):
+                                raise SendBusy(
+                                    'gone',
+                                    'the witnessed frontend is absent; its census and owner re-read end it by rule')
+                            decided = self._start_claude_witness_close(sid, record, decided, reason='forced')
+                            return {'status': 'input_close_queued', 'settlement': 'not_claimed', 'decider': decided}
+            self.session(params['execution_id'], params['generation'])
+        if method == 'hold':
+            return await self.hold(params)
+        if method == 'release':
+            return await self.release(params)
         if method == 'settle_for_restart':
             # The guarded restart's settle: native readback first; a stop only on the explicit
             # allow_stop AND the process-tree proof (collection.settle_for_restart). Never a blind kill.
@@ -6102,7 +6740,7 @@ class Host:
             self.server.close()
         if self.supervisor_task:
             self.supervisor_task.cancel()
-        for task in self.collection_tasks.values():
+        for task in list(self.collector.tasks.values()):
             task.cancel()
         for session in (*self.sessions.values(), *self.antigravity.sessions.values()):
             if session.on_channels:
@@ -6177,6 +6815,7 @@ class Host:
                 probe.close()
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
         close_task.served(self)
+        self.collector.ensure_epoch()
         getattr(self.frontdoor, 'listen', lambda server: None)(self.server)  # one pass per connection ([ap:BQKQDF] 133)
         self.socket_path.chmod(0o600)
         self.resume_forgets()
@@ -6234,7 +6873,7 @@ class Host:
             if self.rows_backfill_task is not None:
                 self.rows_backfill_task.cancel()
                 await asyncio.gather(self.rows_backfill_task, return_exceptions=True)
-            running = [task for task in self.collection_tasks.values() if not task.done()]
+            running = [task for task in self.collector.tasks.values() if not task.done()]
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)

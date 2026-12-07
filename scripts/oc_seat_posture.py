@@ -605,16 +605,17 @@ def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: st
 #   id=oc-seat-posture@step_down,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block), skipping OpenRouter cash unless named in cash_routes, and skipping Neon on standing/background ladders (background_seat_policy) even from a cached ladder. Unknown bands never become walls; no usable rung returns None.,
+#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block), skipping OpenRouter cash unless named in cash_routes, and skipping Neon on standing/background ladders (background_seat_policy) or when forbid_neon is set (e.g. a background parent's helper) even from a cached ladder. Unknown bands never become walls; no usable rung returns None.,
 # ]
 def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, company_facing: bool = False,
               model: str | None = None, agents: Path = AGENTS, bands=None, ladder_name: str = HELPERS,
-              cash_routes=frozenset()) -> Rung | None:
+              cash_routes=frozenset(), forbid_neon: bool = False) -> Rung | None:
     """A named ladder's Rung, or None: by room among DeepSeek subscription pools when bands are supplied, otherwise the
     existing refusal order. Program closures always bind; company-facing programs use their company_facing order when
     present and always exclude RULES['no_chinese'] models; OpenRouter cash is skipped unless named in `cash_routes`;
-    standing and background ladders (`background_seat_policy`) always skip Neon even when an old cached ladder names
-    it. A missing band is unknown, after measured room but before a wall, not an invented cold reading."""
+    standing and background ladders (`background_seat_policy`) and callers passing `forbid_neon=True` always skip Neon
+    even when an old cached ladder names it. A missing band is unknown, after measured room but before a wall, not an
+    invented cold reading."""
     from background_seat_policy import is_neon
     from oc_allocator_compile import is_chinese_model
 
@@ -635,7 +636,7 @@ def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, co
     program_closed = set(closed)
     blocked = set(program_closed)
     allowed_cash = _normalize_cash(cash_routes)
-    skip_neon = _neon_forbidden_ladder(ladder_name)
+    skip_neon = forbid_neon or _neon_forbidden_ladder(ladder_name)
     if bands is not None:
         blocked.update(fam for _, _, fam in checked if bands.get(fam) == "wall")
         if own in DEEPSEEK_POOLS and not company_facing:

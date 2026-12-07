@@ -17,7 +17,8 @@ from __future__ import annotations
 import time
 
 from ..door import Door
-from ..store import Store
+from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep, Store,
+                     step_retention_delete)
 from . import address, clock, duties, handover, health as _health, policy, queue, recover, tenures
 from .address import Delivery, Resolved, Unheld
 from .clock import Refused
@@ -33,7 +34,7 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 
 # @beacon[
 #   id=engine-seats@Seats,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
 #   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices; housekeeping prunes ended work. Watch dispositions use the existing holder refusal and the classed ingress (oc_steer's program relay, the classifying Manager alert).,
 # ]
@@ -141,24 +142,89 @@ class Seats:
         run("coverage", lambda: _health.coverage_step(self, now=now))
         return report
 
+    def queue_roles(self) -> list[str]:
+        """Declared roles that carry a queue pruned by ``queue.prune`` (``nudge`` or ``batch`` duties)."""
+        return [name for name, decl in self.roles.roles.items()
+                if any(d.kind in ("nudge", "batch") for d in decl.duties)]
+
+    def prune_queue(self, role: str, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
+        """Prune one role's bounded queue document inside ``queue.edit`` (one piece of a keeper pass)."""
+        now = time.time() if now is None else now
+        old = now - keep_days * 86400
+        with queue.edit(self.store, role) as doc:
+            pruned = queue.prune(doc, old)
+        return f"housekeeping: {pruned} closed {role} queue row(s) older than {keep_days:g} days pruned" if pruned else ""
+
+    def prune_policy(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
+        """Prune cleared ``seats_waits`` marks older than ``keep_days`` (one piece of a keeper pass)."""
+        now = time.time() if now is None else now
+        old = now - keep_days * 86400
+        pruned = policy.prune(self.store, old)
+        return f"housekeeping: {pruned} cleared wait mark(s) older than {keep_days:g} days pruned" if pruned else ""
+
+    def prune_offers(self, now: float | None = None) -> str:
+        """Remove day-old detached Desk offer folders that no batch row names (P3 E3.1, one piece of a keeper pass)."""
+        from . import batch
+        removed = batch.prune_offer_folders(self.store, now=now)
+        return f"housekeeping: {removed} orphan Desk offer folder(s) pruned" if removed else ""
+
+    def prune_deliveries_step(self, now: float | None = None, *, keep_days: float = KEEP_DAYS,
+                              after: tuple[float, int] | None = None,
+                              delete_limit: int = RETENTION_DELETE_LIMIT,
+                              examine_limit: int = RETENTION_EXAMINE_LIMIT) -> RetentionStep:
+        """One bounded indexed step over ``seats_deliveries`` (P3 E3.2): at most 500 non-sending rows older than
+        ``keep_days`` deleted from at most 2,000 entries in ``(created_at, rowid)`` order."""
+        now = time.time() if now is None else now
+        old = now - keep_days * 86400
+        address.ensure(self.store)
+        with self.store.write("seats") as tx:
+            return step_retention_delete(
+                tx, table="seats_deliveries", age_expr="created_at", cutoff=old, after=after,
+                columns="state", predicate=lambda row: row["state"] is not None and row["state"] != "sending",
+                delete_limit=delete_limit, examine_limit=examine_limit,
+            )
+
+    def prune_recoveries_step(self, now: float | None = None, *, keep_days: float = KEEP_DAYS,
+                              after: tuple[float, int] | None = None,
+                              delete_limit: int = RETENTION_DELETE_LIMIT,
+                              examine_limit: int = RETENTION_EXAMINE_LIMIT) -> RetentionStep:
+        """One bounded indexed step over ``seats_recoveries`` (P3 E3.2): at most 500 rows older than ``keep_days``
+        deleted from at most 2,000 entries in ``(at, rowid)`` order."""
+        now = time.time() if now is None else now
+        old = now - keep_days * 86400
+        recover.ensure(self.store)
+        with self.store.write("seats") as tx:
+            return step_retention_delete(
+                tx, table="seats_recoveries", age_expr="at", cutoff=old, after=after,
+                delete_limit=delete_limit, examine_limit=examine_limit,
+            )
+
+    # @beacon[
+    #   id=engine-seats@housekeeping,
+    #   slice_labels=opc-engine,opc-stores,
+    #   kind=ast,
+    #   comment=Seats retention (P3 E3.2 + E3.1): prunes each role queue (prune_queue inside queue.edit), cleared wait marks (prune_policy), day-old unreferenced detached Desk offer folders (prune_offers), and seats_deliveries / seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (age, rowid) transactions (prune_deliveries_step, prune_recoveries_step) with state <> 'sending' judged inside the deleting transaction; the keeper schedules each piece and step one per pass.,
+    # ]
     def housekeeping(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
-        """Prune what is closed and older than ``keep_days`` (the keeper's, hourly): each queue's settled items,
-        finished batches and old findings (``queue.prune``), old deliveries, recovery records and cleared marks of a
-        program Dan waited on (``policy.prune``)."""
+        """Prune what is closed and older than ``keep_days``: each queue's settled items, finished batches and old
+        findings (``queue.prune``), cleared wait marks (``policy.prune``), day-old orphan Desk offer folders
+        (``prune_offers``), and old deliveries and recovery records drained in bounded 500-of-2,000 indexed steps."""
         now = time.time() if now is None else now
         old = now - keep_days * 86400
         pruned = 0
-        for name, decl in self.roles.roles.items():
-            if any(d.kind in ("nudge", "batch") for d in decl.duties):
-                with queue.edit(self.store, name) as doc:
-                    pruned += queue.prune(doc, old)
+        for name in self.queue_roles():
+            with queue.edit(self.store, name) as doc:
+                pruned += queue.prune(doc, old)
         pruned += policy.prune(self.store, old)
-        address.ensure(self.store)
-        recover.ensure(self.store)
-        with self.store.write("seats") as tx:
-            pruned += tx.execute("DELETE FROM seats_deliveries WHERE created_at < ? AND state <> 'sending'",
-                                 (old,)).rowcount
-            pruned += tx.execute("DELETE FROM seats_recoveries WHERE at < ?", (old,)).rowcount
+        self.prune_offers(now)
+        for step_fn in (self.prune_deliveries_step, self.prune_recoveries_step):
+            cursor = None
+            while True:
+                res = step_fn(now, keep_days=keep_days, after=cursor)
+                pruned += res.deleted
+                if res.exhausted:
+                    break
+                cursor = res.cursor
         return f"housekeeping: {pruned} closed row(s) older than {keep_days:g} days pruned" if pruned else ""
 
     def _through(self, role: str) -> str | None:

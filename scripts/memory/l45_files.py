@@ -4,8 +4,9 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 import re
+import time
 
-from memory import edges, formats, quote, store
+from memory import edges, formats, quote, retention, store
 from memory import l2_sessions as pages
 from memory.l3_nexus import GitRead
 from memory.labels import NY
@@ -96,7 +97,7 @@ def claim_document(db, claim, topic, path, modified):
 
 # @beacon[
 #   id=opc-memory@ruling_document,
-#   slice_labels=opc-memory-time,
+#   slice_labels=opc-memory-time,opc-desk-rulings,
 #   kind=ast,
 #   comment=Builds current L5 ruling text and evidence edges at written.at while retaining current state grill notes and delivery metadata; no past ruling version is selected.,
 # ]
@@ -154,6 +155,7 @@ def ruling_document(db, ruling, path, modified):
 
 def _ingest(args, cfg, level, *, repo=None):
     db, reader = args.store, repo or GitRead(cfg["nexus_data"])
+    now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     own_watermark = f"l{level}_commit"
     previous = store.get_meta(db, own_watermark)
     prefix = "memory/claims" if level == 4 else "memory/rulings"
@@ -175,6 +177,10 @@ def _ingest(args, cfg, level, *, repo=None):
                 built_docs = [ruling_document(db, formats.parse_ruling_file(text),
                                               path, modified.get(path, 0))]
             for built in built_docs:
+                if retention.is_expired(level, built[0]["event_ts"], built[0].get("modified_ts"),
+                                        now, cfg, admission=True):
+                    counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
+                    continue
                 retained.append(built[0]["key"])
                 if replace_document(db, built):
                     counts["documents"] += 1
@@ -210,9 +216,9 @@ def ingest_claims(args, cfg, *, repo=None):
 
 # @beacon[
 #   id=opc-memory@l5_ingest_rulings,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Reads changed ruling files from pinned Git blobs through the shared parser, indexing summaries and load-bearing grill notes with owned evidence edges and an independent level-five watermark.,
+#   comment=Reads changed ruling files from pinned Git blobs through the shared parser, skipping sources past L5's retention window and indexing summaries and load-bearing grill notes with owned evidence edges and an independent level-five watermark.,
 # ]
 def ingest_rulings(args, cfg, *, repo=None):
     return _ingest(args, cfg, 5, repo=repo)

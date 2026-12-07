@@ -681,9 +681,9 @@ def _agy_without_meta_feed(program: str, view) -> tuple[dict, dict] | None:
 # @beacon[
 #   id=auto-beacon@resolve_conductor-0hda,
 #   role=resolve_conductor,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Resolve the explicit target (OpenCode, Claude, or Antigravity agy-), or the program's Conductor as Meta answers it now through _meta_program_now (degrading cleanly when Meta is unavailable or predates the antigravity feed: acting_conductor on the newest bound registry row, never an older row, so OpenCode down still steers a Claude or Antigravity Conductor); the explicit root read also recognizes legacy unlabeled registry Conductors for the card resume stamp.,
+#   comment=Resolve the explicit target (OpenCode, Claude, or Antigravity agy-), or the program's Conductor as Meta answers it now through _meta_program_now (with legacy _agy_without_meta_feed fallback). Explicit --sid currently bypasses Meta/tenure currency checks (can reach retired Conductors or ended workers), and there is no socket:[ap:S] target resolution (--socket only places --record APs).,
 # ]
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
                             oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
@@ -1848,6 +1848,12 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
     return txt
 
 
+# @beacon[
+#   id=oc_steer@standing_role,
+#   slice_labels=opc-basic,opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Delegates args.sid or args.program to Seats.open().resolve and returns the Resolved object when kind == 'role' (standing role name, page, or session of any tenure).,
+# ]
 def standing_role(handle: str | None):
     """A standing role's page or session (any tenure, current or ended) → Seats' resolution of it (the role and its
     holder now, with the redirection line when the tenure has ended); None for anything else (a program, a worker)."""
@@ -1860,9 +1866,9 @@ def standing_role(handle: str | None):
 
 # @beacon[
 #   id=oc_steer@run_standing,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=A steer to a standing role (its page or session of any tenure, or --manager allocator) delivered by Seats to the role's holder NOW through the engine's Door, once, under the sender's own label (voice): never to a retired holder, with one redirection line when an ended tenure's page or session was named. Dry run: the preview only.,
+#   comment=A steer to a standing role (its page or session of any tenure, or --manager allocator) delivered by Seats to the role's holder NOW through the engine's Door, once, under the sender's own label (voice): never to a retired holder, with one redirection line when an ended tenure's page or session was named. Currently prints raw holder.session rather than a reusable role address. Dry run: the preview only.,
 # ]
 async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str | None, *, who: dict | None,
                        allocator: bool = False, relay: dict | None = None) -> int:
@@ -1899,7 +1905,7 @@ async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str |
 # @beacon[
 #   id=auto-beacon@run-07ys,
 #   role=run,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
 #   comment=Resolve a program, explicit session or current standing agent page and send on OpenCode, Claude, or Antigravity (agy- via run_agy). A --note --note-id request goes to run_note before any of that (a record-only note, sent nowhere) unless it is Dan's words, a ruling or a relayed question, which take the send below. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A --desk NNN caller is the memory's Desk, ruling only under DESK_PERMISSION (refused before any routing, a Manager target included) and never Dan's. The engine's own card (code-only engine, the watch's owner path, P3 §4.6) speaks as its fixed label, never as the keeper's unknown caller or Dan. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
 # ]
@@ -2090,7 +2096,7 @@ async def run_note(args: argparse.Namespace, text: str, nnn: str | None, *, who:
 
 # @beacon[
 #   id=oc_steer@run_manager,
-#   slice_labels=opc-basic,opc-manager,
+#   slice_labels=opc-basic,opc-manager,opc-addressing,
 #   kind=ast,
 #   comment=Route Manager steers through the existing runtime sender with unchanged policy labels records and dispatch hooks; native Managers always use the existing queue and typed busy retry until idle, including direct primary and at-once notices, with same-execution resume and unchanged Desk and Inbox caps.,
 # ]
@@ -2312,9 +2318,9 @@ def logged_only(label: str, kinds, verdict, text: str) -> int:
 
 # @beacon[
 #   id=oc_steer@run_inbox,
-#   slice_labels=opc-basic,opc-allocator-agent,opc-desk-delivery,
+#   slice_labels=opc-basic,opc-allocator-agent,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N across Claude, Antigravity (idle-only through the Door, queuing busy holders, by the receipt's typed send_busy code, for 30s arrival retry in the role queue), and OpenCode. An automated notice can retain its own record and pin the inbox item at native dispatch. A dry run admits nothing; the allocator's notices are answered to its role (role:allocator), never a page. A structured message's kinds and its delivery-table class (delivery_class) are recorded on its item, so the inbox's hold applies that class. Arrival is recorded on delivery or busy-retry admission.,
+#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N across Claude, Antigravity (currently unreachable when called via oc_managers._inbox_entry, which tags non-cc- as opencode), and OpenCode. Stores reply_route as role:allocator for allocator notices, who['reply'] (legacy --sid for workers/helpers) for non-Managers, and --manager NNN for Managers. An automated notice can retain its own record and pin the inbox item at native dispatch; a structured message records delivery_class for hold.,
 # ]
 async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
                     sender: str | None, note: str | None, delivery: tuple | None = None) -> int:

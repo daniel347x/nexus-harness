@@ -179,6 +179,10 @@ def test_start_seat_composes_live_prompt_labels_role_and_id(tmp_path, kind):
     assert calls[-1]["system_prompt"] == "Updated at call time.\n\n---\n\n" + RUNTIME
     assert "Use --parent-seat cc-test." in calls[-1]["prompt"]
     assert "cc-test" not in calls[-1]["system_prompt"]
+    assert "message_uuid" not in calls[-1]
+    seats.start_seat(kind, tmp_path / "run", "Pinned first input.", message_uuid="11111111-2222-4333-8444-555555555555",
+                     **kwargs)
+    assert calls[-1]["message_uuid"] == "11111111-2222-4333-8444-555555555555"
 
 
 def test_start_seat_propagates_start_failure(tmp_path):

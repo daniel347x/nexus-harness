@@ -4,17 +4,24 @@ Every job here runs in the real worker process (``agy_observer_worker``) over a 
 ``Runtime`` with real ``Native`` session objects and no native frontend. A *twin* is the same fixture with
 ``reconcile_owned`` run synchronously on the same snapshot, then restored, so the observer's result is compared with
 the synchronous sequence's on identical bytes.
+
+The last section is the three scratch-host variants of §6 R2: a real host process, its Neon session warm-adopted
+over channels, every writer through the real dispatch path, and a real SIGKILL. They start real host processes, so
+they are slow and opt-in (``OC_AGY_OBSERVER_SCRATCH_TEST=1``).
 """
 import asyncio
 import builtins
 import copy
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -24,7 +31,8 @@ import uuid
 import pytest
 
 from claude_headless import agy_context, agy_shadow, antigravity
-from claude_headless.agy_context import MORE_TO_OBSERVE, Transcript
+from claude_headless.client import Client, HostError
+from claude_headless.agy_context import MORE_TO_OBSERVE, Transcript, context_report
 from claude_headless.agy_delivery import Delivery, canonical, sha
 from claude_headless.agy_lifecycle import LifecycleTranscript
 from claude_headless.antigravity import Native, ReconcileView, Runtime
@@ -55,12 +63,37 @@ class PagedTranscript(LifecycleTranscript):
         return super().observe(payload, arrival=arrival, max_rows=max_rows, max_bytes=max_bytes)
 
 
+def patch_source(*functions):
+    """The ``sitecustomize`` of a patched worker process: the source of these functions (each is self-contained over
+    ``json``, ``agy_context`` and ``agy_shadow``, the modules it patches) and a call of each. The worker imports only
+    those modules, never this file: importing it there would load the worker's own main module twice."""
+    return 'import json\nfrom claude_headless import agy_context, agy_shadow\n\n' + ''.join(
+        f'{inspect.getsource(function)}\n{function.__name__}()\n' for function in functions)
+
+
 def worker_patch(tmp_path, monkeypatch, code):
     """Patch the worker process (another interpreter) through a sitecustomize on its path."""
     folder = tmp_path / 'worker-patch'
     folder.mkdir()
     (folder / 'sitecustomize.py').write_text(code)
     monkeypatch.setenv('PYTHONPATH', str(folder) + os.pathsep + os.environ.get('PYTHONPATH', ''))
+
+
+def without_record_keys():
+    """A protection removed, in the calling process (a worker): the observation unit of a multi-frame job carries
+    neither the execution record nor record keys."""
+    original = agy_shadow.plan
+
+    def plan(store, view, snapshot_record, **limits):
+        frames = original(store, view, snapshot_record, **limits)
+        if len(frames) > 1:
+            first = frames[0]
+            first['keys'] = []
+            stored = store.stored_text('execution', view.sid)
+            first['puts'] = [put for put in first['puts'] if put[0] != 'execution'] + (
+                [('execution', view.sid, '', stored, None)] if stored else [])
+        return frames
+    agy_shadow.plan = plan
 
 
 class DeferredFiles:
@@ -108,8 +141,13 @@ class Fixture:
             'tasks': {'coverage': 'complete', 'items': [
                 {'id': f'{NATIVE}/task-m{i}', 'state': 'finished', 'source': 'manage_task', 'step_index': -1,
                  'detail': 'x' * 64} for i in range(10 * scale)]},
+            'account': {'identity': 'a' * 16, 'label': 'neon:fixture', 'read_at': 1.0},
             **(record_extra or {})}
         self.store = Store(tmp_path / 'host')
+        self.store.meta_put('lifecycle.neon_gate', {
+            'state': 'open', 'epoch': 1, 'account': {'identity': 'a' * 16, 'label': 'neon:fixture'},
+            'at': 1.0, 'decider': {'kind': 'dan', 'ref': 'fixture'}, 'reason': 'fixture',
+        })
         self.store.agy_put('execution', self.sid, self.record)
         self.open()
 
@@ -117,6 +155,7 @@ class Fixture:
     def open(self, watches=None):
         self.host = SimpleNamespace(store=self.store, changed=asyncio.Event(), syncer=DeferredFiles(), warm={})
         self.runtime = Runtime(self.host)
+        self.runtime.login_account_reader = lambda: {'identity': 'a' * 16, 'label': 'neon:fixture'}
         self.runtime.OBSERVER_QUIET_S = 0
         self.runtime.watches = watches if watches is not None else {}
         record = self.store.agy_get('execution', self.sid)
@@ -1267,19 +1306,7 @@ def test_a_checkpoint_survives_a_partial_apply(tmp_path):
 
 def test_a_checkpoint_survives_a_partial_apply_fails_without_its_record_keys(tmp_path, monkeypatch):
     """With the record keys taken out of the observation unit, the epoch falls back after a partial apply."""
-    worker_patch(tmp_path, monkeypatch,
-        'from claude_headless import agy_shadow\n'
-        'original = agy_shadow.plan\n'
-        'def without_keys(store, view, snapshot_record, **limits):\n'
-        '    frames = original(store, view, snapshot_record, **limits)\n'
-        '    if len(frames) > 1:\n'
-        '        first = frames[0]\n'
-        '        first["keys"] = []\n'
-        '        stored = store.stored_text("execution", view.sid)\n'
-        '        first["puts"] = [p for p in first["puts"] if p[0] != "execution"] + '
-        '([("execution", view.sid, "", stored, None)] if stored else [])\n'
-        '    return frames\n'
-        'agy_shadow.plan = without_keys\n')
+    worker_patch(tmp_path, monkeypatch, patch_source(without_record_keys))
     fx = Fixture(tmp_path, scale=1, record_extra=RUNNING)
     rows = base_rows(3)
     for i in range(300):
@@ -1484,3 +1511,927 @@ def test_a_worker_on_other_code_is_refused(tmp_path, monkeypatch):
         assert fx.runtime.observer.outcomes == {} and fx.store.agy_get('source', fx.sid, 1)['pending']
     finally:
         fx.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The scratch-host variants ([ap:NQ6Z23] §6 R2): a real host process, its Neon session warm-adopted over channels,
+# every writer through the real dispatch path, and a real SIGKILL. Each starts real host processes, so each is slow
+# and opt-in (``OC_AGY_OBSERVER_SCRATCH_TEST=1``) and runs alone in a parallel run (``exclusive``). None of it is
+# production code: the hooks are this file's ``host_main``, set by an environment name at the host's start.
+
+SCRATCH_TEST = 'OC_AGY_OBSERVER_SCRATCH_TEST'
+HOLD_AFTER, STALL_AT_FILE, NO_FRAME_CHECK, NO_RECONCILED = (
+    'R2_TESTS_HOLD_AFTER', 'R2_TESTS_STALL_AT_FILE', 'R2_TESTS_NO_FRAME_CHECK', 'R2_TESTS_NO_RECONCILED')
+TWIN_RECORD_KEYS = ('context_epoch', 'native_model_mismatch', 'pending_inputs', 'tasks', 'wake_pending', 'own_turn')
+
+
+def on_scratch(test):
+    """A scratch-host variant: slow, opt-in, alone in a parallel run."""
+    for mark in reversed((pytest.mark.slow, pytest.mark.exclusive, pytest.mark.skipif(
+            not os.environ.get(SCRATCH_TEST),
+            reason=f'starts real scratch host processes; opt in with {SCRATCH_TEST}=1'))):
+        test = mark(test)
+    return test
+
+
+def hooks_folder(base, pid=None):
+    """Where one host process's hooks answer from: its own folder, so a successor's markers never pass for the
+    killed host's."""
+    return base / f'hooks-{os.getpid() if pid is None else pid}'
+
+
+def mark(base, name, value):
+    """A marker file the host's hooks answer through, replaced whole (a reader never sees half of it)."""
+    path = base / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.next')
+    temporary.write_text(value if isinstance(value, str) else json.dumps(value))
+    os.replace(temporary, path)
+
+
+def until(predicate, seconds=90, what='the scratch host'):
+    """Poll until ``predicate`` answers something; the assertion names what did not reach its boundary."""
+    deadline = time.monotonic() + seconds
+    while True:
+        value = predicate()
+        if value:
+            return value
+        assert time.monotonic() < deadline, f'{what} did not reach its fixture boundary'
+        time.sleep(.02)
+
+
+def readonly(base):
+    return sqlite3.connect(f"file:{base / 'host' / 'host.sqlite3'}?mode=ro", uri=True)
+
+
+def stored(base, sid, kind, key=''):
+    """One committed record, read-only, the connection closed again at once."""
+    db = readonly(base)
+    try:
+        row = db.execute('SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
+                         (kind, sid, str(key))).fetchone()
+    finally:
+        db.close()
+    return None if row is None else json.loads(row[0])
+
+
+def card(base, sid):
+    db = readonly(base)
+    try:
+        row = db.execute('SELECT body FROM agy_cards WHERE host_uuid=?', (sid,)).fetchone()
+    finally:
+        db.close()
+    return None if row is None else json.loads(row[0])
+
+
+def native_rows(base, sid):
+    db = readonly(base)
+    try:
+        rows = [json.loads(body) for (body,) in db.execute(
+            'SELECT body FROM agy_records WHERE kind=? AND host_uuid=? ORDER BY rowid', ('native', sid))]
+    finally:
+        db.close()
+    return rows
+
+
+def masked(db, sid, run):
+    """The execution's records with the stamps a second computation moves masked, and ``run`` read as ``<run>``."""
+    out = {}
+    for kind, key, text in db.execute('SELECT kind, record_key, body FROM agy_records WHERE host_uuid=? '
+                                      'ORDER BY rowid', (sid,)):
+        body = json.loads(text)
+        if kind == 'native':
+            body.pop('arrival_at', None)
+        if kind == 'source':
+            body.pop('observed_at', None)
+        out[(kind, key)] = json.dumps(body, ensure_ascii=False, sort_keys=True).replace(str(run), '<run>')
+    return out
+
+
+def context_facts(report):
+    """A context report without its clocks and stamps: what must equal the twin's."""
+    facts = {key: copy.deepcopy(report.get(key)) for key in (
+        'ok', 'reason', 'occupancy', 'input_tokens', 'cache_read_tokens', 'output_tokens', 'invocation',
+        'context_epoch', 'reported_window', 'hook_coverage', 'delivery')}
+    facts['source'] = {key: (report.get('source') or {}).get(key) for key in (
+        'offset', 'pending', 'prefix_ok', 'reconciled', 'reason', 'context_epoch', 'last_step')}
+    return facts
+
+
+def observer(client):
+    return client.call('health')['antigravity']['observer']
+
+
+def current_state(client, execution_id):
+    """The stored ``state`` once its card is published at the record's version (a stale card answers unknown)."""
+    return until(lambda: (lambda state: None if state.get('card_pending') or state['card_version'] != state['version']
+                          else state)(client.call('antigravity', operation='state', execution_id=execution_id)),
+                 what='the published card')
+
+
+def source_complete(base, sid):
+    source = stored(base, sid, 'source', 1) or {}
+    return bool(source.get('reconciled') is True and not source.get('pending'))
+
+
+def peer_binding(pid):
+    """The generation's private binding, as the native process holds it (its environment): what its hook script sends."""
+    environ = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+    return next(item.split(b'=', 1)[1].decode() for item in environ if item.startswith(b'AGY_CONTEXT_BINDING='))
+
+
+def acp_update(state, update):
+    """What the native frontend writes to its stdout channel; the host projects it as it arrives."""
+    with (Path(state['run_dir']) / 'stdout.bin').open('ab') as file:
+        file.write((json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+            'sessionId': state['native_session_id'], 'update': update}}) + '\n').encode())
+
+
+def without_reconciled_writes():
+    """A protection removed, in the calling process: ``Transcript.observe`` writes no ``reconciled: false`` with new
+    rows, and the first frame of a multi-frame job carries its source as it was (``agy_shadow.plan``)."""
+    observe = agy_context.Transcript.observe
+
+    def unreconciled(self, *args, **kwargs):
+        put = self.store.agy_put
+
+        def off(kind, host_uuid, body, key=''):
+            if kind == 'source' and body.get('reconciled') is False:
+                body = {**body, 'reconciled': True}
+            return put(kind, host_uuid, body, key)
+        self.store.agy_put = off
+        try:
+            return observe(self, *args, **kwargs)
+        finally:
+            self.store.agy_put = put
+    agy_context.Transcript.observe = unreconciled
+
+    plan = agy_shadow.plan
+
+    def planned(store, view, snapshot_record, **limits):
+        frames = plan(store, view, snapshot_record, **limits)
+        if len(frames) > 1:
+            puts = []
+            for kind, sid, key, text, facts in frames[0]['puts']:
+                source = json.loads(text) if kind == 'source' else {}
+                if source.get('reconciled') is False:
+                    text = json.dumps({**source, 'reconciled': True}, ensure_ascii=False)
+                puts.append((kind, sid, key, text, facts))
+            frames[0]['puts'] = puts
+        return frames
+    agy_shadow.plan = planned
+
+
+def without_reconciled_reconstruction():
+    """A protection removed, in a host process before its Host is built (reconstruction runs in ``Host.__init__``):
+    the seed it writes for an adopted session, ``reconciled: false``, stays as stored."""
+    from claude_headless import antigravity
+    reconstruct = antigravity.Runtime.reconstruct
+
+    def unreconstructing(runtime, record):
+        store, record_put, get = runtime.store, runtime.store.agy_put, runtime.store.agy_get
+
+        def unreconciled(kind, sid, body, key=''):
+            held = get(kind, sid, key) if kind == 'source' else None
+            if (isinstance(held, dict) and held.get('reconciled') is not False and body.get('reconciled') is False
+                    and {k: v for k, v in body.items() if k != 'reconciled'} ==
+                    {k: v for k, v in held.items() if k != 'reconciled'}):
+                body = {**body, 'reconciled': held.get('reconciled')}  # the write switched off
+            return record_put(kind, sid, body, key)
+        store.agy_put = unreconciled
+        try:
+            return reconstruct(runtime, record)
+        finally:
+            store.agy_put = record_put
+    antigravity.Runtime.reconstruct = unreconstructing
+
+
+def worker_patch_env(base, *functions):
+    """The environment that patches a scratch host's worker process with these functions (``patch_source``). The
+    host process imports the same modules at its startup, so it applies them too: nothing of a patch is left to the
+    worker alone."""
+    folder = base / 'worker-patch'
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'sitecustomize.py').write_text(patch_source(*functions))
+    # The scripts folder too: the host process imports the modules before its own path is set.
+    return {'PYTHONPATH': str(folder) + os.pathsep + str(Path(__file__).resolve().parent)}
+
+
+class HostHooks:
+    """The scratch host's test hooks, on its Runtime and Store instances: the seams the in-process tests patch on a
+    fixture (``apply_frame``, ``_observer_schedule``, ``agy_records_version``, ``agy_file_put``)."""
+
+    def __init__(self, base, host):
+        self.base, self.host = base, host          # ``base`` is this process's hooks folder (hooks_folder)
+        self.runtime = runtime = host.antigravity
+        setting = os.environ.get(HOLD_AFTER)
+        self.hold_after = None if setting is None else (setting if setting == 'original' else int(setting))
+        self.hold_file = bool(os.environ.get(STALL_AT_FILE))
+        self.no_check = bool(os.environ.get(NO_FRAME_CHECK))
+        self.holding, self.holds, self.releases = False, 0, 0
+        self.job, self.applied, self.marked, self.frames = None, 0, False, []
+        self.apply, self.schedule = runtime.apply_frame, runtime._observer_schedule
+        runtime.apply_frame, runtime._observer_schedule = self._apply, self._schedule
+        store = host.store
+        if self.no_check:
+            self.version = store.agy_records_version
+            store.agy_records_version = self._records_version
+        if self.hold_file:
+            file_put = store.agy_file_put
+
+            def stalling(path, data, **options):
+                made = file_put(path, data, **options)
+                if str(path).endswith('original.bin'):
+                    mark(base, 'file-written', {'path': str(path), 'bytes': len(data)})
+                    while True:  # the imitated crash lands here: this frame never commits
+                        time.sleep(.05)
+                return made
+            store.agy_file_put = stalling
+
+    def _records_version(self, sid):
+        """The per-frame check switched off: the loop reads the job's own value back."""
+        job = self.runtime.observer.job
+        return self.version(sid) if job is None else job.records_version
+
+    def _schedule(self):
+        job = self.runtime.observer.job
+        if job is not self.job:
+            self.job, self.applied, self.marked, self.frames = job, 0, False, []
+            self.holding = self.hold_after == 0  # every job waits before its first frame
+        if self.holding:
+            if job is not None and job.frames and not self.marked:
+                self._hold()
+            return
+        self.schedule()
+
+    def _apply(self, header, payload):
+        """One frame through the original ``apply_frame``. A hold that falls after this frame is armed before it is
+        applied: the original schedules the next frame itself before it returns, and that scheduling must find the
+        hook already holding. (0 holds before the first frame only: ``_schedule`` re-arms it at each job.)"""
+        from claude_headless.agy_observer_worker import decode_frame
+        job = self.runtime.observer.job
+        if self.no_check and job is not None and job.records_version is None:
+            job.records_version = header['records_version']
+        if job is not self.job:
+            self.job, self.applied, self.marked, self.frames = job, 0, False, []
+        at_end = not header.get('last') and (
+            (isinstance(self.hold_after, int) and self.hold_after > 0 and self.hold_after == self.applied + 1) or
+            (self.hold_after == 'original' and any(str(path).endswith('original.bin')
+                                                   for path, _ in header.get('files', []))))
+        self.holding = self.holding or at_end
+        written = self.apply(header, payload)
+        if written:
+            frame = decode_frame(header, payload)
+            sources = [json.loads(text).get('reconciled') for kind, _, _, text, _ in frame['puts'] if kind == 'source']
+            self.frames.append({'index': header.get('index'), 'units': list(header['units']),
+                                'reconciled': sources[0] if sources else None,
+                                'files': [path for path, _ in frame['files']]})
+            self.applied += 1
+            if at_end:
+                self._hold()
+        elif at_end:
+            self.holding = False  # the frame was not written: nothing of the job is left to hold
+        return written
+
+    def _hold(self):
+        """Hold the job's remaining frames until SIGUSR2; the marker names the job and what it applied so far."""
+        self.holding = self.marked = True
+        self.holds += 1
+        observer = self.runtime.observer
+        if observer.apply_handle is not None:  # never a frame already scheduled
+            observer.apply_handle.cancel()
+            observer.apply_handle = None
+        job = observer.job
+        mark(self.base, 'held', {
+            'holds': self.holds, 'attempt': job.attempt if job else None,
+            'frames': self.frames})  # the frames still arriving are not counted: the marker is read at once
+
+    def release(self):
+        self.holding = False
+        self.releases += 1
+        mark(self.base, 'released', str(self.releases))
+        self.schedule()
+
+
+def host_main(base):
+    """The scratch host of the §6 R2 variants: ``test_agy_warm_adoption``'s channel peer and ``HostHooks``, each set by
+    an environment name at its start. SIGUSR2 releases a held job."""
+    from test_agy_warm_adoption import WarmHarness
+    if os.environ.get(NO_RECONCILED):
+        without_reconciled_reconstruction()  # before the Host is built: its __init__ reconstructs
+    fixture = WarmHarness(base)
+    hooks = HostHooks(hooks_folder(base), fixture.host)
+
+    async def serve():
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGUSR2, hooks.release)
+        await fixture.host.serve()
+    asyncio.run(serve())
+
+
+class ScratchHost:
+    """One scratch host process on ``base`` (its state root ``base/host``, its socket ``base/host.sock``): this file's
+    ``host_main``, so the hooks are set by its environment. Its own session, so a kill reaches the host alone and
+    never the channel peer; a start on the same root adopts the peer."""
+
+    def __init__(self, base):
+        self.base, self.process, self.starts, self.peer = base, None, 0, None
+
+    def start(self, **env):
+        self.starts += 1
+        log = (self.base / f'host-{self.starts}.log').open('wb')
+        clean = {name: value for name, value in os.environ.items()
+                 if not name.startswith(('CLAUDE', 'CC_CONTEXT_', 'AGY_CONTEXT_'))}
+        self.process = subprocess.Popen([sys.executable, '-B', __file__, '--host', str(self.base)], stdout=log,
+                                        stderr=log, env={**clean, **env}, start_new_session=True)
+        log.close()
+        self.hooks = hooks_folder(self.base, self.process.pid)  # empty until this host writes a marker
+        client = Client(self.base / 'host.sock')
+
+        def ready():
+            assert self.process.poll() is None, self.log()
+            try:
+                return client.call('health')['host_pid'] == self.process.pid
+            except (OSError, HostError):
+                return False
+        until(ready, 120, 'the scratch host')
+        return client
+
+    def log(self):
+        return (self.base / f'host-{self.starts}.log').read_text()[-4000:]
+
+    def marker(self, name):
+        path = self.hooks / name
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def held(self, holds=1, what='a held frame'):
+        return until(lambda: (self.marker('held') or {}).get('holds', 0) >= holds and self.marker('held'),
+                     what=what)
+
+    def released(self):
+        path = self.hooks / 'released'
+        return int(path.read_text() or 0) if path.exists() else 0
+
+    def release(self):
+        before = self.released()
+        self.process.send_signal(signal.SIGUSR2)
+        until(lambda: self.released() > before, 30, 'the release')
+
+    def depart(self):
+        """SIGTERM: the warm departure (the channel peer keeps its native work)."""
+        self.process.terminate()
+        self.process.wait(30)
+
+    def kill(self):
+        """SIGKILL: the host process dies where it stands."""
+        self.process.kill()
+        self.process.wait(30)
+
+    def dispose(self):
+        """End the fixture: the channel peer (its exact pid, if it still lives) and the host."""
+        from claude_headless.host import witness
+        if self.peer is not None and witness(self.peer):
+            try:
+                os.kill(self.peer, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if self.process is not None and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(30)
+
+
+def over(base, sid, store=None):
+    """``Fixture``'s host side over a scratch host's state root, with no host running: the real execution record, its
+    run folder and its transcript. The seed's last boundary and the twin run the host's own sequence from here."""
+    fx = Fixture.__new__(Fixture)
+    fx.tmp, fx.sid, fx.store = base, sid, store or Store(base / 'host')
+    fx.record = fx.store.agy_get('execution', sid)
+    fx.reference = fx.record['last_hook_reference']
+    fx.path, fx.native_root, fx.run = (Path(fx.reference['transcriptPath']),
+                                       Path(fx.reference['artifactDirectoryPath']), Path(fx.record['run_dir']))
+    fx.open()
+    fx.record = fx.session.record
+    return fx
+
+
+def transcript_rows(fx):
+    return [json.loads(text) for text in fx.path.read_bytes().splitlines() if text]
+
+
+def append_rows(fx, rows):
+    """What the native writer does after the last boundary: rows land in the transcript, with no hook after them."""
+    with fx.path.open('ab') as out:
+        out.write(b''.join(line(value) for value in rows))
+
+
+def launched(host, base):
+    """A Neon execution on a real scratch host (the channel peer), its first ordinary turn done and settled. The gate
+    file is removed afterwards, so a later ``send`` keeps its turn at the peer's gate. Answers the stored ``state``."""
+    (base / 'continue').write_text('the channel peer answers at once')
+    client = host.start()
+    record = client.call('antigravity', operation='launch', host_uuid=str(uuid.uuid4()), model='gemini-4-neon',
+                         effort='xhigh', system_prompt='whole fixture append', doctrine_source=__file__,
+                         agent='quick-neon-xhigh', program='[ap:OFFLINE]', socket='[ap:OFFLINE]', parent=None,
+                         labels={})
+    execution_id, host.peer = record['execution_id'], record['pid']
+    until(lambda: client.call('antigravity', operation='state', execution_id=execution_id)['ready'], what='the launch')
+    mid = str(uuid.uuid4())
+    client.call('antigravity', operation='send', execution_id=execution_id, generation=1, message_uuid=mid,
+                original='ordinary work', submitted='ordinary work')
+    until(lambda: (client.call('antigravity', operation='receipt', execution_id=execution_id, message_uuid=mid)
+                   or {}).get('completed'), what='the first turn')
+    until(lambda: client.call('antigravity', operation='state', execution_id=execution_id)['phase'] == 'done',
+          what='the settled card')
+    for name in ('continue', 'continue.waiting'):
+        (base / name).unlink(missing_ok=True)
+    return client, client.call('antigravity', operation='state', execution_id=execution_id)
+
+
+def prepared_batch(client, state, binding):
+    """Through the real dispatch path on the host: a PostToolUse that retains an injected result, then the
+    PreInvocation that prepares it (``test_agy_warm_adoption``'s callback provenance). Answers the PreInvocation's
+    answer: its ``callback_id`` and the response a later ``_hook_emitted`` must echo."""
+    root, transcript = Path(state['last_hook_reference']['artifactDirectoryPath']), state['last_hook_reference']['transcriptPath']
+    path = root / '.system_generated' / 'steps' / '1' / 'output.txt'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'Exact retained output of the batch')
+    banner = ("The tool's output was truncated due to being too long. You can find the full output in a file at "
+              f"{path.as_uri()}.\n\nHere is a preview with the middle of the output truncated:\npreview only")
+    common = {'conversationId': state['native_session_id'], 'artifactDirectoryPath': str(root),
+              'transcriptPath': transcript, 'modelName': 'gemini-4-neon-xhigh'}
+    bound = dict(execution_id=state['execution_id'], generation=1, binding=binding)
+    client.call('antigravity', operation='_hook', **bound, instance_id='post fixture', raw=json.dumps({
+        **common, 'hookEventName': 'PostToolUse', 'stepIdx': 1, 'error': '', 'result': banner,
+        'toolCall': {'id': 'call batch', 'name': 'mcp_workflowy_node', 'args': {'verb': 'read', 'params': {}}}}))
+    planned = client.call('antigravity', operation='_hook', **bound, instance_id='one response owner', raw=json.dumps(
+        {**common, 'hookEventName': 'PreInvocation', 'initialNumSteps': 2, 'invocationNum': 1}))
+    assert planned['response_text'] != '{}', planned  # the retained result was prepared for injection
+    return planned
+
+
+def twin_of(base, sid):
+    """The synchronous sequence on a copy of the state as it stands, no host running (the store; the run folder's
+    capture and results): what a job that starts from this snapshot must arrive at. The copy's record points at the
+    copied run folder, so a path inside it reads ``<run>`` on both sides. Answers ``contents`` (every record but
+    the execution record's, masked), ``keys`` (the execution record's keys the sequence owns), ``context`` (the
+    context report without its clocks) and ``capture``."""
+    real = over(base, sid)
+    real.store.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    real.store.db.close()
+    point, run = private_dir(base / 'twin'), real.run
+    (point / 'host').mkdir()
+    shutil.copy2(base / 'host' / 'host.sqlite3', point / 'host' / 'host.sqlite3')
+    copy_run = private_dir(point / 'run')
+    for path in run.glob('transcript-*.bin'):
+        shutil.copy2(path, copy_run / path.name)
+    if (run / 'results').is_dir():
+        shutil.copytree(run / 'results', copy_run / 'results')
+    store = Store(point / 'host')
+    record = copy.deepcopy(store.agy_get('execution', sid))
+    record['run_dir'] = str(copy_run)
+
+    def moved(path):
+        return str(copy_run) + path[len(str(run)):] if isinstance(path, str) and path.startswith(str(run) + '/') else path
+    for result in store.agy_records('result', sid):
+        for key in ('artifact_path', 'manifest_path'):
+            if key in result:
+                result[key] = moved(result[key])
+        store.agy_put('result', sid, result, result['result_id'])
+    store.agy_put('execution', sid, record)
+    twin = over(point, sid, store=store)
+    try:
+        twin.synchronous()
+        contents = {key: text for key, text in masked(twin.store.db, sid, copy_run).items() if key[0] != 'execution'}
+        keys = {key: copy.deepcopy(twin.record.get(key)) for key in TWIN_RECORD_KEYS}
+        context = context_facts(context_report(twin.store, twin.record, twin.session.delivery))
+        capture = twin.capture()
+    finally:
+        twin.close()
+    return SimpleNamespace(contents=contents, keys=keys, context=context, capture=capture)
+
+
+# A writer between two frames, each through the real dispatch path.
+
+WRITERS = ['send', '_hook_emitted', 'acp task update', 'close']
+
+
+def write_between(client, base, state, binding, planned, writer):
+    """The writer, between frame 1 and frame 2. Answers what the route must leave behind."""
+    bound = dict(execution_id=state['execution_id'], generation=1)
+    if writer == 'send':
+        mid = str(uuid.uuid4())
+        receipt = client.call('antigravity', operation='send', **bound, message_uuid=mid,
+                              original='between frames', submitted='between frames')
+        assert receipt['accepted'], receipt
+        return mid
+    if writer == '_hook_emitted':
+        answer = client.call('antigravity', operation='_hook_emitted', **bound, binding=binding,
+                             callback_id=planned['callback_id'], instance_id='one response owner',
+                             response_sha256=hashlib.sha256(planned['response_text'].encode()).hexdigest())
+        assert answer['emitted'] is True, answer
+        return planned
+    if writer == 'acp task update':
+        update = {'sessionUpdate': 'tool_call_update', 'toolCallId': 'task-list', 'name': 'manage_task',
+                  'args': {'Action': 'list'}, 'status': 'completed',
+                  'rawOutput': json.dumps({'tasks': [{'id': state['native_session_id'] + '/task-1',
+                                                       'status': 'running'}]})}
+        acp_update(state, update)
+        until(lambda: stored(base, state['host_uuid'], 'call', 'task-list') is not None,
+              what='the ACP task update projected')
+        return update
+    closed = client.call('antigravity', operation='close', execution_id=state['execution_id'], force=True,
+                         authority='the close route of the scratch-host writer test')
+    assert closed['closed'] is True, closed
+    return None
+
+
+def between_frames(host, base, writer, *, guard=True):
+    """§6 R2's writer between two frames, on a real scratch host. The session's observer job is three frames (the
+    observation unit of a 199-row page by itself, its 301 results, the closing unit with the execution record); the
+    first is applied and the rest held; ``writer`` lands between them through the real dispatch path; the rest is
+    released. With ``guard`` off the host's per-frame check is switched off, so the stale frames land. Answers
+    ``(client, state, left, held)``: ``left`` is what the writer must leave behind. The next job is held after its
+    first frame (released only with the guard on, so it completes)."""
+    client, state = launched(host, base)
+    sid, eid = state['host_uuid'], state['execution_id']
+    planned = prepared_batch(client, state, peer_binding(host.peer))
+    host.depart()  # the warm departure: the peer stays for the successor
+    fx = over(base, sid)
+    try:
+        step = len(transcript_rows(fx))
+        # Evidence after the last boundary, two pages: a CHECKPOINT, then rows (no invocation after the batch's).
+        append_rows(fx, [row(step, 'CHECKPOINT', 'SYSTEM', 'checkpoint')] + [row(step + 1 + i) for i in range(250)])
+        for i in range(300):  # a pending transition on every result
+            fx.result(f'r{i:05d}', completion_cursor=i)
+    finally:
+        fx.close()
+    env = {HOLD_AFTER: '1'}
+    if not guard:
+        env[NO_FRAME_CHECK] = '1'
+    client = host.start(**env)  # the successor: warm-adopts the peer over channels; its first job is held after frame 1
+    held = host.held(1, 'the observation frame')
+    assert [(f['units'], f['reconciled']) for f in held['frames']] == [(['observation'], False)], held
+    left = write_between(client, base, state, peer_binding(host.peer), planned, writer)
+    host.release()
+    until(lambda: (lambda health: health['running'] is None and (health['void'] == 1 if guard else
+                                                                health['applied'] == 1 and health['void'] == 0))(
+        observer(client)), what='the released job')
+    if writer != 'close':
+        host.held(2, "the next job's first frame")
+        if guard:
+            host.release()
+            until(lambda: source_complete(base, sid), what='the next job')
+    return client, state, left, held
+
+
+def writer_left_its_mark(base, client, state, left, writer):
+    """The positive's checks: the route's fact stands after the void and the next job, and the source is complete."""
+    sid = state['host_uuid']
+    health = observer(client)
+    assert health['void'] == 1 and (health['applied'] >= 1 if writer != 'close' else health['applied'] == 0), health
+    if writer == 'send':
+        assert stored(base, sid, 'execution')['pending_inputs'] == [left]  # the input stays pending
+        receipt = client.call('antigravity', operation='receipt', execution_id=state['execution_id'],
+                              message_uuid=left)
+        assert receipt['accepted'] is True and receipt['completed'] is False, receipt
+        assert current_state(client, state['execution_id'])['pending_message_uuids'] == [left]
+    elif writer == '_hook_emitted':
+        assert stored(base, sid, 'hook', left['callback_id'])['state'] == 'emitted'  # the emitted mark stays
+        batch = stored(base, sid, 'batch', left['callback_id'])
+        assert batch['state'] == 'emitted' and all(
+            stored(base, sid, 'result', rid)['state'] == 'emitted' for rid in batch['result_ids'])
+    elif writer == 'acp task update':
+        call = stored(base, sid, 'call', 'task-list')  # the task stays
+        assert call['native_status'] == 'completed' and call['native_update'] == left, call
+    else:
+        assert stored(base, sid, 'execution')['owner'] == 'gone'  # the close proceeded
+    assert source_complete(base, sid), stored(base, sid, 'source', 1)
+
+
+@on_scratch
+@pytest.mark.parametrize('writer', WRITERS)
+def test_a_writer_between_frames_voids_the_rest_on_a_scratch_host(tmp_path, writer):
+    """§6 R2: through a scratch host's socket. Between frame 1 and frame 2, a ``send``, a ``_hook_emitted``, an ACP
+    task update and a ``close``, each voiding the rest; the input stays pending, the emitted mark stays, the task
+    stays, the close proceeds; the next job completes."""
+    host = ScratchHost(tmp_path)
+    try:
+        client, state, left, held = between_frames(host, tmp_path, writer)
+        writer_left_its_mark(tmp_path, client, state, left, writer)
+    finally:
+        host.dispose()
+
+
+@on_scratch
+@pytest.mark.parametrize('writer', ['send', '_hook_emitted'])
+def test_a_writer_between_frames_on_a_scratch_host_fails_without_the_per_frame_check(tmp_path, writer):
+    """The host's per-frame check switched off: the writer lands between frame 1 and frame 2, and the stale frames
+    after it land too. Read while the next job is held, before it derives anything again: the input drops out of
+    ``pending_inputs`` (the closing frame's record is the job's), or the emitted mark reverts (the batch's result is
+    the snapshot's); so the test's own check fails."""
+    host = ScratchHost(tmp_path)
+    try:
+        client, state, left, held = between_frames(host, tmp_path, writer, guard=False)
+        sid = state['host_uuid']
+        health = observer(client)
+        assert health['void'] == 0 and health['applied'] == 1, health  # the stale frames landed
+        if writer == 'send':
+            assert stored(tmp_path, sid, 'execution')['pending_inputs'] == []  # the input dropped out
+        else:
+            batch = stored(tmp_path, sid, 'batch', left['callback_id'])
+            assert all(stored(tmp_path, sid, 'result', rid)['state'] == 'prepared'
+                       for rid in batch['result_ids'])  # the emitted mark reverted
+        with pytest.raises(AssertionError):
+            writer_left_its_mark(tmp_path, client, state, left, writer)
+    finally:
+        host.dispose()
+
+
+# A crash between frames, with the effect-path fixture: a real retained original.
+
+KILLS = ['after the original', 'before its frame commits']
+EFFECT_OUTPUT = 'retained inline workflowy output'
+def effect_state(host, base):
+    """§6 R2's effect-path fixture on a real scratch host: a completed inline Workflowy call with no PostToolUse hook
+    (an ACP frame, projected by the host), its output row before the last boundary, whose end recorded the missing
+    hook, and the consuming invocation after it. That invocation's model name is just over 1 MiB, so the execution
+    record's changed key makes the observation unit and the closing unit frames of their own and the job is three
+    frames: observation, the effect (``original.bin`` and the result naming it), closing. The first host departs
+    (warm). Answers the stored ``state``."""
+    client, state = launched(host, base)
+    sid = state['host_uuid']
+    acp_update(state, {'sessionUpdate': 'tool_call_update', 'toolCallId': 'c-effect', 'name': 'mcp_workflowy_node',
+                       'args': {'verb': 'read', 'params': {}}, 'status': 'completed', 'rawOutput': EFFECT_OUTPUT})
+    until(lambda: stored(base, sid, 'call', 'c-effect') is not None, what='the unhooked call projected')
+    host.depart()
+    fx = over(base, sid)
+    try:
+        step = len(transcript_rows(fx))
+        append_rows(fx, [row(step, content=EFFECT_OUTPUT)])  # the inline boundary, before the last boundary
+        fx.boundary()                                       # the last boundary ...
+        fx.runtime.missing_hooks(fx.session, 0)             # ... whose end recorded the missing hook
+        append_rows(fx, [model(step + 1, model='m' * (1024 * 1024 + 16 * 1024))])  # the consuming invocation, after it
+    finally:
+        fx.close()
+    return state
+
+
+def crash_between_frames(host, base, kill, env):
+    """The host is killed with SIGKILL while its job stands between the effect frame and the closing frame: after
+    the frame that wrote ``original.bin`` (kill 0), or after that file is written and before its frame commits
+    (kill 1). Answers ``(state, twin, original, held)``: the twin is taken after the crash, from the snapshot the
+    successor's job starts from."""
+    state = effect_state(host, base)
+    sid = state['host_uuid']
+    call = stored(base, sid, 'call', 'c-effect')
+    original = Path(state['run_dir']) / 'results' / call['missing_hook_result_id'] / 'original.bin'
+    client = host.start(**{**env, **({HOLD_AFTER: 'original'} if kill == 0 else {STALL_AT_FILE: '1'})})
+    if kill == 0:
+        held = host.held(1, "the frame that wrote original.bin")
+        assert [(f['units'], f['files']) for f in held['frames']] == [
+            (['observation'], []), (['effect'], [str(original)])], held
+    else:
+        until(lambda: host.marker('file-written'), what='the file create inside its frame')
+    host.kill()
+    assert original.read_bytes() == EFFECT_OUTPUT.encode()
+    return state, twin_of(base, sid), original, (held if kill == 0 else None)
+
+
+def after_restart(host, client, base, state):
+    """The successor (its job held before its first frame) adopted the peer; answers the ``state`` and the card it
+    reads at once."""
+    host.held(1, "the successor's job")
+    current = current_state(client, state['execution_id'])
+    return current, card(base, state['host_uuid'])
+
+
+def reads_unfinished(current, body, base, sid):
+    """The positive's first checks: after the restart the card and ``state`` read unfinished at once."""
+    for delivery in (current['delivery'], body['delivery']):
+        assert delivery['observation_pending'] is True and delivery['complete'] is False, delivery
+    assert current['phase'] != 'done' and stored(base, sid, 'source', 1)['reconciled'] is False
+
+
+def completed_to_the_twin(base, client, state, twin, original):
+    """The positive's last checks: one job completes to the twin's state, and exactly one result names the original."""
+    sid, run = state['host_uuid'], Path(state['run_dir'])
+    until(lambda: (lambda health: health['running'] is None and health['applied'] == 1)(observer(client)),
+          what='the completing job')
+    health = observer(client)
+    assert health['void'] == 0 and health['retired'] == 0, health
+    db = readonly(base)
+    try:
+        final = masked(db, sid, run)
+    finally:
+        db.close()
+    assert {key: text for key, text in final.items() if key[0] != 'execution'} == twin.contents
+    record = stored(base, sid, 'execution')
+    assert {key: record.get(key) for key in TWIN_RECORD_KEYS} == twin.keys
+    naming = [body for (kind, _), text in final.items() if kind == 'result'
+              for body in (json.loads(text),) if body.get('artifact_path', '').endswith('original.bin')]
+    assert len(naming) == 1 and original.read_bytes() == EFFECT_OUTPUT.encode()
+    assert (run / 'transcript-1.bin').read_bytes() == twin.capture
+    assert current_state(client, state['execution_id'])['delivery']['complete'] is True
+
+
+@on_scratch
+@pytest.mark.parametrize('kill', KILLS)
+def test_a_crash_between_frames_reads_unfinished_and_completes(tmp_path, kill):
+    """§6 R2: the host process is killed with SIGKILL, on the effect-path fixture. After each restart the card and
+    ``state`` read unfinished at once; ``original.bin`` exists once, with the output's bytes; one job completes to
+    the twin's state; and exactly one result names the original."""
+    host = ScratchHost(tmp_path)
+    try:
+        state, twin, original, held = crash_between_frames(host, tmp_path, KILLS.index(kill), {})
+        sid, run = state['host_uuid'], Path(state['run_dir'])
+        if kill == KILLS[0]:
+            # The first frame wrote reconciled false in the transaction that committed its rows (the frame carried
+            # it: not only reconstruction's seed).
+            assert held['frames'][0]['reconciled'] is False, held
+        client = host.start(**{HOLD_AFTER: '0'})  # the successor: adopts the peer over channels
+        current, body = after_restart(host, client, tmp_path, state)
+        reads_unfinished(current, body, tmp_path, sid)
+        assert len(list((run / 'results').glob('*/original.bin'))) == 1
+        host.release()
+        completed_to_the_twin(tmp_path, client, state, twin, original)
+    finally:
+        host.dispose()
+
+
+@on_scratch
+@pytest.mark.parametrize('kill', KILLS)
+def test_a_crash_between_frames_fails_without_the_reconciled_write(tmp_path, kill):
+    """The ``reconciled`` writes switched off everywhere on this path (the worker's observation and first frame, a
+    boundary's observation, reconstruction). After the restart the card reads the delivery as observed: complete on
+    stale delivery once the original's frame landed; in the other run still incomplete, for the unresolved call the
+    job was about to complete. So "reads unfinished at once" fails."""
+    env = {**worker_patch_env(tmp_path, without_reconciled_writes), NO_RECONCILED: '1'}
+    host = ScratchHost(tmp_path)
+    try:
+        state, twin, original, held = crash_between_frames(host, tmp_path, KILLS.index(kill), env)
+        sid = state['host_uuid']
+        client = host.start(**{**env, HOLD_AFTER: '0'})
+        current, body = after_restart(host, client, tmp_path, state)
+        for delivery in (current['delivery'], body['delivery']):
+            assert delivery['observation_pending'] is False, delivery  # the protection removed
+        assert stored(tmp_path, sid, 'source', 1)['reconciled'] is not False
+        if kill == KILLS[0]:
+            assert current['delivery']['complete'] is True, current['delivery']  # complete on stale delivery
+        with pytest.raises(AssertionError):
+            reads_unfinished(current, body, tmp_path, sid)
+    finally:
+        host.dispose()
+
+
+# A crash between the observation frame and the closing frame, with the CHECKPOINT fixture.
+
+def checkpoint_state(host, base):
+    """§6 R2's CHECKPOINT fixture on a real scratch host: 300 retained results and, after the last boundary, a
+    CHECKPOINT, a model row of another model, 400 rows and a last model row: three observation pages. The first host
+    departs (warm). Answers ``(state, step)``, the index of the first later row."""
+    client, state = launched(host, base)
+    fx = over(base, state['host_uuid'])
+    try:
+        step = len(transcript_rows(fx))
+        for i in range(300):  # a pending transition on every result
+            fx.result(f'r{i:05d}', completion_cursor=i)
+        append_rows(fx, [row(step, 'CHECKPOINT', 'SYSTEM', 'checkpoint'), model(step + 1, model='another-model')] +
+                    [row(step + 2 + i) for i in range(400)] + [model(step + 402)])
+    finally:
+        fx.close()
+    host.depart()
+    return state, step
+
+
+def sigkill_after_observation(host, base, env):
+    """The successor of a warm departure runs the CHECKPOINT fixture's first job and is killed with SIGKILL after its
+    observation frame (199 rows and their parse state) and before the closing frame. Answers the marker of the hold."""
+    host.start(**{**env, HOLD_AFTER: '1'})
+    held = host.held(1, 'the observation frame')
+    host.kill()
+    return held
+
+
+def drive(host, client, base, sid):
+    """Release each of a successor's held jobs, one at a time, until the source reads complete."""
+    holds = 0
+    while not source_complete(base, sid):
+        holds += 1
+        assert holds <= 6, 'the later pages did not complete'
+        host.held(holds, "the successor's next job")
+        host.release()
+        until(lambda: observer(client)['running'] is None, what='the released job')
+
+
+def later_pages_carry_the_raised_epoch(base, client, state, step, twin):
+    """The positive's checks after the successor's jobs: the later page's rows carry the raised epoch; the record's
+    and the source's ``context_epoch`` agree; ``native_model_mismatch`` and the context report equal the twin's."""
+    sid = state['host_uuid']
+    later = [entry for entry in native_rows(base, sid) if entry['normalized']['step_index'] > step + 198]
+    assert later and all(entry['context_epoch'] == 1 for entry in later), 'a later row lost the raised epoch'
+    record, source = stored(base, sid, 'execution'), stored(base, sid, 'source', 1)
+    assert record['context_epoch'] == source['context_epoch'] == 1
+    assert record.get('native_model_mismatch') == twin.keys['native_model_mismatch']
+    assert context_facts(current_state(client, state['execution_id'])['context']) == twin.context
+
+
+@on_scratch
+def test_a_checkpoint_survives_a_sigkill_between_its_frames(tmp_path):
+    """§6 R2, the SIGKILL run: after the observation frame of a CHECKPOINT and before the closing frame the host is
+    killed with SIGKILL. The successor adopts the peer; the next observation parses the later page. Its rows carry
+    the raised epoch; the record's and the source's ``context_epoch`` agree; ``native_model_mismatch`` and the context
+    report equal the twin's."""
+    host = ScratchHost(tmp_path)
+    try:
+        state, step = checkpoint_state(host, tmp_path)
+        sid = state['host_uuid']
+        twin = twin_of(tmp_path, sid)
+        held = sigkill_after_observation(host, tmp_path, {})
+        assert [(f['units'], f['reconciled']) for f in held['frames']] == [(['observation'], False)], held
+        assert stored(tmp_path, sid, 'source', 1)['reconciled'] is False  # unfinished, across the crash
+        client = host.start(**{HOLD_AFTER: '0'})  # the successor: adopts the peer; every job waits for its release
+        drive(host, client, tmp_path, sid)
+        later_pages_carry_the_raised_epoch(tmp_path, client, state, step, twin)
+        health = observer(client)
+        assert health['void'] == 0 and health['applied'] == 2, health  # the two later pages, one job each
+    finally:
+        host.dispose()
+
+
+@on_scratch
+def test_a_checkpoint_survives_a_sigkill_between_its_frames_fails_without_its_record_keys(tmp_path):
+    """The record keys taken out of the observation unit (the worker's): after the crash the record is behind its
+    rows, the successor's observation starts from the old epoch, and the later page's rows carry it: the epoch fell
+    back, and the test's own check fails."""
+    host = ScratchHost(tmp_path)
+    try:
+        state, step = checkpoint_state(host, tmp_path)
+        sid = state['host_uuid']
+        env = worker_patch_env(tmp_path, without_record_keys)
+        sigkill_after_observation(host, tmp_path, env)
+        record = stored(tmp_path, sid, 'execution')
+        source = stored(tmp_path, sid, 'source', 1)
+        assert record['context_epoch'] == 0 and source['context_epoch'] == 1  # the protection removed: the record behind its rows
+        client = host.start(**{**env, HOLD_AFTER: '0'})
+        drive(host, client, tmp_path, sid)
+        later = [entry for entry in native_rows(tmp_path, sid) if entry['normalized']['step_index'] > step + 198]
+        assert later and any(entry['context_epoch'] == 0 for entry in later)  # the epoch fell back
+        assert stored(tmp_path, sid, 'execution')['context_epoch'] == 0
+        with pytest.raises(AssertionError):
+            later_pages_carry_the_raised_epoch(tmp_path, client, state, step, twin_of(tmp_path, sid))
+    finally:
+        host.dispose()
+
+
+def test_a_resumed_generation_seeds_the_observer_and_reconciles_work_without_input(tmp_path):
+    """P1 R7 input C (DECISION [ap:MR7K3Q]): successful setup arms the owner observer so a resumed generation
+    with a retained transcript reference runs an initial observer job without a new input or replay."""
+    from test_agy_lifecycle import LifecycleHarness
+    from test_agy_runtime import until
+
+    async def scenario():
+        rig = LifecycleHarness(tmp_path)
+        await rig.start()
+        try:
+            _, s1 = await rig.launch()
+            eid = s1.record['execution_id']
+            mid1 = str(uuid.uuid4())
+            await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=1,
+                                   message_uuid=mid1, original='gen1 turn', submitted='gen1 turn')
+            await until(lambda: (rig.host.store.agy_get('receipt', s1.sid, mid1) or {}).get('completed'))
+            assert s1.last_hook_reference is not None
+            closed1 = await rig.client.acall('antigravity', operation='close', execution_id=eid, only_if_idle=True)
+            assert closed1['closed'] is True
+
+            await until(lambda: rig.host.antigravity.observer.job is None)
+            outcomes = rig.host.antigravity.observer.outcomes
+            before_completed = outcomes.get('applied', 0) + outcomes.get('nothing', 0)
+
+            resumed = await rig.client.acall('antigravity', operation='resume', execution_id=eid)
+            assert resumed['generation'] == 2
+            s2 = rig.host.antigravity.sessions[s1.sid]
+            await s2.ready.wait()
+            assert s2.last_hook_reference is not None
+
+            await until(lambda: (
+                (watch := rig.host.antigravity.watches.get(s1.sid)) is not None
+                and watch.generation == 2
+                and watch.unobserved is False
+                and watch.baseline is not None
+                and outcomes.get('applied', 0) + outcomes.get('nothing', 0) > before_completed
+            ))
+            watch = rig.host.antigravity.watches[s1.sid]
+            assert watch.failures == 0
+            assert s2.record.get('last_input_uuid') == mid1
+            assert not any(r.get('generation') == 2 for r in rig.host.store.agy_records('receipt', s1.sid))
+        finally:
+            await rig.finish()
+            link = rig.host.antigravity.observer.link
+            if link is not None:
+                rig.host.antigravity.observer.link = None
+                await link.stop()
+    run(scenario())
+
+
+if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--host':
+    host_main(Path(sys.argv[2]))

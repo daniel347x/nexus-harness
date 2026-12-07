@@ -619,8 +619,7 @@ class Delivery:
                 delivered_at = result['delivered_at_invocation']
             checkpoints = [row for row in rows if row['type'] == 'CHECKPOINT' and
                            delivered_at and row['step_index'] > delivered_at['step_index']]
-            if checkpoints:
-                state = 'compacted'
+            if checkpoints and proof.get('delivered'):
                 reason = 'historical delivery retained; a later native checkpoint changed current residency'
             else:
                 reason = proof['reason']
@@ -639,7 +638,7 @@ class Delivery:
                     result['state'] in ('prepared', 'emitted', 'accepted')):
                 state, reason = result['state'], result['reason']
             result.update(state=state, reason=reason, proof=proof,
-                          residency='full original observed' if state == 'delivered' else
+                          residency=('summary only' if checkpoints else 'full original observed') if state == 'delivered' else
                           'summary only' if state == 'compacted' else 'not proven')
             self.put(result)
         states = [self.store.agy_get('result', self.sid, rid)['state'] for rid in batch['result_ids']]
@@ -694,7 +693,7 @@ class Delivery:
     #   id=opc-neon-host@Delivery.reconcile,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Reconcile delivery incrementally on new rows and non-terminal results/batches (or full rows for direct callers), preserving historical delivery through qualified frontiers and checkpoint/pending/continuity transitions.,
+    #   comment=Reconcile delivery incrementally on new rows and non-terminal results/batches (or full rows for direct callers); a checkpoint after proved consumption changes residency to summary only while keeping delivered state, whereas compaction before consumption remains unresolved. Preserve qualified historical proofs through later frontiers.,
     # ]
     def reconcile(self, rows, continuity, *, incremental=False, prev_through_step=None,
                   through_step=None, prev_source=None):
@@ -702,7 +701,8 @@ class Delivery:
 
         No mutable suffix can prove current residency, acceptance or a new
         consuming invocation. Completed prefix rows can still prove historical
-        delivery. Existing failures are not cleared by pending work.
+        delivery. A later checkpoint changes residency, not delivered state.
+        Existing failures are not cleared by pending work.
         """
         pending = bool(continuity.get('pending') and continuity.get('prefix_ok') and
                        not continuity.get('continuity_lost'))
@@ -797,14 +797,15 @@ class Delivery:
             self._reconcile_inline_unavailable(inline_all, continuity)
             return awaiting
 
-        # 3. Batches: non-terminal batches always; delivered batches on CHECKPOINT or cleared pending.
+        # 3. Batches: non-terminal batches always; delivered batches on CHECKPOINT, recovery, or cleared pending.
         batch_clause = "COALESCE(json_extract(body,'$.state'),'') NOT IN ('delivered','compacted')"
         batch_args = ()
-        if max_checkpoint is not None:
+        if max_checkpoint is not None or recovered:
             batch_clause = "COALESCE(json_extract(body,'$.state'),'') != 'compacted'"
         batches = self._batches_where(
             batch_clause, batch_args,
-            lambda b: b.get('state') not in (('compacted',) if max_checkpoint is not None else ('delivered', 'compacted')),
+            lambda b: b.get('state') not in (('compacted',) if (max_checkpoint is not None or recovered)
+                                             else ('delivered', 'compacted')),
         )
         seen_batches = {b['batch_id'] for b in batches}
         for bid in sorted(cleared_batch_ids):
@@ -857,9 +858,9 @@ class Delivery:
                 add_candidate(result['result_id'])
         if recovered:
             for result in self._results_where(
-                "json_extract(body,'$.route')='inline' AND json_extract(body,'$.state')='unknown'",
+                "json_extract(body,'$.route')='inline' AND json_extract(body,'$.state') IN ('unknown','delivered')",
                 (),
-                lambda r: r.get('route') == 'inline' and r.get('state') == 'unknown',
+                lambda r: r.get('route') == 'inline' and r.get('state') in ('unknown', 'delivered'),
             ):
                 add_candidate(result['result_id'])
 
@@ -886,20 +887,23 @@ class Delivery:
                 continue
             if step > cur_step:
                 continue
-            # Already delivered/compacted with receipt: only checkpoint transition or residency restore needed.
-            if result['state'] in ('delivered', 'compacted') and result.get('delivered_at_invocation'):
+            # Already delivered with receipt: later checkpoints change only residency, not delivered state.
+            delivered_at = result.get('delivered_at_invocation')
+            if result['state'] == 'delivered' and isinstance(delivered_at, dict):
                 awaiting_set.discard(rid)
-                if result['state'] == 'compacted':
-                    result.update(reason='native checkpoint changed inline result residency',
-                                  residency='summary only')
+                inv_step = delivered_at.get('step_index')
+                if max_checkpoint is not None and type(inv_step) is int and max_checkpoint > inv_step:
+                    result.update(
+                        reason='historical inline delivery retained; a later checkpoint changed current residency',
+                        residency='summary only',
+                    )
                     self.put(result)
-                elif max_checkpoint is not None and max_checkpoint > step:
-                    result.update(state='compacted',
-                                  reason='native checkpoint changed inline result residency',
-                                  residency='summary only')
-                    self.put(result)
-                elif rid in cleared_inline_ids:
-                    result.update(residency='full original observed')
+                elif rid in cleared_inline_ids or recovered:
+                    later_cp = (
+                        result.get('reason')
+                        == 'historical inline delivery retained; a later checkpoint changed current residency'
+                    )
+                    result.update(residency='summary only' if later_cp else 'full original observed')
                     self.put(result)
                 continue
             # Check boundary & subsequent invocation from step onward.
@@ -908,13 +912,23 @@ class Delivery:
                 invocation = next((row for row in new_rows if row['step_index'] > step
                                    and row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL'), None)
                 if invocation:
-                    result.setdefault('delivered_at_invocation', {
-                        key: invocation[key] for key in ('cursor', 'step_index', 'model')})
-                    checkpoint = any(row['type'] == 'CHECKPOINT' and row['step_index'] > step for row in new_rows)
-                    result.update(state='compacted' if checkpoint else 'delivered',
-                                  reason='native inline boundary and subsequent invocation observed'
-                                  if not checkpoint else 'native checkpoint changed inline result residency',
-                                  residency='summary only' if checkpoint else 'full original observed')
+                    check_rows = (new_rows if prev_step <= step else agy_context.native_rows_range(
+                        self.store, self.record, start_step=step + 1,
+                        include_prior_generations=include_prior, attach_prior_last_step=attach_step))
+                    before_consumption = any(row['type'] == 'CHECKPOINT' and
+                                             step < row['step_index'] < invocation['step_index'] for row in check_rows)
+                    checkpoint = any(row['type'] == 'CHECKPOINT' and
+                                     row['step_index'] > invocation['step_index'] for row in check_rows)
+                    if not before_consumption:
+                        result.setdefault('delivered_at_invocation', {
+                            key: invocation[key] for key in ('cursor', 'step_index', 'model')})
+                    result.update(
+                        state='compacted' if before_consumption else 'delivered',
+                        reason=('native checkpoint preceded inline result consumption' if before_consumption else
+                                'historical inline delivery retained; a later checkpoint changed current residency'
+                                if checkpoint else 'native inline boundary and subsequent invocation observed'),
+                        residency='summary only' if before_consumption or checkpoint else 'full original observed',
+                    )
                     self.put(result)
                     awaiting_set.discard(rid)
                 continue
@@ -930,13 +944,20 @@ class Delivery:
                 invocation = next((row for row in step_rows if row['step_index'] > step
                                    and row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL'), None)
                 if invocation:
-                    result.setdefault('delivered_at_invocation', {
-                        key: invocation[key] for key in ('cursor', 'step_index', 'model')})
-                    checkpoint = any(row['type'] == 'CHECKPOINT' and row['step_index'] > step for row in step_rows)
-                    result.update(state='compacted' if checkpoint else 'delivered',
-                                  reason='native inline boundary and subsequent invocation observed'
-                                  if not checkpoint else 'native checkpoint changed inline result residency',
-                                  residency='summary only' if checkpoint else 'full original observed')
+                    before_consumption = any(row['type'] == 'CHECKPOINT' and
+                                             step < row['step_index'] < invocation['step_index'] for row in step_rows)
+                    checkpoint = any(row['type'] == 'CHECKPOINT' and
+                                     row['step_index'] > invocation['step_index'] for row in step_rows)
+                    if not before_consumption:
+                        result.setdefault('delivered_at_invocation', {
+                            key: invocation[key] for key in ('cursor', 'step_index', 'model')})
+                    result.update(
+                        state='compacted' if before_consumption else 'delivered',
+                        reason=('native checkpoint preceded inline result consumption' if before_consumption else
+                                'historical inline delivery retained; a later checkpoint changed current residency'
+                                if checkpoint else 'native inline boundary and subsequent invocation observed'),
+                        residency='summary only' if before_consumption or checkpoint else 'full original observed',
+                    )
                     self.put(result)
                     awaiting_set.discard(rid)
                 else:
@@ -980,6 +1001,7 @@ class Delivery:
             self.put(result)
 
     def reconcile_inline(self, rows, continuity):
+        """Prove inline consumption before compaction; later checkpoints change only residency."""
         pending = bool(continuity.get('pending') and continuity.get('prefix_ok') and
                        not continuity.get('continuity_lost'))
         for result in self.results():
@@ -1023,13 +1045,18 @@ class Delivery:
                 self.put(result)
                 continue
             if boundary and any(text in value for value in boundary['content_texts']) and invocation:
-                result.setdefault('delivered_at_invocation', {
-                    key: invocation[key] for key in ('cursor', 'step_index', 'model')})
-                checkpoint = any(row['type'] == 'CHECKPOINT' and row['step_index'] > step for row in rows)
-                result.update(state='compacted' if checkpoint else 'delivered',
-                              reason='native inline boundary and subsequent invocation observed' if not checkpoint else
-                              'native checkpoint changed inline result residency',
-                              residency='summary only' if checkpoint else 'full original observed')
+                before_consumption = any(row['type'] == 'CHECKPOINT' and
+                                         step < row['step_index'] < invocation['step_index'] for row in rows)
+                checkpoint = any(row['type'] == 'CHECKPOINT' and
+                                 row['step_index'] > invocation['step_index'] for row in rows)
+                if not before_consumption:
+                    result.setdefault('delivered_at_invocation', {
+                        key: invocation[key] for key in ('cursor', 'step_index', 'model')})
+                result.update(state='compacted' if before_consumption else 'delivered',
+                              reason=('native checkpoint preceded inline result consumption' if before_consumption else
+                                      'historical inline delivery retained; a later checkpoint changed current residency'
+                                      if checkpoint else 'native inline boundary and subsequent invocation observed'),
+                              residency='summary only' if before_consumption or checkpoint else 'full original observed')
                 self.put(result)
 
     # @beacon[

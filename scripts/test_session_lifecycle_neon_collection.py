@@ -17,35 +17,24 @@ from claude_headless.host import Host, SendBusy
 from test_agy_feed import execution, feed, put  # noqa: F401
 
 
-def test_u3_lifecycle_tick_checks_only_the_claude_registry(feed, monkeypatch):
+def test_u3_lifecycle_tick_drives_the_shared_collector_over_both_registries(feed, monkeypatch):
+    """Flipped on purpose by P2 §4.1 / H2.4 (N3): lifecycle_tick drives Collector.tick over Claude and Neon, with no 180 s sweep."""
     async def scenario():
-        checked = []
-        claude = SimpleNamespace(sid='fixture Claude', process=SimpleNamespace(returncode=None))
-        neon = SimpleNamespace(sid='fixture Neon', process=SimpleNamespace(returncode=None))
-        feed.sessions[neon.sid] = neon
-
-        async def collect(owner, session):
-            checked.append(session)
+        ticks = []
 
         async def maintain():
             return None
 
+        collector = SimpleNamespace(tick=lambda: ticks.append('tick') or 0)
         owner = SimpleNamespace(
             stopping=False, store=SimpleNamespace(inventory=None, keep_live=lambda: None),
-            catalog=None, sessions={claude.sid: claude}, antigravity=feed,
+            catalog=None, sessions={}, antigravity=feed, collector=collector,
             channel_storage_tick=lambda: None, maintain_working_store=maintain,
             monotonic=lambda: 10, next_observer_publish=20, next_orphan_check=20,
-            next_collection=0, collection_cadence=180, collection_tasks={},
-            collection_finished=lambda session, done: None,
         )
-        monkeypatch.setattr(collection, 'collect_session', collect)
         await Host.lifecycle_tick(owner)
-        await asyncio.gather(*owner.collection_tasks.values())
-        assert checked == [claude]
-        assert set(owner.collection_tasks) == {claude.sid}
-        assert feed.sessions == {neon.sid: neon}
-        assert owner.next_collection == 190
-        feed.sessions.clear()  # the double has no I/O tasks; stop the real observer the tick may have started
+        assert ticks == ['tick']
+        assert not hasattr(owner, 'next_collection')
         await feed.stop()
 
     asyncio.run(scenario())

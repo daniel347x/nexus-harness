@@ -124,6 +124,7 @@ def test_durable_manager_send_duplicate_busy_and_stored_events(tmp_path, monkeyp
             assert old['generation'] == 1 and old['message_uuid'] == mid
             assert old['completed'] and old['durable']
         finally:
+            monkeypatch.undo()
             await rig.finish()
     asyncio.run(scenario())
 

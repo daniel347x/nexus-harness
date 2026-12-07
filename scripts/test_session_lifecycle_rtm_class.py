@@ -71,6 +71,10 @@ def test_creator_facts_stamp_a_lifetime_class(monkeypatch):
     assert vocab.class_of({"labels": params["labels"]}) == "manager" and "lifetime_class" not in params
     assert manager.launch_labels({"drifted": []}) == {"lifetime_class": "manager"}   # no Manager Session: still stamped
     assert all("lifetime_class" not in record for record in records)        # a label, never a host record field
-    # No implicit job-class 15-minute default exists here today: Claude's host
-    # still has one global three-hour default. Section 4.2's grace is the host build's.
-    assert inspect.signature(Host.__init__).parameters["collection_threshold"].default == 10800
+    # Flipped on purpose by P2 H2.4 (N3): the single global threshold and cadence are gone from Host.__init__;
+    # class graces live solely in session_card.GRACE (15 min job/base, 3 h conductor/manager/standing/unknown).
+    from session_card import GRACE
+    params = inspect.signature(Host.__init__).parameters
+    assert "collection_threshold" not in params and "collection_cadence" not in params
+    assert "grace_override" in params
+    assert GRACE["job"] == 900 and GRACE["manager"] == 10800

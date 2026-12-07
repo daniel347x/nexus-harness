@@ -690,7 +690,7 @@ class ConductorUnknown(LookupError):
 
 # @beacon[
 #   id=engine-meta@conductor_now,
-#   slice_labels=opc-engine,opc-basic,opc-program-core,
+#   slice_labels=opc-engine,opc-basic,opc-program-core,opc-addressing,
 #   kind=ast,
 #   comment=Read the current Conductor from the newest registry tenure bound to a session, never an older row. Sealed programs have none; backend liveness yields LIVE, NOT_LIVE or UNKNOWN, and no binding yields NO_ROW. Without a live callback use the view's explicit live evidence, not authored row state as proof of native liveness. Return a typed ConductorReading with its reason.,
 # ]
@@ -717,6 +717,12 @@ def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
     return ConductorReading(None, f"the newest bound {row} has no live session", ConductorStatus.NOT_LIVE)
 
 
+# @beacon[
+#   id=engine-meta@current_conductor,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Legacy 2-backend conductor lookup (claude host vs OpenCode on_server, dropping antigravity) used only behind oc_common.current_conductor's inline agy- shim.,
+# ]
 async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
     """(id, number) of the program's CURRENT conductor session, by the one rule (``conductor_now``): the newest bound
     registry row, if its session is live (an OpenCode `ses_…` on the server, a Claude `cc-…` the host knows); never an
@@ -751,7 +757,7 @@ async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] 
 
 # @beacon[
 #   id=engine-meta@acting_conductor,
-#   slice_labels=opc-engine,opc-basic,
+#   slice_labels=opc-engine,opc-basic,opc-addressing,
 #   kind=ast,
 #   comment=The Conductor a caller may act on (a steer, a resume, a preflight), read off one ProgramView: Meta's own answer (view.conductor, decided by conductor_now over the view's tenures, each carrying live), returning a ConductorReading with typed ConductorStatus (LIVE, UNKNOWN when the newest bound row's backend or Workflowy records coverage is silent, SEALED, NO_ROW, or NOT_LIVE). → ConductorReading(conductor or None, why, status).,
 # ]

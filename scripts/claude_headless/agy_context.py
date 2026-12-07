@@ -971,7 +971,7 @@ class Transcript:
             self.record['context_epoch'] = epoch
             # The observation unit's execution and source share this clock transition on live and shadow stores.
             from .antigravity import _settled_clock
-            _settled_clock(self.record, source)
+            _settled_clock(self.record, source, monotonic=getattr(self, 'monotonic', None))
             self.store.agy_put('execution', self.sid, self.record)
         self._last_observed_entries = parsed
         return source

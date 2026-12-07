@@ -388,7 +388,7 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
             record.setdefault('exited_at', time.time())
             begin_release(owner, session)
             _close(session, step='release', finished_by=finished_by)
-            await census_once(owner, session)  # ends binding orphans before they can hold an output pipe forever
+            found = await census_once(owner, session)  # ends binding orphans before they can hold an output pipe forever
             drains = [task for task in getattr(session, 'tasks', ())[1:3] if task is not None]
             if drains:
                 await asyncio.gather(*drains, return_exceptions=True)
@@ -417,7 +417,13 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
                 record['owner'] = 'unknown'
                 raise_item(session, 'owner_uncertain', {'frontend': evidence.get('frontend', 'absent'),
                     'lock_holders': evidence.get('lock_holders', [])[:8]})
-            elif _neon(session):
+            elif not _neon(session) and session.process is None and any(
+                    row['pid'] != os.getpid() for row in ((found or {}).get('lock_holders') or ())):
+                record['owner'] = 'unknown'
+                raise_item(session, 'owner_uncertain', {'frontend': 'absent',
+                    'lock_holders': [{'pid': row['pid'], 'binding': row['binding']}
+                                     for row in found['lock_holders'][:8]]})
+            else:
                 _end_items(session, {'owner_uncertain'})
             _save(session)
             release_tick(owner)
@@ -468,7 +474,10 @@ async def run(owner, session, first_step='rpc'):
                 process.stdin.close()
             bound_targets = []
             if process is None:
-                found = await asyncio.to_thread(census.snapshot, record)
+                snap_record = copy.deepcopy(record)
+                if not _neon(session) and getattr(owner, 'root', None):
+                    snap_record['owner_lock_path'] = str(owner.root / session.sid / 'owner.lock')
+                found = await asyncio.to_thread(census.snapshot, snap_record)
                 bound_targets = [row for row in found['processes']
                                  if row['pid'] != record.get('pid') and row['state'] != 'Z']
                 session._close_bound_targets = bound_targets

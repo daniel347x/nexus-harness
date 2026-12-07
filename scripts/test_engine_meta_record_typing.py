@@ -214,29 +214,32 @@ def test_hourly_housekeeping_shares_one_snapshot_for_nested_and_outside_records(
              {"id": "copy-a", "name": "[ap:COPIED] 🗣️ For the human #prog-human", "parent_id": "folder"},
              {"id": "copy-b", "name": "[ap:COPIED] 🗣️ For the human #prog-human", "parent_id": "folder"}]
     reads, calls = [], []
-    backfill, reconcile = records.backfill_kinds, records.reconcile_carriers
+    backfill, reconcile_step = records.backfill_kinds, records.reconcile_carriers_step
 
     def snapshot():
         reads.append(True)
         return None, nodes
 
     def inferred(store, **kw):
-        assert kw == {"snapshot": nodes, "archives": False, "source": "inferred"}
+        assert kw == {"snapshot": nodes, "archives": False, "source": "inferred", "write_limit": 500}
         assert kw["snapshot"] is nodes
         calls.append("infer")
         return backfill(store, **kw)
 
-    def carriers(store, received, **kw):
-        assert received is nodes
+    def carriers(store, cmap, **kw):
+        assert isinstance(cmap, dict)
         calls.append("carriers")
-        return reconcile(store, received, **kw)
+        return reconcile_step(store, cmap, **kw)
 
     monkeypatch.setattr(records, "backfill_kinds", inferred)
-    monkeypatch.setattr(records, "reconcile_carriers", carriers)
+    monkeypatch.setattr(records, "reconcile_carriers_step", carriers)
     seats, _ = wired()
     k = keeper(seats, meta={"feeds": memory_feeds(), "snapshot": snapshot})
-    first = k.run_pass(T0)
-    assert "housekeeping" not in first["errors"] and reads == [True] and calls == ["infer", "carriers"]
+    # E3.2 runs one hourly piece per pass; drain the first hourly cycle (kinds infer + stepped carriers)
+    for _ in range(len(k._hk_slots) + 2):
+        res = k.run_pass(T0)
+        assert "housekeeping" not in res["errors"]
+    assert reads == [True] and calls == ["infer", "carriers"] and k.meta._kinds_cycle is None
     assert records.record(seats.store, "nested")["kind"] == "note"
     assert records.record(seats.store, "nested")["program"] == P
     assert records.record(seats.store, "page")["kind"] == "page"
@@ -250,8 +253,10 @@ def test_hourly_housekeeping_shares_one_snapshot_for_nested_and_outside_records(
     nodes.pop()
     k.run_pass(T0 + 3599)
     assert reads == [True] and calls == ["infer", "carriers"]
-    again = k.run_pass(T0 + 3600)
-    assert "housekeeping" not in again["errors"] and reads == [True, True]
+    for _ in range(len(k._hk_slots) + 2):
+        again = k.run_pass(T0 + 3600)
+        assert "housekeeping" not in again["errors"]
+    assert reads == [True, True] and calls == ["infer", "carriers", "infer", "carriers"]
     assert records.record(seats.store, "nested")["kind"] == before["[ap:NESTED]"]["kind"]
     assert records.record(seats.store, "unknown")["kind"] == "unknown"
     copied = records.record(seats.store, "copied")
@@ -279,7 +284,7 @@ def test_hourly_failures_are_named_on_the_heartbeat_and_other_work_runs(part, mo
             raise OSError("snapshot unreadable")
         return None, nodes
 
-    infer, reconcile = records.backfill_kinds, records.reconcile_carriers
+    infer, reconcile_step = records.backfill_kinds, records.reconcile_carriers_step
 
     def typing(store, **kw):
         seen.append("infer")
@@ -287,25 +292,29 @@ def test_hourly_failures_are_named_on_the_heartbeat_and_other_work_runs(part, mo
             raise RuntimeError("typing failed")
         return infer(store, **kw)
 
-    def carriers(store, received, **kw):
+    def carriers(store, cmap, **kw):
         seen.append("carriers")
         if part == "carriers":
             raise RuntimeError("carrier read failed")
-        return reconcile(store, received, **kw)
+        return reconcile_step(store, cmap, **kw)
 
     monkeypatch.setattr(records, "backfill_kinds", typing)
-    monkeypatch.setattr(records, "reconcile_carriers", carriers)
+    monkeypatch.setattr(records, "reconcile_carriers_step", carriers)
     k = keeper(seats, meta={"feeds": memory_feeds(), "snapshot": snapshot})
     with seats.store.once("old:settled") as act:
         act.intend({})
         act.done("delivered", {})
     with seats.store.write("engine") as tx:
         tx.execute("UPDATE engine_once SET outcome_at=?", (T0 - 8 * 86400,))
-    report = k.run_pass(T0)
     label = {"snapshot": "meta snapshot", "infer": "meta record kinds", "carriers": "meta carriers"}[part]
-    assert any(line.startswith(label + ": ") for line in report["errors"]["housekeeping"])
-    assert k.heartbeat()["ended_at"] is not None
-    assert k.heartbeat()["errors"]["housekeeping"] == report["errors"]["housekeeping"]
+    caught = None
+    for _ in range(len(k._hk_slots) + 2):
+        report = k.run_pass(T0)
+        if any(line.startswith(label + ": ") for line in report["errors"].get("housekeeping", [])):
+            caught = report
+            assert k.heartbeat()["ended_at"] is not None
+            assert k.heartbeat()["errors"]["housekeeping"] == report["errors"]["housekeeping"]
+    assert caught is not None
     assert not seats.store.read("SELECT 1 FROM engine_once WHERE key='old:settled'")
     assert seen == (["snapshot"] if part == "snapshot" else ["snapshot", "infer", "carriers"])
     if part == "infer":

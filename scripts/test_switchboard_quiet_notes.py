@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace as NS
+import uuid
 
 import pytest
 
@@ -20,6 +21,7 @@ from engine.store import Store
 from engine.switchboard import Switchboard, actions, digest, return_actions, return_lanes
 import test_engine_switchboard as base
 from test_engine_switchboard import T0
+from workflowy_invocation import validate_invocation_id
 
 P, COND = base.P, base.COND
 CORE = "PROG01"
@@ -62,6 +64,8 @@ class FakeWorkflowy:
         return reply
 
     async def call(self, family, verb, params=None, *, invocation_id=None):
+        if invocation_id is not None:
+            validate_invocation_id(invocation_id)
         self.calls.append((family, verb, json.loads(json.dumps(params)), invocation_id))
         if (family, verb) == ("glimpse", "run"):
             root = params["root_handle"]
@@ -200,6 +204,9 @@ def test_note_records_and_queues_without_native_input(board, tmp_path, capsys, m
     capture, = [c for c in b.wf.calls if c[1] == "point.capture"]
     freeze, = [c for c in b.wf.calls if c[1] == "freeze"]
     assert capture[3] and freeze[2]["basis"] == "write_once" and freeze[2]["handles"] == [record["ap"]]
+    assert validate_invocation_id(capture[3]) == capture[3] and validate_invocation_id(freeze[3]) == freeze[3]
+    assert capture[3] != freeze[3]
+    assert uuid.UUID(capture[3][5:]).version == 4 and uuid.UUID(freeze[3][5:]).version == 4
     assert b.wf.writes() == [("anchor", "point.capture"), ("node", "freeze")]   # no baton rewrite, no other edit
     assert b.adapter.sent == []                               # zero native input
     later = b.store.events()[events_before:]
@@ -218,6 +225,16 @@ def test_note_records_and_queues_without_native_input(board, tmp_path, capsys, m
     # the line rides the Conductor's next real message, like any queued line
     prepared = b.sb.digest.prepare(COND, "your worker landed", program=P)
     assert line["id"] in prepared["digest_ids"] and record["ap"] in prepared["message"]
+
+
+def test_note_double_rejects_uuid5_invocation_id_before_creating_a_node():
+    import asyncio
+    wf = FakeWorkflowy()
+    bad_v5 = "nxi1-" + str(uuid.uuid5(uuid.NAMESPACE_URL, "opencode-companion/u2/u2:note:PROG01:n-1/capture"))
+    with pytest.raises(ValueError, match="invalid Workflowy invocation_id"):
+        asyncio.run(wf.call("anchor", "point.capture", {"parent_handle": WORKING, "name": "x", "content": "y"},
+                            invocation_id=bad_v5))
+    assert wf.nodes == {} and wf.calls == []
 
 
 def test_note_recovery_keeps_one_record_and_one_line(board, tmp_path, capsys, monkeypatch):

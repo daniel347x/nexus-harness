@@ -72,7 +72,8 @@ space conversion, `oc.sh mem embed --rebuild-cache` rebuilds all six derived
 matrices once. `oc.sh mem embed --retire-space pplx-ctx-1024` removes the old
 space's remaining rows and matrix files, compacts the derived index, and reports
 the bytes reclaimed. Converted indexes keep their derived matrices packed too,
-decoding scoring blocks in memory rather than writing another float16 copy.
+scoring packed coordinates directly via cached byte-pair lookup tables
+(`codec.score_packed`) rather than writing or materializing a float copy.
 
 ## Words, replies and source context
 
@@ -196,10 +197,12 @@ Three separate activation facts:
   `desk_reports.dock` in `config/memory.json` reaches `main`; it waits for
   no restart or reload. The user settings overlay can override that value.
 - Loading the App's **Generate report** route needs one guarded pane-server
-  restart. Until the route is loaded, the card says “Generate report needs
-  the pane server restarted once”.
-- The App's icons, filter, explanation fold and report slot appear after
-  a page reload on the desktop and `/m`.
+  restart (`transcription-pane/start.sh restart --max 1800`). Until the route
+  is loaded, the card says “Generate report needs the pane server restarted once”.
+- The App's icons, filter, explanation fold and report slot appear after that
+  guarded pane-server restart and a page reload on the desktop and `/m` (never
+  reload alone, because the App serves an immutable startup-pinned `origin/main`
+  snapshot).
 
 Automatic enrollment happens only at a qualifying finish, not retroactively
 for older cards. Older reports without a lead show no explanation fold.
@@ -228,9 +231,23 @@ good group M backup. A proof on a backup copy uses
 `mem compact --copy INPUT --output OUTPUT --json`; it touches neither the
 configured live index nor the timers.
 
-All levels currently keep their rows. The 90-day source-activity window above
-level 1, and any change to the census line's kind, wait for Dan's answer
-([ap:4DPUFC] §11b). Dan's own words at level 1 have no window.
+Per-level retention windows live in `config/memory.json` under `retention_days`:
+L1 none · L2 730 days (2 years) · L3 180 days · L4 none · L5 730 days (2 years) ·
+L6 none. Level 1 (Dan's own words) is never windowed or dropped. Age is counted
+from `docs.modified_ts` (falling back to `event_ts`; undated notes stay). Each
+ingest run prunes aged-out documents whole (`docs`, `chunks`, `vec`, external FTS5,
+`edges`, `embedding_docs`), refreshes affected `vectors/` matrices so aged-out rows
+leave the search cache too, and skips re-admitting expired sources until a newer
+source change arrives; `mem compact` applies the same windows and `mem status`
+reports the active `retention_days`. Sources remain permanently in History,
+Workflowy archives and `nexus-data`.
+
+L2 ingest skips old program-cut Docks (`#sift-sessions--suppress` or
+`· earlier record, cut at -NNN`). Removing the five historical program-cut Docks
+already in L2 is a separate explicit operator act, never run by ingest:
+`bash scripts/oc.sh mem prune-misfiled-l2 [--dry-run] [--copy INDEX] [--cache-dir DIR] [--json]`.
+It deletes those documents whole, refreshes the L2 `vectors/` cache, and checks
+`quick_check` and the five fixed level 1 searches before returning.
 
 ## Where things live
 
@@ -296,9 +313,11 @@ back to the source.
 New notes from the App's writer retain the visible labels **Dan's words:**,
 **Topic summary:** and **Opening overview:**. A hidden checksum covers the
 selected note, so an unchanged labelled note splits by script without a model
-call; a later edit or unlabelled note goes through the pass. Reloading the
-desktop App and `/m` activates the writer labels and the Desk's `decided` and
-`to-manager` outcome filters. No pane-server restart is needed.
+call; a later edit or unlabelled note goes through the pass. A guarded
+pane-server restart (`transcription-pane/start.sh restart --max 1800`), then
+reloading the desktop App and `/m`, activates the writer labels and the Desk's
+`decided` and `to-manager` outcome filters (every Manager App change, including
+browser-only assets, requires an App restart before reload).
 
 ## The two timers
 

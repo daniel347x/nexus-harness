@@ -711,7 +711,7 @@ class Switchboard:
 
     # @beacon[
     #   id=engine-sb@switchboard_wake,
-    #   slice_labels=opc-engine,
+    #   slice_labels=opc-engine,opc-addressing,
     #   kind=ast,
     #   comment=One wake of an owner (spec VXED27 §14 and §17): the wake action intended once per cause (again: a cause refused before admission is reopened under the same key), the owner resolved now unless session already is it, the program's digest attached (Digest.attach), the message sent through actions.wake and the Door, and its lines taken under the wake's key only on a delivered or pending receipt. prepared= (contract YTGG90 §6.7; the owner seam QHU7PY), absent by default: Digest.prepare's message and digest_ids for this wake's own identity; that message is sent as it is, never attached again, and exactly those ids are taken through Digest.take on delivered or pending (refused or unknown: still queued). Exact on a board whose Door has no message hook (U2's route child); on a Keeper-built board the Door's hook still attaches inside Door.send.,
     # ]
@@ -741,6 +741,12 @@ class Switchboard:
         taken((got.get("receipt") or {}).get("state"), row["key"])
         return got
 
+    # @beacon[
+    #   id=engine-sb@switchboard_resolve,
+    #   slice_labels=opc-engine,opc-addressing,
+    #   kind=ast,
+    #   comment=Second engine address resolver beside Seats.resolve: maps conductor:[ap:P] to meta.program(P).conductor, session:<id> to that session while not ended else its program's Conductor, and manager/role:<r> through seats.resolve.,
+    # ]
     def _resolve(self, owner: str | None) -> str | None:
         """An owner address → the session it names now (None: nobody): ``conductor:[ap:P]`` the program's Conductor
         now (a successor in a dead one's place), ``session:‹id›`` that session while it can take input, else its

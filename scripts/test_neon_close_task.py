@@ -15,6 +15,7 @@ import pytest
 
 from claude_headless import census, close_task, host
 from claude_headless.antigravity import Native
+from session_card import decider
 from test_agy_feed import execution, feed, put  # noqa: F401
 
 
@@ -41,9 +42,16 @@ class Process:
 
 
 def native(feed, monkeypatch, tmp_path):
+    fixture_acct = {'identity': 'a' * 16, 'label': 'neon:fixture'}
+    feed.login_account_reader = lambda: dict(fixture_acct)
+    feed.store.meta_put('lifecycle.neon_gate', {
+        'state': 'open', 'epoch': 1, 'account': dict(fixture_acct),
+        'at': 1.0, 'decider': {'kind': 'dan', 'ref': 'fixture'}, 'reason': 'fixture',
+    })
     record = execution(process_witness=copy.deepcopy(PROOF), pid=PROOF['pid'], run_dir=str(tmp_path),
                        labels={'kind': 'seat'}, schedule_scan={'requests': {}, 'prefix_through': -1},
                        schedule_denied=[],
+                       account={**fixture_acct, 'read_at': 1.0},
                        turned_generation=1)
     put(feed, record)
     feed.host.changed, feed.host.syncer = asyncio.Event(), None
@@ -224,7 +232,7 @@ def test_a_forced_unknown_owner_uses_witnesses_and_not_the_rpc(feed, monkeypatch
         with pytest.raises(host.SendBusy, match='owner'):
             await feed.close(session.record['execution_id'])
         monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (session.process.exit() or True))
-        answer = await feed.close(session.record['execution_id'], force=True, authority='Fixture operator')
+        answer = await feed.close(session.record['execution_id'], force=True, decider=decider('dan', 'fixture:operator'))
         assert answer['closed'] and calls == []
         assert answer['card']['process']['absence_proved']
     asyncio.run(scenario())
@@ -239,7 +247,7 @@ def test_an_absent_unknown_frontend_is_never_force_closed(feed, monkeypatch, tmp
         session.process.exit()
         monkeypatch.setattr(close_task, '_signal', lambda *a: pytest.fail('An absent frontend was forced.'))
         with pytest.raises(host.SendBusy, match='absent'):
-            await feed.close(session.record['execution_id'], force=True, authority='Fixture operator')
+            await feed.close(session.record['execution_id'], force=True, decider=decider('dan', 'fixture:operator'))
         assert not feed.close_tasks
     asyncio.run(scenario())
 
@@ -419,7 +427,7 @@ def test_terminate_by_witness_includes_a_bound_lock_holder(feed, monkeypatch, tm
 
         monkeypatch.setattr(close_task, '_signal', frontend)
         monkeypatch.setattr(census, '_signal_bound', bound)
-        answer = await feed.close(session.record['execution_id'], force=True, authority='Fixture operator')
+        answer = await feed.close(session.record['execution_id'], force=True, decider=decider('dan', 'fixture:operator'))
         assert answer['closed'] and answer['card']['process']['absence_proved']
         assert signals == [(PROOF['pid'], signal.SIGTERM), (101, signal.SIGTERM)]
     asyncio.run(scenario())
@@ -691,6 +699,7 @@ def _birth_record(tmp_path, **overrides):
         'last_hook_reference': None, 'schedule_denied': [],
         'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': None},
         'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
+        'account': {'identity': 'a' * 16, 'label': 'neon:fixture', 'read_at': 1.0},
         'labels': {'kind': 'seat'}, 'role': 'worker',
     }
     record.update(overrides)
@@ -734,6 +743,9 @@ def _run_birth_worker_job(store, record):
     }, None),
     ('turned_generation_equals_generation', {'turned_generation': 1}, None),
     ('pre_invocation_gt_zero', {'hook_coverage': {'state': 'observed', 'counts': {'PreInvocation': 1, 'Stop': 0}}}, None),
+    ('post_invocation_gt_zero', {'hook_coverage': {'state': 'observed', 'counts': {'PostInvocation': 1}}}, None),
+    ('pre_tool_use_gt_zero', {'hook_coverage': {'state': 'observed', 'counts': {'PreToolUse': 1}}}, None),
+    ('post_tool_use_gt_zero', {'hook_coverage': {'state': 'observed', 'counts': {'PostToolUse': 1}}}, None),
     ('stop_gt_zero', {'hook_coverage': {'state': 'observed', 'counts': {'PreInvocation': 0, 'Stop': 1}}}, None),
     ('final_response_set', {'final_response': {'stopReason': 'end_turn'}}, None),
     ('fully_idle_true', {'fully_idle': True}, None),
@@ -809,7 +821,10 @@ def test_birth_proof_accepts_inherited_last_input_and_preserves_unproved_earlier
         messages2 = _run_birth_worker_job(store, unproved)
         assert len(messages2) == 1
         header2, _ = messages2[0]
-        assert header2['type'] == 'nothing' and header2['complete'] is True
+        assert header2['type'] == 'nothing'
+        assert header2['birth_proof'] is True
+        assert header2['complete'] is False
+        assert header2['records_version'] == store.agy_records_version(unproved['host_uuid'])
         stored2 = store.agy_get('execution', unproved['host_uuid'])
         assert stored2['tasks']['coverage'] == 'unknown' and stored2['wake_pending'] is None
         assert stored2['tasks']['items'][0]['state'] == 'running'
@@ -819,12 +834,15 @@ def test_birth_proof_accepts_inherited_last_input_and_preserves_unproved_earlier
 
 @pytest.mark.parametrize('race', [
     'send_first_input',
+    'real_session_start_hook',
     'in_memory_first_input',
     'in_memory_transcript_reference',
     'stored_source_reference',
 ])
 def test_birth_proof_frame_rejects_when_first_input_or_reference_lands_before_commit(tmp_path, race):
-    """Rule B race guard: a first input or transcript reference landing between check and commit voids the frame."""
+    """NC-2 / Rule B race guard: a first input, SessionStart hook, or reference landing before commit voids the frame."""
+    import json
+    from claude_headless.agy_delivery import sha
     from claude_headless.antigravity import Runtime
     from claude_headless.store import Store
 
@@ -832,10 +850,12 @@ def test_birth_proof_frame_rejects_when_first_input_or_reference_lands_before_co
         store = Store(tmp_path / 'host')
         runtime = None
         try:
-            record = _birth_record(tmp_path)
+            binding = 'fixture-binding-nc2'
+            record = _birth_record(tmp_path, context_binding_hash=sha(binding.encode()))
             store.agy_put('execution', record['host_uuid'], record)
             fake_host = SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={})
             runtime = Runtime(fake_host)
+            runtime.login_account_reader = lambda: {'identity': 'a' * 16, 'label': 'neon:fixture'}
             runtime.OBSERVER_QUIET_S = 0
             session = Native(runtime, store.agy_get('execution', record['host_uuid']), None, None)
             session.save()
@@ -848,7 +868,7 @@ def test_birth_proof_frame_rejects_when_first_input_or_reference_lands_before_co
             def hold_schedule():
                 job = runtime.observer.job
                 if job is not None and job.frames:
-                    held.append(job.frames[0][0])
+                    held.append((job, job.frames[0][0], job.frames[0][1]))
 
             runtime._observer_schedule = hold_schedule
             await runtime._observer_spawn()
@@ -856,7 +876,8 @@ def test_birth_proof_frame_rejects_when_first_input_or_reference_lands_before_co
             deadline = time.monotonic() + 10
             while not held and time.monotonic() < deadline:
                 await asyncio.sleep(0.005)
-            assert held and held[0]['birth_proof'] is True
+            assert held and held[0][1]['birth_proof'] is True
+            held_job, held_header, held_payload = held[0]
 
             # Inject the concurrent race BEFORE apply_frame commits.
             if race == 'send_first_input':
@@ -864,6 +885,19 @@ def test_birth_proof_frame_rejects_when_first_input_or_reference_lands_before_co
                     return None
                 session.prompt = noop_prompt
                 await session.send(1, '00000000-0000-4000-8000-000000000401', 'First input.', 'First input.')
+            elif race == 'real_session_start_hook':
+                native_root = tmp_path / 'native-nc2'
+                transcript = native_root / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                transcript.parent.mkdir(parents=True)
+                transcript.write_bytes(b'{bad-json\n')
+                payload = {
+                    'hookEventName': 'SessionStart',
+                    'conversationId': session.record['native_session_id'],
+                    'transcriptPath': str(transcript),
+                    'artifactDirectoryPath': str(native_root),
+                }
+                await runtime.hook(execution_id=session.record['execution_id'], generation=1,
+                                   binding=binding, raw=json.dumps(payload), instance_id='inst-nc2')
             elif race == 'in_memory_first_input':
                 # Pure in-memory mutation (records_version unchanged) must STILL reject on birth_proof_record.
                 session.record['active_response'] = 'rpc-in-memory-race'
@@ -888,12 +922,23 @@ def test_birth_proof_frame_rejects_when_first_input_or_reference_lands_before_co
 
             assert runtime.observer.outcomes.get('void') == 1
             assert not runtime.observer.outcomes.get('applied')
-            assert session.record['tasks']['coverage'] == 'unknown'
-            assert session.record['wake_pending'] is None
-            assert session.record.get('settled_since') is None
-            stored = store.agy_get('execution', session.sid)
-            assert stored['tasks']['coverage'] == 'unknown'
-            assert stored['wake_pending'] is None
+            if race == 'real_session_start_hook':
+                from claude_headless.antigravity import birth_proof_record
+                from claude_headless.card_writer import neon_card
+                assert session.last_hook_reference is not None
+                assert birth_proof_record(session.record) is False
+                # Directly confirm apply_frame itself rejects the paused birth-proof frame fail-closed.
+                runtime.observer.job = held_job
+                assert runtime.apply_frame(held_header, held_payload) is False
+                assert not runtime.observer.outcomes.get('applied')
+                assert neon_card(session.record, source=session.transcript.source())['work']['coverage'] == 'unknown'
+            else:
+                assert session.record['tasks']['coverage'] == 'unknown'
+                assert session.record['wake_pending'] is None
+                assert session.record.get('settled_since') is None
+                stored = store.agy_get('execution', session.sid)
+                assert stored['tasks']['coverage'] == 'unknown'
+                assert stored['wake_pending'] is None
 
             # On a sent first input, the follow-up observer job must refuse birth proof (error, never applied).
             if race == 'send_first_input':
@@ -911,3 +956,234 @@ def test_birth_proof_frame_rejects_when_first_input_or_reference_lands_before_co
                 await runtime.stop()
             store.db.close()
     asyncio.run(scenario())
+
+
+def test_reconcile_background_tasks_uses_never_turned_record_excludes_receipts_and_keeps_replayed_history(
+        feed, monkeypatch, tmp_path):
+    """P2 rev 2.6 §3.5 & §6 H2.2: Native.reconcile_background_tasks consumes never_turned_record, excludes
+    current-generation receipt rows, and preserves C's replayed_history rows."""
+    from claude_headless.antigravity import HOOK_EVENTS, never_turned_record
+
+    session, _ = native(feed, monkeypatch, tmp_path)
+    # 1. Resumed gen 2 carrying replayed_history native row from gen 1 (proved absent): still proves complete.
+    session.record.update(
+        generation=2,
+        turned_generation=1,
+        own_turn='idle',
+        fully_idle=None,
+        final_response=None,
+        active_response=None,
+        pending_inputs=[],
+        pending_message_uuids=[],
+        last_input_uuid='00000000-0000-4000-8000-000000000501',
+        generation_history=[{
+            'generation': 1,
+            'last_input_uuid': '00000000-0000-4000-8000-000000000501',
+            'close': {'state': 'closed'},
+            'owner_evidence': {'generation': 1, 'process_absent': True, 'lock_held': False},
+        }],
+        hook_coverage={'state': 'observed', 'counts': {event: 0 for event in HOOK_EVENTS}},
+        tasks={'coverage': 'unknown', 'items': []},
+        wake_pending=None,
+    )
+    session.save()
+    feed.store.agy_put('native', session.sid, {
+        'generation': 2, 'origin_generation': 1, 'replayed_history': True, 'status': 'DONE',
+        'normalized': {'step_index': 0, 'cursor': '1:0:10:aa', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
+    }, '2:0:10:aa')
+    assert never_turned_record(session.record) is True
+    session.reconcile_background_tasks()
+    assert session.record['tasks']['coverage'] == 'complete'
+    assert session.record['wake_pending'] is False
+
+    # 2. A current-generation receipt row prevents never_turned completion even if record fields look quiet.
+    session.record.update(tasks={'coverage': 'unknown', 'items': []}, wake_pending=None)
+    session.save()
+    mid = '00000000-0000-4000-8000-000000000502'
+    feed.store.agy_put('receipt', session.sid, {
+        'message_uuid': mid, 'generation': 2, 'status': 'accepted'}, mid)
+    session.reconcile_background_tasks()
+    assert session.record['tasks']['coverage'] == 'unknown'
+    assert session.record['wake_pending'] is None
+
+
+def test_nc1_live_native_send_refuses_birth_proof_and_keeps_work_unknown(tmp_path):
+    """NC-1 (P2 rev 2.6 §6 H2.3): real Native.send (first input pending + current-gen receipt, no reference yet)
+    causes run_job to return type='error', never a birth_proof frame or nothing, leaving tasks.coverage unknown."""
+    from claude_headless.antigravity import Runtime
+    from claude_headless.store import Store
+
+    async def scenario():
+        store = Store(tmp_path / 'host')
+        try:
+            record = _birth_record(tmp_path)
+            store.agy_put('execution', record['host_uuid'], record)
+            fake_host = SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={})
+            runtime = Runtime(fake_host)
+            runtime.login_account_reader = lambda: {'identity': 'a' * 16, 'label': 'neon:fixture'}
+            session = Native(runtime, store.agy_get('execution', record['host_uuid']), None, None)
+            session.save()
+            runtime.sessions[session.sid] = session
+
+            async def noop_prompt(mid):
+                return None
+
+            session.prompt = noop_prompt
+            await session.send(1, '00000000-0000-4000-8000-000000000601', 'Real first input.', 'Real first input.')
+            messages = _run_birth_worker_job(store, session.record)
+            assert len(messages) == 1
+            header, _ = messages[0]
+            assert header['type'] == 'error'
+            assert not header.get('birth_proof')
+            assert store.agy_get('execution', session.sid)['tasks']['coverage'] == 'unknown'
+        finally:
+            store.db.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('race', ['native_send_without_observer_note', 'session_start_with_observer_note'])
+def test_nc3_paused_birth_proof_nothing_voided_by_send_and_by_session_start_observer_note(tmp_path, race):
+    """NC-3 (P2 rev 2.6 §6 H2.3, P1 §5.6): paused birth-proof type='nothing' is voided fail-closed in
+    _observer_message (a) independently via real Native.send (no observer_note) and (b) via real SessionStart
+    leaving an unfinished source and calling observer_note, preserving newer watch.facts/backoff/candidate."""
+    import json
+    from claude_headless.agy_delivery import sha
+    from claude_headless.antigravity import Runtime
+    from claude_headless.store import Store
+
+    async def scenario():
+        store = Store(tmp_path / 'host')
+        runtime = None
+        try:
+            binding = 'fixture-binding-nc3'
+            # Unproved earlier-gen running task causes birth-proof worker run to emit type='nothing' with
+            # birth_proof=True and records_version (no record fields change).
+            record = _birth_record(
+                tmp_path,
+                generation=2,
+                turned_generation=1,
+                context_binding_hash=sha(binding.encode()),
+                generation_history=[{
+                    'generation': 1,
+                    'owner_evidence': {'generation': 1, 'process_absent': False, 'lock_held': True},
+                }],
+                tasks={'coverage': 'unknown', 'items': [{
+                    'id': 'prior/task-nc3', 'generation': 1, 'state': 'running', 'end_reason': None,
+                }]},
+            )
+            store.agy_put('execution', record['host_uuid'], record)
+            fake_host = SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={})
+            runtime = Runtime(fake_host)
+            runtime.login_account_reader = lambda: {'identity': 'a' * 16, 'label': 'neon:fixture'}
+            runtime.OBSERVER_QUIET_S = 0
+            session = Native(runtime, store.agy_get('execution', record['host_uuid']), None, None)
+            session.save()
+            runtime.sessions[session.sid] = session
+            watch = runtime._watch(session)
+            watch.unobserved = True
+            watch.facts = {'pending': True, 'prefix_ok': True, 'reconciled': False,
+                           'reason': 'pre-race', 'continuity_lost': False, 'observation_pending': True}
+            runtime._observer_backoff(watch)
+            prior_facts = dict(watch.facts)
+            prior_failures = watch.failures
+
+            # Intercept worker's real type='nothing' message before _observer_message processes it.
+            captured_nothing = []
+            orig_message = runtime._observer_message
+
+            def intercept_message(link, header, payload):
+                if header.get('type') == 'nothing':
+                    captured_nothing.append((link, header, payload))
+                    return
+                orig_message(link, header, payload)
+
+            runtime._observer_message = intercept_message
+            await runtime._observer_spawn()
+            await runtime.observer_tick()
+            deadline = time.monotonic() + 10
+            while not captured_nothing and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            assert len(captured_nothing) == 1
+            link, nothing_header, nothing_payload = captured_nothing[0]
+            assert nothing_header['type'] == 'nothing'
+            assert nothing_header['birth_proof'] is True
+            assert nothing_header['records_version'] == store.agy_records_version(session.sid)
+
+            runtime._observer_message = orig_message
+            if race == 'native_send_without_observer_note':
+                async def noop_prompt(mid):
+                    return None
+                session.prompt = noop_prompt
+                await session.send(2, '00000000-0000-4000-8000-000000000701', 'Race input.', 'Race input.')
+                # Native.send does NOT call observer_note; observer.job is still active until _observer_message checks.
+                assert runtime.observer.job is not None
+                orig_message(link, nothing_header, nothing_payload)
+                assert runtime.observer.outcomes.get('void') == 1
+                assert not runtime.observer.outcomes.get('nothing')
+                assert watch.facts == prior_facts
+                assert watch.failures == prior_failures
+                assert runtime._observer_candidate(session, watch) is True
+            else:
+                # Real SessionStart hook on a malformed/unfinished transcript calls observer_note, voiding the
+                # superseded in-flight job and recording newer unfinished watch.facts + backoff.
+                native_root = tmp_path / 'native-nc3'
+                transcript = native_root / '.system_generated' / 'logs' / 'transcript_full.jsonl'
+                transcript.parent.mkdir(parents=True)
+                transcript.write_bytes(b'{malformed-unfinished-line\n')
+                payload = {
+                    'hookEventName': 'SessionStart',
+                    'conversationId': session.record['native_session_id'],
+                    'transcriptPath': str(transcript),
+                    'artifactDirectoryPath': str(native_root),
+                }
+                await runtime.hook(execution_id=session.record['execution_id'], generation=2,
+                                   binding=binding, raw=json.dumps(payload), instance_id='inst-nc3')
+                # observer_note already voided the superseded job.
+                assert runtime.observer.job is None
+                assert runtime.observer.counts.get('void') == 1
+                newer_facts = dict(watch.facts)
+                newer_failures = watch.failures
+                newer_retry = watch.retry_at
+                assert newer_facts['prefix_ok'] is False
+                assert newer_failures >= 1 and newer_retry is not None
+                assert runtime._observer_candidate(session, watch) is True
+                # Late delivery of the paused type='nothing' is ignored; newer facts & backoff survive intact.
+                orig_message(link, nothing_header, nothing_payload)
+                assert not runtime.observer.outcomes.get('nothing')
+                assert watch.facts == newer_facts
+                assert watch.failures == newer_failures
+                assert watch.retry_at == newer_retry
+                assert runtime._observer_candidate(session, watch) is True
+        finally:
+            if runtime is not None:
+                await runtime.stop()
+            store.db.close()
+    asyncio.run(scenario())
+
+
+def test_nc4_resumed_generation_with_continuity_lost_source_returns_error(tmp_path):
+    """NC-4 (P2 rev 2.6 §6 H2.3): resumed generation with continuity_lost source and no reference returns error."""
+    from claude_headless.store import Store
+
+    store = Store(tmp_path / 'host')
+    try:
+        record = _birth_record(
+            tmp_path,
+            generation=2,
+            turned_generation=1,
+            generation_history=[{'generation': 1, 'last_input_uuid': '00000000-0000-4000-8000-000000000801'}],
+            last_input_uuid='00000000-0000-4000-8000-000000000801',
+        )
+        store.agy_put('execution', record['host_uuid'], record)
+        store.agy_put('source', record['host_uuid'], {
+            'generation': 2, 'ok': False, 'prefix_ok': False, 'continuity_lost': True,
+            'pending': False, 'reconciled': True, 'reason': 'prior transcript continuity lost',
+        }, 2)
+        messages = _run_birth_worker_job(store, record)
+        assert len(messages) == 1
+        header, _ = messages[0]
+        assert header['type'] == 'error'
+        assert not header.get('birth_proof')
+        assert store.agy_get('execution', record['host_uuid'])['tasks']['coverage'] == 'unknown'
+    finally:
+        store.db.close()

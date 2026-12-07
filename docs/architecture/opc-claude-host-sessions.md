@@ -25,8 +25,8 @@ flowchart TD
     Project["NativeSession.frame / project<br/>generation-bound record, events and receipts"]
     Cards["Catalog cards<br/>derived busy / waiting / recency; indexed callers"]
     Idle["Native idle + known empty tasks + holds clear<br/>monotonic settled span"]
-    Check["collect_session after 3 h<br/>fresh initialize and subsequent empty task snapshot"]
-    End["Writer ends input<br/>end_session on channels, EOF on pipes"]
+    Check["Collector: card-change & deadline reaper<br/>class graces (15m job/base; 3h conductor/manager/standing/unknown)<br/>fresh initialize + empty task snapshot; typed collector decider"]
+    End["Writer ends input (end_session / EOF)<br/>→ close_task.run (30 s wait, SIGTERM, 10 s, SIGKILL, 10 s)"]
     Drain["NativeSession.exited<br/>PID exit → exited_draining → drains settled"]
     Retain["Owner gone; resident object released<br/>records, raw files and native transcript retained"]
     Reconnect["Host.reconnect / resume_snapshot<br/>same UUID and snapshots; next generation"]
@@ -95,45 +95,68 @@ fact when the process is visibly working again. Launch faults refuse Send throug
 ## Collection: process reclamation, not evidence retention
 
 `NativeSession.reset_settlement` and `update` maintain the monotonic settled
-clock only while native idle, known empty registered tasks and all automatic
-holds agree. Activity and admission revoke the span. `adoption.build` can
-restore a valid saved monotonic span for the same proved-live, same-boot
-generation; caught-up work or blockers still reset it. A new native incarnation
-does not inherit that age, and no age is reconstructed from a wall clock.
+clock only while native idle, known empty registered tasks, no standing holds,
+and all automatic holds agree. Activity, admission and holds revoke the span;
+releasing a hold restarts it. `adoption.build` can restore a valid saved
+monotonic span for the same proved-live, same-boot generation; caught-up work
+or blockers still reset it. A new native incarnation does not inherit that age,
+and no age is reconstructed from a wall clock.
 
-`Supervisor.run` drives `Host.lifecycle_tick`; collection is considered every
-180 s by default, with one independent check per live Claude process.
-The default threshold is 10,800 s. `collection.collection_refusal` validates
+`Host.lifecycle_tick` drives one shared `collector.Collector` over both Claude
+and Neon registries once a second (P2 [ap:DSXMTG] rev 2.5; H2.4): there is no
+180 s sweep and no single global threshold. The collector judges a session only
+on card change (`Collector.note`) or a scheduled deadline (class grace,
+stalled bound, own-item bound, hold expiry, or the 48 h final bound), capped at
+16 judgements per tick and 4 closes in flight across both runtimes. Class graces
+live in `session_card.GRACE`: 15 min for `job` and `base`, 3 h for `conductor`,
+`manager`, `standing` and `unknown` (`unknown` raises `class_unknown` once on
+its first settled judgement). At first start on a boot the collector persists
+`meta['lifecycle.collector_epoch']` and passes it as `not_before`, so restored
+spans never close before one grace after activation while warm restarts on the
+same boot keep the epoch.
+
+`rules.collection_refusal` returns typed `{code, text}` refusals and validates
 the process's launch envelope and observed capabilities, not a CLI version pin.
-Legacy or unqualified processes can remain alive indefinitely.
+Unreviewed-name envelope reasons (`unknown_profile_keys`, `unknown_env_names`)
+no longer refuse collection: names still unreviewed against the current lists
+and stripped parent-session env names raise host-wide once-only
+`envelope_unreviewed:<name>` items (`meta['lifecycle.envelope_unreviewed_raised']`).
+Idle-proof refusals raise `collection_refused:<code>` items. A never-tasked
+process whose only hold is `background_level_unknown` queues a seed-only
+readback immediately rather than waiting on a sweep.
 
-At the boundary, `collect_session` takes the Send gate, checks the exact
-process witness, issues a journaled native initialize and requires its
-correlated same-generation PID response to report idle, then a fresh valid
-empty `background_tasks_changed` snapshot. That second frame has no native
-request ID: the host binds it by generation, frame order and observed work
-revision (`collection.start_readback`, `observe_readback`,
+At the boundary, `collect_session` takes the Send gate, gates on
+`host.collector.check_automatic` (`session_card.may_close(mode='automatic')`),
+checks the exact process witness, issues a journaled native initialize and
+requires its correlated same-generation PID response to report idle, then a
+fresh valid empty `background_tasks_changed` snapshot. That second frame has no
+native request ID: the host binds it by generation, frame order and observed
+work revision (`collection.start_readback`, `observe_readback`,
 `NativeSession.project`). The readback certificate is usable for 30 s.
 The first empty-level observation can seed an unknown level but cannot close.
-Every work hold is checked again before authorization and at the writer.
+Every work hold and `may_close` are rechecked before authorization with no
+await before EOF, recording `decider('collector', 'grace:<class>:<seconds>',
+attested=True)` on `close.decider`, `input_close_authorized` and
+`collection_close_authorized`.
 
 `settlement.settlement_blockers` is shared by collection, operator close and
-guarded restart. Accepted inputs, active turns/tasks/wakes, ownership and
-durability doubt remain relevant. Automatic collection retains additional
-settings/protocol/control holds; deliberate operator close/restart reports
-some as advisories instead. Pending escalation review itself is not native
-work and does not prevent collection.
+guarded restart. Operator `close_input` accepts typed `decider`, `force`, and
+`binding` (verified against live Claude/Neon sessions to attest `manager` or
+`session`; forced closes refuse `unknown`/`collector`/`keeper` and skip
+blockers, or terminate an `owner='unknown'` live frontend by witness while
+refusing an absent frontend). `hold` and `release` admit/release `tenure`,
+`base` and `stays` holds under `command_lock`, survive resume, refuse
+`forgotten`, and bind only the collector. Unsettled refusals past their
+`stalled_bound` with no native frame (`NativeSession.boundary_mono`, never
+control traffic) raise `stalled:<code>`; an unheld non-Manager open item with
+no native boundary for 48 h (`FINAL_S`) closes through `may_close(mode='final')`.
 
-The writer uses native `end_session` on channels or stdin EOF on pipes.
-P2 H2.3 ([ap:DSXMTG] rev 2.4; implementation [ap:0LDEJ5], branch only until H2
-activation; source checkpoints `86189821` and `b87e7042`) hands that actual end of
-input to the same `close_task.run` used by Neon.
-The task waits 30 s from the writer's journaled `stdin_closed`, then confirms the
-process witness and sends SIGTERM, waits 10 s, sends SIGKILL after another witness
-check, and waits 10 s. A survivor raises one `close_stuck` and is only waited for:
-no further signal or retry. Ordinary EOF exit records `natural_exit` with no signal.
-`input_close_queued` proves only admission; `process_exit` and
-`process_drains_settled` prove subsequent exit.
+The writer uses native `end_session` on channels or stdin EOF on pipes and
+hands that actual end of input to the same `close_task.run` used by Neon:
+30 s from `stdin_closed`, then witness-checked SIGTERM, 10 s, witness-checked
+SIGKILL, 10 s, or one `close_stuck` item. Ordinary EOF exit records
+`natural_exit` with no signal. `input_close_queued` proves only admission;
+`process_exit` and `process_drains_settled` prove subsequent exit.
 There is no native atomic idle-and-close lease. The qualified envelope
 excludes cron and invisible detached work; arbitrary external descendants
 are not certified by an empty native task registry.

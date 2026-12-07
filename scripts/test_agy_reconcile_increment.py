@@ -327,7 +327,7 @@ def _frozen_reconcile_receipts(store, record):
 
 
 def _frozen_reconcile_background_tasks(store, record):
-    from claude_headless.antigravity import _TERMINAL_TASK_STATES, _never_turned_record
+    from claude_headless.antigravity import _TERMINAL_TASK_STATES, never_turned_record
     sid, generation = record['host_uuid'], record.get('generation')
     sources = {entry['generation']: entry for entry in store.agy_records('source', sid)
                if type(entry.get('generation')) is int}
@@ -447,7 +447,16 @@ def _frozen_reconcile_background_tasks(store, record):
         old_ids = {i.get('id') for i in old_items if isinstance(i, dict)}
         if any(tid not in old_ids for tid in running_transcript):
             coverage = 'unknown'
-    never_turned = _never_turned_record(record) and not current_progress
+    has_current_receipt = any(
+        receipt.get('generation') == generation
+        for receipt in store.agy_records('receipt', sid)
+    )
+    never_turned = (
+        never_turned_record(record)
+        and record.get('own_turn') == 'idle'
+        and not current_progress
+        and not has_current_receipt
+    )
     running_any = any(item.get('state', 'running') == 'running' for item in merged.values())
     if earlier_unknown:
         coverage = 'unknown'
@@ -870,15 +879,37 @@ def test_incremental_reconcile_delivery_pending_inline_batch_and_checkpoint(tmp_
         assert states['call-inline-b'] == 'delivered'
         assert states['call-injected'] == 'delivered'
 
-        # CHECKPOINT compacts all delivered inline and batch results!
+        # CHECKPOINT after proved consumption preserves delivered state and updates residency to summary only!
         rows.append({'step_index': len(rows), 'status': 'DONE', 'type': 'CHECKPOINT', 'source': 'SYSTEM', 'content': 'cp'})
         rows.append(model_row(len(rows), input_tokens=90, cache_read_tokens=10, output_tokens=5))
         trio.write_rows(rows)
         trio.step_and_assert()
-        states_after = {r['tool_call_id']: r['state'] for r in live_store.agy_records('result', trio.sid)}
-        assert states_after['call-inline-a'] == 'compacted'
-        assert states_after['call-inline-b'] == 'compacted'
-        assert states_after['call-injected'] == 'compacted'
+        results_after = {r['tool_call_id']: r for r in live_store.agy_records('result', trio.sid)}
+        for call_id in ('call-inline-a', 'call-inline-b', 'call-injected'):
+            assert results_after[call_id]['state'] == 'delivered'
+            assert results_after[call_id]['residency'] == 'summary only'
+
+        # Pre-consumption CHECKPOINT (between inline boundary and consuming invocation) still marks compacted!
+        inline_c_step = len(rows)
+        rows.append({'step_index': inline_c_step, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
+                     'content': 'inline-C pre-checkpoint'})
+        trio.write_rows(rows)
+        trio.apply_all(lambda name, root, store, rt, sess: sess.delivery.retain({
+            **trio.payload, 'hookEventName': 'PostToolUse', 'stepIdx': inline_c_step,
+            'toolCall': {'id': 'call-inline-c', 'name': 'mcp_workflowy_node', 'args': {}},
+            'result': 'inline-C pre-checkpoint', 'error': '',
+        }, 5))
+        trio.step_and_assert()  # inline-C enters awaiting_set
+        rows.append({'step_index': len(rows), 'status': 'DONE', 'type': 'CHECKPOINT', 'source': 'SYSTEM', 'content': 'cp2'})
+        trio.write_rows(rows)
+        trio.step_and_assert()  # checkpoint lands in separate increment before invocation
+        rows.append(model_row(len(rows), input_tokens=95, cache_read_tokens=10, output_tokens=5))
+        trio.write_rows(rows)
+        trio.step_and_assert()  # consuming invocation arrives after intervening checkpoint -> compacted
+        results_c = {r['tool_call_id']: r for r in live_store.agy_records('result', trio.sid)}
+        assert results_c['call-inline-c']['state'] == 'compacted'
+        assert results_c['call-inline-c']['residency'] == 'summary only'
+        assert 'delivered_at_invocation' not in results_c['call-inline-c']
     finally:
         trio.close()
 

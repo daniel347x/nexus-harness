@@ -6,7 +6,7 @@ complete SYSTEM_SDK USER_INPUT, exactly once, in order and byte-exact, and did a
 invocation then follow with no checkpoint in between? A retained pointer, a returned plan, hook stdout,
 a cropped transcript, an assistant echo or a sampled answer never become a delivered claim here.
 
-Pure: hashlib and the sibling codec only. P1 owns source continuity, record-key lookup, transcript
+Pure: hashlib, json and the sibling codec only. P1 owns source continuity, record-key lookup, transcript
 references, durable state and recovery; this module reads no file, waits, inserts nothing and decides
 no recovery. It raises ``ValueError`` for malformed caller data (a bad origin or manifest, a
 non-integer, repeated or reordered step index, two rows with one cursor, a wrong type) and otherwise
@@ -59,8 +59,10 @@ continuity concern. A step gap is not checked here (P1 owns source continuity); 
 reordered step is refused. Other origins' frames are simply not this origin's.
 """
 import hashlib
+import json
 
-from .agy_result_codec import _end_marker, _is_int, render_chunks
+from .agy_result_codec import (BEGIN, SOURCE_AUTHORITY, _end_marker, _error_line, _header,
+                               _is_digest, _is_int, _validated_origin, render_chunks)
 
 USER_REQUEST_OPEN = "<USER_REQUEST>\n"
 USER_REQUEST_CLOSE = "\n</USER_REQUEST>"
@@ -108,19 +110,13 @@ REASONS = {
 }
 
 
-def _payloads(text, by_frame):
-    """Yield (index, payload) for the frame this content item carries at a payload boundary, if any."""
-    found = by_frame.get(text)
-    if found is not None:
-        yield found, text
-        return
+def _payload_candidates(text):
+    """Yield the whole item, then exactly the existing native wrapper payload candidates in order."""
+    yield text
     if not text.startswith(USER_REQUEST_OPEN):
         return
     if text.endswith(USER_REQUEST_CLOSE):
-        payload = text[len(USER_REQUEST_OPEN):-len(USER_REQUEST_CLOSE)]
-        found = by_frame.get(payload)
-        if found is not None:
-            yield found, payload
+        yield text[len(USER_REQUEST_OPEN):-len(USER_REQUEST_CLOSE)]
         return
     if not text.endswith(ADDITIONAL_METADATA_CLOSE):
         return
@@ -130,12 +126,72 @@ def _payloads(text, by_frame):
     while cut != -1:
         tail = text[cut + len(_BOUNDARY):-len(ADDITIONAL_METADATA_CLOSE)]
         if not any(tag in tail for tag in _TAGS):
-            payload = text[len(USER_REQUEST_OPEN):cut]
-            found = by_frame.get(payload)
-            if found is not None:
-                yield found, payload
-                return
+            yield text[len(USER_REQUEST_OPEN):cut]
         cut = text.find(_BOUNDARY, cut + 1)
+
+
+def _payloads(text, by_frame):
+    """Yield (index, payload) for the frame this content item carries at a payload boundary, if any."""
+    for payload in _payload_candidates(text):
+        found = by_frame.get(payload)
+        if found is not None:
+            yield found, payload
+            return
+
+
+# @beacon[
+#   id=opc-manager@result_frame,
+#   slice_labels=opc-manager,opc-conversation,
+#   kind=ast,
+#   comment=Identify exactly one whole codec-rendered BEGIN TOOL RESULT DATA frame of a given native session at the payload boundary. Parse all eleven header lines, re-render through the codec's _header and _end_marker, and check the body's byte length and digest. Anything else is not a frame; the App collapses only identified rows' text.,
+# ]
+def result_frame(text, native_session_id):
+    """Classify one whole codec frame at the existing payload boundary, without reading delivery state.
+
+    Parsing never supplies a weaker grammar: the validated origin and range must re-render every
+    header line and the final marker exactly. The intervening body is data, including embedded
+    markers or wrapper tags. A failed candidate leaves the App's original metadata text visible.
+    """
+    if not isinstance(text, str):
+        return None
+    for payload in _payload_candidates(text):
+        try:
+            lines = payload.split("\n", 11)
+            if len(lines) != 12 or lines[0] != BEGIN or lines[10] != SOURCE_AUTHORITY:
+                continue
+            header = "\n".join(lines[:11])
+            body, marker = lines[11].rsplit("\n", 1)
+
+            def field(index, prefix):
+                if not lines[index].startswith(prefix):
+                    raise ValueError("not a codec header field")
+                return lines[index][len(prefix):]
+
+            index, count = map(int, field(6, "chunk: ").split(" of "))
+            start, end = map(int, field(7, "UTF-8 byte range: [")[:-1].split(", "))
+            source_bytes, source_sha = field(8, "source bytes: ").split("; source SHA-256: ")
+            origin = _validated_origin({
+                "native_session_id": field(1, "native_session_id: "),
+                "tool_call_id": field(2, "tool_call_id: "),
+                "result_id": field(3, "result_id: "),
+                "tool_name": field(4, "tool_name: "),
+                "original_error": json.loads(field(5, "original_error: ")),
+                "source_bytes": int(source_bytes), "source_sha256": source_sha, "context_epoch": 0,
+            })
+            chunk_sha = field(9, "chunk SHA-256: ")
+            if (origin["native_session_id"] != native_session_id or not 0 <= index < count
+                    or not 0 <= start < end <= origin["source_bytes"] or not _is_digest(chunk_sha)):
+                continue
+            chunk = {"index": index, "start": start, "end": end, "sha256": chunk_sha}
+            if (header != _header(origin, _error_line(origin["original_error"]), chunk, count)
+                    or marker != _end_marker(origin["result_id"], index)):
+                continue
+            raw = body.encode("utf-8")
+            if len(raw) == end - start and hashlib.sha256(raw).hexdigest() == chunk_sha:
+                return {"result_id": origin["result_id"], "index": index}
+        except (ValueError, KeyError, TypeError, UnicodeError):
+            continue
+    return None
 
 
 def _row_payloads(row, by_frame):

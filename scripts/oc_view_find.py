@@ -559,6 +559,12 @@ def index_text(entries, *, notes=(), since=None, now=None) -> tuple[str, int]:
 
 # ----------------------------------------------------------------------------- the finder: prompt, agent, launch
 
+# @beacon[
+#   id=oc-view-find@find_prompt,
+#   slice_labels=opc-boom,opc-addressing,
+#   kind=ast,
+#   comment=Builds the boom program-finder brief (`oc.sh view --find`); currently embeds snapshot-pinned `Path(__file__).resolve().with_name('oc.sh')` (as does wait_on_line in the same module).,
+# ]
 def find_prompt(question, *, index_path, answer_path, programs, recent, no_chinese=False, results=0) -> str:
     """The finder's fixed brief: the same words every time but for the paths, the counts and Dan's question. With
     fork results in the index, the finder may answer with a result page's [ap:CORE] as it answers with a program's."""

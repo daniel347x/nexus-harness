@@ -956,6 +956,54 @@ def test_followup_helper_never_steps_onto_openrouter_without_named_cash(start, m
     assert start["created"][0]["agent"] == "quick-ds41-flash"
 
 
+def test_background_parent_helper_skips_neon_on_helpers_ladder_while_ordinary_parent_keeps_neon(
+        start, monkeypatch, capsys):
+    """Desk-399 follow-up: a helpers ladder naming neon-xhigh ahead of an open non-Neon rung skips Neon for a
+    background parent's helper (and for background helper rows) via background_seat_policy, while ordinary parents'
+    helpers keep Neon as today."""
+    helpers_with_neon = {
+        "helpers": {
+            "preferred": ["ds41go-flash"],
+            "acceptable": ["neon-xhigh", "haiku55-max"],
+        }
+    }
+    agy_started = []
+    monkeypatch.setattr(posture, "read_ladders", lambda: (helpers_with_neon, "[ap:UM3CSW]"))
+    monkeypatch.setattr(oc_seat, "start_quick_agy", lambda **kw: agy_started.append(kw) or "agy-started")
+    start["bands"].update(go="wall", claude="cold", neon=None)
+
+    # 1. Background parent in _BACKGROUND_PARENTS: skips neon-xhigh -> starts quick-haiku55-max.
+    monkeypatch.setitem(oc_seat._BACKGROUND_PARENTS, "ses_bg_lead", "ANALYST.wallclock")
+    start["closure"] = posture.Closure({"go": ST})
+    assert oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]",
+                               parent_seat="ses_bg_lead") == "cc-00000000-0000-0000-0000-000000000001"
+    assert start["claude"][0]["agent"] == "quick-haiku55-max"
+    assert agy_started == []
+    assert "neon-xhigh (Neon forbidden for standing or background work)" in capsys.readouterr().out
+
+    # 2. Background parent with every non-Neon rung closed (only neon-xhigh remains): refuses cleanly as no open rung.
+    start["claude"].clear()
+    start["closure"] = posture.Closure({"go": ST, "claude": ST})
+    with pytest.raises(SystemExit, match=r"no rung of the helpers ladder \[ap:UM3CSW\] is on an open family"):
+        oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_bg_lead")
+    assert start["claude"] == [] and agy_started == []
+
+    # 3. Background helper row without --parent-seat uses the same background_seat_policy rule and skips Neon.
+    start["closure"] = posture.Closure({"go": ST})
+    assert oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", program=PROG,
+                               helper=True, row="HELPER.Analysts") == "cc-00000000-0000-0000-0000-000000000001"
+    assert start["claude"][0]["agent"] == "quick-haiku55-max"
+    assert agy_started == []
+
+    # 4. Ordinary (non-background) parent on the exact same helpers ladder still lands on quick-neon-xhigh.
+    start["claude"].clear()
+    start["closure"] = posture.Closure({"go": ST})
+    assert oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]",
+                               parent_seat="ses_ordinary_lead") == "agy-started"
+    assert agy_started[0]["agent"] == "quick-neon-xhigh"
+    assert start["claude"] == []
+
+
 @pytest.mark.parametrize("agent", ["quick-glm53-openrouter-prime", "quick-ds41-flash"])
 def test_followup_explicit_openrouter_agent_starts_as_asked(start, role_worker, agent):
     start["closure"] = posture.Closure({"claude": ST})

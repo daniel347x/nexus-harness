@@ -33,7 +33,7 @@ pytestmark = [pytest.mark.slow, pytest.mark.skipif(
     reason='starts real Neon seats on a scratch host; opt in with OC_NEON_CLOSE_RACE_TEST=1')]
 
 PROTECTED = os.environ.get('OC_NEON_CLOSE_RACE_PROTECTION', 'on') != 'off'
-FORCE = 'Close-race test: this scratch host owns this exact execution; protection removed or cleanup.'
+FORCE_DECIDER = {'kind': 'dan', 'ref': 'test_neon_close_race', 'attested': False}
 SYSTEM = ('You are a lifecycle test fixture on a scratch host, not a repository worker. Follow each user message '
           'exactly, use only the tools it names, do nothing else, and never read or write Workflowy.')
 
@@ -72,7 +72,7 @@ class Rig:
         try:
             if self.eid and (self.record() or {}).get('owner') == 'owned':
                 self.note('cleanup close', reply=self.ask('close', execution_id=self.eid, only_if_idle=False,
-                                                          force=True, authority=FORCE, timeout=30.0))
+                                                          force=True, decider=FORCE_DECIDER, timeout=30.0))
         finally:
             try:
                 kit.stop_host(self.sock, timeout=60, pid=self.host_pid)
@@ -184,7 +184,7 @@ class Rig:
 
     def close(self, *, protected, timeout=30.0):
         params = ({'only_if_idle': True} if protected
-                  else {'only_if_idle': False, 'force': True, 'authority': FORCE})
+                  else {'only_if_idle': False, 'force': True, 'decider': FORCE_DECIDER})
         started = time.time()
         ok, answer = self.ask('close', execution_id=self.eid, timeout=timeout, **params)
         return {'protected': protected, 'asked_at': started, 'answered_at': time.time(), 'ok': ok, 'answer': answer}

@@ -164,54 +164,128 @@ def is_waiting(record):
                 or record.get("native_wake_pending"))
 
 
+ENVELOPE_PROOF_REASONS = frozenset({
+    'state_events_missing', 'cron_gate_open', 'default_tools', 'monitor_offered',
+    'hooks_present', 'setting_sources_not_empty', 'prompt_suggestions_requested',
+    'progress_summaries_requested', 'auto_compaction_not_off', 'idle_compaction_not_off',
+    'auto_memory_not_off', 'fast_mode_not_off',
+})
+"""Stored launch-envelope reason prefixes that the idle proof requires; these keep refusing collection."""
+
+ENVELOPE_UNREVIEWED_REASONS = frozenset({'unknown_profile_keys', 'unknown_env_names'})
+"""Stored launch-envelope reason prefixes that only mark an unfamiliar name; these stop refusing collection."""
+
+
+def unreviewed_envelope_names(record):
+    """Unreviewed settings keys and env names in this launch's stored envelope, re-judged against today's lists.
+
+    A name listed in ``launch.ENVELOPE_REVIEWED_PROFILE_KEYS``, ``launch.ENVELOPE_REVIEWED_PROFILE_ENV`` or
+    ``launch._PARENT_SESSION_ENV_NAMES`` is reviewed without a relaunch and omitted here (P2 §4.10).
+    """
+    launch = record.get('launch') if isinstance(record, dict) else None
+    envelope = launch.get('collector_envelope') if isinstance(launch, dict) else None
+    if not isinstance(envelope, dict):
+        return []
+    from ..launch import (
+        ENVELOPE_REVIEWED_PROFILE_ENV,
+        ENVELOPE_REVIEWED_PROFILE_KEYS,
+        _PARENT_SESSION_ENV_NAMES,
+    )
+    reviewed_keys = ENVELOPE_REVIEWED_PROFILE_KEYS
+    reviewed_env = ENVELOPE_REVIEWED_PROFILE_ENV | frozenset(_PARENT_SESSION_ENV_NAMES)
+    profile_names, env_names = set(), set()
+    for reason in envelope.get('reasons') or ():
+        if not isinstance(reason, str) or ':' not in reason:
+            continue
+        prefix, rest = reason.split(':', 1)
+        prefix = prefix.strip()
+        names = [part.strip() for part in rest.split(',') if part.strip()]
+        if prefix == 'unknown_profile_keys':
+            profile_names.update(names)
+        elif prefix == 'unknown_env_names':
+            env_names.update(names)
+    facts = envelope.get('facts') if isinstance(envelope.get('facts'), dict) else {}
+    for key in facts.get('unknown_profile_keys') or ():
+        if isinstance(key, str) and key.strip():
+            profile_names.add(key.strip())
+    for name in facts.get('unknown_env_names') or ():
+        if isinstance(name, str) and name.strip():
+            env_names.add(name.strip())
+    return sorted((profile_names - reviewed_keys) | (env_names - reviewed_env))
+
+
 # @beacon[
 #   id=opc@rules.collection_refusal,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Version-independent collector admission: the plain reason one live process may not be collected (a missing or malformed native capability signal in its record), or None; generation is the live session's own (collection.collection_refusal(session) passes it).,
+#   comment=Version-independent collector admission returning typed {code, text} or None; the unreviewed-name envelope reasons (unknown_profile_keys, unknown_env_names) stop refusing and are re-judged against today's reviewed and parent-stripped lists (including stripped starter env names), while every idle-proof check keeps refusing with its typed code.,
 # ]
 def collection_refusal(record, generation=None):
-    """Why this process may not be collected, or None: its own native capability evidence.
+    """Why this process may not be collected as ``{code, text}``, or None: its own native capability evidence.
 
     Never a version check. Every signal is read from this generation's own native output, so a
     Claude Code release that drops or renames one refuses exactly the processes that lack it.
+    Unreviewed-name envelope reasons (``unknown_profile_keys``, ``unknown_env_names``) do not
+    refuse collection (P2 §4.10, N7); :func:`unreviewed_envelope_names` reports names still
+    unreviewed against today's reviewed and parent-stripped lists (including stripped starter env
+    names) for the host-wide ``envelope_unreviewed`` item.
     ``generation`` is the live session's generation (the record's own when not given).
     """
     generation = record.get('generation') if generation is None else generation
-    launch = record.get('launch') or {}
+    launch = record.get('launch')
     if not isinstance(launch, dict):
-        return 'launch record malformed'
-    envelope = launch.get('collector_envelope') or {}
-    if not isinstance(envelope, dict) or envelope.get('eligible') is not True:
-        return 'launch envelope not collectable: ' + '; '.join(
-            (envelope.get('reasons') if isinstance(envelope, dict) else None) or ['no qualified envelope'])
+        return {'code': 'launch_malformed', 'text': 'launch record malformed'}
+    envelope = launch.get('collector_envelope')
+    if not isinstance(envelope, dict):
+        return {'code': 'launch_malformed', 'text': 'launch envelope not collectable: no qualified envelope'}
+    if envelope.get('eligible') is not True:
+        reasons = envelope.get('reasons')
+        if not isinstance(reasons, list) or not reasons:
+            return {'code': 'launch_malformed', 'text': 'launch envelope not collectable: no qualified envelope'}
+        refusing, codes = [], []
+        for entry in reasons:
+            if not isinstance(entry, str) or not entry.strip():
+                refusing.append(str(entry))
+                codes.append('launch_malformed')
+                continue
+            prefix = entry.split(':', 1)[0].strip()
+            if prefix in ENVELOPE_UNREVIEWED_REASONS:
+                continue
+            refusing.append(entry)
+            codes.append(prefix if prefix in ENVELOPE_PROOF_REASONS else 'launch_malformed')
+        if refusing:
+            return {'code': codes[0], 'text': 'launch envelope not collectable: ' + '; '.join(refusing)}
     settings = record.get('native_effective_settings')
     if not isinstance(settings, dict) or record.get('native_effective_settings_generation') != generation:
-        return 'no native effective-settings readback for this generation'
+        return {'code': 'no_settings_readback', 'text': 'no native effective-settings readback for this generation'}
     for key in ('autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled', 'fastMode'):
         if settings.get(key) is not False:
-            return f'native effective setting {key} is not reported false'
+            return {'code': f'setting_not_false:{key}',
+                    'text': f'native effective setting {key} is not reported false'}
     if settings.get('hooks'):
-        return 'native effective settings carry hooks'
+        return {'code': 'settings_hooks', 'text': 'native effective settings carry hooks'}
     for key, value in settings.items():
         feature = ''.join(character.lower() for character in key if character.isalnum())
         if any(part in feature for part in ('suggestion', 'progresssummar', 'sidequestion', 'observer', 'monitor', 'cron')):
             if value not in (None, False, 0, '', '0', 'false'):
-                return f'native effective setting {key} enables an auxiliary feature'
+                return {'code': f'auxiliary_feature:{key}',
+                        'text': f'native effective setting {key} enables an auxiliary feature'}
     env = settings.get('env')
     if not isinstance(env, dict):
-        return 'native effective settings report no env block'
+        return {'code': 'no_env_block', 'text': 'native effective settings report no env block'}
     if env.get('DISABLE_CRON') != '1':
-        return 'native effective env does not report DISABLE_CRON=1'
+        return {'code': 'cron_gate_open', 'text': 'native effective env does not report DISABLE_CRON=1'}
     if not any(env.get(name) == '1' for name in
                ('CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS', 'CLAUDE_CODE_SDK_READS_SESSION_STATE')):
-        return 'native effective env does not report session-state events on'
+        return {'code': 'state_events_off', 'text': 'native effective env does not report session-state events on'}
     turned = any(record.get(key) is not None for key in
                  ('primary_turn_cursor', 'last_result_cursor', 'last_assistant_cursor'))
     if turned and record.get('native_state_push_cursor') is None:
-        return 'ran a turn but never pushed session_state_changed (session-state events missing)'
+        return {'code': 'state_push_missing',
+                'text': 'ran a turn but never pushed session_state_changed (session-state events missing)'}
     if record.get('unknown_system_subtypes'):
-        return 'unrecognised native system subtype(s): ' + ', '.join(record['unknown_system_subtypes'])
+        return {'code': 'unknown_subtype',
+                'text': 'unrecognised native system subtype(s): ' + ', '.join(record['unknown_system_subtypes'])}
     return None
 
 

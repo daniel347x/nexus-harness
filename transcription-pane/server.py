@@ -2256,9 +2256,12 @@ class ToolMailbox:
                         if witness["identity"] != selected["identity"]:
                             raise ReaderError(409, "stale", "selected native call identity changed")
                         current()
+                        provenance = (native.get("provenance")
+                                      if selected.get("source") == "host" and native.get("provenance") in ("host-durable-feed", "host-agy-stored")
+                                      else "host-durable-feed" if selected.get("source") == "host" else "recorded-jsonl")
                         return envelope(epoch=epoch, revision=revision, selection=selected,
                                         identity=selected["identity"], snapshot=native, status=native["status"],
-                                        provenance="host-durable-feed" if selected.get("source") == "host" else "recorded-jsonl", fetchedAt=int(time.time() * 1000))
+                                        provenance=provenance, fetchedAt=int(time.time() * 1000))
                 if selected.get("sourceError"):
                     raise ToolError(409, "CodeNomad source association failed: " + selected["sourceError"])
                 witness = selected.get("association")

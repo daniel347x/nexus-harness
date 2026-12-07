@@ -83,7 +83,9 @@ class Waits:
         if superseded and superseded():
             return oc_backend.EXIT_HANDED_OVER
         if result_text is not None:
-            result_text.append(self.final or "[ap:RECEIPT] A completed forklift report.\nROUTE: PROCEED")
+            result_text.append(self.final or
+                               "[ap:RECEIPT]\nROUTE: PROCEED\nWorker: cc-worker · fork of the Manager\n"
+                               "Programs:\n- none · The fork completed its own job.")
         return self.codes[sid]
 
 
@@ -159,8 +161,10 @@ def steered(monkeypatch, route, result):
         return result
 
     def wait(sid, maximum, superseded=None, tail=None, result_text=None):
-        result_text.append(f"[ap:RECEIPT] Forklift report.\nROUTE: STEERED → [ap:PROG1] {route}\n"
-                           "Conductor -212 still owns its disposition and any declined launch.\n")
+        result_text.append(f"[ap:RECEIPT]\nROUTE: STEERED → [ap:PROG1] {route}\n"
+                           "Conductor -212 still owns its disposition and any declined launch.\n"
+                           "Worker: cc-worker · fork of the Manager\nPrograms:\n"
+                           "- engaged [ap:PROG1] · The named program · Sent the request.\n")
         return 0
 
     monkeypatch.setattr(oc_inbox_agent, "pending_relay", pending_relay)
@@ -205,14 +209,33 @@ def test_a_fork_that_did_the_job_itself_rings_now_and_cleanly(world, monkeypatch
     outcome, whichever doorbell the call carries."""
     for doorbell in (None, "launch", "program"):
         code, waits = run(world, monkeypatch, {FORK: 0}, doorbell=doorbell)
-        assert code == 0 and code.headline == "🍴 fork done: [ap:RECEIPT] A completed forklift report."
+        assert code == 0 and code.headline == "🍴 fork done: [ap:RECEIPT]"
         assert [w[0] for w in waits.calls] == [FORK]
         out = capsys.readouterr().out
         assert "needs attention" not in out and "read [ap:" not in out
         assert world["registry"].log[-2:] == [("arm", FORK), ("disarm", FORK)]
-    final = "[ap:RECEIPT] Report.\nROUTE: PROCEED\nWorker: cc-x · forklift of Manager-Session-219 (cc-m)\n"
+    final = ("[ap:RECEIPT]\nROUTE: PROCEED\nWorker: cc-x · forklift of Manager-Session-219 (cc-m)\n"
+             "Programs:\n- none · The fork did the work itself.\n")
     code, _ = run(world, monkeypatch, {FORK: 0}, final=final)
     assert code == 0 and code.headline.startswith("🚜 forklift done: ")   # the hint keeps its word
+
+
+@pytest.mark.parametrize("fork", [FORK, "ses_fork"])
+@pytest.mark.parametrize("body", [
+    "\nThe quick program is running.\n\nROUTE: PROCEED+NOTE\nComparison.\nWorker: test worker\n",
+    "\nThe independent audit is running. Its answer will arrive when the program stops.\n",
+])
+def test_healthy_restated_final_reports_need_no_adjacent_or_mandatory_metadata(
+        world, monkeypatch, fork, body):
+    """Observed healthy Claude layouts, using invented report content on both native wait routes."""
+    report = "\n\n[ap:RECEIPT]\n" + body + "\nPrograms:\n- none · The fork answered directly."
+
+    def wait(sid, maximum, superseded=None, tail=None, result_text=None):
+        result_text.append(report)
+        return 0
+    monkeypatch.setattr(oc_seat, "wait_any", wait)
+    monkeypatch.setattr(oc_seat, "launched_conductors", lambda *_: ([], None))
+    assert oc_seat.fork_wait(fork, doorbell="auto", max_s=1, caller=None) == 0
 
 
 @pytest.mark.parametrize("route,words", [("STEERED → [ap:OTHER] (absorbed)", "steered"),
@@ -221,7 +244,9 @@ def test_a_fork_that_did_the_job_itself_rings_now_and_cleanly(world, monkeypatch
 @pytest.mark.parametrize("fork", [FORK, "ses_fork"])
 def test_reported_no_launch_routes_are_clean_and_outcome_first(world, monkeypatch, capsys, route, words, fork):
     def wait(sid, maximum, superseded=None, tail=None, result_text=None):
-        result_text.append(f"[ap:RECEIPT] Forklift report.\nROUTE: {route}\nThe receiving Conductor owns it.")
+        result_text.append(f"[ap:RECEIPT]\nROUTE: {route}\nThe receiving Conductor owns it.\n"
+                           "Worker: cc-worker · fork of the Manager\nPrograms:\n"
+                           "- engaged [ap:OTHER] · The receiving program · It owns the request.")
         print("Native wait details.")
         return 0
     monkeypatch.setattr(oc_seat, "wait_any", wait)
@@ -236,11 +261,14 @@ def test_reported_no_launch_routes_are_clean_and_outcome_first(world, monkeypatc
     assert not world["registry"].armed
 
 
-@pytest.mark.parametrize("text,code,expected", [("", 0, 4), ("  \n", 0, 4), ("Created by forklift.", 0, 0),
-                                               ("ROUTE: STEERED → [ap:OTHER]", 0, 0),
-                                               ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 4, 4),
-                                               ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 5, 5)])
-def test_no_final_result_or_a_failed_wait_needs_attention_and_any_final_result_is_clean(
+@pytest.mark.parametrize("text,code,expected", [("", 0, 4), ("  \n", 0, 4), ("Created by forklift.", 0, 4),
+                                                ("ROUTE: STEERED → [ap:OTHER]", 0, 4),
+                                                ("**Reading plan (Round 1):**", 0, 4),
+                                                ("[ap:RECEIPT]\nReading plan: read the packet, then report.", 0, 4),
+                                                ("[ap:RECEIPT]\nPrograms:\n", 0, 4),
+                                                ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 4, 4),
+                                                ("[ap:RECEIPT]\nROUTE: STEERED → [ap:OTHER]", 5, 5)])
+def test_only_a_seat_report_final_message_can_ring_success(
         world, monkeypatch, text, code, expected):
     def wait(*args, result_text=None, **kwargs):
         result_text.append(text)
@@ -297,7 +325,7 @@ def test_two_programs_ring_once_now_with_every_launch_line_and_one_claude_plus_o
         world, monkeypatch, capsys, doorbell):
     (a, sa), (b, sb) = conductor(10), conductor(11, quick=False)
     add(world, (a, sa), (b, sb))
-    final = "[ap:RECEIPT] Report.\nROUTE: PROCEED\nRING: AT END · routine\n"
+    final = ring_report("RING: AT END · routine\n")
     code, waits = run(world, monkeypatch, {FORK: 0}, doorbell=doorbell, final=final)
     assert code == 0 and [w[0] for w in waits.calls] == [FORK]             # no AT END wait follows several
     assert code.headline == (f"🚜 forklift launched 2 programs: [ap:ROOT10] · {a['execution_id']}; "
@@ -562,7 +590,7 @@ def test_phase_two_gets_only_the_budget_remaining_after_phase_one_and_lookup(wor
         calls.append((sid, max_s, tail))
         t[0] += 13
         if result_text is not None:
-            result_text.append("[ap:RECEIPT] A completed forklift report.\nROUTE: PROCEED")
+            result_text.append(ring_report(""))
         return 0
 
     def lookup(fork):
@@ -578,7 +606,8 @@ def test_phase_two_gets_only_the_budget_remaining_after_phase_one_and_lookup(wor
 
 def ring_report(line):
     """A forklift's final message (its receipt's report), its RING line last."""
-    return ("[ap:RECEIPT] A completed forklift report.\nROUTE: PROCEED\nWorker: cc-… · forklift of Manager-Session-219\n"
+    return ("[ap:RECEIPT]\nROUTE: PROCEED\nWorker: cc-worker · forklift of Manager-Session-219\n"
+            "Programs:\n- created [ap:ROOT] · The quick program · Its Conductor started.\n"
             + line)
 
 
@@ -679,8 +708,9 @@ def receipt(verdict):
 
 
 @pytest.mark.parametrize("doorbell", ["program", None])
+@pytest.mark.parametrize("restated", [False, True])
 def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_receipt(
-        world, monkeypatch, capsys, tmp_path, doorbell):
+        world, monkeypatch, capsys, tmp_path, doorbell, restated):
     row, st = conductor(21)
     add(world, (row, st))
     cid = row["execution_id"]
@@ -703,7 +733,8 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
 
         human_file, report_file = tmp_path / "human.md", tmp_path / "report.md"
         human_file.write_text("The quick program started.", encoding="utf-8")
-        report_file.write_text("ROUTE: PROCEED\nNo overlap.\nPrograms:\n- created [ap:ROOT21] · a routine quick "
+        report_file.write_text("ROUTE: PROCEED\nNo overlap.\nWorker: cc-worker · forklift of the Manager\n"
+                               "Programs:\n- created [ap:ROOT21] · a routine quick "
                                "program · quick program; its worker; it needed an owner\nFor the human →\n"
                                "RING: AT END · routine\n", encoding="utf-8")
         capsys.readouterr()
@@ -713,6 +744,12 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
                                                       human_file=human_file, report_file=report_file)) == 0
         final = capsys.readouterr().out
         assert final.startswith("[ap:RECEIPT]\nROUTE: PROCEED") and "For the human → [ap:HUMAN1]" in final
+
+    if restated:
+        final = ("[ap:RECEIPT]\n\nThe independent audit is running; its answer arrives at the program stop.\n\n"
+                 "Programs:\n- created [ap:ROOT21] · The independent audit · Its Conductor started.\n\n"
+                 "RING: AT END · routine launch")
+        assert "Worker:" not in final and "ROUTE:" not in final
 
     rung = []
     code, waits = run(world, monkeypatch, {FORK: 0, cid: 0}, doorbell=doorbell, final=final,

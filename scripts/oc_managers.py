@@ -249,9 +249,9 @@ def kind_of(who: dict | None) -> str:
 
 # @beacon[
 #   id=opc-manager@identity_of,
-#   slice_labels=opc-manager,
+#   slice_labels=opc-manager,opc-addressing,
 #   kind=ast,
-#   comment=Shared sender identity from runtime identity and stored role or launch labels: Claude and Antigravity Managers carry Manager authority, their worker forks carry only scoped Manager relay rights, and workers helpers or Conductor forks gain neither from titles. An agy- sender's reply line carries its exact id, so an answer never resolves a prefix on the host; labels stay short.,
+#   comment=Shared sender identity from runtime identity and stored role or launch labels: Claude and Antigravity Managers carry Manager authority, their worker forks carry only scoped Manager relay rights, and workers helpers or Conductor forks gain neither from titles. Sets reply to 'oc.sh steer "<program>"' for Conductors, and 'oc.sh steer "<home>" --sid <sid>' (raw instance, exact id for agy-) for every worker, lead seat, helper, and non-Conductor session.,
 # ]
 def identity_of(caller: dict, record: dict | None) -> dict:
     """Pure. caller_of's answer plus the caller's own native host record or OpenCode session → the identity:
@@ -774,6 +774,12 @@ def sender_identity(state: dict, nnn: str, source: str) -> tuple[str | None, str
     return me, None
 
 
+# @beacon[
+#   id=oc-managers@resolve_target,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Resolves --manager handles (current, primary, NNN, NNN-x, or raw session id) against manager_state into (session number, conversation, why).,
+# ]
 def resolve_target(state: dict, handle: str) -> tuple[str | None, dict | None, str]:
     """`--manager`'s handle → (session number, its conversation or None, why). A number (260, 258-a) takes its most
     recently active conversation; a cc-, agy- or ses_ id or unique prefix must carry exactly one typed number."""
@@ -820,9 +826,9 @@ def recency(sid: str) -> tuple[int, str]:
 
 # @beacon[
 #   id=oc-managers@current_target,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the inbox agent while it covers or is starting (oc_inbox_agent; id `inbox`, kind `inbox`) → else the current primary's conversation directly, saying why the inbox agent does not take it → nobody (id None, with why and the fallback: a Conductor decides by its HALT table or HALTs; a Manager keeps the message for its next wake; nothing sent). A sub-session page never takes the programs' messages (the retired #mgr-inbox tag routes nothing). A Manager sender, and `primary` (`--manager primary`: how the watch and the inbox agent's own batches reach the primary), skip the inbox agent; `allocator` (the Seat allocator's notices) reaches the inbox agent while it covers, even for `primary`. `oc.sh managers` prints it as `Programs ask:`, its warnings under it; oc_steer prints them in the steer's header.,
+#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the inbox agent while it covers or is starting (id `inbox`, kind `inbox`; note inbox_conversation/_inbox_entry currently split cc- vs opencode, dropping antigravity) → else the current primary's conversation directly → nobody. A Manager sender and `primary` skip the inbox agent; `allocator` notices reach the inbox agent while it covers.,
 # ]
 def current_target(state: dict, *, manager: bool = False, primary: bool = False, allocator: bool = False) -> dict:
     """→ {id, conversation, how, why, warnings} (and, for the inbox agent, kind `inbox` and `inbox`, its entry). id
@@ -934,6 +940,12 @@ def you_line(state: dict) -> str:
     return f"You: unknown ({why}); pass --session NNN[-x] to see whom you may steer"
 
 
+# @beacon[
+#   id=oc-managers@render,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Renders `oc.sh managers` summary text (Current Manager, Sub-sessions, Programs ask, Watch, Allocator, Inbox, other standing roles). Standing lines currently print raw session IDs via oc_allocator_agent.line / oc_inbox_agent.line, which callers and fork prompts copy into raw-sid oc.sh ask calls.,
+# ]
 def render(state: dict) -> str:
     lines = []
     engine = keeper_line(state.get("standing")) if "standing" in state else None

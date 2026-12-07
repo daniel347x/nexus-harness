@@ -932,6 +932,12 @@ def socket_title(since: float, agent: str, *, mode: str = "clock") -> str:
     return f"⚡ QUICK · WALL-CLOCK OPTIMIZER · since {stamp} UTC · {agent}"
 
 
+# @beacon[
+#   id=oc-optimizer@compose_prompt,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Composes the Tower-mode or clock-mode optimizer prompt. Currently embeds snapshot-pinned `HERE / 'oc.sh'` (caused Tower [ap:0CNNI8] to run commands from an old runtime snapshot instead of stable_entry).,
+# ]
 def compose_prompt(*, program: str, records: dict, since: float | None = None, until: float | None = None,
                    digest_path: str | None = None, previous: dict | None = None, blocks: list,
                    line_error: str | None, closed, note: str | None, mode: str = "clock") -> str:
@@ -1456,6 +1462,12 @@ def doorbell(st: dict, facts: dict, now: float) -> tuple[str, str, dict]:
     return "ring", f"due since {_iso(due)} ({_span(now - due)}), reminder {len(sent) + 1}", rem
 
 
+# @beacon[
+#   id=oc-optimizer@ring_text,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Formats the wall-clock optimizer doorbell text for Conductors and the Manager; currently embeds snapshot-pinned `HERE / 'oc.sh'` rather than stable_entry.,
+# ]
 def ring_text(program: str, name: str | None, timing: dict) -> str:
     last = timing.get("last") or {}
     when = _iso(last.get("ended") or last.get("started")) or "never"
@@ -1495,6 +1507,12 @@ def _quiet_async(work) -> tuple[int, str]:
     return (code if isinstance(code, int) else 1), (lines[-1][:200] if lines else "")
 
 
+# @beacon[
+#   id=oc-optimizer@ring_conductor,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Sends a wall-clock doorbell steer to a program's live Conductor. Currently splits `if backend == 'claude': run_claude else: run_opencode`, misrouting Antigravity/Neon (agy-) Conductors to run_opencode.,
+# ]
 def ring_conductor(program: str, text: str) -> tuple[int, str]:
     """One steer to the program's live Conductor, labelled `Wall-clock doorbell writes: … (from Wall-clock doorbell,
     not Dan)`: oc_steer's own resolve and send, with this script's sender (as the engine's check sends with its own)."""
@@ -1644,6 +1662,12 @@ def fleet_newest() -> dict | None:
     return runs[0] if runs else None
 
 
+# @beacon[
+#   id=oc-optimizer@fleet_brief,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Composes the fleet once-over brief for the optimizer agent; currently embeds snapshot-pinned `HERE / 'oc.sh'` (whereas _render_unit in the same file uses stable_entry).,
+# ]
 def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: dict | None) -> str:
     """The once-over's brief: its run, the running programs (each one's last pass, hot list and next due, from status),
     where to look, and what the previous once-over reported. fleet_prompt puts its doctrine above it in the socket."""

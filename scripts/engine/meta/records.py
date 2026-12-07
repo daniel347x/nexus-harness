@@ -16,7 +16,7 @@ import sqlite3
 import time
 
 from anchor_ids import canonical_ap, own_ap
-from ..store import StoreError
+from ..store import RETENTION_DELETE_LIMIT, StoreError
 from .kinds import RULE_ORDER, classify, evidence, load_kinds, tags_of, title_of
 
 
@@ -334,9 +334,10 @@ def _epoch(value):
 #   id=engine-meta-records@backfill_kinds,
 #   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Type absent APs once from a snapshot or already-read nodes and optional archives; agreeing carriers keep their kind and program with the earliest deciding rule but no chosen UUID; source is provenance only and dry runs never write.,
+#   comment=Type absent APs once from a snapshot or already-read nodes and optional archives; agreeing carriers keep their kind and program with the earliest deciding rule but no chosen UUID; source is provenance only and dry runs never write. Writes commit in bounded 500-row transactions (or return remaining rows past write_limit for stepped hourly passes).,
 # ]
-def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dry_run=False) -> dict:
+def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dry_run=False,
+                   write_limit: int | None = None) -> dict:
     """One corpus pass, with a complete report and no source mutations.
 
     Repeated exports of one UUID are one carrier. Agreeing observations keep the
@@ -478,43 +479,96 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
                   planned=len(pending))
     if not dry_run:
         ensure(store)
-        with store.write("meta") as tx:
-            report["inserted"] = put(tx, pending)
+        if write_limit is not None:
+            first, rest = pending[:write_limit], pending[write_limit:]
+            with store.write("meta") as tx:
+                report["inserted"] = put(tx, first)
+            report["remaining"] = rest
+        else:
+            inserted = 0
+            for at in range(0, len(pending), RETENTION_DELETE_LIMIT):
+                with store.write("meta") as tx:
+                    inserted += put(tx, pending[at:at + RETENTION_DELETE_LIMIT])
+            report["inserted"] = inserted
     report["elapsed_seconds"] = time.monotonic() - started
     return report
+
+
+def put_kinds_step(store, rows: list[dict]) -> int:
+    """Commit one bounded batch of inferred kind rows in a single ``meta`` transaction."""
+    if not rows:
+        return 0
+    ensure(store)
+    with store.write("meta") as tx:
+        return put(tx, rows)
+
+
+def carrier_map(nodes) -> dict[str, list[dict]]:
+    """Compact ``{ap: [{id, name}, ...]}`` built once from a snapshot's nodes so stepped carrier reconciliation
+    reuses one snapshot through ``anchor_ids.lookup_ap`` without holding full node dicts or notes."""
+    from collections.abc import Mapping
+
+    from anchor_ids import own_ap
+
+    by_ap: dict[str, list[dict]] = {}
+    for node in nodes.values() if isinstance(nodes, Mapping) else nodes:
+        name = node.get("name") or node.get("nm")
+        ap = own_ap(name)
+        if ap is not None:
+            uuid = node.get("id") or node.get("uuid")
+            by_ap.setdefault(ap, []).append({"id": uuid, "name": name or ""})
+    return by_ap
+
+
+def reconcile_carriers_step(store, carriers: dict[str, list[dict]], *, now=None,
+                            after: str | None = None,
+                            limit: int = RETENTION_DELETE_LIMIT) -> tuple[int, str | None, bool]:
+    """Update at most ``limit`` ``meta_records`` rows in ``ap`` primary-key order from a compact ``carrier_map``
+    via ``anchor_ids.lookup_ap``, in one ``BEGIN IMMEDIATE`` transaction. Returns ``(updated, next_after, exhausted)``."""
+    from anchor_ids import lookup_ap
+
+    if not present(store):
+        return 0, None, True
+    now = time.time() if now is None else now
+    with store.write("meta") as tx:
+        rows = (tx.execute("SELECT ap FROM meta_records ORDER BY ap LIMIT ?", (limit + 1,)).fetchall()
+                if after is None else
+                tx.execute("SELECT ap FROM meta_records WHERE ap > ? ORDER BY ap LIMIT ?", (after, limit + 1)).fetchall())
+        exhausted = len(rows) <= limit
+        batch = rows[:limit]
+        if not batch:
+            return 0, None, True
+        updates = []
+        for row in batch:
+            ap = row["ap"]
+            found = lookup_ap(ap, carriers.get(ap, ()))
+            count = found["match_count"]
+            node = found["candidates"][0]["uuid"] if count == 1 else None
+            updates.append((count, node, now, ap))
+        tx.executemany("UPDATE meta_records SET carriers=?, node=?, seen_at=? WHERE ap=?", updates)
+    return len(updates), None if exhausted else batch[-1]["ap"], exhausted
 
 
 # @beacon[
 #   id=engine-meta-records@reconcile_carriers,
 #   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Recount every typed AP's live UUID carriers from the hourly pass's shared nodes snapshot in linear time; update only carriers node and seen_at through the meta writer with no chosen duplicate carrier and no new kind judgment.,
+#   comment=Recount every typed AP's live UUID carriers from the hourly pass's shared nodes snapshot via carrier_map and bounded 500-row ap-keyed transactions (reconcile_carriers_step); updates only carriers, node and seen_at through the meta writer with no chosen duplicate carrier and no new kind judgment.,
 # ]
-def reconcile_carriers(store, nodes, *, now=None) -> int:
+def reconcile_carriers(store, nodes, *, now=None, limit: int = RETENTION_DELETE_LIMIT) -> int:
     """Reconcile live placement only; ``nodes`` is the backfill's already read snapshot.
 
-    Group once before using the shared AP lookup, rather than searching the whole
-    cache for each stored AP. Archived and disappeared APs have zero live carriers.
+    Builds ``carrier_map(nodes)`` once and drains ``reconcile_carriers_step`` in bounded 500-row ``ap``-ordered
+    transactions so no single write holds the engine store for the whole table.
     """
-    from collections.abc import Mapping
-    import time
-
-    from anchor_ids import lookup_ap, own_ap
-
     if not present(store):
         return 0
     now = time.time() if now is None else now
-    by_ap = {}
-    for node in nodes.values() if isinstance(nodes, Mapping) else nodes:
-        ap = own_ap(node.get("name") or node.get("nm"))
-        if ap is not None:
-            by_ap.setdefault(ap, []).append(node)
-    updates = []
-    for row in store.read("SELECT ap FROM meta_records"):
-        found = lookup_ap(row["ap"], by_ap.get(row["ap"], ()))
-        count = found["match_count"]
-        node = found["candidates"][0]["uuid"] if count == 1 else None
-        updates.append((count, node, now, row["ap"]))
-    with store.write("meta") as tx:
-        tx.executemany("UPDATE meta_records SET carriers=?, node=?, seen_at=? WHERE ap=?", updates)
-    return len(updates)
+    carriers = carrier_map(nodes)
+    total, after = 0, None
+    while True:
+        updated, after, exhausted = reconcile_carriers_step(store, carriers, now=now, after=after, limit=limit)
+        total += updated
+        if exhausted:
+            break
+    return total

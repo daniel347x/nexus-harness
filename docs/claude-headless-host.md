@@ -329,7 +329,7 @@ host restart installs the frozen-cutoff cursor. Scripts' quota/socket/History re
 page retains its own existing observer deadline. Only service-readiness probes deliberately read one page.
 
 Each call opens one private Unix connection, sends an 8-byte unsigned big-endian byte length plus
-UTF-8 JSON `{"method":...,"params":{...}}`, and receives the same framing with
+UTF-8 JSON `{"method":...,"params":{...},"caller":"oc_seat"}`, and receives the same framing with
 `{"ok":true,"result":...}` or `{"ok":false,"error":...,"message":...,"code":...,"extra"?:...}` (Contract C §1, amended [ap:S1WYLR]: ordinary failures keep the legacy exception type name and public message alongside a semantic snake_case `code` and optional structured `extra`; `ReaderUnavailable` keeps its exact 3-key `{"ok":false,"error":"ReaderUnavailable","message":...}` wire shape so running older clients keep working, while shared decoders normalize dict-`error`, additive `code`/`extra`, and legacy `ReaderUnavailable` into one canonical `{code, message, extra}` object and map uncoded legacy errors to `operation_failed`). Explicit IPC limit: 64 MiB;
 oversize is an error, never a cropped success. Required calls wait through a failed connect before
 any request byte is written; observers retain their own budgets and report UNKNOWN during a gap.
@@ -338,14 +338,22 @@ means **query the same message receipt**, not allocate/repeat another semantic S
 --file /absolute/private/params.json` reads params from a UTF-8 file (stdin is also supported); avoid
 placing private prompt/tool payloads on the shell command line. CLI output is private data too.
 
+The `caller` label ([ap:NQ6Z23] §5.1) matches `^[a-z0-9_.-]{1,32}$`. The shared sync and async
+client uses `OC_HOST_CALLER`, otherwise the entry script's stem; the App sends `app`, native hooks
+send `hook`, and the context helper sends `context_mcp`. Missing labels count as `(unlabelled)`,
+invalid ones as `(invalid)`; a label refuses nothing. Core `health.verbs_by_operation` and
+`verbs_by_caller`, and their `health.reader` counterparts, attribute requests separately from the
+existing per-method totals. Neon operation keys are `antigravity.<operation>`; unknown operations
+count as `antigravity.(other)`. Slow-step records also carry `operation`, `caller` and the peer PID.
+
 | Method | Exact params / result |
 |---|---|
-| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`; `send_only_if_idle`: `send` takes `only_if_idle`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), `warm` (`{adopted, ended, pipe, uncertain}` lists of `cc-` IDs from this start; Adoption above), the four-key `rows_backfill` (`built_through` removed by line E), `agenda: 1`, and additive `load` observations (row debt, loop lag, startup and disk facts; Durable conversation rows below). |
+| `health` | `{}`, optional `lifecycle_memory?: bool`, `neon_quiet?: bool` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`; `send_only_if_idle`: `send` takes `only_if_idle`; `hold`, `release`, `drain` in `implemented` and `hold`, `release`, `neon_gate`, `drain`, `quota_read` in `antigravity_operations` — `hold` signals that holds, release and decider-taking closes are live), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), `warm` (`{adopted, ended, pipe, uncertain}` lists of `cc-` IDs from this start; Adoption above), the four-key `rows_backfill` (`built_through` removed by line E), `agenda: 1`, `lifecycle` (core-computed collector index with no store read: `resident` by class, `past_grace {count, by_class, without_item}`, `causes_open`, `oldest_cause_age_s`, `closes_in_flight`, `close_stuck`, `defunct_children`, `deadlines`, `judged_last_minute`, plus `lifecycle.neon` carrying the start gate record, last-read login account `{identity, label}`, upgrade check, and local-only `validation_required` state), optional worker-thread `lifecycle_memory` (RSS/PSS from `/proc/*/smaps_rollup` per class and past-grace), optional worker-thread `neon_quiet` (machine-wide `/proc` quiet reading via `census.agy_processes`), and additive `load` observations (row debt, loop lag, startup and disk facts; Durable conversation rows below). |
 | `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. Optional `preconditions: {socket_idle?: socket, seats_below?: N}` (contract rev 1 §5; `catalog/launch.py`), judged from cards under the launch lock before any admission or spawn: `LaunchRefused: socket_busy` (a busy non-Manager session on that socket) or `seat_cap` (N or more busy seats of roles worker, helper and base, less Conductor forks by their card's `fork_source: conductor` label: `quota_guard`'s count), naming the blocking ids, nothing written; one the host cannot judge yet is a `ValueError`. Health `launch_preconditions: 1` once it can judge; without `preconditions` a launch is judged as before. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `launch` with `fork_from` | A **fork** of the base `fork_from` (`cc-` id): a new session holding the base's whole conversation (`--resume BASE --fork-session --session-id NEW`; the base is untouched), built from the base's stored snapshot (prompt, settings and role policy byte-identical, MCP with only the Workflowy URL migrated; a fork of a Manager also carries the base's stored `agents.json` and recorded `request_env` byte-identically), so its first call reads the base from the prompt cache. The base must be host-owned, have a completed turn and its own turn closed now (`fork_blockers`: not starting, no input awaiting its result, no open turn, no pending recovery, ownership known; an idle live base or an ended one is fine) — except a **Manager base**, admitted only by that Manager's own self-fork: `fork_self_binding` is the context binding of the Manager's live generation (which only its own process tree holds), the call must ask for `role: worker` (a fork is never a second Manager), and the Manager's open turn is the conversation being copied, its transcript on disk standing for a completed turn; a self-fork of any other role refuses (`a fork never forks`). The fork has the base's role and cwd (Claude Code finds the base's transcript by cwd); `system_prompt` may be omitted (the base's is used), given it must equal it; model and effort are the caller's (a level change keeps the cache, a model change writes the base again). Records carry `forked_from`, `fork_base_call` (the base's last completed call when forked) and `fork_first_call` (the fork's own first completed call, the evidence for `oc_seat info`'s HIT/MISS line). A fork has no transcript before its first message: resuming one whose process ended first forks it from its base again (`resume_strategy: re-fork`), never an empty `--session-id` history; after its first turn it resumes its own conversation. A fork's process alone carries the source-alive boundary, frozen at its creation, while the current binary passes `fork_notice.probe` (`docs/claude-headless-manager.md`, *The false "tasks stopped" notice*; health `fork_notice_proof`). Health `seat_fork: 1`; a Manager self-fork also needs `manager_fork: 1`. |
 | `reconnect` | Registered Manager only: exact `execution_id`, expected integer `generation`. Per-conversation serialized; reuse a live owner or resume the stored conversation only after the old witness/drains/lock are proved gone. Ten concurrent old-generation requests return one new process/generation. Returns current record, not readiness or a Send; never a message replay. One rule with the pane, `settlement.reconnect_blockers` (plain-words reasons naming the way out): refuses only a live/unknown/unproved owner, an unknown PID identity, a still-alive witness or a recovery already claimed. Once the owner is proved gone, the dead generation's `protocol_attention`, `settings_mismatch`/pending settings and infrastructure markers are released, uncertain inputs are marked `released_by_reconnect` (still uncertain, never replayed, no longer gating Send) and a still-scheduled recovery is cancelled as superseded, all in one `dead_generation_holds_released` incident. Every `state`/`list` record carries `reconnect_policy` so a reader applies exactly this host's rule. |
-| `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. Optional `only_if_idle: true` (a question, `oc_ask`; never with `steer`): under the session's command lock and before any write, the typed refusal `SendBusy` (`busy: ‹reason›: …`: `own_turn`, `pending_input`, `wake_due` or `retry`; registered background tasks alone never refuse it); accepted, the line carries `priority: "later"` (Claude Code holds it until a running turn ends, then starts it as a turn of its own) and the receipt `only_if_idle`, `priority` and `opened_turn` (null until the input's `started`/`init`/echo frame order shows whether it opened its own turn). Scripts pass it only to a host whose health has `send_only_if_idle`. |
+| `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. Optional `only_if_idle: true` (a question, `oc_ask`; never with `steer`): under the session's command lock and before any write, the typed refusal `SendBusy` (`busy: ‹reason›: …`: `own_turn`, `pending_input`, `wake_due`, `retry`, or `closing` — "the native frontend is closing; the next input resumes a new generation"; registered background tasks alone never refuse it); accepted, the line carries `priority: "later"` (Claude Code holds it until a running turn ends, then starts it as a turn of its own) and the receipt `only_if_idle`, `priority` and `opened_turn` (null until the input's `started`/`init`/echo frame order shows whether it opened its own turn). Scripts pass it only to a host whose health has `send_only_if_idle`. |
 | `steer` | Same params and idempotency as `send`, accepted **while the session's own turn runs**: the ordinary user line (no `priority`, the native default `"next"`), which Claude Code queues and hands to the model at its next tool step in the same turn (if the turn ends first, it starts the next turn). A steer reaches a busy Claude session at its next tool step; one long-running command delays it until that command ends. Only the open-turn refusal is waived, and with it a native API retry inside that turn (Claude Code holds the queued line through the retry; the turn's `last_retry`/`last_rate_limit_info` evidence is kept): generation, ready, stdout EOF, settings and recovery gates all hold (an open escalation is recorded on the receipt, never a refusal), and an ordinary `send` still waits out a retry; a pending permission request is not a blocker. Receipt `kind:"steer"`, `turn_open_at_send`, and two moments: `queued` (native `command_lifecycle queued`) and `delivered` (its exact replay echo, which arrives only when the model receives it; `acknowledged` too). One result may name it beside the input whose turn it joined (`completed`). An interrupt's `cancel_queued` before delivery makes it `cancelled` and releases it; a process that ends first makes it `uncertain`. Never resent: a lost reply is answered from this receipt. `priority:"now"` is deliberately not used (it ends the turn and cancels a pending permission request). |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
 | `quota_checks` | `{}` → durable restart/account-switch notice episodes and their exact notification UUID, recipient, deadline and delivery status; read-only inspection, no Send/replay. |
@@ -357,7 +365,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `observer_recoveries`, `finish_observer_switch` | Read the independent master/per-program report queue (optional `operation_id`); finish retains actual outcome/receipts and releases the host admission fence. Reports/publication/notice delivery never hold native settlement or switching. |
 | `state`, `list` | `state`: `execution_id`, any session at any age; also `last_synthetic_result`, the newest background result (null when none), read from its own row. `list` defaults to the last **two weeks** by newest output/input/generation-start/first-launch time (`LIST_WINDOW_DAYS`, health `list_window_days`), plus live/busy records regardless of age (owner not proved gone, pending input or recovery), records with no timestamp, and tombstones archived inside the window. `all:true` selects everything; `window_days:N` sets another window. Selectors replace the window and union their matches: `execution_ids` exact ids; `programs:[CORE…]` all members (`program` exactly `[ap:CORE]`, else label `program_core`; bracketed cores accepted); `live:true` every not-ended record plus live/busy records (a superset of the pane's live rows). `summary:true` omits `LIST_SUMMARY_OMITS` and marks `summary:true`; `socket` narrows by AP core; `role` (e.g. `Manager`) narrows to that launch role before any row is completed (the Manager App's Manager list: one or two pages, not every windowed record). Unknown/malformed selection values are ignored; callers retain their re-filtering. Every script/pane selection uses `list_all` with these exact params; whole-inventory checks explicitly pass `all=True`. Opt-in `paged:true`, `cursor`, `limit` and `{records,cursor,has_more}` follow the byte-bound contract above; unpaged clients retain the original array. Selection reads `Store.cached_sessions`; only page candidates are copied/completed (at most one extra byte-fit lookahead). Records retain owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `program_activity` | Read-only `since` (epoch **ms**) → `{programs: [{core, last_at, sessions}], as_of}` from `Store.cached_sessions`, no SQL/decode/record copy. Uses the one `list_program` rule and `list_recency` (seconds → ms). `last_at` is the newest activity of any member; `sessions` counts **all** members, any age. Answers cores whose known `last_at >= since`, newest first, ties by core; undated records alone supply no activity evidence. Missing/malformed `since` means 0. `as_of` is epoch ms on the host clock. No cap or expiry. Feature-detect through health `implemented`; an older host's unknown method falls back to the slow windowed list. |
-| `forget` | Exactly one of `execution_ids: ["cc-UUID", …]` or `empty_sid: true` → immediate `{job, accepted: [ids], skipped: [{id, reason}]}`, then background deletion. The only session admission test is `settlement.owner_proved_gone`; skip reasons are `unknown`, `not-ended`, `already-archived`. Unknown parameters/malformed selectors are a `ValueError`. No confirmation, ID cap, archive verification or trim-policy decision on the host; the archive-first trim planner owns eligibility. |
+| `forget` | Exactly one of `execution_ids: ["cc-UUID", …]` or `empty_sid: true`, optional `decider` (`{kind, ref, attested}`; absent defaults to `decider('unknown')`; `oc_history.prune` passes `decider('history', 'trim:<plan id>')`) → immediate `{job, accepted: [ids], skipped: [{id, reason}]}`, then background deletion; `decider` is written onto the tombstone (`archived.decider`). The only session admission test is `settlement.owner_proved_gone`; skip reasons are `unknown`, `not-ended`, `already-archived`. Unknown parameters/malformed selectors are a `ValueError`. No confirmation, ID cap, archive verification or trim-policy decision on the host; the archive-first trim planner owns eligibility. |
 | `reinstate` | Exactly `execution_id`, `record` (the full original's `host-record.json`) and `transcript_path` (absolute or null). After `history restore KEY` restores the native files, lifts a completed tombstone or inserts the record minus state-answer overlays. Returns `{reinstated, from:"tombstone"|"record"|"live", run_dir, native_transcript_path_expected}`; a live record is a no-write answer. Pending forget, identity mismatch or a live process holding a tombstone refuses. Preserves all ids, labels and cwd; rebases only run/transcript paths, sets exited/gone and seeds the three current-generation stream ends in the same store batch. No file writes, raw parsing, derived-row rebuild or native launch. |
 | `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
 | `mcp_status`, `mcp_reconnect` | Exact `execution_id` + current `generation`; reconnect optionally takes `serverName` (default `workflowy`). Native UUID-correlated controls, no model turn. Query `control_receipt` after a lost IPC response. Reconnect acknowledgement is not restored tools: re-observe `mcp_status.response.response.mcpServers[].tools`. |
@@ -373,7 +381,10 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `row_witnesses` | `execution_id` → `witnesses`, the whole exact-mirror list of `[kind,scope,uuid,fingerprint]` keys, not bodies or an event replay. |
 | `row_diagnostics` | `execution_id`, optional `scope`, `offset:0`, `limit:100` (1–500) → `diagnostics` in projection order, `has_more`, `next_offset` (null at end). An absent scope includes every scope. |
 | `tool_snapshot` | `execution_id`, `generation`, `tool_use_id`, optional input `frame_cursor` for ambiguity. Returns scoped final input (`input_raw`, lexical JSON) and model-facing tool-result `block_raw` records paired by tool_use_id. Identity includes execution/generation/event UUID/provider message ID/block index/tool ID/cursor; repeated native event identities are deduplicated in the snapshot, not erased from raw logs. Missing/offload data is not fabricated. Partial stream projection belongs to U05. |
-| `close_input` | `execution_id`, `generation`; explicit operator action under the Send gate using the single shared native/companion settlement predicate (also collector/restart). Queues one `end_session` on channels or EOF on pipes behind the single writer; observed new work before that close point revokes authorization. `input_close_queued` is not settlement; read `process_exit`/state and native task evidence. Never use this as a silence policy. |
+| `close_input` | `execution_id`, `generation`, optional `decider`, `force: false`, `binding` (rejects `authority`, `item` and other unknown keys). Operator action under `command_lock` using `session_card.may_close`: `force: false` keeps operator `close_blockers` (advisory holds waived); `force: true` requires a decider kind other than `unknown`, `collector` or `keeper` (else `ValueError`), skips blockers while still checking ownership, and on an unattached `owner: "unknown"` record with an alive witnessed frontend terminates by witness (an absent frontend is refused `gone`). A verified live `binding` (`CC_CONTEXT_BINDING` / `AGY_CONTEXT_BINDING`) attests the decider to `manager` or `session`. Records `decider` on `record.close.decider` and `input_close_authorized`, queues one `end_session` on channels or EOF on pipes behind the single writer, and hands off to the host-owned `close_task.run` (30 s exit wait, SIGTERM, 10 s, SIGKILL, 10 s, `close_stuck`, census + release checklist). Returns `{status: "input_close_queued", settlement: "not_claimed", decider}` or `SendBusy` with `may_close`'s code (`own_turn`, `pending_input`, `wake_due`, `retry`, `work_unknown`, `schedule`, `schedule_unknown`, `not_ready`, `owner_uncertain`, `closing`, `gone`). Never use this as a silence policy. |
+| `hold` | `execution_id`, `class` (`tenure` \| `base` \| `stays`), `ref` (short scalar; `stays` names `item:<n>`), optional `expiry` (future wall time or null), optional `decider` → `{hold, card}` under `command_lock`. Binds the collector only (never refuses an operator or forced close), clears `settled_since`, survives resume across generations, is admitted on `closing` or closed resumable sessions, and refuses `forgotten` tombstones. Unknown class or past expiry raises `ValueError`. |
+| `release` | `execution_id`, `ref`, `decider` → `{released, hold?, card}` under `command_lock` (or `{released: false, reason: "no such hold"}`). Stamps `released: {at, decider}` and restarts the settled clock. |
+| `drain` | `runtime: "neon"`, `decider` (kind other than `unknown`, `collector` or `keeper`), optional `binding`, `timeout: 30.0` → `{gate, closed, not_settled}` (same verb as `antigravity` `drain`). Closes the Neon start gate first (`reason: "drain"`), saves the outgoing account's quota reading, then closes every settled Neon session through the idle-guarded close task paced at 4 in flight. |
 | `release_input` | `execution_id`, nonempty `disposition`, optional `message_uuids` (list) or `recovery_id` (its source inputs); default every unfinished, unreleased input. The general way out of an input no process can answer: an owner proved gone, an input an earlier generation accepted, one the writer never wrote (`withheld`), or a live process natively idle with its turn closed (its result was lost). Each is marked `released_by_operator` (status `uncertain`, never completed, **never replayed**) and stops gating Send/close; one a process may still answer is returned under `held` with the reason (ownership unknown, a draining exit, a running turn), never released. The recovery that covered the released inputs is dispositioned (`resolve_recovery`), escalations that exist only because those inputs never got a result (`recovery_failed`, `startup_failure`, `ownership_unknown`, …) are acknowledged with the same disposition; auth, billing and model alerts stay open. A recovery claimed or sending refuses the call. Returns `released`, `held`, `completed`, `already_released`, `recovery`, `acknowledged_escalations`, `pending_escalations`, `message_replayed:false`; journaled as `input_released`. |
 | `clear_infrastructure_error` | `execution_id`, nonempty `disposition`: once storage works again. Journals the clearing first (the probe), counts the bytes drained but not retained and the inputs never written (marked `withheld`), indexes retained-but-unindexed bytes as `raw_reconciliation_gap`, restores the state and resyncs the stdout parser (at a frame boundary it parses on; mid-frame, the rest of that frame is kept as one `raw_resync_fragment`); the record keeps a `retention_gap` and `protocol_attention`, and a live process gets one native readback (fresh session state, redelivered permission requests). Inputs the gap may have answered stay pending for `release_input`; a gap never schedules an automatic `continue` (its exit escalates `reconciliation_uncertain`). A stored record just drops the marker, journaled. Returns the state plus `cleared`. |
 | `settle_for_restart` | `execution_id`, `generation`, optional `allow_stop` (bool, default false); the guarded restart's settle for a session whose only operator hold is "native background task level is unknown", under the Send gate. Runs the collector's native readback (`collection.observe_readback`): idle with a fresh empty level → `settled` (nothing closed; the restart then uses `close_input`). Task, running state, new work or another hold → `held`. No answer/snapshot within 30 s or a malformed answer: without `allow_stop` → `refused`; with it, only if the process-tree proof holds (idle, no recorded task, no other hold, no work since the readback, PID witness alive, no descendant but `claude_context_mcp.py`) → one SIGTERM, `stopped` with the proof (`close_reason: restart_process_stop`, no startup-failure incident). Anything else → `refused` with the reason. |
@@ -1732,7 +1743,7 @@ write point, the position it wrote) is taken on only when the store reports that
 quick-neon-xhigh`, `wait`, `info`, `socket` and `wait --socket` use the additive
 `call("antigravity", operation=OP, **params)` ABI. `launch` takes the preallocated `host_uuid`, explicit model/effort,
 complete composed `system_prompt`, `doctrine_source`, agent/program/socket/parent and labels; optional numeric
-`context_target` is advisory. `send` takes `execution_id`, generation, `message_uuid`, exact original/submitted
+`context_target` is advisory. The stored read ABI is listed below. `send` takes `execution_id`, generation, `message_uuid`, exact original/submitted
 text, optional stamp, and optional `only_if_idle: false` (under the same command lock, after duplicate lookup and before any write, raising typed `SendBusy` with `not_ready`/`own_turn`/`pending_input`/`wake_due`/`retry`; health `antigravity_send_only_if_idle: 1`) plus optional per-input `result_boundary`. `state`, `list`, `receipt`, `context` and read-only `turn_reply` (committed `PLANNER_RESPONSE` rows, never `~/.gemini`) read that same record; bounded `close` (idle-guarded by default, also refusing `wake_due` background work and `schedule` once the execution has called the native `schedule` tool, whose timer or cron starts turns by itself after `fullyIdle`; or operator-`authority` forced) wraps `Native.close` without rewriting it; receipts are turn-bounded and immutable once consumed/completed, delivery is scoped per turn, and `oc_agy.collection` reads per-input boundaries through `oc_agy.read_result_attribution` (structured `execution_id`/`message_uuid` Result header fields first, or the legacy `Result execution:` header line) while refusing `result_required: false` explicitly ([ap:17JJDA], [ap:S55VM8]). Health advertises
 `antigravity_interface: 1`; the adapter never starts or restarts the service. `agy-UUID` is the host execution id,
 not `native_session_id`, `cc-UUID` or `opencode_session_id`.
@@ -1759,10 +1770,11 @@ Rows use the first committed native prefix representation. Reobserved history af
 keeps the same body, identity and position; separate identical-text steps stay separate.
 Mutable call or receipt records never enrich old rows. Append changes total and paging
 progress, not the epoch; a semantic projection change requires a new version and epoch.
-Reads never observe native files, reconcile, resume or send. Initial projection reads and
-sorts one execution's stored history, up to `O(N log N)` work and `O(N)` temporary memory;
-the page limit bounds output, not that internal cost. Stored events and turn replies remain
-readable while the host is stopping.
+Reads never observe native files, reconcile, resume or send. `events` reads the kept
+`agy_event_order` range rather than sorting the execution's history per page. A rebuild keeps
+the current epoch readable until its replacement flips; a caller whose epoch changes restarts
+its walk. Until the first order is published, `events` and `turn_reply` answer retryable
+`order_pending`. Stored events and turn replies remain readable while the host is stopping.
 
 Manager self-forks use the existing native binding and fork admission and still create
 workers, never another primary Manager. The native `run_command` hook adapts its command and
@@ -1818,20 +1830,72 @@ checked absent and the existing run-directory owner lock was checked unheld. A m
 run directory or lock supplies no absence proof; unknown ownership remains occupied. These checks
 belong to native exit and reconstruction, never to a feed or CLI read.
 
-**Stored Antigravity feed** (`health.antigravity_feed: 1`, contract [ap:BSHD66]): the same
-`antigravity` method adds three read-only operations, also admitted while the host is stopping:
+**Stored Antigravity reads** (`health.antigravity_feed: 1`; [ap:NQ6Z23] §5.3–§5.8).
+The same `antigravity` method serves these operations through `agy_reads.answer`, on the Reader
+when its switch is on and attached, or on the core through the same function otherwise.
+Every read is stored-only: no observation, reconciliation, write, card computation or report
+computation. The operation list is `health.antigravity_operations`; `health.reader`
+reports Reader readiness and handoffs. The combined host does not yet expose the
+specified `health.antigravity.reads_on` field.
 
 | Operation | Parameters | Answer |
 | --- | --- | --- |
-| `changes` | `since=0`, `limit=200` (nonnegative version, positive row limit; no additional cap) | `{store, version, has_more, rows: [AgyCard]}` |
-| `select` | `by: role \| program \| socket \| parent \| execution_id`, text `value` | `{store, rows: [AgyCard]}` |
-| `inputs` | exact `execution_id`, optional receipt UUIDs `seen`, `newest` | `{complete, inputs}` |
+| `state` | Exact `execution_id` | Stored execution without `system_prompt`, its card's delivery/context/work/usage facts and the last input's receipt boundary; `None` for an unknown execution. |
+| `card` | Exact `execution_id` | `{card, version, card_version, updated_at, store}`, or `None` for an unknown execution; an absent publication has `card: null, card_pending: true`. |
+| `resolve` | `prefix`: 8–32 lowercase hex digits, dashes ignored | `{execution_id: "agy-<uuid>"}` from an indexed UUID range, at most two rows; ambiguous or absent prefixes have the codes below. |
+| `list` | `socket` or `execution_ids` (at most 200); optional `after`, `limit` (at most 200) | `{rows, has_more, next_after, version}` of stored states in host UUID order; no unfiltered form. |
+| `select` | `by: role \| program \| socket \| parent \| execution_id`, text `value`; optional `after`, `limit` (default 200, at most 200) | `{store, rows: [AgyCard], has_more, next_after, version}` in host UUID order. |
+| `changes` | `since=0`, `limit=200` (at most 200), optional `ids` (at most 200), `hold_ms` (at most 30000) | `{store, version, has_more, rows: [AgyCard]}` in `(version, host_uuid)` order. |
+| `inputs` | Exact `execution_id`, optional receipt UUIDs `seen`, `newest`, page continuation `after`, and `limit` (default 200, at most 200) | `{complete, inputs, has_more, next_after, version}`; `complete` describes the requested interval, not whether this is its last page. |
+| `events` | Exact `execution_id`, `offset=0`, `limit` (at most 200) | Ordered conversation `rows`, `total`, `epoch`, `next_offset`, `has_more` and identity fields described above. |
+| `turn_reply` | Exact `execution_id`, optional `message_uuid` (otherwise the last input) | That receipt's committed reply, read over its turn's kept-order range. |
+| `receipt` | Exact `execution_id` and `message_uuid` | One stored receipt, behind the durability fence. |
+| `export_original` | Exact `execution_id`, `part: records \| events`, optional `after`, `limit` (default 200, at most 200) | `{execution_id, part, rows, has_more, next_after, cut}`, with the full execution `record` on the first records page. Stored rows only, no files or derived tables. |
+| Unbound `context` | Exact execution/generation, without a private generation `binding` | The published card's context report; bound context is still a native boundary. |
 
-`agy_put` atomically advances a backend-only version on every native record kind, including
-plain execution saves that have no event. `agy_meta` and `agy_versions` are separate from Claude's
-Catalog, cards and sessions. Changes are ordered by `(version, host_uuid)`; the returned `version`
-is complete through the last row while `has_more`, otherwise through the store's head, exactly
-like Catalog `changes`. Pass it as the next `since`; a different `store` identity needs a full resync.
+`changes`, `select`, `list`, `events` and `export_original` apply the 1 MiB page
+rule with at least one row: an indivisible large row travels whole.
+Follow `after=next_after` while `has_more`; for `events`, use `next_offset`; for `changes`, use
+the returned `version` as `since`. A single-record read or mutation reply is never byte-capped.
+The complete-through `changes.version` is the last row's version while `has_more`, otherwise the
+store head in that read transaction. A changed `store` identity requires a full resync.
+Held `changes` use the Reader's existing `data_version` watcher, occupy no worker or read
+transaction, query immediately on registration, and query once more at the hold deadline.
+
+`export_original` records are ordered by `(kind, record_key)`, events by `seq`;
+`next_after` is respectively `[kind, record_key]` or the last sequence. Each row's
+`body` is the stored JSON decoded as a value. Read records, then events, accepting
+the pages as one original only if every `cut: {records_version, events_through}`
+is equal; otherwise restart from the first page. An unknown execution answers
+`None`, and an execution with no events has `events_through: 0` and one empty
+events page. Native conversation files remain the consumer's responsibility.
+
+The `delivery(execution_id, after?, limit ≤ 100)` contract is not yet implemented
+in `agy_reads.answer` or advertised by `Runtime.health`, although it is routed
+to the Reader. Its intended answer is `{results, has_more, next_after, version}`,
+with stored `{result_id, required, state, proof}` rows in result ID order.
+C1 uses it only when advertised; it currently keeps its stored-report display path.
+
+| Code | Meaning |
+| --- | --- |
+| `unfiltered_list` | Neither `execution_ids` nor `socket`; the host refuses before reading rows. |
+| `limit_too_large` | A row limit above 200 or more than 200 execution IDs. |
+| `order_pending` | `events` or `turn_reply` has no published order yet; retryable, `retry_after_ms: 1000`. |
+| `prefix_ambiguous` | Two UUIDs match `resolve`. |
+| `prefix_not_found` | No UUID matches `resolve`. |
+
+These use the existing coded-error envelope. `oc_agy.resolve_id` returns an exact `agy-` ID
+locally and makes one `resolve` request for a prefix, never a `list` or `changes` scan.
+`oc_agy.records` forwards `list`; the host's `unfiltered_list` becomes a `SeatError`, with
+no duplicate client refusal. Reply lines carry exact `agy-` IDs; display labels may stay short.
+`seat_turn.read_state` recognizes the host's `prefix_ambiguous` as its existing
+ambiguous-handle error and `prefix_not_found` as gone, without changing the
+resolver's host error object.
+
+`agy_put` advances the backend-only version only when a record's JSON body changes, including
+plain execution saves that have no event. A changed write marks the card for publication;
+publication takes a new version so feed readers see it. `agy_meta` and `agy_versions` remain
+separate from Claude's Catalog, cards and sessions.
 Selection compares the stored program AP handle and parent launch string verbatim (Claude and
 OpenCode parents work); only socket uses Catalog `socket_core` normalization. Selection has no age window.
 
@@ -1840,19 +1904,21 @@ An AgyCard carries `id`, `execution_id`, `host_uuid`, `backend`, `native_session
 `last_input_at`, `owner`, `durability`, `state`, `phase`, `occupied`, `busy`, `ready`, `archived`,
 `own_turn`, `fully_idle`, `wake_pending`, `tasks: {coverage, count}`, `pending_inputs`,
 `delivery: {complete, required_incomplete, observation_pending, incomplete_count, hook_coverage_known, source}`,
-`terminal_error` and `reasons`. Freshness is explicit: `version` and `agy_version` are the row's native
-change version; `updated_at` is the stored execution's last-write time in epoch seconds, null for
-pre-feed history until its next write. `created` and `recency` also use epoch seconds.
+`terminal_error` and `reasons`, plus `delivery_report` and the published `context` report.
+Freshness is explicit: `version` and `agy_version` are the row's native change version;
+`card_version` equal to `version` means current. A stale or missing card makes phase-bearing
+reads answer `phase: unknown`, reasons `card_stale` or `card_pending`, and `delivery.complete: null`,
+never a stale `done`. `updated_at`, `created` and `recency` use epoch seconds.
 `busy` means phase starting or running; attention can be not busy yet still occupied.
 Phase keeps its six native values; a missing id is an empty selection, never a new native phase.
 
-Cards project stored host facts and `Delivery.report` only, even for live rows: no transcript stat/read,
-context report, observation, reconciliation, receipt mutation or delivery refresh. Hooks, ACP and the
-existing explicit state/context operations retain observation ownership; file progress alone does not
-advance a feed card until an owner stores it. Delivery `source` is `stored host delivery report`, read
-with the card's version and last-write time. `Delivery(create=False)` makes no filesystem calls and leaves
-the report unchanged: unknown stored coverage is incomplete, while positive stored receipts retain their
-qualification even if an artifact directory is now absent. Input rows are ordered by `(accepted_at, message_uuid)`,
+`agy_reads.card_body` is the one card function. The publisher computes delivery and context from stored
+records in its worker thread, then writes by version compare-and-set. Reads only load that card.
+The report keeps scalars and ID lists capped at 200, with full lengths in `<name>_count`;
+proofs remain in stored result records, with the `delivery` page contract pending.
+Published cards also carry P2's additive `card1` body. Context carries the publication's clock and age, not a read-time
+refresh. Observation belongs to native boundaries and the owner-side observer worker, never `state`
+or unbound `context`. Input rows are ordered by the receipt index `(accepted_at, message_uuid)`,
 strictly after `seen` through `newest` inclusive (omitted boundaries mean the beginning/end).
 Each row is `{id, generation, accepted_at, status, consumed, completed, stamp, read}`, with `read`
 projecting native consumption. Missing or reversed boundaries, or an absent execution, return
@@ -1860,8 +1926,71 @@ projecting native consumption. Missing or reversed boundaries, or an absent exec
 
 Terminal errors are `{category, message}` or null. Categories are `provider`, `protocol`, `runtime`,
 `delivery`, `interrupted` and `unknown`; legacy strings still read as runtime errors, never inferred
-interruptions. Explicit native cancellation can report interrupted. Existing operation defaults and
-shapes otherwise remain unchanged.
+interruptions. Explicit native cancellation can report interrupted. C1's temporary adapters accept the
+pre-activation array-shaped `list` and whole feed answers; R7 removes those old-host branches after activation.
+
+### Host lifecycle, close, holds, and Neon account switch (P2 rev 2.6, [ap:DSXMTG])
+
+One host collector (`claude_headless.collector.Collector`), driven from `Host.lifecycle_tick`,
+judges resident Claude and Neon sessions from `card/1` (`scripts/session_card.py` and
+`claude_headless.card_writer`) on card change or deadline (at most 16 judgements/tick and 4 closes
+in flight across both runtimes; class graces: 15 min for `job`/`base`, 3 h for `conductor`/
+`manager`/`standing`/`unknown`, counted no earlier than `meta["lifecycle.collector_epoch"]`).
+Beside the stored read operations above, the `antigravity` method serves these lifecycle and
+account-switch operations (advertised in `health.antigravity_operations`):
+
+| Operation | Parameters | Answer |
+| --- | --- | --- |
+| `close` | `execution_id`, optional `generation`, `only_if_idle: true`, `force: false`, `decider`, `binding`, `timeout: 30.0` (rejects removed `authority` with `ValueError("authority is replaced by decider")` and rejects `item`) | `{execution_id, generation, closed, timed_out, close, card}`. Admits under `command_lock` via `may_close`, commits `state: "closing"` + `close.decider` through `durable()`, then runs host-owned `close_task.run` (`rpc` 30 s → SIGTERM 10 s → SIGKILL 10 s → `close_stuck`, census by binding + release checklist). Caller `timeout` bounds only the wait (`timed_out: true, closed: false`); the close is never cancelled and the generation is never reopened. `force: true` requires a decider kind other than `unknown`/`collector`/`keeper` and also admits `owner: "unknown"` with an alive witnessed frontend (terminate by witness); absent frontends end by census + re-read, never force. |
+| `hold` | `execution_id`, `class` (`tenure` \| `base` \| `stays`), `ref`, optional `expiry`, `decider` | `{hold, card}`. Same session-scoped collector-only hold contract as top-level `hold` (`forgotten` refused; survives resume; clears settled clock). |
+| `release` | `execution_id`, `ref`, `decider` | `{released, hold?, card}`. Records `released: {at, decider}` and restarts the settled clock. |
+| `drain` | `runtime: "neon"`, `decider` (not `unknown`/`collector`/`keeper`), optional `binding`, `timeout: 30.0` | `{gate, closed, not_settled}`. Closes the Neon start gate (`reason: "drain"`), saves the outgoing account's quota reading, and idle-closes every settled Neon session paced at 4 in flight. |
+| `neon_gate` | `action: "status" \| "close" \| "open"`, `decider` (for `close`/`open`; not `unknown`/`collector`/`keeper`), `account: "neon:<label>"` (for `open`), optional `binding` | `{gate, login_account}` (`gate` stored durably in `meta["lifecycle.neon_gate"]`, surviving warm restart and crash; `status` is allowed while stopping). First H2 start initializes the gate closed (`reason: "activation"`). On a switch or `login_changed`, `open` checks in order: machine `neon_quiet == "yes"` (else `not_quiet`), `login_account` matches the enrolled label's SHA-256 identity (else `account_not_expected`), and a fresh `quota_read` succeeds with the `Gemini Models` 5-hour and weekly `remaining_fraction` and `reset_time` (else `validation_required` or `quota_unread`). An unchanged-account reopen after an operator/drain close checks only `login_account`. |
+| `quota_read` | none (internal one-use epoch-bound `token` used only by a pending `neon_gate open`) | Projected `agy --log-file <private> usage --json` payload run under `Runtime.spawn_lock` (the one authority for every harness-started `agy` process), or `neon_gate_closed` / `validation_required`. |
+
+**Codes, deciders, and items (P2 §4.11, §5.2–§5.3).** `SendBusy` adds `closing` ("the native
+frontend is closing; the next input resumes a new generation"), and operator close refusals raise
+`SendBusy` with `may_close`'s code (`own_turn`, `pending_input`, `wake_due`, `retry`,
+`work_unknown`, `schedule`, `schedule_unknown`, `not_ready`, `owner_uncertain`, `closing`, `gone`).
+Every close and forget records a typed `decider` (`DECIDER_KINDS`: `collector`, `keeper`,
+`watch_seat`, `manager`, `dan`, `history`, `session`, `unknown`); a verified live session `binding`
+attests `manager` or `session`. No host verb writes an item's disposition (`dispose_item` and any
+`item` parameter do not exist; card items end only via `cause_gone`, while watch-seat dispositions
+live in the engine's queue). Additive stored fields (`card1` on Catalog cards and `agy_cards.body`,
+`CARD_FORMAT` 3, plus existing `meta` keys `lifecycle.collector_epoch`,
+`lifecycle.envelope_unreviewed_raised` and `lifecycle.neon_gate`) are ignored by older hosts.
+
+**Neon account switch and hard cross-account refusals (P2 §4.8.2).** Every Neon generation launch,
+fork, resume and load passes through `Runtime.admit_generation` under `launch_lock` and again inside
+`Native.setup`'s `Runtime.spawn_lock` (re-read at ready; a refusal at spawn/ready closes the
+generation `no_process` with `setup_refused:<code>`). `antigravity.login_account()` reads
+`~/.gemini/antigravity-cli/antigravity-oauth-token` as JSON, maps `id_token_email` through the
+subscription registry (`oc.sh subscriptions enroll neon:<label> --identity <email>`) to a 16-hex
+SHA-256 `identity` + `neon:<label>`, never reads or stores the `token` object or raw address, and
+fails closed as `neon:unknown`. Comparisons always use `identity` (never the label alone). Every
+resume, load, fork and live `Native.send` compares the generation's stamped `account.identity` with
+the active login (exact duplicate `Send` receipts still return without rewriting); mismatches or
+unreadable/unstamped accounts raise coded host errors (`neon_gate_closed`, `login_changed` which
+also latches the gate closed, `account_unknown`, `account_mismatch`) and write nothing for the
+session — callers start a fresh seat once the gate is open (`may_send` rule 3 also answers
+`account_unknown` for an unstamped absent Neon card).
+
+The switch CLI is `bash scripts/oc.sh neon_switch`:
+- `drain` — closes the start gate, saves outgoing quota, and closes settled Neon sessions;
+- `quiet [--json]` — asks `health(neon_quiet=true)` (falling back locally to `census.agy_processes()`
+  if the host does not answer within 10 s); exits 0 **only** on `yes` (complete `/proc` scan: zero
+  exact `comm == "agy"` processes across all users, zero host-user descriptors on the login file,
+  and unchanged login file stat across the scan; `not_inspected` counts non-host-user tables);
+- `gate status | close | open --account neon:<label>` — manages the durable start gate (`drain` and
+  `gate` answer `not_advertised` on older hosts); on 403 `VALIDATION_REQUIRED`, keeps `validation_url`
+  (extracted by `google.rpc.ErrorInfo` key) in local state only (never Workflowy or Git) and prints
+  the second-verification operator step alongside `oc.sh usage`;
+- `check` — upgrade check verifying login JSON structure, enrollment, and that the installed Neon
+  binary program name is still `agy`.
+
+Activation bootstrap (P2 §8): H2's first start creates the gate closed (`activation`), followed by
+`drain`, `quiet` until `yes`, and `gate open --account neon:<label>`. Full switch procedure and
+allocator quiesce order: [ap:FYI735] and [ap:DSXMTG] §4.8.2 / §8.
 
 Fresh Antigravity frontends now use the existing FIFO/file channels. A host warm restart reattaches the
 **same live ACP process**, native conversation, generation, private context binding and applied choices;

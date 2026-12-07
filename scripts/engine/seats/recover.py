@@ -34,6 +34,8 @@ SCHEMA = (
     ("CREATE TABLE seats_recoveries(id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, at REAL NOT NULL, "
      "tenure INTEGER, outcome TEXT NOT NULL, detail TEXT)",
      "CREATE INDEX seats_recoveries_role ON seats_recoveries(role, at)"),
+    # 2 · P3 E3.2: age index for bounded retention steps
+    ("CREATE INDEX IF NOT EXISTS seats_recoveries_at ON seats_recoveries(at)",),
 )
 
 

@@ -1080,8 +1080,10 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh sea
 
 Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `run_in_background: true`,
 `timeout: 3600000`). No socket, job file or copied session id: the fork's job is the conversation up to this call,
-including this turn's reading. It retains the native agent, model, thinking level and cache affinity;
-`--variant V` changes only the fork's level. A Claude Manager's fork also takes `--model anthropic/M[#V]` (another
+including this turn's reading. It retains the native agent, model, supported thinking level and cache affinity;
+`--variant V` changes only the fork's level. An unsupported inherited native level resolves to the registered
+model default with one explanation line; an unsupported explicit level still refuses.
+A Claude Manager's fork also takes `--model anthropic/M[#V]` (another
 Claude model, e.g. Fable 5.2: a cold cache, its first call writes the conversation again); an OpenCode Manager's
 refuses it. A Claude self-fork also takes `--login parent|default|LABEL`: parent (default) keeps the
 Manager's recorded login (matched by identity) and its credential route, monthly sign-in or annual token (the
@@ -1147,8 +1149,13 @@ For a recorded relay under PARALLEL PROGRAMS [ap:8TRTVQ], use
 `oc.sh peek "[ap:PROG]" --wait-steer "[ap:STEER]" --deadline 2026-11-22T12:50:00Z` in the foreground. It never sends;
 it returns the linked native reply and live disposition or, at cutoff, the evidence it observed.
 
-**The call is its doorbell** (`oc_seat.fork_wait`). It decides after the fork ends, by the Conductors whose
-`launched_by` is the fork (`launched_conductors`), and prints the final message:
+**The call is its doorbell** (`oc_seat.fork_wait`). Success requires the receipt AP-ID as the first nonblank line
+and a populated `Programs:` block later in the final message. Narrative and blank lines may intervene;
+`ROUTE:` and `Worker:` remain requested report metadata, not mandatory presentation evidence. An arbitrary reply
+or reading plan is not a report. A native Manager fork that ends with no tool calls and no report receives one
+continuation through the existing idle-only Send and a stable input receipt; re-arming waits on that same input
+without sending another. It then decides
+by the Conductors whose `launched_by` is the fork (`launched_conductors`), and prints the final message:
 
 | The fork ended … | It rings | Exit |
 |---|---|---|
@@ -1195,6 +1202,8 @@ or `seat wait --socket "[ap:JOB]"`. CAST lists the host-only alias, whose machin
 `config/native-quick-workers.json`, not an installed OpenCode agent/provider. An explicit `agy-` host id or unique prefix stays on Antigravity; its native
 conversation id is separate. Native setup, durable first-input admission and native consumption are separate facts.
 Wait uses the host's phase and requires a landed socket Result plus no required incomplete delivery before success.
+A checkpoint after proved tool-result consumption changes residency to summary only, not delivery to incomplete;
+a checkpoint before consumption remains unresolved.
 Ordinary wait prints one final bounded settlement: exact host/native ids, generation, work qualifiers, socket
 collection, delivery counts and at most three result samples (required unresolved results first), with retained run,
 sample artifact/manifest paths and the explicit `seat info agy-UUID` inspection command. Long diagnostic scalars are
@@ -1353,7 +1362,12 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   nothing reads the posture). One batch is out at a time, except that an urgent item (one the table sends at once)
   goes now, with whatever else waits, as `⚡ Urgent B0008`: it waits neither for the primary's turn to close nor for
   an earlier batch's reply. Before the primary sees a composed batch, it is offered once to the Desk (`oc.sh desk run`,
-  spec [ap:UPUFQU] §8.10): the Desk keeps the items it accepts, and the primary gets the rest under their own positions
+  spec [ap:UPUFQU] §8.10, P3 [ap:Y1I5DT] §E3.1) in a detached transient user unit (`oc-desk-offer-<token>`,
+  `engine/seats/offer_wrapper.py`) so the keeper pass never waits on a Desk start; `batch.reconcile_offers` settles
+  outcomes on a later pass, using monotonic CAS ownership on `seats_batches` (`offering → claimed → accepted |
+  released | withdrawn`) and `batch.confirm_offer` (enforced by `desk rule` and `desk finish`, and by P4 S10
+  `gitwriter.drain` before commit) so no withdrawn Desk run can rule or finish while the primary also holds the
+  batch: the Desk keeps the items it accepts, and the primary gets the rest under their own positions
   (`B0141.2`), the head saying how many went to the Desk. An urgent batch goes to the primary at once first, then its items are offered;
   the Desk answers what it takes. A program's question goes the other way (Dan, [ap:C7XHYT]): a message the inbox held
   by the table's `hold` row (a program's question, or a HALT stated only in its words; a recorded HALT rings as itself)
@@ -1366,7 +1380,8 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   under its current holder's page and left out of an urgent batch's at-once copy (with no urgent item that keeps the
   copy, the batch is offered first). Only the offer is readdressed: the stored item, and what the primary gets when the Desk
   does not take it, keep `role:allocator`.
-  A Desk that cannot start, fails or does not answer within 120 s leaves the whole batch to the primary:
+  A Desk that cannot start, fails, never answers within 120 s (with host-receipt confirmation before withdrawing a
+  claimed launch), or leaves an unstarted offer past 180 s leaves the whole batch to the primary:
   nothing is dropped and no offer is retried. Each line shows where its answer goes, a program's root or a standing role by name
   (`→ allocator`). The primary answers in its own chat, one line per item: `B0007.N → TARGET: …`, with
   `(rules, under [ap:X])` or `(Dan rules)` after the target for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
@@ -1603,8 +1618,10 @@ over is tried again at the next look. It never restarts, stops or thaws the keep
 table|workflowy|step|recovered` composes that message as of now and routes it the same way as a dry run. The same look
 then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E])
 from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
-for its period and an hour more, a service stays down, or the exporter's bookmark stands still while the journal grows,
-and once more when it runs well again; a timer switched off is quiet. `JOBS` also holds the seven parts with no
+for its period and an hour more, a systemd unit in `JOBS` is not installed (`LoadState=not-found`, lasting five minutes),
+a service stays down, or the exporter's bookmark stands still while the journal grows,
+and once more when it runs well again; an installed unit switched off in place is quiet (deleting a listed unit file via
+`--uninstall` raises `UNINSTALLED` until reinstalled or removed from `JOBS`). `JOBS` also holds the seven parts with no
 systemd unit. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
 OpenCode's `/api/info` with its PID (its CPU between two looks, read from `/proc`, is shown and never alarms); the NEXUS
 daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); the Claude
@@ -1648,7 +1665,10 @@ persistent) is the model's look on top of the minute check, for what a script ge
 one fresh Claude seat (Opus 5.5 xhigh) through the Desk's launcher, `memory.seats.start_seat`, with the doctrine
 `agents/memory/engine-daily.md` as its system prompt, and a first message saying where to look and what to check: the
 system up and documented, the documentation against the scripts, the scripts against their files on disk, the files
-against the databases, every listed sentinel present, the health of the six with no systemd unit through their own status commands, the runs, Git, the archives and the sizes, with the minute
+against the databases, every listed sentinel present, the health of the six with no systemd unit through their own status
+commands, landed-vs-live activation drift (installed unit templates, root-installed pinned copies `oc-tripwire` and
+`oc-memory-cap`, resident daemon commit lag verified by component path diff against `origin/main`, and expired dated
+policy exceptions), the runs, Git, the archives and the sizes, with the minute
 check's word at its last look (never told again). The seat may fix documentation (Workflowy pages in place, `docs/*.md`
 committed and pushed), never a script, a unit, a config file or a database; when something is really wrong it tells
 the inbox once (`oc.sh steer --manager --asks --file ‹file›`, refused over 1,500 characters, so the evidence stays in
@@ -1669,8 +1689,9 @@ Program Core's observations: `seat.started`, `seat.ended` (phase done · attenti
 `socket.landed`, `seat.halted`, `seat.gone`, `seat.failed`, `seat.rested`, `seat.stalled`, `seat.waiting` (the
 watches' turn-end verdicts, classed by the delivery table), `timer.fired`, `commitment.changed`, `action.done`. Each row
 is written by the store for the module that records it, inside that module's own transaction; an unknown kind, or a
-kind recorded by a module that is not its writer, is refused. Hourly housekeeping prunes rows older than 30 days, and
-closes watches quiet for 7 days. `oc.sh inbox_agent log` reads it beside `log.jsonl`; `oc.sh meta changes` and
+kind recorded by a module that is not its writer, is refused. Stepped retention (P3 E3.2) prunes rows older than 30 days
+in bounded 500-of-2,000 indexed `(age, rowid)` steps (at most one step or hourly piece per keeper pass), and
+`Switchboard.housekeeping` closes watches quiet for 7 days in a pass of its own. `oc.sh inbox_agent log` reads it beside `log.jsonl`; `oc.sh meta changes` and
 `oc.sh switchboard status` read it too.
 
 ## Program Core and the Switchboard: `oc.sh meta` and `oc.sh switchboard`
@@ -1712,7 +1733,8 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   still works, and the default still reads the daemon's manifest. The keeper also infers new AP-bearing direct
   children in its existing tracked-root child read, within a pass or two; nested records and outside pages wait at
   most about an hour plus snapshot lag. The same hourly snapshot reconciles every stored AP's `carriers`, `node`
-  (only one live carrier) and `seen_at`, never its kind. The step also reads NEXUS journal `births`: explicit
+  (only one live carrier) and `seen_at`, never its kind, in stepped 500-row `ap`-ordered transactions over one compact
+  in-memory carrier map dropped when the cycle finishes (inferred kinds past 500 rows step the same way). The step also reads NEXUS journal `births`: explicit
   `record_kind` values become `source: birth` rows, replacing `inferred` or `backfill`, never `retype` or another
   birth. An unlisted word is stored as `unknown` with the word retained in `rule`; a derivative copies its source's
   stored kind. A missing or unreadable birth leaves inference running. `kindless [--since TIME] [--json]` lists
@@ -2388,7 +2410,7 @@ populations at census time without changing its close eligibility rules.
   when something is worth acting on.
 - `install [--dry-run]`: writes `scripts/systemd/oc-optimizer.{service,timer}` into `/etc/systemd/system` (sudo -n) and
   enables the timer, as `oc.sh engine install` does. A new standing job: only on the Manager's or the Desk's word. The
-  engine's minute check watches it (`oc_engine.JOBS`), quiet while it is not installed.
+  engine's minute check watches it (`oc_engine.JOBS`) and raises `UNINSTALLED` after five minutes if its unit is absent.
 
 ## The allocator overlay
 
@@ -2466,7 +2488,7 @@ OpenRouter start still runs as asked). It warns and never refuses; an unreadable
 `OC_SEAT_POSTURE=off` (the test suite's setting) skips it. Quick Conductors keep Opus first; posture never suggests
 Kimi, but an explicit Kimi choice is allowed. A helper (`--helper` or `--parent-seat`) instead chooses among the four
 DeepSeek subscription pools by room left at start, even without a program: coldest posture band first, with ladder
-order breaking ties. Wall pools and the program's `closed:` families are skipped; its closed set is the allocator's
+order breaking ties. Wall pools and the program's `closed:` families are skipped (and helpers of a background parent or background helper stamp also skip Neon through `background_seat_policy`, while ordinary helpers keep Neon); its closed set is the allocator's
 look unioned with the line its Conductor records in ConductorState `allocator:` or `quick_state.allocator`.
 An agent name alone does not pin a pool: fixed-pool starts, including live proofs and tests, pass `--model`, or the
 program closes the other DeepSeek families. A known closure still binds that model. New helper bases choose at

@@ -2134,15 +2134,17 @@ def then_start(a, program: str | None, sid: str | None = None) -> int | None:
 #   id=oc-seat@helper_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties, never landing on OpenRouter cash unless named in allocator cash_routes or the program line. Explicit --model pins a pool unless its program closes it; company-facing uses its own order. A program line that cannot be read in time binds as last read live (closed_families last_known; the ladders page likewise), so a slow read never starts a helper on a family the line closes, and it never skips the by-room choice (no earlier reading: closes nothing, named in the one line). One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
+#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties, never landing on OpenRouter cash unless named in allocator cash_routes or the program line, and skipping Neon when background is set (background_seat_policy). Explicit --model pins a pool unless its program closes it; company-facing uses its own order. A program line that cannot be read in time binds as last read live (closed_families last_known; the ladders page likewise), so a slow read never starts a helper on a family the line closes, and it never skips the by-room choice (no earlier reading: closes nothing, named in the one line). One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
 # ]
 def helper_seat(agent: str, *, model: str | None = None, variant: str | None = None,
-                program: str | None = None) -> tuple[str, str | None, str | None]:
+                program: str | None = None, background: bool = False) -> tuple[str, str | None, str | None]:
     """(agent, model, variant) for a helper, with or without a program. Ordinary DeepSeek subscription names choose
-    by room at start; --model is a deliberate pool choice, subject to the existing program closures. New helper bases
-    use the same choice with cast names, then keep their fixed model for forks. A program line that cannot be read
-    binds as last read live and still takes the by-room choice, the warning in its one line. Unreadable posture warns
-    and keeps the request unless a known closure requires the old step-down. No new marker or stored helper choice."""
+    by room at start; --model is a deliberate pool choice, subject to the existing program closures. When `background`
+    is True (a background parent or stamp from background_seat_policy.background_role), step_down skips Neon even on a
+    cached or edited helpers ladder; ordinary parents' helpers keep Neon as today. New helper bases use the same choice
+    with cast names, then keep their fixed model for forks. A program line that cannot be read binds as last read live
+    and still takes the by-room choice, the warning in its one line. Unreadable posture warns and keeps the request
+    unless a known closure requires the old step-down. No new marker or stored helper choice."""
     import oc_seat_posture as posture
     if posture.disabled():
         return agent, model, variant
@@ -2180,7 +2182,8 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
         return agent, model, variant
     allowed_cash = (policy["cash_routes"] if policy else frozenset()) | closure.cash_seats()
     rung = posture.step_down(agent, closure.families, ladders, families, model=model,
-                             company_facing=company, bands=bands, cash_routes=allowed_cash)
+                             company_facing=company, bands=bands, cash_routes=allowed_cash,
+                             forbid_neon=background)
     origin = (f"{program}'s allocator line closes {family} ({', '.join(closure.where[family])}): " if closed else "")
     if rung is None:
         raise SystemExit(f"❌ {origin}no rung of the helpers ladder {source} is on an open family "
@@ -2440,13 +2443,17 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
         raise SystemExit(f"❌ attachment: text, not {type(attachment).__name__}: nothing started")
     helper = bool(parent_seat) or helper
     parent = quick_parent(parent_seat) if parent_seat else None   # the one read of the lead, for either backend
+    from background_seat_policy import background_role, check_launch
+    helper_role = "background helper" if parent and parent[0] in _BACKGROUND_PARENTS else None
     if helper:
+        is_background = bool(background_role(standing_role=standing_role, row=row or default_row,
+                                             launcher=launcher, role=helper_role))
         agent, model, variant = helper_seat(agent, model=model, variant=variant,
-                                            program=program or (parent[1] if parent else None))
-    from background_seat_policy import check_launch
+                                            program=program or (parent[1] if parent else None),
+                                            background=is_background)
     try:
         check_launch(agent=agent, model=model, standing_role=standing_role, row=row or default_row,
-                     launcher=launcher, role="background helper" if parent and parent[0] in _BACKGROUND_PARENTS else None)
+                     launcher=launcher, role=helper_role)
     except ValueError as error:
         raise oc_backend.SeatError(f"❌ {error}") from None
     if seat_backend(agent, model) == "antigravity":
@@ -3280,6 +3287,9 @@ RING_LINE = re.compile(r"(?im)^[\s>*`_-]*RING[*`_]*\s*:[*`_\s]*(NOW|AT END)\b(.*
 PROGRAMS_BLOCK = re.compile(r"(?m)^Programs:[ \t]*\n(?:[ \t]*\n)*- \S")
 """seat report's check: a line `Programs:` followed by at least one `- ` line (contract [ap:NO3P6I] §2.5)."""
 
+FORK_REPORT = re.compile(r"\A\[ap:[A-Za-z0-9]+\][ \t]*\n")
+"""A fork report's leading receipt; PROGRAMS_BLOCK checks its disposition after any narrative or metadata."""
+
 RESULT_TAG = "sift-programs--expand"
 """Every fork's result page carries it, so it joins the program-sifting lens the finder digs in."""
 FORK_RESULT_TAG = "prog-fork-result"
@@ -3654,7 +3664,7 @@ In your report, each program you launched has its `- created` line and, below th
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every Manager fork's one first message and inherited-read menu across runtimes: preserve the FORK identity call and Result contract, routing and launch authority, and native advisory context or tool spelling through _native rather than a separate prompt engine.,
+#   comment=Every Manager fork's first message and inherited-read menu: the same-turn reading plan must lead straight to tool calls, and only seat report output is the final reply. Preserve identity, routing, launch authority and native wording through _native.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -3740,7 +3750,8 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         f"Dock, the one this conversation captures into (its number is {session} by the shared stamp; where they "
         "differ, the Dock this conversation uses and its number win). None of the Manager's duties are yours: "
         "you do not talk to Dan, create no session Dock or sub-session, edit no Residue, Board or .oc_config.json, "
-        "and curate and hand off nothing.\n\n"
+        "and curate and hand off nothing. A reading plan is commentary, not a final answer: make its tool calls "
+        "in the same turn and keep working through the report below. Do not end a turn just to announce a plan.\n\n"
         "**What this fork may turn into.** Your job is Dan's request, on its topic. Programs are how such work is "
         "carried, and which ones is yours to decide. You may answer it yourself; find the programs the topic belongs "
         "to and ask them, tell them, follow up with them or resume them; or start one or more quick programs, after "
@@ -4283,11 +4294,11 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
 #   id=oc-seat@_start_manager_fork_agy,
 #   slice_labels=opc-manager,opc-claude-seats,
 #   kind=ast,
-#   comment=Adapt the one Manager fork entry to the existing native owner: bind this shell invocation, match immutable original title/kind words, claim once under the shared per-Manager lock, then reuse native fork, inherited-read packet, Result and exact first-input receipt. No transcript search, second fork engine, context cutoff or age rule.,
+#   comment=Adapt the Manager fork entry to the native owner: bind the invocation and immutable title/kind, resolve explicit versus inherited thinking levels, claim once, then reuse native fork, packet, Result and exact first-input receipt. No transcript search or second fork engine.,
 # ]
 def _start_manager_fork_agy(*, title: str, forklift: bool, doorbell: str | None, variant: str | None,
                             model: str | None, row: str | None, login: str | None, env: dict) -> "ManagerFork":
-    """Native transport adapter for start_manager_fork, not another fork or delivery owner."""
+    """Native start adapter with explicit and inherited levels kept distinct; no second fork or delivery owner."""
     from oc_manager_fork import start_lock
     me = oc_agy.exact_id(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
     binding = env.get("AGY_CONTEXT_BINDING")
@@ -4310,7 +4321,8 @@ def _start_manager_fork_agy(*, title: str, forklift: bool, doorbell: str | None,
     entry, call, background = manager_fork_call(None, title, forklift=forklift, native_witness=witness)
     record = oc_agy.state(host, me)
     own = record.get("labels") or {}
-    choice = oc_backend.agy_launch_choice(model or f"antigravity/{record['model']}", variant or record["effort"])
+    choice = oc_backend.agy_launch_choice(model or f"antigravity/{record['model']}", variant,
+                                          inherited_variant=record["effort"])
     session = own.get("manager_session") or manager_session()
     pending = oc_fork_packet.begin()
     eid, mid = oc_agy.new_execution_id(), str(uuid.uuid4())
@@ -4893,11 +4905,11 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
 #   id=oc-seat@_start_conductor_fork_agy,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Native Antigravity (Neon) Conductor self-fork: proves live Conductor identity via AGY_CONTEXT_BINDING and registry binding, checks antigravity_native_fork capability and context room, transfers adopted wake episodes into the engine's serial handling action (_manual_transfer, _start_adopted_manual_fork_agy) when adopted, or otherwise calls host ACP session/fork with result_required='false', waits for verified choice readback, and delivers the §9.6 Conductor fork prompt unchanged.,
+#   comment=Native Conductor self-fork proves binding and registry identity, resolves explicit versus inherited levels, checks capability and room, and transfers adopted wake episodes to the existing engine action. Otherwise fork with result_required=false, verify choices and deliver the shared prompt.,
 # ]
 def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: str | None = None,
                               allow_high_context: bool = False, env: dict) -> ConductorFork:
-    """Native self-fork for an Antigravity (Neon) Conductor running `oc_seat fork --self` inside its own turn."""
+    """Native Conductor self-fork; a supplied variant is explicit, the base effort is only inherited."""
     me = oc_agy.exact_id(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
     binding = env.get("AGY_CONTEXT_BINDING")
     if not me or not binding:
@@ -4937,7 +4949,8 @@ def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: 
                                      + (f"its live row is {bound[0]}, -{int(bound[1]):03d}" if bound else
                                         "it has no live row") + ")")
     try:
-        choice = oc_backend.agy_launch_choice(f"antigravity/{record['model']}", variant or record.get("effort"))
+        choice = oc_backend.agy_launch_choice(f"antigravity/{record['model']}", variant,
+                                              inherited_variant=record.get("effort"))
     except oc_backend.SeatError as e:
         raise oc_backend.SeatError(f"{e}\n   Nothing started.", e.exit_code) from None
     ctx = oc_agy.context_of(host, me, record)
@@ -5197,7 +5210,7 @@ def _start_return_conductor_fork_claude(record: dict) -> dict:
 def _start_return_conductor_fork_agy(record: dict) -> dict:
     """The Antigravity return door (idle base, ``oc_agy.fork(..., fork_self_binding=None)``): validates the arm
     against the host record and registry, checks adoption/conflict and retained receipts, leaves a busy base pending
-    (never spending an attempt), and delivers the common page prompt."""
+    (never spending an attempt), resolves explicit versus inherited levels, and delivers the common page prompt."""
     import conductor_fork_return as returns_door
     action, attempt, candidate = record["action"], record["attempt"], record["candidate"]
     me, program = str(record["base"]["id"]), record["program"]
@@ -5281,7 +5294,7 @@ def _start_return_conductor_fork_agy(record: dict) -> dict:
             print(f"⚠️  the Conductor's context reading is unknown ({ctx.get('reason') or 'no reading'}); forking "
                   "anyway", flush=True)
         choice = oc_backend.agy_launch_choice(f"antigravity/{base['model']}",
-                                              record.get("variant") or base.get("effort"))
+                                              record.get("variant"), inherited_variant=base.get("effort"))
         eid = record.get("native_id") or oc_agy.new_execution_id()
         mid = str(uuid.uuid4())
         labels = returns_door.return_labels(program=program, core=core, n=n, base_id=me, record=record,
@@ -6584,7 +6597,7 @@ def _turn_end(sid: str):
 #   role=do_wait,
 #   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=Poll OpenCode TurnEnd and proxy facts after an initial 3 s and then 5 s gaps; every waiter repeats session and global active reads and takes one extra settling lap after waiting. Preserve own-turn accounting and 0/2/4/5/9 outcomes. Proxy facts are diagnostics; this waiter never interrupts, archives or deletes the session.,
+#   comment=Poll OpenCode TurnEnd and proxy facts after an initial 3 s and then 5 s gaps, with one extra settling lap after waiting. Preserve own-turn accounting and 0/2/4/5/9 outcomes; final-text collection leaves report success to its caller. Proxy facts never interrupt, archive or delete.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
             result_text: list[str] | None = None) -> int:
@@ -6664,7 +6677,8 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
         if after:
             asst, inherited = asst[after:], []
         total = sum(msg_cost(m) for m in asst)
-        print(f"{'⚠️ ' if phase == 'attention' else '✅'} {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · "
+        print(f"{'⚠️ ' if phase == 'attention' else '✅' if result_text is None else '·'} {sid} idle · "
+              f"{meta.get('kind', 'session')} · {len(asst)} turn(s) · "
               f"${total:.4f} · outcome {outcome_of(msgs)}" + (" · follow-up only (earlier turns excluded)" if after else ""))
         if inherited:
             copied_cost = sum(msg_cost(m) for m in inherited)
@@ -7084,7 +7098,7 @@ def claim_identity(caller) -> tuple[dict | None, str]:
 #   id=oc-seat@fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The existing Manager fork bell across runtimes: native socketless children use oc_agy.wait_turn and exact committed turn_reply rather than one-shot socket collection; retain typed launch lookup RING choices Result requirements handover and existing Inbox claim fallback without another wait owner.,
+#   comment=The Manager fork bell requires a leading receipt and populated Programs block, allowing healthy restated narrative without ROUTE or Worker metadata. A zero-tool native fork gets one continuation; re-arms wait on its existing receipt UUID. Retain launch lookup, RING, handover and Inbox claims.,
 # ]
 def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
               keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic,
@@ -7103,7 +7117,9 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
     takes that no-inbox path when nothing watches its program any more (the engine silent, its watch closed: auto rings
     now with its Conductor's re-arm, program waits on its Conductor). Two or more programs ring once, now, with every launch line. Both waits print
     FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2. Native Manager forks
-    are socketless worker turns, so their existing wait_turn reader supplies the final account."""
+    are socketless worker turns, so their existing wait_turn reader supplies the final account.
+    A leading receipt and populated Programs block qualify, with optional narrative and metadata.
+    A zero-tool native Manager fork receives one stable-receipt continuation; re-arms follow that same input."""
     from engine.switchboard import waiting   # stage 1's own row for this wait (spec VXED27 §18): quiet
     t0 = clock()
     doorbell = doorbell or DEFAULT_FORK_DOORBELL
@@ -7117,11 +7133,46 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             if bell.refused:
                 return oc_backend.EXIT_HANDED_OVER
         final: list[str] = []
-        if oc_backend.is_agy_handle(fork):
-            code = oc_agy.wait_turn(fork, max_s=max_s, superseded=bell.handed_over if bell else None,
-                                    tail=FORK_RESULT_TAIL, result_text=final)
-        else:
-            code = wait_any(fork, max_s, bell.handed_over if bell else None, tail=FORK_RESULT_TAIL, result_text=final)
+        native = oc_backend.is_agy_handle(fork)
+        message_uuid = None
+        while True:
+            if native:
+                code = oc_agy.wait_turn(fork, max_s=max(0, max_s - (clock() - t0)),
+                                       superseded=bell.handed_over if bell else None,
+                                       tail=FORK_RESULT_TAIL, result_text=final, message_uuid=message_uuid)
+            else:
+                code = wait_any(fork, max_s, bell.handed_over if bell else None,
+                                tail=FORK_RESULT_TAIL, result_text=final)
+            report = final[-1].strip() if final else ""
+            header = FORK_REPORT.match(report)
+            reported = bool(header and PROGRAMS_BLOCK.search(report, header.end()))
+            if not native or code != oc_backend.EXIT_DONE or reported or message_uuid is not None:
+                break
+            # A new input, not a replay of the fork or its first Send. Its stable UUID
+            # makes another doorbell observe the same one-time continuation.
+            host = oc_agy.connect()
+            record = oc_agy.state(host, fork) or {}
+            coverage = record.get("hook_coverage") or {}
+            labels = record.get("labels") or {}
+            message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{fork}:manager fork plan continuation"))
+            if labels.get("fork_source") != "manager":
+                break
+            if oc_agy.call(host, "receipt", execution_id=fork, message_uuid=message_uuid) is not None:
+                continue  # Admission can precede prompt(): follow the existing input, never send it again.
+            if coverage.get("state") != "observed" or (coverage.get("counts") or {}).get("PreToolUse") != 0:
+                break
+            if bell and (gone := bell.handed_over()):
+                print(gone, flush=True)
+                return oc_backend.EXIT_HANDED_OVER
+            print(f"↪ {fork} ended with no tool calls and no report; continuing once.", flush=True)
+            oc_agy.deliver(
+                host, fork, record["generation"],
+                "Your last turn announced a reading plan but made no tool calls and did not finish the job. "
+                "Continue the existing assignment now: make the planned reads, do the work, and finish with "
+                "exactly the output of oc.sh seat report: the receipt AP-ID first, then ROUTE:, Worker: and "
+                "Programs:. Do not repeat a launch or any already completed work. If you cannot proceed, "
+                "write that outcome through seat report instead of ending on another plan.",
+                message_uuid, only_if_idle=True)
         if code == oc_backend.EXIT_HANDED_OVER:
             return code
         if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
@@ -7141,10 +7192,10 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
         if code not in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION):
             return code
         # The final text comes from the wait's own native snapshot, never a copied prompt, log or old receipt stub.
-        report = final[-1].strip() if final else ""
-        if code == oc_backend.EXIT_ATTENTION or not report:
+        if code == oc_backend.EXIT_ATTENTION or not reported:
             print(f"⚠️ needs attention: {fork} ended without "
-                  + ("a successful Result." if code == oc_backend.EXIT_ATTENTION else "a final Result."), flush=True)
+                  + ("a successful Result." if code == oc_backend.EXIT_ATTENTION else
+                     "a fork report final message (receipt AP-ID first, then a populated Programs: block)."), flush=True)
             return oc_backend.EXIT_ATTENTION
         hinted = bool(re.search(r"(?m)^Worker:.*·\s*forklift of\b", report))
         try:
@@ -7800,11 +7851,11 @@ def cmd_resume_claude(a) -> int:
 #   id=oc-seat@cmd_resume_agy,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Resume or follow up an ordinary Antigravity seat under context and pre-pass admission with exact per-input attribution; retained standing or background Neon executions refuse before sends or new generations while check-only remains readable. Preserve idle-only delivery native choice readback resume_scope and waiting.,
+#   comment=Resume or follow up an ordinary native seat with explicit and inherited levels kept distinct and exact per-input attribution. Retained standing/background executions refuse before sends or new generations; preserve check-only, idle-only delivery, choice readback, resume_scope and waiting.,
 # ]
 def cmd_resume_agy(a) -> int:
     """`resume` for an Antigravity (Neon) seat: idle-only follow-up on a live generation or native ACP session/resume
-    when the previous owner is gone, with context-target checking, verified choice readback and per-input Result attribution."""
+    when the previous owner is gone, preserving explicit versus inherited levels, verified readback and input attribution."""
     for flag, value in (("--window", a.window), ("--land-by", a.land_by)):
         if value is not None:
             why = "its target is the launch target or planning reference (shown by --check-only); --force sends past it"
@@ -7817,10 +7868,9 @@ def cmd_resume_agy(a) -> int:
     base_model, base_effort = record.get("model"), record.get("effort")
     req_model = getattr(a, "model", None)
     req_variant = getattr(a, "variant", None)
-    explicit_level = req_model and "#" in req_model
     choice = oc_backend.agy_launch_choice(
         model=req_model or f"antigravity/{base_model}",
-        variant=req_variant or (None if explicit_level else base_effort),
+        variant=req_variant, inherited_variant=base_effort,
     )
     ctx = oc_agy.context_of(host, eid, record)
     print(f"🧮 {eid} · {oc_agy.context_line(ctx)}", flush=True)

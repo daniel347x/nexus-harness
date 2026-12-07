@@ -10,6 +10,7 @@ import copy
 from datetime import datetime, timezone
 import json
 import math
+from pathlib import Path
 import re
 import threading
 from typing import NamedTuple
@@ -17,8 +18,9 @@ import uuid
 
 from oc_agy import socket_occupied  # at import: the Reader's processes read no module from disk (reader._NoDiskImport)
 
+from . import lexical
 from .catalog.rules import socket_core
-from .errors import LIMIT_TOO_LARGE, ORDER_PENDING, UNFILTERED_LIST, coded
+from .errors import EVENT_NOT_RETAINED, LIMIT_TOO_LARGE, ORDER_PENDING, UNFILTERED_LIST, coded
 
 LIST_LIMIT = 200  # rows one filtered `list` answers (§5.3); more is refused, never cropped
 ID_LIST_CAP = 200  # ids a stored delivery report keeps per list, its full length under <name>_count (§5.5)
@@ -27,7 +29,7 @@ ORDER_RETRY_MS = 1000  # order_pending's retry_after_ms (§5.3)
 CARD_PENDING, CARD_STALE = 'card_pending', 'card_stale'
 CONTEXT_PENDING = {'ok': False, 'reason': 'card_pending: the context report is published with the card'}
 OPERATIONS = ('state', 'list', 'changes', 'select', 'context', 'card', 'resolve', 'export_original',
-              'inputs', 'events', 'turn_reply')
+              'inputs', 'events', 'tool_step', 'turn_reply')
 PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND = 'prefix_ambiguous', 'prefix_not_found'  # `resolve`'s codes (§5.3)
 # §5.8's byte rule, in this module only: a multi-row page stops before 1 MiB (its envelope's keys inside it), with at
 # least one row; a single record (state, card, receipt, an event row) is answered whole, at the size its writer gave it.
@@ -216,10 +218,11 @@ def resolve(conn, prefix):
 
 
 def marked(conn, limit, skip=()):
-    """Executions whose card is marked for publication (``agy_backfill.card = 0``), newest write first."""
+    """Executions whose card is marked for publication (``agy_backfill.card = 0``), newest write first; a forgotten
+    execution (``agy_backfill.forgotten``, P4 N1.2) is never one: its tombstone card is published by its forget."""
     rows = conn.execute(
         'SELECT b.host_uuid FROM agy_backfill AS b JOIN agy_versions AS v ON v.host_uuid=b.host_uuid '
-        'WHERE b.card=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
+        'WHERE b.card=0 AND b.forgotten=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
         (limit + len(skip),)).fetchall()
     return [row[0] for row in rows if row[0] not in skip][:limit]
 
@@ -333,10 +336,11 @@ def order_backfill_rows(conn):
 
 
 def unordered(conn, limit, skip=()):
-    """Executions whose kept order is owed (``agy_backfill.ordered = 0``), newest write first."""
+    """Executions whose kept order is owed (``agy_backfill.ordered = 0``), newest write first; never a forgotten one
+    (P4 N1.2: nothing rebuilds a tombstone's order)."""
     rows = conn.execute(
         'SELECT b.host_uuid FROM agy_backfill AS b JOIN agy_versions AS v ON v.host_uuid=b.host_uuid '
-        'WHERE b.ordered=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
+        'WHERE b.ordered=0 AND b.forgotten=0 ORDER BY v.updated_at IS NULL, v.updated_at DESC, b.host_uuid LIMIT ?',
         (limit + len(skip),)).fetchall()
     return [row[0] for row in rows if row[0] not in skip][:limit]
 
@@ -444,6 +448,18 @@ def _execution_fields(conn, sid):
                         "WHERE kind='execution' AND host_uuid=? AND record_key=''", (sid,)).fetchone()
 
 
+def refuse_forgotten(conn, sid):
+    """A forgotten execution's stored conversation rows are deleted (P4 rev 2.7 §6.1 N1.2): a range read of it answers
+    the typed ``event_not_retained`` with ``reason: conversation_forgotten``, never an empty page or a crash. Its
+    tombstone record and card stay readable (``state``, ``card``)."""
+    row = conn.execute("SELECT json_extract(body,'$.forgotten.pending') FROM agy_records WHERE kind='execution' "
+                       "AND host_uuid=? AND record_key='' AND json_type(body,'$.forgotten')='object'", (sid,)).fetchone()
+    if row is not None:
+        raise coded(ValueError(f'agy-{sid} was forgotten: its stored conversation rows are deleted; its tombstone '
+                               'and card remain'), EVENT_NOT_RETAINED,
+                    {'reason': 'conversation_forgotten', 'execution_id': 'agy-' + sid, 'forget_pending': bool(row[0])})
+
+
 def _kept_epoch(conn, sid):
     """The execution's current order epoch, or ``order_pending`` while its first build is owed."""
     epoch = order_state(conn, sid)[1]
@@ -482,13 +498,131 @@ def _receipts_after(conn, sid, low=None, high=None, generation=None, limit=None)
     return [json.loads(row[0]) for row in conn.execute(sql, args)]
 
 
-def _event_row(sid, seq, entry):
-    """One conversation row from a stored native entry: the pin's ``Runtime.events`` row, unchanged."""
+_TOOL_STATUS = {'DONE': 'stored', 'RUNNING': 'stored', 'ERROR': 'error', 'INVALID': 'error', 'CANCELED': 'error'}
+_INPUT_PROVENANCE = ('original tool arguments from the retained PreToolUse callback, canonical JSON '
+                     '(not native bytes or key order)')
+_ORIGINAL_PROVENANCE = ('retained original tool result; SHA-256 and size verified against its retention record; '
+                        'model receipt is not asserted')
+
+
+def _step_evidence(conn, sid):
+    """Map retained tool hooks and results once per operation, never mutable execution observations."""
+    hooks_by_step, results_by_step = {}, {}
+    for row in conn.execute(
+            "SELECT body FROM agy_records WHERE kind='hook' AND host_uuid=? "
+            "AND json_extract(body,'$.event') IN ('PreToolUse','PostToolUse') ORDER BY rowid", (sid,)):
+        hook = json.loads(row[0])
+        payload = hook.get('payload')
+        if hook.get('event') not in ('PreToolUse', 'PostToolUse') or not isinstance(payload, dict):
+            continue
+        native, step, generation = payload.get('conversationId'), payload.get('stepIdx'), hook.get('generation')
+        if isinstance(native, str) and type(step) is int and type(generation) is int:
+            hooks_by_step.setdefault((native, step, generation), []).append(hook)
+    for result in records(conn, 'result', sid):
+        native, step, generation = (
+            result.get('native_session_id'), result.get('native_step_index'), result.get('generation'))
+        if isinstance(native, str) and type(step) is int and type(generation) is int:
+            results_by_step.setdefault((native, step, generation), []).append(result)
+    return hooks_by_step, results_by_step
+
+
+def _step_call(entry, hooks_by_step, results_by_step, *, bodies=False):
+    """Derive one step call for pages or snapshots from the same retained evidence.
+
+    Step identity, status and committed output are fixed. First-source-generation hooks may prove
+    a name and canonical original PreToolUse arguments; typed PostToolUse cursor links may select
+    an original without asserting receipt. Only a selected snapshot opens and verifies its
+    artifact. No observation, persistent cache, planner correspondence or mutable delivery fact is read.
+    """
+    from .agy_delivery import canonical, sha
+    row = entry['normalized']
+    key = (entry['native_session_id'], row['step_index'], entry['generation'])
+    hooks = hooks_by_step.get(key, [])
+    members = [hook.get('payload', {}).get('toolCall') for hook in hooks]
+    proved = bool(members) and all(
+        isinstance(call, dict) and isinstance(call.get('id'), str) and call['id']
+        and isinstance(call.get('name'), str) and call['name'] for call in members)
+    if proved:
+        proved = (len({call['id'] for call in members}) == 1
+                  and len({call['name'] for call in members}) == 1)
+    native_call_id = members[0]['id'] if proved else None
+    name = members[0]['name'] if proved else 'unknown tool'
+    input_text, input_bytes, preview = None, None, None
+    pre = [hook['payload']['toolCall'] for hook in hooks if hook['event'] == 'PreToolUse'] if proved else []
+    if pre and all('args' in call for call in pre):
+        try:
+            arguments = [canonical(call['args']) for call in pre]
+            if all(value == arguments[0] for value in arguments):
+                encoded = arguments[0].encode('utf-8')
+                input_text, input_bytes = arguments[0], len(encoded)
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            pass
+        if input_bytes is not None and input_bytes <= 64 * 1024:
+            try:
+                preview = lexical.preview_data(*lexical.parse_record(encoded))
+            except (ValueError, UnicodeError, RecursionError):
+                pass
+    committed = '\n'.join(row.get('content_texts') or [])
+    call = {
+        'block': 0, 'id': 'agy-step-' + str(row['step_index']), 'name': name,
+        'nativeCallId': native_call_id, 'inputBytes': input_bytes, 'previewData': preview,
+        'status': _TOOL_STATUS.get(entry['status'], 'pending-or-missing'),
+        'outputBytes': len(committed.encode('utf-8')), 'outputSource': 'committed-step',
+    }
+    post_cursors = {hook['cursor'] for hook in hooks
+                    if hook['event'] == 'PostToolUse' and 'cursor' in hook}
+    candidates = [result for result in results_by_step.get(key, []) if proved
+                  and result.get('route') == 'injected' and result.get('tool_call_id') == native_call_id
+                  and result.get('completion_cursor') in post_cursors]
+    # Retention keys are UUID5(native, call id, digest); the typed filter fixes
+    # native and call id, so distinct typed records necessarily disagree on digest.
+    original = candidates[0] if len(candidates) == 1 else None
+    if original is not None:
+        call.update(outputBytes=original['source_bytes'], outputSource='retained-original')
+    if not bodies:
+        return call
+    output, provenance, failure = committed, 'committed native tool step', None
+    if original is not None:
+        try:
+            raw = Path(original['artifact_path']).read_bytes()
+            if len(raw) != original['source_bytes']:
+                raise ValueError('retained original size mismatch')
+            if sha(raw) != original['source_sha256']:
+                raise ValueError('retained original SHA-256 mismatch')
+            output = raw.decode('utf-8')
+            provenance = _ORIGINAL_PROVENANCE
+        except (OSError, ValueError, TypeError) as error:
+            failure = ('retained original is not UTF-8' if isinstance(error, UnicodeError) else
+                       str(error) if isinstance(error, ValueError) else
+                       'retained original unavailable: ' + type(error).__name__)
+            call.update(outputBytes=len(committed.encode('utf-8')), outputSource='committed-step')
+    body_limit = (input_bytes or 0) + call['outputBytes'] > 8 * 1024 * 1024
+    return {
+        'call': call, 'bodyLimit': body_limit,
+        'input': None if body_limit else input_text,
+        'inputProvenance': _INPUT_PROVENANCE,
+        'output': None if body_limit else output,
+        'outputProvenance': provenance, 'outputFailure': failure,
+    }
+
+
+def _entry_stamp(entry):
+    stamp = entry.get('created_at')
+    if not isinstance(stamp, str) or not stamp:
+        arrival = entry.get('arrival_at')
+        stamp = (datetime.fromtimestamp(arrival, timezone.utc).isoformat().replace('+00:00', 'Z')
+                 if type(arrival) in (int, float) and math.isfinite(arrival) else None)
+    return stamp
+
+
+def _event_row(sid, seq, entry, hooks=None, results=None):
+    """One conversation row from a stored native entry: v2 projection with one call per GENERIC tool step."""
     from .agy_delivery import canonical
     native, step = entry['native_session_id'], entry['normalized']['step_index']
     row = entry['normalized']
+    tool_step = (row['type'], row['source']) == ('GENERIC', 'MODEL')
     kind = ('user' if (row['type'], row['source']) == ('USER_INPUT', 'USER_EXPLICIT') else
-            'assistant' if (row['type'], row['source']) == ('PLANNER_RESPONSE', 'MODEL') else 'meta')
+            'assistant' if tool_step or (row['type'], row['source']) == ('PLANNER_RESPONSE', 'MODEL') else 'meta')
     texts = row.get('payload_texts') if kind == 'user' else None
     if texts is None:
         texts = row.get('content_texts') or []
@@ -502,20 +636,16 @@ def _event_row(sid, seq, entry):
                     text = text[len('<USER_REQUEST>\n'):end]
                 unwrapped.append(text)
             texts = unwrapped
-    text = '\n'.join(texts)
-    stamp = entry.get('created_at')
-    if not isinstance(stamp, str) or not stamp:
-        arrival = entry.get('arrival_at')
-        stamp = (datetime.fromtimestamp(arrival, timezone.utc).isoformat().replace('+00:00', 'Z')
-                 if type(arrival) in (int, float) and math.isfinite(arrival) else None)
+    text = '' if tool_step else '\n'.join(texts)
     return {
         'seq': seq, 'uuid': str(uuid.uuid5(uuid.UUID(sid), canonical([native, step]))),
         'kind': kind, 'scope': 'main', 'status': 'ok', 'text': text,
-        'textBytes': len(text.encode('utf-8')), 'time': stamp,
+        'textBytes': len(text.encode('utf-8')), 'time': _entry_stamp(entry),
         'generation': entry['generation'], 'native_session_id': native, 'step_index': step,
         'native_type': row['type'], 'native_source': row['source'],
         'native_status': entry['status'], 'model': row.get('model'),
-        'isMeta': kind == 'meta', 'partial': False, 'calls': [],
+        'isMeta': kind == 'meta', 'partial': False,
+        'calls': [_step_call(entry, hooks or {}, results or {})] if tool_step else [],
     }
 
 
@@ -576,12 +706,13 @@ def native_rows_range(store, record, *, start_step=0):
 #   id=opc-manager@Runtime.events,
 #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=A conversation page by agy_event_order range: rows offset to offset+limit of the execution's current order epoch, each native row read by its key; the pin's rows byte for byte, with total, epoch (it names the order epoch, so a pager restarts across a flip) and next_offset. order_pending until the first build; never observes, sorts history or writes.,
+#   comment=A conversation page by agy_event_order range under schema_version 2 and epoch agy-rows/2: explicit user and planner prose stay unchanged; each GENERIC/MODEL tool step is an empty-text assistant carrier with one agy-step-N call enriched from first-source-generation retained hooks and typed retained originals; other rows keep metadata text. order_pending until the first build; never observes, sorts history, reads mutable observations or writes.,
 # ]
 def events_page(conn, execution_id, offset=0, limit=100):
-    """One stored conversation page by range (§5.8, §6 R3): the pin's ``Runtime.events`` answer, read through the
-    kept order instead of sorting the execution's history. Reobserved steps keep their first source generation; the
-    epoch string names the order epoch."""
+    """One stored conversation page by range (§5.8, §6 R3; schema_version 2): read through the kept order
+    instead of sorting history. Each GENERIC/MODEL tool step projects as an empty-text assistant carrier with
+    one call derived from first-source-generation retained evidence; identity, status and committed output are
+    fixed while name, input and original output enrichment may differ on a later read."""
     if type(offset) is not int or offset < 0:
         raise ValueError('events offset must be a nonnegative integer')
     if type(limit) is not int or limit < 1:
@@ -591,6 +722,7 @@ def events_page(conn, execution_id, offset=0, limit=100):
     fields = _execution_fields(conn, sid)
     if fields is None:
         return None
+    refuse_forgotten(conn, sid)
     epoch = _kept_epoch(conn, sid)
     last = order_last(conn, sid, epoch)
     total = last[0] + 1 if last else 0
@@ -598,12 +730,65 @@ def events_page(conn, execution_id, offset=0, limit=100):
         'SELECT o.ord, r.body FROM agy_event_order AS o LEFT JOIN agy_records AS r '
         "ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
         'WHERE o.host_uuid=? AND o.epoch=? AND o.ord>=? AND o.ord<? ORDER BY o.ord'), (sid, epoch, offset, offset + limit))
-    rows = [_event_row(sid, seq, entry) for seq, entry in entries]
+    hooks, results = (_step_evidence(conn, sid) if any(
+        (entry['normalized']['type'], entry['normalized']['source']) == ('GENERIC', 'MODEL')
+        for _, entry in entries) else ({}, {}))
+    rows = [_event_row(sid, seq, entry, hooks, results) for seq, entry in entries]
     more = offset + len(rows) < total
     store = identity(conn)
-    return {'schema_version': 1, 'store': store, 'execution_id': fields[0], 'host_uuid': sid, 'generation': fields[1],
-            'epoch': f'agy-rows/1:{store}:{sid}:{epoch}', 'offset': offset, 'total': total, 'has_more': more,
+    return {'schema_version': 2, 'store': store, 'execution_id': fields[0], 'host_uuid': sid, 'generation': fields[1],
+            'epoch': f'agy-rows/2:{store}:{sid}:{epoch}', 'offset': offset, 'total': total, 'has_more': more,
             'next_offset': offset + len(rows) if more else None, 'rows': rows}
+
+
+# @beacon[
+#   id=opc-manager@agy_reads.tool_step_read,
+#   slice_labels=opc-manager,opc-rows,opc-neon-host,
+#   kind=ast,
+#   comment=Read one committed tool step by agy_event_order identity index with its stored identity and bodies for the App snapshot seam: canonical original PreToolUse arguments when proved and committed step output or its typed SHA-256-verified retained original without asserting model receipt. Combined 8 MiB body limit; synchronous stored evidence only on core or Reader.,
+# ]
+def tool_step_read(conn, execution_id, native_session_id, step_index, block):
+    """Read one stored step's identity and bodies through the page's shared derivation, using the kept order's
+    identity index. Returns None for an unknown execution; a forgotten execution raises event_not_retained;
+    a missing step, non-tool step or nonzero block raises ValueError. Bodies above 8 MiB are omitted with
+    bodyLimit=True, never cropped."""
+    from .agy_delivery import canonical
+    from .antigravity import host_id
+    sid = host_id(execution_id)
+    fields = _execution_fields(conn, sid)
+    if fields is None:
+        return None
+    refuse_forgotten(conn, sid)
+    if type(block) is not int or block != 0:
+        raise ValueError('tool_step block must be zero')
+    if not isinstance(native_session_id, str) or type(step_index) is not int:
+        raise ValueError('tool_step names no committed native step')
+    epoch = _kept_epoch(conn, sid)
+    matched = _kept_rows(conn, (
+        'SELECT o.ord, r.body FROM agy_event_order AS o LEFT JOIN agy_records AS r '
+        "ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
+        'WHERE o.host_uuid=? AND o.epoch=? AND o.native_session_id=? AND o.step_index=?'),
+        (sid, epoch, native_session_id, step_index))
+    if not matched:
+        raise ValueError('tool_step names no committed native step')
+    entry = matched[0][1]
+    from .agy_delivery import canonical, sha
+    row = entry['normalized']
+    if (row['type'], row['source']) != ('GENERIC', 'MODEL'):
+        raise ValueError('tool_step names a non-tool native step')
+    native_session_id, step_index = entry['native_session_id'], row['step_index']
+    hooks, results = _step_evidence(conn, sid)
+    selected = _step_call(entry, hooks, results, bodies=True)
+    store = identity(conn)
+    return {
+        'schema_version': 2, 'epoch': f'agy-rows/2:{store}:{sid}:{epoch}',
+        'execution_id': fields[0], 'host_uuid': sid, 'execution_generation': fields[1],
+        'uuid': str(uuid.uuid5(uuid.UUID(sid), canonical([native_session_id, step_index]))),
+        'generation': entry['generation'], 'native_session_id': native_session_id,
+        'step_index': step_index, 'time': _entry_stamp(entry),
+        'recordSha256': row['cursor'].rsplit(':', 1)[-1],
+        **selected,
+    }
 
 
 # @beacon[
@@ -623,6 +808,7 @@ def inputs_page(conn, execution_id, seen=None, newest=None, after=None, limit=LI
     answer = {'complete': False, 'inputs': [], 'has_more': False, 'next_after': None, 'version': head(conn)}
     if _execution_fields(conn, sid) is None:
         return answer
+    refuse_forgotten(conn, sid)
     low = _receipt_position(conn, sid, seen) if seen is not None else None
     high = _receipt_position(conn, sid, newest) if newest is not None else None
     if (seen is not None and low is None) or (newest is not None and high is None):
@@ -659,6 +845,7 @@ def turn_reply_page(conn, execution_id, message_uuid=None):
     fields = _execution_fields(conn, sid)
     if fields is None:
         return None
+    refuse_forgotten(conn, sid)
     mid = message_uuid if message_uuid is not None else fields[2]
     if mid is None:
         return None
@@ -767,7 +954,7 @@ def _bounded(report):
 #   id=opc@agy_card,
 #   slice_labels=opc-neon-host,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, today's work_status and bounded delivery report, context at publication, and card1 from neon_card using the current generation's stored source and the same full report; never observes or runs for a read.,
+#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, work_status and card1 from the same current-generation source and full delivery report, bounded delivery and context at publication; never observes or runs for a read.,
 # ]
 def card_body(store_like, record):
     """One execution's card from its stored records (§5.5): today's card without ``version``, ``agy_version``,
@@ -781,6 +968,8 @@ def card_body(store_like, record):
     the report never lags the boundary's own handling and its history-sized decode never runs on the loop."""
     if getattr(_reading, 'depth', 0):
         READ_COUNTS['card_computes_on_read'] += 1  # §7 T3: computed under a read (never, by N1)
+    if record.get('forgotten'):
+        return tombstone_card(record)  # P4 N1.2: a tombstone's card reads no row its forget deletes
     from .agy_context import context_report
     from .agy_delivery import Delivery
     from .antigravity import work_status
@@ -792,7 +981,7 @@ def card_body(store_like, record):
         # A partial observation never reads settled (§5.6): the observer has not finished applying it.
         report.update(observation_pending=True, complete=False,
                       observation_reason=report.get('observation_reason') or 'native observation is not reconciled yet')
-    status = work_status(record, report)
+    status = work_status(record, report, source=source)
     return {**_record_fields(record), **status, 'busy': status['phase'] in ('starting', 'running'),
             'delivery': {**{key: report[key] for key in (
                 'complete', 'required_incomplete', 'observation_pending', 'hook_coverage_known')},
@@ -801,6 +990,61 @@ def card_body(store_like, record):
             'delivery_report': _bounded(report),
             'context': context_report(store_like, record, delivery),
             'card1': neon_card(record, source=source, delivery=report)}
+
+
+# @beacon[
+#   id=opc-neon-host@agy_reads.tombstone_card,
+#   slice_labels=opc-neon-host,opc-stores,
+#   kind=ast,
+#   comment=A forgotten execution's card from its tombstone record alone (P4 N1.2): record fields, archived, top-level forgotten {at, decider, pending} and forget_pending (History's prune completes on forgotten without pending), an unknown delivery report and context, and card1 with forgotten; reads no row the forget deletes.,
+# ]
+def tombstone_card(record):
+    """The card of a forgotten execution (P4 rev 2.7 §6.1 N1.2), from the tombstone record only, cheap enough for the
+    forget's own transaction: today's fields with ``archived``, the tombstone's ``forgotten`` (with ``pending`` while
+    the deleter runs) and ``forget_pending``, no delivery or context report, and ``card1`` with ``forgotten``."""
+    from .antigravity import work_status
+    from .card_writer import neon_card
+    forgotten = copy.deepcopy(record['forgotten'])
+    reason = 'forgotten: this execution was forgotten; its stored rows are deleted and its tombstone remains'
+    status = work_status(record, _NO_REPORT)
+    status.update(delivery_attention=None, reasons=[reason])
+    return {**_record_fields(record), **status, 'archived': True, 'busy': False,
+            'delivery': {'complete': None, 'required_incomplete': None, 'observation_pending': None,
+                         'hook_coverage_known': None, 'incomplete_count': None, 'source': 'stored host delivery report'},
+            'delivery_report': {'complete': None, 'required_incomplete': None, 'incomplete_result_ids': [],
+                                'incomplete_result_ids_count': 0, 'observation_pending': None,
+                                'observation_reason': None, 'hook_coverage_known': None, 'reason': reason,
+                                'total_results': None, 'states': {}, 'source': 'stored host delivery report'},
+            'context': {'ok': False, 'reason': reason, 'generation': record.get('generation')},
+            'forgotten': forgotten, 'forget_pending': bool(forgotten.get('pending')),
+            'card1': neon_card(record, source={}, delivery=None)}
+
+
+def closed_with_proof(conn, host_uuid):
+    """Seam 7 [binding] (P4 rev 2.7 §6.1): the execution's current ``card/1`` (not ``writer.behind`` or stalled) names
+    its current generation, ``process.state == 'absent'`` with ``absence_proved``, and ``close.state`` is not
+    ``closing``. Read from the stored card only, as History's ``_neon_closed_with_proof`` reads it."""
+    from session_card import from_neon_body
+    answer = stored_card_answer(conn, 'agy-' + host_uuid)
+    record = get(conn, 'execution', host_uuid)
+    if answer is None or record is None or not isinstance(answer.get('card'), dict) or answer.get('card_pending'):
+        return False  # no card published yet: nothing reads closed
+    try:
+        c1 = from_neon_body(answer['card'], version=answer['version'], card_version=answer['card_version'],
+                            card_pending=False, store_identity=answer['store'])
+    except ValueError:
+        return False  # a card body card/1 cannot read is not proof
+    if not isinstance(c1, dict) or c1.get('format') != 'card/1':
+        return False
+    writer = c1.get('writer') if isinstance(c1.get('writer'), dict) else {}
+    if writer.get('behind') is True or writer.get('stalled') is True:
+        return False
+    if type(c1.get('generation')) is not int or c1['generation'] != record.get('generation'):
+        return False
+    process = c1.get('process') if isinstance(c1.get('process'), dict) else {}
+    close = c1.get('close') if isinstance(c1.get('close'), dict) else {}
+    return (process.get('state') == 'absent' and process.get('absence_proved') is True
+            and close.get('state') != 'closing')
 
 
 def _card_context(record, card):
@@ -815,9 +1059,12 @@ def _card_context(record, card):
 def _unsettled(record, card, reason):
     """The card a read answers while the stored one is stale or absent (§5.7): phase unknown, delivery.complete null,
     and the record-derived fields from the record. Never a computed card or report."""
-    from .antigravity import work_status
-    status = work_status(record, _NO_REPORT)
-    status.update(phase='unknown', delivery_attention=None, reasons=[reason])
+    from .antigravity import terminal_error
+    # A stale read has no phase to compute. Keep the legacy metadata without building a card on a read (P1 T3).
+    error = terminal_error(record.get('terminal_error'))
+    status = {'phase': 'unknown', 'delivery_attention': None, 'terminal_error': error, 'reasons': [reason],
+              'ready': bool(record.get('setup_complete') and record.get('choices', {}).get('verified') and
+                            record.get('owner') == 'owned' and record.get('durability') == 'verified' and not error)}
     summary = dict((card or {}).get('delivery') or {'required_incomplete': None, 'observation_pending': None,
                                                      'hook_coverage_known': None, 'incomplete_count': None,
                                                      'source': 'stored host delivery report'})
@@ -1093,14 +1340,15 @@ def _context(conn, execution_id, generation, **_):
 #   id=opc-neon-host@agy_reads.answer,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=The one answer for every stored Neon operation, on the Reader or the core: never writes, never computes a card, refuses an unfiltered list, bounds pages by rows and bytes (limit and id lists at most 200, else limit_too_large; multi-row pages under 1 MiB with at least one row; one record whole); a stale or absent card answers phase unknown,
+#   comment=The one answer for every stored Neon operation (including v2 events and tool_step), on the Reader or the core: never writes, never computes a card, refuses an unfiltered list, bounds pages by rows and bytes (limit and id lists at most 200, else limit_too_large; multi-row pages under 1 MiB with at least one row; one record whole); a stale or absent card answers phase unknown,
 # ]
 def answer(conn, operation, **params):
     """The one answer for a stored Neon operation over ``conn`` (the core's connection, or a Reader worker's
     read-only one, in its one read transaction): ``state``, ``card``, ``list``, ``changes``, ``select``,
-    ``receipt``, ``resolve``, ``export_original``, unbound ``context`` and the range reads ``inputs``, ``events`` and
-    ``turn_reply``, from stored rows: never a write, an observation, a card or a report computation, or a sort of an
-    execution's history. ``limit`` and the id lists are bounded (§5.3); multi-row pages by rows and bytes (§5.8)."""
+    ``receipt``, ``resolve``, ``export_original``, unbound ``context`` and the kept-order reads ``inputs``,
+    ``events``, ``tool_step`` and ``turn_reply``, from stored rows: never a write, an observation, a card or a
+    report computation, or a sort of an execution's history. ``limit`` and the id lists are bounded (§5.3);
+    multi-row pages by rows and bytes (§5.8)."""
     _reading.depth = getattr(_reading, 'depth', 0) + 1  # card_body counts a card computed under it (§7 T3)
     try:
         _bounds(params)
@@ -1111,6 +1359,8 @@ def answer(conn, operation, **params):
                 if cut:
                     page.update(rows=rows, has_more=True, next_offset=page['offset'] + len(rows))
             return page
+        if operation == 'tool_step':
+            return tool_step_read(conn, **params)
         if operation == 'inputs':
             return inputs_page(conn, **params)
         if operation == 'turn_reply':

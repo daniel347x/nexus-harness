@@ -35,6 +35,8 @@ SCHEMA = (
      "role TEXT, tenure INTEGER, session TEXT, sender TEXT, kind TEXT, class TEXT NOT NULL, text TEXT NOT NULL, "
      "created_at REAL NOT NULL, state TEXT NOT NULL, detail TEXT)",
      "CREATE INDEX seats_deliveries_key ON seats_deliveries(key)"),
+    # 2 · P3 E3.2: age index for bounded retention steps
+    ("CREATE INDEX IF NOT EXISTS seats_deliveries_created_at ON seats_deliveries(created_at)",),
 )
 ROLE_PREFIX, PROGRAM_PREFIX, SOCKET_PREFIX = "role:", "program:", "socket:"
 MANAGER = "manager"
@@ -112,6 +114,12 @@ def tenure_of(store, handle: str) -> Tenure | None:
     return tenures._tenure(rows[0]) if rows else None
 
 
+# @beacon[
+#   id=engine-seats@address_resolve,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Resolves standing-role addresses (manager, role:R, bare role name, or any tenure's page/session in seats_tenures) to the current holder with a one-line .redirect when an ended tenure was named. Leaves program:, socket:, and non-standing cc-/ses_/agy- handles unresolved without reading Meta.,
+# ]
 def resolve(seats, address: str, *, inbox_health: str | None = None) -> Resolved:
     """The address as it stands now. ``inbox_health``: the inbox's health state when the caller already read it."""
     text = str(address or "").strip()
@@ -136,6 +144,12 @@ def resolve(seats, address: str, *, inbox_health: str | None = None) -> Resolved
     return Resolved(text, "session" if _SESSION.match(text) else "program", target=text)
 
 
+# @beacon[
+#   id=engine-seats@address_deliver,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Resolves a standing-role address via address.resolve and sends once through the engine Door. Refuses non-role addresses (including literal manager) and unheld roles.,
+# ]
 def deliver(seats, address: str, text: str, *, label, key: str | None = None, when: str = "now",
             sender: str | None = None, kind: str | None = None, now: float | None = None) -> Delivery:
     """Send ``text`` to the holder of the role ``address`` names, once per ``key`` (default: a fresh one). Raises
