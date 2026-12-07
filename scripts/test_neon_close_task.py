@@ -670,3 +670,244 @@ def test_pre_invocation_stamps_turned_generation_without_prompt(feed, monkeypatc
         assert session.record['turn_started_by'] == 'runtime'
         assert feed.store.agy_get('execution', session.sid)['turned_generation'] == 2
     asyncio.run(scenario())
+
+
+def _birth_record(tmp_path, **overrides):
+    """A proved ready, never-turned Neon execution record with no transcript reference."""
+    import uuid
+    from claude_headless.antigravity import HOOK_EVENTS
+    from claude_headless.store import private_dir
+    sid = str(uuid.uuid4())
+    run = private_dir(tmp_path / 'runs' / sid)
+    record = {
+        'host_uuid': sid, 'execution_id': 'agy-' + sid, 'backend': 'antigravity',
+        'generation': 1, 'native_session_id': str(uuid.uuid4()), 'run_dir': str(run),
+        'model': 'gemini-4-neon', 'effort': 'xhigh', 'owner': 'owned', 'durability': 'verified',
+        'state': 'ready', 'setup_complete': True, 'context_epoch': 0,
+        'choices': {'verified': True, 'native_model_id': 'gemini-4-neon-xhigh'},
+        'own_turn': 'idle', 'tasks': {'coverage': 'unknown', 'items': []},
+        'wake_pending': None, 'fully_idle': None, 'pending_inputs': [],
+        'active_response': None, 'final_response': None, 'turned_generation': None,
+        'last_hook_reference': None, 'schedule_denied': [],
+        'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': None},
+        'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
+        'labels': {'kind': 'seat'}, 'role': 'worker',
+    }
+    record.update(overrides)
+    return record
+
+
+def _run_birth_worker_job(store, record):
+    """Run agy_observer_worker.run_job directly against the snapshot and collect decoded messages."""
+    import json
+    from claude_headless import agy_observer_worker
+    messages = []
+
+    def send(message, payload=b'', raw=False):
+        if raw:
+            header_size, payload_size = agy_observer_worker._PREFIX.unpack(message[:agy_observer_worker._PREFIX.size])
+            header_start = agy_observer_worker._PREFIX.size
+            header = json.loads(message[header_start:header_start + header_size])
+            body = message[header_start + header_size:header_start + header_size + payload_size]
+            messages.append((header, body))
+        else:
+            messages.append((message, payload))
+
+    request = {
+        'type': 'job', 'sid': record['host_uuid'], 'generation': record['generation'], 'attempt': 1,
+        'db': str(Path(store.root) / 'host.sqlite3'),
+        'reference': None, 'baseline': None, 'dues': ['adoption'], 'quiet': True, 'owner': None,
+    }
+    agy_observer_worker.run_job(request, send)
+    return messages
+
+
+@pytest.mark.parametrize('case,overrides,extra_kind', [
+    ('active_response', {'active_response': 'rpc-first-input'}, None),
+    ('pending_inputs', {'pending_inputs': ['00000000-0000-4000-8000-000000000201']}, None),
+    ('pending_message_uuids', {'pending_message_uuids': ['00000000-0000-4000-8000-000000000202']}, None),
+    ('current_gen_last_input_uuid_gen1', {'last_input_uuid': '00000000-0000-4000-8000-000000000203'}, None),
+    ('current_gen_last_input_uuid_gen2', {
+        'generation': 2,
+        'generation_history': [{'generation': 1, 'last_input_uuid': '00000000-0000-4000-8000-000000000203'}],
+        'last_input_uuid': '00000000-0000-4000-8000-000000000204',
+    }, None),
+    ('turned_generation_equals_generation', {'turned_generation': 1}, None),
+    ('pre_invocation_gt_zero', {'hook_coverage': {'state': 'observed', 'counts': {'PreInvocation': 1, 'Stop': 0}}}, None),
+    ('stop_gt_zero', {'hook_coverage': {'state': 'observed', 'counts': {'PreInvocation': 0, 'Stop': 1}}}, None),
+    ('final_response_set', {'final_response': {'stopReason': 'end_turn'}}, None),
+    ('fully_idle_true', {'fully_idle': True}, None),
+    ('fully_idle_false', {'fully_idle': False}, None),
+    ('setup_incomplete', {'setup_complete': False}, None),
+    ('choices_unverified', {'choices': {'verified': False}}, None),
+    ('state_initializing', {'state': 'initializing'}, None),
+    ('own_turn_running', {'own_turn': 'running'}, None),
+    ('last_hook_reference_set', {'last_hook_reference': {'conversationId': 'c', 'transcriptPath': '/tmp/t'}}, None),
+    ('committed_native_row', {}, 'native'),
+    ('current_gen_receipt', {}, 'receipt'),
+])
+def test_birth_proof_strictly_excludes_every_first_input_and_turn_fact(tmp_path, case, overrides, extra_kind):
+    """Rule B negative controls: every excluded fact prevents birth-proof reconciliation."""
+    from claude_headless.store import Store
+    store = Store(tmp_path / 'host')
+    try:
+        record = _birth_record(tmp_path, **overrides)
+        store.agy_put('execution', record['host_uuid'], record)
+        if extra_kind == 'native':
+            store.agy_put('native', record['host_uuid'], {
+                'generation': record['generation'], 'status': 'DONE',
+                'normalized': {'step_index': 0, 'cursor': '1:0:10:aa', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
+            }, '1:0:10:aa')
+        elif extra_kind == 'receipt':
+            mid = '00000000-0000-4000-8000-000000000299'
+            store.agy_put('receipt', record['host_uuid'], {
+                'message_uuid': mid, 'generation': record['generation'], 'status': 'accepted'}, mid)
+        messages = _run_birth_worker_job(store, record)
+        assert len(messages) == 1
+        header, _ = messages[0]
+        assert header['type'] == 'error', (case, header)
+        assert header['reason'] == 'no native transcript reference is known yet'
+        stored = store.agy_get('execution', record['host_uuid'])
+        assert stored['tasks']['coverage'] == 'unknown'
+        assert stored['wake_pending'] is None
+    finally:
+        store.db.close()
+
+
+def test_birth_proof_accepts_inherited_last_input_and_preserves_unproved_earlier_tasks(tmp_path):
+    """Rule B allows inherited prior-generation last_input_uuid and SessionStart, and never fabricates empty work."""
+    import json
+    from claude_headless import agy_observer_worker
+    from claude_headless.store import Store
+    store = Store(tmp_path / 'host')
+    try:
+        # Unused resumed gen 2 with inherited last_input_uuid and SessionStart hook count (no PreInvocation/Stop).
+        record = _birth_record(
+            tmp_path, generation=2, turned_generation=1,
+            generation_history=[{'generation': 1, 'last_input_uuid': '00000000-0000-4000-8000-000000000301'}],
+            last_input_uuid='00000000-0000-4000-8000-000000000301',
+            hook_coverage={'state': 'observed', 'counts': {'SessionStart': 1, 'PreInvocation': 0, 'Stop': 0}},
+        )
+        store.agy_put('execution', record['host_uuid'], record)
+        messages = _run_birth_worker_job(store, record)
+        assert len(messages) == 1
+        header, payload = messages[0]
+        assert header['type'] == 'frame' and header['birth_proof'] is True and header['complete'] is True
+        decoded = agy_observer_worker.decode_frame(header, payload)
+        assigned = {key: json.loads(val) for key, _, val in decoded['keys']}
+        assert assigned['tasks'] == {'coverage': 'complete', 'items': []}
+        assert assigned['wake_pending'] is False
+        assert assigned['settled_since'] is not None
+
+        # An unproved earlier-generation running task must stay unknown (never fabricated empty).
+        unproved = _birth_record(
+            tmp_path, generation=2, turned_generation=1,
+            generation_history=[{'generation': 1, 'owner_evidence': {'generation': 1, 'process_absent': False, 'lock_held': True}}],
+            tasks={'coverage': 'unknown', 'items': [{'id': 'prior/task-1', 'generation': 1, 'state': 'running', 'end_reason': None}]},
+        )
+        store.agy_put('execution', unproved['host_uuid'], unproved)
+        messages2 = _run_birth_worker_job(store, unproved)
+        assert len(messages2) == 1
+        header2, _ = messages2[0]
+        assert header2['type'] == 'nothing' and header2['complete'] is True
+        stored2 = store.agy_get('execution', unproved['host_uuid'])
+        assert stored2['tasks']['coverage'] == 'unknown' and stored2['wake_pending'] is None
+        assert stored2['tasks']['items'][0]['state'] == 'running'
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('race', [
+    'send_first_input',
+    'in_memory_first_input',
+    'in_memory_transcript_reference',
+    'stored_source_reference',
+])
+def test_birth_proof_frame_rejects_when_first_input_or_reference_lands_before_commit(tmp_path, race):
+    """Rule B race guard: a first input or transcript reference landing between check and commit voids the frame."""
+    from claude_headless.antigravity import Runtime
+    from claude_headless.store import Store
+
+    async def scenario():
+        store = Store(tmp_path / 'host')
+        runtime = None
+        try:
+            record = _birth_record(tmp_path)
+            store.agy_put('execution', record['host_uuid'], record)
+            fake_host = SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={})
+            runtime = Runtime(fake_host)
+            runtime.OBSERVER_QUIET_S = 0
+            session = Native(runtime, store.agy_get('execution', record['host_uuid']), None, None)
+            session.save()
+            runtime.sessions[session.sid] = session
+            runtime._watch(session).unobserved = True
+
+            # Hold queued frames between worker emission and apply_frame so we can inject the race deterministically.
+            held, original_schedule = [], runtime._observer_schedule
+
+            def hold_schedule():
+                job = runtime.observer.job
+                if job is not None and job.frames:
+                    held.append(job.frames[0][0])
+
+            runtime._observer_schedule = hold_schedule
+            await runtime._observer_spawn()
+            await runtime.observer_tick()
+            deadline = time.monotonic() + 10
+            while not held and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            assert held and held[0]['birth_proof'] is True
+
+            # Inject the concurrent race BEFORE apply_frame commits.
+            if race == 'send_first_input':
+                async def noop_prompt(mid):
+                    return None
+                session.prompt = noop_prompt
+                await session.send(1, '00000000-0000-4000-8000-000000000401', 'First input.', 'First input.')
+            elif race == 'in_memory_first_input':
+                # Pure in-memory mutation (records_version unchanged) must STILL reject on birth_proof_record.
+                session.record['active_response'] = 'rpc-in-memory-race'
+            elif race == 'in_memory_transcript_reference':
+                # Pure in-memory transcript reference (records_version unchanged) must STILL reject.
+                session.last_hook_reference = {
+                    'conversationId': session.record['native_session_id'],
+                    'transcriptPath': str(tmp_path / 'transcript.jsonl'),
+                    'artifactDirectoryPath': str(tmp_path),
+                }
+            elif race == 'stored_source_reference':
+                store.agy_put('source', session.sid, {
+                    'generation': 1, 'path': str(tmp_path / 'transcript.jsonl'),
+                    'artifact_root': str(tmp_path), 'ok': True, 'prefix_ok': True, 'pending': False,
+                }, 1)
+
+            runtime._observer_schedule = original_schedule
+            original_schedule()
+            deadline = time.monotonic() + 5
+            while runtime.observer.job is not None and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+
+            assert runtime.observer.outcomes.get('void') == 1
+            assert not runtime.observer.outcomes.get('applied')
+            assert session.record['tasks']['coverage'] == 'unknown'
+            assert session.record['wake_pending'] is None
+            assert session.record.get('settled_since') is None
+            stored = store.agy_get('execution', session.sid)
+            assert stored['tasks']['coverage'] == 'unknown'
+            assert stored['wake_pending'] is None
+
+            # On a sent first input, the follow-up observer job must refuse birth proof (error, never applied).
+            if race == 'send_first_input':
+                runtime.observer.next_step_at = 0.0
+                await runtime.observer_tick()
+                deadline = time.monotonic() + 10
+                while runtime.observer.job is not None and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                assert runtime.observer.outcomes.get('error') == 1
+                assert not runtime.observer.outcomes.get('applied')
+                assert session.record['tasks']['coverage'] == 'unknown'
+                assert session.record['wake_pending'] is None
+        finally:
+            if runtime is not None:
+                await runtime.stop()
+            store.db.close()
+    asyncio.run(scenario())
