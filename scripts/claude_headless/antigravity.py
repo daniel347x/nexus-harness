@@ -3225,8 +3225,8 @@ class Runtime:
             scan['login_account'] = {'identity': acct.get('identity'), 'label': acct.get('label', 'neon:unknown')}
         return scan
 
-    async def quota_read(self, *, _open_token=None) -> dict:
-        """Spawn ``agy usage --json`` inside Runtime.spawn_lock and wait off the loop (§4.8.2 (d) d5)."""
+    async def quota_read(self, *, token=None, _open_token=None) -> dict:
+        """Spawn ``agy --log-file <tmp> usage --json`` inside Runtime.spawn_lock and wait off the loop (§4.8.2 (d) d5)."""
         if self._before_quota_spawn is not None:
             res = self._before_quota_spawn()
             if asyncio.iscoroutine(res):
@@ -3237,22 +3237,32 @@ class Runtime:
         try:
             async with self.spawn_lock:
                 gate = self._get_gate()
-                if _open_token is not None:
+                supplied = _open_token if _open_token is not None else token
+                if supplied is not None:
                     pending = self._pending_open
-                    valid = (
-                        gate.get('state') == 'closed'
-                        and isinstance(pending, dict)
-                        and pending.get('token') is _open_token
-                        and _open_token.get('epoch') == gate.get('epoch')
-                        and _open_token.get('used') is False
-                    )
-                    if not valid:
+                    pending_tok = pending.get('token') if isinstance(pending, dict) else None
+                    matched = False
+                    if (gate.get('state') == 'closed' and isinstance(pending, dict)
+                            and isinstance(pending_tok, dict)
+                            and pending_tok.get('epoch') == gate.get('epoch')
+                            and pending_tok.get('used') is False):
+                        if _open_token is not None:
+                            matched = (pending_tok is _open_token
+                                       and _open_token.get('epoch') == gate.get('epoch'))
+                        elif isinstance(token, dict):
+                            tok_open = token.get('open')
+                            matched = (isinstance(tok_open, str)
+                                       and secrets.compare_digest(tok_open, pending['open'])
+                                       and token.get('epoch') == gate.get('epoch'))
+                        elif isinstance(token, str) and token:
+                            matched = secrets.compare_digest(token, pending['open'])
+                    if not matched:
                         raise coded(
                             RuntimeError('quota_read verification token is invalid, used, or superseded by a gate change'),
                             NEON_GATE_CLOSED,
                             {'gate': copy.deepcopy(gate)},
                         )
-                    _open_token['used'] = True
+                    pending_tok['used'] = True
                 elif gate.get('state') != 'open':
                     raise coded(
                         RuntimeError(f"Neon start gate is closed ({gate.get('reason')}); quota read skipped"),
@@ -3264,7 +3274,8 @@ class Runtime:
                     if key not in _QUOTA_STRIP_ENV and key not in _PARENT_SESSION_ENV_NAMES
                     and not key.startswith(('CC_CONTEXT_', 'AGY_CONTEXT_'))
                 }
-                argv = [CLI, 'usage', '--json', '--log-file', str(log_path)]
+                # --log-file is a root agy flag; agy rejects it after the `usage` subcommand (exit 2).
+                argv = [CLI, '--log-file', str(log_path), 'usage', '--json']
                 popen = self.quota_popen or subprocess.Popen
                 proc = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, env=env)
@@ -3282,22 +3293,26 @@ class Runtime:
         if returncode != 0:
             validation = _extract_validation_required(log_text, stderr, stdout)
             if validation is not None:
+                vurl = validation.get('validation_url')
                 error_info = {
+                    '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
                     'reason': validation['reason'],
                     'domain': validation.get('domain'),
-                    'validation_url': validation.get('validation_url'),
+                    'metadata': {'validation_url': vurl} if vurl else {},
+                    'validation_url': vurl,
                 }
                 extra = {
                     'error_info': error_info,
-                    'validation_url': error_info['validation_url'],
+                    'invocation_owned': True,
+                    'validation_url': vurl,
                     'next_step': _VALIDATION_NEXT_STEP,
                 }
-                if _open_token is None:
+                if _open_token is None and token is None:
                     self._validation_required = {
                         'account': copy.deepcopy(self._last_login_account),
                         'observed_at': time.time(),
                         'error_info': copy.deepcopy(error_info),
-                        'validation_url': error_info['validation_url'],
+                        'validation_url': vurl,
                         'next_step': _VALIDATION_NEXT_STEP,
                     }
                 raise coded(
@@ -3325,7 +3340,7 @@ class Runtime:
                 QUOTA_UNREAD,
                 {'reason': 'invalid_payload'},
             )
-        if _open_token is None and self._validation_required is not None:
+        if _open_token is None and token is None and self._validation_required is not None:
             self._validation_required = None
         return projected
 
@@ -3339,6 +3354,10 @@ class Runtime:
             import oc_usage_neon
         except ImportError:
             return {'saved': False, 'account': acct, 'reason': 'meter_unavailable'}
+        save_for_drain = getattr(oc_usage_neon, 'save_for_drain', None)
+        if callable(save_for_drain):
+            reader = (lambda: dict(acct)) if acct is not None else None
+            return save_for_drain(login_account=reader)
         hook = getattr(oc_usage_neon, 'save_outgoing_quota', None)
         if callable(hook):
             return hook(acct)
@@ -3355,6 +3374,21 @@ class Runtime:
             import oc_usage_neon
         except ImportError:
             return None
+        first_read = getattr(oc_usage_neon, 'first_read_for_open', None)
+        if callable(first_read) and acct is not None:
+            if validation is not None:
+                val_cls = getattr(oc_usage_neon, 'ValidationRequiredError', None)
+                if val_cls is not None:
+                    def _raise_val():
+                        raise val_cls(
+                            validation_url=validation.get('validation_url'),
+                            error_info=validation.get('error_info'),
+                        )
+                    return first_read(expected_account=acct['label'], now=observed_at,
+                                      run=_raise_val, login_account=lambda: dict(acct))
+            elif payload is not None:
+                return first_read(expected_account=acct['label'], now=observed_at,
+                                  run=lambda: payload, login_account=lambda: dict(acct))
         if validation is not None:
             hook = getattr(oc_usage_neon, 'record_validation_required', None)
             if callable(hook):
@@ -4846,7 +4880,8 @@ class Runtime:
         if operation == 'drain':
             return await self.drain(**params)
         if operation == 'quota_read':
-            if params:
-                raise ValueError('quota_read takes no external parameters')
-            return await self.quota_read()
+            extra_keys = set(params) - {'token'}
+            if extra_keys:
+                raise ValueError(f'quota_read does not accept parameters: {sorted(extra_keys)}')
+            return await self.quota_read(token=params.get('token'))
         raise ValueError('unknown Antigravity operation')

@@ -686,10 +686,16 @@ def test_login_changed_gate_open_checks_and_validation_required_url(tmp_path, mo
             with pytest.raises(HostError) as exc_val:
                 await rig.open_gate("neon:second")
             assert exc_val.value.code == errors.VALIDATION_REQUIRED
+            assert exc_val.value.extra["invocation_owned"] is True
+            assert exc_val.value.extra["error_info"]["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
             assert exc_val.value.extra["error_info"]["reason"] == "VALIDATION_REQUIRED"
             assert exc_val.value.extra["error_info"]["domain"] == "cloudcode-pa.googleapis.com"
+            assert exc_val.value.extra["error_info"]["metadata"]["validation_url"] == vurl
             assert exc_val.value.extra["error_info"]["validation_url"] == vurl
             assert exc_val.value.extra["validation_url"] == vurl
+            # Pin root flag placement: --log-file MUST precede `usage` (agy exits 2 if placed after `usage`).
+            last_argv = rig.quota_calls[-1]
+            assert last_argv.index("--log-file") < last_argv.index("usage") < last_argv.index("--json")
             # A5: health.lifecycle.neon exposes local validation_required state while gate stays closed
             hl = (await rig.client.acall("health"))["lifecycle"]["neon"]
             assert hl["gate"]["state"] == "closed"
@@ -761,9 +767,13 @@ def test_quota_read_d5_gate_epoch_token_and_r3_1_negative_control(tmp_path, monk
             assert exc_closed.value.code == errors.NEON_GATE_CLOSED
             assert rig.quota_calls == []
 
-            # External IPC cannot pass _open_token or any extra params
+            # External IPC rejects unknown params and refuses forged/stale tokens
             with pytest.raises(HostError):
                 await rig.client.acall("antigravity", operation="quota_read", _open_token={"open": "x", "epoch": 1})
+            with pytest.raises(HostError) as exc_forged:
+                await rig.client.acall("antigravity", operation="quota_read", token="forged-token")
+            assert exc_forged.value.code == errors.NEON_GATE_CLOSED
+            assert rig.quota_calls == []
 
             # Open gate, then test R3-1: paused ordinary quota_read meets completed drain -> zero Popen
             await rig.open_gate("neon:personal")
@@ -797,16 +807,20 @@ def test_quota_read_d5_gate_epoch_token_and_r3_1_negative_control(tmp_path, monk
             assert errors.error_code(exc_stale_tok.value) == errors.NEON_GATE_CLOSED
             assert len(rig.quota_calls) == calls_after_open
 
-            # Valid one-use token succeeds once, and its second use is refused!
+            # Valid one-use token succeeds once (also via IPC token= seam for H2.6), and its second use is refused!
             gate2 = rt._get_gate()
             tok2 = {"open": "live-open", "epoch": gate2["epoch"], "used": False}
             rt._pending_open = {"open": "live-open", "epoch": gate2["epoch"], "token": tok2}
-            projected = await rt.quota_read(_open_token=tok2)
+            projected = await rig.client.acall("antigravity", operation="quota_read",
+                                               token={"open": "live-open", "epoch": gate2["epoch"]})
             assert "command" in projected and "should-never-leak@example.com" not in json.dumps(projected)
             assert len(rig.quota_calls) == calls_after_open + 1
-            with pytest.raises(RuntimeError) as exc_reuse:
-                await rt.quota_read(_open_token=tok2)
-            assert errors.error_code(exc_reuse.value) == errors.NEON_GATE_CLOSED
+            last_argv = rig.quota_calls[-1]
+            assert last_argv.index("--log-file") < last_argv.index("usage") < last_argv.index("--json")
+            with pytest.raises(HostError) as exc_reuse:
+                await rig.client.acall("antigravity", operation="quota_read",
+                                       token={"open": "live-open", "epoch": gate2["epoch"]})
+            assert exc_reuse.value.code == errors.NEON_GATE_CLOSED
             assert len(rig.quota_calls) == calls_after_open + 1
             rt._pending_open = None
         finally:
@@ -982,6 +996,44 @@ def test_n10_refused_admission_spy_never_calls_native_setup(tmp_path, monkeypatc
             assert exc.value.code == errors.NEON_GATE_CLOSED
             assert setup_called == []
             assert rig.host.antigravity.sessions == {}
+        finally:
+            await rig.finish()
+
+    asyncio.run(scenario())
+
+
+def test_h2_6_seam_hooks_save_for_drain_and_first_read_for_open(tmp_path, monkeypatch):
+    """When H2.6 exports save_for_drain and first_read_for_open on oc_usage_neon, Runtime calls them with exact kwargs."""
+    import oc_usage_neon
+
+    async def scenario():
+        rig = AccountHarness(tmp_path, monkeypatch)
+        await rig.start()
+        try:
+            rt = rig.host.antigravity
+            rt.quota_save_hook = None
+            rt.quota_open_hook = None
+            seen_drain = []
+            seen_open = []
+
+            def fake_save_for_drain(*, now=None, cache_dir=None, login_account=None):
+                seen_drain.append(login_account() if callable(login_account) else login_account)
+                return {"ok": True, "saved": True, "identity": sha_id(EMAIL_A), "label": "neon:personal"}
+
+            def fake_first_read_for_open(*, expected_account, token=None, now=None, cache_dir=None,
+                                         run=None, login_account=None, host=None):
+                payload = run()
+                seen_open.append((expected_account, login_account(), "command" in payload))
+                return {"ok": True, "code": None}
+
+            monkeypatch.setattr(oc_usage_neon, "save_for_drain", fake_save_for_drain, raising=False)
+            monkeypatch.setattr(oc_usage_neon, "first_read_for_open", fake_first_read_for_open, raising=False)
+
+            await rig.open_gate("neon:personal")
+            assert seen_open == [("neon:personal", {"identity": sha_id(EMAIL_A), "label": "neon:personal"}, True)]
+
+            await rig.client.acall("drain", runtime="neon", decider=sc.decider("dan", "seam-test"))
+            assert seen_drain == [{"identity": sha_id(EMAIL_A), "label": "neon:personal"}]
         finally:
             await rig.finish()
 
