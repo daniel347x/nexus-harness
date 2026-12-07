@@ -1390,3 +1390,58 @@ def test_compact_steer_receipt_omits_echo_bars_quota_and_queue_json(steer_env, m
     assert "=" * 10 not in out and "-" * 10 not in out
     assert "Max quota" not in out and "🎛️" not in out and "allocator_queue set" not in out
     assert not any(kw.get("show_rules") for _, _, kw in events)
+
+
+def test_manager_header_fields_handles_records_without_target_or_optional_keys():
+    """C2 Leg 3 regression: direct callers passing minimal manager dicts without `target` or optional keys never crash."""
+    label, warns, rec, extra = oc_steer._manager_header_fields(
+        {"message": "Notice", "header": [], "kind": "notice"}, "Manager-Session-260", "Native Manager",
+    )
+    assert label == "Manager-Session-260" and warns == [] and rec is None and extra == []
+
+    label, _, _, _ = oc_steer._manager_header_fields({}, "", "Native Manager")
+    assert label == "Native Manager"
+
+    label, _, _, _ = oc_steer._manager_header_fields({"target": "Manager-Session-260"}, "", None)
+    assert label == "Manager-Session-260"
+
+    label, _, _, _ = oc_steer._manager_header_fields({"target": "260-a"}, "Manager-Session-260-a", None)
+    assert label == "Manager-Session-260-a"
+
+    label, _, _, _ = oc_steer._manager_header_fields({"inbox_item": 7}, "Inbox-001", None)
+    assert label == "Inbox-001 📥7"
+
+    label, warns, rec, extra = oc_steer._manager_header_fields(
+        {"header": ["⚠️ stale", "record: in Dock", "conversation: live"]}, "Manager-Session-260", None,
+    )
+    assert label == "Manager-Session-260" and warns == ["⚠️ stale"] and rec == "in Dock" and extra == ["conversation: live"]
+
+
+def test_manager_receipt_without_target_key_works_across_claude_and_opencode(steer_env, monkeypatch, capsys):
+    """C2 Leg 3 regression: run_claude and run_opencode accept minimal manager dicts lacking target/header/kind."""
+    from types import SimpleNamespace
+    eid = eid_of(9)
+    rec = live(9, role="Manager", title="Native Manager", native_session_state="idle", primary_turn_open=False)
+    steer_env.host.records[eid] = rec
+    a = SimpleNamespace(
+        program=None, rules=False, asks=True, socket=None, force=False, no_reminder=False,
+        queue=False, max=60.0, deliver_wait=30.0, deliver_wait_explicit=False, dry_run=True,
+        record=False, model=None, variant=None,
+    )
+    minimal = {"message": "A retained Manager notice"}
+    code = asyncio.run(oc_steer.run_claude(
+        a, {"host": steer_env.host, "id": eid, "title": "Native Manager", "record": rec},
+        "Manager-Session-260", None, "body", "183", manager=minimal,
+        who={"kind": "session", "label": "session ses_fixture"},
+    ))
+    out_cc = capsys.readouterr().out
+    assert code == 0 and f"STEER → Manager-Session-260 ({eid}) · " in out_cc
+
+    monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {"ses_mgr9": "idle"}))
+    code_oc = asyncio.run(oc_steer.run_opencode(
+        a, {"id": "ses_mgr9", "title": "Native Manager", "metadata": {}},
+        "Manager-Session-260", None, "body", "183", manager=minimal,
+        who={"kind": "session", "label": "session ses_fixture"},
+    ))
+    out_oc = capsys.readouterr().out
+    assert code_oc == 0 and "STEER → Manager-Session-260 (ses_mgr9) · " in out_oc

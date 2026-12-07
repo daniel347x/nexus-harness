@@ -1112,6 +1112,34 @@ async def may_resume(args: argparse.Namespace, text: str) -> bool:
     return False
 
 
+def _manager_header_fields(
+    manager: dict,
+    short: str | None,
+    fallback_title: str | None,
+) -> tuple[str, list[str], str | None, list[str]]:
+    """Build (target_label, warnings, record_preview, extra) from what every Manager/inbox context dict carries."""
+    target = str(manager.get("target") or "").strip()
+    inbox_item = manager.get("inbox_item")
+    if inbox_item is not None:
+        base = target or (short or "").strip() or (fallback_title or "").strip() or "Inbox"
+        target_label = f"{base} 📥{inbox_item}"
+    elif target:
+        target_label = target if target.startswith("Manager-Session-") else f"Manager-Session-{target}"
+    else:
+        target_label = (short or "").strip() or (fallback_title or "").strip() or "Manager"
+    header_lines = list(manager.get("header") or ())
+    warnings = list(manager.get("warnings") or ())
+    if not warnings:
+        warnings = [line for line in header_lines if line.startswith("⚠️")]
+    record_preview = manager.get("record_preview")
+    if not record_preview:
+        rec_line = next((line for line in header_lines if line.startswith("record:")), None)
+        if rec_line:
+            record_preview = rec_line.removeprefix("record:").strip() or None
+    extra = [line for line in header_lines if not line.startswith(("⚠️", "record:"))]
+    return target_label, warnings, record_preview, extra
+
+
 def _print_steer_header(
     target_label: str,
     sid: str,
@@ -1168,11 +1196,12 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
               allocator=getattr(args, "allocator", False), relay=relay)
     if not manager and not is_worker:
         text = close_relayed_ask(text)
-    message = manager["message"] if manager else compose(text, args.rules, nnn,
-                                                         worker_reminder=is_worker and not args.no_reminder,
-                                                         sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"], via=v.get("via"),
-                                                         adds=getattr(args, "adds", None))
+    message = (manager["message"] if manager and manager.get("message") is not None
+               else compose(text, args.rules, nnn,
+                            worker_reminder=is_worker and not args.no_reminder,
+                            sender=v["sender"], under=v["under"], reply=v["reply"],
+                            reminder=v["reminder"], via=v.get("via"),
+                            adds=getattr(args, "adds", None)))
     recorded = _record_by_default(args, message, manager, who)
     take = None
     if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
@@ -1199,35 +1228,36 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     home = None
     record_preview = None
     warnings: list[str] = []
+    extra: list[str] | None = None
     if manager:
-        target_label = (f"{manager['target']} 📥{manager['inbox_item']}" if manager.get("inbox_item")
-                        else f"Manager-Session-{manager['target']}")
-        warnings.extend(manager.get("warnings") or ())
-        record_preview = manager.get("record_preview")
+        target_label, mgr_warnings, record_preview, extra = _manager_header_fields(
+            manager, short, target.get("title"),
+        )
+        warnings.extend(mgr_warnings)
     elif is_worker:
         loc = (f"{worker_socket} in {args.program}"
-               if worker_socket and oc_backend.ap_core(worker_socket) != oc_backend.ap_core(args.program)
-               else (worker_socket or args.program))
+               if worker_socket and args.program and oc_backend.ap_core(worker_socket) != oc_backend.ap_core(args.program)
+               else (worker_socket or args.program or short or eid))
         target_label = f"{role.lower()} {loc}"
         if worker_socket:
             record_preview = f"under socket {worker_socket} ({socket_note})"
         elif args.record or args.dry_run:
             warnings.append('⚠️ socket unknown — recording at program root (pass --socket "[ap:X]" to place under socket)')
     else:
-        target_label = f"{args.program}-{int(row.get('number') or 0):03d}" if row else args.program
+        prog = args.program or short or eid
+        target_label = f"{prog}-{int(row.get('number') or 0):03d}" if row else prog
         if args.dry_run:
             home = await program_record_home(args.program)
             record_preview = f"in {home[1]}"
-    if not manager and record.get("program") and (oc_backend.ap_core(str(record["program"]))
-                                                  != oc_backend.ap_core(args.program)):
+    if not manager and record.get("program") and args.program and (oc_backend.ap_core(str(record["program"]))
+                                                                   != oc_backend.ap_core(args.program)):
         warnings.append(f"⚠️ its host record names program {record['program']}, not {args.program}")
     if record.get("pending_recovery") and verdict == "open":
         warnings.append(f"ℹ️ {reason}")
-    kind = manager["kind"] if manager else v["kind"]
+    kind = (manager.get("kind") or v["kind"]) if manager else v["kind"]
     _print_steer_header(
         target_label, eid, kind, dry_run=args.dry_run, status=reason, message=message,
-        record_preview=record_preview, recorded=recorded, warnings=warnings,
-        extra=[line for line in manager["header"] if not line.startswith(("⚠️", "record:"))] if manager else None,
+        record_preview=record_preview, recorded=recorded, warnings=warnings, extra=extra,
     )
 
     if refusal:
@@ -1617,11 +1647,12 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
               allocator=getattr(args, "allocator", False), relay=relay)
     if not manager and not is_worker:
         text = close_relayed_ask(text)
-    message = manager["message"] if manager else compose(text, args.rules, nnn,
-                                                         worker_reminder=is_worker and not args.no_reminder,
-                                                         sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"], via=v.get("via"),
-                                                         adds=getattr(args, "adds", None))
+    message = (manager["message"] if manager and manager.get("message") is not None
+               else compose(text, args.rules, nnn,
+                            worker_reminder=is_worker and not args.no_reminder,
+                            sender=v["sender"], under=v["under"], reply=v["reply"],
+                            reminder=v["reminder"], via=v.get("via"),
+                            adds=getattr(args, "adds", None)))
     recorded = _record_by_default(args, message, manager, who)
     take = None
     if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
@@ -1644,35 +1675,36 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
     home = None
     record_preview = None
     warnings: list[str] = []
+    extra: list[str] | None = None
     if manager:
-        target_label = (f"{manager['target']} 📥{manager['inbox_item']}" if manager.get("inbox_item")
-                        else f"Manager-Session-{manager['target']}")
-        warnings.extend(manager.get("warnings") or ())
-        record_preview = manager.get("record_preview")
+        target_label, mgr_warnings, record_preview, extra = _manager_header_fields(
+            manager, short, target.get("title"),
+        )
+        warnings.extend(mgr_warnings)
     elif is_worker:
         loc = (f"{worker_socket} in {args.program}"
-               if worker_socket and oc_backend.ap_core(worker_socket) != oc_backend.ap_core(args.program)
-               else (worker_socket or args.program))
+               if worker_socket and args.program and oc_backend.ap_core(worker_socket) != oc_backend.ap_core(args.program)
+               else (worker_socket or args.program or short or eid))
         target_label = f"{role.lower()} {loc}"
         if worker_socket:
             record_preview = f"under socket {worker_socket} ({socket_note})"
         elif args.record or args.dry_run:
             warnings.append('⚠️ socket unknown — recording at program root (pass --socket "[ap:X]" to place under socket)')
     else:
-        target_label = f"{args.program}-{int(row.get('number') or 0):03d}" if row else args.program
+        prog = args.program or short or eid
+        target_label = f"{prog}-{int(row.get('number') or 0):03d}" if row else prog
         if args.dry_run:
             home = await program_record_home(args.program)
             record_preview = f"in {home[1]}"
-    if not manager and record.get("program") and (oc_backend.ap_core(str(record["program"]))
-                                                  != oc_backend.ap_core(args.program)):
+    if not manager and record.get("program") and args.program and (oc_backend.ap_core(str(record["program"]))
+                                                                   != oc_backend.ap_core(args.program)):
         warnings.append(f"⚠️ its host record names program {record['program']}, not {args.program}")
     if record.get("pending_recovery") and verdict == "open":
         warnings.append(f"ℹ️ {reason}")
-    kind = manager["kind"] if manager else v["kind"]
+    kind = (manager.get("kind") or v["kind"]) if manager else v["kind"]
     _print_steer_header(
         target_label, eid, kind, dry_run=args.dry_run, status=reason, message=message,
-        record_preview=record_preview, recorded=recorded, warnings=warnings,
-        extra=[line for line in manager["header"] if not line.startswith(("⚠️", "record:"))] if manager else None,
+        record_preview=record_preview, recorded=recorded, warnings=warnings, extra=extra,
     )
 
     if refusal:
@@ -1797,7 +1829,7 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
     try:
         if manager:
             reply = await record_steer(args.program, short, row, sid, message, status, detail,
-                                       parent=manager["record_parent"], name=manager["record_name"],
+                                       parent=manager.get("record_parent"), name=manager.get("record_name"),
                                        kind="steer to a Manager conversation")
         elif is_worker:
             reply = await record_steer(args.program, short, row, sid, message, status, detail,
@@ -1815,7 +1847,7 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
             handle = find_yaml_key(j, "ap_id") or find_yaml_key(j, "uuid") or ""
             if isinstance(handle, str) and handle and not handle.startswith("[ap:") and len(handle) <= 8:
                 handle = f"[ap:{handle}]"
-        where = (manager["record_where"] if manager
+        where = ((manager.get("record_where") or manager.get("record_parent") or short or sid) if manager
                  else (worker_socket or args.program) if is_worker else home[1])
         print(f"📨 recorded under {where}" + (f" → {handle}" if handle else ""))
         if not handle:
@@ -2590,11 +2622,12 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
               allocator=getattr(args, "allocator", False), relay=relay)
     if not manager and not is_worker:
         text = close_relayed_ask(text)
-    message = manager["message"] if manager else compose(text, args.rules, nnn,
-                                                         worker_reminder=is_worker and not args.no_reminder,
-                                                         sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"], via=v.get("via"),
-                                                         adds=getattr(args, "adds", None))
+    message = (manager["message"] if manager and manager.get("message") is not None
+               else compose(text, args.rules, nnn,
+                            worker_reminder=is_worker and not args.no_reminder,
+                            sender=v["sender"], under=v["under"], reply=v["reply"],
+                            reminder=v["reminder"], via=v.get("via"),
+                            adds=getattr(args, "adds", None)))
     recorded = _record_by_default(args, message, manager, who)
     take = None
     if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
@@ -2630,31 +2663,32 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
     home = None
     record_preview = None
     warnings: list[str] = []
+    extra: list[str] | None = None
     if manager:
-        target_label = (f"{manager['target']} 📥{manager['inbox_item']}" if manager.get("inbox_item")
-                        else f"Manager-Session-{manager['target']}")
-        warnings.extend(manager.get("warnings") or ())
-        record_preview = manager.get("record_preview")
+        target_label, mgr_warnings, record_preview, extra = _manager_header_fields(
+            manager, short, session.get("title"),
+        )
+        warnings.extend(mgr_warnings)
     elif is_worker:
         worker_role = "helper" if md.get("kind") == "helper" else "worker"
         loc = (f"{worker_socket} in {args.program}"
-               if worker_socket and oc_backend.ap_core(worker_socket) != oc_backend.ap_core(args.program)
-               else (worker_socket or args.program))
+               if worker_socket and args.program and oc_backend.ap_core(worker_socket) != oc_backend.ap_core(args.program)
+               else (worker_socket or args.program or short or sid))
         target_label = f"{worker_role} {loc}"
         if worker_socket:
             record_preview = f"under socket {worker_socket} ({socket_note})"
         elif args.record or args.dry_run:
             warnings.append(f'⚠️ socket unknown ({socket_note}) — recording at program root (pass --socket "[ap:X]" to place under socket)')
     else:
-        target_label = f"{args.program}-{int(row.get('number') or 0):03d}" if row else args.program
+        prog = args.program or short or sid
+        target_label = f"{prog}-{int(row.get('number') or 0):03d}" if row else prog
         if args.dry_run:
             home = await program_record_home(args.program)
             record_preview = f"in {home[1]}"
-    kind = manager["kind"] if manager else v["kind"]
+    kind = (manager.get("kind") or v["kind"]) if manager else v["kind"]
     _print_steer_header(
         target_label, sid, kind, dry_run=args.dry_run, status=f"{st} → {when}", message=message,
-        record_preview=record_preview, recorded=recorded, warnings=warnings,
-        extra=[line for line in manager["header"] if not line.startswith(("⚠️", "record:"))] if manager else None,
+        record_preview=record_preview, recorded=recorded, warnings=warnings, extra=extra,
     )
 
     if refusal:
