@@ -2645,9 +2645,10 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain and deduplicate a generation-bound native hook, observe transcript evidence, handle tool delivery or invocation, native schedule calls (which refuse idle-guarded close) and Stop work facts, then durably retain its response; callback emission is acknowledged separately and is not native acceptance.,
+    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), observe transcript evidence, handle tool delivery or invocation, native schedules and Stop work facts, then durably retain its response and index together; callback emission is separate from native acceptance.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
+        """Keep the existing response owner, finding its callback by generation and raw SHA rather than a history scan."""
         record = self.bound(execution_id, generation, binding)
         sid = record['host_uuid']
         session = self.sessions.get(sid)
@@ -2661,8 +2662,19 @@ class Runtime:
         elif payload.get('conversationId') != record.get('native_session_id'):
             raise ValueError('native hook conversation does not match its private execution binding')
         fingerprint = sha(raw.encode())
-        duplicate = next((hook for hook in self.store.agy_records('hook', sid) if
-                          hook.get('raw_sha256') == fingerprint and hook.get('generation') == generation), None)
+        if record.get('hook_index') != 1:
+            current = session.record if session is not None else record
+            with self.store.batch(defer_sync=True):
+                indexed = set()
+                for previous in self.store.agy_records('hook', sid):
+                    previous_key = f'{previous.get("generation")}:{previous.get("raw_sha256")}'
+                    if previous_key not in indexed:
+                        self.store.agy_put('hook_sha', sid, {'callback_id': previous['callback_id']}, previous_key)
+                        indexed.add(previous_key)  # the old scan's first matching row still wins
+                self.store.agy_put('execution', sid, {**current, 'hook_index': 1})
+            current['hook_index'] = record['hook_index'] = 1
+        index_key = f'{generation}:{fingerprint}'
+        duplicate = self.store.agy_get('hook_sha', sid, index_key)
         key = duplicate['callback_id'] if duplicate else sha(canonical([
                              generation, payload.get('conversationId'), record.get('context_epoch', 0),
                              event, payload.get('initialNumSteps'), payload.get('invocationNum'), sha(raw.encode())]).encode())
@@ -2757,7 +2769,9 @@ class Runtime:
             session.save()
         hook['response_text'] = response_text if response_text is not None else canonical(response)
         hook['response_sha256'] = sha(hook['response_text'].encode())
-        self.store.agy_put('hook', sid, hook, key)
+        with self.store.batch(defer_sync=True):
+            self.store.agy_put('hook', sid, hook, key)
+            self.store.agy_put('hook_sha', sid, {'callback_id': key}, index_key)
         if self.host.syncer is not None:
             await self.host.syncer.durable()  # the response, before it is returned (R5)
         return {'callback_id': key, 'response_text': hook['response_text']}
