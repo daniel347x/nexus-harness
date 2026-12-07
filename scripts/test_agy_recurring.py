@@ -99,6 +99,7 @@ class MultiTurnHarness(Harness):
         await until(lambda: self.host.server is not None and self.host.server.is_serving())
 
     async def finish(self):
+        from claude_headless import close_task
         self.turn_gate.touch()
         for session in list(self.host.antigravity.sessions.values()):
             if session.process is not None and session.process.returncode is None:
@@ -118,8 +119,11 @@ class MultiTurnHarness(Harness):
                     if session.on_channels:
                         session.process.close_readers()
                         session.process.stdin.close()
+                elif session.record.get('native_session_id'):
+                    await close_task.start(self.host.antigravity, session)
                 else:
-                    await session.close()
+                    session.process.stdin.close()
+                    await session.process.wait()
         self.serving.cancel()
         await asyncio.gather(self.serving, return_exceptions=True)
         self.host.store.db.close()
@@ -200,10 +204,10 @@ def test_c1_only_if_idle_send_busy_reasons_and_duplicate_idempotency(tmp_path):
             assert done1['completed'] is True and done1['consumed'] is True and done1['status'] == 'completed'
             assert oc_agy.receipt_state(done1) == 'completed'
 
-            # Test every other SendBusy reason: not_ready, pending_input, wake_due, retry
+            # Test every other SendBusy reason: not_ready, pending_inputs (open episode -> own_turn per P2 §3.3/§3.5 N1), wake_due, retry
             cases = [
                 ('not_ready', {'state': 'starting', 'setup_complete': False}),
-                ('pending_input', {'pending_inputs': [str(uuid.uuid4())]}),
+                ('own_turn', {'pending_inputs': [str(uuid.uuid4())]}),
                 ('wake_due', {'wake_pending': True}),
                 ('retry', {'native_retry_active': True}),
             ]

@@ -8,7 +8,7 @@
 
 - **Single deep lifecycle module (`scripts/seat_turn.py`):** One frozen `TurnEnd(phase, error, reasons, evidence, owner, resumable, delivery_attention)` verdict (`live` property derived from `LIVE_PHASES`), one typed handle resolver (`seat_turn.read_state`), one JSON projection (`seat-state/1` via `state_dict`), and one canonical Line 1 headline (`format_state_line`).
 - **Primary CLI (`oc.sh seat state ‹id› [--json]`):** Non-blocking lifecycle verdict across Claude, OpenCode, and Antigravity (exit `0` for known phases including `gone`, `5` for `unknown`, `1` for `HandleError`). It observes existing execution and does not start or stop it; Neon reads stored evidence without reconciliation or writes. `oc.sh seat info` calls `seat_turn.read_state` once, prints its canonical lifecycle headline after any independent OpenCode proxy observations, and delegates secondary diagnostics with `turn=turn`.
-- **Three distinct Antigravity invariants:** (1) lifecycle (`session_card.phase`, through `antigravity.work_status` at publication), (2) writer-exclusion occupancy (`oc_agy.socket_occupied`), and (3) send-admission gating (`antigravity.idle_blocker` + `has_background_work`). This phase piece replaces no admission or close gate.
+- **Three distinct Antigravity invariants:** (1) lifecycle (`session_card.phase`, through `antigravity.work_status` at publication), (2) writer-exclusion occupancy (`oc_agy.socket_occupied`), and (3) send-admission gating (`antigravity.idle_blocker` delegating to `session_card.may_send`/`may_close`, plus `has_background_work`).
 - **Stored lifecycle seam (`card/1`, P2 [ap:DSXMTG] §3):** the Claude Catalog's `cards.derive` stores
   `card_writer.claude_card` under `card1` (`CARD_FORMAT` 3, one background restage); the Neon publisher already
   stores `card_writer.neon_card`. Readers add the core's shared tick age after their durability fence, never in the
@@ -16,9 +16,8 @@
   `version`, `record_rowid`, `session_rowid`, `resident` and `settled_at`. Both stored adapters preserve writer age:
   stale or stalled reads are `unknown`, not stale idle. This is the additive H2.1-wire landing, not yet a replacement
   of every caller below. The Neon phase piece calls `session_card.phase(neon_card(...))` from `work_status` and deletes
-  both `_phase_with_flags` and its phase-only wrapper. It requires H2.3's original absent-process amendment and goes
-  live only at H2's own activation, after the spec owner confirms the additional legacy readings listed in
-  [ap:W43TUI].
+  both `_phase_with_flags` and its phase-only wrapper. The 16 legacy readings ([ap:W43TUI], [ap:5LNKM2]) are confirmed
+  and locked in P2 [ap:DSXMTG] rev 2.6 ([ap:FJWW5U]), and this piece goes live at H2's activation.
 
 ---
 
@@ -84,7 +83,7 @@ flowchart TD
         AG_CARD["Stored Neon card publication: agy_reads.card_body (tasks, delivery, occupied and card1)"]
         AG_PHASE["Invariant 1 — Lifecycle: work_status → card_writer.neon_card → session_card.phase"]
         AG_OCC["Invariant 2 — Writer Exclusion: oc_agy.socket_occupied (fail-closed owner_evidence & empty work)"]
-        AG_GATE["Invariant 3 — Send Admission: antigravity.idle_blocker & has_background_work (shared by Native.idle_blocker 1-line delegate & oc_steer.agy_gate; admits waiting)"]
+        AG_GATE["Invariant 3 — Send Admission: antigravity.idle_blocker (delegates to session_card.may_send/may_close, N1) & has_background_work (shared by Native.send & oc_steer.agy_gate; admits waiting)"]
 
         AG_WAIT --> AG_TURN
         AG_WAIT --> AG_COLL
@@ -94,7 +93,7 @@ flowchart TD
         AG_CARD -->|"stored phase and metadata"| AG_STATE
         AG_CARD --> AG_PHASE
         AG_CARD --> AG_OCC
-        AG_STATE -.->|"Native.idle_blocker 1-line delegate"| AG_GATE
+        AG_STATE -.->|"Native.send -> idle_blocker delegate"| AG_GATE
     end
 
     subgraph META["Engine Meta State Projection"]
@@ -151,11 +150,16 @@ flowchart TD
 ## 2. One `card/1` phase function
 
 `card_writer.neon_card` maps the stored execution, source and delivery facts;
-`session_card.phase` alone decides their phase (P2 [ap:DSXMTG] §3.3).
-`work_status` keeps the legacy ready, error, reason and delivery-attention
-fields, but no second phase tree. Background reconciliation runs at native
-boundaries or in the owner-side observer, never on a read. A stale or pending
-read projects `unknown` directly and computes no card.
+`session_card.phase` alone decides their phase (P2 [ap:DSXMTG] rev 2.6 §3.3,
+LOCK [ap:FJWW5U]). `work_status` keeps the legacy ready, error, reason and
+delivery-attention fields, but no second phase tree. Under rev 2.6, P4 excludes
+both absent processes and unknown owners (unknown owners fall to P6 `unknown`),
+and P7 maps absent processes with non-closed episodes (including `episode.state
+== 'none'`), unfinished turns/inputs/work/wakes, or permanent unknown work/wake
+coverage to `attention`, while transient `observation_pending` falls through to
+P9 `unknown` until part 1's observer completes. Background reconciliation runs
+at native boundaries or in the owner-side observer, never on a read. A stale or
+pending read projects `unknown` directly and computes no card.
 
 ```mermaid
 flowchart TD
@@ -168,17 +172,17 @@ flowchart TD
     P2 -->|"yes"| Gone["gone"]
     P2 -->|"no"| P3{"Process starting?"}
     P3 -->|"yes"| Starting["starting"]
-    P3 -->|"no"| P4{"Turn in progress, process alive/starting/draining/none?"}
+    P3 -->|"no"| P4{"Turn in progress (incl. runtime-started) and process not absent/unknown?"}
     P4 -->|"yes"| Running["running"]
     P4 -->|"no"| P5{"Recovery pending?"}
     P5 -->|"yes"| Recovering["recovering"]
     P5 -->|"no"| P6{"Process unknown; or unknown turn on a non-absent process?"}
     P6 -->|"yes"| Unknown
-    P6 -->|"no"| P7{"Absent process with incomplete episode, unfinished turn/work/wake, or permanent unknown coverage?"}
+    P6 -->|"no"| P7{"Absent process with non-closed episode, unfinished turn/input/work/wake, or permanent unknown work/wake (not observation_pending)?"}
     P7 -->|"yes"| Attention["attention"]
     P7 -->|"no"| P8{"Task, wake, non-idle native work, input or open episode?"}
     P8 -->|"yes"| Waiting["waiting"]
-    P8 -->|"no"| P9{"Work coverage or wake unknown?"}
+    P8 -->|"no"| P9{"Work coverage or wake unknown (incl. transient observation_pending)?"}
     P9 -->|"yes"| Unknown
     P9 -->|"no"| P10{"Failed or interrupted episode; or faults?"}
     P10 -->|"yes"| Attention
@@ -191,9 +195,9 @@ flowchart TD
 
 | Invariant | Location | Authority |
 |---|---|---|
-| **1 · Lifecycle (`session_card.phase`)** | `scripts/session_card.py`, mapped by `scripts/claude_headless/card_writer.py` | The `card/1` first-match table above. `work_status` delegates to it. A gone owner's unresolved turn reads attention, never running; a failed idle episode can read attention while settled. Writer age and record currency are read-path facts, never stored heartbeats. |
+| **1 · Lifecycle (`session_card.phase`)** | `scripts/session_card.py`, mapped by `scripts/claude_headless/card_writer.py` | The `card/1` first-match table above (P2 `[ap:DSXMTG]` rev 2.6). `work_status` delegates to it. Neither an absent process nor an unknown owner reads `running` (P4 -> P7 `attention` or P6 `unknown`); absent processes with non-closed episodes, unfinished turn/input/work/wake, or permanent unknown coverage/wake read `attention` while transient `observation_pending` falls through to P9 `unknown`; a failed idle episode can read `attention` while settled. Writer age and record currency are read-path facts, never stored heartbeats. |
 | **2 · Writer exclusion (`oc_agy.socket_occupied`)** | `scripts/oc_agy.py` | Fail-closed occupancy. Gone-owner release needs matching generation, run directory and process witness, with `process_checked`, `process_absent=True` and `lock_held=False`. Owned-idle release needs an idle own turn, no active response, positively empty pending inputs and pending message UUIDs, complete empty tasks, no wake and `fully_idle=True`. Lifecycle done alone proves neither release nor process exit. |
-| **3 · Send Admission (`antigravity.idle_blocker` & `has_background_work`)** | `scripts/claude_headless/antigravity.py`, `scripts/oc_steer.py` | Shared send-admission gate (`only_if_idle`, `include_tasks=False`): admits steers while own turn is idle and background tasks run (`waiting`), blocking only on `not_ready`, `own_turn`, `active_response`, `pending_inputs`, `wake_pending`, or `native_retry_active` (`include_tasks=True` adds, for bounded close, a retained native `schedule` call (`schedule`: its timer or cron starts turns by itself after `fullyIdle`) and background work). `Native.idle_blocker` is a 1-line delegate. |
+| **3 · Send Admission (`antigravity.idle_blocker` & `has_background_work`)** | `scripts/claude_headless/antigravity.py`, `scripts/session_card.py`, `scripts/oc_steer.py` | Shared send-admission gate (`only_if_idle`, `include_tasks=False`): `antigravity.idle_blocker` delegates to `session_card.may_send` (and `session_card.may_close(mode='operator')` when `include_tasks=True`) over `card_writer.neon_card` (P2 §4.13 N1), admitting steers while own turn is idle and background tasks run (`waiting`). `Native.idle_blocker` is deleted (`Native.send` calls `idle_blocker` directly). |
 
 ---
 
@@ -210,7 +214,7 @@ The topic covers entry points, lifecycle decisions, occupancy/send gates and evi
 - **Operator-run measurement entry points (`scripts/lifecycle_probes/`):** `claude_probe.Probe.run`, `claude_probe.main`, `neon_probe.main`, `opencode_probe.census` and `opencode_probe.run_probe` also carry this tag. These explicitly invoked commands measure probe lifecycles and read-only fleet counts across host metrics epochs; they are not additional resident lifecycle owners. The Claude probe measures an owned Haiku launch or native reattachment through idle follow-up and normal close; the native Neon watch defaults to 5 s process observations and 30 s host observations and follows host incarnation changes while its close uses the supplied execution id; OpenCode observations follow an explicit two-turn timeline and deletion of the id that probe allocated.
 
 *Out of `opc-seat-lifecycle` (thin pass-through wrappers, secondary diagnostic formatters, or transport helpers):*
-- *Unbeaconing / deleted symbols:* `oc_agy._live_work` (deleted), `oc_preflight._agy_state_busy` (deleted; `oc_preflight.py` leaves the slice), `TurnEnd.word` (deleted), `oc_claude._seat_phase` (deleted), `oc_agy.info` (untagged secondary formatter matching untagged `oc_claude.info`), `Native.idle_blocker` (1-line delegate to `antigravity.idle_blocker`).
+- *Unbeaconing / deleted symbols:* `oc_agy._live_work` (deleted), `oc_preflight._agy_state_busy` (deleted; `oc_preflight.py` leaves the slice), `TurnEnd.word` (deleted), `oc_claude._seat_phase` (deleted), `oc_agy.info` (untagged secondary formatter matching untagged `oc_claude.info`), `Native.idle_blocker` (deleted; `Native.send` calls `antigravity.idle_blocker`, which delegates to `session_card.may_send`/`may_close`).
 - *Thin helpers / adapters:* `seat_turn.state_dict`, `seat_turn.format_state_line`, `antigravity.has_background_work`, `catalog/rules.card_of`, `oc_seat.wait_any`, `oc_seat.own_shells`, `oc_seat.agy_session_rows`, `oc_claude._turn_end`, `oc_claude._busy_items`, `oc_claude.info`, `oc_agy.wait_turn`, `oc_agy.info`, `feeds.HostClaude.phase`, `feeds.ServerOpenCode.phase`, `feeds.ServerOpenCode.shells`, `feeds.HostAntigravity.phase`. The deleted Neon `_phase_with_flags` and `phase` have no surviving oracle.
 
 ## Evidence qualifications

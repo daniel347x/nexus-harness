@@ -47,7 +47,10 @@ ROWS = [
 def test_three_runtime_settled_table(monkeypatch, neon_facts, claude_facts, shells, inbox, settled, phases):
     monkeypatch.setattr(oc_claude, "_owned_watches", lambda _: 0)
     monkeypatch.setattr(switchboard, "owned_watches", lambda _: 0)
-    neon = execution(**deepcopy(neon_facts))
+    neon = execution(
+        schedule_scan={'requests': {}, 'prefix_through': -1, 'live_from': 0},
+        schedule_denied=[],
+        **deepcopy(neon_facts))
     report = delivery()
     record = {
         "execution_id": CC, "generation": 1, "owner": "host", "state": "ready",

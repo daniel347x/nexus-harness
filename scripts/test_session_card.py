@@ -7,8 +7,10 @@
 - **Neon:** each row's record also runs through the host projection (``work_status``, ``idle_blocker``,
   ``oc_agy.socket_occupied``), so both sides of the equivalence are asserted here. The card is the one §3.5's Neon
   table writes for that record, built by ``card_writer.neon_card``. The pure predicate tests below still construct
-  cards directly so they test one rule at a time. H2.1-wire removed the old phase oracle; historical phase differences
-  remain named in the table, while the host now reads the same phase as the card.
+  cards directly so they test one rule at a time. H2.1-wire removed the old phase oracle and N1 delegated
+  ``idle_blocker`` to ``may_send``/``may_close``; historical differences remain named in the table, while the host now
+  reads the same phase and send/close gates as the card (save delivery-only facts that record-only ``idle_blocker``
+  does not receive).
 - **Claude:** the card is ``card_writer.claude_card(record)``; today's phase is ``oc_claude._read_turn``'s, today's
   settled ``settlement_blockers(require_native=True) == []``.
 - **OpenCode:** the card is hand-written (Program Core's writer is P3's); today's phase is the one U1, A1 and A2 assert
@@ -209,10 +211,14 @@ def test_neon_rows_through_card1(name, facts, report_facts, groups, expected, ch
 @pytest.mark.parametrize('name,facts,report_facts,groups,expected,changed', NEON_ROWS, ids=[r[0] for r in NEON_ROWS])
 def test_neon_rows_through_today(name, facts, report_facts, groups, expected, changed):
     record, report = execution(**{'last_input_uuid': MID, 'turned_generation': 1,
+                                  'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': 0},
+                                  'schedule_denied': [],
                                   **copy.deepcopy(facts)}), delivery(**report_facts)
     today = dict(zip(ANSWER, expected))
-    today.update({key: value for key, (value, _why) in changed.items() if key != 'phase'})
-    # H2.1-wire changes only the host phase here; Send, close and occupancy still use their old gates.
+    # H2.1-wire delegated phase and N1 delegated idle_blocker to card/1; only occupancy (P3 W1) and delivery-report
+    # close facts (not passed to record-only idle_blocker) keep their legacy values here.
+    today.update({key: value for key, (value, _why) in changed.items()
+                  if key == 'occupied' or (key == 'close' and bool(report_facts))})
     today['settled'] = today['close'] is None and not today['occupied'] and today['phase'] == 'done'
     assert today_neon(record, report) == tuple(today[key] for key in ANSWER)
 
@@ -869,3 +875,25 @@ def test_adapters_never_change_what_they_read():
     sc.from_neon_body(body, version=2, card_version=1, card_pending=False, store_identity='s')
     sc.from_neon_body(body, version=1, card_version=1, card_pending=False, store_identity='s')
     assert body == kept
+
+
+def test_n1_idle_blocker_delegates_to_card1_and_native_has_no_duplicate():
+    """P2 §4.13 N1: antigravity.idle_blocker delegates to session_card.may_send / may_close; Native.idle_blocker is gone."""
+    from claude_headless import antigravity
+    assert not hasattr(antigravity.Native, 'idle_blocker')
+    base = execution(
+        last_input_uuid=MID, turned_generation=1,
+        schedule_scan={'requests': {}, 'prefix_through': -1, 'live_from': 0}, schedule_denied=[])
+    assert idle_blocker(base) is None and idle_blocker(base, include_tasks=True) is None
+    assert idle_blocker(base, process_exited=True)[0] == 'not_ready'
+    assert idle_blocker(base, include_tasks=True, process_exited=True)[0] == 'not_ready'
+    # Empty/missing record never raises ValueError from card/1's id check.
+    assert idle_blocker({})[0] == 'not_ready'
+    assert idle_blocker({}, include_tasks=True)[0] == 'owner_uncertain'
+    # Background wait with Stop(fullyIdle=False) leaves wake_pending=None: Send still admits; close stays fail-closed.
+    bg_wait = execution(
+        last_input_uuid=MID, turned_generation=1, fully_idle=False, wake_pending=None,
+        tasks={'coverage': 'complete', 'items': [{'id': 't1'}]},
+        schedule_scan={'requests': {}, 'prefix_through': -1, 'live_from': 0}, schedule_denied=[])
+    assert idle_blocker(bg_wait) is None
+    assert idle_blocker(bg_wait, include_tasks=True)[0] == 'wake_due'

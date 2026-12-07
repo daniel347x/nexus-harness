@@ -18,7 +18,7 @@ def test_u5_neon_settlement_table():
         ('running own turn', {'own_turn': 'running', 'fully_idle': None}, {},
          'own_turn', 'own_turn', True, 'running', False),
         ('pending input', {'pending_inputs': ['fixture input']}, {},
-          'pending_input', 'pending_input', True, 'waiting', False),  # P2 §3.3 rule 8, H2.1-wire
+         'own_turn', 'own_turn', True, 'waiting', False),  # P2 §3.3 rule 5 & 8 / §3.5 / N1
         ('pending wake', {'wake_pending': True}, {},
          'wake_due', 'wake_due', True, 'waiting', False),
         ('background task', {'tasks': {'coverage': 'complete', 'items': [{'id': 'fixture task'}]},
@@ -27,14 +27,18 @@ def test_u5_neon_settlement_table():
         ('pending delivery observation', {}, {'observation_pending': True, 'complete': False},
          None, None, False, 'unknown', False),
         ('gone owner without evidence', {'owner': 'gone'}, {},
-         None, None, True, 'done', False),
+         'account_unknown', 'gone', True, 'done', False),  # P2 rev 2.5 may_send rule 3 & may_close rule 1 / N1
         # Ticket HN2K34: a native schedule starts turns by itself after fullyIdle, so close alone refuses it.
         ('retained native schedule', {'native_schedules': [{'tool_call_id': 'fixture schedule'}]}, {},
          None, 'schedule', False, 'done', False),
     ]
     disagreements, send_close_differences = set(), set()
     for name, facts, report_facts, send_code, blocker_code, occupied, expected_phase, settled in rows:
-        record, report = execution(**facts), delivery(**report_facts)
+        record = execution(
+            schedule_scan={'requests': {}, 'prefix_through': -1, 'live_from': 0},
+            schedule_denied=[],
+            **facts)
+        report = delivery(**report_facts)
         before = copy.deepcopy((record, report))
         blocker = idle_blocker(record, include_tasks=True)
         send = idle_blocker(record)
@@ -52,7 +56,7 @@ def test_u5_neon_settlement_table():
     # Background work and a retained schedule differ on Send versus close; the delivery and gone cases (and the
     # schedule) differ between close, occupancy and phase. Rev 1.1 preserves those distinctions.
     assert disagreements == {'pending delivery observation', 'gone owner without evidence', 'retained native schedule'}
-    assert send_close_differences == {'background task', 'retained native schedule'}
+    assert send_close_differences == {'background task', 'gone owner without evidence', 'retained native schedule'}
 
 
 def test_a_native_schedule_call_is_retained_once_with_its_timing():

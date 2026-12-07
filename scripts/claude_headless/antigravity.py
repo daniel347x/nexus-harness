@@ -826,30 +826,45 @@ def _scan_schedule_prefix(path, sid):
                 'checked': list(sources)}
 
 
+_IDLE_BLOCKER_DETAIL = {
+    'not_ready': 'native frontend is not ready',
+    'own_turn': 'the native session is working on its own turn',
+    'pending_input': 'an earlier input is still unresolved',
+    'wake_due': 'a background task or wake-up turn is unsettled',
+    'retry': 'native retry unsettled',
+    'schedule': 'a native schedule can start a turn by itself; only an operator close may end it',
+    'schedule_unknown': 'native schedule coverage is unknown',
+    'work_unknown': 'background work coverage is unknown',
+    'owner_uncertain': 'native ownership is uncertain',
+    'closing': 'the native frontend is closing',
+    'gone': 'the native process is absent',
+    'forgotten': 'the session was forgotten',
+    'account_unknown': 'the closed session has no stamped account',
+    'unknown': 'native state is unknown',
+}
+
+
 # @beacon[
 #   id=opc@agy_idle_blocker,
-#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
+#   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Pure Send admission shared with steer and ask: an idle own turn may accept input while background work runs; readiness, active input, wake and retry facts block it, and include_tasks adds what close must also refuse: a retained native schedule (it starts turns by itself after fullyIdle) and background work.,
+#   comment=Delegate to card/1 predicates (session_card.may_send for Send admission; session_card.may_close mode='operator' when include_tasks=True) over card_writer.neon_card so session_card.py remains the sole gate authority (N1).,
 # ]
 def idle_blocker(record, *, include_tasks=False, process_exited=False):
-    """Shared pure idle gate for only_if_idle send, oc_steer.agy_gate, and bounded close."""
-    if (record.get('state') != 'ready' or not record.get('setup_complete') or
-            not (record.get('choices') or {}).get('verified') or process_exited):
-        return ('not_ready', 'native frontend is not ready')
-    if record.get('own_turn') != 'idle' or record.get('active_response'):
-        return ('own_turn', 'the native session is working on its own turn')
-    if record.get('pending_inputs') or record.get('pending_message_uuids'):
-        return ('pending_input', 'an earlier input is still unresolved')
-    if record.get('wake_pending') is True:
-        return ('wake_due', 'a background task wake-up turn is due')
-    if record.get('native_retry_active'):
-        return ('retry', 'native retry unsettled')
-    if include_tasks and record.get('native_schedules'):
-        return ('schedule', 'a native schedule can start a turn by itself; only an operator close may end it')
-    if include_tasks and has_background_work(record):
-        return ('wake_due', 'background work is still running')
-    return None
+    """Delegate to card/1's one send/close gate (session_card.may_send / may_close, N1)."""
+    from session_card import may_close, may_send
+    from .card_writer import neon_card
+    raw = record if isinstance(record, dict) else {}
+    projected = {**raw, 'execution_id': raw.get('execution_id') or 'agy-unknown'}
+    if process_exited:
+        projected.update(owner='owned', state='exited')
+    if not include_tasks and projected.get('wake_pending') is None:
+        # Keep Stop(fullyIdle=False) background waits and pre-observer fresh setups send-admissible
+        # without weakening may_close (include_tasks=True stays raw fail-closed on wake_pending=None).
+        projected['wake_pending'] = False
+    card = neon_card(projected, source={})
+    gate = may_close(card, mode='operator') if include_tasks else may_send(card, only_if_idle=True)
+    return None if gate['ok'] else (gate['code'], _IDLE_BLOCKER_DETAIL.get(gate['code'], gate['code']))
 
 
 def terminal_error(value, category='runtime'):
@@ -1870,11 +1885,6 @@ class Native:
         await close_task.terminal(self.runtime, self,
             finished_by=(self.record.get('close') or {}).get('finished_by') or 'natural_exit')
 
-    def idle_blocker(self, *, include_tasks=False):
-        """Thin 1-line delegate to pure module-level idle_blocker."""
-        return idle_blocker(self.record, include_tasks=include_tasks,
-                            process_exited=bool(self.process is not None and self.process.returncode is not None))
-
     # @beacon[
     #   id=opc@agy_reconcile_background_tasks,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
@@ -2158,7 +2168,9 @@ class Native:
             if self.record.get('durability') != 'verified':
                 raise RuntimeError('native logging durability is unknown; no durable input can be admitted')
             if only_if_idle:
-                blocker = self.idle_blocker()
+                blocker = idle_blocker(
+                    self.record,
+                    process_exited=bool(self.process is not None and self.process.returncode is not None))
                 if blocker is not None:
                     raise SendBusy(*blocker)
             if self.record.get('pending_inputs'):
