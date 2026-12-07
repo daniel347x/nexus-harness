@@ -25,7 +25,7 @@ import oc_backend
 import oc_socket_wait
 from test_agy_context import model_row, record_at, source_at
 from test_agy_delivery import post
-from test_agy_runtime import Harness, PEER, observe_then_read, settled_state, until
+from test_agy_runtime import publish_cards, Harness, PEER, observe_then_read, settled_state, until
 from test_agy_warm_adoption import WarmHarness
 
 
@@ -477,6 +477,7 @@ def test_c3_per_input_result_attribution_and_result_required_false(tmp_path):
             rec2 = await rig.client.acall('antigravity', operation='receipt', execution_id=eid, message_uuid=mid2)
             assert rec2['result_boundary'] == b2
 
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             st = await rig.client.acall('antigravity', operation='state', execution_id=eid)
             assert st['phase'] == 'done'
             assert st['last_input_uuid'] == mid2

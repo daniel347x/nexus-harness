@@ -685,9 +685,11 @@ def test_existing_host_and_backend_isolation(tmp_path):
             assert await rig.client.acall('list', all=True) == []
             rows = await rig.client.acall('antigravity', operation='list', socket='[ap:SOCKET]')
             assert [row['execution_id'] for row in rows] == [session.record['execution_id']]
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             assert await rig.client.acall('antigravity', operation='state',
                                           execution_id='agy-' + str(uuid.uuid4())) is None
             with pytest.raises(HostError):
+                publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
                 await rig.client.acall('antigravity', operation='state', execution_id=session.record['native_session_id'])
             # Any accidental shared reconstruct call is backend-routed, never Claude-shaped.
             snapshot = copy.deepcopy(session.record)
@@ -742,8 +744,9 @@ def test_absent_hooks_are_visible_without_a_hook_reporting_its_failure(tmp_path)
             assert state['hook_coverage']['state'] == 'incomplete'
             assert 'Stop' in state['hook_coverage']['missing']
             assert state['delivery']['required_incomplete']
-            assert state['delivery']['results'][0]['state'] == 'incomplete'
-            assert state['context']['occupancy'] is None
+            assert rig.host.store.agy_records('result', session.sid)[0]['state'] == 'incomplete'  # proofs stay in the result records
+            # No hook ever arrived, so no boundary stored a context report (part 1 R2, §5.5): no occupancy.
+            assert state['context'].get('occupancy') is None
         finally:
             await rig.finish()
     asyncio.run(scenario())

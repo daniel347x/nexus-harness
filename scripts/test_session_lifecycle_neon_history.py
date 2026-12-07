@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from claude_headless import agy_reads
 from claude_headless.antigravity import Native, Runtime
 from claude_headless.agy_delivery import canonical, sha
 from claude_headless.store import Store
@@ -91,7 +92,8 @@ def test_u8_hook_and_state_work_scales_with_retained_history(tmp_path, monkeypat
                     decoded.clear()
                     byte_reads.clear()
                     if operation == 'state':
-                        runtime.state(record['execution_id'])
+                        # Part 1 ([ap:NQ6Z23]) R2: state is a stored read (N1, N2), never an observation.
+                        agy_reads.answer(store.db, 'state', execution_id=record['execution_id'])
                     else:
                         hook = {**payload, 'hookEventName': operation, 'fullyIdle': True,
                                 'terminationReason': 'NO_TOOL_CALL', 'error': ''}
@@ -107,32 +109,32 @@ def test_u8_hook_and_state_work_scales_with_retained_history(tmp_path, monkeypat
                         'total_records_decoded': sum(decoded.values()),
                         'transcript_bytes_read': sum(byte_reads),
                     }
-                    assert byte_reads == [expected_bytes]
+                    assert byte_reads == ([] if operation == 'state' else [expected_bytes])
         finally:
             store.db.close()
     ratios = {
         operation: {
             key: str(Fraction(counts[100][key], counts[10][key]))
             for key in ('total_records_decoded', 'transcript_bytes_read')}
-        for operation, counts in measured.items()}
+        for operation, counts in measured.items() if operation != 'state'}
     print(json.dumps({'U8': measured, 'ratios': ratios}, sort_keys=True))
-    # The first characterization recorded these exact decode multiplicities.
-    # PostToolUse adds one result, which Stop and state subsequently revisit.
+    # The first characterization recorded these exact decode multiplicities. Part 1 ([ap:NQ6Z23]) R2 re-pinned them on
+    # purpose: state is a stored read (0 records, 0 transcript bytes, N1/N2), and each hook now runs the whole
+    # reconcile_owned sequence, the context report included, which reads used to repeat.
     for size, byte_count in ((10, 2552), (100, 25592)):
         expected = {
             'PostToolUse': {'batch': 0, 'call': 0, 'execution': 1, 'hook': 0,
-                            'native': 4 * size, 'receipt': 0, 'result': 3 * size, 'source': 2},
-            'Stop': {'batch': 0, 'call': 1, 'execution': 1, 'hook': 1,
-                     'native': 5 * size, 'receipt': 0, 'result': 2 * (size + 1), 'source': 3},
-            'state': {'batch': 0, 'call': 1, 'execution': 1,
-                      'native': 5 * size, 'receipt': 0, 'result': 4 * (size + 1), 'source': 5},
+                            'native': 6 * size, 'receipt': 0, 'result': 4 * size, 'source': 5},
+            'Stop': {'batch': 0, 'call': 2, 'execution': 1, 'hook': 1,
+                     'native': 7 * size, 'receipt': 0, 'result': 3 * (size + 1), 'source': 6},
         }
         for operation, counts in expected.items():
             assert measured[operation][size] == {
                 'records_decoded': counts, 'total_records_decoded': sum(counts.values()),
                 'transcript_bytes_read': byte_count}
+        assert measured['state'][size] == {'records_decoded': {}, 'total_records_decoded': 0,
+                                           'transcript_bytes_read': 0}
     assert ratios == {
-        'PostToolUse': {'total_records_decoded': '703/73', 'transcript_bytes_read': '3199/319'},
-        'Stop': {'total_records_decoded': '118/13', 'transcript_bytes_read': '3199/319'},
-        'state': {'total_records_decoded': '911/101', 'transcript_bytes_read': '3199/319'},
+        'PostToolUse': {'total_records_decoded': '503/53', 'transcript_bytes_read': '3199/319'},
+        'Stop': {'total_records_decoded': '1013/113', 'transcript_bytes_read': '3199/319'},
     }

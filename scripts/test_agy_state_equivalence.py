@@ -148,7 +148,10 @@ class Fixture:
             legacy = legacy_state(runtime, self.eid)
         finally:
             store.db.close()
-        assert normalized(stored) == normalized(legacy), boundary
+        mine, pin = normalized(stored), normalized(legacy)
+        assert mine == pin, (boundary, sorted(key for key in set(mine) | set(pin) if mine.get(key) != pin.get(key)),
+                             sorted(key for key in set(mine['context']) | set(pin['context'])
+                                    if mine['context'].get(key) != pin['context'].get(key)))
         return stored
 
 

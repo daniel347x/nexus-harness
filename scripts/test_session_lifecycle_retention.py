@@ -75,14 +75,16 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
 
             agy_tables = {row[0] for row in store.db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'agy_*'")}
-            assert agy_tables == {"agy_records", "agy_events", "agy_versions", "agy_meta"}
+            # Part 1 R2 adds the stored card and its persistent marks ([ap:NQ6Z23] §5.4): derived, still retained.
+            assert agy_tables == {"agy_records", "agy_events", "agy_versions", "agy_meta", "agy_cards", "agy_backfill"}
 
             def snapshot(tables):
                 return {table: [tuple(row) for row in store.db.execute(
                     f"SELECT * FROM {table} ORDER BY rowid")] for table in tables}
 
             before_neon = snapshot(agy_tables)
-            assert all(before_neon.values())
+            # agy_cards is derived and published by the Runtime, which this store-only fixture does not run.
+            assert all(rows for table, rows in before_neon.items() if table != 'agy_cards')
             journals = {"quota_checks", "observations", "observer_recoveries"}
             before_journals = snapshot(journals)
             admitted = await host.forget({"execution_ids": [claude_id]})

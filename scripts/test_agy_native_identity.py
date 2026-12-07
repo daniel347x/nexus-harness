@@ -224,7 +224,8 @@ def test_fresh_setup_burst_finishes_and_collects_normally(tmp_path, monkeypatch)
                 original='ordinary work', submitted='ordinary work')
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('completed'))
             assert settled_state(rig.host.antigravity, session.record['execution_id'])['phase'] == 'done'
-            observed = SimpleNamespace(runtime=rig.host.antigravity, record=session.record, boundary=boundary)
+            observed = SimpleNamespace(runtime=rig.host.antigravity, record=session.record, boundary=boundary,
+                                       session=session)
             wait = observation_wait(observed, monkeypatch, tmp_path)
             assert wait() == 0
             control = rig.host.store.agy_records('control', session.sid)

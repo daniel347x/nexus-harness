@@ -17,7 +17,7 @@ from claude_headless import channels
 from claude_headless.antigravity import Native
 from claude_headless.host import Host, witness
 from claude_headless.client import Client
-from test_agy_runtime import Harness, PEER, settled_state, until
+from test_agy_runtime import Harness, PEER, observe_then_read, publish_cards, settled_state, until
 from test_agy_delivery import post
 from test_agy_context import model_row, source_at
 
@@ -282,6 +282,7 @@ def test_same_live_owner_pending_prompt_and_raw_offsets(tmp_path, monkeypatch, s
             # The still-running original peer finishes its original prompt.
             (tmp_path / 'continue').write_text('Continue the fixture.')
             await until(lambda: rig.host.store.agy_get('receipt', first.sid, mid).get('completed'))
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             state = await rig.client.acall('antigravity', operation='state', execution_id=identity['execution_id'])
             assert state['phase'] == 'done' and state['native_session_id'] == identity['native_session_id']
             assert state['work']['pending_message_uuids'] == []
@@ -335,10 +336,10 @@ def test_delivery_and_callback_provenance_survive_attachment(tmp_path, status):
                     if status == 'delivered':
                         prefix.append(model_row(4))
                     source_at(tmp_path, first.record, prefix)
-                    settled_state(rig.host.antigravity, first.record['execution_id'])
+                    observe_then_read(rig.host.antigravity, first)  # the observer completes it; reads never do
             # Compare equivalent observations of the same native prefix on each
             # side, not a pre-observation record against its later reconciliation.
-            settled_state(rig.host.antigravity, first.record['execution_id'])
+            observe_then_read(rig.host.antigravity, first)
             results = copy.deepcopy(first.delivery.results())
             batches = copy.deepcopy(rig.host.store.agy_records('batch', first.sid))
             sources = [(row['artifact_path'], Path(row['artifact_path']).read_bytes()) for row in results]
@@ -346,12 +347,14 @@ def test_delivery_and_callback_provenance_survive_attachment(tmp_path, status):
             await rig.depart()
             await rig.replace()
             second = rig.host.antigravity.sessions[first.sid]
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             state = await rig.client.acall('antigravity', operation='state', execution_id=bound['execution_id'])
             assert second.delivery.results() == results
             assert rig.host.store.agy_records('batch', first.sid) == batches
             assert all(Path(path).read_bytes() == raw for path, raw in sources)
             assert Path(second.record['run_dir'], 'stdin.bin').read_bytes() == before
-            assert state['delivery']['results'][0]['state'] == ('incomplete' if status == 'partial' else status)
+            assert rig.host.store.agy_records('result', first.sid)[0]['state'] == (
+                'incomplete' if status == 'partial' else status)  # proofs stay in the result records (§5.5)
             assert not rig.host.store.agy_records('receipt', first.sid)  # SDK data is not a Send.
             if planned:
                 same = await rig.client.acall('antigravity', operation='_hook', **bound,
@@ -575,8 +578,8 @@ def test_actual_host_process_departure_and_successor_keep_same_native(tmp_path, 
         assert Path(record['run_dir'], 'stdin.bin').read_bytes() == before
         wait_sync(lambda: client.call('antigravity', operation='receipt',
                                       execution_id=eid, message_uuid=mid).get('completed'))
-        final = client.call('antigravity', operation='state', execution_id=eid)
-        assert final['phase'] == 'done'
+        # The stored state reads done once the successor's card publisher has published it (part 1 R2).
+        wait_sync(lambda: client.call('antigravity', operation='state', execution_id=eid)['phase'] == 'done')
         # Fixture-only protocol disposal, through the same original FIFO.
         fd = os.open(Path(record['run_dir'], 'stdin.fifo'), os.O_WRONLY | os.O_NONBLOCK)
         os.write(fd, b'{"method":"fixture/exit"}\n')

@@ -23,7 +23,7 @@ import oc_agy
 import oc_backend
 import oc_seat
 import oc_socket_wait
-from test_agy_runtime import until
+from test_agy_runtime import publish_cards, until
 
 
 LIFECYCLE_PEER = r'''
@@ -309,6 +309,7 @@ def test_f2_f3_fork_distinct_ownership_verified_choices_and_nonzero_step_boundar
             await child.ready.wait()
 
             # Distinct ownership invariants (§3.5.5)
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             cstate = await rig.client.acall("antigravity", operation="state", execution_id=child_eid)
             assert cstate["ready"] is True
             assert cstate["generation"] == 1
@@ -341,6 +342,7 @@ def test_f2_f3_fork_distinct_ownership_verified_choices_and_nonzero_step_boundar
                                    message_uuid=cmid, original="child job", submitted="child job")
             await until(lambda: rig.host.store.agy_get("receipt", child_uuid, cmid).get("completed"))
 
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             cstate2 = await rig.client.acall("antigravity", operation="state", execution_id=child_eid)
             assert cstate2["phase"] == "done"
             assert cstate2["fork_boundary"]["established"] is True
@@ -410,6 +412,7 @@ def test_f2_midturn_conductor_self_fork_has_no_copied_pending_flags_and_preserve
             )
             child = rig.host.antigravity.sessions[child_uuid]
             await child.ready.wait()
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             cstate = await rig.client.acall("antigravity", operation="state", execution_id=child_eid)
             assert cstate["ready"] is True
             # No copied pending flags from mid-turn parent!
@@ -418,12 +421,13 @@ def test_f2_midturn_conductor_self_fork_has_no_copied_pending_flags_and_preserve
             assert cstate["own_turn"] == "idle"
             # Unresolved & compacted parent deliveries stay visible as child-local records (never promoted!)
             assert cstate["delivery"]["required_incomplete"] is True
-            states_by_call = {r["tool_call_id"]: r["state"] for r in cstate["delivery"]["results"]}
+            states_by_call = {r["tool_call_id"]: r["state"] for r in rig.host.store.agy_records("result", child_uuid)}
             assert states_by_call == {"c2": "unknown", "c3": "compacted"}
 
             # Release parent turn and confirm both parent and child are completely independent
             rig.turn_gate.touch()
             await until(lambda: rig.host.store.agy_get("receipt", cond.sid, mid1).get("completed"))
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             pstate = await rig.client.acall("antigravity", operation="state", execution_id=peid)
             assert pstate["native_session_id"] != cstate["native_session_id"]
         finally:
@@ -451,12 +455,14 @@ def test_f2_fork_shared_identity_and_ack_only_choices_are_hard_failures(tmp_path
             await rig.client.acall("antigravity", operation="fork", execution_id=peid, host_uuid=bad_uuid)
             bad_child = rig.host.antigravity.sessions[bad_uuid]
             await bad_child.ready.wait()
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             bad_state = await rig.client.acall("antigravity", operation="state", execution_id="agy-" + bad_uuid)
             assert bad_state["ready"] is False
             assert bad_state["state"] == "setup failed"
             assert bad_state["owner"] == "gone"
             assert "distinct child conversation identity" in bad_state["terminal_error"]["message"]
             # Parent is still alive and owned!
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             assert (await rig.client.acall("antigravity", operation="state", execution_id=peid))["owner"] == "owned"
 
             # 2. ACK-only setter on fork -> choices unverified, setup failed
@@ -466,6 +472,7 @@ def test_f2_fork_shared_identity_and_ack_only_choices_are_hard_failures(tmp_path
             await rig.client.acall("antigravity", operation="fork", execution_id=peid, host_uuid=ack_uuid)
             ack_child = rig.host.antigravity.sessions[ack_uuid]
             await ack_child.ready.wait()
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             ack_state = await rig.client.acall("antigravity", operation="state", execution_id="agy-" + ack_uuid)
             assert ack_state["ready"] is False
             assert ack_state["choices"]["verified"] is False
@@ -515,6 +522,7 @@ def test_f2_resume_and_load_new_generation_history_verification_and_replay_suppr
             assert loaded["generation"] == 2
             s2 = rig.host.antigravity.sessions[s.sid]
             await s2.ready.wait()
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             st2 = await rig.client.acall("antigravity", operation="state", execution_id=eid)
             assert st2["ready"] is True
             assert st2["generation"] == 2
@@ -547,6 +555,7 @@ def test_f2_resume_and_load_new_generation_history_verification_and_replay_suppr
             assert resumed["generation"] == 3
             s3 = rig.host.antigravity.sessions[s.sid]
             await s3.ready.wait()
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             st3 = await rig.client.acall("antigravity", operation="state", execution_id=eid)
             assert st3["ready"] is True and st3["generation"] == 3 and st3["attached_via"] == "resume"
             mid3 = str(uuid.uuid4())
