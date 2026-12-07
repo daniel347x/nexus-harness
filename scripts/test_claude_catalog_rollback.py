@@ -103,7 +103,11 @@ def queue(host):
 
 def answers(host):
     """The cards as the Catalog's public questions answer them, by id."""
-    return {row['id']: row for row in catalog.inventory(host.store.db, by='all', purpose='maintenance')['rows']}
+    from claude_headless.catalog.questions import CURRENCY
+    rows = catalog.inventory(host.store.db, by='all', purpose='maintenance')['rows']
+    assert all(row['card1']['format'] == 'card/1' for row in rows)  # H2.1-wire's additive stored form
+    return {row['id']: {key: value for key, value in row.items()
+                       if key not in {*CURRENCY, 'card1', 'writer'}} for row in rows}
 
 
 def expected(host, sids):

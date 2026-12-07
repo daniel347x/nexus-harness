@@ -136,14 +136,22 @@ CURRENCY = {'version', 'record_rowid', 'session_rowid', 'resident', 'settled_at'
 
 
 def bodies(rows, fields='card'):
-    """Card rows as an old client reads them (P1 §5.9): the body, the five currency keys ignored; each is there."""
+    """Old clients ignore currency and the additive card1/writer keys (P1 §5.9, P2 §8)."""
     if fields != 'card':
         return rows
     assert all(CURRENCY <= set(row) for row in rows)
-    return [{key: value for key, value in row.items() if key not in CURRENCY} for row in rows]
+    assert all(row['card1']['format'] == 'card/1' for row in rows)
+    return [{key: value for key, value in row.items() if key not in CURRENCY | {'card1', 'writer'}} for row in rows]
 
 
 def same(a, b):
+    def legacy(value):
+        if isinstance(value, dict):
+            return {key: legacy(item) for key, item in value.items() if key not in ('card1', 'writer')}
+        if isinstance(value, list):
+            return [legacy(item) for item in value]
+        return value
+    a, b = legacy(a), legacy(b)
     return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
 
 

@@ -28,6 +28,7 @@ import ast
 import copy
 import glob
 import itertools
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -163,6 +164,19 @@ def test_the_operator_close_is_todays(name, record):
             assert answer['ok'] is today, answer
         if not today:
             assert answer['ok'] is False                       # never looser than today
+
+
+@pytest.mark.parametrize('name,record', CORPUS, ids=[name for name, _record in CORPUS])
+def test_claude_equivalence_through_the_catalog_stored_form(name, record):
+    """H2.1-wire: the Catalog's actual stored card1 has the same predicate answers as its one writer."""
+    from claude_headless.catalog.cards import derive
+    live = (int(_resident(record)), 1796610000.0 if _resident(record) else None, 0, None)
+    columns, body = derive(record, live)
+    assert body['card1'] == claude_card(record, live=live)
+    row = {**columns, 'version': 7, 'record_rowid': 9, 'session_rowid': 9, 'card': json.dumps(body)}
+    adapted = sc.from_claude_row(row, store_identity='fixture catalog')
+    assert sc.settled(adapted) == sc.settled(body['card1'])
+    assert sc.may_close(adapted, mode='operator') == sc.may_close(body['card1'], mode='operator')
 
 
 def test_the_named_shapes_are_exactly_these():
