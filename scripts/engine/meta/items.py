@@ -1,19 +1,19 @@
 """P3 E2's intake on Meta's committed session versions. No source is observed here except a pending socket read.
 
-The tiny hooks follow tx A and tx B. The seats-side cursor and keys commit together, so an interruption between a
-Meta commit and its intake is replayed from ``index.session_changes`` on the next hook, without admitting twice.
+The tiny hooks follow tx A and tx B. The watch owner commits its cursor and keys together, so an interruption between
+a Meta commit and its intake is replayed from ``index.session_changes`` on the next hook, without admitting twice.
+Meta projects the source observations; every queue transaction and intake-memory write belongs to Seats.
 """
 from __future__ import annotations
 
 import copy
-import json
 
 from session_card import QUIET, item, phase
 
-from ..seats import queue, watch
+from ..seats.watch import (finding, finding_keys, findings, indexed, intake_cursor, intake_page, prepare_intake, reconcile,
+                           record_finding, reopen)
 from . import index, vocab
 
-CURSOR = "meta:cards"
 CORE = "core:"
 SOCKET = "socket:"
 CORE_REASONS = ("work_unknown", "never_started")
@@ -46,27 +46,12 @@ def detail_of(meta, row: dict) -> dict:
     return {"class": cls, "program": program, "program_status": (p or {}).get("status")}
 
 
-def _finding(store, key):
-    rows = store.read("SELECT body FROM seats_findings WHERE role=? AND key=?", (watch.ROLE, key))
-    return json.loads(rows[0]["body"]) if rows else {}
-
-
-def _put(store, key, body, *, at):
-    with store.write("seats") as tx:
-        if body:
-            body = {**body, "at": at}
-            tx.execute("INSERT INTO seats_findings(role, key, body) VALUES (?,?,?) ON CONFLICT(role, key) "
-                       "DO UPDATE SET body=excluded.body", (watch.ROLE, key, json.dumps(body, sort_keys=True)))
-        else:
-            tx.execute("DELETE FROM seats_findings WHERE role=? AND key=?", (watch.ROLE, key))
-
-
 def _core(meta, row: dict, now: float) -> None:
     card = card_of(row)
     if row.get("backend") != "opencode" or card is None:
         return
     sid, gen = row["id"], generation(row)
-    before = _finding(meta.store, CORE + sid)
+    before = finding(meta.store, CORE + sid)
     unknown = phase(card) == "unknown"
     never = card.get("class") == "job" and (card.get("episode") or {}).get("state") == "none"
     state = {}
@@ -81,48 +66,46 @@ def _core(meta, row: dict, now: float) -> None:
         if now - since >= QUIET:
             opened.append(item(sid, gen, reason, raised_at=since + QUIET,
                                detail={**detail_of(meta, row), "since": since}))
-    watch.reconcile(meta.store, sid, opened, source="program_core", at=now, reasons=CORE_REASONS)
-    _put(meta.store, CORE + sid, state, at=now)
+    reconcile(meta.store, sid, opened, source="program_core", at=now, reasons=CORE_REASONS)
+    record_finding(meta.store, CORE + sid, state, at=now)
 
 
 # @beacon[
 #   id=engine-meta-items@sync,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=After Meta tx A and tx B, replay committed session changes into the watch queue, with a seats-side cursor committed atomically with keys and rows. Only open card items enter; OpenCode's own unknown/never-started causes use program_core and the shared QUIET bound. Dispositions stick until their terms end, including passes with no card change; no host read.,
+#   comment=After Meta tx A and tx B, project committed session changes through the watch owner's intake_page transaction and cursor. Only open card items enter; OpenCode's own unknown/never-started causes use program_core and the shared QUIET bound. The owner alone writes its queue and intake memory; dispositions and replay behavior stay unchanged, with no host read.,
 # ]
 def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
-    """Intake after a Meta transaction, in short ``seats`` transactions; an interrupted intake replays its cursor."""
-    queue.ensure(meta.store)
+    """Project after a Meta commit; the watch owner commits the page and its cursor in its own transaction."""
+    prepare_intake(meta.store)
     try:
-        state = _finding(meta.store, CURSOR)
+        state = intake_cursor(meta.store)
         changed = set()
+
+        def project(row):
+            changed.add(row["id"])
+            facts, card = row.get("facts") or {}, card_of(row)
+            if row.get("backend") != "opencode" and (card is not None or "items" in facts):
+                entries = (card if card is not None else facts).get("items") or []
+                enriched = [{**entry, "detail": {**detail_of(meta, row), **(entry.get("detail") or {})}}
+                            for entry in entries]
+                reconcile(meta.store, row["id"], enriched, source="card", at=now)
+            _core(meta, row, now)
+
         while True:
             page = index.session_changes(meta.store, int(state.get("version") or 0), identity=state.get("identity"))
-            with meta.store.write("seats"):
-                for row in page["rows"]:
-                    changed.add(row["id"])
-                    facts, card = row.get("facts") or {}, card_of(row)
-                    if row.get("backend") != "opencode" and (card is not None or "items" in facts):
-                        entries = (card if card is not None else facts).get("items") or []
-                        enriched = [{**entry, "detail": {**detail_of(meta, row), **(entry.get("detail") or {})}}
-                                    for entry in entries]
-                        watch.reconcile(meta.store, row["id"], enriched, source="card", at=now)
-                    _core(meta, row, now)
-                state = {"identity": page["identity"], "version": page["version"]}
-                _put(meta.store, CURSOR, state, at=now)
+            state = intake_page(meta.store, page, project, at=now)
             if not page["has_more"]:
                 break
         if terms:
             # Deadline causes need a clock even when their card has not changed; this is a local indexed read.
-            pending = meta.store.read("SELECT key FROM seats_findings WHERE role=? AND key LIKE ?",
-                                      (watch.ROLE, CORE + "%"))
-            for held in pending:
-                sid = held["key"][len(CORE):]
+            for key in finding_keys(meta.store, CORE):
+                sid = key[len(CORE):]
                 if sid not in changed and (row := index.session(meta.store, sid)):
                     _core(meta, row, now)
             cards = {}
-            for entry in watch.indexed(meta.store):
+            for entry in indexed(meta.store):
                 if (entry["item"].get("disposed") or {}).get("how") != "stay":
                     continue
                 sid = entry["item"]["key"][0]
@@ -136,7 +119,7 @@ def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
                     disposed_at = (entry["item"].get("disposed") or {}).get("at") or 0
                     if (card is not None or "holds" in facts) and observed_at >= disposed_at:
                         cards[sid] = card if card is not None else facts
-            watch.reopen(meta.store, cards, at=now)
+            reopen(meta.store, cards, at=now)
     except Exception as error:  # one intake miss is retried from the seats-side cursor, not lost at the feed cursor
         report["errors"].append(f"watch intake: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
 
@@ -152,14 +135,12 @@ def _live(row):
 #   id=engine-meta-items@sockets,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=Program Core alone raises socket_unresolved after two consecutive definitive no-node reads for a live stamped socket. Reuse this pass's _read_socket results and retry only pending misses or newly unindexed sockets; unreadable Workflowy never proves a missing node. Reading it or closing the session clears the cause.,
+#   comment=Program Core projects socket_unresolved after two consecutive definitive no-node reads for a live stamped socket, through the watch owner's reconciliation and intake-memory operations. Reuse _read_socket results and retry only pending misses or newly unindexed sockets; unreadable Workflowy never proves absence. Reading the socket or closing the session clears the cause.,
 # ]
 def sockets(meta, plan, now: float, report: dict) -> None:
-    """Keep the two-pass record in the role's existing findings; never add a whole-vault socket poll."""
-    queue.ensure(meta.store)
-    pending = {_row["key"][len(SOCKET):]: json.loads(_row["body"])
-               for _row in meta.store.read("SELECT key, body FROM seats_findings WHERE role=? AND key LIKE ?",
-                                            (watch.ROLE, SOCKET + "%"))}
+    """Project the two-pass record through its watch owner; never add a whole-vault socket poll."""
+    prepare_intake(meta.store)
+    pending = {key[len(SOCKET):]: value for key, value in findings(meta.store, SOCKET).items()}
     rows = dict(plan.sessions)
     for sid in pending:
         if sid not in rows and (row := index.session(meta.store, sid)):
@@ -172,8 +153,8 @@ def sockets(meta, plan, now: float, report: dict) -> None:
             continue
         socket = f"[ap:{core}]" if core else previous.get("socket")
         if not _live(row) or not core:
-            watch.reconcile(meta.store, sid, [], source="program_core", at=now, reasons=("socket_unresolved",))
-            _put(meta.store, SOCKET + sid, None, at=now)
+            reconcile(meta.store, sid, [], source="program_core", at=now, reasons=("socket_unresolved",))
+            record_finding(meta.store, SOCKET + sid, None, at=now)
             continue
         # A known socket is read by the journal's own path. New socket identities and pending misses are the only
         # extra reads, and all sessions on the same socket share the result in this pass.
@@ -185,30 +166,29 @@ def sockets(meta, plan, now: float, report: dict) -> None:
                 meta._read_socket(socket, plan, now, announce=False)
             found = observed[socket]
         except Exception as error:
-            _put(meta.store, SOCKET + sid, {"socket": socket, "generation": generation(row), "misses": 0}, at=now)
+            record_finding(meta.store, SOCKET + sid, {"socket": socket, "generation": generation(row), "misses": 0}, at=now)
             report["errors"].append(f"watch socket {socket}: {type(error).__name__}: "
                                     f"{' '.join(str(error).split())[:120]}")
             continue
         if found:
-            watch.reconcile(meta.store, sid, [], source="program_core", at=now, reasons=("socket_unresolved",))
-            _put(meta.store, SOCKET + sid, None, at=now)
+            reconcile(meta.store, sid, [], source="program_core", at=now, reasons=("socket_unresolved",))
+            record_finding(meta.store, SOCKET + sid, None, at=now)
         else:
             same = previous.get("socket") == socket and previous.get("generation") == generation(row)
             misses = int(previous.get("misses") or 0) + 1 if same else 1
             state = {"socket": socket, "generation": generation(row), "misses": misses,
                      "since": previous.get("since", now) if same else now}
-            _put(meta.store, SOCKET + sid, state, at=now)
+            record_finding(meta.store, SOCKET + sid, state, at=now)
             if misses >= 2:
                 cause = item(sid, generation(row), "socket_unresolved", raised_at=state["since"],
                              detail={**detail_of(meta, row), "socket": socket, "since": state["since"]})
-                watch.reconcile(meta.store, sid, [cause], source="program_core", at=now,
-                                reasons=("socket_unresolved",))
+                reconcile(meta.store, sid, [cause], source="program_core", at=now, reasons=("socket_unresolved",))
 
 
 def orphans(meta, held: dict, seen: dict, rows: dict, now: float) -> None:
     """E1's remembered two-pass orphan candidates stay open until their holds or missing-claim causes end."""
-    queue.ensure(meta.store)
-    subjects = set(held) | {entry["item"]["key"][0] for entry in watch.indexed(meta.store, source="program_core")
+    prepare_intake(meta.store)
+    subjects = set(held) | {entry["item"]["key"][0] for entry in indexed(meta.store, source="program_core")
                            if entry["item"]["reason"] == "hold_orphaned"}
     for sid in subjects:
         row = rows.get(sid) or index.session(meta.store, sid)
@@ -218,4 +198,4 @@ def orphans(meta, held: dict, seen: dict, rows: dict, now: float) -> None:
                 and (seen.get(f"{sid}|{h.get('class')}|{h.get('ref')}") or {}).get("orphaned")]
         opened = [item(sid, generation(row), "hold_orphaned", raised_at=now,
                        detail={**detail_of(meta, row), "holds": lost})] if lost else []
-        watch.reconcile(meta.store, sid, opened, source="program_core", at=now, reasons=("hold_orphaned",))
+        reconcile(meta.store, sid, opened, source="program_core", at=now, reasons=("hold_orphaned",))

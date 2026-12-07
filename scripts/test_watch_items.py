@@ -67,6 +67,28 @@ def test_admission_and_key_roll_back_together(monkeypatch):
     assert store.read("SELECT * FROM seats_item_keys") == []
 
 
+def test_the_watch_owner_commits_intake_rows_memory_and_cursor_together():
+    w, store = watch(), Store.memory()
+    w.prepare_intake(store)
+    cause = item()
+    page = {"identity": "index fixture", "version": 9, "rows": [{"item": cause}]}
+
+    def interrupted(row):
+        w.raise_item(store, row["item"], source="card")
+        w.record_finding(store, "core:fixture", {"since": T0}, at=T0)
+        raise RuntimeError("interrupted owner transaction")
+
+    with pytest.raises(RuntimeError, match="interrupted owner transaction"):
+        w.intake_page(store, page, interrupted, at=T0)
+    assert w.intake_cursor(store) == {} and w.finding(store, "core:fixture") == {}
+    assert queue.read(store, "watch")["items"] == {}
+    assert store.read("SELECT * FROM seats_item_keys") == []
+    cursor = w.intake_page(store, page, lambda row: w.raise_item(store, row["item"], source="card"), at=T0)
+    assert cursor == {"identity": "index fixture", "version": 9}
+    assert w.intake_cursor(store) == {**cursor, "at": T0}
+    assert len(queue.open_items(queue.read(store, "watch"))) == 1
+
+
 def test_cleared_when_cause_gone():
     w, store = watch(), Store.memory()
     cause = item()

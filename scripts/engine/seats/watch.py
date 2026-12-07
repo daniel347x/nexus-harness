@@ -38,6 +38,7 @@ DEFAULTS = {
     "socket_unresolved": {"how": "close", "force": False},
     "envelope_unreviewed": {"how": "todo"},
 }
+INTAKE_CURSOR = "meta:cards"   # the watch owner commits this cursor with the items each Meta page projected
 
 
 class ActFailed(RuntimeError):
@@ -79,6 +80,82 @@ def default_for(item: dict, *, source: str) -> dict:
     if base == "socket_unresolved" and detail.get("class") != "job":
         return {"how": "dan"}
     return default
+
+
+def prepare_intake(store) -> None:
+    """Prepare the watch owner's queue schema before a producer reads its intake state."""
+    queue.ensure(store)
+
+
+def finding(store, key: str) -> dict:
+    """One prepared watch intake record, or an empty record, without exposing the queue's table to its producer."""
+    rows = store.read("SELECT body FROM seats_findings WHERE role=? AND key=?", (ROLE, key))
+    return json.loads(rows[0]["body"]) if rows else {}
+
+
+def finding_keys(store, prefix: str) -> list[str]:
+    """The producer's pending record keys, without decoding bodies the caller may not need."""
+    return [row["key"] for row in
+            store.read("SELECT key FROM seats_findings WHERE role=? AND key LIKE ?", (ROLE, prefix + "%"))]
+
+
+def findings(store, prefix: str) -> dict[str, dict]:
+    """The watch's existing intake records under one producer prefix, in the store's order."""
+    return {row["key"]: json.loads(row["body"]) for row in
+            store.read("SELECT key, body FROM seats_findings WHERE role=? AND key LIKE ?", (ROLE, prefix + "%"))}
+
+
+# @beacon[
+#   id=engine-watch@record_finding,
+#   slice_labels=opc-engine,opc-watch-items,
+#   kind=ast,
+#   comment=The watch owner records or removes its intake memory in a seats transaction. Meta supplies observations but never writes the role's table; the existing timestamps, keys and housekeeping behavior stay unchanged.,
+# ]
+def record_finding(store, key: str, body: dict | None, *, at: float) -> None:
+    """Keep the producer's existing intake record under the watch owner, with its original timestamp semantics."""
+    with store.write("seats") as tx:
+        if body:
+            body = {**body, "at": at}
+            tx.execute("INSERT INTO seats_findings(role, key, body) VALUES (?,?,?) ON CONFLICT(role, key) "
+                       "DO UPDATE SET body=excluded.body", (ROLE, key, json.dumps(body, sort_keys=True)))
+        else:
+            tx.execute("DELETE FROM seats_findings WHERE role=? AND key=?", (ROLE, key))
+
+
+def intake_cursor(store) -> dict:
+    """The watch owner's committed Meta-page cursor."""
+    return finding(store, INTAKE_CURSOR)
+
+
+# @beacon[
+#   id=engine-watch@intake_page,
+#   slice_labels=opc-engine,opc-watch-items,
+#   kind=ast,
+#   comment=The watch owner applies one committed Meta page and its intake cursor in one seats transaction. The producer projects each row through the existing watch operations; a projection failure rolls back both items and cursor, so the next pass replays without losing or duplicating a cause.,
+# ]
+def intake_page(store, page: dict, project, *, at: float) -> dict:
+    """Own the page's transaction and cursor; the injected producer keeps the source projection, not the writes."""
+    with store.write("seats"):
+        for row in page["rows"]:
+            project(row)
+        cursor = {"identity": page["identity"], "version": page["version"]}
+        record_finding(store, INTAKE_CURSOR, cursor, at=at)
+    return cursor
+
+
+# @beacon[
+#   id=engine-watch@reaping,
+#   slice_labels=opc-engine,opc-watch-items,opc-program-core,
+#   kind=ast,
+#   comment=The watch owner's read-only reaping counts for Meta: open items and oldest current age, including before queue schema installation. Keep the existing queue age and reopened_at semantics; no host call and no producer-side table read.,
+# ]
+def reaping(store, *, at: float) -> dict:
+    """The watch queue's open count and oldest current age, read-only even before its schema is installed."""
+    rows = store.read("SELECT body FROM seats_items WHERE role=? AND state='new'", (ROLE,)) \
+        if store.read("SELECT name FROM sqlite_master WHERE type='table' AND name='seats_items'") else []
+    opened = [json.loads(row["body"]) for row in rows]
+    ages = [max(0.0, at - float(entry.get("reopened_at", entry["item"]["raised_at"]))) for entry in opened]
+    return {"items_open": len(opened), "oldest_item_s": max(ages) if ages else None}
 
 
 # @beacon[

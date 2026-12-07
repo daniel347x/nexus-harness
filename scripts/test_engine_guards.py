@@ -9,7 +9,7 @@ to pass on the repository as it is:
 Unit 2's Meta (spec [ap:VXED27] §9) adds four more, each planted and shown to bite:
 
 4. Meta importing control code (the Switchboard, the Door, the keeper, Seats, or a module that sends, starts or
-   stops a session; ``oc_seat`` only for its reads);
+   stops a session; ``oc_seat`` only for its reads), except P3's exact file-and-name hold and watch-owner seams;
 5. Meta writing Workflowy (a write verb called, or a writer named, from ``engine/meta/``);
 6. Meta writing anything but ``meta_*`` tables and Meta's journal kinds (refused at run time, and the code scan of 1);
 7. a production file outside ``engine/meta/`` naming a ``meta_*`` table (Program Core owns the table reads).
@@ -220,6 +220,21 @@ META_BANNED = ("engine.switchboard", "engine.door", "engine.keeper", "engine.sea
                "oc_timer", "oc_manager_fork", "oc_doorbell", "oc_send", "oc_pack")
 # oc_seat: its reads only, never a start path; a turn end only through the one call, seat_turn.turn_end (R10 [ap:AFOLBN])
 META_READS = {"oc_seat": {"socket_rows", "title_role"}, "seat_turn": {"turn_end"}}
+# P3's named seams extend the original read-only import rule only at the file that owns the call, never globally.
+META_IMPORT_SEAMS = {
+    "meta/feeds.py": {
+        "seat_turn": {"_advertised", "_connect", "hold", "release"},  # P3 E1.5: the hold step's existing owner routers.
+        "oc_seat": {"read_map"},  # P3 E1.4: the one seat-base registry reader, not a start or control path.
+    },
+    "meta/items.py": {
+        # P3 E2.2 and section 4.5: source projection calls the watch owner; that owner keeps every write and cursor.
+        "engine.seats.watch": {"prepare_intake", "finding", "finding_keys", "findings", "record_finding",
+                               "intake_cursor", "intake_page", "indexed", "reconcile", "reopen"},
+    },
+    "meta/__init__.py": {
+        "engine.seats.watch": {"reaping"},  # P3 section 4.8 and E2.6: the queue owner's read-only reaping answer.
+    },
+}
 WRITE_VERBS = {"edit", "etch", "capture", "point.capture", "append_note", "prepend_note", "move", "delete", "complete",
                "uncomplete", "freeze", "unfreeze", "prompt", "send", "steer", "launch", "follow_up", "close",
                "interrupt", "resume", "fork", "start", "stop", "archive", "forget", "tag.batch", "add", "remove"}
@@ -229,8 +244,18 @@ META_TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "m
                "meta_records", "meta_retypes")
 
 
+def _meta_import_seam(path: str, module: str, name: str | None) -> bool:
+    """One exact P3 import, including the fully qualified alias the scanner also examines for a from import."""
+    for owner, names in META_IMPORT_SEAMS.get(path, {}).items():
+        if module == owner and name in names:
+            return True
+        if name is None and module in {f"{owner}.{item}" for item in names}:
+            return True
+    return False
+
+
 def meta_imports_control(engine: Path) -> list[str]:
-    """Meta's code importing a module that acts (absolute or relative), or ``oc_seat`` beyond its reads."""
+    """Find control imports beyond Meta's original reads and P3's exact file-and-name owner seams."""
     found = []
     for path in python_files(engine / "meta"):
         here = ["engine", *path.relative_to(engine).parts[:-1]]
@@ -244,6 +269,8 @@ def meta_imports_control(engine: Path) -> list[str]:
             else:
                 continue
             for module, name in pairs:
+                if _meta_import_seam(path.relative_to(engine).as_posix(), module, name):
+                    continue
                 bad = any(module == b or module.startswith(b + ".") for b in META_BANNED)
                 if module in META_READS and name is not None and name not in META_READS[module]:
                     bad = True
@@ -300,6 +327,23 @@ def test_meta_imports_no_control_code(planted, line):
     (engine / "meta" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
     assert [v.split(" imports ")[0] for v in meta_imports_control(engine)][:1] == ["meta/planted.py:1"]
     assert meta_imports_control(ENGINE) == []   # the repository as it is
+
+
+@pytest.mark.parametrize("where, line", [
+    ("meta/feeds.py", "import seat_turn"),
+    ("meta/feeds.py", "from seat_turn import close"),
+    ("meta/feeds.py", "from oc_seat import start_quick"),
+    ("meta/items.py", "from ..seats import Seats"),
+    ("meta/items.py", "from ..seats.watch import act"),
+    ("meta/__init__.py", "from ..seats.watch import dispose"),
+])
+def test_p3_owner_seams_do_not_allow_other_imports_in_the_same_file(planted, where, line):
+    """A sanctioned call never exempts its whole file, whole module, or another imported name."""
+    engine = planted / "scripts" / "engine"
+    assert meta_imports_control(engine) == []
+    path = engine / where
+    path.write_text(path.read_text(encoding="utf-8") + f"\n{line}\n", encoding="utf-8")
+    assert any(value.startswith(where + ":") for value in meta_imports_control(engine))
 
 
 @pytest.mark.parametrize("code", ["async def f(wf):\n    await wf.call('node', 'edit', {})\n",
