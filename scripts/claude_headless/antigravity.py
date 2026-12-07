@@ -58,7 +58,7 @@ CHANNELS_PROTOCOL = 1
 GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
 CARD_WORKERS = 2  # card computations at once, each in a worker thread ([ap:NQ6Z23] §5.7)
 ORDER_RETRY_S = 30  # a failed kept-order computation is retried after this long (§6 R3)
-SCHEDULE_DENY_HONOURED = True  # P2 §4.5; M1 at H2 acceptance records whether the native deny is honoured.
+SCHEDULE_DENY_HONOURED = True  # M1 on native 1.5.25: docs/measurements/host-reaper/m1-h2-3-schedule-deny.json.
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
