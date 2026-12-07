@@ -258,6 +258,13 @@ def test_cli_neon_switch_check_reports_renamed_key_and_binary_rename(tmp_path, m
     out2 = json.loads(capsys.readouterr().out)
     assert rc2 == 0 and out2["ok"] is True and out2["account"]["label"] == "neon:personal"
 
+    # A4 (§4.8.2 (b)): oc.sh neon_switch check fails naming a renamed Neon binary.
+    renamed_agy = make_fake_elf_agy(tmp_path / "renamed-bin", "antigravity-cli")
+    rc3 = oc_neon_switch.main(["check", "--json", "--agy-version", "1.6.0", "--binary-path", str(renamed_agy)])
+    out3 = json.loads(capsys.readouterr().out)
+    assert rc3 == 1 and out3["ok"] is False
+    assert "antigravity-cli" in out3["reason"] and out3["binary"]["program_name"] == "antigravity-cli"
+
 
 # ------------------------------------------------------------------ R2-3 initial gate & N4 no latch
 
@@ -416,7 +423,7 @@ def test_account_refusals_across_launch_send_fork_resume_load_and_duplicate_send
                                        parent=None, labels={"kind": "seat", "quick": True})
             assert exc_unk_fork.value.code == errors.ACCOUNT_UNKNOWN
             await rig.client.acall("antigravity", operation="close", execution_id=eid,
-                                   only_if_idle=False, force=True, authority="test", timeout=10.0)
+                                   only_if_idle=False, force=True, decider=sc.decider("dan", "test"), timeout=10.0)
             await until(lambda: s1.sid not in rig.host.antigravity.sessions)
             with pytest.raises(HostError) as exc_unk_res:
                 await rig.client.acall("antigravity", operation="resume", execution_id=eid)
@@ -460,7 +467,7 @@ def test_reenrolled_label_refuses_account_mismatch_and_zero_secret_leakage(tmp_p
             answers.append(await rig.client.acall("antigravity", operation="neon_gate", action="close",
                                                   decider=sc.decider("dan", "reenroll")))
             await rig.client.acall("antigravity", operation="close", execution_id=eid,
-                                   only_if_idle=False, force=True, authority="test", timeout=10.0)
+                                   only_if_idle=False, force=True, decider=sc.decider("dan", "test"), timeout=10.0)
             await until(lambda: s1.sid not in rig.host.antigravity.sessions)
             answers.append(await rig.open_gate("neon:personal"))
             assert answers[-1]["gate"]["account"] == {"identity": sha_id(EMAIL_B), "label": "neon:personal"}

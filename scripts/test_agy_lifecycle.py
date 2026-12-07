@@ -465,27 +465,42 @@ def test_f2_fork_shared_identity_and_ack_only_choices_are_hard_failures(tmp_path
             await rig.client.acall("antigravity", operation="fork", execution_id=peid, host_uuid=bad_uuid)
             bad_child = rig.host.antigravity.sessions[bad_uuid]
             await bad_child.ready.wait()
+            await until(lambda: (
+                (rec := rig.host.store.agy_get("execution", bad_uuid)) is not None
+                and rec.get("owner") == "gone"
+                and (rec.get("close") or {}).get("state") == "closed"
+                and bad_uuid not in rig.host.antigravity.sessions
+            ))
             publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             bad_state = await rig.client.acall("antigravity", operation="state", execution_id="agy-" + bad_uuid)
             assert bad_state["ready"] is False
-            assert bad_state["state"] == "setup failed"
+            assert bad_state["state"] == "closed"
+            assert bad_state["start_failure"]["code"] == "setup_failed"
+            assert bad_state["start_failure"]["closed"] is True
             assert bad_state["owner"] == "gone"
             assert "distinct child conversation identity" in bad_state["terminal_error"]["message"]
             # Parent is still alive and owned!
             publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             assert (await rig.client.acall("antigravity", operation="state", execution_id=peid))["owner"] == "owned"
 
-            # 2. ACK-only setter on fork -> choices unverified, setup failed
+            # 2. ACK-only setter on fork -> choices unverified, setup failed and closed by host
             rig.extra_env.pop("AGY_TEST_FORK_SAME_ID")
             rig.extra_env["AGY_TEST_ACK_ONLY"] = "1"
             ack_uuid = str(uuid.uuid4())
             await rig.client.acall("antigravity", operation="fork", execution_id=peid, host_uuid=ack_uuid)
             ack_child = rig.host.antigravity.sessions[ack_uuid]
             await ack_child.ready.wait()
+            await until(lambda: (
+                (rec := rig.host.store.agy_get("execution", ack_uuid)) is not None
+                and rec.get("owner") == "gone"
+                and (rec.get("close") or {}).get("state") == "closed"
+                and ack_uuid not in rig.host.antigravity.sessions
+            ))
             publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             ack_state = await rig.client.acall("antigravity", operation="state", execution_id="agy-" + ack_uuid)
             assert ack_state["ready"] is False
             assert ack_state["choices"]["verified"] is False
+            assert ack_state["start_failure"]["code"] == "setup_failed"
             assert "readback" in ack_state["terminal_error"]["message"]
         finally:
             await rig.finish()
@@ -604,7 +619,12 @@ def test_a_force_close_mid_tool_then_resume_keeps_context_wait_and_inputs(tmp_pa
             # The force close ends the witnessed frontend mid-call (on channels it SIGTERMs it; this pipes peer, held
             # inside the call, cannot answer session/close first).
             os.kill(s.process.pid, signal.SIGTERM)
-            await until(lambda: rig.host.store.agy_get("execution", s.sid).get("owner") == "gone")
+            await until(lambda: (
+                (rec := rig.host.store.agy_get("execution", s.sid)) is not None
+                and rec.get("owner") == "gone"
+                and (rec.get("release") or {}).get("released_at") is not None
+                and s.sid not in rig.host.antigravity.sessions
+            ))
             # Antigravity records the cut call in place: the same step, CANCELED.
             canceled = json.dumps({**json.loads(running), "status": "CANCELED", "error": "Tool execution was canceled"})
             transcript.write_bytes(transcript.read_bytes().replace(running.encode(), canceled.encode()))

@@ -168,13 +168,13 @@ flowchart TD
     P2 -->|"yes"| Gone["gone"]
     P2 -->|"no"| P3{"Process starting?"}
     P3 -->|"yes"| Starting["starting"]
-    P3 -->|"no"| P4{"Turn in progress, process not absent?"}
+    P3 -->|"no"| P4{"Turn in progress, process alive/starting/draining/none?"}
     P4 -->|"yes"| Running["running"]
     P4 -->|"no"| P5{"Recovery pending?"}
     P5 -->|"yes"| Recovering["recovering"]
     P5 -->|"no"| P6{"Process unknown; or unknown turn on a non-absent process?"}
     P6 -->|"yes"| Unknown
-    P6 -->|"no"| P7{"Absent process with unresolved episode, input or turn?"}
+    P6 -->|"no"| P7{"Absent process with incomplete episode, unfinished turn/work/wake, or permanent unknown coverage?"}
     P7 -->|"yes"| Attention["attention"]
     P7 -->|"no"| P8{"Task, wake, non-idle native work, input or open episode?"}
     P8 -->|"yes"| Waiting["waiting"]

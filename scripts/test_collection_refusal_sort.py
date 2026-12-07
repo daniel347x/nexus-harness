@@ -39,15 +39,16 @@ def _qualified_record(**overrides):
 
 
 def test_parent_stripped_env_name_is_collectable_and_raises_nothing():
-    record = _qualified_record(launch={
-        'collector_envelope': {
-            'eligible': False,
-            'reasons': ['unknown_env_names: CLAUDE_CODE_CHILD_NOTES_DIR'],
-            'facts': {'unknown_env_names': ['CLAUDE_CODE_CHILD_NOTES_DIR']},
-        }
-    })
-    assert rules.collection_refusal(record) is None
-    assert rules.unreviewed_envelope_names(record) == []
+    for stripped in ('CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS'):
+        record = _qualified_record(launch={
+            'collector_envelope': {
+                'eligible': False,
+                'reasons': [f'unknown_env_names: {stripped}'],
+                'facts': {'unknown_env_names': [stripped]},
+            }
+        })
+        assert rules.collection_refusal(record) is None
+        assert rules.unreviewed_envelope_names(record) == []
 
 
 def test_unreviewed_env_name_is_collectable_and_raised_once_host_wide(tmp_path):
@@ -56,8 +57,8 @@ def test_unreviewed_env_name_is_collectable_and_raised_once_host_wide(tmp_path):
         launch={
             'collector_envelope': {
                 'eligible': False,
-                'reasons': ['unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS'],
-                'facts': {'unknown_env_names': ['CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS']},
+                'reasons': ['unknown_env_names: CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG'],
+                'facts': {'unknown_env_names': ['CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG']},
             }
         },
     )
@@ -66,30 +67,30 @@ def test_unreviewed_env_name_is_collectable_and_raised_once_host_wide(tmp_path):
         launch={
             'collector_envelope': {
                 'eligible': False,
-                'reasons': ['unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS'],
-                'facts': {'unknown_env_names': ['CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS']},
+                'reasons': ['unknown_env_names: CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG'],
+                'facts': {'unknown_env_names': ['CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG']},
             }
         },
     )
     assert rules.collection_refusal(first) is None
     assert rules.collection_refusal(second) is None
-    assert rules.unreviewed_envelope_names(first) == ['CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS']
+    assert rules.unreviewed_envelope_names(first) == ['CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG']
 
     store = Store(tmp_path / 'state')
     try:
         fresh_first = store.claim_envelope_unreviewed(rules.unreviewed_envelope_names(first))
-        assert fresh_first == ['CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS']
+        assert fresh_first == ['CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG']
         first_items = []
         for name in fresh_first:
             first_items = add_item(first_items, item(
                 first['execution_id'], first['generation'], f'envelope_unreviewed:{name}',
                 raised_at=1000.0, detail={'name': name}))
-        assert [row['reason'] for row in first_items] == ['envelope_unreviewed:CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS']
+        assert [row['reason'] for row in first_items] == ['envelope_unreviewed:CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG']
 
         fresh_second = store.claim_envelope_unreviewed(rules.unreviewed_envelope_names(second))
         assert fresh_second == []
         stored = store.meta_get('lifecycle.envelope_unreviewed_raised')
-        assert stored == ['CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS']
+        assert stored == ['CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG']
     finally:
         store.db.close()
 
@@ -98,7 +99,7 @@ def test_unreviewed_env_name_is_collectable_and_raised_once_host_wide(tmp_path):
     try:
         assert reopened.claim_envelope_unreviewed(rules.unreviewed_envelope_names(second)) == []
         row = reopened.db.execute("SELECT value FROM meta WHERE key='lifecycle.envelope_unreviewed_raised'").fetchone()
-        assert json.loads(row[0]) == ['CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS']
+        assert json.loads(row[0]) == ['CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG']
     finally:
         reopened.db.close()
 
@@ -139,7 +140,7 @@ def test_mixed_envelope_with_unreviewed_name_and_cron_gate_open_still_refuses():
         'collector_envelope': {
             'eligible': False,
             'reasons': [
-                'unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS',
+                'unknown_env_names: CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG',
                 "cron_gate_open: DISABLE_CRON is not '1' in the effective environment",
             ],
         }
@@ -148,7 +149,7 @@ def test_mixed_envelope_with_unreviewed_name_and_cron_gate_open_still_refuses():
     assert refusal['code'] == 'cron_gate_open'
     assert 'cron_gate_open' in refusal['text']
     assert 'unknown_env_names' not in refusal['text']
-    assert rules.unreviewed_envelope_names(record) == ['CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS']
+    assert rules.unreviewed_envelope_names(record) == ['CLAUDE_CODE_FUTURE_UNREVIEWED_FLAG']
 
 
 def test_native_readback_and_malformed_refusals_return_typed_codes():

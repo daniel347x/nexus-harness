@@ -207,7 +207,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: rev 2.6 process.state, turn.state from own_turn alone, stamped account, positive end_turn episode outcomes with inherited-input unknown, never-turned native_idle guard, transient observation_pending, whole witness/census absence proof, per-generation release, schedule coverage, and choices_unverified/delivery_incomplete faults without a file or clock read.,
+#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: rev 2.6 process.state, turn.state from own_turn alone, stamped account, positive end_turn episode outcomes with inherited-input unknown, shared never_turned_record native_idle guard, permanent-over-transient observation_pending dominance, whole witness/census absence proof, per-generation release, schedule coverage, and choices_unverified/delivery_incomplete faults without a file or clock read.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5, rev 2.6), never observe, reconcile or decide a phase.
@@ -223,7 +223,7 @@ def neon_card(record, *, source, delivery=None):
     boundary with no lost capture. Host terminal task states map to ended; all other host statuses map to running,
     preserving ended entries, end reasons and coverage. The constructors own the shape, list caps and defaults; this
     writer only maps the host's facts."""
-    from .antigravity import _TERMINAL_TASK_STATES, _is_current_turn_result, terminal_error
+    from .antigravity import _TERMINAL_TASK_STATES, _is_current_turn_result, never_turned_record, terminal_error
 
     source = source if isinstance(source, dict) else {}
     generation = record.get('generation')
@@ -287,26 +287,8 @@ def neon_card(record, *, source, delivery=None):
         task_items.append({**row, 'state': 'ended' if task_state in _TERMINAL_TASK_STATES or task_state == 'ended'
                            else 'running'})
     hook_coverage = record.get('hook_coverage') if isinstance(record.get('hook_coverage'), dict) else {}
-    hook_counts = hook_coverage.get('counts') if isinstance(hook_coverage.get('counts'), dict) else {}
-    pre_invocations = hook_counts.get('PreInvocation') or 0
-    stops = hook_counts.get('Stop') or 0
-    has_current_input = bool(record.get('active_response') or pending or (current and not inherited_input))
-    has_turned = (
-        (generation is not None and record.get('turned_generation') == generation)
-        or record.get('fully_idle') is not None
-        or final_response is not None
-        or pre_invocations > 0
-        or stops > 0
-        or has_current_input
-    )
-    never_turned = (
-        record.get('turned_generation') != generation
-        and record.get('fully_idle') is None
-        and final_response is None
-        and pre_invocations == 0
-        and stops == 0
-        and not has_current_input
-    )
+    never_turned = never_turned_record(record)
+    has_turned = not never_turned
     native_idle = True if never_turned else record.get('fully_idle')
     running_tasks = sum(row.get('state', 'running') == 'running' for row in task_items)
     work = {'coverage': tasks.get('coverage', 'unknown'), 'tasks': task_items,
@@ -321,14 +303,27 @@ def neon_card(record, *, source, delivery=None):
     if native_idle is not True and running_tasks == 0 and record.get('wake_pending') is not True:
         work['coverage'] = 'unknown'
         unknown.append('native_idle')
-    if turn_state == 'idle' and (source.get('pending') or source.get('prefix_ok') is False or
-                                source.get('reconciled') is False or record.get('observation_unavailable') or
-                                delivery is not None and delivery.get('observation_pending')):
+    raw_unavailable = record.get('observation_unavailable')
+    obs_unavailable = bool(
+        raw_unavailable and (
+            not isinstance(raw_unavailable, dict)
+            or raw_unavailable.get('generation') in (None, generation)
+        )
+    )
+    permanent_obs_failure = (
+        obs_unavailable
+        or source.get('prefix_ok') is False
+        or bool(source.get('continuity_lost'))
+    )
+    transient_obs_pending = (
+        source.get('reconciled') is False
+        or bool(source.get('pending'))
+        or (delivery is not None and bool(delivery.get('observation_pending')))
+    )
+    if turn_state == 'idle' and (permanent_obs_failure or transient_obs_pending):
         work['coverage'] = 'unknown'
         unknown.append('observation')
-        if (source.get('reconciled') is False or (delivery is not None and delivery.get('observation_pending'))
-                or (source.get('pending') and source.get('prefix_ok') is not False
-                    and not record.get('observation_unavailable'))):
+        if not permanent_obs_failure and transient_obs_pending:
             unknown.append('observation_pending')
     faults = []
     if error:
@@ -348,7 +343,7 @@ def neon_card(record, *, source, delivery=None):
                   for row in delivery.get('results') or ())
         if bad:
             faults.append({'code': 'delivery_incomplete', 'detail': {'count': bad}})
-        elif not delivery.get('observation_pending') and (turn_state == 'idle' or process_state == 'absent'):
+        elif 'observation_pending' not in unknown and (turn_state == 'idle' or process_state == 'absent'):
             if delivery.get('required_incomplete'):
                 incomplete_ids = delivery.get('incomplete_result_ids')
                 unconsumed = (len(incomplete_ids) if isinstance(incomplete_ids, list) and incomplete_ids else

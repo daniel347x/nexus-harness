@@ -471,7 +471,12 @@ def test_p2_rev26_phase_rules_reasons_and_stalled_bounds():
     assert sc.stalled_bound(neon_card(episode={'state': 'open'}), 'own_turn') == sc.QUIET
     assert sc.stalled_bound(neon_card(turn={'state': 'unknown'}), 'own_turn') == sc.QUIET
     own_item = sc.item(AGY, 1, 'self_started_turn', raised_at=1.0)
+    assert sc.stalled_bound(neon_card(items=[own_item], turn={'state': 'in_progress'}), 'own_turn') is None
     assert sc.stalled_bound(neon_card(items=[own_item], work={'running': 1}), 'own_turn') is None
+    # Post-turn native_idle=None routes through unchanged may_close rule 8 -> wake_due -> STALL_BUSY (§4.8/§4.8.1).
+    post_turn_unknown_idle = neon_card(work={'native_idle': None, 'coverage': 'unknown', 'wake': 'none', 'running': 0})
+    assert sc.may_close(post_turn_unknown_idle, mode='operator')['code'] == 'wake_due'
+    assert sc.stalled_bound(post_turn_unknown_idle, 'wake_due') == sc.STALL_BUSY
 
 
 # --------------------------------------------------------------------------------------------- the predicates (§3.3)

@@ -419,6 +419,9 @@ def test_neon_never_turned_and_an_end_without_stop():
         {'fully_idle': False},
         {'final_response': {'stopReason': 'end_turn'}},
         {'hook_coverage': {'state': 'observed', 'counts': {'PreInvocation': 1}}},
+        {'hook_coverage': {'state': 'observed', 'counts': {'PostInvocation': 1}}},
+        {'hook_coverage': {'state': 'observed', 'counts': {'PreToolUse': 1}}},
+        {'hook_coverage': {'state': 'observed', 'counts': {'PostToolUse': 1}}},
         {'hook_coverage': {'state': 'observed', 'counts': {'Stop': 1}}},
         {'last_input_uuid': MID},
         {'active_response': 'rpc-1'},
@@ -487,6 +490,48 @@ def test_neon_rev26_turn_episode_choices_and_delivery_faults():
     assert any(f['code'] == 'delivery_incomplete' for f in build_neon(
         {**fresh, 'hook_coverage': {'state': 'incomplete', 'counts': {}}},
         report=delivery(complete=False))['faults'])
+
+
+def test_neon_permanent_observation_dominates_transient_pending_and_faults():
+    """P2 rev 2.6 §3.5: permanent observation_unavailable / prefix_ok=False / continuity_lost dominates transient
+    reconciled=False / delivery.observation_pending so absent sessions read attention and clause (b) faults stay."""
+    from test_agy_feed import delivery
+
+    retained = {'result_id': 'r-perm', 'required': True, 'input_uuid': MID, 'state': 'retained'}
+    stale_delivery = delivery(complete=False, required_incomplete=True, observation_pending=True,
+                              incomplete_result_ids=['r-perm'], results=[retained])
+
+    for label, rec_over, src_over in (
+        ('obs_unavailable_current_gen',
+         {'observation_unavailable': {'generation': 1, 'reason': 'corrupt'}},
+         {'reconciled': False, 'pending': True}),
+        ('obs_unavailable_legacy_truthy',
+         {'observation_unavailable': 'legacy gone'},
+         {'reconciled': False}),
+        ('prefix_ok_false',
+         {},
+         {'prefix_ok': False, 'reconciled': False, 'pending': True}),
+        ('continuity_lost',
+         {},
+         {'continuity_lost': True, 'reconciled': False}),
+    ):
+        built = build_neon({**neon_record(), 'owner': 'gone', **rec_over},
+                           source={**NEON_SOURCE, **src_over}, report=stale_delivery)
+        assert 'observation' in built['unknown'], label
+        assert 'observation_pending' not in built['unknown'], (label, built['unknown'])
+        assert sc.phase(built) == 'attention', (label, sc.phase(built))
+        assert any(f['code'] == 'delivery_incomplete' for f in built['faults']), (label, built['faults'])
+
+    # Prior-generation observation_unavailable does NOT dominate generation 2's transient reconciled=False.
+    gen2 = build_neon(
+        {**neon_record(), 'generation': 2, 'owner': 'gone',
+         'observation_unavailable': {'generation': 1, 'reason': 'prior gen gone'}},
+        source={**NEON_SOURCE, 'generation': 2, 'reconciled': False},
+        report=stale_delivery,
+    )
+    assert 'observation_pending' in gen2['unknown']
+    assert sc.phase(gen2) == 'unknown'
+    assert not any(f['code'] == 'delivery_incomplete' for f in gen2['faults'])
 
 
 def test_neon_work_counts_all_tasks_and_deduplicates_pending_inputs():

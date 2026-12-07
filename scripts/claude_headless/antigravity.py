@@ -1878,7 +1878,7 @@ class Native:
     #   id=opc@agy_reconcile_background_tasks,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Reconcile task starts, completions and manage_task observations with the Stop frontier; bind every task to its origin generation, end a proved-absent earlier generation's task as died_with_generation, keep unproved earlier work unknown, prove complete/no-wake only on a strictly never-turned generation with no running work, and infer wakes only from live work.,
+    #   comment=Reconcile task starts, completions and manage_task observations with the Stop frontier; bind every task to its origin generation, end a proved-absent earlier generation's task as died_with_generation, keep unproved earlier work unknown, prove complete/no-wake only via shared never_turned_record plus own_turn idle, no current progress and zero current-generation receipts (preserving C's replayed_history rows), and infer wakes only from live work.,
     # ]
     def reconcile_background_tasks(self, *, save=True):
         """Reconcile generation-bound tasks and wakes; a replay never resurrects a witnessed-absent process's work."""
@@ -2028,7 +2028,16 @@ class Native:
             old_ids = {i.get('id') for i in old_items if isinstance(i, dict)}
             if any(tid not in old_ids for tid in running_transcript):
                 coverage = 'unknown'
-        never_turned = _never_turned_record(self.record) and not current_progress
+        has_current_receipt = any(
+            receipt.get('generation') == generation
+            for receipt in self.store.agy_records('receipt', self.sid)
+        )
+        never_turned = (
+            never_turned_record(self.record)
+            and self.record.get('own_turn') == 'idle'
+            and not current_progress
+            and not has_current_receipt
+        )
         running_any = any(item.get('state', 'running') == 'running' for item in merged.values())
         if earlier_unknown:
             coverage = 'unknown'
@@ -2348,12 +2357,24 @@ def _current_generation_last_input(record):
     return prior is None or prior.get('last_input_uuid') != current
 
 
-def _never_turned_record(record):
-    """Whether ``record`` carries no evidence of a sent or pending first input or any turn in this generation."""
+# @beacon[
+#   id=opc-session-lifecycle@never_turned_record,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,
+#   kind=ast,
+#   comment=The one shared pure predicate proving a Neon generation has neither started a turn nor admitted/queued an input; consumed by neon_card, reconcile_background_tasks, and B's observer birth proof.,
+# ]
+def never_turned_record(record) -> bool:
+    """Shared current-generation never-turned predicate (P2 rev 2.6 §3.5, §6 H2.2, P1 §5.6).
+
+    True only when ``record`` carries no evidence of a started turn or a sent/pending current-generation input:
+    ``turned_generation != generation``, ``fully_idle is None``, ``final_response is None``, zero counts across
+    ``PreInvocation``/``PostInvocation``/``PreToolUse``/``PostToolUse``/``Stop``, no ``active_response``, no
+    pending inputs, and ``last_input_uuid`` absent or inherited from ``generation_history[-1]``.
+    """
+    if not isinstance(record, dict):
+        return False
     generation = record.get('generation')
     if type(generation) is not int:
-        return False
-    if record.get('own_turn') != 'idle':
         return False
     if record.get('active_response'):
         return False
@@ -2372,10 +2393,10 @@ def _never_turned_record(record):
         if counts is not None:
             if not isinstance(counts, dict):
                 return False
-            pre = counts.get('PreInvocation', 0)
-            stop = counts.get('Stop', 0)
-            if type(pre) is not int or pre > 0 or type(stop) is not int or stop > 0:
-                return False
+            for hook_name in ('PreInvocation', 'PostInvocation', 'PreToolUse', 'PostToolUse', 'Stop'):
+                val = counts.get(hook_name, 0)
+                if type(val) is not int or val != 0:
+                    return False
     if record.get('final_response') is not None:
         return False
     if record.get('fully_idle') is not None:
@@ -2387,13 +2408,14 @@ def _never_turned_record(record):
 #   id=opc-session-lifecycle@birth_proof_record,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Birth-proof rule B record predicate: proves a live owned ready Neon generation with verified choices, no hook reference, and strict exclusion of every sent or pending first input and turn witness; checked in both the observer worker and apply_frame.,
+#   comment=Birth-proof rule B record predicate: adds birth-only live readiness (owned, ready, verified choices, idle turn, no close/failure/unavailable, no hook reference) over shared never_turned_record; checked in the observer worker, apply_frame, and _observer_message.,
 # ]
-def birth_proof_record(record):
-    """Birth-proof rule B ([ap:MR7K3Q] item 2): proved ready, owned, no hook reference, and strictly never turned.
+def birth_proof_record(record) -> bool:
+    """Birth-proof rule B (P2 rev 2.6 §6 H2.3, P1 §5.6): proved ready, owned, no hook reference, and never turned.
 
-    Shared by the observer worker's snapshot check and ``Runtime.apply_frame``'s live in-memory check so a
-    concurrent first input or transcript reference always fails closed without extra store reads on the loop.
+    Shared by the observer worker's snapshot check, ``Runtime.apply_frame``, and ``Runtime._observer_message``
+    (``type='nothing'``) so a concurrent first input or transcript reference always fails closed without extra
+    store reads on the loop.
     """
     if not isinstance(record, dict):
         return False
@@ -2403,19 +2425,22 @@ def birth_proof_record(record):
         return False
     if (record.get('choices') or {}).get('verified') is not True:
         return False
+    if record.get('own_turn') != 'idle':
+        return False
     if record.get('start_failure') or record.get('protocol_unknown_reason') or record.get('terminal_error'):
         return False
-    if (record.get('close') or {}).get('state') in ('closing', 'closed') or record.get('close_pending'):
+    if (record.get('close') or {}).get('state') not in (None, 'none') or record.get('close_pending'):
         return False
     unavailable = record.get('observation_unavailable')
-    if isinstance(unavailable, dict) and unavailable.get('generation') == record.get('generation'):
+    if unavailable and (not isinstance(unavailable, dict)
+                        or unavailable.get('generation') in (None, record.get('generation'))):
         return False
     if record.get('last_hook_reference'):
         return False
     coverage = record.get('hook_coverage')
     if not isinstance(coverage, dict) or not isinstance(coverage.get('counts'), dict):
         return False
-    return _never_turned_record(record)
+    return never_turned_record(record)
 
 
 # @beacon[
@@ -2621,10 +2646,20 @@ class Runtime:
             watch = self.watches[session.sid] = _Watch(session.record.get('generation'))
         return watch
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.observer_note,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=Record a boundary's reconcile_owned outcome on the session's observer watch: void any superseded in-flight observer job for that sid without clearing newer watch.facts, then set the settled baseline or arm retry backoff.,
+    # ]
     def observer_note(self, session, continuity):
-        """A boundary's run of the sequence on the loop: the session's baseline when its observation ended complete
-        (nothing pending, prefix_ok true), otherwise the retry backoff, whoever ran it ([ap:NQ6Z23] §5.6). The
-        stat is the one the observation itself took; the loop takes none."""
+        """A boundary's run of the sequence on the loop: void any superseded in-flight observer job for this sid,
+        then set the session's baseline when its observation ended complete (nothing pending, prefix_ok true),
+        otherwise arm the retry backoff, whoever ran it ([ap:NQ6Z23] §5.6). The stat is the one the observation
+        itself took; the loop takes none."""
+        job = self.observer.job
+        if job is not None and job.sid == session.sid:
+            self._observer_void(job, 'superseded by a boundary run of reconcile_owned')
         watch = self._watch(session)
         now = time.monotonic()
         watch.last_boundary, watch.unobserved, watch.void = now, False, False
@@ -2763,6 +2798,9 @@ class Runtime:
         if counted:
             observer.counts['void'] += 1
             observer.outcomes['void'] = observer.outcomes.get('void', 0) + 1
+        if observer.apply_handle is not None:
+            observer.apply_handle.cancel()
+            observer.apply_handle = None
         job.frames.clear()
         observer.job = None
         watch = self.watches.get(job.sid)
@@ -2771,6 +2809,12 @@ class Runtime:
         if observer.link is not None:
             observer.link.send({'type': 'stop', 'attempt': job.attempt})
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime._observer_message,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=Handle one observer worker message on the loop: queue frames, enforce synchronous records_version CAS and live birth_proof_record guards before finishing type=nothing (voiding without overwriting watch.facts or clearing backoff on mismatch), and handle idle/error replies.,
+    # ]
     def _observer_message(self, link, header, payload):
         """A message from the worker (the loop's non-blocking pipe read): frames are queued, one applied a step."""
         observer = self.observer
@@ -2789,7 +2833,7 @@ class Runtime:
             return  # a late answer of a void or retired job is never applied
         job.heard = time.monotonic()
         kind = header.get('type')
-        if kind != 'frame':
+        if kind not in ('frame', 'nothing'):
             observer.outcomes[kind] = observer.outcomes.get(kind, 0) + 1
         if kind == 'frame':
             job.frames.append((header, payload))
@@ -2797,6 +2841,19 @@ class Runtime:
         elif kind == 'idle':
             observer.job = None
         elif kind == 'nothing':
+            sid = header.get('sid', job.sid)
+            session = self.sessions.get(sid)
+            expected = header.get('records_version')
+            if (session is None or self._watch(session).attempt != job.attempt
+                    or session.record.get('generation') != header.get('generation')
+                    or expected is None
+                    or self.store.agy_records_version(sid) != expected
+                    or (header.get('birth_proof')
+                        and (session.last_hook_reference is not None
+                             or not birth_proof_record(session.record)))):
+                self._observer_void(job, 'a write or a boundary came between the job and nothing completion')
+                return
+            observer.outcomes['nothing'] = observer.outcomes.get('nothing', 0) + 1
             self._observer_finish(job, header)
         elif kind == 'error':
             observer.job = None

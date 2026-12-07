@@ -139,6 +139,7 @@ def _make_neon_session(
         settled_since=settled_obj,
         boundary_at={'mono': host_obj.monotonic(), 'boot_id': BOOT_ID, 'at': host_obj.supervisor.clock()},
         last_input_uuid=str(uuid.uuid4()) if episode_closed else None,
+        final_response={'stopReason': 'end_turn'} if episode_closed else None,
         turned_generation=1 if episode_closed else None,
     )
     if binding is not None:
