@@ -1445,3 +1445,43 @@ def test_manager_receipt_without_target_key_works_across_claude_and_opencode(ste
     ))
     out_oc = capsys.readouterr().out
     assert code_oc == 0 and "STEER → Manager-Session-260 (ses_mgr9) · " in out_oc
+
+
+def test_compact_receipt_keeps_open_escalations_and_deduplicates_with_recovery(steer_env):
+    """C2 Leg 4 regression: open escalations on a recording host appear as one warning line (on open, steer, and
+    resume), without duplicating when a superseded scheduled recovery is also reported."""
+    eid, rec = conductor(steer_env)
+    steer_env.host.health = {**(steer_env.host.health or {}), "escalations_at_send": "recorded"}
+    rec.update(pending_escalations=["inc-1"])
+
+    code, out = steer(steer_env)
+    assert code == 0, out
+    esc_lines = [line for line in out.splitlines() if "open escalation(s)" in line]
+    assert len(esc_lines) == 1
+    assert esc_lines[0].lstrip().startswith("⚠️ ")
+    assert f"oc.sh seat info {eid}" in esc_lines[0] and "oc.sh seat resolve" in esc_lines[0]
+    assert "✅ acknowledged" in out and STEER_TEXT not in out and "=" * 10 not in out
+
+    # Combined with a superseded scheduled recovery: both lines appear once, with no duplication.
+    rec.update(native_session_state="idle", primary_turn_open=False, pending_message_uuids=[], pending_recovery="rec-9")
+    steer_env.host.recs[eid] = [{"recovery_id": "rec-9", "status": "scheduled", "reason": "terminal_error"}]
+    code, out = steer(steer_env)
+    assert code == 0, out
+    assert out.count("supersedes it") == 1
+    assert out.count("open escalation(s)") == 1
+    assert any(line.lstrip().startswith("ℹ️ ") and "supersedes it" in line and "open escalation(s)" not in line
+               for line in out.splitlines())
+    assert any(line.lstrip().startswith("⚠️ ") and "open escalation(s)" in line for line in out.splitlines())
+
+    # Mid-turn steer with open escalation still warns.
+    rec.update(pending_recovery=None, native_session_state="running", primary_turn_open=True, pending_message_uuids=[])
+    code, out = steer(steer_env)
+    assert code == 0, out
+    assert out.count("open escalation(s)") == 1 and "✅ delivered" in out
+
+    # Ended process resume with open escalation still warns.
+    rec.update(owner="gone", state="exited", native_session_state="idle", primary_turn_open=False,
+               pending_message_uuids=[])
+    code, out = steer(steer_env)
+    assert code == 0, out
+    assert out.count("open escalation(s)") == 1 and "resumes the same conversation" in out and "✅ acknowledged" in out
