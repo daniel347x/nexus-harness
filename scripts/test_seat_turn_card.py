@@ -46,19 +46,20 @@ class Host:
 
 def test_claude_passes_the_flat_row_unchanged(monkeypatch):
     row = {"id": CC, "card1": fixture_card(CC, "claude"), "version": 8, "record_rowid": 3,
-           "session_rowid": 3, "resident": 1, "settled_at": None}
-    host = Host({"row": row, "store": "catalog", "writer": {"tick_age_ms": 12}})
+           "session_rowid": 3, "resident": 1, "settled_at": None, "writer": {"tick_age_ms": 12, "stalled": False}}
+    host = Host({"row": row, "store": "catalog"})
     monkeypatch.setattr(st, "_host_client", lambda: host, raising=False)
     observed = []
-    # The flat-row adapter is H2.1-wire's seam, not a second projection in W1.
-    def adapter(given, *, store_identity):
+    real = sc.from_claude_row
+    def spy(given, *, store_identity):
         observed.append((given, store_identity))
-        return {**given["card1"], "version": given["version"]}
-    monkeypatch.setattr(sc, "from_claude_row", adapter)
+        return real(given, store_identity=store_identity)
+    monkeypatch.setattr(sc, "from_claude_row", spy)
     got = st.card(CC)
     assert observed == [(row, "catalog")]
     assert host.calls == [("session", {"id": CC, "fields": "card"})]
     assert got["version"] == 8 and got["writer"]["tick_age_ms"] == 12
+    assert got["store"] == {"kind": "host_claude", "identity": "catalog"} and sc.phase(got) == "done"
 
 
 @pytest.mark.parametrize("age,phase", [(5, "done"), (10001, "unknown")])
@@ -79,10 +80,14 @@ def test_stale_reader_rows_project_unknown(monkeypatch, pending, card_version):
     monkeypatch.setattr(st, "_host_client", lambda: host, raising=False)
     got = st.card(AGY)
     assert got["writer"]["behind"] and sc.phase(got) == "unknown"
-    # Exercise Claude currency through the pure adapter in its currently supported stored form.
-    stale = {"card": {"id": CC, "card1": fixture_card(CC, "claude")},
-             "version": 8, "record_rowid": 2, "session_rowid": 3}
-    assert sc.phase(sc.from_claude_row(stale, store_identity="catalog")) == "unknown"
+    # Exercise Claude staleness through st.card on H2.1-wire's real flat Catalog row.
+    stale = {"id": CC, "card1": fixture_card(CC, "claude"), "version": 8,
+             "record_rowid": 2, "session_rowid": 3, "resident": 1, "settled_at": None,
+             "writer": {"tick_age_ms": 1, "stalled": False}}
+    claude_host = Host({"row": stale, "store": "catalog"})
+    monkeypatch.setattr(st, "_host_client", lambda: claude_host, raising=False)
+    claude_got = st.card(CC)
+    assert claude_got["writer"]["behind"] and sc.phase(claude_got) == "unknown"
 
 
 def test_opencode_stored_read_never_observes_live(monkeypatch):
@@ -148,3 +153,33 @@ def test_host_gap_is_an_unknown_card(monkeypatch):
         raise OSError("Fixture host is offline")
     monkeypatch.setattr(st, "_host_client", offline, raising=False)
     assert sc.phase(st.card(CC)) == "unknown"
+
+
+def test_claude_real_catalog_flat_row_and_core_page_writer_round_trip(tmp_path, monkeypatch):
+    """Real H2.1-wire Catalog CARD_FORMAT 3 flat row + real CorePage writer -> seat_turn.card -> done/unknown."""
+    import copy as _copy
+    import os
+    from claude_headless import reader
+    from claude_headless.host import Host as RealHost
+    from test_card_writer import BASE
+    from test_claude_catalog_v1 import auth, builder
+
+    real_host = RealHost(tmp_path / "state", tmp_path / "card.sock", launch_builder=builder, auth_check=auth)
+    page = reader.CorePage()
+    try:
+        rec = {**_copy.deepcopy(BASE), "native_uuid": CC[3:], "owner": "gone", "state": "exited"}
+        real_host.store.put("sessions", CC[3:], rec)
+        ans = real_host.catalog.answer("session", {"id": CC, "fields": "card"})
+        page.write(tick_mono_ns=1_000_000_000, tick_wall_ms=1000)
+        fresh = {**_copy.deepcopy(ans), "row": {**ans["row"], "writer": page.writer("host_claude", now_ns=1_005_000_000)}}
+        monkeypatch.setattr(st, "_host_client", lambda: Host(fresh), raising=False)
+        got = st.card(CC)
+        assert sc.phase(got) == "done" and got["writer"]["tick_age_ms"] == 5.0 and not got["writer"]["stalled"]
+        stalled = {**_copy.deepcopy(ans), "row": {**ans["row"], "writer": page.writer("host_claude", now_ns=12_000_000_000)}}
+        monkeypatch.setattr(st, "_host_client", lambda: Host(stalled), raising=False)
+        got_stalled = st.card(CC)
+        assert sc.phase(got_stalled) == "unknown" and got_stalled["writer"]["stalled"]
+    finally:
+        page.close()
+        real_host.store.db.close()
+        os.close(real_host.host_lock)

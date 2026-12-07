@@ -799,28 +799,57 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
     return 0, oc_socket_wait.result_tail(note, mark[1], len(note))
 
 
+def _resolve_prefix(execution_id: str, *, host, deadline: float, clock, superseded, out):
+    """Resolve an agy- prefix before follow; hold transient host gaps through seat_turn.changes (no sleep)."""
+    import seat_turn
+    if eid := exact_id(execution_id):
+        return eid, host, None, None
+    supplied_host = host
+    while True:
+        seat_turn._check_handover(superseded)
+        try:
+            conn = host if host is not None else connect(wait=False)
+            return resolve_id(execution_id, conn), conn, None, None
+        except (SeatError, OSError) as error:
+            if isinstance(error, SeatError) and error.exit_code == EXIT_ERROR:
+                out(_wait_scalar(str(error)))
+                return None, None, EXIT_ERROR, None
+            if supplied_host is None:
+                host = None
+            if clock() >= deadline:
+                return None, None, EXIT_UNKNOWN, error
+            seat_turn.changes(None, ids=[execution_id],
+                              hold_s=min(seat_turn.HOLD_S_MAX, max(0, deadline - clock())))
+
+
 # @beacon[
 #   id=oc-agy@wait,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=Follow stored Neon card versions through the one card verdict, with no state observation or timer. Done still requires attributed socket collection and complete required delivery; retain compact summaries and check the Manager doorbell on each yield and held return. Never close the process.,
+#   comment=Follow stored Neon card versions through the one card verdict, with no state observation or timer; prefix-resolution host gaps hold through changes and return unknown at deadline. Done still requires attributed socket collection and complete required delivery; retain compact summaries and check the Manager doorbell on each yield and held return. Never close the process.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None) -> int:
     """Follow existing stored truth; the socket collection rule remains the condition for done."""
     import seat_turn
-    start, eid = clock(), exact_id(execution_id) or execution_id
+    start = clock()
+    deadline = start + max_s
     try:
         with seat_turn._watch_holds(superseded, host=host, clock=clock):
+            eid, host, early, gap = _resolve_prefix(
+                execution_id, host=host, deadline=deadline, clock=clock, superseded=superseded, out=out)
+            if early == EXIT_ERROR:
+                return EXIT_ERROR
+            if early == EXIT_UNKNOWN:
+                out(f"❓ UNKNOWN: {execution_id} · {_wait_reasons((str(gap),))}; "
+                    f"re-arm `{HINT} wait {execution_id} --max {max_s:.0f}`. Native work was not stopped.")
+                return EXIT_UNKNOWN
             if host is None:
                 try:
                     host = connect(wait=False)
                 except (SeatError, OSError):
                     pass
-            if exact_id(execution_id) is None:
-                host = host or connect(wait=False)
-                eid = resolve_id(execution_id, host)
-            for current in seat_turn.follow(eid, deadline=start + max_s):
+            for current in seat_turn.follow(eid, deadline=deadline):
                 seat_turn._check_handover(superseded)
                 turn = seat_turn.turn_end(eid, record=current, host=host)
                 record = turn.evidence.get("record")
@@ -866,25 +895,31 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
 #   id=oc-agy@wait_turn,
 #   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Follow one socketless Neon's stored card versions with no state read or timer, then collect its exact stored turn_reply on done with required delivery complete. Check the Manager doorbell on yields and held returns; observing a turn never closes or reaps the session.,
+#   comment=Follow one socketless Neon's stored card versions with no state read or timer, holding prefix-resolution host gaps through changes to unknown at deadline, then collect its exact stored turn_reply on done with required delivery complete. Check the Manager doorbell on yields and held returns; observing a turn never closes or reaps the session.,
 # ]
 def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
               sleep=time.sleep, clock=time.monotonic, superseded=None, tail: int = 1500,
               result_text=None, message_uuid: str | None = None) -> int:
     """Follow a socketless turn and return its committed, exact-input reply."""
     import seat_turn
-    start, eid = clock(), exact_id(execution_id) or execution_id
+    start = clock()
+    deadline = start + max_s
     try:
         with seat_turn._watch_holds(superseded, host=host, clock=clock):
+            eid, host, early, gap = _resolve_prefix(
+                execution_id, host=host, deadline=deadline, clock=clock, superseded=superseded, out=out)
+            if early == EXIT_ERROR:
+                return EXIT_ERROR
+            if early == EXIT_UNKNOWN:
+                out(f"❓ UNKNOWN: {execution_id} · {_wait_reasons((str(gap),))}; "
+                    f"re-arm `{HINT} wait --fork {execution_id} --max {max_s:.0f}`.")
+                return EXIT_UNKNOWN
             if host is None:
                 try:
                     host = connect(wait=False)
                 except (SeatError, OSError):
                     pass
-            if exact_id(execution_id) is None:
-                host = host or connect(wait=False)
-                eid = resolve_id(execution_id, host)
-            for current in seat_turn.follow(eid, deadline=start + max_s):
+            for current in seat_turn.follow(eid, deadline=deadline):
                 seat_turn._check_handover(superseded)
                 turn = seat_turn.turn_end(eid, record=current, host=host)
                 record = turn.evidence.get("record")

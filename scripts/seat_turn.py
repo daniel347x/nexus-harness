@@ -169,7 +169,7 @@ def _card_turn(current: dict, *, evidence: dict | None = None, watched: int = 0)
                              or (str(raw) if raw is not None else "; ".join(reasons)))}
     kinds = tuple(name for name, holds in (
         ("background_tasks", bool(work.get("running"))), ("wake_pending", work.get("wake") == "pending"),
-        ("pending_inputs", bool(work.get("pending_inputs"))), ("retry", bool(work.get("retry"))),
+        ("pending_input", bool(work.get("pending_inputs"))), ("retry", bool(work.get("retry"))),
         ("recovery", bool(work.get("recovery"))), ("watches", bool(watched))) if holds)
     held = {"session": None, "messages": None, "idle": None, "record": None, "receipt": None,
             "recovery": None, "result": None, "busy_kinds": kinds,

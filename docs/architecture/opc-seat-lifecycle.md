@@ -1,7 +1,7 @@
 # Seat lifecycle architecture
 
 - **Beacon slice tag:** `opc-seat-lifecycle`
-- **Contract:** P3 `[ap:Y1I5DT]` rev 2.5, W1; build record `[ap:BP7FXY]`. The stored-read foundation is commit `3cd4f633`; activation waits for `card1` in all three stores.
+- **Contract:** P3 `[ap:Y1I5DT]` rev 2.5, W1; build records `[ap:BP7FXY]` and `[ap:1NTTH4]`. The stored-read foundation is commit `3cd4f633`; activation waits for `card1` in all three stores.
 - **Scope:** How callers learn a seat's lifecycle, occupancy, or send-admission state across all three backends — Claude Code (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`) — converging on one deep lifecycle module (`scripts/seat_turn.py`) and one non-blocking CLI (`oc.sh seat state ‹id› [--json]`), while keeping writer-exclusion occupancy (`oc_agy.socket_occupied`) and send-admission gating (`antigravity.idle_blocker` / `oc_steer.agy_gate`) cleanly separated as distinct invariants.
 
 ## Key
@@ -230,7 +230,7 @@ The topic covers entry points, lifecycle decisions, occupancy/send gates and evi
 
 *Out of `opc-seat-lifecycle` (thin pass-through wrappers, secondary diagnostic formatters, or transport helpers):*
 - *Unbeaconing / deleted symbols:* `oc_agy._live_work` (deleted), `oc_preflight._agy_state_busy` (deleted; `oc_preflight.py` leaves the slice), `TurnEnd.word` (deleted), `oc_claude._seat_phase` (deleted), `oc_agy.info` (untagged secondary formatter matching untagged `oc_claude.info`), `Native.idle_blocker` (1-line delegate to `antigravity.idle_blocker`).
-- *Thin helpers / adapters:* `seat_turn.state_dict`, `seat_turn.format_state_line`, `antigravity.phase`, `antigravity.work_status`, `antigravity.has_background_work`, `catalog/rules.card_of`, `oc_seat.wait_any`, `oc_seat.own_shells`, `oc_seat.agy_session_rows`, `oc_claude._turn_end`, `oc_claude._busy_items`, `oc_claude.info`, `oc_agy.wait_turn`, `oc_agy.info`, `feeds.HostClaude.phase`, `feeds.ServerOpenCode.phase`, `feeds.ServerOpenCode.shells`, `feeds.HostAntigravity.phase`.
+- *Thin helpers / adapters:* `seat_turn.state_dict`, `seat_turn.format_state_line`, `antigravity.phase`, `antigravity.work_status`, `antigravity.has_background_work`, `catalog/rules.card_of`, `oc_seat.wait_any`, `oc_seat.own_shells`, `oc_seat.agy_session_rows`, `oc_claude._busy_items`, `oc_claude.info`, `oc_agy.wait_turn`, `oc_agy.info`, `feeds.HostClaude.phase`, `feeds.ServerOpenCode.phase`, `feeds.ServerOpenCode.shells`, `feeds.HostAntigravity.phase`.
 
 ## Evidence qualifications
 

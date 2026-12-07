@@ -194,7 +194,7 @@ def done_receipt(host, eid, text="RESULT TEXT", **result):
 
 def fixture_claude_row(record, *, receipt=None, recovery=None, version=1):
     """The old case table supplies fixture facts, not a production reader or a flat-row adapter fallback.
-    Keep the new Reader row flat so H2.1-wire dependency failures remain visible."""
+    Emit the real flat Catalog card row shape (five currency keys beside the body)."""
     from test_turn_end_on_card import phase_card
     phase, _, kinds = oc_claude._seat_phase_typed(record, receipt=receipt, recovery=recovery)
     if phase == "running" and kinds and set(kinds) <= oc_claude.BACKGROUND_BUSY_KINDS:
@@ -213,8 +213,18 @@ def fixture_claude_row(record, *, receipt=None, recovery=None, version=1):
     card["episode"]["input"] = record.get("last_input_uuid")
     card["native_id"] = record.get("native_uuid")
     card["generation"] = record.get("generation")
-    if error:
-        card["faults"] = [{"code": "terminal_error", "detail": error[0]}]
+    card["work"]["pending_inputs"] = len(record.get("pending_message_uuids") or ())
+    if phase == "attention":
+        if error:
+            cat = error[0].get("category")
+            card["episode"]["outcome"] = "interrupted" if cat == "interrupted" else "failed"
+            card["faults"] = [{"code": "terminal_error", "detail": error[0]}]
+            if record.get("pending_escalations"):
+                card["faults"].append({"code": "escalations_pending", "detail": None})
+        else:
+            card["episode"]["outcome"] = "succeeded"
+            code = "escalations_pending" if record.get("pending_escalations") else "attention"
+            card["faults"] = [{"code": code, "detail": None}]
     return {**record, "id": record["execution_id"], "card1": card, "version": version,
             "record_rowid": 1, "session_rowid": 1, "resident": record.get("owner") in ("host", "draining"),
             "settled_at": None}
@@ -377,7 +387,8 @@ def test_wait_blocked_recovery_and_scheduled_quota_recovery(tmp_path):
     host.records[eid]["last_rate_limit_info"] = {"rateLimitType": "seven_day", "resetsAt": NOW}
     lines = []
     assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 2
-    assert "Max quota exhausted (seven_day)" in lines[0] and lines[1].startswith("   🔋")
+    assert lines[0].startswith(f"⏸️  {eid} recovering:") and "scheduled recovery" in lines[0]
+    assert lines[1].startswith("   🔋")
 
 
 def test_wait_unknown_ownership_and_lost_host_are_never_done(tmp_path):
@@ -387,10 +398,12 @@ def test_wait_unknown_ownership_and_lost_host_are_never_done(tmp_path):
     assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 5
     assert "UNKNOWN" in lines[-1] and "Never treat it as done" in lines[-1]
     host = FakeHost(tmp_path, live())
-    host.fail["state"] = SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
+    def offline(**p):
+        raise SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
+    host.m_session = offline
     lines = []
     assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 5
-    assert "unknown" in lines[0]                             # card reason prose replaces the old adapter's wording
+    assert "unknown" in lines[0] and "UNKNOWN" in lines[-1]  # lost host stays unknown until deadline
 
 
 def test_wait_resolves_prefixes_and_refuses_unknown_ids(tmp_path):
@@ -1122,7 +1135,15 @@ def test_read_turn_uses_typed_busy_kinds_for_waiting_phase(tmp_path, monkeypatch
     rec = live(native_session_state="idle", pending_message_uuids=[], last_input_uuid="m-0")
     host = FakeHost(tmp_path, rec)
     import seat_turn
+    import session_card
+    from engine.meta import rules
     monkeypatch.setattr(seat_turn, "_watched", lambda eid: 1)
+    if not hasattr(rules, "reading"):
+        # E2.1 seam (branch engine/u05-e2-card1, merges with H2's warm restart): real rule runs when E2.1 is present.
+        monkeypatch.setattr(
+            rules, "reading",
+            lambda card, *, stalled=False, watched=0: "waiting" if session_card.phase(card) == "done" and watched > 0 else "idle",
+            raising=False)
     monkeypatch.setattr(oc_claude, "WATCHES", "completely reworded watch display")
     turn = oc_claude._read_turn(rec["execution_id"], host=host)
     assert turn.phase == "waiting"

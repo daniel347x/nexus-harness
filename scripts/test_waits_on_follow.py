@@ -151,7 +151,10 @@ def test_steer_queue_golden_admission(presentation, phase):
 
 
 def test_np2_no_sleep_call_in_any_wait_body():
-    for function in (oc_seat.do_wait, oc_claude.wait, oc_agy.wait, oc_agy.wait_turn, oc_ask.wait_agy, oc_steer.agy_queue):
+    targets = [oc_seat.do_wait, oc_claude.wait, oc_agy.wait, oc_agy.wait_turn, oc_ask.wait_agy, oc_steer.agy_queue]
+    if hasattr(oc_agy, "_resolve_prefix"):
+        targets.append(oc_agy._resolve_prefix)
+    for function in targets:
         tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
         body = ast.Module(body=tree.body[0].body, type_ignores=[])
         assert not any(isinstance(node, ast.Call) and
@@ -239,3 +242,94 @@ def test_claude_uncollected_receipt_keeps_done_phase_and_returns_unknown_at_dead
     assert turn.phase == "done" and current["turn"]["state"] == "idle"
     assert out and "reply was not collected" in out[-1] and "card says done" in out[-1]
     assert not any("✅" in line for line in out)
+
+
+@pytest.mark.parametrize("owner", ["neon", "neon_turn"])
+@pytest.mark.parametrize("error_factory", [
+    lambda: OSError("host socket gone"),
+    lambda: oc_backend.SeatError("❌ no Antigravity host", oc_backend.EXIT_NO_HOST),
+], ids=["oserror", "no_host"])
+def test_neon_prefix_resolution_host_gap_returns_unknown_at_deadline(monkeypatch, presentation, owner, error_factory):
+    """Step 4: a connection error during prefix resolution never escapes; it holds via changes and exits 5 at deadline."""
+    p, out, held = presentation, [], []
+    prefix = "agy-22222222"
+    def offline(wait=False):
+        raise error_factory()
+    def changes(cursor, *, ids, hold_s):
+        held.append((ids, hold_s))
+        p.now[0] = 10.0
+        return {"cursor": {}, "cards": [], "reset": {}, "writers": {}}
+    monkeypatch.setattr(oc_agy, "connect", offline)
+    monkeypatch.setattr(st, "changes", changes)
+    wait = oc_agy.wait if owner == "neon" else oc_agy.wait_turn
+    code = wait(prefix, max_s=10, host=None, out=out.append, clock=p.clock, sleep=p.sleep)
+    assert code == oc_backend.EXIT_UNKNOWN
+    assert held == [([prefix], 10.0)]
+    assert p.followed == []
+    route = "wait" if owner == "neon" else "wait --fork"
+    tail = " Native work was not stopped." if owner == "neon" else ""
+    assert len(out) == 1 and out[0].startswith(f"❓ UNKNOWN: {prefix} · ")
+    assert out[0].endswith(f"; re-arm `{oc_agy.HINT} {route} {prefix} --max 10`.{tail}")
+
+
+@pytest.mark.parametrize("owner", ["neon", "neon_turn"])
+def test_neon_prefix_resolution_recovers_after_transient_host_gap(monkeypatch, presentation, owner):
+    """If the host returns before the deadline, prefix resolution holds via changes, resolves, and enters follow."""
+    p, out, attempts, held = presentation, [], [0], []
+    prefix = "agy-22222222"
+    def flaky_connect(wait=False):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise OSError("host restarting")
+        return p.host
+    def changes(cursor, *, ids, hold_s):
+        held.append((ids, hold_s))
+        p.now[0] += 1.0
+        return {"cursor": {}, "cards": [], "reset": {}, "writers": {}}
+    monkeypatch.setattr(oc_agy, "connect", flaky_connect)
+    monkeypatch.setattr(oc_agy, "resolve_id", lambda handle, host: AGY)
+    monkeypatch.setattr(st, "changes", changes)
+    wait = oc_agy.wait if owner == "neon" else oc_agy.wait_turn
+    code = wait(prefix, max_s=10, host=None, out=out.append, clock=p.clock, sleep=p.sleep)
+    assert code == 0 and attempts[0] == 2 and len(held) == 1 and p.followed == [(AGY, 10)]
+    assert out[0] == f"✅ {AGY} done"
+
+
+@pytest.mark.parametrize("owner", ["neon", "neon_turn"])
+def test_neon_prefix_resolution_error_and_handover_keep_exit_codes(monkeypatch, presentation, owner):
+    """Definite prefix errors return EXIT_ERROR (1); Manager handover during a prefix gap returns EXIT_HANDED_OVER (9)."""
+    p, out = presentation, []
+    prefix = "agy-22222222"
+    def ambiguous(handle, host):
+        raise oc_backend.SeatError("❌ agy-22222222 is ambiguous", code="ambiguous_handle")
+    monkeypatch.setattr(oc_agy, "resolve_id", ambiguous)
+    wait = oc_agy.wait if owner == "neon" else oc_agy.wait_turn
+    assert wait(prefix, max_s=10, host=p.host, out=out.append, clock=p.clock, sleep=p.sleep) == oc_backend.EXIT_ERROR
+    assert len(out) == 1 and "ambiguous" in out[0]
+
+    out.clear()
+    checks = []
+    def offline(wait=False):
+        raise OSError("host restarting")
+    def changes(cursor, *, ids, hold_s):
+        p.now[0] += 1.0
+        st._check_handover(superseded)
+        return {"cursor": {}, "cards": [], "reset": {}, "writers": {}}
+    def superseded():
+        checks.append(1)
+        return "HANDED OVER" if len(checks) >= 2 else None
+    monkeypatch.setattr(oc_agy, "connect", offline)
+    monkeypatch.setattr(st, "changes", changes)
+    assert wait(prefix, max_s=10, host=None, out=out.append, clock=p.clock, sleep=p.sleep, superseded=superseded) == 9
+    assert out == ["HANDED OVER"]
+
+
+@pytest.mark.parametrize("owner", ["neon", "neon_turn"])
+def test_neon_prefix_resolution_unmocked_changes_host_gap_returns_unknown(monkeypatch, tmp_path, owner):
+    """Unmocked seat_turn.changes path (real _component_changes hold) returns exit 5 without escaping or spinning."""
+    monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(tmp_path / "no-host.sock"))
+    out = []
+    wait = oc_agy.wait if owner == "neon" else oc_agy.wait_turn
+    code = wait("agy-22222222", max_s=0.05, host=None, out=out.append)
+    assert code == oc_backend.EXIT_UNKNOWN
+    assert len(out) == 1 and out[0].startswith("❓ UNKNOWN: agy-22222222 · ")

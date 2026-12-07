@@ -1453,6 +1453,10 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
                 collection_gap = (str(turn.evidence["unavailable"])
                                   if phase == "done" and "unavailable" in turn.evidence else None)
                 if phase == "gone":
+                    if "not_found" in (current.get("unknown") or ()):
+                        from claude_headless.errors import EXECUTION_NOT_FOUND
+                        raise SeatError(f"❌ no Claude session {eid} on the host. Copy the id from the tool output.",
+                                        code=EXECUTION_NOT_FOUND)
                     raise SeatError(f"❌ {eid}: {'; '.join(reasons)}; nothing more will happen there")
                 notice = channels_warning_line(record) if record else None
                 if notice and notice != channel_notice:
