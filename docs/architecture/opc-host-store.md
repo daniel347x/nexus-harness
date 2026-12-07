@@ -42,7 +42,7 @@ flowchart TB
     Rows["rows.sqlite3<br/>rows, row_parts, row_keys,<br/>row_diagnostics, row_incidents, row_sets<br/>plus rows_meta (incremental auto_vacuum)"]
     Maintain["Host.maintain_working_store<br/>20 ms / 250-entry slice per 1 s tick<br/>delta retirement, legacy delete, parts, reclaim"]
     Compact["Guarded claude_restart --compact-store<br/>offline auto_vacuum=INCREMENTAL + VACUUM<br/>(never --warm; Claude native_absence only)"]
-    Reads["Core or read-only Reader processes<br/>Catalog questions, replay, raw, receipts,<br/>working_store_status and projector.answer"]
+    Reads["Core or read-only Reader processes<br/>Catalog questions, replay, raw, receipts,<br/>working_store_status, projector.answer and agy_reads.answer"]
     App["Manager App<br/>ClaudeFacade, conversation_rows,<br/>lean_rows and selected-call readers"]
     OC["OpenCode service<br/>opencode.db sessions, messages and parts<br/>separate native storage owner"]
 
@@ -90,9 +90,10 @@ flowchart TB
     Rows --> Reads
     Raw --> Reads
     Reads --> App
-    NeonDB -->|"Neon stored reads: agy_reads.answer"| App
-    NeonCards -->|"stored cards"| App
-    NFiles -->|"Neon observation and hydration"| App
+    NeonDB --> Reads
+    NeonCards --> Reads
+    NeonOrder --> Reads
+    NFiles -->|"native boundary or shadow observer; never a stored read"| Neon
     OC -->|"native API reader"| App
 ```
 
@@ -171,9 +172,12 @@ and existing `PASSIVE` checkpoint / `_finish_log` tail without inline
 core-thread `fsync` (file-mode maintenance awaits `Syncer.durable()` once per
 pass before mutating `host.sqlite3`).
 
-Neon reads write nothing (part 1 R2, [ap:NQ6Z23] N1): `state`, `list`, `changes`,
-`select` and the unbound `context` answer stored rows through `agy_reads.answer`,
-in the caller's one read transaction. Neon writes run at native boundaries
+Neon reads write nothing ([ap:NQ6Z23] N1): `state`, `card`, filtered `list`,
+`changes`, `select`, `inputs`, `events`, `tool_step`, `turn_reply`, `receipt`,
+`resolve`, `export_original` and unbound `context` use the one `agy_reads.answer`, on the
+Reader while enabled and attached, otherwise on the core. Record, card and
+receipt come from one read transaction; no read computes a card or report.
+Neon writes run at native boundaries
 (`Runtime.reconcile_owned` → `Delivery.reconcile` → `Delivery.put` → `Store.agy_put`), in hooks,
 ACP frames and mutations, for each record whose JSON text changed (`Store.agy_put` returns with no
 statement, commit, version bump or sync when the text is equal, part 1 R1, [ap:HD87GC]). A
@@ -191,7 +195,8 @@ through `Store.agy_file_put` to the Syncer's group file variants (`Store.group_f
 at `Syncer.durable` first: `Native.send` after its receipt commits and before the prompt frame, the
 `closing` record before ACP `session/close`, the launch facts before the spawn, the `_hook` response
 before it is returned. `Host.dispatch` fences its own Neon answers by
-`syncer.unsynced_acceptance('antigravity', answer, operation)`; the Reader applies the same rule.
+`syncer.unsynced_acceptance('antigravity', answer, operation)`; the Reader applies the same rule
+and ends its read snapshot before waiting for the durability boundary.
 
 `Runtime.card_publisher` (one task, at most two computations, one per execution) and
 `Runtime.backfill_tick` (from `Host.lifecycle_tick`, one marked execution a tick) run
@@ -221,6 +226,13 @@ interrupted epochs are deleted in batches by `Store.agy_order_sweep`, whose firs
 (the first backfill tick, never the host's start) finds them. The builds live in memory:
 a crash leaves `building_epoch` set, and the sweep deletes that epoch and the backfill
 builds again. Reads use `order_epoch` throughout.
+
+`export_original` is a stored read, not a new archive or restore owner: it pages
+one execution's `agy_records` and `agy_events` under a shared `cut`
+(`records_version`, `events_through`), with no derived tables or files. A consumer
+restarts from the first page if any page's cut differs. History archive/reinstate
+and Neon forget live in their own owners (`oc_history`/`oc_archive` and `Host.forget`),
+never inside `export_original`.
 
 The owner-side observer (part 1 §5.6, [ap:4T4TPY]) writes through the same funnel, one frame per loop step:
 `Store.agy_put_encoded` executes a frame's already-encoded puts in one transaction with `agy_put`'s

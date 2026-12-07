@@ -26,7 +26,7 @@ flowchart TB
     DB["host.sqlite3<br/>Store records, events, receipts and journals"]
     Native["Resident Claude NativeSession tasks<br/>writer, stdout, stderr, exit and controls"]
     Neon["Antigravity Runtime.dispatch<br/>mutations and native boundaries; stored reads only while the Reader is off"]
-    AgyReads["agy_reads.answer<br/>stored Neon reads: never writes, never computes a card;<br/>pages ≤ 200 rows and under 1 MiB"]
+    AgyReads["agy_reads.answer<br/>stored Neon reads: never writes, never computes a card;<br/>paged inventories and events; one large record whole"]
     Sync["Optional Syncer thread<br/>durability barriers and channel tail"]
     Projector["Optional claude-projector process<br/>rows.sqlite3"]
 
@@ -101,7 +101,8 @@ method in `reader.READER_VERBS`, or `antigravity` with an operation in
 |---|---|
 | Reader; Catalog must serve | `state`, `list`, `program_activity`, `session`, `live`, `inventory`, `changes`, `quota`, `seat_facts` |
 | Reader; no Catalog readiness dependency | `receipt`, `permission_receipt`, `replay`, `subscribe`, `raw`, `raw_frames`, `rows`, `rows_changed`, `row_witnesses`, `row_diagnostics`, `incidents`, `incident`, `recoveries`, `quota_checks`, `working_store_status` |
-| Reader; stored Neon reads (`antigravity`) | `state`, `card`, `list`, `changes`, `select`, `inputs`, `events`, `turn_reply`, `receipt`, `resolve`, `delivery`, `export_original`, and `context` without a `binding`: answered by `agy_reads.answer` on the worker's read-only connection; `changes` from 0 on the bulk worker |
+| Reader; stored Neon reads (`antigravity`) | `state`, `card`, filtered `list`, `changes`, `select`, `inputs`, `events`, `turn_reply`, `receipt`, `resolve`, `export_original`, and `context` without a `binding`: answered by `agy_reads.answer` on the worker's read-only connection; `changes` from 0 on the bulk worker |
+| Routed but not implemented or advertised | Neon `delivery` is in `NEON_READER_OPERATIONS`, but `agy_reads.answer` currently rejects it as not a stored read; callers check `antigravity_operations` before using it. |
 | Front door switch operation | `reader_switch` |
 | Core | Every other method, including `health`, `control_receipt`, `tool_snapshot`, launch/resume/reconnect, Send/steer, controls, context reads, account and observer operations, forget/reinstate, rows/sync switches, and every `antigravity` mutation or native boundary (`launch`, `send`, `close`, `fork`, `resume`, `load`, `_hook`, `_hook_emitted`, `fork_call`, the bound `context`) |
 
@@ -120,9 +121,12 @@ connection: the same function, so the same bytes, but on the loop. A Neon
 `receipt` or `state` the Reader answers takes the durability fence Claude's
 `receipt` takes (`syncer.reader_fence`, `wait_fence`). Bounds are
 `agy_reads.answer`'s own: `limit` and the id lists at most 200
-(`limit_too_large`); `changes`, `select` and `list` pages under 1 MiB with at
-least one row, continued by `next_after` (`changes` by its `version`); a single
-record is answered whole. Claude context and control operations remain
+(`limit_too_large`); `changes`, `select`, `list`, `events` and `export_original`
+apply the 1 MiB page rule with at least one whole row. Continue by `next_after`,
+by `changes.version`, or by `events.next_offset`, according to the operation.
+An indivisible large row and a single-record answer travel whole. `resolve`
+uses a primary-key UUID range with `LIMIT 2`, not an inventory walk.
+Claude context and control operations remain
 core-owned because they can issue native controls or depend on live owner state.
 
 ## What can hold the core, and what only waits
@@ -135,13 +139,13 @@ per-verb CPU or wall-time deadline in `Host.dispatch`.
 | Work | Existing execution boundary and timing |
 |---|---|
 | Native frames | `NativeSession.stdout` → `frame` → `project`; state projection and its transaction execute on the core. Raw retention and inline durability can hold it. |
-| Neon methods | `Host.dispatch` → `antigravity.Runtime.dispatch`; no Reader or executor hop is added by the outer await. Cost depends on the selected method and retained data. |
+| Neon methods | Stored operations use the Reader's `agy_reads.answer`, or the same function on the core while routing is off or unattached. Native boundaries still run their sequence synchronously; observer reconciliation runs in its worker process and applies version-checked frames on the core. |
 | Claude cards | `Cards.record_hook` / `stage_record` derive cards in the record transaction. `Cards.step` targets 12 ms of work inline or 6 ms in group mode; that is not a preemptive SQLite or commit deadline. |
 | Channel tail | `channels.tail_tick` checks resident readers every 50 ms in inline mode. Group mode uses the Syncer thread's tail and read coalescing instead. |
-| Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` runs `Host.maintain_working_store` every 1 s and schedules collection independently per live Claude process. |
+| Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` runs working-store maintenance, Neon backfill slices and the observer's one-request tick, and schedules collection independently per live Claude process. Card computation belongs to the separate publisher. |
 | Working-store maintenance | `Host.maintain_working_store` runs a cooperative 20 ms / 250-entry slice per 1 s `lifecycle_tick` on the core loop: fetches 61,440 B `SOCK_SEQPACKET` candidate/legacy pages from the Projector link in file mode (or scans inline), deletes obsolete legacy sets, retires closed-stream deltas (`Store.retire_stream_batch`), collects inline `row_parts`, and runs `Store.reclaim_pages(64)`. Batches use deferred durability under group sync (one `Syncer.durable()` fence per file-mode pass); individual SQLite/raw slices remain synchronous on the core thread. |
 | Forget | `Host.run_forgets` deletes up to 2,000 rows per batch across `FORGET_TABLES` (including `working_store`) with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. Individual database work is still synchronous. |
-| Durability | Inline commits and raw fsync run synchronously. Optional group mode moves log/raw sync to `Syncer` and awaits barriers; working-store maintenance and `reclaim_pages` commit deferred under group sync while non-deferred writes (including Neon `agy_put`) still sync inline. See [opc-host-store.md](opc-host-store.md), [opc-rows.md](opc-rows.md) and the host manual. |
+| Durability | Inline mode syncs synchronously. Group mode defers Neon record, offset and retained-raw writes to the existing `Syncer` round; spawn, prompt frames, ACP close and hook responses await durability. Acceptance reads end their snapshot before the shared fence waits. See [opc-host-store.md](opc-host-store.md), [opc-rows.md](opc-rows.md) and the host manual. |
 
 These are code budgets and cadences, not measured latency guarantees.
 External observations must name the answering host's startup commit and their
@@ -179,6 +183,8 @@ first packet before handing it to the core.
 Under group sync, receipt-bearing reads can wait after their read snapshot
 ends for the published durability boundary. This is a separate wait from the
 SQLite statement budget (`syncer.reader_fence`, `wait_fence`).
+Neon answers use that same fence: an unwritten receipt, or a state/card/inventory
+row carrying a pending input, waits for the round. Held Neon changes pass it too.
 
 At core EOF the fork parent kills its exact door children immediately, gives
 its other exact children 2 s to end, then reaps them; it never signals a native

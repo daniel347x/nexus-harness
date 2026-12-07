@@ -701,7 +701,7 @@ class Native:
     #   id=opc-neon-host@Native.setup,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Spawn one witnessed frontend and its observer tasks, open the requested native conversation through ACP and verify applied choices; close a positively logged MCP preload failure before input, without claiming a certified tool catalog.,
+    #   comment=Spawn one witnessed frontend and its observer tasks, open the requested native conversation through ACP, verify applied choices and arm the owner observer once ready so a resumed generation reconciles its initial work facts; close a positively logged MCP preload failure before input, without claiming a certified tool catalog.,
     # ]
     async def setup(self):
         """Bind the native session, close a logged preload failure, then verify choices before any prompt."""
@@ -846,6 +846,7 @@ class Native:
                     self.record['workflowy_invocation_probe'] = self.capability
             self.record.update(state='ready', own_turn='idle', setup_complete=True)
             self.save()
+            self.runtime._watch(self).unobserved = True
         except asyncio.CancelledError:
             raise
         except Exception as error:
