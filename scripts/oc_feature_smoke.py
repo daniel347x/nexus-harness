@@ -1334,7 +1334,9 @@ class Smoke:
         """Compare numerical counters and folded effort through one positive schema-2 exchange hierarchy."""
         created = [v["id"] for v in self.sessions.values()]
         proxy = self._log_rows(self.state_dir / "opencode-payload-proxy" / "requests.jsonl", created)
-        tap = self._log_rows(self.state_dir / "opencode-companion" / "openai-usage.jsonl", created)
+        from usage_db_sources import tap_files
+        tap = [row for path in tap_files(self.state_dir / "opencode-companion")
+               for row in self._log_rows(path, created)]
         self.observations["proxy_rows"], self.observations["tap_rows"] = len(proxy), len(tap)
         for job in FORK_JOBS:
             sid = self.sid(job)

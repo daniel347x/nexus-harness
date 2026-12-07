@@ -485,7 +485,8 @@ def retained_artifacts(probes):
     """List target diagnostic remnants without copying unrelated log contents."""
     sessions = {sid for probe in probes for sid in probe.owned_ids}
     state = Path.home() / ".local/state"
-    paths = [state / "opencode-companion/openai-usage.jsonl",
+    from usage_db_sources import tap_files
+    paths = [*tap_files(state / "opencode-companion"),
              *sorted((state / "opencode-payload-proxy").glob("requests.jsonl*"))]
     logs = []
     for path in paths:

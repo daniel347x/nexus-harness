@@ -569,7 +569,8 @@ def measure_watch(settings, runtime, owners):
     add('opencode_tool_output', 'OpenCode tool-output', [db.parent / 'tool-output'])
     add('telemetry', 'oc_telemetry.CACHE_DIR', [telemetry])
     # proxy/stream_observation.py: usage_dir default, not a second usage writer.
-    add('openai_usage_log', 'proxy.stream_observation usage_dir default', [state / 'openai-usage.jsonl'])
+    from usage_db_sources import tap_files
+    add('openai_usage_log', 'proxy.stream_observation usage_dir default', tap_files(state))
     add('measure_results', 'oc_archive.write_result', [measure_dir])
     # Lexical containment is enough for a no-follow walk. Do not construct every
     # path's ancestors once per excluded root (or rescan for largest children).
