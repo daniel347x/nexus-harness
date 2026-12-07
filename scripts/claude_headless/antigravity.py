@@ -718,7 +718,14 @@ class Native:
         self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
                       asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
 
+    # @beacon[
+    #   id=opc-session-lifecycle@Native.save,
+    #   slice_labels=opc-session-lifecycle,opc-neon-host,
+    #   kind=ast,
+    #   comment=Persist the Neon execution with its stored lifecycle containers and turn facts, normalize terminal errors, and wake publication.,
+    # ]
     def save(self):
+        """Keep the additive lifecycle containers on every live Neon record write."""
         from session_card import _close
         self.record.setdefault('holds', [])
         self.record.setdefault('items', [])
@@ -1863,6 +1870,12 @@ class Runtime:
         self.schedule_tasks.add(task)
         task.add_done_callback(self.schedule_tasks.discard)
 
+    # @beacon[
+    #   id=opc-session-lifecycle@Runtime.scan_schedule_prefix,
+    #   slice_labels=opc-session-lifecycle,opc-neon-host,
+    #   kind=ast,
+    #   comment=Start retained-prefix scans off the loop at activation and resume, then union their request maps into the current execution without losing live suffix progress; preserve losses from generations another concurrent scan did not check.,
+    # ]
     async def scan_schedule_prefix(self, session=None):
         """Scan each resident execution once at activation, or one execution on a later resume, off the loop.
 
@@ -1889,7 +1902,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.stop,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Detach this host observer by cancelling its tasks and closing local descriptors and locks; voids the owner-side observer's attempt and ends its worker process. Channel frontends keep their native work for warm attachment, so host departure is not process collection.,
+    #   comment=Detach this host observer, cancel publication and prefix-scan tasks, void the owner-side observer's attempt and end its worker, then close local descriptors and locks. Channel frontends retain their native work for warm attachment; host departure is not collection.,
     # ]
     async def stop(self):
         # Observer departure is not authority to interrupt useful native work.
@@ -2457,7 +2470,8 @@ class Runtime:
     # ]
     def reconcile_owned(self, view):
         """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2), over ``view`` (a ReconcileView): observe the
-        transcript, reconcile delivery, the missing-hook check, receipts and background tasks, save the execution
+        transcript, union typed schedule requests by step and origin generation without latching them, reconcile
+        delivery, the missing-hook check, receipts and background tasks, save the execution
         record and, last, mark the source reconciled. Every effect goes through ``view.store``. The context report is
         not stored here: the card publisher computes it in ``card_body`` (DECISION [ap:MBACWL] item 1). Called at
         native boundaries (the hook, the prompt response, the bound ``context``, the exit, a fork's source) and by the
@@ -2707,7 +2721,7 @@ class Runtime:
     #   id=opc-manager@Runtime.launch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Persist immutable worker or Manager launch facts, private workspace, generation lock and adapter snapshots before scheduling native setup; registration is not setup completion, Managers need no socket Result, and context targets remain advisory.,
+    #   comment=Persist immutable launch facts, workspace, generation lock and adapter snapshots, with an empty schedule denial list and a fully accounted pre-first-step prefix, before native setup. Registration is not setup completion; Managers need no socket Result and context targets remain advisory.,
     # ]
     async def launch(self, *, host_uuid, model, effort, system_prompt, doctrine_source, agent,
                      program, socket, parent, labels, context_target=None, role='worker'):
@@ -3158,7 +3172,7 @@ class Runtime:
     #   id=opc@agy_fork,
     #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Fork an Antigravity execution through the existing ACP owner: self-binding admits a live Manager or Conductor, while every child remains a worker with its own workspace, lock, binding and generation. Parent delivered results stay provenance-only and unresolved delivery remains honest child-local evidence.,
+    #   comment=Fork through the existing ACP owner: self-binding admits a live Manager or Conductor; the worker child owns its workspace, lock, binding, generation and schedule scan starting at the fork boundary. Parent delivered results stay provenance-only and unresolved delivery stays child-local.,
     # ]
     async def fork(self, *, execution_id, host_uuid, model=None, effort=None, system_prompt=None,
                    doctrine_source=None, agent=None, program=None, socket=None, parent=None,
@@ -3269,7 +3283,7 @@ class Runtime:
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Resume or load an ended native conversation with a new frontend generation and binding after checked owner absence; reuse the workspace, retain prior evidence, reconcile actual history and reassert choices without replaying uncertain inputs.,
+    #   comment=Resume or load an ended conversation after checked owner absence: retain the prior generation's close and release proof, reconcile history without replaying input, create the new frontend and binding, and scan retained schedule prefixes in a worker thread.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
         from .host import owner_lock
