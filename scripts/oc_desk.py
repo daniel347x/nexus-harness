@@ -575,20 +575,20 @@ def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, inge
     return 1 if state in ("failed", "uncertain") else 0
 
 
-_RULINGS_CACHE_VERSION = "1"
-_RULINGS_CACHE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS rulings (
-    path TEXT PRIMARY KEY,
-    blob TEXT NOT NULL,
-    day TEXT,
-    outcome TEXT,
-    state TEXT,
-    record_json TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS rulings_outcome_state ON rulings (outcome, state);
-CREATE INDEX IF NOT EXISTS rulings_day ON rulings (day);
-"""
+_RULINGS_CACHE_VERSION = "2"
+_RULINGS_CACHE_DDL = (
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS rulings (
+        path TEXT PRIMARY KEY,
+        blob TEXT NOT NULL,
+        day TEXT,
+        outcome TEXT,
+        state TEXT,
+        record_json TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS rulings_outcome_state ON rulings (outcome, state)",
+    "CREATE INDEX IF NOT EXISTS rulings_day ON rulings (day)",
+)
 
 
 def _path_day(path: str) -> str | None:
@@ -622,17 +622,21 @@ def _parse_ls_tree(raw: bytes, *, only_md: bool) -> list[tuple[str, str]]:
     return entries
 
 
-def _ls_ruling_blobs(nexus, *, paths=None) -> list[tuple[str | None, str]]:
-    """Return [(blob_sha, path)] for committed .md ruling blobs at HEAD, in tree order."""
+def _ls_ruling_blobs(nexus, *, paths=None, tree=None) -> list[tuple[str | None, str]]:
+    """Return [(blob_sha, path)] for committed .md ruling blobs at HEAD (or a pinned tree SHA), in tree order."""
     if paths is None:
+        if tree is not None:
+            raw = git(nexus, "ls-tree", "-r", "-z", tree, binary=True)
+            return [(blob, "memory/rulings/" + path) for blob, path in _parse_ls_tree(raw, only_md=True)]
         raw = git(nexus, "ls-tree", "-r", "-z", "HEAD", "--", "memory/rulings", binary=True)
         return _parse_ls_tree(raw, only_md=True)
     unique = list(dict.fromkeys(paths))
     if not unique:
         return []
+    rev = git(nexus, "rev-parse", "--verify", "HEAD").strip() if len(unique) > 200 else "HEAD"
     by_path: dict[str, str] = {}
     for start in range(0, len(unique), 200):
-        raw = git(nexus, "ls-tree", "-r", "-z", "HEAD", "--", *unique[start:start + 200], binary=True)
+        raw = git(nexus, "ls-tree", "-r", "-z", rev, "--", *unique[start:start + 200], binary=True)
         for blob, path in _parse_ls_tree(raw, only_md=False):
             by_path[path] = blob
     return [(by_path.get(path), path) for path in unique]
@@ -659,15 +663,114 @@ def _batch_blobs(nexus, entries: list[tuple[str | None, str]]) -> list[tuple[str
     return [(path, None if blob is None else texts.get(blob)) for blob, path in entries]
 
 
+def _query_cached_rulings(conn, *, since_day=None, outcomes=None, states=None, exclude_states=None):
+    clauses, params = [], []
+    if since_day:
+        clauses.append("(day IS NULL OR day >= ?)")
+        params.append(since_day)
+    if outcomes is not None:
+        vals = tuple(outcomes)
+        if not vals:
+            return []
+        clauses.append(f"outcome IN ({','.join('?' * len(vals))})")
+        params.extend(vals)
+    if states is not None:
+        vals = tuple(states)
+        if not vals:
+            return []
+        clauses.append(f"state IN ({','.join('?' * len(vals))})")
+        params.extend(vals)
+    if exclude_states is not None:
+        vals = tuple(exclude_states)
+        if vals:
+            clauses.append(f"(state IS NULL OR state NOT IN ({','.join('?' * len(vals))}))")
+            params.extend(vals)
+    sql = "SELECT path, record_json FROM rulings"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY path"
+    return [(row[0], json.loads(row[1])) for row in conn.execute(sql, params)]
+
+
+def _try_warm_read(conn, repo_key, tree, *, since_day=None, outcomes=None, states=None, exclude_states=None):
+    """Read a matching clean tree inside one WAL read snapshot, or return (None, hint_tree, hint_cached, needs_schema)."""
+    conn.execute("BEGIN")
+    try:
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+        except sqlite3.OperationalError as error:
+            if "no such table" in str(error).lower():
+                conn.execute("ROLLBACK")
+                return None, None, {}, True
+            raise
+        if meta.get("version") == _RULINGS_CACHE_VERSION and meta.get("repo") == repo_key:
+            if meta.get("tree") == tree:
+                rows = _query_cached_rulings(conn, since_day=since_day, outcomes=outcomes,
+                                             states=states, exclude_states=exclude_states)
+                conn.execute("COMMIT")
+                return rows, tree, {}, False
+            try:
+                hint_cached = dict(conn.execute("SELECT path, blob FROM rulings"))
+            except sqlite3.OperationalError as error:
+                if "no such table" in str(error).lower():
+                    conn.execute("ROLLBACK")
+                    return None, None, {}, True
+                raise
+            conn.execute("COMMIT")
+            return None, meta.get("tree"), hint_cached, False
+        conn.execute("COMMIT")
+        return None, None, {}, False
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def _ensure_rulings_cache_schema(conn) -> None:
+    mode = conn.execute("PRAGMA journal_mode").fetchone()
+    if not mode or str(mode[0]).lower() != "wal":
+        conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for stmt in _RULINGS_CACHE_DDL:
+            conn.execute(stmt)
+        conn.execute("COMMIT")
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def _fetch_ruling_blobs(nexus, entries, parsed, parse_errors) -> bool:
+    blob_by_path = {path: blob for blob, path in entries}
+    for path, text in _batch_blobs(nexus, entries):
+        try:
+            if text is None:
+                raise RuntimeError(f"ruling not committed at HEAD: {path}")
+            ruling = formats.parse_ruling_file(text)
+        except (ValueError, yaml.YAMLError, RuntimeError) as error:  # FormatError is a ValueError
+            parse_errors[path] = error
+            continue
+        try:
+            encoded = json.dumps(ruling, ensure_ascii=False)
+        except TypeError:
+            return False
+        outcome = ruling.get("outcome") if isinstance(ruling.get("outcome"), str) else None
+        state = ruling.get("state") if isinstance(ruling.get("state"), str) else None
+        parsed[path] = (blob_by_path[path], _path_day(path), outcome, state, encoded)
+    return True
+
+
 # @beacon[
 #   id=opc-memory@desk_read_rulings_cached,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Read-time rebuildable SQLite cache (desk-rulings.sqlite3 in cache_dir, WAL, 2 s timeout) keyed by HEAD:memory/rulings tree SHA and (path, blob_sha); indexes only (outcome, state) and (day), misses on every ruling commit so the next reader pays ls-tree + cat-file --batch + YAML parse + SQLite write, and falls back silently to uncached batch on SQLite lock or missing cache_dir.,
+#   comment=Read-time rebuildable SQLite cache (desk-rulings.sqlite3 in cache_dir, WAL, 2 s timeout) keyed by HEAD:memory/rulings tree SHA and (path, blob_sha): warm hits read meta and rows in one read-only WAL snapshot; misses list the exact sampled tree SHA (never re-reading mutable HEAD), fetch changed blobs outside the write lock, and reconcile live cache state + query atomically inside BEGIN IMMEDIATE (adopting a concurrent writer's newer HEAD tree when current, or reconciling deletions/missing blobs against live rows so no mixed generation can be stamped or returned); falls back to uncached batch on SQLite/IO error or missing cache_dir.,
 # ]
 def _read_rulings_cached(cfg, *, errors=None, since_day=None, outcomes=None, states=None, exclude_states=None):
     """Read committed rulings at HEAD via a rebuildable (path, blob_sha) SQLite cache in cache_dir,
     keyed by the HEAD:memory/rulings tree SHA so unrelated nexus-data commits never invalidate it.
+    Enumerates the exact sampled tree SHA and reconciles + queries inside SQLite transactions so neither
+    HEAD drift nor racing cache writers can stamp or return a mixed generation.
     Returns None when caching is unavailable so the caller falls back to the uncached batch read."""
     cache_dir = cfg.get("cache_dir")
     if not cache_dir:
@@ -677,98 +780,124 @@ def _read_rulings_cached(cfg, *, errors=None, since_day=None, outcomes=None, sta
     if not tree:
         return None
     cache_path = Path(cache_dir) / "desk-rulings.sqlite3"
+    repo_key = str(Path(nexus).resolve())
     conn = None
+    entries: list[tuple[str | None, str]] = []
     parse_errors: dict[str, Exception] = {}
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(cache_path), timeout=2)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.executescript(_RULINGS_CACHE_SCHEMA)
-        meta = dict(conn.execute("SELECT key, value FROM meta"))
-        repo_key = str(Path(nexus).resolve())
-        if meta.get("version") != _RULINGS_CACHE_VERSION or meta.get("repo") != repo_key:
-            conn.execute("DELETE FROM rulings")
-            conn.execute("DELETE FROM meta")
-            conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                             [("version", _RULINGS_CACHE_VERSION), ("repo", repo_key)])
-            conn.commit()
-            meta = {"version": _RULINGS_CACHE_VERSION, "repo": repo_key}
-        if meta.get("tree") != tree:
-            entries = _ls_ruling_blobs(nexus)
-            blob_by_path = {path: blob for blob, path in entries}
-            cached = dict(conn.execute("SELECT path, blob FROM rulings"))
-            removed = [path for path in cached if path not in blob_by_path]
-            changed = [(blob, path) for blob, path in entries if cached.get(path) != blob]
-            upserts = []
-            failed_paths = []
-            for path, text in _batch_blobs(nexus, changed):
-                try:
-                    if text is None:
-                        raise RuntimeError(f"ruling not committed at HEAD: {path}")
-                    ruling = formats.parse_ruling_file(text)
-                except (ValueError, yaml.YAMLError, RuntimeError) as error:  # FormatError is a ValueError
-                    parse_errors[path] = error
-                    failed_paths.append(path)
-                    continue
-                try:
-                    encoded = json.dumps(ruling, ensure_ascii=False)
-                except TypeError:
-                    return None
-                outcome = ruling.get("outcome") if isinstance(ruling.get("outcome"), str) else None
-                state = ruling.get("state") if isinstance(ruling.get("state"), str) else None
-                upserts.append((path, blob_by_path[path], _path_day(path), outcome, state, encoded))
-            if removed or failed_paths:
-                conn.executemany("DELETE FROM rulings WHERE path=?",
-                                 [(path,) for path in removed + failed_paths])
-            if upserts:
-                conn.executemany(
-                    "INSERT OR REPLACE INTO rulings(path, blob, day, outcome, state, record_json) "
-                    "VALUES (?,?,?,?,?,?)", upserts)
-            if not parse_errors:
-                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('tree', ?)", (tree,))
-            elif meta.get("tree") is not None:
-                conn.execute("DELETE FROM meta WHERE key='tree'")
-            conn.commit()
-        clauses, params = [], []
-        if since_day:
-            clauses.append("(day IS NULL OR day >= ?)")
-            params.append(since_day)
-        if outcomes is not None:
-            vals = tuple(outcomes)
-            if not vals:
-                rows = []
-            else:
-                clauses.append(f"outcome IN ({','.join('?' * len(vals))})")
-                params.extend(vals)
-                rows = None
+        conn = sqlite3.connect(str(cache_path), timeout=2, isolation_level=None)
+        rows, hint_tree, hint_cached, needs_schema = _try_warm_read(
+            conn, repo_key, tree, since_day=since_day,
+            outcomes=outcomes, states=states, exclude_states=exclude_states,
+        )
+        if rows is not None:
+            return rows
+
+        # List the exact immutable tree object sampled above rather than mutable HEAD.
+        entries = _ls_ruling_blobs(nexus, tree=tree)
+        blob_by_path = {path: blob for blob, path in entries}
+        parsed: dict[str, tuple[str | None, str | None, str | None, str | None, str]] = {}
+        to_fetch = [(blob, path) for blob, path in entries if hint_cached.get(path) != blob]
+        if to_fetch and not _fetch_ruling_blobs(nexus, to_fetch, parsed, parse_errors):
+            return None
+        to_fetch = []
+
+        if needs_schema or (hint_tree is None and not hint_cached):
+            _ensure_rulings_cache_schema(conn)
         else:
-            rows = None
-        if rows is None and states is not None:
-            vals = tuple(states)
-            if not vals:
-                rows = []
-            else:
-                clauses.append(f"state IN ({','.join('?' * len(vals))})")
-                params.extend(vals)
-        if rows is None and exclude_states is not None:
-            vals = tuple(exclude_states)
-            if vals:
-                clauses.append(f"(state IS NULL OR state NOT IN ({','.join('?' * len(vals))}))")
-                params.extend(vals)
-        if rows is None:
-            sql = "SELECT path, record_json FROM rulings"
-            if clauses:
-                sql += " WHERE " + " AND ".join(clauses)
-            sql += " ORDER BY path"
-            rows = [(row[0], json.loads(row[1])) for row in conn.execute(sql, params)]
+            conn.execute("PRAGMA synchronous=NORMAL")
+
+        checked_head = False
+        while True:
+            if to_fetch:
+                if not _fetch_ruling_blobs(nexus, to_fetch, parsed, parse_errors):
+                    return None
+                to_fetch = []
+
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                meta = dict(conn.execute("SELECT key, value FROM meta"))
+                if meta.get("version") != _RULINGS_CACHE_VERSION or meta.get("repo") != repo_key:
+                    conn.execute("DELETE FROM rulings")
+                    conn.execute("DELETE FROM meta")
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                        [("version", _RULINGS_CACHE_VERSION), ("repo", repo_key)],
+                    )
+                    live_tree = None
+                    live_cached = {}
+                else:
+                    live_tree = meta.get("tree")
+                    if live_tree == tree:
+                        rows = _query_cached_rulings(conn, since_day=since_day, outcomes=outcomes,
+                                                     states=states, exclude_states=exclude_states)
+                        conn.execute("COMMIT")
+                        return rows
+                    if live_tree is not None and live_tree != hint_tree and not checked_head:
+                        conn.execute("ROLLBACK")
+                        checked_head = True
+                        current_tree = git(nexus, "rev-parse", "--verify", "-q",
+                                           "HEAD:memory/rulings", check=False).strip()
+                        if current_tree and current_tree == live_tree:
+                            adopted, _, _, _ = _try_warm_read(
+                                conn, repo_key, current_tree, since_day=since_day,
+                                outcomes=outcomes, states=states, exclude_states=exclude_states,
+                            )
+                            if adopted is not None:
+                                return adopted
+                        continue
+                    live_cached = dict(conn.execute("SELECT path, blob FROM rulings"))
+
+                missing = [
+                    (blob, path) for blob, path in entries
+                    if live_cached.get(path) != blob
+                    and path not in parsed
+                    and path not in parse_errors
+                ]
+                if missing:
+                    conn.execute("ROLLBACK")
+                    to_fetch = missing
+                    continue
+
+                removed = [path for path in live_cached if path not in blob_by_path]
+                failed_present = [path for path in parse_errors if path in live_cached]
+                if removed or failed_present:
+                    conn.executemany("DELETE FROM rulings WHERE path=?",
+                                     [(path,) for path in removed + failed_present])
+                upserts = [
+                    (path, *parsed[path])
+                    for path in blob_by_path
+                    if path in parsed and live_cached.get(path) != parsed[path][0]
+                ]
+                if upserts:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO rulings(path, blob, day, outcome, state, record_json) "
+                        "VALUES (?,?,?,?,?,?)", upserts)
+                if not parse_errors:
+                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('tree', ?)", (tree,))
+                elif live_tree is not None:
+                    conn.execute("DELETE FROM meta WHERE key='tree'")
+                rows = _query_cached_rulings(conn, since_day=since_day, outcomes=outcomes,
+                                             states=states, exclude_states=exclude_states)
+                conn.execute("COMMIT")
+                break
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
     except (sqlite3.Error, OSError, json.JSONDecodeError):
         return None
     finally:
         if conn is not None:
             with contextlib.suppress(sqlite3.Error):
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            with contextlib.suppress(sqlite3.Error):
                 conn.close()
-    for path, error in parse_errors.items():
+    for _, path in entries:
+        error = parse_errors.get(path)
+        if error is None:
+            continue
         day = _path_day(path)
         if since_day and day and day < since_day:
             continue

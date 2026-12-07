@@ -119,13 +119,12 @@ sequenceDiagram
     Note over C,I: Read path (desk cards --open / settled / history)
     C->>D: oc.sh desk cards --open
     D->>G: rev-parse HEAD:memory/rulings (tree SHA)
-    alt tree SHA matches cache meta
+    alt tree SHA matches cache meta (one WAL read snapshot)
         D->>RC: SQL SELECT on (outcome, state) or (day)
     else tree SHA changed (every new ruling, fate, sync or report commit)
-        D->>G: git ls-tree -r -z HEAD -- memory/rulings
-        D->>G: git cat-file --batch for changed blob SHAs
-        D->>RC: CSafeLoader YAML parse + UPSERT + update tree SHA
-        D->>RC: SQL SELECT
+        D->>G: git ls-tree -r -z <tree> (exact sampled tree SHA)
+        D->>G: git cat-file --batch for changed blob SHAs (outside write lock)
+        D->>RC: BEGIN IMMEDIATE: reconcile live rows + UPSERT/DELETE + update tree SHA + SELECT
     end
     Note over D,RC: On SQLite 2 s lock error or missing cache_dir: falls back to uncached ls-tree + cat-file --batch of all matching rulings
 ```
