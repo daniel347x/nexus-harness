@@ -1149,10 +1149,12 @@ For a recorded relay under PARALLEL PROGRAMS [ap:8TRTVQ], use
 `oc.sh peek "[ap:PROG]" --wait-steer "[ap:STEER]" --deadline 2026-11-22T12:50:00Z` in the foreground. It never sends;
 it returns the linked native reply and live disposition or, at cutoff, the evidence it observed.
 
-**The call is its doorbell** (`oc_seat.fork_wait`). Success requires the `seat report` final message: the receipt
-AP-ID alone first, then `ROUTE:`, `Worker:` and a populated `Programs:` block. An arbitrary final reply or reading
-plan is not a report. A native Manager fork that ends with no tool calls and no report receives one continuation
-through the existing idle-only Send and a stable input receipt; re-arming does not send another. It then decides
+**The call is its doorbell** (`oc_seat.fork_wait`). Success requires the receipt AP-ID as the first nonblank line
+and a populated `Programs:` block later in the final message. Narrative and blank lines may intervene;
+`ROUTE:` and `Worker:` remain requested report metadata, not mandatory presentation evidence. An arbitrary reply
+or reading plan is not a report. A native Manager fork that ends with no tool calls and no report receives one
+continuation through the existing idle-only Send and a stable input receipt; re-arming waits on that same input
+without sending another. It then decides
 by the Conductors whose `launched_by` is the fork (`launched_conductors`), and prints the final message:
 
 | The fork ended … | It rings | Exit |

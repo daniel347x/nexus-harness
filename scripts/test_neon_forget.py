@@ -98,6 +98,7 @@ def host_for(store, native):
     host.projector = None
     host.forget_task, host.forget_job, host.forget_current = None, None, None
     host.forget_queue, host.forget_admitting = deque(), 0
+    host.neon_reinstates = {}  # N1.3: no Neon restore in progress in this process
     host.launch_lock = asyncio.Lock()
     host.antigravity = SimpleNamespace(sessions={}, cards_woken=set(), card_retry={})
     return host

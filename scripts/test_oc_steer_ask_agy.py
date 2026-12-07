@@ -83,7 +83,7 @@ class FakeAgyHost:
             "antigravity_interface": 1,
             "antigravity_send_only_if_idle": 1,
             "antigravity_operations": ["launch", "state", "list", "receipt", "send", "context", "turn_reply", "close",
-                                       "changes"],
+                                       "changes", "resolve"],
         }
         self.records: dict[str, dict] = {}
         if record is not None:
@@ -105,6 +105,13 @@ class FakeAgyHost:
             return list(self.records.values())
         if op == "changes":
             return {"rows": list(self.records.values()), "has_more": False, "version": len(self.records)}
+        if op == "resolve":
+            assert set(params) == {"prefix"}
+            matches = [eid for eid in self.records if eid[4:].replace("-", "").startswith(params["prefix"])][:2]
+            if len(matches) != 1:
+                raise oc_backend.SeatError("The prefix is ambiguous" if matches else "No prefix matches",
+                                          code="prefix_ambiguous" if matches else "prefix_not_found")
+            return {"execution_id": matches[0]}
         eid = params["execution_id"]
         if op == "state":
             if self.states_queue:

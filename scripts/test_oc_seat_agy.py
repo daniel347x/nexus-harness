@@ -27,7 +27,7 @@ ALIAS, SOCKET, PROGRAM = "quick-neon-xhigh", "[ap:JOB001]", "[ap:ROOT01]"
 
 class RecordingHost:
     """Exact ABI fake with distinct registration, admission and native consumption."""
-    health = {"protocol_version": 1, "antigravity_interface": 1, "antigravity_operations": ["changes"]}
+    health = {"protocol_version": 1, "antigravity_interface": 1, "antigravity_operations": ["changes", "resolve"]}
 
     def __init__(self):
         self.calls, self.rows, self.receipts, self.writes = [], {}, {}, []
@@ -69,7 +69,14 @@ class RecordingHost:
                 self.lose_launch = False
                 raise oc_backend.SeatError("Registration reply lost", 5, lost=True)
             return self.rows[eid]
-        if op == "changes":  # the stored feed, one page per call (a prefix resolve pages it)
+        if op == "resolve":
+            assert set(params) == {"prefix"}
+            matches = [eid for eid in self.rows if eid[4:].replace("-", "").startswith(params["prefix"])][:2]
+            if len(matches) != 1:
+                raise oc_backend.SeatError("The prefix is ambiguous" if matches else "No prefix matches",
+                                          code="prefix_ambiguous" if matches else "prefix_not_found")
+            return {"execution_id": matches[0]}
+        if op == "changes":  # the stored feed, one page per call
             assert set(params) == {"since", "limit"}
             ids = sorted(self.rows)
             page = ids[params["since"]:params["since"] + params["limit"]]
@@ -77,6 +84,8 @@ class RecordingHost:
             return {"rows": [self.rows[i] for i in page], "has_more": more,
                     "version": params["since"] + len(page) if more else len(ids)}
         if op == "list":
+            if not params:
+                raise oc_backend.SeatError("An unfiltered list needs a filter", code="unfiltered_list")
             assert set(params) <= {"socket", "execution_ids"} and params, "never an unfiltered list"
             return [r for r in self.rows.values() if
                     (not params.get("socket") or oc_backend.same_socket(r.get("socket"), params["socket"])) and
@@ -850,21 +859,18 @@ def test_p22_agy_seat_state_and_single_read_info(host, capsys):
     assert json.loads(capsys.readouterr().out.strip())["phase"] == "unknown"
 
 
-def test_no_caller_asks_the_host_for_every_neon_session_at_once(host):
-    """Stop-gap (quick job I4WXPW): an agy- prefix resolve pages the stored `changes` feed, a program read is `select`
-    only (a host without it is refused), and an unfiltered `list` is refused before it reaches the host."""
+def test_prefix_and_program_reads_do_not_walk_the_inventory(host):
+    """H1: prefix resolution is one keyed request, program reads use select, and the host refuses an unfiltered list."""
     eid = launch()
     for _ in range(4):
         other = "agy-" + str(uuid.uuid4())
         host.rows[other] = {**host.rows[eid], "execution_id": other}
     before = len(host.calls)
     assert oc_agy.resolve_id(eid[:12], host) == eid
-    assert {op for op, _ in host.calls[before:]} == {"changes"}
-    assert sorted(r["execution_id"] for r in oc_agy.changed_cards(host, page=2)) == sorted(host.rows)
-    assert [p["since"] for op, p in host.calls[-3:] if op == "changes"] == [0, 2, 4]
+    assert host.calls[before:] == [("resolve", {"prefix": eid[4:12]})]
     with pytest.raises(oc_backend.SeatError, match="unfiltered"):
         oc_agy.records(host)
     with pytest.raises(oc_backend.SeatError, match="select") as refused:
         oc_agy.select(host, "program", PROGRAM)
     assert refused.value.exit_code == oc_backend.EXIT_NO_HOST
-    assert not [op for op, _ in host.calls[before:] if op in ("list", "select")]
+    assert [op for op, _ in host.calls[before:]] == ["resolve", "list"]

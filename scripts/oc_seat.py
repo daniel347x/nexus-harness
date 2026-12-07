@@ -3287,10 +3287,8 @@ RING_LINE = re.compile(r"(?im)^[\s>*`_-]*RING[*`_]*\s*:[*`_\s]*(NOW|AT END)\b(.*
 PROGRAMS_BLOCK = re.compile(r"(?m)^Programs:[ \t]*\n(?:[ \t]*\n)*- \S")
 """seat report's check: a line `Programs:` followed by at least one `- ` line (contract [ap:NO3P6I] §2.5)."""
 
-FORK_REPORT = re.compile(
-    r"\A\[ap:[A-Za-z0-9]+\][ \t]*\nROUTE:[ \t]*\S[^\n]*\n"
-    r"(?:(?!Worker:|Programs:)[^\n]*\n)*Worker:[ \t]*\S[^\n]*\n")
-"""The seat report output's receipt, route and worker header; PROGRAMS_BLOCK checks its remaining body."""
+FORK_REPORT = re.compile(r"\A\[ap:[A-Za-z0-9]+\][ \t]*\n")
+"""A fork report's leading receipt; PROGRAMS_BLOCK checks its disposition after any narrative or metadata."""
 
 RESULT_TAG = "sift-programs--expand"
 """Every fork's result page carries it, so it joins the program-sifting lens the finder digs in."""
@@ -7100,7 +7098,7 @@ def claim_identity(caller) -> tuple[dict | None, str]:
 #   id=oc-seat@fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Manager fork bell requires seat report output, not arbitrary final prose. Native socketless turns defer their done announcement; a zero-tool Manager fork gets one receipt-keyed continuation, then the same report check. Retain launch lookup, RING, handover and Inbox claims.,
+#   comment=The Manager fork bell requires a leading receipt and populated Programs block, allowing healthy restated narrative without ROUTE or Worker metadata. A zero-tool native fork gets one continuation; re-arms wait on its existing receipt UUID. Retain launch lookup, RING, handover and Inbox claims.,
 # ]
 def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
               keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic,
@@ -7120,8 +7118,8 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
     now with its Conductor's re-arm, program waits on its Conductor). Two or more programs ring once, now, with every launch line. Both waits print
     FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2. Native Manager forks
     are socketless worker turns, so their existing wait_turn reader supplies the final account.
-    Only a seat report header and populated Programs block qualify; a zero-tool native
-    Manager fork receives one stable-receipt continuation before that verdict."""
+    A leading receipt and populated Programs block qualify, with optional narrative and metadata.
+    A zero-tool native Manager fork receives one stable-receipt continuation; re-arms follow that same input."""
     from engine.switchboard import waiting   # stage 1's own row for this wait (spec VXED27 §18): quiet
     t0 = clock()
     doorbell = doorbell or DEFAULT_FORK_DOORBELL
@@ -7157,9 +7155,11 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             coverage = record.get("hook_coverage") or {}
             labels = record.get("labels") or {}
             message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{fork}:manager fork plan continuation"))
-            if (labels.get("fork_source") != "manager" or coverage.get("state") != "observed"
-                    or (coverage.get("counts") or {}).get("PreToolUse") != 0
-                    or oc_agy.call(host, "receipt", execution_id=fork, message_uuid=message_uuid) is not None):
+            if labels.get("fork_source") != "manager":
+                break
+            if oc_agy.call(host, "receipt", execution_id=fork, message_uuid=message_uuid) is not None:
+                continue  # Admission can precede prompt(): follow the existing input, never send it again.
+            if coverage.get("state") != "observed" or (coverage.get("counts") or {}).get("PreToolUse") != 0:
                 break
             if bell and (gone := bell.handed_over()):
                 print(gone, flush=True)
@@ -7195,7 +7195,7 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
         if code == oc_backend.EXIT_ATTENTION or not reported:
             print(f"⚠️ needs attention: {fork} ended without "
                   + ("a successful Result." if code == oc_backend.EXIT_ATTENTION else
-                     "a seat report final message (receipt AP-ID, ROUTE:, Worker: and Programs:)."), flush=True)
+                     "a fork report final message (receipt AP-ID first, then a populated Programs: block)."), flush=True)
             return oc_backend.EXIT_ATTENTION
         hinted = bool(re.search(r"(?m)^Worker:.*·\s*forklift of\b", report))
         try:
