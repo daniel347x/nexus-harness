@@ -151,6 +151,7 @@ import os
 import pathlib
 import re
 import select
+import signal
 import socket
 import sqlite3
 import stat
@@ -174,7 +175,8 @@ sys.path.insert(0, str(HERE.parent / "scripts"))
 import published_source  # noqa: E402
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
-from claude_live import ClaudeFacade, HistoryRequestGone, host_row_fields, normalize_agy_record  # noqa: E402
+from claude_live import ClaudeFacade, HistoryRequestGone, _card_to_record, host_row_fields, normalize_agy_record  # noqa: E402
+import session_card  # noqa: E402
 from claude_glance import ClaudeGlance  # noqa: E402
 import claude_accounts  # noqa: E402  (the one durable account-switch operation)
 import chatgpt_accounts  # noqa: E402  (public native inventory and optional quota bindings)
@@ -223,6 +225,9 @@ _seal_scan = None   # the status scan thread (SealScan); main() starts it
 # Program Core's pauses (U03 [ap:2UPBBM] §5.4, program_cards.pauses: one read of Meta's index, read-only); main()
 # wires it, so a test that imports this module never opens the live store; tests attach server.pause_reader.
 _pause_reader = None
+# P3 §4.8 / W2.5r: read-only watch queue half of the reaping line; main() wires it so importing this module
+# never opens the live engine store; tests attach server.reaping_reader.
+_reaping_reader = None
 # The visual-only 📌 showcase keeps its own file beside the ★ store; it is never fed
 # into favorites, cards or program records, and a ★ pin never reaches it.
 _showcase = Showcase()  # its own Library file and WSL lock from the one settings loader
@@ -246,6 +251,8 @@ NAVIGATION_PAGES = frozenset(("", "index.html", "m", "m/", "m.html", "m-programs
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
+CARDS_HOLD_MAX = 25.0
+CARDS_IDS_MAX = 200
 # The pane's own JSON answers from this size go gzipped to a request that accepts gzip (the program and
 # session lists are megabytes, read over a phone's cellular link); never a conversation's event pages.
 GZIP_MIN_BYTES = 1024
@@ -2503,6 +2510,115 @@ def send_prompt(d, request=opencode_json):
         return {"data": result, "thinking": note}
 
 
+def _default_reaping_queue():
+    """Read-only watch queue half of P3 §4.8's reaping line: {items_open, oldest_item_s}, or None."""
+    try:
+        from engine.store import Store
+        from engine.seats.watch import reaping as watch_reaping
+        with Store.reader() as eng:
+            return watch_reaping(eng, at=time.time())
+    except Exception:  # noqa: BLE001 — unreadable engine store degrades to unavailable, never fails a page
+        return None
+
+
+def _reaping_status(server_obj, facade):
+    """Combine host health.lifecycle (from ClaudeList's snapshot, zero host calls) with Meta.reaping
+    (read-only watch queue) into P3 §4.8's reaping block."""
+    snapshot = getattr(getattr(facade, "claude_list", None), "snapshot", None) if isinstance(facade, ClaudeFacade) else None
+    health = snapshot.health if snapshot is not None and isinstance(snapshot.health, dict) else {}
+    lifecycle = health.get("lifecycle") if isinstance(health.get("lifecycle"), dict) else None
+    reader = getattr(server_obj, "reaping_reader", _reaping_reader)
+    queue = None
+    if callable(reader):
+        try:
+            got = reader()
+            if isinstance(got, dict):
+                queue = got
+        except Exception:  # noqa: BLE001
+            queue = None
+    if lifecycle is None and queue is None:
+        return None
+    import oc_managers
+    return oc_managers.reaping_health({"reaping": queue or {}}, health=health)
+
+
+def _card_flags_for_row(snapshot, eid):
+    """Project cardPhase, closedResumable, gone strictly from card/1 via session_card (no shadow phase)."""
+    if snapshot is None or not isinstance(eid, str) or not eid:
+        return None
+    card = snapshot.cards.get(eid)
+    if not isinstance(card, dict) or card.get("format") != session_card.FORMAT:
+        rec = snapshot.records.get(eid)
+        cand = rec.get("card1") if isinstance(rec, dict) else None
+        card = cand if isinstance(cand, dict) and cand.get("format") == session_card.FORMAT else None
+    if card is None or "not_found" in (card.get("unknown") or ()):
+        return None
+    phase = session_card.phase(card)
+    send_gate = session_card.may_send(card)
+    gone = phase == "gone"
+    return {
+        "cardPhase": phase,
+        "closedResumable": (not gone) and (send_gate.get("resume") is True),
+        "gone": gone,
+    }
+
+
+def _project_card_state(facade, sid, card, base=None):
+    """Project one card/1 into browser-ready phase/authority/lifecycle fields via session_card only (no shadow phase)."""
+    if not isinstance(card, dict):
+        return None
+    phase = session_card.phase(card)
+    reasons = list(session_card.phase_reasons(card))
+    send_gate = session_card.may_send(card)
+    gone = phase == "gone"
+    closed_resumable = (not gone) and (send_gate.get("resume") is True)
+    turn = card.get("turn") if isinstance(card.get("turn"), dict) else {}
+    turn_in_progress = turn.get("state") == "in_progress"
+    runtime = card.get("runtime")
+    backend = "antigravity" if runtime == "neon" else "claude" if runtime == "claude" else "opencode"
+    out = {
+        "id": sid,
+        "backend": backend,
+        "phase": phase,
+        "reasons": reasons,
+        "gone": gone,
+        "closedResumable": closed_resumable,
+        "turnInProgress": turn_in_progress,
+        "maySend": bool(send_gate.get("ok")),
+        "mayResume": bool(send_gate.get("resume")),
+        "sendCode": send_gate.get("code"),
+        "generation": card.get("generation") if type(card.get("generation")) is int else None,
+    }
+    if backend in ("claude", "antigravity") and isinstance(facade, ClaudeFacade):
+        record = _card_to_record(card, base=base)
+        if isinstance(record, dict):
+            out["state"] = record.get("state", "unknown")
+            out["liveState"] = facade._live_state(record)
+            out["lifecycle"] = facade._lifecycle(record)
+            out["capabilities"] = facade._capabilities(record)
+            out["archived"] = bool(facade._ended(record))
+            out["role"] = record.get("role", "unknown")
+            out["openIncidents"] = facade._open_incidents(record) if backend == "claude" else []
+    return out
+
+
+# @beacon[
+#   id=opc-pane@PaneHTTPServer,
+#   slice_labels=opc-pane,opc-programs,opc-host-callers,
+#   kind=ast,
+#   comment=ThreadingHTTPServer subclass whose shutdown closes the attached ClaudeList condition before stopping serve_forever so every parked GET /api/cards request wakes at once and answers 503.,
+# ]
+class PaneHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that wakes parked /api/cards waiters immediately on shutdown (P3 W2.3)."""
+
+    def shutdown(self):
+        reader = getattr(self, "claude_reader", _claude_reader)
+        claude_list = getattr(reader, "claude_list", None)
+        if claude_list is not None:
+            claude_list.close()
+        super().shutdown()
+
+
 # @beacon[
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
@@ -2845,6 +2961,155 @@ class Handler(BaseHTTPRequestHandler):
                 operation.start_check = previous
 
     # @beacon[
+    #   id=opc-pane@Handler._cards_route,
+    #   slice_labels=opc-programs,opc-host-callers,opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/cards?ids=a,b&since=V&hold=25 over ClaudeList's card map in one <instance>.<rev> revision space across Claude, Neon and OpenCode. Foreign-instance tokens answer at once with every requested card; parked requests wait on ClaudeList.condition and answer 503 immediately on shutdown; projected states come strictly from session_card with zero host state polls.,
+    # ]
+    def _cards_route(self, query):
+        """Held card-change route over the App's follower card map (P3 §5 W2.3)."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ReaderError(405, "method", "cards route is GET only")
+            if not self._history_connected():
+                raise HistoryRequestGone()
+            try:
+                q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8)
+                if "ids" not in q or set(q) - {"ids", "since", "hold"} or any(len(v) != 1 for v in q.values()):
+                    raise ValueError("cards takes ids= and optional since= and hold=")
+                raw_ids = q["ids"][0]
+                if not raw_ids or len(raw_ids) > 16384:
+                    raise ValueError("nonempty ids required")
+                parts = raw_ids.split(",")
+                ids, seen = [], set()
+                for part in parts:
+                    if not part or re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", part) is None:
+                        raise ValueError("invalid session id in ids")
+                    if part not in seen:
+                        seen.add(part)
+                        ids.append(part)
+                if not ids or len(ids) > CARDS_IDS_MAX:
+                    raise ValueError(f"cards accepts between 1 and {CARDS_IDS_MAX} ids")
+                req_instance, req_rev = None, None
+                if "since" in q:
+                    match = re.fullmatch(r"([A-Za-z0-9_-]+)\.([0-9]+)", q["since"][0])
+                    if match is None:
+                        raise ValueError("invalid cards since token")
+                    req_instance, req_rev = match[1], int(match[2])
+                hold_s = 0.0
+                if "hold" in q:
+                    hold_s = float(q["hold"][0])
+                    if not math.isfinite(hold_s) or hold_s < 0:
+                        raise ValueError("hold must be a non-negative number")
+                    hold_s = min(hold_s, CARDS_HOLD_MAX)
+            except ValueError as error:
+                raise ReaderError(400, "schema", str(error)) from None
+
+            reader = getattr(self.server, "claude_reader", _claude_reader)
+            if not isinstance(reader, ClaudeFacade):
+                raise ReaderError(502, "read-failure", "the App has no card-map reader")
+            store = reader.claude_list
+            if store.closed:
+                raise ReaderError(503, "shutting-down", "the App is shutting down")
+            for sid in ids:
+                store.watch_card(sid)
+            if store.snapshot is None:
+                store._wake("Manager")
+            if store.closed:
+                raise ReaderError(503, "shutting-down", "the App is shutting down")
+            snapshot = store.snapshot
+            if snapshot is None:
+                if store.last_error is not None:
+                    raise store.last_error
+                raise ReaderError(503, "discovering", "the App is still reading the card map")
+
+            full_fetch = False
+            reset = False
+            changed_ids = []
+            if req_instance is None:
+                full_fetch = True
+                changed_ids = list(ids)
+            elif req_instance != snapshot.instance or req_rev > snapshot.card_rev:
+                full_fetch = True
+                reset = True
+                changed_ids = list(ids)
+            else:
+                deadline = time.monotonic() + hold_s
+                with store.condition:
+                    while True:
+                        if store.closed:
+                            raise ReaderError(503, "shutting-down", "the App is shutting down")
+                        snapshot = store.snapshot
+                        if snapshot is None:
+                            raise ReaderError(503, "discovering", "the App is still reading the card map")
+                        if snapshot.instance != req_instance or req_rev > snapshot.card_rev:
+                            full_fetch = True
+                            reset = True
+                            changed_ids = list(ids)
+                            break
+                        moved = [sid for sid in ids if (snapshot.card_revs.get(sid) or 0) > req_rev]
+                        if moved:
+                            changed_ids = moved
+                            break
+                        if not self._history_connected():
+                            raise HistoryRequestGone()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        store.condition.wait(min(remaining, 1.0))
+
+            cards_out, states_out = {}, {}
+            if full_fetch:
+                for sid in changed_ids:
+                    card, base = store.card_for(sid)
+                    if isinstance(card, dict) and "not_found" not in (card.get("unknown") or ()):
+                        cards_out[sid] = card
+                        states_out[sid] = _project_card_state(reader, sid, card, base=base)
+                latest = store.snapshot
+                if latest is not None:
+                    snapshot = latest
+            else:
+                for sid in changed_ids:
+                    card = snapshot.cards.get(sid)
+                    base = snapshot.records.get(sid)
+                    if isinstance(card, dict) and "not_found" not in (card.get("unknown") or ()):
+                        cards_out[sid] = card
+                        states_out[sid] = _project_card_state(reader, sid, card, base=base)
+
+            if not self._history_connected():
+                raise HistoryRequestGone()
+            payload = {
+                "schemaVersion": 1,
+                "version": snapshot.cards_version,
+                "reset": reset,
+                "cards": cards_out,
+                "states": states_out,
+            }
+            if full_fetch:
+                reaping = _reaping_status(self.server, reader)
+                if reaping is not None:
+                    payload["reaping"] = reaping
+            return self._json(200, payload)
+        except HistoryRequestGone:
+            self.close_connection = True
+            return
+        except ReaderError as error:
+            if not self._history_connected():
+                self.close_connection = True
+                return
+            try:
+                return self._json(error.code, envelope(status=error.status, error=str(error)))
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+                return
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return
+        except (OSError, UnicodeError, ValueError):
+            return self._json(502, envelope(status="read-failure", error="the App could not finish the cards read"))
+
+    # @beacon[
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,
     #   kind=ast,
@@ -3016,6 +3281,18 @@ class Handler(BaseHTTPRequestHandler):
                             attached = getattr(self.server, "launch_rows", _launch_rows).attach(native_rows, "executionId")
                             replacements = {id(old): new for old, new in zip(native_rows, attached)}
                             result["sessions"] = [replacements.get(id(r), r) for r in result["sessions"]]
+                        if isinstance(reader, ClaudeFacade):
+                            snap = reader.claude_list.snapshot
+                            if snap is not None:
+                                for row in result["sessions"]:
+                                    if isinstance(row, dict) and row.get("source") == "host":
+                                        flags = _card_flags_for_row(snap, row.get("executionId"))
+                                        if flags is not None:
+                                            row.update(flags)
+                            if not args.get("cursor"):
+                                reaping = _reaping_status(self.server, reader)
+                                if reaping is not None:
+                                    result["reaping"] = reaping
                 if path == "/api/claude/events" and not lean:
                     self._claude_summary_updates(reader, args, result)
                 if path == "/api/claude/events" and result.get("targetRef") and not lean:
@@ -5732,6 +6009,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._program_shape_route(parsed.query)
         if parsed.path == "/api/view/roots":
             return self._view_roots_route(parsed.query)
+        if parsed.path == "/api/cards":
+            return self._cards_route(parsed.query)
         if parsed.path.startswith("/api/claude/"):
             return self._claude_route(parsed.path, parsed.query)
         if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
@@ -5829,6 +6108,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "preview core grants no cross-origin preflight"})
         if urlsplit(self.path).path.startswith("/oc/"):
             return self._json(403, {"error": "OpenCode proxy grants no cross-origin preflight"})
+        if path == "/api/cards":
+            return self._json(403, envelope(status="origin", error="cards route grants no cross-origin preflight"))
         if urlsplit(self.path).path.startswith("/api/claude/"):
             return self._json(403, envelope(status="origin", error="Claude routes grant no cross-origin preflight"))
         if urlsplit(self.path).path.startswith("/api/opencode/"):
@@ -5918,7 +6199,7 @@ class Handler(BaseHTTPRequestHandler):
 #   id=opc-pane@main,
 #   slice_labels=opc-runtime-code,opc-pane,opc-view,
 #   kind=ast,
-#   comment=Starts ThreadingHTTPServer resident readers the pane-sampler and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Pins the published NEXUS renderer commit once at startup honoring --nexus-commit and exposes both source identities on /api/pane-quiet with zero checkout fallback; activation retains the quiet restart.,
+#   comment=Starts PaneHTTPServer (whose shutdown wakes parked /api/cards requests with 503), resident readers, the pane-sampler and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Pins the published NEXUS renderer commit once at startup honoring --nexus-commit and exposes both source identities on /api/pane-quiet with zero checkout fallback; activation retains the quiet restart.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Transcription pane HTTP server")
@@ -5948,7 +6229,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    httpd = PaneHTTPServer((HOST, PORT), Handler)
     httpd.remote_origin_policy = load_remote_policy()
     door = getattr(httpd.remote_origin_policy, "cloudflare", None)
     if door is not None:  # fetch the Access keys now, off the request path; a failure prints one line
@@ -5960,9 +6241,10 @@ def main(argv: list[str] | None = None) -> int:
     # that imports this module never opens the live store.
     import oc_meta
     _opencode_programs.places = _claude_reader.places = oc_meta.places
-    global _seal_queue, _seal_scan, _pause_reader
+    global _seal_queue, _seal_scan, _pause_reader, _reaping_reader
     import program_cards
     _pause_reader = program_cards.pauses  # U03: the cards answer's pauses, Program Core's index read-only
+    _reaping_reader = _default_reaping_queue  # P3 §4.8 / W2.5r: watch queue reaping summary, read-only
     _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
     _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes
     httpd.program_card_snapshot = pane_program_cards.SnapshotBuilder(
@@ -5972,11 +6254,16 @@ def main(argv: list[str] | None = None) -> int:
         seals=lambda: pane_program_cards.seal_block(httpd, default_queue=_seal_queue, default_scan=_seal_scan)).start()
     httpd.pane_sampler = PaneSampler().start()  # the pane-sampler thread: every route timed, stacks past one core
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)
+    def _on_sigterm(_signum, _frame):
+        threading.Thread(target=httpd.shutdown, daemon=True, name="pane-shutdown").start()
+    previous_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        _claude_reader.claude_list.close()
         httpd.program_card_snapshot.close()
     return 0
 

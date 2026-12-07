@@ -250,6 +250,7 @@ const state = {
   claudeTargetHint: null, claudeTargetError: null, claudeReselect: null, claudeSuccessor: null, claudeRecoveryRevision: 0,
   claudeManager: null, claudeSend: null, claudeControl: null, claudeJournalError: null,
   claudeObserving: false, claudeControlSending: false,
+  composerCardWatched: false, claudeCardId: null, claudeReceiptsTimer: null,
   claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, pendingTarget: null, choiceEpoch: 0, launchFences: new Map(),
   claudeLaunch: null,
   ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
@@ -606,6 +607,7 @@ async function blockClaudeTarget(error) {
   state.nativeTargetStatus = (host ? 'Reconnecting: ' : 'blocked: ')+reason;
   status((host ? 'Checking this Manager again · draft retained: ' : 'Claude target blocked: ')+reason,host ? 'info' : 'err'); renderTarget();
   const current = () => state.targetRevision === revision && state.claudeRecoveryRevision === recovery && state.claudeTargetError === reason;
+  scheduleClaudeReceipts();
   try {
     const row = await currentManagerRow(state.claudeTargetHint || state.claudeTarget,current);
     if (current()) { state.claudeReselect = row; renderTarget(); }
@@ -736,6 +738,7 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
     state.nativeTargetStatus = isClaudeManager(target) ? 'Ready: sending to '+target.title :
       (target.lifecycle === 'ended' || target.lifecycle === 'sleeping') ? endedManagerText(target) :
       target.source === 'host' && target.role === 'Manager' ? 'Connecting to '+target.title+' · checking readiness automatically' : 'read-only history context';
+    syncComposerCardWatch();
     renderTarget(); return target;
   } finally {
     clearTimeout(timeout);
@@ -751,6 +754,7 @@ function revokeManagerAuthority() {
   state.claudeTarget = null; state.claudeTargetHint = null; state.claudeManager = null;
   state.claudeReselect = null; state.claudeSuccessor = null; state.claudeTargetError = null; state.claudeRecoveryRevision++;
   state.nativeTargetStatus = 'Selecting · Send waits until the newly selected Manager is confirmed';
+  syncComposerCardWatch();
   renderTarget();
 }
 // @beacon[
@@ -1998,6 +2002,7 @@ function isClaudeManager(t = state.claudeTarget) {
 //   comment=A registered Manager conversation (Claude or Antigravity) with no live process (collected = sleeping, or proved ended) whose Send reconnects it; history, other roles and ownership-unknown never qualify.,
 // ]
 function reconnectableManager(t = state.claudeTarget) {
+  if (t?.gone === true || (t === state.claudeTarget && state.claudeManager?.gone === true)) return false;
   return !!t && t.source === 'host' && t.role === 'Manager' && hostExecutionMatches(t) &&
     Number.isSafeInteger(t.generation) && t.generation > 0 &&
     (t.lifecycle === 'sleeping' || t.lifecycle === 'ended') && t.capabilities?.reconnect === true;
@@ -2010,6 +2015,14 @@ function sleepingManagerText(t) {
     (t?.successor ? ' The live Manager is '+t.successor.title+'.' : t?.successorUnknown === true ? ' '+SUCCESSOR_UNKNOWN_TEXT : '');
 }
 function endedManagerText(t) {
+  if (t?.gone === true) {
+    return 'This Manager is gone (its records were forgotten); Send cannot resume it.' +
+      (t?.successor ? ' The live Manager is '+t.successor.title+'.' : '');
+  }
+  if (t?.closedResumable === true) {
+    return 'This Manager is closed · resumable (reconnects on Send).' +
+      (t?.successor ? ' The live Manager is '+t.successor.title+'.' : t?.successorUnknown === true ? ' '+SUCCESSOR_UNKNOWN_TEXT : '');
+  }
   // The host's own reason, in plain words, when Send cannot reconnect this conversation.
   if (t?.capabilities?.reconnect !== true && typeof t?.reconnectBlocked === 'string' && t.reconnectBlocked)
     return 'This Manager has ended and Send cannot reconnect it: '+t.reconnectBlocked+(t?.successor ? ' The live Manager is '+t.successor.title+'.' : '');
@@ -3670,13 +3683,94 @@ function applyClaudeSendReceipt(op, data) {
     /unchanged draft cleared/.test(op.note || ''));
 }
 
+// Held /api/cards bridge (P3 §5 W2.3): the desktop sessions frame owns the page's one parked /api/cards
+// request and pushes selected Manager card updates here, replacing the composer's 2 s state poll clock.
+function applyClaudeCard(card, cardState) {
+  if (state.backend !== 'claude' || state.ocManagerTarget) return;
+  const t = state.claudeTarget;
+  if (!t || t.source !== 'host' || !card || card.id !== t.executionId) return;
+  if (!cardState || typeof cardState !== 'object') return;
+  const next = {
+    schemaVersion: 1,
+    backend: hostBackendOf(t),
+    targetRef: t.targetRef,
+    executionId: t.executionId,
+    generation: cardState.generation ?? t.generation,
+    source: 'host',
+    role: cardState.role || t.role,
+    phase: cardState.phase ?? null,
+    reasons: Array.isArray(cardState.reasons) ? cardState.reasons : [],
+    closedResumable: cardState.closedResumable === true,
+    gone: cardState.gone === true,
+    lifecycle: cardState.lifecycle ?? t.lifecycle,
+    state: cardState.state ?? t.state,
+    liveState: cardState.liveState ?? null,
+    capabilities: cardState.capabilities ?? t.capabilities,
+    openIncidents: Array.isArray(cardState.openIncidents) ? cardState.openIncidents : [],
+  };
+  state.claudeManager = next;
+  if (cardState.generation == null || cardState.generation === t.generation) {
+    state.claudeTarget = {
+      ...t,
+      lifecycle: next.lifecycle,
+      state: next.state,
+      capabilities: next.capabilities,
+      phase: next.phase,
+      closedResumable: next.closedResumable,
+      gone: next.gone,
+    };
+    if (next.gone || next.closedResumable) state.nativeTargetStatus = endedManagerText(state.claudeTarget);
+  }
+  renderTarget();
+}
+function syncComposerCardWatch() {
+  let bridge = null;
+  try { bridge = $('claude-sessions-frame')?.contentWindow?.opcDesktopView?.watchComposer || null; } catch (_) { bridge = null; }
+  const id = state.backend === 'claude' && !state.ocManagerTarget && state.claudeTarget?.source === 'host' &&
+    typeof state.claudeTarget.executionId === 'string' && state.claudeTarget.executionId ? state.claudeTarget.executionId : null;
+  if (typeof bridge === 'function') {
+    state.composerCardWatched = !!id;
+    state.claudeCardId = id;
+    try { bridge(id, (card, cardState) => applyClaudeCard(card, cardState)); } catch (_) { state.composerCardWatched = false; }
+  } else {
+    state.composerCardWatched = false;
+    state.claudeCardId = null;
+  }
+}
+function hasPendingClaudeWork() {
+  const usingOpenCode = state.backend === 'claude' && !!state.ocManagerTarget;
+  if (usingOpenCode) return true;
+  if (state.pendingTarget?.retry) return true;
+  if (state.claudeLaunch?.phase === 'waiting') return true;
+  if (state.backend === 'claude' && !state.pendingTarget && state.claudeTargetError) return true;
+  if (state.backend === 'claude' && !state.pendingTarget && !state.composerCardWatched &&
+      !isClaudeManager() && (state.claudeTargetHint || state.claudeTarget)?.role === 'Manager') return true;
+  for (const op of state.claudeSends.values()) {
+    if (op && !op.refused && !op.released && !op.receipt?.cancelled && (!op.receipt?.completed || !op.acknowledged)) return true;
+  }
+  for (const control of state.claudeControls.values()) {
+    if (control && !control.refused && (!control.settled ||
+        (control.operation === 'interrupt' && control.receipt?.settlement?.settled !== true))) return true;
+  }
+  return false;
+}
+function scheduleClaudeReceipts() {
+  clearTimeout(state.claudeReceiptsTimer);
+  state.claudeReceiptsTimer = null;
+  if (!hasPendingClaudeWork()) return;
+  state.claudeReceiptsTimer = setTimeout(() => {
+    state.claudeReceiptsTimer = null;
+    void pollClaudeManager({fromClock: true});
+  }, 2000);
+}
+
 // @beacon[
 //   id=opc-pane@pollClaudeManager,
 //   slice_labels=opc-pane,opc-host-callers,
 //   kind=ast,
-//   comment=Observe the selected Manager and every unresolved durable Send or control receipt on the 2 s composer clock without a hidden-document pause; origin-bound Sends still settle while OpenCode is selected. Mint the recovery ticket before awaiting and retain target-specific retries exact UUIDs and release evidence without resending intents.,
+//   comment=Reconcile unresolved durable Send or control receipts, pending launches and broken-target recovery; the 2 s composer state clock is retired in favor of the desktop page's held /api/cards watch (syncComposerCardWatch / applyClaudeCard), so an idle selected Manager never polls /api/claude/state. Schedules a 2 s receipt timer only while unresolved work remains.,
 // ]
-async function pollClaudeManager() {
+async function pollClaudeManager(opts = {}) {
   const ticket = choiceTicket(state.targetRevision);
   await adoptOpenCodeLaunch();
   if (globalThis.opcOpenCodeManager) await pollOpenCodeManager();
@@ -3693,8 +3787,9 @@ async function pollClaudeManager() {
       } catch (_) { /* Retry only target validation, never an intent. */ }
     }
     if (!usingOpenCode && state.claudeLaunch?.phase === 'waiting') await adoptLaunchedManager();
-    if (!usingOpenCode && !state.pendingTarget && state.backend === 'claude' && (state.claudeTargetError || (!isClaudeManager() && (state.claudeTargetHint || state.claudeTarget)?.role === 'Manager'))) await recoverClaudeTarget(ticket);
-    const t = !usingOpenCode && state.backend === 'claude' && isClaudeManager() && !state.claudeTargetError ? {...state.claudeTarget} : null;
+    if (!usingOpenCode && !state.pendingTarget && state.backend === 'claude' &&
+        (state.claudeTargetError || (!state.composerCardWatched && !isClaudeManager() && (state.claudeTargetHint || state.claudeTarget)?.role === 'Manager'))) await recoverClaudeTarget(ticket);
+    const t = !usingOpenCode && !opts?.fromClock && !state.composerCardWatched && state.backend === 'claude' && isClaudeManager() && !state.claudeTargetError ? {...state.claudeTarget} : null;
     if (t) {
       try {
         const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
@@ -3725,7 +3820,7 @@ async function pollClaudeManager() {
       } catch (e) { control.error = 'receipt observation failed: '+e.message+'; no repeat control'; }
     }
     }
-  } finally { state.claudeObserving = false; renderTarget(); }
+  } finally { state.claudeObserving = false; renderTarget(); scheduleClaudeReceipts(); }
 }
 
 // @beacon[
@@ -4499,7 +4594,7 @@ function wire() {
   $('backend-select').onchange = (e) => setBackend(e.target.value);
   if ($('claude-settings-recheck')) $('claude-settings-recheck').onclick = () => void recheckClaudeSettings();
   $('claude-reselect').onclick = reselectCurrentManager;
-  wireNewManager(); $('claude-sessions-frame')?.addEventListener?.('load', wireNewManager);
+  wireNewManager(); $('claude-sessions-frame')?.addEventListener?.('load', () => { wireNewManager(); syncComposerCardWatch(); });
   $('claude-model-apply').onclick = () => controlClaude('set_model',$('claude-model').value);
   $('claude-effort-apply').onclick = () => controlClaude('apply_effort',$('claude-effort').value);
   if ($('claude-interrupt-now')) $('claude-interrupt-now').onclick = () => controlClaude('interrupt');
@@ -4611,8 +4706,8 @@ async function main() {
   else if (!state.claudeTargetError) status(state.backend === 'claude' ? state.nativeTargetStatus : 'ready', 'ok');
   setInterval(pollWatcher, 700);
   setInterval(loadSessions, 60000);
-  pollClaudeManager();
-  setInterval(pollClaudeManager,2000);
+  syncComposerCardWatch();
+  if (hasPendingClaudeWork()) void pollClaudeManager({fromClock: true});
   setInterval(() => { if (state.target && !state.refineAbort) refreshContext(false); }, 30000);
   if (!windowOverBox() && document.activeElement === focused) $('transcript').focus();
   // Also allow a cold OpenCode page to switch to Claude while that service is

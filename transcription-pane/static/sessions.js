@@ -120,6 +120,8 @@
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+3000,
       listVersion:null, sidebarNextPoll:0,
+      cardsActive:false, cardsVersion:null, cardsById:new Map(), cardsAbort:null, cardsTimer:null, cardsIdsKey:'', cardsLoopGen:0,
+      sessionCard:null, cardEventsDue:false, composerCardId:null, composerCardListener:null,
       hostActivity:new Map(), hostActivityFailure:null,
       scrollIntent:0, readingWidth:0, readingOwnTop:null, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
@@ -207,6 +209,41 @@
       const lag=typeof load?.loop_lag_ms_max_60s==='number' && Number.isFinite(load.loop_lag_ms_max_60s)?load.loop_lag_ms_max_60s:0;
       const text=state.archive?'':sets?`host catching up · ${sets} conversations`:lag>HOST_LAG_BUSY_MS?`host busy · lag ${(lag/1000).toFixed(1)} s`:'';
       line.textContent=text;line.title=text;line.hidden=!text;
+    }
+    // @beacon[
+    //   id=opc-pane@paintReaping,
+    //   slice_labels=opc-pane,opc-programs,
+    //   kind=ast,
+    //   comment=Paint P3 §4.8's reaping line in the shared desktop/phone Programs health strip (#sessions-reaping) from host health.lifecycle (resident, past_grace) and watch queue Meta.reaping (items_open, oldest_item_s); hides in History or when no reaping block is carried.,
+    // ]
+    function paintReaping(reaping) {
+      const line=$('sessions-reaping');if(!line)return;
+      if(state.archive || !reaping || typeof reaping!=='object') {
+        line.textContent='';line.title='';line.hidden=true;return;
+      }
+      let text=typeof reaping.line==='string' && reaping.line.trim()?reaping.line.trim():'';
+      if(!text) {
+        const res=reaping.resident, past=reaping.past_grace;
+        const resN=res && typeof res==='object' && !Array.isArray(res)
+          ? Object.values(res).reduce((a,b)=>a+(Number.isFinite(b)?b:0),0)
+          : Number.isSafeInteger(res)?res:null;
+        const pastN=past && typeof past==='object'
+          ? (Number.isSafeInteger(past.count)?past.count:null)
+          : Number.isSafeInteger(past)?past:null;
+        const items=Number.isSafeInteger(reaping.items_open)?reaping.items_open:null;
+        const oldest=typeof reaping.oldest_item_s==='number' && Number.isFinite(reaping.oldest_item_s)?reaping.oldest_item_s:null;
+        const age=oldest!==null?Math.round(oldest)+' s':items===0?'none':'unknown';
+        text=`Reaping: resident ${resN!==null?resN:'unknown'} · past grace ${pastN!==null?pastN:'unknown'} · watch items ${items!==null?items:'unknown'} · oldest ${age}`;
+      }
+      const details=[text];
+      if(reaping.resident && typeof reaping.resident==='object' && !Array.isArray(reaping.resident)) {
+        const parts=Object.entries(reaping.resident).filter(([,v])=>Number.isFinite(v) && v>0).map(([k,v])=>`${k}: ${v}`);
+        if(parts.length)details.push('resident by class · '+parts.join(', '));
+      }
+      if(reaping.past_grace && typeof reaping.past_grace==='object' && Number.isSafeInteger(reaping.past_grace.without_item)) {
+        details.push('past grace without item: '+reaping.past_grace.without_item);
+      }
+      line.textContent=text;line.title=details.join('\n');line.hidden=!text;
     }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -342,15 +379,19 @@
     // reconnects it. Proved-ended registered Managers keep the same reconnect Send path.
     // A trimmed one (a host tombstone, row.trimmed: History's trim forgot it) neither sleeps nor reconnects: its
     // conversation is in 📦 History only.
-    function sleeping(row) { return !isOpenCode(row) && row?.trimmed!==true && (row?.lifecycle==='sleeping' || row?.close_reason==='collected' || (row===state.session && state.liveState?.close_reason==='collected')); }
-    function reconnectable(row) { return !isOpenCode(row) && row?.source==='host' && row.trimmed!==true && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
+    function goneRow(row) { return !isOpenCode(row) && (row?.gone===true || row?.cardPhase==='gone' || row?.phase==='gone'); }
+    function closedResumableRow(row) { return !isOpenCode(row) && !goneRow(row) && row?.trimmed!==true && row?.closedResumable===true; }
+    function sleeping(row) { return !isOpenCode(row) && !goneRow(row) && row?.trimmed!==true && (row?.lifecycle==='sleeping' || row?.close_reason==='collected' || (row===state.session && state.liveState?.close_reason==='collected')); }
+    function reconnectable(row) { return !isOpenCode(row) && !goneRow(row) && row?.source==='host' && row.trimmed!==true && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
     function successor(row) { return isOpenCode(row) ? null : row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && isAntigravity(r)===isAntigravity(row) && (isAntigravity(row) || r.cwd===row?.cwd) && r.executionId!==row.executionId); }
     // This Manager's own page said its host answered but its Manager list did not in time (targetInfo.successorUnknown,
     // [ap:BQKQDF] 116(a)): only with no successor named, and never as "no live Manager".
     function endedText(row) { const live=successor(row),info=state.targetInfo;const replacement=live?' The live Manager is '+(live.title || live.executionId)+'.':
         info?.successorUnknown===true && info.executionId===row?.executionId?' The Claude host did not answer its Manager list in time (the list may still be building, or the host is slow), so the live Manager cannot be named yet; the list refreshes automatically.':
         ' No live Manager in this workspace is ready yet; the list refreshes automatically.';
+      if(goneRow(row))return 'This session is gone (its records were forgotten); it cannot be resumed.'+replacement;
       if(row?.trimmed===true)return 'This Manager was trimmed into 📦 History; Send cannot reconnect it.'+replacement;
+      if(closedResumableRow(row))return 'This session is closed · resumable.'+replacement+(role(row)==='manager'?' Send to it reconnects the conversation.':'');
       if(row?.capabilities?.reconnect!==true && typeof row?.reconnectBlocked==='string' && row.reconnectBlocked)
         return 'This Manager has ended and Send cannot reconnect it: '+row.reconnectBlocked+replacement;
       return sleeping(row) ? 'This Manager is sleeping (reconnects on Send).'+replacement : 'This Manager has ended.'+replacement+' Send to it reconnects the conversation.'; }
@@ -484,7 +525,9 @@
       else if(row && row.source!=='host')label='Stored history';
       else if(row) {
         const offline=!!state.observationError || ['offline','disconnected','exited','stopped','failed'].includes(live?.state);
-        if(ended(row))label=sleeping(row)?'sleeping (reconnects on Send)':endedText(row);
+        if(goneRow(row))label='gone';
+        else if(closedResumableRow(row))label=reconnectable(row)?'closed · resumable (reconnects on Send)':'closed · resumable';
+        else if(ended(row))label=sleeping(row)?'sleeping (reconnects on Send)':endedText(row);
         else label=offline?'Offline / observation unavailable':'';
         const at=observed?.lastEventAt;
         // WSL host and Windows browser wall clocks can differ by milliseconds.
@@ -533,7 +576,9 @@
     // conversation is gone (the page opens empty) and it is kept in 📦 History.
     function sessionStatus(row,inProgram=false) {
       if(isOpenCode(row))return 'opencode · '+(row.busy===true?'busy':row.busy===false?'idle':'activity unknown')+' · view only';
-      return (row.source==='host' && row.trimmed===true ? 'host · trimmed into 📦 History' :
+      return (row.source==='host' && goneRow(row) ? 'host · gone' :
+        row.source==='host' && row.trimmed===true ? 'host · trimmed into 📦 History' :
+        row.source==='host' && closedResumableRow(row) ? 'host · closed · resumable'+(reconnectable(row)?' · Send reconnects it':' · history / context only') :
         `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`)+
         (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for Manager-Session-'+row.managerSession:'')+
         (hostActivityFailure(row)?' · activity unknown ('+hostActivityFailure(row)+')':'');
@@ -5334,7 +5379,7 @@
           for(const row of data.sessions) {
             if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
           }
-          if(pages===0)paintHostLoad(data.hostLoad);
+          if(pages===0){paintHostLoad(data.hostLoad);paintReaping(data.reaping);}
           if(pages===0)listWindowDays=typeof data.listWindowDays==='number' && Number.isFinite(data.listWindowDays) && data.listWindowDays>0?data.listWindowDays:null;
           rows.push(...data.sessions);diagnostics.push(...(Array.isArray(data.diagnostics)?data.diagnostics:[]));status=data.status;
           if(first && !delta){
@@ -5376,7 +5421,7 @@
         const note=listHostText(last?.host);
         message('sessions-status',note || `${status} · ${state.inventory.length} sessions · host inventory; stored native history loads on request (${delta?'following changes':pages+' server page'+(pages===1?'':'s')})\n`+diagnostics.map(x=>x.status||x.error).join('\n'),!!note);
       } catch(e) {if(generation===state.listGeneration){
-        if(pages===0)paintHostLoad(null);
+        if(pages===0){paintHostLoad(null);paintReaping(null);}
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
         state.hostActivityFailure={at:Date.now(),error:'List read: '+String(e.message || e)};inventory();
         if(e.code===409)state.listVersion=null; // only the ordinary next poll may restart an expired walk
@@ -5482,7 +5527,7 @@
       for(const value of ['showcase',RUNNING_FILTER,'seal:unfinished','seal:finished']){const option=$('sessions-role').querySelector('option[value="'+value+'"]');if(option){option.hidden=!!history;option.disabled=!!history;}}
       state.seals.preview=null;
       paintProgramCards(true);paintSealPaused();favoritesLabel();
-      paintHostLoad(null);
+      paintHostLoad(null);paintReaping(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();
       if(history)void loadProgramCards();
@@ -5535,6 +5580,7 @@
       state.warnings.clear();roundsOwner?.reset();state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.observationError=null;
+      state.sessionCard=null;state.cardEventsDue=false;
       state.contextReadout=null;state.sourceProgress=null;state.indexLimit=null;state.blockedReason=null;
       state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
       state.renewalSince=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
@@ -5667,6 +5713,9 @@
       const switched=state.session?.sessionRef!==session.sessionRef || isOpenCode(state.session)!==isOpenCode(session);
       for(const id of selection.snapshot().attached)selection.detach(id);
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
+      const openedCardId=cardIdOf(session);
+      state.sessionCard=openedCardId?(state.cardsById.get(openedCardId) || null):null;
+      syncCards();
       if(switched)model.setFollow(true);
       leaveHeld(); // the tool pane's call belongs to the conversation it was clicked in
       $('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');ribbon();
@@ -7205,6 +7254,7 @@
       state.session = {...was, ...facts, sessionRef: patch.binding.sessionRef,
         ...(patch.hostFacts?.executionId != null && {executionId: patch.hostFacts.executionId}),
         ...(patch.hostFacts?.generation != null && {generation: patch.hostFacts.generation})};
+      syncCards();
       state.scope = {...state.scope, scopeRef: patch.binding.scopeRef}; state.leaf = null; state.target = null;
       $('history-title').textContent=sessionName(state.session)+(state.session.uuid && sessionName(state.session)!==state.session.uuid?' · '+state.session.uuid:'');
       if(state.childParent){const fresh=identityOf(state.childParent)===identityOf(was)?state.session:state.inventory.find(r=>role(r)!=='subagent' && identityOf(r)===identityOf(state.childParent));if(fresh){state.childParent=fresh;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;}}
@@ -7501,6 +7551,138 @@
       } catch(e){if(generation===state.childGeneration){state.childNextPoll=Date.now()+15000;state.childError=e.message;message('subagents-status','Subagent discovery unavailable: '+e.message+' · last page retained',true);inventory();}}
       finally {state.childBusy=false;if(childControls.more)childControls.more.disabled=!state.childNext;if(childControls.refresh)childControls.refresh.disabled=false;}
     }
+    // Held /api/cards watch (P3 §5 W2.3): one parked request per desktop page shared by the open conversation
+    // and the composer's selected Manager; zero host state polls and events only on turn-in-progress or card move.
+    const CARDS_HOLD_SECONDS=25, CARDS_TIMEOUT_MS=35000;
+    function cardIdOf(session) {
+      if(!session || archived(session))return null;
+      if(isOpenCode(session))return typeof session.id==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(session.id)?session.id:null;
+      return session.source==='host' && typeof session.executionId==='string' && session.executionId?session.executionId:null;
+    }
+    function wantedCardIds() {
+      const ids=[];
+      const add=v=>{if(typeof v==='string' && v && !ids.includes(v))ids.push(v);};
+      add(cardIdOf(state.session));
+      add(state.composerCardId);
+      return ids;
+    }
+    function isCardGatedSession() {
+      const cid=cardIdOf(state.session);
+      if(!cid || !state.cardsActive)return false;
+      if(state.session?.source==='host')return true;
+      return state.sessionCard?.id===cid;
+    }
+    function cardTurnInProgress() {
+      const cid=cardIdOf(state.session);
+      if(!cid || state.sessionCard?.id!==cid)return false;
+      const st=state.sessionCard.state, card=state.sessionCard.card;
+      return st?.turnInProgress===true || card?.turn?.state==='in_progress';
+    }
+    function applyCardsPayload(data, initialForIds) {
+      if(!data || typeof data!=='object')return;
+      if(typeof data.version==='string' && data.version)state.cardsVersion=data.version;
+      if(data.reaping && typeof data.reaping==='object')paintReaping(data.reaping);
+      const cards=data.cards && typeof data.cards==='object'?data.cards:{};
+      const states=data.states && typeof data.states==='object'?data.states:{};
+      const sessionId=cardIdOf(state.session);
+      for(const [sid,card] of Object.entries(cards)) {
+        const cardState=states[sid] || null;
+        const entry={id:sid,card,state:cardState};
+        state.cardsById.set(sid,entry);
+        if(sid===sessionId) {
+          state.sessionCard=entry;
+          if(cardState && state.session?.source==='host') {
+            if(cardState.liveState)state.liveState=cardState.liveState;
+            state.session={...state.session,
+              ...(cardState.lifecycle?{lifecycle:cardState.lifecycle}:{}),
+              ...(cardState.state?{state:cardState.state}:{}),
+              ...(cardState.capabilities?{capabilities:cardState.capabilities}:{}),
+              phase:cardState.phase ?? state.session.phase,
+              closedResumable:cardState.closedResumable===true,
+              gone:cardState.gone===true};
+            ribbon();controls();activity();
+          }
+          if(!initialForIds.has(sid) || data.reset===true) {
+            state.cardEventsDue=true;
+            state.nextPoll=0;
+          }
+        }
+        if(sid===state.composerCardId && typeof state.composerCardListener==='function') {
+          try { state.composerCardListener(card,cardState,data); } catch(_) { /* composer listener error never stops card watch */ }
+        }
+      }
+    }
+    async function cardsLoop(loopGen, ids) {
+      let backoff=1000;
+      while(state.cardsActive && state.cardsLoopGen===loopGen) {
+        if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]')) {
+          await new Promise(resolve=>{state.cardsTimer=setTimeout(resolve,1000);});
+          continue;
+        }
+        const unseen=ids.filter(v=>!state.cardsById.has(v));
+        const useSince=typeof state.cardsVersion==='string' && state.cardsVersion && unseen.length===0;
+        const initialForIds=new Set(useSince?[]:unseen);
+        const params=new URLSearchParams({ids:ids.join(',')});
+        if(useSince){params.set('since',state.cardsVersion);params.set('hold',String(CARDS_HOLD_SECONDS));}
+        const ctrl=new AbortController();
+        state.cardsAbort=ctrl;
+        const timer=setTimeout(()=>ctrl.abort(),CARDS_TIMEOUT_MS);
+        try {
+          const response=await fetch('/api/cards?'+params,{signal:ctrl.signal,cache:'no-store',headers:{'X-Pane-Tab':PANE_TAB_ID}});
+          const raw=await response.text();
+          if(state.cardsLoopGen!==loopGen || !state.cardsActive)return;
+          if(response.ok) {
+            backoff=1000;
+            applyCardsPayload(JSON.parse(raw),initialForIds);
+            continue;
+          }
+          // 503 shutting-down / discovering or transient error: retry keeping the same since token.
+          await new Promise(resolve=>{state.cardsTimer=setTimeout(resolve,backoff);});
+          backoff=Math.min(backoff*2,5000);
+        } catch(e) {
+          if(state.cardsLoopGen!==loopGen || !state.cardsActive)return;
+          if(e?.name==='AbortError' && ctrl.signal.aborted && state.cardsAbort!==ctrl)return;
+          await new Promise(resolve=>{state.cardsTimer=setTimeout(resolve,backoff);});
+          backoff=Math.min(backoff*2,5000);
+        } finally {
+          clearTimeout(timer);
+          if(state.cardsAbort===ctrl)state.cardsAbort=null;
+        }
+      }
+    }
+    function syncCards(force=false) {
+      if(sidebarOnly)return;
+      const ids=wantedCardIds(), key=ids.join(',');
+      if(!state.cardsActive) { state.cardsIdsKey=key; return; }
+      if(!force && key===state.cardsIdsKey && (state.cardsAbort || state.cardsTimer || !ids.length))return;
+      state.cardsIdsKey=key;
+      state.cardsLoopGen++;
+      clearTimeout(state.cardsTimer);state.cardsTimer=null;
+      const prev=state.cardsAbort;state.cardsAbort=null;prev?.abort();
+      if(ids.length)void cardsLoop(state.cardsLoopGen,ids);
+    }
+    function startCards() {
+      if(sidebarOnly)return;
+      if(state.cardsActive){syncCards();return;}
+      state.cardsActive=true;
+      syncCards(true);
+    }
+    function stopCards() {
+      state.cardsActive=false;
+      state.cardsLoopGen++;
+      clearTimeout(state.cardsTimer);state.cardsTimer=null;
+      const prev=state.cardsAbort;state.cardsAbort=null;prev?.abort();
+    }
+    function watchComposer(executionId, listener) {
+      const nextId=typeof executionId==='string' && executionId?executionId:null;
+      state.composerCardId=nextId;
+      state.composerCardListener=typeof listener==='function'?listener:null;
+      if(nextId && state.cardsById.has(nextId) && state.composerCardListener) {
+        const held=state.cardsById.get(nextId);
+        try { state.composerCardListener(held.card,held.state,{version:state.cardsVersion,reset:false}); } catch(_) {}
+      }
+      syncCards();
+    }
     // Conversation polling cadence. OpenCode first: about 1 s while its page says busy, 3 s idle or unknown
     // (never the native-subagent 600 ms); a host or native subagent conversation 600 ms, else 3 s.
     function pollDelay() {
@@ -7511,7 +7693,7 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,opc-host-callers,opc-programs,
     //   kind=ast,
-    //   comment=Schedule visible conversation and list observations independently: host conversation pages every 600 ms with linear failure backoff from 3 to 15 s list deltas every 3 s and Manager family plus local cards every 10 s; hidden documents or frames pause this clock and History reads no live sidebar data.,
+    //   comment=Schedule visible conversation and list observations independently: held /api/cards drives host conversation and composer state so events pages read on the 600 ms clock only while card.turn is in progress, otherwise once when the card's version moves and then stop. List deltas stay every 3 s and Manager family plus local cards every 10 s; hidden documents or frames pause this clock and History reads no live sidebar data.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
@@ -7550,11 +7732,20 @@
           // Only the server's tail-only scan witness may auto-continue. Ordinary
           // unloaded conversation pages remain an explicit More/Jump action.
           const generation=state.generation;
+          const gated=isCardGatedSession();
+          let allowEvents=true;
+          if(gated) {
+            const due=state.cardEventsDue===true;
+            if(!cardTurnInProgress() && !due)allowEvents=false;
+            else if(due)state.cardEventsDue=false;
+          }
           // Following: ordinary later pages are traversed to the newest turn (Jump to latest).
           // Paused, they remain an explicit Load later / Jump action.
-          if(state.follow && state.next && !state.indexingContinuation)await latest({automatic:true});
-          else if(!state.indexingContinuation && state.delta && !state.next)await page(state.delta,'delta');
-          else if(role(state.session || {})==='subagent' && !archived(state.session) && !state.delta && !state.next && !state.loading)await page(null,'initial');
+          if(allowEvents) {
+            if(state.follow && state.next && !state.indexingContinuation)await latest({automatic:true});
+            else if(!state.indexingContinuation && state.delta && !state.next)await page(state.delta,'delta');
+            else if(role(state.session || {})==='subagent' && !archived(state.session) && !state.delta && !state.next && !state.loading)await page(null,'initial');
+          }
           if(state.indexingContinuation)await model.pageLater({drain:true,indexing:true,
             active:()=>generation===state.generation && !state.loading && !state.blocked && Date.now()>=state.nextPoll &&
               !doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'),
@@ -7619,9 +7810,9 @@
     // ]
     function wire() {
       programsShown();
-      doc.addEventListener?.('visibilitychange',()=>programsShown());
-      view?.addEventListener?.('pagehide',()=>{state.programsPageHidden=true;programsShown();});
-      view?.addEventListener?.('pageshow',()=>{state.programsPageHidden=false;programsShown();});
+      doc.addEventListener?.('visibilitychange',()=>{programsShown();if(!doc.hidden && state.cardsActive)syncCards();});
+      view?.addEventListener?.('pagehide',()=>{state.programsPageHidden=true;programsShown();stopCards();});
+      view?.addEventListener?.('pageshow',()=>{state.programsPageHidden=false;programsShown();if(!sidebarOnly)startCards();});
       // The phone holds placements only for a real mouse: a touch pointer "leaves" on every lift,
       // and rebuilding the list there replaced the row iOS was about to click (taps did nothing).
       teleKey();
@@ -7845,7 +8036,7 @@
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
       openReports:(core,anchor)=>programReports(state.cards.reports ? state.cards.reports.get(core) : state.cards.byCore.get(core)?.reports?.items,anchor),programShape,
-      selectMode,bulkPlan,bulkRun};
+      selectMode,bulkPlan,bulkRun,startCards,stopCards,syncCards,watchComposer,paintReaping};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
     PAGE_BYTES:DEFAULT_LIMITS.pageBytes,WINDOW_BYTES:DEFAULT_LIMITS.maxWindowBytes,
@@ -7853,6 +8044,7 @@
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
     if(globalThis.frameElement?.id==='claude-sessions-frame' || new URLSearchParams(globalThis.location?.search || '').get('embedded')==='1')document.body.classList.add('embedded');
     const history=createClaudeHistory();document.currentScript?.conversationDependencies?.observe?.(history);void history.list();
+    if(document.body?.dataset?.view!=='programs')history.startCards();
     (document.currentScript?.conversationDependencies?.clock || globalThis).setInterval(()=>void history.poll(),600);
     // View's root widget asks this list where a socket sits and to show a session (through /m, or the desktop pane);
     // the editor's ↳ New sub-session asks it for the listed Managers' names; the editor's Running strip reads what runs (running)
@@ -7872,7 +8064,8 @@
       globalThis.opcShowTurn=turn=>history.showTurn(turn);
       globalThis.opcCurrentManager=Object.freeze({read:history.currentManager,open:history.openCurrentManager});
       globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
-        changed:()=>{history.viewChanged();history.starsChanged();history.roundsHost();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef)});
+        changed:()=>{history.viewChanged();history.starsChanged();history.roundsHost();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef),
+        watchComposer:(id,listener)=>history.watchComposer(id,listener)});
     }
   }
 })();

@@ -13,15 +13,17 @@
 ```mermaid
 flowchart TD
     subgraph APP["Manager App process and connected browser pages"]
-        BROWSER["Desktop and phone readers"]
+        BROWSER["Desktop and phone pages: one held /api/cards each;<br/>events pages only while card.turn is in progress or once on move"]
+        CARDS_ROUTE["Handler._cards_route: held /api/cards (<instance>.<rev>);<br/>foreign token at once, 503 on PaneHTTPServer shutdown"]
         LIST["ClaudeList follower thread: list mirror + watched card/1 map (600 s)"]
         LANE["ClaudeList.lookup: exact-row lookup lane on seat_turn.card"]
         FACADE["ClaudeFacade: session state from ClaudeList card map (zero state polls);<br/>stored events/replay, exact receipts and commands on IPC"]
         TELEMETRY_MEMO["PaneTelemetry: immediate memo answer and pure live marking; no source read"]
         SWEEP["HistorySweep thread"]
+        BROWSER -->|"one parked /api/cards per page"| CARDS_ROUTE --> LIST
         BROWSER --> LIST
         BROWSER --> LANE
-        BROWSER --> FACADE
+        BROWSER -->|"events only while turn in progress or once on card move"| FACADE
         FACADE -->|"card_for (zero host state polls)"| LIST
         BROWSER --> TELEMETRY_MEMO
         SWEEP --> HISTORY
@@ -126,10 +128,10 @@ browser page, archive child or keeper has its own budget and cursor.
 | App list follower and card map, `ClaudeList._run` / `follow` / `_sync_cards` (P3 W2.1) | Claude catalog `changes`; Neon `changes` / `select`; host `health`; watched `card/1` map via `seat_turn.changes(cursor, ids=…, hold_s=0)` (reusing drained Neon and quiet Claude changes; read-only engine index for OpenCode) and one `seat_turn.card(id, fresh_if_stale=False)` per newly entering idle id | At most one follower lap per second; ordinary quiet lap stays one `changes` request per host backend; health refreshes every 10 s; refill and membership add reads; publishes watched `{session: card}` with each immutable snapshot; serves no page's exact-row request | Follows while views or watched cards stay within 60 s of demand (entries expire after 600 s idle); sleeps after 60 s without demand |
 | App lookup lane, `ClaudeList.lookup` (P3 W2.6 + W2.1) | `seat_turn.card(id, fresh_if_stale=False)`: Claude `session(fields=card)`, Neon `antigravity(operation=card)`, OpenCode engine index | One stored card read per exact-row (`executionId=` / `uuid=`) or cold `card_for` request for an id missing from the snapshot, on the asking request; integer `card/1` versions for every runtime; one in flight per id, at most four across the App; never waits on the follower's lap | No read without a page's exact-row or cold card request; the follower drains its rows at each lap's start and retires them once a published snapshot holds that version or later |
 | App telemetry, `PaneTelemetry` (P3 W2.5a and W2.8) | Requests read only the memo and apply pure live marking; one niced `oc.sh telemetry --pane-batch --json` child owns inventory, signatures, probes, computation and sweep | At most one child and one run a minute, for program and session-group demand within 120 s; unchanged signatures skip computation; each completed JSON line publishes independently | A cold ask starts the first eligible batch immediately; no recent demand means no child. At 120 s send SIGTERM, then SIGKILL 10 s later; preserve finished lines and prior memos, mark unfinished keys with the failure and put them first next time |
-| Desktop conversation, `sessions.js:poll` (P3 W2.2) | Events HTTP route; Neon ordinary delta is **zero `state` calls** plus one stored `events` page (both `_agy_events` and `Handler._claude_route` → `ClaudeFacade.target_info` read `ClaudeList`'s card map) | Selected host conversation every 600 ms from read start; failure waits increase linearly from 3 to 15 s; initial newest acquisition can add an events call | Still reads stored `events` on an idle selected conversation; zero host `state` calls; pauses for hidden document or hidden frame |
-| Phone conversation, `m.js:poll` (P3 W2.2) | Same events route; ordinary Neon page costs **one** stored `events` host request (zero `state` calls) | Visible one-second clock with one in-flight Chat poll | Continues stored `events` in idle Chat; zero host `state` calls; pauses outside Chat or with hidden document |
-| Desktop composer, `app.js:pollClaudeManager` (P3 W2.2) | Selected Manager `state` (`GET /api/claude/state`) and `manager_operation` identity read come from `ClaudeList`'s card map (**zero host `state` calls**); each unresolved Send/control entry makes only its single exact Reader receipt read (`receipt` / `antigravity receipt` / `control_receipt`) | Every 2 s, with no overlap; zero host `state` calls/s plus one exact Reader receipt read per unresolved entry | Idle selected Manager with no unresolved receipts makes zero host calls |
-| Phone composer, `m.js:poll` (P3 W2.2) | Selected Manager `state` (`GET /api/claude/state`, `GET /api/claude/target` → `target_authority`) answers from `ClaudeList`'s card map (**zero host `state` calls**) | Once per Chat lap; every 3 s outside Chat; unresolved Send/control receipts keep their exact Reader reads | Idle selected Manager with no unresolved receipts makes zero host calls; normal hidden-page clock pauses |
+| Desktop conversation & held cards, `sessions.js:poll` / `cardsLoop` (P3 W2.3) | One parked `GET /api/cards?ids=…&since=V&hold=25` per page (covering the open conversation and composer Manager) in `<instance>.<rev>` space; events HTTP route gated by `card.turn.state === 'in_progress'` or a single read when the card's version moves; zero `state` calls | Held `/api/cards` refreshes every 25 s when quiet (or wakes immediately on card move); events read on the 600 ms clock only while a turn is in progress, otherwise once on card move and then stop | Idle selected Neon/Claude Manager makes **0 events reads** and **0 `/api/claude/state` reads** (~2.4 held `/api/cards` per minute); pauses when hidden |
+| Phone conversation & held cards, `m.js:poll` / `cardsLoop` (P3 W2.3) | One parked `GET /api/cards?ids=…&since=V&hold=25` per phone page (selected Manager + viewed chat); events HTTP route gated by `card.turn.state === 'in_progress'` or a single read on card move; zero `state` calls | Held `/api/cards` refreshes every 25 s when quiet (wakes immediately on card move); events read on the 1 s clock only while a turn is in progress, otherwise once on card move and then stop | Idle Chat makes **0 events reads** and **0 `/api/claude/state` reads** (~2.4 held `/api/cards` per minute); pauses when hidden |
+| Desktop composer, `app.js:syncComposerCardWatch` / `pollClaudeManager` (P3 W2.3) | Subscribes to `sessions.js`'s one held `/api/cards` stream (`opcDesktopView.watchComposer`) instead of a 2 s `/api/claude/state` clock; `pollClaudeManager` schedules a 2 s receipt timer only while unresolved Sends, controls, launches or broken-target recovery exist | Zero recurring state polls; unresolved Send/control entries make only their exact Reader receipt read (`receipt` / `antigravity receipt` / `control_receipt`) every 2 s until settled | Idle selected Manager with no unresolved receipts makes **0 HTTP requests** and **0 host calls** |
+| Phone composer, `m.js:cardsLoop` / `poll` (P3 W2.3) | Selected host Manager state rides the phone page's one held `/api/cards` stream (no 1 s or 3 s `observeState` / `observeAway` polls for Claude or Neon); OpenCode Managers keep their 10 s witness read | Shared with the phone page's single held `/api/cards` request; unresolved Send/control receipts keep their exact Reader reads | Idle selected host Manager with no unresolved receipts makes **0 `/api/claude/state` requests** and **0 host calls** |
 | Context meters, `m.js:phoneReadContexts` | One empty events page per eligible Claude Manager; separate OpenCode manager API | Every 10 s after completion per execution; parallel fan-out; zero Claude `state` calls (card map) | Native Neon Managers are excluded from this meter lane |
 | Refine/context, `ClaudeFacade._agy_context` (P3 W2.2) | Two exact-generation checks against `ClaudeList`'s card map (**zero `antigravity state` calls**) around a full stored `events` walk of pages of 200 | Each context action reads only stored `events` pages before selecting budgeted prose; no length-based page cap | User/action driven, not an independent recurring poll |
 | Tool inspector, `tool-inspector.js:readInspection` (P3 W2.2) | One held tool-record snapshot (`ClaudeFacade.snapshot` reads `ClaudeList`'s card map for live state instead of host `state`, plus stored raw frame reads) | Success waits 2 s on a 700 ms tick; exponential failure waits 3, 6, 12 and 15 s | Stops for terminal, History, disconnected or hidden views; phone tool disclosures instead refresh on open and conversation patches |
@@ -152,27 +154,29 @@ browser page, archive child or keeper has its own budget and cursor.
 | Neon native hooks, `agy_hooks.main` | `antigravity _hook` and, unless duplicate response owner, `_hook_emitted` | Native hook events; ordinarily two host calls per invocation, no polling interval | No model activity means no event traffic, except late native callbacks |
 | Neon context MCP, `agy_context_mcp.handle` | `antigravity context` | One host call per explicit bound `context_status` tool request | An idle MCP process is not a polling process |
 
-### After P3 W2.1 + W2.2 the App makes zero host `state` polls
+### After P3 W2.1 to W2.3 the App makes zero host `state` polls and zero idle events reads
 
-With one visible desktop on a selected idle Neon Manager, fast successful reads,
-warm inventory and no pending receipts or tool inspector, the source-derived
-demand after W2.1 + W2.2 (before W2.3's held `/api/cards` moves browser polling) is:
+With one visible desktop page (`sessions.js` + `app.js`) and one visible phone page
+(`m.js`) on a selected idle Neon Manager, warm inventory and no pending receipts or tool
+inspector, the source-derived and NP5-verified demand after W2.1–W2.3 is:
 
 - one shared follower Neon `changes` per second (reused by `_sync_cards`, zero extra
   Neon calls for watched cards);
-- one stored Neon `events` page per conversation delta every 0.6 s — **zero** `state`
-  calls in `_agy_events` and **zero** `state` calls in `Handler._claude_route` →
-  `ClaudeFacade.target_info` (both read `ClaudeList`'s card map);
-- **zero** host calls from the independent composer (`GET /api/claude/state`), phone
-  selected state (`GET /api/claude/target`, `GET /api/claude/state`), `manager_operation`
-  identity checks, or `_agy_context`'s two generation checks; unresolved receipts keep
-  only their single exact Reader receipt read.
+- **zero** `/api/claude/events` reads and **zero** stored Neon `events` calls while idle
+  (down from ~100/min on desktop + ~60/min on phone); when the card's version moves, each
+  page reads **exactly one** events page and stops; while `card.turn.state === 'in_progress'`,
+  each page reads on its existing clock (600 ms desktop, 1 s phone);
+- **zero** `/api/claude/state` polls and **zero** host `state` calls from the desktop
+  composer (down from 30/min) or phone selected-state poller (down from 60/min in Chat,
+  20/min away); each page keeps one parked `GET /api/cards?ids=…&since=V&hold=25` request
+  (~2.4 requests/min when completely quiet, waking immediately on card move, answering
+  immediately on a foreign instance token after App restart, and answering `503` at once on
+  `PaneHTTPServer.shutdown()`).
 
-That drops the static idle-desktop Neon demand from roughly **6.5 Neon requests/s**
-(including **3.83 live `state` observations/s**) down to roughly **2.67 stored Neon
-requests/s** and **0 `state` observations/s**. Phone Chat adds at most one stored
-`events` request per second for its own conversation (0 `state` calls) and never
-creates another server-side list follower.
+That drops idle two-page (desktop + phone) Neon host demand from roughly **8.5 Neon
+requests/s** (including **4.83 live `state` observations/s** before W2.1) and **3.67 stored
+Neon requests/s** (after W2.2) down to **1.0 shared follower `changes`/s**, **0 `state`/s**,
+and **0 `events`/s** regardless of how many browser tabs watch the idle Manager.
 
 Warm Programs list GETs every 3 s are snapshot requests, not host list IPC.
 The desktop Manager family refresh is every 10 s; phone Manager chips refresh

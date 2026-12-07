@@ -19,6 +19,7 @@ import http.client
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -841,3 +842,133 @@ def test_final_refusal_codes_are_not_retried(env, code):
     assert (caught.value.code, caught.value.status) == (409, 'refused')
     assert (caught.value.error or {}).get('code') == code
     assert len(host.reads('antigravity', operation='send')) == 1
+
+
+# --------------------------------------------------------------------------------------------- W2.3 / NP5 test
+
+
+def test_np5_desktop_and_phone_idle_neon_manager_120s_and_single_events_read_on_card_move(tmp_path, monkeypatch):
+    """P3 §3 NP5 / §5 W2.3 / §6 W2 acceptance:
+    One real desktop page (sessions.js + app.js) and one real phone page (m.js) on an idle Neon Manager for
+    120 s make zero antigravity state calls and zero events reads; a new card version causes exactly one
+    events read per page; while a turn is in progress, both read events on their existing clocks (600 ms / 1 s),
+    and stop after one final events read when the turn finishes."""
+    monkeypatch.setenv('OC_ENGINE_DIR', str(tmp_path / 'engine'))
+    agy_mgr = neon_record(50, label='NP5 Neon Manager')
+    eid = agy_mgr['execution_id']
+    clock = [NOW]
+    host = CardFixtureHost([], neon_rows=[agy_mgr], refuse_state=True)
+    host.agy_events_by_id[eid] = [
+        {'seq': 0, 'uuid': 'u-0', 'kind': 'user', 'text': 'hello', 'generation': 1, 'time': NOW - 40},
+        {'seq': 1, 'uuid': 'a-1', 'kind': 'assistant', 'text': 'hi there', 'generation': 1, 'time': NOW - 30},
+    ]
+    settings = replace(load(), library_dir=str(tmp_path / 'library'), lock_dir=str(tmp_path / 'locks'))
+    universe = UniverseEvidence(settings=settings, ledger=lambda: {})
+    facade = ClaudeFacade(ClaudeReader([]), host, command_client=host, universe_state=universe,
+                          clock=lambda: clock[0])
+    store = facade.claude_list
+    store.autostart = False
+    store.watch_card(eid)
+    store.follow()
+    assert store.snapshot is not None
+
+    httpd = server.PaneHTTPServer(('127.0.0.1', 0), server.Handler)
+    httpd.daemon_threads = True
+    httpd.claude_reader = facade
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    driver = Path(__file__).resolve().parent / 'np5_pages_driver.cjs'
+    base_url = f'http://127.0.0.1:{httpd.server_port}'
+    proc = subprocess.Popen(
+        ['node', str(driver), base_url, eid],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, bufsize=1,
+    )
+
+    def send_cmd(obj):
+        proc.stdin.write(json.dumps(obj) + '\n')
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        if not line:
+            err = proc.stderr.read()
+            raise AssertionError(f'np5 driver exited early (rc={proc.poll()}): {err}')
+        return json.loads(line)
+
+    try:
+        ready_line = proc.stdout.readline()
+        if not ready_line:
+            raise AssertionError(f'np5 driver failed to start: {proc.stderr.read()}')
+        ready = json.loads(ready_line)
+        assert ready['phase'] == 'ready', ready
+        assert ready['composerPhase'] == 'done'
+        assert ready['phonePhase'] == 'done'
+
+        # 1. 120 s idle window on both pages (+ quiet follower laps): ZERO antigravity state & ZERO events reads.
+        host.clear_calls()
+        store.follow()  # quiet lap while parked
+        idle_res = send_cmd({'cmd': 'idle', 'seconds': 120})
+        store.follow()  # another quiet lap
+        assert idle_res['phase'] == 'idle_done'
+        assert host.reads('antigravity', operation='state') == []
+        assert host.reads('antigravity', operation='events') == [], host.calls
+        assert idle_res['desktop'].get('/api/claude/events', 0) == 0, idle_res
+        assert idle_res['desktop'].get('/api/claude/state', 0) == 0, idle_res
+        assert idle_res['desktop_composer'].get('/api/claude/state', 0) == 0, idle_res
+        assert idle_res['phone'].get('/api/claude/events', 0) == 0, idle_res
+        assert idle_res['phone'].get('/api/claude/state', 0) == 0, idle_res
+        assert idle_res['desktopMaxCardsInFlight'] <= 1
+        assert idle_res['phoneMaxCardsInFlight'] <= 1
+
+        # 2. Card version moves while idle -> EXACTLY ONE events read per page, then stops.
+        host.clear_calls()
+        host.agy_events_by_id[eid].append(
+            {'seq': 2, 'uuid': 'a-2', 'kind': 'assistant', 'text': 'quiet update', 'generation': 1, 'time': NOW + 130}
+        )
+        host.put_neon({**agy_mgr, 'last_activity_at': NOW + 130})
+        store.follow()
+        move_res = send_cmd({'cmd': 'after_move', 'seconds': 30})
+        assert move_res['phase'] == 'after_move_done'
+        assert host.reads('antigravity', operation='state') == []
+        assert move_res['desktop'].get('/api/claude/events', 0) == 1, move_res
+        assert move_res['phone'].get('/api/claude/events', 0) == 1, move_res
+        assert move_res['desktop'].get('/api/claude/state', 0) == 0, move_res
+        assert move_res['desktop_composer'].get('/api/claude/state', 0) == 0, move_res
+        assert move_res['phone'].get('/api/claude/state', 0) == 0, move_res
+        assert len(host.reads('antigravity', operation='events')) == 2, host.calls
+
+        # 3. Turn in progress -> events read on existing clocks (600 ms desktop, 1 s phone).
+        host.clear_calls()
+        host.put_neon({**agy_mgr, 'own_turn': 'running', 'active_response': True, 'last_activity_at': NOW + 170})
+        store.follow()
+        busy_res = send_cmd({'cmd': 'busy', 'seconds': 3})
+        assert busy_res['phase'] == 'busy_done'
+        assert busy_res['desktop'].get('/api/claude/events', 0) >= 3, busy_res
+        assert busy_res['phone'].get('/api/claude/events', 0) >= 2, busy_res
+        assert host.reads('antigravity', operation='state') == []
+
+        # 4. Turn finishes -> one final events read per page, then stops.
+        host.clear_calls()
+        host.agy_events_by_id[eid].append(
+            {'seq': 3, 'uuid': 'a-3', 'kind': 'assistant', 'text': 'turn done', 'generation': 1, 'time': NOW + 175}
+        )
+        host.put_neon({**agy_mgr, 'own_turn': 'idle', 'active_response': False, 'last_activity_at': NOW + 175})
+        store.follow()
+        done_res = send_cmd({'cmd': 'after_move', 'seconds': 15})
+        assert done_res['phase'] == 'after_move_done'
+        assert done_res['desktop'].get('/api/claude/events', 0) == 1, done_res
+        assert done_res['phone'].get('/api/claude/events', 0) == 1, done_res
+        assert host.reads('antigravity', operation='state') == []
+
+        send_cmd({'cmd': 'quit'})
+    finally:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        proc.wait(timeout=5)
+        store.close()
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+

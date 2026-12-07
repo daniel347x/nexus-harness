@@ -615,6 +615,15 @@ one-second wake-up lag exceeds one second. It disappears on the next clear inven
 or in 📦 History. Unreadable sets do not keep the catch-up count on forever; their
 per-conversation damaged-rows line stays. Every list answer's optional `hostLoad` forwards only
 `rows_behind_sets` and `loop_lag_ms_max_60s` from the follower's ten-second health observation.
+Directly beside it in desktop and phone Programs, `#sessions-reaping` paints the reaping line
+(`Reaping: resident N · past grace N · watch items N · oldest …`) combining cached host
+`health.lifecycle` with read-only watch-queue counts (`Meta.reaping`), hiding in 📦 History.
+Closed resumable host sessions read `closed · resumable`, apart from forgotten (`gone`) sessions.
+Each desktop and phone page holds one `GET /api/cards?ids=…&since=V&hold=25` request against
+`ClaudeList`'s card map instead of polling `/api/claude/state` on a 2 s / 1 s clock; conversation
+events read on their 600 ms / 1 s clocks only while `card.turn` is in progress, otherwise once
+when the card's version moves and then stop. Parked card requests answer `503` immediately on
+server shutdown and answer at once with every requested card on a foreign instance token.
 `host.rowsAsOf` dates the last complete follow. A reader behind by more than ten seconds says
 `stalled`, an App observation, not a claim that the host is down.
 An older host/server without load simply shows no caption. Host and pane activate independently:
@@ -2351,7 +2360,7 @@ current behavior only.
 * A completed native result for an earlier Send settles it for the next Send even when its echo
   never matched byte for byte (it is still never resent).
 * **Open incidents, each with Resolve.** The Manager panel lists the targeted Manager's open incidents
-  (escalations addressed to Dan: category, time, what happened, from `GET /api/claude/state`'s
+  (escalations addressed to Dan: category, time, what happened, from held `/api/cards` or `GET /api/claude/state`'s
   `openIncidents`) always in view, each with **Resolve…**: Dan's typed disposition goes through
   `POST /api/claude/resolve-incident` (`targetRef`, `executionId`, `generation`, `incidentId`, `disposition`)
   to the host's own `resolve_incident` verb, which records it on the incident and closes it. Never a Send or

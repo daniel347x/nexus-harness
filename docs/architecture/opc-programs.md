@@ -17,8 +17,9 @@ stores. Cadences are source constants, not measured rates.
 ```mermaid
 flowchart LR
     subgraph Browser["sessions.js (desktop and phone frame)"]
-        Poll["poll(): 600 ms tick, each read on its own clock,<br/>paused while the page or frame is hidden"]
-        List["list(): Claude + Neon rows<br/>every 3 s, one in flight, since-delta"]
+        Poll["poll(): 600 ms tick, each read on its own clock,<br/>paused while the page or frame is hidden;<br/>events pages only while card.turn is in progress or once on card move"]
+        Hold["held /api/cards?ids=…&since=V&hold=25:<br/>one parked request per page (desktop conversation + composer)"]
+        List["list(): Claude + Neon rows + reaping line<br/>every 3 s, one in flight, since-delta"]
         OC["ocList(): OpenCode rows, 15 s"]
         Cards["loadProgramCards: 10 s, held revision;<br/>full reads walk 100-core pages before adoption"]
         Progress["loadProgramProgress: 10 s, selected cores only"]
@@ -28,7 +29,8 @@ flowchart LR
         Hist["useSource(true): 📦 History pages, on switch"]
     end
     subgraph Server["App server (one process, every tab)"]
-        CR["Handler._claude_route<br/>→ ClaudeFacade.sessions → ClaudeList.answer<br/>(snapshot + 10-min change log only)"]
+        CR["Handler._claude_route<br/>→ ClaudeFacade.sessions → ClaudeList.answer<br/>(snapshot + 10-min change log + reaping + card flags)"]
+        CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (8 s cache)<br/>/ .activity (1 s cache)"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
         Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins, seal ledger,<br/>evidence and Program Core pauses;<br/>rebuild changed cores, publish cards and seals together"]
@@ -37,6 +39,7 @@ flowchart LR
         HR["Handler._history_route → HistoryArchive<br/>(local SQLite, no host)"]
     end
     Poll --> List --> CR
+    Hold --> CARDS
     Poll --> OC --> OR
     Poll --> Cards --> PC
     Poll --> Progress --> PC
@@ -52,7 +55,16 @@ as a delta when its `since` token names the same instance inside the 10-minute l
 else as a paged full list (200 rows or 4 MiB per page, cursors held 120 s). The same
 immutable snapshot publishes the follower's watched `card/1` map (`{session: card}` for
 every session selected, opened or carrying an unresolved receipt within the last 600 s),
-so server session-state answers make zero host `state` polls (P3 W2.1 + W2.2). An exact-row
+so server session-state answers make zero host `state` polls (P3 W2.1 + W2.2). Each
+desktop and phone page holds one parked `GET /api/cards?ids=…&since=V&hold=25` request in
+that same `<instance>.<rev>` revision space across Claude, Neon and OpenCode; a foreign
+instance token (after an App restart) answers at once with every requested card, and
+`PaneHTTPServer.shutdown()` closes `ClaudeList.condition` so every parked request answers
+`503` immediately (P3 W2.3). First-page list replies and initial `/api/cards` answers also
+carry P3 §4.8's `reaping` summary (combining cached `health.lifecycle` with read-only
+`Meta.reaping` from the watch queue), painted in `#sessions-reaping` beside
+`#sessions-host-load`, while `card/1` flags paint closed resumable sessions as
+`closed · resumable`, apart from `gone` (P3 W2.5r). An exact-row
 GET (`executionId=` or `uuid=`) watches its card and answers the newer of the snapshot's row
 and the versioned lookup table's; a row the snapshot lacks is the lookup lane's (below).
 
