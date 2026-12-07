@@ -89,6 +89,18 @@ def test_boom_helper_override_refuses_neon(monkeypatch):
         research.helper_agent_choice()
 
 
+def test_an_explicit_non_neon_choice_is_not_refused_because_of_an_unused_neon_environment(monkeypatch):
+    import oc_view_research as research
+    import oc_view_answer as answering
+    for role in ("gatherer", "answerer", "finder"):
+        monkeypatch.setenv(research.BOOM_ROLES[role][2], "quick-neon-xhigh")
+        choices = research.seat_choices(role, "quick-sol61-xhigh", reading=({}, {}))
+        assert choices[0] == "quick-sol61-xhigh"
+    assert answering.answer_agent_choice("quick-sol61-xhigh") == "quick-sol61-xhigh"
+    monkeypatch.setenv("OC_VIEW_HELPER_AGENT", "quick-neon-xhigh")
+    assert research.helper_agent_choice("quick-sol61-xhigh") == "quick-sol61-xhigh"
+
+
 def test_background_parent_cannot_hide_its_policy_with_a_child_row(monkeypatch):
     monkeypatch.setattr(oc_seat, "quick_parent", lambda handle: ("ses_background_parent", None))
     monkeypatch.setitem(oc_seat._BACKGROUND_PARENTS, "ses_background_parent", "Desk")

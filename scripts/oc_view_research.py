@@ -138,11 +138,6 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
     """Up to two non-Neon seats from the ladder; explicit and environment Neon overrides refuse."""
     from background_seat_policy import check_launch, is_neon
     name, _, env, default = BOOM_ROLES[role]
-    for requested in (value, os.environ.get(env)):
-        try:
-            check_launch(agent=str(requested or "").strip() or None, launcher=f"oc_view.{role}")
-        except ValueError as error:
-            raise ResearchError(str(error)) from None
     if reading is None:
         bands, at, why = ({}, None, None) if posture.disabled() else posture.read_bands()
         ladders, source = ({}, "posture check off") if posture.disabled() else posture.read_ladders()
@@ -160,6 +155,10 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
     for agent in (value, os.environ.get(env)):
         agent = str(agent or "").strip()
         if agent and _registered_quick(agent):
+            try:
+                check_launch(agent=agent, launcher=f"oc_view.{role}")
+            except ValueError as error:
+                raise ResearchError(str(error)) from None
             chosen.append(agent)
             if bands.get(posture.family_of(posture.model_of_agent(agent, agents), families)) == "wall":
                 print(f"⚠️ Explicit boom {role} {agent} reads wall; starting as asked.", file=sys.stderr)
@@ -216,16 +215,15 @@ def helper_agent_choice(value=None, *, no_chinese=False) -> str:
     CAST's default quick-ds41go-flash; an unknown name warns and uses the next default. Under the no-Chinese rule it
     is always COMPANY_HELPER_AGENT (quick-haiku55-high), whatever was asked."""
     from background_seat_policy import check_launch
-    for requested in (value, os.environ.get(HELPER_AGENT_ENV)):
-        try:
-            check_launch(agent=str(requested or "").strip() or None, launcher="oc_view.helper")
-        except ValueError as error:
-            raise ResearchError(str(error)) from None
     if no_chinese:
         return COMPANY_HELPER_AGENT
     for name, source in ((value, "helper agent"), (os.environ.get(HELPER_AGENT_ENV), "helper agent")):
         name = (name or "").strip()
         if name and _registered_quick(name):
+            try:
+                check_launch(agent=name, launcher="oc_view.helper")
+            except ValueError as error:
+                raise ResearchError(str(error)) from None
             return name
         if name:
             print(f"⚠️  {source} {name!r} is not a registered quick agent; using the next default", file=sys.stderr)
