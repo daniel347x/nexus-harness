@@ -456,6 +456,8 @@ def test_neon_delivery_fault_summarizes_the_bad_list_without_copying_proofs():
     ({'requests': {}, 'prefix_through': 4, 'live_from': None}, {'last_step': 5}, False),
     ({'requests': {}, 'prefix_through': 5, 'live_from': None}, {'last_step': 5}, True),
     ({'requests': {}, 'prefix_through': -1, 'live_from': None}, {'offset': 0, 'last_step': -1}, True),
+    ({'requests': {}, 'prefix_through': 5, 'live_from': 6, 'lost': []}, {}, True),
+    ({'requests': {}, 'prefix_through': 5, 'live_from': 6, 'lost': [1]}, {}, False),
 ])
 def test_neon_schedule_coverage(scan, source, complete):
     record = neon_record()

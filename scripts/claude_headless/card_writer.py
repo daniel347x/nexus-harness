@@ -153,7 +153,9 @@ def claude_card(record, *, live):
 
 def _neon_schedule(record, source):
     """Effective calls already retained by hooks, plus the unlatched per-generation transcript surplus (§4.5).
-    H2.2 owns the scan and the denial facts; pre-H2.2 records have unknown coverage, never invented empty coverage."""
+    H2.2 owns the scan and the denial facts; pre-H2.2 records have unknown coverage, never invented empty coverage.
+    ``lost`` names generations whose committed captures are unavailable: a connected prefix alone cannot prove that
+    every generation was scanned."""
     calls = []
     for row in record.get('native_schedules') or ():
         kind = ('cron' if row.get('CronExpression') else 'timer' if row.get('DurationSeconds') is not None
@@ -176,7 +178,8 @@ def _neon_schedule(record, source):
                       'kind': 'unknown', 'source': 'transcript'} for n in range(surplus))
     prefix, live_from = scan.get('prefix_through'), scan.get('live_from')
     last_step = source.get('last_step', -1 if not source.get('offset') else None)
-    complete = (isinstance(record.get('schedule_denied'), list) and bool(scan) and type(prefix) is int and
+    complete = (isinstance(record.get('schedule_denied'), list) and bool(scan) and not scan.get('lost') and
+                type(prefix) is int and
                 (prefix >= live_from - 1 if type(live_from) is int else
                  type(last_step) is int and prefix >= last_step))
     return {'coverage': 'complete' if complete else 'unknown', 'calls': calls, 'denied': len(denied)}
@@ -186,7 +189,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: map work and unfinished observation, the whole absence proof, effective schedule counts and summarized current-turn delivery faults without a file or clock read; card_body adds it to the stored card off the loop.,
+#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: map work and unfinished observation, the whole absence proof, effective schedule counts and scan coverage, and summarized current-turn delivery faults without a file or clock read; card_body adds it to the stored card off the loop.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5), never observe, reconcile or decide a phase.
@@ -196,6 +199,10 @@ def neon_card(record, *, source, delivery=None):
     turn, non-idleness with neither task nor wake leaves coverage unknown. The optional full stored delivery report
     contributes a current-turn delivery fault (the count, with details retained in the report); a close-gate build
     omits it and lists ``delivery`` in ``unknown``.
+    Schedule coverage also reads the scan's lost-generation list; the prefix must cover the live boundary with no
+    lost capture.
+    Episodes use the execution's active response, pending input IDs and last input ID; a pending input reads open.
+    The exact receipt-response distinction is the outstanding contract pin in [ap:IDO1IF], not a second store read.
     The constructors own the shape, list caps and defaults; this writer only maps the host's facts."""
     from .antigravity import _is_current_turn_result, terminal_error
 
