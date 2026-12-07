@@ -127,6 +127,7 @@ QUERY_WORKERS, BULK_WORKERS = 1, 1   # per query process, and the one bulk proce
 QUERIES_ENV = 'CLAUDE_HOST_READER_QUERIES'   # a scratch host's (the rig's) N, read once when the fork parent forks
 QUERIES_MAX = 64
 HELD_MAX = 1024            # callers held at once (subscribe beyond it: busy; wait beyond it: answered at once)
+FENCED_MAX = 128           # P1 R8: fenced answers held in the front (outside HELD_MAX); beyond it answers busy
 # §6's cut, on every worker: 200 ms of one statement's own SQLite work: measured here at about 34,000 VM steps per ms on the unindexed sort the
 # questions refuse to run (row_diagnostics over 300,000 rows), so the cut is 7 million steps; an indexed page of 500
 # large rows takes about 2,000.
@@ -1304,6 +1305,10 @@ class ReaderLink(ChildLink):
                 'fork_parent': 'alive' if self.fork.alive else 'gone', 'restarts': self.restarts,
                 'query_processes': sum(worker.role == 'query' for worker in self.workers),
                 'queued': status.get('queued', 0), 'held': status.get('held', 0),
+                'fenced': {'count': status.get('fenced', 0),
+                           'oldest_age_s': status.get('fenced_oldest_age_s'),
+                           'oldest_age_ms': status.get('fenced_oldest_age_ms'),
+                           'peak': status.get('fenced_peak', 0)},
                 'running': status.get('running', 0), 'sending': status.get('sending', 0),
                 'in_flight': (self.handed - self.taken if self.state == 'serving' else 0) + (
                     door['in_flight'] if door is not None else 0),
@@ -1654,7 +1659,9 @@ class _FailedLink:
     def describe(self):
         return {'mode': self.mode, 'state': 'failed', 'error': self.fork.error, 'pid': None, 'fork_parent_pid': None,
                 'fork_parent': 'failed', 'restarts': 0, 'query_processes': self.fork.queries, 'processes': [],
-                'queued': 0, 'held': 0, 'handed_off': 0}
+                'queued': 0, 'held': 0,
+                'fenced': {'count': 0, 'oldest_age_s': None, 'oldest_age_ms': None, 'peak': 0},
+                'handed_off': 0}
 
     def switch(self, to):
         if to == 'status':
@@ -1810,6 +1817,90 @@ class StatementBudget:
             raise StatementCut('a read statement ran past its 200 ms cut; ask a narrower question') from error
 
 
+def _writer_carrier(packet):
+    """Whether ``packet`` is a verb/operation whose answer carries ``CorePage`` writer age."""
+    if not isinstance(packet, dict):
+        return False
+    method = packet.get('method')
+    if method == 'antigravity':
+        params = packet.get('params')
+        return isinstance(params, dict) and params.get('operation') in ('card', 'changes', 'select', 'list')
+    return method in QUESTIONS
+
+
+# @beacon[
+#   id=opc@reader.decorate_writer,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=Shared pure CorePage writer-age helper (part 1 R8): stamps fresh tick_age_ms/stalled on card1 carriers and every changes answer (including unchanged deadline answers) with one 8-byte monotonic read and zero SQLite, lock or core waits; called in workers for unfenced answers and in the Reader front for fenced answers only after syncer.fence_covered releases them.,
+# ]
+def decorate_writer(core_page, packet, result):
+    """Decorate only ``card1`` carriers, and every ``changes`` answer (including unchanged held ``changes`` deadline
+    answers), with one 8-byte monotonic read from ``CorePage`` (zero SQLite reads, zero locks, zero waits on the core).
+
+    Shared by query workers (unfenced answers) and the Reader front (fenced answers, only after
+    ``syncer.fence_covered`` releases them; part 1 R8). The stored body is unchanged. In particular filtered Neon
+    ``list`` rows are state projections without ``card1``: they gain neither ``card1`` nor ``writer``. The nested
+    ``card1`` and its enclosing body carry the same fresh age.
+    """
+    if core_page is None or not isinstance(result, dict) or not _writer_carrier(packet):
+        return result
+    method, params = packet.get('method'), packet.get('params') or {}
+    operation = params.get('operation') if method == 'antigravity' else None
+    writer = core_page.writer('host_neon' if method == 'antigravity' else 'host_claude')
+
+    def decorate(value):
+        if isinstance(value, dict):
+            if isinstance(value.get('card1'), dict):
+                value['writer'] = {**value.get('writer', {}), **writer}
+                value['card1']['writer'] = {**value['card1'].get('writer', {}), **writer}
+            else:
+                for child in value.values():
+                    decorate(child)
+        elif isinstance(value, list):
+            for child in value:
+                decorate(child)
+
+    decorate(result)
+    if operation == 'changes' or method == 'changes':
+        result['writer'] = writer
+    return result
+
+
+def _pack_fence(fence):
+    """Serialize a ``syncer.reader_fence`` tuple ``(text, (frames, page, salt))`` for the worker->front header."""
+    if fence is None:
+        return None
+    text, where = fence
+    frames, page, salt = where
+    return [text, [frames, page, None if salt is None else salt.hex()]]
+
+
+def _unpack_fence(raw):
+    """Reconstruct a ``syncer.reader_fence`` tuple from its worker->front header form."""
+    if raw is None:
+        return None
+    text, where = raw
+    frames, page, salt = where
+    return text, (frames, page, None if salt is None else bytes.fromhex(salt))
+
+
+def _reply(packet, response, fence):
+    """Build a worker outcome tuple for :meth:`_Job.run`.
+
+    Unfenced: ``('reply', reply_bytes(response))``.
+    Fenced non-writer-age carrier: ``('fenced', (reply_bytes(response), fence, False))``.
+    Fenced writer-age carrier: ``('fenced', (undecorated_json_bytes, fence, True))`` so the Reader front stamps
+    fresh ``CorePage`` writer age only after ``syncer.fence_covered`` releases the entry (part 1 R8).
+    """
+    if fence is None:
+        return 'reply', reply_bytes(response)
+    if isinstance(response, dict) and response.get('ok') and _writer_carrier(packet):
+        payload = json.dumps(response, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        return 'fenced', (payload, fence, True)
+    return 'fenced', (reply_bytes(response), fence, False)
+
+
 class _Reads:
     """One worker's reads: its connection with the per-statement cut, the store stand-in and the core's methods."""
 
@@ -1820,39 +1911,6 @@ class _Reads:
         self.host = read_host(self.store, config)
         self.config = config
         self.core_page = CorePage(config['core_page_fd']) if config.get('core_page_fd') is not None else None
-
-    def with_writer(self, packet, result):
-        """Decorate only card1 carriers, and every changes answer, after the read's durability fence.
-
-        The stored body is unchanged. In particular filtered Neon list rows are state projections without card1:
-        they gain neither card1 nor writer. The nested card1 and its enclosing body carry the same fresh age.
-        """
-        if self.core_page is None or not isinstance(result, dict):
-            return result
-        method, params = packet.get('method'), packet.get('params') or {}
-        operation = params.get('operation') if method == 'antigravity' else None
-        if method == 'antigravity' and operation not in ('card', 'changes', 'select', 'list'):
-            return result
-        if method != 'antigravity' and method not in QUESTIONS:
-            return result
-        writer = self.core_page.writer('host_neon' if method == 'antigravity' else 'host_claude')
-
-        def decorate(value):
-            if isinstance(value, dict):
-                if isinstance(value.get('card1'), dict):
-                    value['writer'] = {**value.get('writer', {}), **writer}
-                    value['card1']['writer'] = {**value['card1'].get('writer', {}), **writer}
-                else:
-                    for child in value.values():
-                        decorate(child)
-            elif isinstance(value, list):
-                for child in value:
-                    decorate(child)
-
-        decorate(result)
-        if operation == 'changes' or method == 'changes':
-            result['writer'] = writer
-        return result
 
     def snapshot(self, read):
         """Run ``read()`` in one short explicit read transaction (one snapshot), ended before anything is sent."""
@@ -1879,14 +1937,21 @@ class _Reads:
             return agy_reads.answer(self.db, operation, **params), operation
         return complete(self.host.dispatch(packet)), None
 
-    def answer(self, packet, context=None):
+    # @beacon[
+    #   id=opc@reader._Reads.answer,
+    #   slice_labels=opc-host-core,
+    #   kind=ast,
+    #   comment=Run one Reader answer inside its read-only snapshot, capture any durability fence via syncer.reader_fence, and return immediately without waiting (part 1 R8); stamps CorePage writer age via decorate_writer only when unfenced.,
+    # ]
+    def answer(self, packet, context=None, *, with_fence=False):
         """The core's reply to ``packet``, as ``Host.connection`` would build it: result or error envelope.
         ``context`` is the core's Catalog context for a Catalog verb (its clocks and cursor scope at the hand-off).
         Under group sync an answer reporting an admission (a receipt not yet written, ``session``'s last one, a
-        callback's decision; an ``antigravity`` answer by its operation, the same rule: part 1 R5) is sent only once the
-        Syncer's published boundary covers its snapshot: the fence is taken inside the snapshot and waited on after
-        it ended, holding no read transaction (line R2, clarification 143: ``syncer.reader_fence``,
-        ``syncer.wait_fence``). The core's shared tick is read only after that fence, at answer time."""
+        callback's decision; an ``antigravity`` answer by its operation, the same rule: part 1 R5) captures its fence
+        inside the snapshot (``syncer.reader_fence``) and returns it immediately without waiting (part 1 R8): the
+        Reader front holds fenced answers until ``syncer.fence_covered`` releases them. Unfenced answers gain
+        ``CorePage`` writer age here via :func:`decorate_writer`; fenced writer-age carriers leave ``writer`` unstamped
+        for the front to stamp post-fence."""
         from . import syncer
         self.host.catalog.given = context
         try:
@@ -1897,17 +1962,26 @@ class _Reads:
                 fence.append(syncer.reader_fence(self.store, packet.get('method'), result, operation))
                 return result
             result = self.snapshot(read)
-            if fence and fence[0] is not None:
-                syncer.wait_fence(self.store, fence[0])
-            return {'ok': True, 'result': self.with_writer(packet, result)}
+            captured = fence[0] if fence else None
+            if captured is None:
+                result = decorate_writer(self.core_page, packet, result)
+            response = {'ok': True, 'result': result}
+            return (response, captured) if with_fence else response
         except Exception as error:
-            return envelope(error)
+            response = envelope(error)
+            return (response, None) if with_fence else response
 
-    def look(self, packet, ready, since, context=None):
+    # @beacon[
+    #   id=opc@reader._Reads.look,
+    #   slice_labels=opc-host-core,
+    #   kind=ast,
+    #   comment=Run one held-request look inside its read-only snapshot, capture any durability fence via syncer.reader_fence, and return immediately without waiting (part 1 R8); stamps CorePage writer age via decorate_writer only when unfenced.,
+    # ]
+    def look(self, packet, ready, since, context=None, *, with_fence=False):
         """One snapshot for a held request: its ordinary answer (so its own refusals come at once, never after a
         wait) and whether it already has something past ``since`` (``catalog.hold_ready``). Raises what dispatch
-        raises. An answer reporting an admission waits for the boundary covering it after the snapshot, as in
-        :meth:`answer` (line R2, clarification 143)."""
+        raises. Under group sync captures its durability fence inside the snapshot and returns it without waiting
+        (part 1 R8); writer age is stamped via :func:`decorate_writer` here only when unfenced."""
         from . import syncer
         self.host.catalog.given = context
         method, params = packet['method'], packet.get('params', {})
@@ -1918,10 +1992,11 @@ class _Reads:
             found = bool(ready(self.db, method, json.loads(json.dumps(params)), since, store=self.store))
             fence.append(syncer.reader_fence(self.store, method, result, params.get('operation')))
             return result, found
-        answer = self.snapshot(read)
-        if fence and fence[0] is not None:
-            syncer.wait_fence(self.store, fence[0])
-        return self.with_writer(packet, answer[0]), answer[1]
+        result, found = self.snapshot(read)
+        captured = fence[0] if fence else None
+        if captured is None:
+            result = decorate_writer(self.core_page, packet, result)
+        return (result, found, captured) if with_fence else (result, found)
 
 
 class _Conn:
@@ -1988,18 +2063,19 @@ class _Job:
             return _neon(reads, packet, self.conn)
         if method in HOLD_METHODS and catalog_waits() is not None:
             return _since(reads, packet, self.conn)
-        return 'reply', reply_bytes(reads.answer(packet, self.conn.context()))
+        response, fence = reads.answer(packet, self.conn.context(), with_fence=True)
+        return _reply(packet, response, fence)
 
 
 def _neon(reads, packet, conn):
     """A stored Neon read (part 1 R4): its answer, by ``agy_reads.answer``. A ``changes`` with ``hold_ms`` is the held
     ``changes`` of §5.8: one look; rows, a refusal, or a run-out wait answer at once; otherwise a hold the front keeps
     (no worker, no read transaction) until a ``data_version`` wake finds a version above ``since``, or ``hold_ms``."""
-    response = reads.answer(packet)
+    response, fence = reads.answer(packet, with_fence=True)
     params = packet['params']
     if (params.get('operation') != 'changes' or not params.get('hold_ms') or not response['ok']
             or response['result']['rows'] or conn.expired):
-        return 'reply', reply_bytes(response)
+        return _reply(packet, response, fence)
     return 'hold', ('since', 'antigravity', params, params.get('since', 0), params['hold_ms'] / 1000)
 
 
@@ -2016,15 +2092,16 @@ def _since(reads, packet, conn):
     ordinary = {**packet, 'params': params}
     context = conn.context()
     if since is None:
-        return 'reply', reply_bytes(reads.answer(ordinary, context))
+        response, fence = reads.answer(ordinary, context, with_fence=True)
+        return _reply(ordinary, response, fence)
     try:
-        result, found = reads.look(ordinary, ready, since, context)
+        result, found, fence = reads.look(ordinary, ready, since, context, with_fence=True)
     except Exception as error:
         return 'reply', reply_bytes(envelope(error))
     if found:
-        return 'reply', reply_bytes({'ok': True, 'result': result})
+        return _reply(ordinary, {'ok': True, 'result': result}, fence)
     if not wait or conn.expired:
-        return 'reply', reply_bytes(_unchanged(method, result, since))
+        return _reply(ordinary, _unchanged(method, result, since), fence)
     return 'hold', ('since', method, params, since, wait)
 
 
@@ -2042,13 +2119,14 @@ def _subscribe(reads, packet, initial_rev=None):
     """``subscribe`` is ``replay`` that waits for an event or own-sid revision/forget change."""
     params = packet.get('params', {})
     sid = params.get('execution_id') if isinstance(params, dict) else None
-    response = reads.answer({**packet, 'method': 'replay'})
+    replay_packet = {**packet, 'method': 'replay'}
+    response, fence = reads.answer(replay_packet, with_fence=True)
     if not response['ok']:
-        return 'reply', reply_bytes(response)
+        return _reply(replay_packet, response, fence)
     result = response['result']
     rev = int(((result.get('retention') or {}).get('revision')) or 0)
     if result['events'] or result.get('gap') or (initial_rev is not None and rev != initial_rev):
-        return 'reply', reply_bytes(response)
+        return _reply(replay_packet, response, fence)
     after = int(str(result['cursor']).rpartition(':')[2])
     return 'hold', ('subscribe', _host.native_id(sid) if sid is not None else None, after, rev)
 
@@ -2102,22 +2180,38 @@ class _Wake:
             return 'woke', [key for key, _ in self.entries]  # each re-runs its own question and answers its own error
 
 
+class _Fenced:
+    """One worker reply waiting in the Reader front for the Syncer's published durability boundary (part 1 R8)."""
+    __slots__ = ('conn', 'payload', 'fence', 'needs_writer', 'since')
+
+    def __init__(self, conn, payload, fence, needs_writer, since):
+        self.conn = conn
+        self.payload = payload
+        self.fence = fence
+        self.needs_writer = bool(needs_writer)
+        self.since = since
+
+
 # @beacon[
 #   id=opc@reader._Reader,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=The Reader front loop (one thread, no SQLite queries of its own): accepts hand-offs from core and door that reader_bound admits (overflow past 256 answers ReaderUnavailable busy), dispatches to idle query workers (inventory by all and a Neon changes from 0 to the bulk worker), streams replies non-blockingly (30 s slow-caller drop), and holds subscribe/since/wait callers and the held Neon changes (hold_ms; a wake on registration) on one data_version watcher whose wakes run ahead of the queue (subscribe records baseline subscribe_rev and wakes/replies on own-sid working_store revision advance or forget tombstone as well as new events). Tracks per-kind stage histograms and the per-operation and per-caller maps (P1 §5.2), sent once a second, and exits cleanly on core EOF.,
+#   comment=The Reader front loop (one thread): maps handed core_page_fd via CorePage, accepts hand-offs from core and door that reader_bound admits (overflow past 256 answers ReaderUnavailable busy), dispatches to idle query workers (inventory by all and Neon changes from 0 to bulk), streams replies non-blockingly (30 s slow-caller drop), holds subscribe/since/wait and held Neon changes on one data_version watcher, and holds fenced replies in its own bounded fenced set (FENCED_MAX=128; busy on overflow; no timer release) re-checked via non-blocking syncer.fence_covered on each wake and every 1 ms, stamping CorePage writer age via decorate_writer on fenced card/changes answers only after release (part 1 R8). Tracks stage histograms, per-operation/per-caller maps and health.reader.fenced, and exits cleanly on core EOF.,
 # ]
 class _Reader:
-    """The Reader's front: one loop for hand-offs, the queue, the workers' channels, senders, holds and status. It
-    reads nothing itself but the watcher's ``PRAGMA data_version``: every answer comes from a worker process. It
-    times each answered request's stages (``STAGES``), from the stamps the front door sent with it, its own and its
-    query process's, when the caller hangs up after its reply."""
+    """The Reader's front: one loop for hand-offs, the queue, the workers' channels, senders, holds, fenced answers
+    and status. It reads nothing from SQLite itself but the watcher's ``PRAGMA data_version`` and (while fences are
+    held, at most every 50 ms with zero busy timeout) ``meta.sync_run``: every answer comes from a worker process. It
+    maps the core's shared ``CorePage`` read-only to stamp post-fence writer age on fenced card/changes replies
+    immediately after ``syncer.fence_covered`` releases them (part 1 R8). It times each answered request's stages
+    (``STAGES``), from the stamps the front door sent with it, its own and its query process's, when the caller hangs
+    up after its reply."""
 
     def __init__(self, sock, config):
         self.sock = sock
         self.sock.setblocking(False)
         self.config, self.root = config, Path(config.get('root') or '.')
+        self.core_page = CorePage(config['core_page_fd']) if config.get('core_page_fd') is not None else None
         self.query_jobs, self.bulk_jobs = collections.deque(), collections.deque()
         self.workers = {}       # (role, slot) -> _Worker: each query process's (and the bulk one's) channel
         self.counts = collections.Counter()
@@ -2125,6 +2219,9 @@ class _Reader:
         self.pending = 0        # requests queued or on a worker and not yet finished (this loop's own count)
         self.next_id = 0
         self.held = {}          # key -> _Conn whose request waits for a change
+        self.fenced = {}        # key -> _Fenced waiting for syncer.fence_covered (outside HELD_MAX; cap FENCED_MAX)
+        self.fence_timer = None
+        self.last_fence_run = 0.0
         self.sending = {}       # key -> _Conn with reply bytes still to write
         self.after = {}         # key -> _Conn after its reply: a later packet is refused, an idle one dropped
         self.closing = False
@@ -2159,15 +2256,37 @@ class _Reader:
             except OSError:
                 self.trace = None  # a trace is a scratch measurement: never a reason not to serve
         try:
-            self.watch_db = _connect(self.root)
-            self.watch_db.execute('PRAGMA data_version').fetchone()  # the watcher's store files open from the start
-        except Exception:
-            _report('cannot open the store read-only')
-            return
-        self.loop.add_reader(self.sock.fileno(), self._from_core)
-        self._status('ready')
-        self.loop.call_later(STATUS_EVERY, self._tick)
-        await self.done
+            try:
+                self.watch_db = _connect(self.root)
+                self.watch_db.execute('PRAGMA data_version').fetchone()  # the watcher's store files open from start
+            except Exception:
+                _report('cannot open the store read-only')
+                return
+            self.loop.add_reader(self.sock.fileno(), self._from_core)
+            self._status('ready')
+            self.loop.call_later(STATUS_EVERY, self._tick)
+            await self.done
+        finally:
+            self._close_resources()
+
+    def _close_resources(self):
+        self._disarm_fence_poll()
+        if self.core_page is not None:
+            self.core_page.close()
+            self.core_page = None
+        if self.watch_db is not None:
+            try:
+                self.watch_db.close()
+            except Exception:
+                pass
+            self.watch_db = None
+        for _, db, _ in list(self.extra.values()):
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+        self.extra.clear()
 
     # the workers ---------------------------------------------------------------------------------------------------
     def _worker_channel(self, data, fds):
@@ -2318,8 +2437,13 @@ class _Reader:
                 conn.began, conn.ended = (value if type(value) in (int, float) else None
                                           for value in (header.get('began'), header.get('ended')))
                 conn.answered = time.monotonic()
-            self._finished(job, (kind, payload if kind == 'reply' else header.get('value')))
+                outcome = (kind, (payload, _unpack_fence(header.get('fence')), bool(header.get('needs_writer'))))
+            else:
+                outcome = (kind, header.get('value'))
+            self._finished(job, outcome)
             self._dispatch()
+            if self.fenced:
+                self._check_fences()
 
     def _put(self, jobs, job):
         self.pending += 1
@@ -2355,6 +2479,8 @@ class _Reader:
             self.status_dirty = True
             if time.monotonic() - self.last_status >= .02:
                 self._status()
+        if self.fenced:
+            self._check_fences()
 
     def _door_channel(self, fds):
         """The core's broker: the door's end of a fresh channel (a new door, or this new front). Its hand-offs are
@@ -2399,6 +2525,8 @@ class _Reader:
                 sock.send(json.dumps({'op': 'taken', 'n': self.door_taken}).encode(), socket.MSG_DONTWAIT)
             except OSError:
                 pass  # the door reads it when it can; a later one carries the count
+        if self.fenced:
+            self._check_fences()
 
     def _drop_door(self):
         sock, self.door_sock = self.door_sock, None
@@ -2487,15 +2615,160 @@ class _Reader:
             return  # already told ReaderUnavailable (its worker went silent): this late answer is not sent
         self.pending -= 1
         if kind == 'reply':
-            self.counts['answered'] += 1
-            job.conn.ok = bytes(value[8:18]) == b'{"ok":true'  # its envelope, as wire.write_packet encodes it
-            self._send(job.conn, value)
+            if isinstance(value, tuple):
+                payload, fence, needs_writer = value
+            else:
+                payload, fence, needs_writer = value, None, False
+            if fence is not None:
+                self._fence(job.conn, bytes(payload), fence, needs_writer)
+            else:
+                self._deliver(job.conn, payload)
         elif kind == 'hold':
             job.conn.was_held = True  # it waits on purpose: counted in the stages' held, never timed
             self._hold(job.conn, value)
         else:
             self._close(job.conn)
         self._maybe_exit()
+
+    def _deliver(self, conn, data):
+        """Send one completed reply (unfenced, or released from the fenced set)."""
+        self.counts['answered'] += 1
+        conn.ok = bytes(data[8:18]) == b'{"ok":true'  # its envelope, as wire.write_packet encodes it
+        self._send(conn, data)
+
+    # fenced replies (part 1 R8) ------------------------------------------------------------------------------------
+    def _fence(self, conn, payload, fence, needs_writer):
+        """Hold a fenced reply in the Reader front until the Syncer's published boundary covers it (or send at once
+        if already covered). At ``FENCED_MAX``, drop and answer ``busy`` (never reporting an admission)."""
+        from . import syncer
+        if self.closing:
+            self._close(conn)
+            return
+        if self.fenced:
+            self._check_fences()
+        boundary = syncer._boundary_read(self.root)
+        shm = syncer._shm_position(self.root) if fence[1][0] is None else None
+        if shm is not None:
+            fence = (fence[0], shm)
+        if syncer.fence_covered(self.root, fence, boundary=boundary, shm=shm, check_run=False):
+            self._release_fenced(_Fenced(conn, payload, fence, needs_writer, time.monotonic()))
+            return
+        if len(self.fenced) >= FENCED_MAX:
+            self.counts['busy'] += 1
+            conn.answered = None
+            self.status_dirty = True
+            self._send(conn, reply_bytes(unavailable('busy')))
+            self._push_status()
+            return
+        now = time.monotonic()
+        conn.phase = 'fenced'
+        self.fenced[conn.key] = _Fenced(conn, payload, fence, needs_writer, now)
+        self.counts['fenced_peak'] = max(self.counts['fenced_peak'], len(self.fenced))
+        self.loop.add_reader(conn.fd, self._fenced_input, conn)
+        self.status_dirty = True
+        self._push_status()
+        self._arm_fence_poll()
+
+    def _encode_fenced(self, entry):
+        """Encode a released fenced reply, stamping fresh ``CorePage`` writer age right before send if needed."""
+        if not entry.needs_writer:
+            return entry.payload
+        response = json.loads(entry.payload.decode('utf-8'))
+        if isinstance(response, dict) and response.get('ok'):
+            response['result'] = decorate_writer(self.core_page, entry.conn.packet(), response.get('result'))
+        return reply_bytes(response)
+
+    def _release_fenced(self, entry):
+        """Encode (with post-fence writer age when needed) and send one released fenced reply."""
+        try:
+            data = self._encode_fenced(entry)
+        except Exception:
+            self._close(entry.conn)
+            return
+        self._deliver(entry.conn, data)
+
+    def _push_status(self):
+        if time.monotonic() - self.last_status >= .02:
+            self._status()
+
+    def _fenced_input(self, conn):
+        try:
+            data = conn.sock.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            data = b''
+        self._unfence(conn)
+        if not data:
+            self.counts['dropped_gone'] += 1
+            self._close(conn)  # caller hung up while fenced: drop answer and decrement fenced immediately
+        else:
+            self.counts['later_refused'] += 1
+            conn.answered = None
+            self._send(conn, reply_bytes(ONE_REQUEST), last=True)
+        self._push_status()
+
+    def _unfence(self, conn):
+        if self.fenced.pop(conn.key, None) is not None:
+            try:
+                self.loop.remove_reader(conn.fd)
+            except (ValueError, OSError):
+                pass
+            if not self.fenced:
+                self._disarm_fence_poll()
+            self.status_dirty = True
+
+    def _arm_fence_poll(self):
+        if self.fence_timer is None and self.fenced and not self.closing:
+            from . import syncer
+            self.fence_timer = self.loop.call_later(syncer.FENCE_POLL_SECONDS, self._fence_poll)
+
+    def _disarm_fence_poll(self):
+        if self.fence_timer is not None:
+            self.fence_timer.cancel()
+            self.fence_timer = None
+
+    def _fence_poll(self):
+        self.fence_timer = None
+        if not self.fenced or self.closing:
+            return
+        self._check_fences()
+        if self.fenced and not self.closing:
+            self._arm_fence_poll()
+
+    def _check_fences(self):
+        """One shared boundary read (+ one -shm read only while some fence's position is unknown, + one
+        zero-busy-timeout ``meta.sync_run`` read at most every 50 ms) serves every held fenced answer (part 1 R8)."""
+        if not self.fenced or self.closing:
+            return
+        from . import syncer
+        boundary = syncer._boundary_read(self.root)
+        need_shm = any(entry.fence[1][0] is None for entry in self.fenced.values())
+        shm = syncer._shm_position(self.root) if need_shm else None
+        released, remaining = [], []
+        for entry in list(self.fenced.values()):
+            if entry.fence[1][0] is None and shm is not None:
+                entry.fence = (entry.fence[0], shm)
+            if syncer.fence_covered(self.root, entry.fence, boundary=boundary, shm=shm, check_run=False):
+                released.append(entry)
+            else:
+                remaining.append(entry)
+        if remaining:
+            now = time.monotonic()
+            if now - self.last_fence_run >= syncer.FENCE_RUN_SECONDS:
+                self.last_fence_run = now
+                run = syncer._sync_run_nowait(self.watch_db)
+                if run is not syncer._RUN_UNKNOWN:
+                    for entry in remaining:
+                        if syncer.fence_covered(self.root, entry.fence, boundary=boundary, shm=shm,
+                                                check_run=True, run=run):
+                            released.append(entry)
+        for entry in released:
+            if self.fenced.get(entry.conn.key) is entry:
+                self._unfence(entry.conn)
+                self._release_fenced(entry)
+        if released:
+            self._push_status()
 
     # held callers --------------------------------------------------------------------------------------------------
     def _hold(self, conn, hold):
@@ -2585,6 +2858,8 @@ class _Reader:
         if self.wake_wanted and self.wake is None and not self.wake_due and now - self.last_wake >= REASK_EVERY:
             self.wake_wanted, self.wake_due, self.last_wake = False, True, now
             self._dispatch()
+        if self.fenced:
+            self._check_fences()
         self.loop.call_later(WATCH_EVERY, self._watch)
 
     def _extra_moved(self):
@@ -2753,6 +3028,7 @@ class _Reader:
         self._stop_sending(conn)
         self._end_after(conn)
         self._unhold(conn)
+        self._unfence(conn)
         conn.phase, conn.out = 'closed', None
         try:
             conn.sock.close()
@@ -2782,6 +3058,10 @@ class _Reader:
             job = worker.job
             if isinstance(job, _Job) and not job.abandoned and now - job.given >= SLOW_CALLER:
                 self._unanswered(job, 'stuck', 'the read process answering this request is not answering')
+        if self.fenced:
+            self._check_fences()
+            if self.fenced:
+                self.status_dirty = True
         self._status()
         self._stages_out()
         if self.trace is not None:
@@ -2793,8 +3073,13 @@ class _Reader:
         if op == 'status' and not self.status_dirty and time.monotonic() - self.last_status < 1.0:
             return
         queued = self._queued()
+        now = time.monotonic()
+        oldest = max((now - entry.since for entry in self.fenced.values()), default=None)
         message = {'op': op, 'pid': os.getpid(), 'taken': self.taken, 'queued': queued,
                    'running': max(0, self.pending - queued), 'held': len(self.held), 'sending': len(self.sending),
+                   'fenced': len(self.fenced),
+                   'fenced_oldest_age_s': None if oldest is None else round(oldest, 3),
+                   'fenced_oldest_age_ms': None if oldest is None else round(oldest * 1000, 1),
                    'workers': len(self.workers),  # holding: the workers the front has given a request not answered yet
                    'holding': sorted(f'{w.role}-{w.slot}' for w in self.workers.values() if w.job is not None),
                    **_usage(), **self.counts}
@@ -2802,16 +3087,17 @@ class _Reader:
             self.sock.send(json.dumps(message).encode(), socket.MSG_DONTWAIT)
         except OSError:
             return  # the core reads our numbers when it can; we never wait for it
-        self.last_status, self.status_dirty = time.monotonic(), False
+        self.last_status, self.status_dirty = now, False
 
     # the core's exit -----------------------------------------------------------------------------------------------
     def _core_gone(self):
-        """The core is gone (or turned us off): no more hand-offs, held callers dropped, requests still queued told
-        ReaderUnavailable (no worker outlives the core to run them), in-flight answers get the grace (each statement
-        is cut at 200 ms anyway), then the process ends."""
+        """The core is gone (or turned us off): no more hand-offs, held and fenced callers dropped, requests still
+        queued told ReaderUnavailable (no worker outlives the core to run them), in-flight answers get the grace (each
+        statement is cut at 200 ms anyway), then the process ends."""
         if self.closing:
             return
         self.closing = True
+        self._disarm_fence_poll()
         try:
             self.loop.remove_reader(self.sock.fileno())
         except (ValueError, OSError):
@@ -2819,6 +3105,8 @@ class _Reader:
         self._drop_door()  # no more hand-offs from the door either
         for conn in list(self.held.values()):
             self._close(conn)
+        for entry in list(self.fenced.values()):
+            self._close(entry.conn)
         for conn in list(self.after.values()):
             self._close(conn)
         self.wake_due = False
@@ -2833,6 +3121,7 @@ class _Reader:
             self._exit()  # nothing left in flight: no reason to wait out the grace
 
     def _exit(self):
+        self._close_resources()
         if self.trace is not None:
             self.trace.flush()
         if not self.done.done():
@@ -2870,7 +3159,7 @@ class _Request:
 #   id=opc@reader._worker_main,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=Runs one query or bulk worker in its own inherited interpreter with a read-only connection and per-statement VM budget; shared host read code ends its snapshot before reply encoding, any required durability fence waits without holding that snapshot, and card answers gain writer age from the shared CorePage after the fence.,
+#   comment=Runs one query or bulk worker in its own inherited interpreter with a read-only connection and per-statement VM budget; shared host read code ends its snapshot and returns immediately with any durability fence on its reply frame (never waiting), stamping CorePage writer age via decorate_writer only when unfenced (part 1 R8).,
 # ]
 def _worker_main(sock, config):
     """A Reader worker process (called as ``_worker_main(sock, config)`` in a fresh fork of the fork parent, as any
@@ -2983,13 +3272,21 @@ class _WorkerProcess:
             kind, value = 'close', None  # one request never takes its worker down
         # began and ended: this run on the machine's monotonic clock, for the request's stages (the front's STAGES)
         reply = {'op': 'done', 'id': header.get('id'), 'kind': kind, 'began': began, 'ended': time.monotonic()}
+        body = b''
         if kind in ('hold', 'woke'):
             reply['value'] = value
+        elif kind == 'reply':
+            body = value
+        elif kind == 'fenced':
+            body, fence, needs_writer = value
+            reply['kind'] = 'reply'
+            reply['fence'] = _pack_fence(fence)
+            reply['needs_writer'] = bool(needs_writer)
         try:
-            self.out = _pack(reply, value if kind == 'reply' else b'')
+            self.out = _pack(reply, body)
         except (OSError, ValueError, TypeError):
             self.out = _pack({'op': 'done', 'id': header.get('id'), 'kind': 'close'})
-        self.answered += kind == 'reply'
+        self.answered += kind in ('reply', 'fenced')
         self._flush()
 
     def _flush(self):
