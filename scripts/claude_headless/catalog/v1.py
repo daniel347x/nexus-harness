@@ -109,11 +109,12 @@ def render(context, entry, record):
     attention = json.loads(entry['attention']) if entry['attention'] else None
     if entry['resident']:
         refusal = rules.collection_refusal(record)
+        refusal_text = refusal['text'] if isinstance(refusal, dict) else refusal
         settled_at = entry['settled_at']
         return {**record, 'settled_age_seconds': (max(0, context.settled_now - settled_at)
                                                   if settled_at is not None else None),
                 'collection_threshold_seconds': context.threshold, 'collection_eligible': refusal is None,
-                'collection_refusal': refusal, 'collection_check_in_progress': bool(entry['collecting']),
+                'collection_refusal': refusal_text, 'collection_check_in_progress': bool(entry['collecting']),
                 'reconnect_policy': RECONNECT_POLICY, 'supervision_attention': attention}
     return {**record, 'reconnect_policy': RECONNECT_POLICY, 'supervision_attention': attention}
 

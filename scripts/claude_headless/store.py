@@ -800,6 +800,34 @@ class Store:
             self._rows_counters = RowSetCounters(self)
         return self._rows_counters
 
+    def meta_get(self, key, default=None):
+        """Read one JSON-encoded host lifecycle key from the existing ``meta(key, value)`` table."""
+        row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+        if row is None or row[0] is None:
+            return default
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return row[0]
+
+    def meta_set(self, key, value, *, defer_sync=False):
+        """Write one JSON-encoded host lifecycle key into the existing ``meta(key, value)`` table."""
+        raw = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+        with self.batch(defer_sync=defer_sync):
+            self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (key, raw))
+
+    def claim_envelope_unreviewed(self, names, *, defer_sync=False):
+        """Remember unreviewed envelope names once host-wide in ``meta``; return only names not yet raised."""
+        candidates = [name for name in names if isinstance(name, str) and name]
+        if not candidates:
+            return []
+        stored = self.meta_get('lifecycle.envelope_unreviewed_raised', [])
+        raised = set(stored) if isinstance(stored, list) else set()
+        fresh = sorted(set(candidates) - raised)
+        if fresh:
+            self.meta_set('lifecycle.envelope_unreviewed_raised', sorted(raised | set(fresh)), defer_sync=defer_sync)
+        return fresh
+
     # @beacon[
     #   id=opc@Store.migrate,
     #   slice_labels=opc-basic,
