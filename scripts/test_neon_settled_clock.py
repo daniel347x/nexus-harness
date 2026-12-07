@@ -15,6 +15,25 @@ from claude_headless.store import Store
 from test_agy_context import model_row, record_at, source_at
 
 
+def mask_clock_times(record):
+    """Mask only actual sampling times for independent twins; retain nullability, boot and all frontier facts."""
+    def stamp(value):
+        if isinstance(value, dict):
+            assert type(value.get('mono')) in (int, float)
+            assert type(value.get('at')) in (int, float)
+            value['mono'] = value['at'] = 0
+    stamp(record.get('settled_since'))
+    stamp(record.get('boundary_at'))
+    stamp((record.get('settled_observation') or {}).get('boundary'))
+    restored = record.get('settled_restore') or {}
+    stamp(restored.get('span'))
+    stamp((restored.get('snapshot') or {}).get('boundary'))
+    card = record.get('card1') or {}
+    stamp(card.get('settled_since'))
+    stamp((card.get('turn') or {}).get('boundary_at'))
+    return record
+
+
 @pytest.fixture
 def seat(tmp_path, monkeypatch):
     now = [100.0]
@@ -177,9 +196,29 @@ def test_reconstruct_preserves_only_an_unchanged_same_boot_span(seat, monkeypatc
     now[0] = 300
     runtime.reconstruct(record)
     adopted = runtime.sessions[session.sid]
+    adopted.save()  # The activation prefix scan may save while R2 still marks the source unfinished.
+    assert adopted.record['settled_since'] is None
     # Reconstruction marks observation unfinished. Its first complete observation must not invent elapsed grace.
     source = adopted.transcript.source()
     source['reconciled'] = True
     adopted.store.agy_put('source', adopted.sid, source, 1)
     adopted.save()
     assert adopted.record['settled_since']['mono'] == (100 if change == 'none' else 300)
+
+
+@pytest.mark.parametrize('stream', ['stdout', 'stderr'])
+def test_unframed_output_reaches_the_byte_boundary(seat, stream):
+    _runtime, session, now, _reference = seat
+    now[0] = 200
+
+    class Reader:
+        def __init__(self):
+            self.chunks = iter([b'partial native output', b''])
+
+        async def read(self, size):
+            return next(self.chunks)
+
+    session.process = SimpleNamespace(**{stream: Reader()})
+    asyncio.run(getattr(session, stream)())
+    assert session.record['boundary_at']['mono'] == 200
+    assert session.record['settled_since']['mono'] == 200
