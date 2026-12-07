@@ -219,7 +219,7 @@ def collection_refusal(record, generation=None):
 #   id=opc@rules.card_of,
 #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=One host record as the card body (contract rev 1 §2): the shape the oc_* listings use (oc_claude.session_row re-exports it) plus identity, generation, recency, exit and turn state, pending recovery, account, last input and measured windows; archived is the tombstone's {at, key, by} or False (callers test it by truth). Pure.,
+#   comment=One host record as the legacy card body (contract rev 1 §2): listing fields plus identity, generation, recency, exit and turn state, pending recovery, account, last input and measured windows; archived is the tombstone or False. Catalog cards.derive adds card1 from card_writer.claude_card; this legacy projection stays pure and additive readers ignore that key.,
 # ]
 def card_of(record):
     """One host record as the card body: the oc_* listings' shape plus §2's keys. ``archived`` is the tombstone's

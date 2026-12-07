@@ -72,6 +72,8 @@ import time
 import traceback
 from urllib.parse import quote
 
+from session_card import WRITER_STALL_MS
+
 from . import agy_reads
 from . import catalog
 from . import host as _host  # host.py imports this module; Host is read at run time, never at import
@@ -285,6 +287,52 @@ class DoorPage:
         self.map.close()
 
 
+# @beacon[
+#   id=opc@reader.CorePage,
+#   slice_labels=opc-host-core,
+#   kind=ast,
+#   comment=The core's one memory-only tick page, written at serve and each measure_loop_lag wake and handed by descriptor to every Reader child; readers compute writer age locally without a store write or a wait on the core.,
+# ]
+class CorePage:
+    """P2 §3.6's three 64-bit fields in one memfd: tick_mono_ns, tick_wall_ms and ticks.
+
+    The core creates it at serve. A child maps a handed descriptor read-only; either object owns its own descriptor.
+    The monotonic stamp is one aligned 64-bit field. Wall time and count are observations, never a clock for age.
+    """
+    fields = ('tick_mono_ns', 'tick_wall_ms', 'ticks')
+
+    def __init__(self, fd=None):
+        self.fd = os.memfd_create('claude-core-page', os.MFD_CLOEXEC) if fd is None else os.dup(fd)
+        try:
+            if fd is None:
+                os.ftruncate(self.fd, PAGE_BYTES)
+            self.map = mmap.mmap(self.fd, PAGE_BYTES, access=mmap.ACCESS_WRITE if fd is None else mmap.ACCESS_READ)
+        except BaseException:
+            os.close(self.fd)
+            raise
+
+    def write(self, *, tick_mono_ns=None, tick_wall_ms=None):
+        mono = time.monotonic_ns() if tick_mono_ns is None else tick_mono_ns
+        wall = time.time_ns() // 1_000_000 if tick_wall_ms is None else tick_wall_ms
+        ticks = struct.unpack_from('<Q', self.map, 16)[0] + 1
+        struct.pack_into('<Q', self.map, 0, mono)
+        struct.pack_into('<Q', self.map, 8, wall)
+        struct.pack_into('<Q', self.map, 16, ticks)
+
+    def read(self):
+        return dict(zip(self.fields, struct.unpack_from('<3Q', self.map, 0)))
+
+    def writer(self, kind, *, now_ns=None):
+        tick = struct.unpack_from('<Q', self.map, 0)[0]
+        now = time.monotonic_ns() if now_ns is None else now_ns
+        age = max(0, now - tick) / 1_000_000
+        return {'tick_age_ms': age, 'stalled': age > WRITER_STALL_MS[kind]}
+
+    def close(self):
+        self.map.close()
+        os.close(self.fd)
+
+
 def _usage():
     """This process's own CPU seconds (every thread) and resident memory, for its status to the core."""
     try:
@@ -475,10 +523,15 @@ class _ForkParent:
         if not self.alive:
             return None
         self.token += 1
+        fds = [fd]
+        page = getattr(link.host, 'core_page', None)
+        if page is not None and isinstance(link, (ReaderLink, _WorkerLink, DoorLink)):
+            config = {**config, 'core_page': True}
+            fds.append(page.fd)
         request = json.dumps({'op': 'spawn', 'token': self.token, 'entry': entry, 'comm': comm, 'config': config,
                               'holds_listener': bool(getattr(link, 'holds_listener', False))}).encode()
         try:
-            socket.send_fds(self.control, [request], [fd], socket.MSG_DONTWAIT)
+            socket.send_fds(self.control, [request], fds, socket.MSG_DONTWAIT)
         except OSError:
             return None
         self.waiting[self.token] = link
@@ -760,7 +813,9 @@ def _fork_one(control, children):
         request = json.loads(data)
     except ValueError:
         request = {}
-    if not isinstance(request, dict) or request.get('op') != 'spawn' or len(fds) != 1:
+    config = request.get('config') or {} if isinstance(request, dict) else {}
+    expected = 2 if config.get('core_page') else 1
+    if not isinstance(request, dict) or request.get('op') != 'spawn' or len(fds) != expected:
         for fd in fds:
             os.close(fd)
         _tell(control, {'op': 'refused', 'error': 'not a spawn request'})
@@ -768,20 +823,24 @@ def _fork_one(control, children):
     try:
         pid = os.fork()
     except OSError as error:
-        os.close(fds[0])
+        for fd in fds:
+            os.close(fd)
         _tell(control, {'op': 'spawn_failed', 'token': request.get('token'), 'error': type(error).__name__})
         return True
     if pid == 0:
         try:
             control.close()
-            _keep_only({0, 1, 2, fds[0]})  # everything else closed: its siblings' pidfds and sockets too
+            _keep_only({0, 1, 2, *fds})  # everything else closed: its siblings' pidfds and sockets too
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-            _child_main(request.get('entry') or 'reader', request.get('comm'), fds[0], request.get('config') or {})
+            if len(fds) == 2:
+                config['core_page_fd'] = fds[1]
+            _child_main(request.get('entry') or 'reader', request.get('comm'), fds[0], config)
         except BaseException:
             _report(f"child {request.get('entry')!r} failed")
         finally:
             os._exit(0)
-    os.close(fds[0])
+    for fd in fds:
+        os.close(fd)
     if not children.own(pid, request.get('comm') or 'claude-child', bool(request.get('holds_listener'))):
         _tell(control, {'op': 'spawn_failed', 'token': request.get('token'), 'error': 'not owned'})
         return True
@@ -1759,6 +1818,40 @@ class _Reads:
         self.store = read_store(root, self.db)
         self.host = read_host(self.store, config)
         self.config = config
+        self.core_page = CorePage(config['core_page_fd']) if config.get('core_page_fd') is not None else None
+
+    def with_writer(self, packet, result):
+        """Decorate only card1 carriers, and every changes answer, after the read's durability fence.
+
+        The stored body is unchanged. In particular filtered Neon list rows are state projections without card1:
+        they gain neither card1 nor writer. The nested card1 and its enclosing body carry the same fresh age.
+        """
+        if self.core_page is None or not isinstance(result, dict):
+            return result
+        method, params = packet.get('method'), packet.get('params') or {}
+        operation = params.get('operation') if method == 'antigravity' else None
+        if method == 'antigravity' and operation not in ('card', 'changes', 'select', 'list'):
+            return result
+        if method != 'antigravity' and method not in QUESTIONS:
+            return result
+        writer = self.core_page.writer('host_neon' if method == 'antigravity' else 'host_claude')
+
+        def decorate(value):
+            if isinstance(value, dict):
+                if isinstance(value.get('card1'), dict):
+                    value['writer'] = {**value.get('writer', {}), **writer}
+                    value['card1']['writer'] = {**value['card1'].get('writer', {}), **writer}
+                else:
+                    for child in value.values():
+                        decorate(child)
+            elif isinstance(value, list):
+                for child in value:
+                    decorate(child)
+
+        decorate(result)
+        if operation == 'changes' or method == 'changes':
+            result['writer'] = writer
+        return result
 
     def snapshot(self, read):
         """Run ``read()`` in one short explicit read transaction (one snapshot), ended before anything is sent."""
@@ -1792,7 +1885,7 @@ class _Reads:
         callback's decision; an ``antigravity`` answer by its operation, the same rule: part 1 R5) is sent only once the
         Syncer's published boundary covers its snapshot: the fence is taken inside the snapshot and waited on after
         it ended, holding no read transaction (line R2, clarification 143: ``syncer.reader_fence``,
-        ``syncer.wait_fence``)."""
+        ``syncer.wait_fence``). The core's shared tick is read only after that fence, at answer time."""
         from . import syncer
         self.host.catalog.given = context
         try:
@@ -1805,7 +1898,7 @@ class _Reads:
             result = self.snapshot(read)
             if fence and fence[0] is not None:
                 syncer.wait_fence(self.store, fence[0])
-            return {'ok': True, 'result': result}
+            return {'ok': True, 'result': self.with_writer(packet, result)}
         except Exception as error:
             return envelope(error)
 
@@ -1827,7 +1920,7 @@ class _Reads:
         answer = self.snapshot(read)
         if fence and fence[0] is not None:
             syncer.wait_fence(self.store, fence[0])
-        return answer
+        return self.with_writer(packet, answer[0]), answer[1]
 
 
 class _Conn:
@@ -1939,7 +2032,9 @@ def _unchanged(method, result, since):
     the same look) is complete through, the caller's next ``since``; for ``rows_changed``, the rows' stamp it waited
     past."""
     version = since if method == 'rows_changed' else result.get('version') if isinstance(result, dict) else None
-    return {'ok': True, 'result': {'changed': False, 'version': version}}
+    return {'ok': True, 'result': {'changed': False, 'version': version,
+                                  **({'writer': result['writer']} if method == 'changes' and
+                                     isinstance(result, dict) and 'writer' in result else {})}}
 
 
 def _subscribe(reads, packet, initial_rev=None):
@@ -2774,7 +2869,7 @@ class _Request:
 #   id=opc@reader._worker_main,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=Runs one query or bulk worker in its own inherited interpreter with a read-only connection and per-statement VM budget; shared host read code ends its snapshot before reply encoding, and any required durability fence waits without holding that snapshot.,
+#   comment=Runs one query or bulk worker in its own inherited interpreter with a read-only connection and per-statement VM budget; shared host read code ends its snapshot before reply encoding, any required durability fence waits without holding that snapshot, and card answers gain writer age from the shared CorePage after the fence.,
 # ]
 def _worker_main(sock, config):
     """A Reader worker process (called as ``_worker_main(sock, config)`` in a fresh fork of the fork parent, as any
