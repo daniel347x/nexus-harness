@@ -27,7 +27,8 @@ def stored_claude(sid, *, socket=None, parent=None):
                      identity={"program": P, "socket": socket, "parent": parent}, labels=labels,
                      process={"state": "alive"}, turn={"state": "idle"},
                      episode={"state": "closed", "outcome": "succeeded"},
-                     work={"coverage": "complete", "wake": "none"}, updated_at=T0)
+                     work={"coverage": "complete", "wake": "none"}, updated_at=T0,
+                     store={"kind": "host_claude", "identity": "store-1"})
     # Include the stored-row compatibility form for the held branch before H2.1-wire is merged. This fixture is not
     # the separate production flat-row proof that activation owes.
     raw = card(sid, socket=socket, parent=parent, labels=labels, card1=stored)
@@ -49,7 +50,7 @@ def cold_owner(monkeypatch, tmp_path):
     board = switchboard.Switchboard(meta.store, meta=meta)
     board.on(program=P, by="test", why="An isolated opted-in program.", now=T0)
     watches.open_row(meta.store, target="ses_fixture_worker", program=P, owner=f"conductor:{P}",
-                     opened_by=OLD, mode="deliver", rule="doorbell", now=T0)
+                     by=OLD, mode="deliver", rule="doorbell", now=T0)
     assert index.program(meta.store, P) is None
     reads, readers, metas, entries = [], [], [], []
 

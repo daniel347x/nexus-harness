@@ -56,7 +56,8 @@ def neon_input(request):
                                       process={"state": "alive"}, turn={"state": "idle"},
                                       episode={"state": "closed", "outcome": "succeeded"},
                                       work={"coverage": "unknown", "wake": "none"},
-                                      items=items, holds=holds, updated_at=at)
+                                      items=items, holds=holds, updated_at=at,
+                                      store={"kind": "host_neon", "identity": mem.store})
             assert sc.phase(fields["card1"]) == "unknown"
         else:
             # The real unsettled answer has no card1, even if an older publication existed.
