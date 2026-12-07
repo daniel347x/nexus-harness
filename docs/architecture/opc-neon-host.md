@@ -180,7 +180,13 @@ and fsync on the calling thread.
 only writer of `agy_cards.body`: record identity and writer occupancy, the `work_status`
 projection of the full delivery report (an unreconciled source reads
 `observation_pending`), that report bounded to scalars and id lists of at most 200 ids
-(`delivery_report`), and `context`, the context report. The publisher runs it, newest write
+(`delivery_report`), `context`, the context report, and `card1`, the additive `card/1`
+built by `card_writer.neon_card(record, source=source, delivery=report)` ([ap:IDO1IF],
+P2 H2.1-neon). That pure writer reads the current generation's stored source and the
+same full delivery report: unfinished idle observation reads unknown work; absence
+requires the whole matching witness, generation and run-folder proof. It observes
+nothing and changes no current phase, admission or close. Schedule coverage stays
+unknown until H2.2 stores its scan and denial facts. The publisher runs it, newest write
 first and at most two at once, in a worker thread over its own read-only connection; the
 loop then writes it only if `agy_versions.version` is unchanged, giving the execution a
 new version so a `changes` reader sees publication as a change. Failures keep the mark and

@@ -685,12 +685,14 @@ def _bounded(report):
 #   id=opc@agy_card,
 #   slice_labels=opc-neon-host,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one card function and the only writer of agy_cards.body, run by the card publisher in a worker thread over its own read-only connection: record identity and writer occupancy, the work_status projection of a full stored delivery report (an unreconciled source reads observation_pending), that report bounded to scalars and id lists, and the context report computed here from the stored records (the publication's clock); never run for a read.,
+#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, today's work_status and bounded delivery report, context at publication, and card1 from neon_card using the current generation's stored source and the same full report; never observes or runs for a read.,
 # ]
 def card_body(store_like, record):
     """One execution's card from its stored records (§5.5): today's card without ``version``, ``agy_version``,
     ``updated_at`` and ``recency`` (a read adds those from ``agy_versions``), plus ``delivery_report`` and
-    ``context``. A pure function of the execution's stored records, stamped with the publication's clock.
+    ``context`` and ``card1``. The latter is ``card_writer.neon_card`` built from this record, its generation's
+    stored source and the same full delivery report. A pure function of the stored records, with the context report
+    stamped with the publication's clock; no observation or reconciliation.
 
     ``context`` is ``context_report`` computed here, off the loop, from the same stored records: the Conductor's
     ruling (DECISION [ap:MBACWL] item 1), a named deviation from §5.5/§5.6's "saved with the execution record", so
@@ -698,6 +700,7 @@ def card_body(store_like, record):
     from .agy_context import context_report
     from .agy_delivery import Delivery
     from .antigravity import work_status
+    from .card_writer import neon_card
     delivery = Delivery(store_like, record, create=False)
     report = delivery.report()
     source = store_like.agy_get('source', record['host_uuid'], record['generation']) or {}
@@ -712,7 +715,8 @@ def card_body(store_like, record):
                 'incomplete_count': len(report['incomplete_result_ids']),
                 'source': 'stored host delivery report'},
             'delivery_report': _bounded(report),
-            'context': context_report(store_like, record, delivery)}
+            'context': context_report(store_like, record, delivery),
+            'card1': neon_card(record, source=source, delivery=report)}
 
 
 def _card_context(record, card):
