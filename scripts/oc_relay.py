@@ -61,10 +61,10 @@ from oc_landing import read_landing
 #   id=oc-relay@retained_ledger_rows,
 #   slice_labels=opc-basic,opc-relay-series,
 #   kind=ast,
-#   comment=Exports a relay family's retained calls and tools plus its programs' daily history. Past the detail horizon the export names daily totals instead of inventing retired calls or tool inputs.,
+#   comment=Exports Runtime.ledger's retained calls and tools plus its programs' daily history. Past the detail horizon the export names daily totals instead of inventing retired calls or tool inputs.,
 # ]
 def retained_ledger_rows(db, ids):
-    """The ledger export used by Sources.ledger; historical detail is explicitly coarse."""
+    """The retained export used by Runtime.ledger; historical detail is explicitly coarse."""
     marks = ",".join("?" for _ in ids)
     result = {
         "calls": [dict(r) for r in db.execute(
