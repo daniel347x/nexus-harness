@@ -231,7 +231,7 @@ def parse_grill_note(line: str) -> dict:
 
 # @beacon[
 #   id=memory-formats@render_ruling,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Renders all ruling YAML fields and structured grill notes in the locked level-five Markdown format.,
 # ]
@@ -245,7 +245,7 @@ def render_ruling(ruling: Mapping[str, Any]) -> str:
 
 # @beacon[
 #   id=memory-formats@parse_ruling_file,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Reads every ruling YAML field plus line-based grill notes preserving their basis question answer quotation pointer and date text.,
 # ]

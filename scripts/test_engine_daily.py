@@ -121,6 +121,7 @@ def test_a_dry_run_prints_what_it_would_look_at_and_starts_writes_and_sends_noth
                   "history install-capture --dry-run", "tripwire status", "memory_cap --status",
                   "GET /api/pane-quiet", "transcription-pane/static/", "opencode-companion.source/status",
                   "GET /_proxy/status", "git log --oneline ‹C›..origin/main -- ‹component paths›",
+                  "git merge-base --is-ancestor ‹commit› ‹running_commit›",
                   "SEAT LADDERS [ap:UM3CSW]", "CAST [ap:DDXU5A]", "expired dated policy exception"):
         assert words in shown
     assert not oc_engine.daily_dir().exists()                         # no run folder, no lock, no record

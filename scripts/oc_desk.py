@@ -89,6 +89,12 @@ def read_run(cfg, name=None):
     return path, read_json(path / "run.json")
 
 
+# @beacon[
+#   id=opc-memory@desk_allocate,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Allocates Desk-NNN and DR-YYYYMMDD-NNN counters under counters.json.lock; every DR allocation runs git ls-tree on the UTC day folder plus a 9P working-tree glob, and a cold-start desk counter runs git grep over HEAD plus rglob of every working-tree ruling file on /mnt/e.,
+# ]
 def allocate(cfg, key, *, day=None):
     """Allocate Desk and DR counters under the specified local counters lock."""
     state = Path(cfg["state_dir"])
@@ -271,7 +277,7 @@ def _with_engine_store(engine_store, fn):
 
 # @beacon[
 #   id=opc-memory@desk_run,
-#   slice_labels=opc-memory,opc-desk-delivery,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
 #   comment=desk run, the Desk's start (run inside the detached offer wrapper oc-desk-offer-<token>, P3 rev 2.6 §E3.1): validates a batch, marks standing role targets unaccepted, reads the modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat. When given --offer-token/--offer-role/--offer-batch, records offer in run.json, preallocates eid and first_input_uuid, executes CAS offering(T)->claimed(T) before calling start_seat(message_uuid=first_input_uuid) (starts no seat and marks run.json withdrawn if the row moved), and promotes claimed(T)->accepted(T) on launch success or released(T) on SeatError. Hand-started runs carry offer: null. Explicit dry run only prints the first message and writes nothing.,
 # ]
@@ -487,7 +493,7 @@ def ingest_level5(cfg):
 
 # @beacon[
 #   id=opc-memory@desk_rule,
-#   slice_labels=opc-memory,opc-desk-delivery,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
 #   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs with offer: null skip it), checks caller draft and evidence (the quotation check opens the index read-write), allocates the DR id, stamps attention, commits the ruling through MemoryWriter (writer.lock, a try every 2 s up to 900 s; Busy exits 1 with the id spent and nothing persisted or sent), then sends through its existing route and records the receipt in run.json, then waits for the level-5 ingest child (ingest_level5, up to 900 s; skipped while the timer's ingest runs) before returning. Failed or uncertain delivery is a nonzero outcome. Explicit dry run commits and sends nothing.,
 # ]
@@ -665,6 +671,12 @@ def _batch_blobs(nexus, entries: list[tuple[str | None, str]]) -> list[tuple[str
     return [(path, None if blob is None else texts.get(blob)) for blob, path in entries]
 
 
+# @beacon[
+#   id=opc-memory@desk_read_rulings_cached,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Read-time rebuildable SQLite cache (desk-rulings.sqlite3 in cache_dir, WAL, 2 s timeout) keyed by HEAD:memory/rulings tree SHA and (path, blob_sha); indexes only (outcome, state) and (day), misses on every ruling commit so the next reader pays ls-tree + cat-file --batch + YAML parse + SQLite write, and falls back silently to uncached batch on SQLite lock or missing cache_dir.,
+# ]
 def _read_rulings_cached(cfg, *, errors=None, since_day=None, outcomes=None, states=None, exclude_states=None):
     """Read committed rulings at HEAD via a rebuildable (path, blob_sha) SQLite cache in cache_dir,
     keyed by the HEAD:memory/rulings tree SHA so unrelated nexus-data commits never invalidate it.
@@ -794,7 +806,7 @@ def ruling_files(cfg):
 
 # @beacon[
 #   id=opc-memory@desk_read_rulings,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Committed rulings at HEAD, no lock. ruling_id (cmd_fate, cmd_explain, history --id) lists one day folder and reads one file; paths (cmd_finish from run.json) reads only those paths in one git cat-file --batch by blob SHA; general/windowed/filtered reads (cmd_cards, cmd_settled, cmd_history) use a rebuildable HEAD:memory/rulings tree-SHA and blob-SHA SQLite cache in cache_dir (fetching only changed blobs in one cat-file --batch) with uncached ls-tree + cat-file --batch fallback and exact parse_ruling_file / errors= semantics.,
 # ]
@@ -852,9 +864,9 @@ def read_rulings(cfg, *, errors=None, since_day=None, ruling_id=None, paths=None
 
 # @beacon[
 #   id=opc-memory@desk_sync_receipts,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Merges only receipt state time and receipt into recovered HEAD inside MemoryWriter's lock preserving fate report and other sent fields; marks the run synced only after the commit returns.,
+#   comment=Merges only receipt state time and receipt into recovered HEAD inside MemoryWriter's writer.lock by calling repo.show (one git show subprocess per item) while holding the lock, preserving fate report and other sent fields; marks the run synced only after the commit returns.,
 # ]
 def sync_receipts(cfg, path, run, *, writer=None):
     """Prepare receipt-only changes under the repository lock, then record the sync."""
@@ -879,7 +891,7 @@ def sync_receipts(cfg, path, run, *, writer=None):
 
 # @beacon[
 #   id=opc-memory@desk_finish,
-#   slice_labels=opc-memory,opc-desk-delivery,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
 #   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), then finishes the run: syncs its receipts through MemoryWriter (writer.lock), reads only this run's committed rulings (run.json item paths and any extra cards.json ids), and queues its existing card notice; unsent failures remain retryable while uncertain native Sends stay query-only and confirmed queued or logged notices are not resent. Only a newly finished configured run enrolls reports and hands the backlog to detached explain after the last run write.,
 # ]
@@ -950,6 +962,12 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
     return 1 if (run.get("card_notice") or {}).get("state") in ("failed", "uncertain") else 0
 
 
+# @beacon[
+#   id=opc-memory@desk_cards,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Read-only desk cards [--open]: queries read_rulings filtered to outcome in CARDS (to-dan, to-manager), excluding wiped, and active-only when --open; backed by desk-rulings.sqlite3 with uncached ls-tree + cat-file --batch fallback.,
+# ]
 def cmd_cards(args, cfg):
     cards = [r for _, r in read_rulings(cfg, outcomes=records.CARDS,
                                         states=("active",) if args.open else None,
@@ -980,6 +998,12 @@ def written_ms(ruling):
         return None
 
 
+# @beacon[
+#   id=opc-memory@desk_settled,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Read-only desk settled [--since]: queries read_rulings with since_day floor and outcome in WITHOUT_DAN (settled, going-ahead, decided), excluding wiped, then filters written.at >= cutoff in Python.,
+# ]
 def cmd_settled(args, cfg):
     cutoff = since_cutoff(args.since)
     rulings = [r for _, r in read_rulings(cfg, since_day=_since_day(cutoff),
@@ -1002,7 +1026,7 @@ def cmd_settled(args, cfg):
 
 # @beacon[
 #   id=opc-memory@desk_history,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Read-only history by window or exact committed id; lists unreadable rulings and enriches only mapping report fields on copies with three-state sidecar status lead and nullable address through the same helper as explain. No report-free ruling or text output changes and no ruling is written.,
 # ]
@@ -1037,7 +1061,7 @@ def cmd_history(args, cfg):
 
 # @beacon[
 #   id=opc-memory@report_view,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=The shared read-time report projection for history and explain: sidecar presence wins over stored errors then writing; reads lead JSON only and isolates directory sidecar and address failures without changing the ruling.,
 # ]
@@ -1155,7 +1179,7 @@ def _explain_line(result):
 
 # @beacon[
 #   id=opc-memory@ExplainCard,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=One card's recovery visit under the caller's card lock: read back before minting find socket sessions confirm first input and commit only report through the locked memory writer. Automatic writers carry MGR_TOOL.desk_report so shared launch admission and helpers cannot use Neon; failed manual retries preserve the old field until a new session exists.,
 # ]
@@ -1339,9 +1363,9 @@ class _ExplainCard:
 
 # @beacon[
 #   id=opc-memory@desk_explain,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Explains explicit ruling ids or the enrolled owed backlog through the existing report door and writer; serializes each card with an inherited door lock reconciles pages and sessions confirms first input and merges only report under the repository lock. No cap poller or live Docket dependency.,
+#   comment=Explains explicit ruling ids (ruling_id lookup) or the enrolled owed backlog (globs and parses every DK run.json under desk/runs ever written and spawns Repo.show per item) through the existing report door and writer; serializes each card with an inherited door lock reconciles pages and sessions confirms first input and merges only report under writer.lock. No cap poller or live Docket dependency.,
 # ]
 def cmd_explain(args, cfg, *, caller_details=None, writer=None, door=None, start=None, dock_pages=None,
                 socket_sessions=None, first_input=None) -> int:
@@ -1462,7 +1486,7 @@ def cmd_mode(args, cfg, *, caller_details=None, writer=None):
 
 # @beacon[
 #   id=opc-memory@desk_fate,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=desk close, confirm, overrule, wipe: finds its ruling through read_rulings(ruling_id=...) (one day folder and one file), then merges only its state, selected fate key and note inside MemoryWriter's locked prepare (writer.lock, a try every 2 s up to 900 s), re-read at HEAD, preserving receipts, reports and other fate keys; emits the merged state and fate.,
 # ]
@@ -1522,6 +1546,12 @@ def validate_round(round_):
     return round_
 
 
+# @beacon[
+#   id=opc-memory@desk_proxy_context,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Builds Grill Me proxy opening context from horizon.md, last-24h L1 turns (index + live), and the program CARD.md located by scanning the full nexus-data index with git ls-files across programs and quick folders.,
+# ]
 def proxy_context(cfg, db, round_, *, live_turns=None, now_ms=None):
     """Horizon, recent chat words and a committed card, with explicit omissions."""
     now_ms = now_ms or int(time.time() * 1000)
@@ -1737,7 +1767,7 @@ def build_parser():
 
 # @beacon[
 #   id=opc-memory@desk_main,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Dispatches the live Desk commands with the shared memory config and explicit exits for done refusal bad input and seat launch failure (a MemoryWriter Busy is an exit 1 FAILED). Before any command but the read-only ones (desk run included) by a Desk, Manager or terminal caller (a keeper-started child is terminal: no execution id, no runtime ancestor) it reads the run.json of every Desk run folder ever written and syncs each finished, unsynced run through MemoryWriter, a writer.lock wait before the command's own; never for the read-only ones (status cards settled history conversation, mode --show) or a dry run.,
 # ]

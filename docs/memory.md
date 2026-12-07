@@ -197,10 +197,12 @@ Three separate activation facts:
   `desk_reports.dock` in `config/memory.json` reaches `main`; it waits for
   no restart or reload. The user settings overlay can override that value.
 - Loading the App's **Generate report** route needs one guarded pane-server
-  restart. Until the route is loaded, the card says “Generate report needs
-  the pane server restarted once”.
-- The App's icons, filter, explanation fold and report slot appear after
-  a page reload on the desktop and `/m`.
+  restart (`transcription-pane/start.sh restart --max 1800`). Until the route
+  is loaded, the card says “Generate report needs the pane server restarted once”.
+- The App's icons, filter, explanation fold and report slot appear after that
+  guarded pane-server restart and a page reload on the desktop and `/m` (never
+  reload alone, because the App serves an immutable startup-pinned `origin/main`
+  snapshot).
 
 Automatic enrollment happens only at a qualifying finish, not retroactively
 for older cards. Older reports without a lead show no explanation fold.
@@ -311,9 +313,11 @@ back to the source.
 New notes from the App's writer retain the visible labels **Dan's words:**,
 **Topic summary:** and **Opening overview:**. A hidden checksum covers the
 selected note, so an unchanged labelled note splits by script without a model
-call; a later edit or unlabelled note goes through the pass. Reloading the
-desktop App and `/m` activates the writer labels and the Desk's `decided` and
-`to-manager` outcome filters. No pane-server restart is needed.
+call; a later edit or unlabelled note goes through the pass. A guarded
+pane-server restart (`transcription-pane/start.sh restart --max 1800`), then
+reloading the desktop App and `/m`, activates the writer labels and the Desk's
+`decided` and `to-manager` outcome filters (every Manager App change, including
+browser-only assets, requires an App restart before reload).
 
 ## The two timers
 

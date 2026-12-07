@@ -115,7 +115,7 @@ class Index(sqlite3.Connection):
 
     # @beacon[
     #   id=opc-memory@commit_and_reclaim,
-    #   slice_labels=opc-memory,
+    #   slice_labels=opc-memory,opc-desk-rulings,
     #   kind=ast,
     #   comment=Commits, then on a converted file (auto_vacuum incremental) returns every freed page at once with PRAGMA incremental_vacuum, a write; open_index calls it, so every reader's open runs it too. An unconverted file reclaims nothing and is never rewritten.,
     # ]
@@ -128,7 +128,7 @@ class Index(sqlite3.Connection):
 
 # @beacon[
 #   id=opc-memory@open_index,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=The one opener for writers and readers alike (mem search, show and walk, the Desk's quotation check, ingest): a read-write connection with a 10 s busy timeout, WAL, the page_sha column added when missing, EMBED_SCHEMA, then Index.commit (which reclaims on a converted file), so a reader's open can wait on an ingest and fail. Creates fresh indexes with incremental reclaim and external-content full-text views over chunks; existing files stay in their current format until the explicit conversion.,
 # ]
