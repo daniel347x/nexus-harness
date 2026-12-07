@@ -1,0 +1,26 @@
+{
+  "commit": "6af6eae997e2ef9eda870da02d78767ab34ee18f",
+  "tree": "09710a4e1b4b939ce5d11249ac3950da4439d16d",
+  "measurement": "M7",
+  "readings": {
+    "method": "One Neon seat on an isolated scratch host, after its input response and fully idle Stop, observed for 20 minutes with no further input.",
+    "execution_id": "agy-b77cff8a-c8d5-4c73-8533-e22250bc28e9",
+    "native_session_id": "96657e65-5584-49d1-987e-58ab245a8ff6",
+    "elapsed_s": 1200.0042044239817,
+    "sample_count": 41,
+    "first_at": 1796628810.9139328,
+    "last_at": 1796630010.91861,
+    "stdout_bytes_first": 19475,
+    "stdout_bytes_last": 19475,
+    "stderr_bytes_first": 0,
+    "stderr_bytes_last": 0,
+    "hook_count_first": 4,
+    "hook_count_last": 4,
+    "idle_throughout": true,
+    "all_samples_had_the_same_output_sizes": true,
+    "caller_context": "The scratch host removed every inherited CLAUDE*, CC_CONTEXT_* and AGY_CONTEXT_* variable. The live host and its sessions were untouched.",
+    "cleanup": "The scratch seat was closed, its binding census found no surviving process, and the scratch host was stopped."
+  },
+  "pass": true,
+  "branch_chosen": "Output bytes restart the settled clock. Byte-only boundary stamps occur at most once a minute per session."
+}
