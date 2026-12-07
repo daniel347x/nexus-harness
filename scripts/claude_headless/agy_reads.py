@@ -11,8 +11,11 @@ from datetime import datetime, timezone
 import json
 import math
 import re
+import threading
 from typing import NamedTuple
 import uuid
+
+from oc_agy import socket_occupied  # at import: the Reader's processes read no module from disk (reader._NoDiskImport)
 
 from .catalog.rules import socket_core
 from .errors import LIMIT_TOO_LARGE, ORDER_PENDING, UNFILTERED_LIST, coded
@@ -25,9 +28,15 @@ CARD_PENDING, CARD_STALE = 'card_pending', 'card_stale'
 CONTEXT_PENDING = {'ok': False, 'reason': 'card_pending: the context report is published with the card'}
 OPERATIONS = ('state', 'list', 'changes', 'select', 'context', 'card', 'resolve', 'export_original',
               'inputs', 'events', 'turn_reply')
-EXPORT_LIMIT = 200       # rows an export_original page holds at most (§5.3)
-EXPORT_BYTES = (1 << 20) - 4096  # §5.8's byte rule for its pages: under 1 MiB with its envelope, at least one row
 PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND = 'prefix_ambiguous', 'prefix_not_found'  # `resolve`'s codes (§5.3)
+# §5.8's byte rule, in this module only: a multi-row page stops before 1 MiB (its envelope's keys inside it), with at
+# least one row; a single record (state, card, receipt, an event row) is answered whole, at the size its writer gave it.
+PAGE_BYTES = (1 << 20) - 4096
+# §7 T3: card computations made under a read, in this process (health.antigravity.card_computes_on_read, the core's and
+# its Reader workers'). A read never computes a card, so it stays 0; card_body counts one made inside `answer`.
+READ_COUNTS = {'card_computes_on_read': 0}
+_reading = threading.local()
+HOLD_MS_MAX = 30_000  # a held `changes` (§5.8): the Reader front holds it at most this long
 _PREFIX = re.compile(r'[0-9a-f]{8,32}')
 _UUID_GROUPS = (8, 4, 4, 4, 12)
 NO_TYPED_TOOL_NAME = {'complete': False, 'reason': 'no typed tool name'}
@@ -72,35 +81,65 @@ def identity(conn):
     return conn.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
 
 
-def versions_page(conn, since=0, limit=200):
+def _entries(rows):
+    """Page entries ``(record JSON text, version, updated_at)``: a record is decoded only when a page takes it, so a
+    page that stops at its byte bound decodes no further (:func:`_page`)."""
+    return [tuple(row) for row in rows]
+
+
+def versions_page(conn, since=0, limit=LIST_LIMIT, hosts=None):
     """One indexed page of changed executions, by (version, host_uuid): ``(entries, more)``, each entry
-    ``{record, version, updated_at}``."""
+    ``(record text, version, updated_at)``. ``hosts`` (host_uuids) restricts it to those executions."""
     if type(since) is not int or since < 0:
         raise ValueError('since is a nonnegative Antigravity version')
     if type(limit) is not int or limit < 1:
         raise ValueError('limit is a positive integer')
-    rows = conn.execute(
-        "SELECT r.body, v.version, v.updated_at FROM agy_versions AS v INDEXED BY agy_versions_by_version "
-        "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
-        'WHERE v.version>? ORDER BY v.version,v.host_uuid LIMIT ?', (since, limit + 1)).fetchall()
-    entries = [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows[:limit]]
-    return entries, len(rows) > limit
+    if hosts is None:
+        rows = conn.execute(
+            "SELECT r.body, v.version, v.updated_at FROM agy_versions AS v INDEXED BY agy_versions_by_version "
+            "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
+            'WHERE v.version>? ORDER BY v.version,v.host_uuid LIMIT ?', (since, limit + 1)).fetchall()
+    elif not hosts:
+        rows = []
+    else:
+        rows = conn.execute(
+            "SELECT r.body, v.version, v.updated_at FROM agy_versions AS v "
+            "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
+            f"WHERE v.host_uuid IN ({','.join('?' * len(hosts))}) AND v.version>? "
+            'ORDER BY v.version,v.host_uuid LIMIT ?', (*hosts, since, limit + 1)).fetchall()
+    return _entries(rows[:limit]), len(rows) > limit
 
 
-def selected(conn, by, value):
+def changed_since(conn, since, ids=None):
+    """Whether any execution (of the execution ids ``ids``, when given) has a version above ``since``: a held
+    ``changes``'s wake check in the Reader (§5.8), one indexed row at most."""
+    hosts = None if ids is None else _hosts(ids, 'ids')
+    if hosts is None:
+        return conn.execute('SELECT 1 FROM agy_versions INDEXED BY agy_versions_by_version WHERE version>? LIMIT 1',
+                            (since,)).fetchone() is not None
+    return bool(hosts) and conn.execute(
+        f"SELECT 1 FROM agy_versions WHERE host_uuid IN ({','.join('?' * len(hosts))}) AND version>? LIMIT 1",
+        (*hosts, since)).fetchone() is not None
+
+
+def selected(conn, by, value, after=None, limit=None):
     """Executions by indexed stored role or launch identity: program and parent verbatim, socket by Catalog
-    normalization, execution_id by key. Entries ``{record, version, updated_at}`` in host_uuid order."""
+    normalization, execution_id by key. Entries ``(record text, version, updated_at)`` in host_uuid order, after the
+    host_uuid ``after``; with ``limit``, at most ``limit + 1`` of them (the caller's page and whether more follow)."""
     if by not in ('role', 'program', 'socket', 'parent', 'execution_id'):
         raise ValueError('select is by role, program, socket, parent or execution_id')
     if not isinstance(value, str):
         raise ValueError('select value is text')
+    if after is not None and not isinstance(after, str):
+        raise ValueError('after is the next_after of the previous page')
+    tail = (' LIMIT ?', (limit + 1,)) if limit is not None else ('', ())
     if by == 'role':
         rows = conn.execute(
             "SELECT r.body, v.version, v.updated_at FROM agy_records AS r INDEXED BY agy_records_by_role "
             "JOIN agy_versions AS v ON v.host_uuid=r.host_uuid "
-            "WHERE r.kind='execution' AND r.record_key='' AND json_extract(r.body,'$.role')=? "
-            'ORDER BY r.host_uuid', (value,)).fetchall()
-        return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
+            "WHERE r.kind='execution' AND r.record_key='' AND json_extract(r.body,'$.role')=? AND r.host_uuid>? "
+            'ORDER BY r.host_uuid' + tail[0], (value, after or '', *tail[1])).fetchall()
+        return _entries(rows)
     if by == 'execution_id':
         from .antigravity import host_id
         column, key = 'host_uuid', host_id(value)
@@ -110,14 +149,15 @@ def selected(conn, by, value):
     rows = conn.execute(
         f"SELECT r.body, v.version, v.updated_at FROM agy_versions AS v{index} "
         "CROSS JOIN agy_records AS r ON r.host_uuid=v.host_uuid AND r.kind='execution' AND r.record_key='' "
-        f'WHERE v.{column}=? ORDER BY v.host_uuid', (key,)).fetchall()
-    return [{'record': json.loads(row[0]), 'version': row[1], 'updated_at': row[2]} for row in rows]
+        f'WHERE v.{column}=? AND v.host_uuid>? ORDER BY v.host_uuid' + tail[0],
+        (key, after or '', *tail[1])).fetchall()
+    return _entries(rows)
 
 
 def socket_members(conn, socket):
     """The host_uuids on one socket, by the agy_versions_by_socket index and Catalog normalization."""
     if not isinstance(socket, str):
-        raise ValueError('select value is text')
+        raise ValueError('list socket is text')
     return [row[0] for row in conn.execute(
         'SELECT host_uuid FROM agy_versions INDEXED BY agy_versions_by_socket WHERE socket=? ORDER BY host_uuid',
         (socket_core(socket),))]
@@ -655,7 +695,6 @@ class StoredRecords:
 
 def _record_fields(record):
     """The card's fields that come from the execution record alone (cheap, no report)."""
-    from oc_agy import socket_occupied
     tasks = record.get('tasks') or {}
     items = tasks.get('items')
     return {**{key: record.get(key) for key in _RECORD_KEYS},
@@ -695,6 +734,8 @@ def card_body(store_like, record):
     ``context`` is ``context_report`` computed here, off the loop, from the same stored records: the Conductor's
     ruling (DECISION [ap:MBACWL] item 1), a named deviation from §5.5/§5.6's "saved with the execution record", so
     the report never lags the boundary's own handling and its history-sized decode never runs on the loop."""
+    if getattr(_reading, 'depth', 0):
+        READ_COUNTS['card_computes_on_read'] += 1  # §7 T3: computed under a read (never, by N1)
     from .agy_context import context_report
     from .agy_delivery import Delivery
     from .antigravity import work_status
@@ -830,19 +871,6 @@ def stored_card_answer(conn, execution_id):
 
 # ------------------------------------------------------------------------------------------ the stored original
 
-def _export_rows(rows, build, limit):
-    """At most ``limit`` rows and ``EXPORT_BYTES`` of their encoded bytes, at least one (a larger row is a page by
-    itself, whole): the rows and whether more remain."""
-    page, size = [], 0
-    for row in rows[:limit]:
-        built = build(row)
-        size += len(json.dumps(built, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 1
-        if page and size > EXPORT_BYTES:
-            return page, True
-        page.append(built)
-    return page, len(rows) > len(page)
-
-
 # @beacon[
 #   id=opc-neon-host@agy_reads.export_original_page,
 #   slice_labels=opc-neon-host,
@@ -861,9 +889,7 @@ def export_original_page(conn, execution_id, part, after=None, limit=None):
     sid = host_id(execution_id)
     if part not in ('records', 'events'):
         raise ValueError("export_original part is 'records' or 'events'")
-    limit = EXPORT_LIMIT if limit is None else limit
-    if type(limit) is not int or limit < 1:
-        raise ValueError('limit is a positive integer')
+    limit = _limit(limit)
     held = conn.execute('SELECT records_version FROM agy_versions WHERE host_uuid=?', (sid,)).fetchone()
     if held is None:
         return None
@@ -877,7 +903,7 @@ def export_original_page(conn, execution_id, part, after=None, limit=None):
         past, args = ('', ()) if after is None else (' AND (kind, record_key) > (?, ?)', tuple(after))
         rows = conn.execute(f'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=?{past} '
                             'ORDER BY kind, record_key LIMIT ?', (sid, *args, limit + 1)).fetchall()
-        page, more = _export_rows(rows, lambda row: {'kind': row[0], 'record_key': row[1],
+        page, more = _page(rows, lambda row: {'kind': row[0], 'record_key': row[1],
                                                      'body': json.loads(row[2])}, limit)
         answer.update(rows=page, has_more=more,
                       next_after=[page[-1]['kind'], page[-1]['record_key']] if more else None, cut=cut)
@@ -888,7 +914,7 @@ def export_original_page(conn, execution_id, part, after=None, limit=None):
         raise ValueError('after is the next_after seq of the previous events page')
     rows = conn.execute('SELECT seq, generation, time, kind, body FROM agy_events WHERE host_uuid=? AND seq>? '
                         'ORDER BY seq LIMIT ?', (sid, after or 0, limit + 1)).fetchall()
-    page, more = _export_rows(rows, lambda row: {'seq': row[0], 'generation': row[1], 'time': row[2],
+    page, more = _page(rows, lambda row: {'seq': row[0], 'generation': row[1], 'time': row[2],
                                                  'kind': row[3], 'body': json.loads(row[4])}, limit)
     answer.update(rows=page, has_more=more, next_after=page[-1]['seq'] if more else None, cut=cut)
     return answer
@@ -896,36 +922,113 @@ def export_original_page(conn, execution_id, part, after=None, limit=None):
 
 # -------------------------------------------------------------------------------------------------- the answer
 
-def _listed(conn, execution_ids=None, socket=None, **_):
-    """``list``: only by filter, never every execution (N7). Ids by key, socket by its index; at most LIST_LIMIT
-    rows, each the stored ``state``; more is refused ``limit_too_large``, neither filter ``unfiltered_list``."""
+def _encoded(row):
+    """A row's bytes in the reply, encoded as ``wire.write_packet`` encodes the whole reply."""
+    return len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+
+
+def _page(entries, build, limit):
+    """§5.8's bound on a multi-row page: rows built from ``entries`` in order (``build`` answers None for an entry that
+    names no row), at most ``limit`` of them and ``PAGE_BYTES`` of encoded rows, at least one (a row larger than the
+    bound is a page by itself, whole). Answers the rows and whether entries remain after them."""
+    rows, size = [], 0
+    for entry in entries:
+        if len(rows) >= limit:
+            return rows, True
+        row = build(entry)
+        if row is None:
+            continue
+        size += _encoded(row) + 1
+        if rows and size > PAGE_BYTES:
+            return rows, True
+        rows.append(row)
+    return rows, False
+
+
+def _hosts(ids, name):
+    """The host_uuids an ``execution_ids`` (or ``ids``) list names, in host_uuid order; an entry that is not an exact
+    agy- id names no execution."""
+    from .antigravity import host_id
+    if not isinstance(ids, list):
+        raise ValueError(f'{name} is a list of exact agy- execution ids')
+    wanted = set()
+    for execution_id in ids:
+        try:
+            wanted.add(host_id(execution_id))
+        except ValueError:
+            pass  # not an exact agy- id, so it names no execution
+    return sorted(wanted)
+
+
+def _bounds(params):
+    """§5.3's limits, for every stored operation: ``limit`` at most 200 and at most 200 ``execution_ids`` (or
+    ``ids``), else ``limit_too_large``. Never a cap on what a single record holds."""
+    limit = params.get('limit')
+    if type(limit) is int and limit > LIST_LIMIT:
+        raise coded(ValueError(f'limit is at most {LIST_LIMIT}: page with the cursor'), LIMIT_TOO_LARGE)
+    for name in ('execution_ids', 'ids'):
+        ids = params.get(name)
+        if isinstance(ids, list) and len(ids) > LIST_LIMIT:
+            raise coded(ValueError(f'name at most {LIST_LIMIT} {name}'), LIMIT_TOO_LARGE)
+
+
+def _limit(limit):
+    if limit is None:
+        return LIST_LIMIT
+    if type(limit) is not int or limit < 1:
+        raise ValueError('limit is a positive integer')
+    return limit
+
+
+def hold_term(hold_ms):
+    """A ``changes`` request's ``hold_ms`` (§5.8): 0 to 30,000 ms; the Reader front holds it, every other path answers
+    at once."""
+    if hold_ms is None:
+        return 0
+    if type(hold_ms) is not int or not 0 <= hold_ms <= HOLD_MS_MAX:
+        raise ValueError(f'hold_ms is 0 to {HOLD_MS_MAX} milliseconds')
+    return hold_ms
+
+
+def _changes(conn, since=0, limit=None, ids=None, hold_ms=None):
+    """``changes``: cards in (version, host_uuid) order after ``since``, at most ``limit`` and 1 MiB; ``has_more`` with
+    the last row's version, else complete through the store's version in this read (§5.8). ``ids`` restricts it."""
+    hold_term(hold_ms)
+    entries, more = versions_page(conn, since, _limit(limit), None if ids is None else _hosts(ids, 'ids'))
+    rows, cut = _page(entries, lambda entry: card_row(conn, json.loads(entry[0]), entry[1], entry[2]), len(entries))
+    more = more or cut  # the row bound, or the byte bound before it
+    return {'store': identity(conn), 'version': rows[-1]['version'] if more else head(conn), 'has_more': more,
+            'rows': rows}
+
+
+def _select(conn, by, value, after=None, limit=None):
+    """``select``: matching cards in host_uuid order after ``after``, at most ``limit`` (200) and 1 MiB, with
+    ``has_more`` and ``next_after`` (§5.8); there is no unpaged form."""
+    limit = _limit(limit)
+    entries = selected(conn, by, value, after, limit)
+    rows, more = _page(entries, lambda entry: card_row(conn, json.loads(entry[0]), entry[1], entry[2]), limit)
+    return {'store': identity(conn), 'rows': rows, 'has_more': more,
+            'next_after': rows[-1]['host_uuid'] if more else None, 'version': head(conn)}
+
+
+def _listed(conn, execution_ids=None, socket=None, after=None, limit=None):
+    """``list``: only by filter, never every execution (N7). Ids by key, socket by its index; each row the stored
+    ``state``, in host_uuid order after ``after``, at most ``limit`` (200) and 1 MiB, with ``has_more`` and
+    ``next_after`` (§5.8); neither filter is refused ``unfiltered_list``."""
     if execution_ids is None and socket is None:
         raise coded(ValueError('an unfiltered Antigravity list is refused: name execution_ids or a socket, '
                                'or page changes'), UNFILTERED_LIST)
-    wanted = None
-    if execution_ids is not None:
-        from .antigravity import host_id
-        if not isinstance(execution_ids, list):
-            raise ValueError('execution_ids is a list of exact agy- execution ids')
-        if len(execution_ids) > LIST_LIMIT:
-            raise coded(ValueError(f'list names at most {LIST_LIMIT} execution_ids'), LIMIT_TOO_LARGE)
-        wanted = set()
-        for execution_id in execution_ids:
-            try:
-                wanted.add(host_id(execution_id))
-            except ValueError:
-                pass  # not an exact agy- id, so it names no execution
+    if after is not None and not isinstance(after, str):
+        raise ValueError('after is the next_after of the previous page')
+    limit = _limit(limit)
+    wanted = None if execution_ids is None else _hosts(execution_ids, 'execution_ids')
     if socket is not None:
-        members = set(socket_members(conn, socket))
-        wanted = members if wanted is None else wanted & members
-        if len(wanted) > LIST_LIMIT:
-            raise coded(ValueError(f'socket {socket!r} holds more than {LIST_LIMIT} executions'), LIMIT_TOO_LARGE)
-    rows = []
-    for sid in sorted(wanted):
-        state = stored_state(conn, 'agy-' + sid)
-        if state is not None:
-            rows.append(state)
-    return rows
+        members = socket_members(conn, socket)
+        wanted = members if wanted is None else sorted(set(wanted) & set(members))
+    rows, more = _page([sid for sid in wanted if after is None or sid > after],
+                       lambda sid: stored_state(conn, 'agy-' + sid), limit)
+    return {'rows': rows, 'has_more': more, 'next_after': rows[-1]['host_uuid'] if more else None,
+            'version': head(conn)}
 
 
 def _context(conn, execution_id, generation, **_):
@@ -943,38 +1046,47 @@ def _context(conn, execution_id, generation, **_):
 #   id=opc-neon-host@agy_reads.answer,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=The one answer for every stored Neon operation (state, card, list, changes, select, resolve, unbound context, and the range reads inputs, events and turn_reply), on the core until the Reader routes it: today's reply shapes from stored rows; never writes, never computes a card or report, never sorts a history, refuses an unfiltered list; a stale or absent card answers phase unknown, an unordered execution's events order_pending,
+#   comment=The one answer for every stored Neon operation, on the Reader or the core: never writes, never computes a card, refuses an unfiltered list, bounds pages by rows and bytes (limit and id lists at most 200, else limit_too_large; multi-row pages under 1 MiB with at least one row; one record whole); a stale or absent card answers phase unknown,
 # ]
 def answer(conn, operation, **params):
-    """The one answer for a stored Neon operation (``state``, ``card``, ``list``, ``changes``, ``select``,
-    ``resolve``, unbound ``context``, ``inputs``, ``events``, ``turn_reply``) over ``conn``, today's reply shapes
-    from stored rows: never a write, an observation, a card or a report computation, or a sort of an execution's
-    history."""
-    if operation == 'events':
-        return events_page(conn, **params)
-    if operation == 'inputs':
-        return inputs_page(conn, **params)
-    if operation == 'turn_reply':
-        return turn_reply_page(conn, **params)
-    if operation == 'state':
-        return stored_state(conn, params['execution_id'])
-    if operation == 'list':
-        return _listed(conn, **params)
-    if operation == 'changes':
-        entries, more = versions_page(conn, params.get('since', 0), params.get('limit', 200))
-        return {'store': identity(conn), 'version': entries[-1]['version'] if more else head(conn),
-                'has_more': more, 'rows': [card_row(conn, **entry) for entry in entries]}
-    if operation == 'select':
-        return {'store': identity(conn),
-                'rows': [card_row(conn, **entry) for entry in selected(conn, params['by'], params['value'])]}
-    if operation == 'context':
-        return _context(conn, **params)
-    if operation == 'card':
-        return stored_card_answer(conn, params['execution_id'])
-    if operation == 'resolve':
-        return resolve(conn, params['prefix'])
-    if operation == 'export_original':
-        if type(params.get('limit')) is int and params['limit'] > EXPORT_LIMIT:
-            raise coded(ValueError(f'limit is at most {EXPORT_LIMIT}: page with next_after'), LIMIT_TOO_LARGE)
-        return export_original_page(conn, **params)
-    raise ValueError('not a stored Antigravity read')
+    """The one answer for a stored Neon operation over ``conn`` (the core's connection, or a Reader worker's
+    read-only one, in its one read transaction): ``state``, ``card``, ``list``, ``changes``, ``select``,
+    ``receipt``, ``resolve``, ``export_original``, unbound ``context`` and the range reads ``inputs``, ``events`` and
+    ``turn_reply``, from stored rows: never a write, an observation, a card or a report computation, or a sort of an
+    execution's history. ``limit`` and the id lists are bounded (§5.3); multi-row pages by rows and bytes (§5.8)."""
+    _reading.depth = getattr(_reading, 'depth', 0) + 1  # card_body counts a card computed under it (§7 T3)
+    try:
+        _bounds(params)
+        if operation == 'events':
+            page = events_page(conn, **params)
+            if page is not None:  # §5.8's byte rule: an events page stops before 1 MiB, with at least one row
+                rows, cut = _page(page['rows'], lambda row: row, len(page['rows']))
+                if cut:
+                    page.update(rows=rows, has_more=True, next_offset=page['offset'] + len(rows))
+            return page
+        if operation == 'inputs':
+            return inputs_page(conn, **params)
+        if operation == 'turn_reply':
+            return turn_reply_page(conn, **params)
+        if operation == 'state':
+            return stored_state(conn, params['execution_id'])
+        if operation == 'list':
+            return _listed(conn, **params)
+        if operation == 'changes':
+            return _changes(conn, **params)
+        if operation == 'select':
+            return _select(conn, **params)
+        if operation == 'context':
+            return _context(conn, **params)
+        if operation == 'card':
+            return stored_card_answer(conn, params['execution_id'])
+        if operation == 'resolve':
+            return resolve(conn, params['prefix'])
+        if operation == 'export_original':
+            return export_original_page(conn, **params)
+        if operation == 'receipt':
+            from .antigravity import host_id
+            return get(conn, 'receipt', host_id(params['execution_id']), params['message_uuid'])
+        raise ValueError('not a stored Antigravity read')
+    finally:
+        _reading.depth -= 1

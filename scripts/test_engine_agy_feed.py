@@ -168,8 +168,10 @@ def test_the_double_card_and_reads_have_the_merged_hosts_shapes(tmp_path):
         assert set(real["rows"][0]) - set(mine["rows"][0]) == {"card_version", "delivery_report", "context"}
         assert set(mine["rows"][0]) <= set(real["rows"][0])
         assert set(mine["rows"][0]["delivery"]) == set(real["rows"][0]["delivery"])
-        assert set(mem.call("antigravity", operation="select", by="execution_id", value=AGY)) == \
-            set(stored(runtime, "select", by="execution_id", value=eid)) == {"store", "rows"}
+        # Part 1 R4 pages select (§5.8): the host adds the page keys; the double answers one whole page.
+        assert set(mem.call("antigravity", operation="select", by="execution_id", value=AGY)) == {"store", "rows"}
+        assert set(stored(runtime, "select", by="execution_id", value=eid)) == {
+            "store", "rows", "has_more", "next_after", "version"}
         got, want = (mem.call("antigravity", operation="inputs", execution_id=AGY),
                      agy_reads.answer(store.db, "inputs", execution_id=eid))
         # Part 1 R3 pages inputs by the receipt index ([ap:NQ6Z23] §5.8): has_more, next_after and version beside.

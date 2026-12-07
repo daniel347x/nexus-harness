@@ -205,8 +205,8 @@ def test_role_index_reopens_existing_records_without_rewriting_them(tmp_path):
     try:
         assert list(reopened.db.execute('SELECT * FROM agy_records ORDER BY host_uuid')) == before
         assert reopened.agy_version() == version
-        assert [row['record']['host_uuid'] for row in agy_reads.selected(reopened.db, 'role', 'Manager')] == [
-            manager['host_uuid']]
+        assert [agy_reads.json.loads(row[0])['host_uuid'] for row in agy_reads.selected(reopened.db, 'role',
+                                                                                       'Manager')] == [manager['host_uuid']]
         assert agy_reads.selected(reopened.db, 'role', 'conductor') == []
     finally:
         reopened.db.close()

@@ -69,8 +69,10 @@ flowchart TD
     OB -->|"agy_put_encoded: marks the card as any write does"| T1
 ```
 
-All Antigravity requests reach the core loop, not the Claude Reader processes; the
-Reader takes the stored reads at R4 ([ap:NQ6Z23] §6). Part 1's R2 makes every Neon read
+With the Reader switch on, the stored reads (`reader.NEON_READER_OPERATIONS`, and `context`
+without a binding) go to the Reader's query workers (`changes` from 0 to the bulk worker), which
+answer them by `agy_reads.answer` on a read-only connection; mutations and native boundaries
+reach the core loop (`reader.reader_bound`, part 1 R4, [ap:NQ6Z23] §6). Part 1's R2 makes every Neon read
 a stored lookup (`agy_reads.answer`): it observes nothing, writes nothing and computes no
 card or report (N1). Observation happens only at native boundaries, in
 `Runtime.reconcile_owned`: the hook, `Native.prompt_response`, the bound `context`,
@@ -239,7 +241,11 @@ flowchart LR
 
 ## Every Antigravity operation and its cost
 
-All rows below enter `Runtime.dispatch` on the host core loop. Cost classes describe
+The stored reads (`state`, `card`, `list`, `changes`, `select`, `inputs`, `events`, `turn_reply`, `receipt`,
+`resolve`, `export_original`, unbound `context`) run on a Reader worker while the Reader is on, else on the core
+by the same `agy_reads.answer`; every other row enters `Runtime.dispatch` on the core loop. `limit` and the id
+lists are at most 200 (`limit_too_large`); multi-row pages stay under 1 MiB with at least one row; a single
+record is answered whole. Cost classes describe
 static work, **not newly measured latency**. Let E be execution count, N one execution's
 retained native history, R its result history, B its batches and U its input receipts.
 `Store sync` means a synchronous commit path can run, not a separate explicit RPC.
@@ -247,9 +253,9 @@ retained native history, R its result history, B its batches and U its input rec
 | Operation | Reads | Writes | Store sync | Cost class and known callers |
 | --- | --- | --- | --- | --- |
 | `state` | `agy_reads.stored_state`: the execution record, its stored card and one receipt | None | No | O(1) rows, never byte-capped; a stale or absent card answers `phase: unknown` (`card_stale` / `card_pending`), `delivery.complete: null`. `delivery` is the bounded stored report (no per-result proofs: they stay in the `result` records). `oc_agy.wait`, readiness, info, seat lifecycle; App conversation, authority, Refine and reconnect. |
-| `list` | Only its matches: `execution_ids` by key, or `socket` through the `agy_versions_by_socket` index (Catalog-normalized), then `stored_state` for each | None | No | At most 200 stored rows; neither filter is refused `unfiltered_list` before any read, and more than 200 ids or socket matches `limit_too_large` (part 1 R1, [ap:HD87GC]). `oc_agy.records` with a socket or id filter only: socket lookup. |
-| `changes` | Indexed changed execution page and each execution's stored card | None | No | Indexed page of stored cards; no report is built for a read. App list follower, Program Core feed and agy- prefix resolution (`oc_agy.resolve_id`, pages of 200). |
-| `select` | Indexed stored role/program/socket/parent/execution selection and stored cards | None | No | Selected rows of stored cards; no implicit cap (paging is R4's). App inventory, Program Core feed, and `oc_agy.select` for launches, Conductor forks and `seat forks`. |
+| `list` | Only its matches: `execution_ids` by key, or `socket` through the `agy_versions_by_socket` index (Catalog-normalized), then `stored_state` for each | None | No | Paged `{rows, has_more, next_after, version}` by host_uuid, at most 200 rows and under 1 MiB a page; neither filter is refused `unfiltered_list` before any read, and more than 200 ids `limit_too_large` (part 1 R1 and R4). `oc_agy.records` with a socket or id filter only: socket lookup. |
+| `changes` | Indexed changed execution page and each execution's stored card | None | No | Indexed page of stored cards, at most 200 and under 1 MiB, optionally restricted to `ids`; with `hold_ms` (at most 30 s) the Reader holds it until a newer version (§5.8); no report is built for a read. App list follower, Program Core feed and agy- prefix resolution (`oc_agy.resolve_id`, pages of 200). |
+| `select` | Indexed stored role/program/socket/parent/execution selection and stored cards | None | No | Paged `{store, rows, has_more, next_after, version}` by host_uuid, at most 200 rows and under 1 MiB a page (part 1 R4). App inventory, Program Core feed, and `oc_agy.select` for launches, Conductor forks and `seat forks`. |
 | `inputs` | `agy_reads.inputs_page`: the `agy_receipts_by_acceptance` index range after `seen` through `newest` | None | No | O(page), at most `limit` (default 200) receipts; `{complete, inputs, has_more, next_after, version}`, the caller continues with `after`. Answers before the kept order is built (Conductor's ruling [ap:YBGCZ7]). Program Core input observation, History. |
 | `events` | `agy_reads.events_page`: `agy_event_order` rows `offset` to `offset+limit` of the current order epoch, each native row by its key | None | No | O(page); the pin's rows byte for byte; `epoch` names the order epoch, so a pager restarts across a rebuild's flip. `order_pending` (retry 1 s) until the first build. App conversation and Refine; History adapter. |
 | `turn_reply` | `agy_reads.turn_reply_page`: the receipt, the next same-generation receipt by the receipt index, then the order's identity range between their steps | None | No | O(the turn's rows); `order_pending` for a completed turn until the first build. `oc_agy.turn_reply` and socketless `wait_turn` / forks. |
@@ -272,6 +278,8 @@ The card is stored (`agy_cards`); `card` answers it, and every other stored read
 `version` and `card_version` (equal means current).
 `close`, `fork`, `resume` and `load` answer the stored `state` the same way as `launch`.
 `health.antigravity.backfill` = `{cards_pending, order_pending, failures, last_error, order_failures, order_last_error}`.
+`health.antigravity.card_computes_on_read` counts card computations made under a read, on the core and
+its Reader workers (§7 T3); no read computes one, so it reads 0.
 
 **The kept order** (§6 R3). `Store.agy_put` writes a native row's `agy_event_order` row in the same transaction
 (`INSERT OR IGNORE` one past the epoch's last `ord`; the first source generation keeps an identity). A new execution

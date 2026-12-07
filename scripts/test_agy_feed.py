@@ -15,6 +15,7 @@ from claude_headless import agy_reads
 from claude_headless.antigravity import Native, Runtime, owner_evidence, phase, terminal_error
 from claude_headless.agy_context import Transcript
 from claude_headless.agy_delivery import Delivery
+from claude_headless.errors import error_code
 from claude_headless.host import Host
 from claude_headless.store import Store
 from types import SimpleNamespace
@@ -253,8 +254,18 @@ def test_changes_paging_is_complete_through_and_has_no_extra_row_cap(feed):
     with feed.store.batch():
         for _ in range(505):
             put(feed, execution())
-    assert len(changes(feed, 0, 1000)['rows']) == 508
-    assert len(changes(feed, 0, 501)['rows']) == 501
+    # Part 1 R4 (§5.3): a limit above 200 is refused limit_too_large; pages of 200 reach every row.
+    with pytest.raises(ValueError) as refused:
+        changes(feed, 0, 1000)
+    assert error_code(refused.value) == 'limit_too_large'
+    seen, since = [], 0
+    while True:
+        page = changes(feed, since, 200)
+        seen += page['rows']
+        if not page['has_more']:
+            break
+        since = page['version']
+    assert len(seen) == 508 and len(changes(feed, 0, 200)['rows']) == 200
 
 
 def test_select_uses_exact_launch_facts_and_catalog_socket_normalization(feed):

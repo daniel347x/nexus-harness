@@ -399,9 +399,12 @@ def test_no_loop_step_grows_with_history(tmp_path, form, scale, record_property)
         if form == 'big_row':
             assert health['oversize_units'] >= 1  # the 2 MiB row travels as a frame by itself
             from claude_headless import agy_reads
-            events = agy_reads.answer(fx.runtime.store.db, 'events', execution_id=fx.record['execution_id'],
-                                      offset=0, limit=200)
-            assert any(r['textBytes'] == 2 * 1024 * 1024 for r in events['rows'])  # and reads whole
+            rows, offset = [], 0
+            while offset is not None:  # part 1 R4's byte rule: the 2 MiB row is a page by itself, read by next_offset
+                events = agy_reads.answer(fx.runtime.store.db, 'events', execution_id=fx.record['execution_id'],
+                                          offset=offset, limit=200)
+                rows, offset = rows + events['rows'], events['next_offset']
+            assert any(r['textBytes'] == 2 * 1024 * 1024 for r in rows)  # and reads whole
         if form == 'checkpoint_pages':
             assert outcomes.count('applied') >= 2  # a later page, completed by a later job
         record_property('sizes', json.dumps({k: health[k] for k in (
