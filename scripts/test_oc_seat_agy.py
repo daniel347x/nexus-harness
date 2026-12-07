@@ -519,6 +519,31 @@ def test_capability_and_readiness_are_explicit_without_new_deadline(host, monkey
     assert len(laps) == 4
 
 
+def test_wait_ready_keeps_polling_while_the_card_is_unpublished(host):
+    """Part 1 R2 ([ap:NQ6Z23] §5.7): a stored card behind the latest write answers phase unknown with card_pending or
+    card_stale. That is not a setup verdict: wait_ready keeps polling as for starting. Any other unknown still stops."""
+    eid = launch()
+    host.rows[eid].update(ready=False, phase="unknown", reasons=["card_pending"])
+    laps = []
+
+    def progress(_):
+        laps.append(1)
+        if len(laps) == 1:
+            host.rows[eid].update(phase="starting", reasons=[])
+        elif len(laps) == 2:
+            host.rows[eid].update(phase="unknown", reasons=["card_stale"])
+        elif len(laps) == 3:
+            host.rows[eid].update(ready=True, phase="unknown", reasons=["card_stale"])  # ready ends it, as before
+
+    assert oc_agy.wait_ready(host, eid, sleep=progress)["ready"]
+    assert len(laps) == 3
+    for reasons in (["card_stale", "native ownership is unknown"], [], None):
+        host.rows[eid].update(ready=False, phase="unknown", reasons=reasons)
+        with pytest.raises(oc_backend.SeatError) as stopped:
+            oc_agy.wait_ready(host, eid, sleep=lambda _: pytest.fail("an unknown with another reason was polled"))
+        assert stopped.value.exit_code == oc_backend.EXIT_UNKNOWN
+
+
 def test_parent_stamps_and_relationship_vocabulary_need_no_registry_binding(host):
     eid = launch()
     pid, program = oc_seat.quick_parent(eid)

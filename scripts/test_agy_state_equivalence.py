@@ -6,7 +6,14 @@ observing ``Runtime.state`` answers on a twin store: a copy of the store at that
 below. A mismatch is fixed by a missing ``reconcile_owned`` call site, never by observing in a read. The comparison
 ignores what only time or the new formats add: the read clock and age, the source's ``observed_at`` and
 ``reconciled``, and the stored-only ``version``/``card_version`` fields; the pin's full delivery report is compared as
-the bounded stored report (§5.5). The delayed-last-evidence cases are the owner-side observer's (R2-observer)."""
+the bounded stored report (§5.5). The delayed-last-evidence cases are the owner-side observer's (R2-observer).
+
+One named exception, the Conductor's ruling on this leg ([ap:4PCTQT], beside DECISION [ap:MBACWL] item 1): a hook runs
+``reconcile_owned`` where its old observe-and-reconcile pair sat, before the handling that consumes it ([ap:PPENCC]).
+So the results that hook's own handling creates (PostToolUse's retained result) or batches (PreInvocation's injection)
+are rechecked at the next boundary, where the pin's read rechecked them at once. At that hook only, their per-result
+recheck facts (``RECHECK``) are left out of the comparison; every derived field is still compared, and at the next
+boundary those facts must equal the pin's exactly, in the answer and in the stored result records."""
 import asyncio
 import copy
 import json
@@ -22,6 +29,8 @@ from claude_headless.store import Store, private_dir
 from test_agy_context import model_row, record_at, source_at
 from test_agy_delivery import post
 from test_agy_runtime import publish_cards
+
+RECHECK = ('observation_pending', 'observation_reason', 'proof', 'residency')
 
 
 def legacy_state(runtime, execution_id):
@@ -70,7 +79,7 @@ def legacy_state(runtime, execution_id):
 def normalized(state):
     """What both answers must agree on (see the module note)."""
     state = copy.deepcopy(state)
-    for key in ('version', 'card_version', 'card_pending', 'context_report'):
+    for key in ('version', 'card_version', 'card_pending'):
         state.pop(key, None)
     if 'results' in state['delivery']:
         state['delivery'] = agy_reads._bounded(state['delivery'])
@@ -110,6 +119,7 @@ class Fixture:
             'status': 'accepted', 'responded': False}, self.mid)
         self.native.save()
         self.twins = 0
+        self.owed = set()  # result ids whose recheck facts the next boundary must match exactly
 
     @property
     def eid(self):
@@ -126,6 +136,20 @@ class Fixture:
             instance_id=f'Fixture callback {event} {uuid.uuid4()}'))
         return json.loads(answer['response_text'])
 
+    def keys(self, kind):
+        return {row[0] for row in self.store.db.execute(
+            'SELECT record_key FROM agy_records WHERE kind=? AND host_uuid=?', (kind, self.native.sid))}
+
+    def handled_by(self, boundary):
+        """Run one hook; answer the result ids its own handling created, or batched in a batch it created."""
+        results, batches = self.keys('result'), self.keys('batch')
+        boundary()
+        handled = self.keys('result') - results
+        for key in self.keys('batch') - batches:
+            handled |= set(self.store.agy_get('batch', self.native.sid, key)['result_ids'])
+        assert handled
+        return handled
+
     def twin(self):
         """A copy of the primary store at this moment, with the pin's live session over it."""
         self.twins += 1
@@ -139,25 +163,51 @@ class Fixture:
         runtime.sessions[twin.sid] = twin
         return runtime, store
 
-    def assert_equivalent(self, boundary):
+    def assert_equivalent(self, boundary, handled=()):
         publish_cards(self.runtime)
         stored = agy_reads.stored_state(self.store.db, self.eid)
         assert stored['card_version'] == stored['version'], boundary
         runtime, store = self.twin()
         try:
             legacy = legacy_state(runtime, self.eid)
+            # The pin's read rechecked the results the last hook handled: here the boundary has, in the store too.
+            for rid in self.owed:
+                mine_result, pin_result = (one.agy_get('result', self.native.sid, rid) for one in (self.store, store))
+                assert {key: mine_result.get(key) for key in RECHECK} == {
+                    key: pin_result.get(key) for key in RECHECK}, (boundary, rid)
         finally:
             store.db.close()
         mine, pin = normalized(stored), normalized(legacy)
-        assert mine == pin, (boundary, sorted(key for key in set(mine) | set(pin) if mine.get(key) != pin.get(key)),
-                             sorted(key for key in set(mine['context']) | set(pin['context'])
-                                    if mine['context'].get(key) != pin['context'].get(key)))
+        compared = {result['result_id'] for result in mine['context']['delivery']['results']}
+        assert self.owed <= compared, (boundary, self.owed - compared)  # the owed facts are in the comparison
+        for answer in (mine, pin):
+            for result in answer['context']['delivery']['results']:
+                if result['result_id'] in handled:
+                    for key in RECHECK:
+                        result.pop(key, None)
+        assert mine == pin, (boundary, differences(mine, pin))
+        self.owed = set(handled)
         return stored
+
+
+def differences(mine, pin, path=''):
+    """Each leaf where the two answers differ, as ``(path, mine, pin)``."""
+    if isinstance(mine, dict) and isinstance(pin, dict):
+        return [found for key in sorted(set(mine) | set(pin), key=str)
+                for found in differences(mine.get(key), pin.get(key), f'{path}.{key}')]
+    if isinstance(mine, list) and isinstance(pin, list) and len(mine) == len(pin):
+        return [found for index, (one, other) in enumerate(zip(mine, pin))
+                for found in differences(one, other, f'{path}[{index}]')]
+    return [] if mine == pin else [(path, mine, pin)]
 
 
 def test_stored_state_equals_the_pin_after_every_boundary(tmp_path):
     fx = Fixture(tmp_path)
     try:
+        # The native hook order of a launched session (test_agy_lifecycle's peer): SessionStart, then per invocation
+        # PreInvocation, its rows and tool hooks, PostInvocation; Stop ends the turn.
+        fx.hook('SessionStart')
+        fx.assert_equivalent('SessionStart')
         fx.hook('PreInvocation', initialNumSteps=1, invocationNum=1)
         fx.assert_equivalent('first PreInvocation')
 
@@ -165,23 +215,31 @@ def test_stored_state_equals_the_pin_after_every_boundary(tmp_path):
         fx.write({'step_index': 1, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
                   'content': 'synthetic retained pointer'})
         result_hook = post(tmp_path, fx.native.record, b'synthetic required source', step=1)
-        asyncio.run(fx.runtime.hook(execution_id=fx.eid, generation=1, binding=fx.binding,
-                                    raw=canonical(result_hook), instance_id='Fixture PostToolUse'))
-        fx.assert_equivalent('PostToolUse with a retained Workflowy result')
+        retained = fx.handled_by(lambda: asyncio.run(fx.runtime.hook(
+            execution_id=fx.eid, generation=1, binding=fx.binding, raw=canonical(result_hook),
+            instance_id='Fixture PostToolUse')))
+        fx.assert_equivalent('PostToolUse with a retained Workflowy result', handled=retained)
+        fx.hook('PostInvocation', initialNumSteps=1, invocationNum=1)
+        fx.assert_equivalent('first PostInvocation')
 
-        response = fx.hook('PreInvocation', initialNumSteps=2, invocationNum=2)
-        assert response.get('injectSteps'), response
-        fx.assert_equivalent('PreInvocation that injects the result')
+        answers = []
+        injected = fx.handled_by(lambda: answers.append(fx.hook('PreInvocation', initialNumSteps=2, invocationNum=2)))
+        response, = answers
+        assert response.get('injectSteps') and injected == retained, response
+        fx.assert_equivalent('PreInvocation that injects the result', handled=injected)
 
         fx.write({'step_index': 2, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
                   'content': response['injectSteps'][0]['userMessage']}, model_row(3, input_tokens=300))
+        fx.hook('PostInvocation', initialNumSteps=3, invocationNum=2)
+        fx.assert_equivalent('second PostInvocation')
         fx.hook('Stop', fullyIdle=True, terminationReason='NO_TOOL_CALL', error='')
         fx.assert_equivalent('Stop')
 
         fx.native.prompt_response('rpc-1', {'id': 'rpc-1', 'result': {'stopReason': 'end_turn'}}, 99)
         fx.native.save()
         settled = fx.assert_equivalent('prompt response')
-        assert settled['phase'] == 'done' and settled['delivery']['complete'], settled['reasons']
+        assert settled['phase'] == 'done' and settled['delivery']['complete'], (
+            settled['phase'], settled['reasons'], settled['hook_coverage'])
 
         asyncio.run(fx.runtime.dispatch('context', execution_id=fx.eid, generation=1, binding=fx.binding))
         fx.assert_equivalent('bound context')

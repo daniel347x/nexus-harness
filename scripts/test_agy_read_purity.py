@@ -1,7 +1,8 @@
-"""Neon reads never write: part 1 of the destination build ([ap:NQ6Z23]), its N6 and N7.
+"""Neon reads never write: part 1 of the destination build ([ap:NQ6Z23]), its N1, N6 and N7.
 
 R1: ``Store.agy_put`` writes only on change, and the host refuses an unfiltered ``list`` while a filtered one reads only
-its own rows. R2 adds the stored-card and stored-``state`` checks to this file."""
+its own rows. R2: ``state`` and the stored feed reads (``changes``, ``select``, ``list``, unbound ``context``) write
+nothing and compute no card and no report; they answer the stored card (§5.5, §5.7)."""
 import ast
 import asyncio
 import inspect
@@ -13,11 +14,17 @@ import uuid
 
 import pytest
 
-from claude_headless import agy_reads
-from claude_headless.antigravity import Runtime
+from claude_headless import agy_context, agy_reads, antigravity
+from claude_headless.agy_context import Transcript
+from claude_headless.agy_delivery import Delivery
+from claude_headless.antigravity import Native, Runtime
 from claude_headless.errors import error_code, failure_envelope
 from claude_headless.host import Host
 from claude_headless.store import Store
+from test_agy_runtime import observation_owner  # noqa: F401  (the U2 fixture)
+from test_session_lifecycle_neon_reads import settle
+
+WRITING_SQL = ('INSERT ', 'UPDATE ', 'DELETE ', 'REPLACE ', 'COMMIT', 'BEGIN', 'SAVEPOINT', 'RELEASE')
 
 
 def execution(**values):
@@ -204,3 +211,91 @@ def test_filtered_list_reads_only_its_rows(feed, monkeypatch):
     # N7, read from the code: no list comprehension (or generator) over executions is left in Runtime.dispatch.
     tree = ast.parse(textwrap.dedent(inspect.getsource(Runtime.dispatch)))
     assert not [node for node in ast.walk(tree) if isinstance(node, (ast.ListComp, ast.GeneratorExp))]
+
+
+def forbid_observation_and_cards(patch, store):
+    """N1, and §5.7's work bound: a Neon read calls none of the observe-and-reconcile steps, writes no record and
+    computes no card or report."""
+    def forbidden(*args, **kwargs):
+        raise AssertionError('a Neon read observed, reconciled, wrote or computed a card or report')
+    for owner, name in ((Transcript, 'observe'), (Transcript, 'rows'), (Delivery, 'reconcile'), (Delivery, 'report'),
+                        (Native, 'reconcile_receipts'), (Native, 'reconcile_background_tasks'),
+                        (Runtime, 'missing_hooks'), (Runtime, 'reconcile_owned'), (agy_reads, 'card_body'),
+                        (agy_context, 'context_report'), (antigravity, 'context_report'), (store, 'agy_put')):
+        patch.setattr(owner, name, forbidden)
+
+
+def test_state_writes_nothing(observation_owner, monkeypatch):
+    """§6 R2 (N1): the U2 fixture's ``state``, through ``Runtime.dispatch`` (the stored-read route on the core), with
+    its card current, then stale, then absent: no record write, no commit, no sync, no version change, and nothing
+    observed, reconciled or computed. A stale or absent card answers phase unknown (``card_stale`` or
+    ``card_pending``) with ``delivery.complete`` null, never a card computed for the read."""
+    owner = observation_owner
+    settle(owner)
+    runtime, store, eid = owner.runtime, owner.runtime.store, owner.record['execution_id']
+
+    def read_purely(execution_id):
+        syncs, statements = [], []
+        before = (store.agy_version(), store.commit_seq, store.db.total_changes, list(store.db.iterdump()))
+        with monkeypatch.context() as blocked:
+            forbid_observation_and_cards(blocked, store)
+            blocked.setattr(store, 'sync_hook', syncs.append)
+            store.db.set_trace_callback(statements.append)
+            try:
+                state = asyncio.run(runtime.dispatch('state', execution_id=execution_id))
+            finally:
+                store.db.set_trace_callback(None)
+        assert syncs == [] and not store.db.in_transaction
+        assert not [sql for sql in statements if sql.lstrip().upper().startswith(WRITING_SQL)], statements
+        assert (store.agy_version(), store.commit_seq, store.db.total_changes, list(store.db.iterdump())) == before
+        return state
+
+    state = read_purely(eid)
+    assert state['phase'] == 'done' and state['delivery']['complete'] and state['card_version'] == state['version']
+    assert state['context']['generation'] == 1 and state['pending_message_uuids'] == []
+
+    # A record write after the publication leaves the card stale: the read still only reads.
+    owner.record['labels'] = {**owner.record['labels'], 'note': 'a later boundary wrote this'}
+    owner.session.save()
+    stale = read_purely(eid)
+    assert stale['phase'] == 'unknown' and stale['reasons'] == ['card_stale']
+    assert stale['delivery']['complete'] is None and stale['card_version'] < stale['version']
+    assert stale['labels']['note'] == 'a later boundary wrote this'  # the record itself is current
+
+    # An execution whose card was never published answers card_pending.
+    fresh = execution()
+    put(SimpleNamespace(store=store), fresh)
+    pending = read_purely(fresh['execution_id'])
+    assert pending['phase'] == 'unknown' and pending['reasons'] == ['card_pending'] and pending['card_pending']
+    assert pending['card_version'] is None and pending['delivery']['complete'] is None
+    assert pending['context'] == agy_reads.CONTEXT_PENDING
+
+
+def test_select_and_changes_build_no_report(observation_owner, monkeypatch):
+    """§6 R2 (§5.7's work bound): with the execution's card stored, ``changes``, ``select``, a filtered ``list`` and
+    the unbound ``context``, through ``Runtime.dispatch``, never build a delivery report, a card or a context report:
+    a ``Delivery.report`` spy sees no call, and each row is the stored card at its version."""
+    owner = observation_owner
+    settle(owner)
+    runtime, store, record = owner.runtime, owner.runtime.store, owner.record
+    eid = record['execution_id']
+    calls = []
+    for owner_, name in ((Delivery, 'report'), (agy_reads, 'card_body'), (agy_context, 'context_report'),
+                         (antigravity, 'context_report')):
+        original = getattr(owner_, name)
+        monkeypatch.setattr(owner_, name, lambda *args, _name=name, _original=original, **kwargs: (
+            calls.append(_name), _original(*args, **kwargs))[1])
+    _, stored_body = agy_reads.stored_card(store.db, record['host_uuid'])
+
+    def dispatch(operation, **params):
+        return asyncio.run(runtime.dispatch(operation, **params))
+
+    for answer in (dispatch('changes'), dispatch('changes', since=0, limit=1),
+                   dispatch('select', by='execution_id', value=eid), dispatch('select', by='socket', value=record['socket'])):
+        row, = answer['rows']
+        assert row['card_version'] == row['version'] and row['phase'] == 'done' and row['delivery']['complete']
+        assert {key: row[key] for key in stored_body} == stored_body  # the stored card, as written
+    listed, = dispatch('list', execution_ids=[eid])
+    assert listed['phase'] == 'done' and listed['card_version'] == listed['version']
+    assert dispatch('context', execution_id=eid, generation=1) == stored_body['context']
+    assert calls == []

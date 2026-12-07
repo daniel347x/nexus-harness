@@ -745,8 +745,8 @@ def test_absent_hooks_are_visible_without_a_hook_reporting_its_failure(tmp_path)
             assert 'Stop' in state['hook_coverage']['missing']
             assert state['delivery']['required_incomplete']
             assert rig.host.store.agy_records('result', session.sid)[0]['state'] == 'incomplete'  # proofs stay in the result records
-            # No hook ever arrived, so no boundary stored a context report (part 1 R2, §5.5): no occupancy.
-            assert state['context'].get('occupancy') is None
+            # No hook ever arrived, so the card's context report (part 1 R2, §5.5) has no observed transcript: no occupancy.
+            assert state['context'].get('occupancy') is None and not state['context']['ok']
         finally:
             await rig.finish()
     asyncio.run(scenario())

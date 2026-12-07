@@ -1824,11 +1824,11 @@ class Runtime:
     # ]
     def reconcile_owned(self, view):
         """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2), over ``view`` (a ReconcileView): observe the
-        transcript, reconcile delivery, the missing-hook check, receipts and background tasks, then store the context
-        report with the execution record and, last, mark the source reconciled. Every effect goes through
-        ``view.store``. Called at native boundaries (the hook, the prompt response, the bound ``context``, the exit,
-        a fork's source) and by the observer on a shadow view; never from a read. Answers the observation's
-        continuity."""
+        transcript, reconcile delivery, the missing-hook check, receipts and background tasks, save the execution
+        record and, last, mark the source reconciled. Every effect goes through ``view.store``. The context report is
+        not stored here: the card publisher computes it in ``card_body`` (DECISION [ap:MBACWL] item 1). Called at
+        native boundaries (the hook, the prompt response, the bound ``context``, the exit, a fork's source) and by the
+        observer on a shadow view; never from a read. Answers the observation's continuity."""
         source = view.transcript.observe(view.hook_reference)
         view.delivery.reconcile(view.transcript.rows(), source)
         if any(call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
@@ -1836,7 +1836,6 @@ class Runtime:
             self.missing_hooks(view, 0)
         Native.reconcile_receipts(view)
         Native.reconcile_background_tasks(view)
-        view.record['context_report'] = context_report(view.store, view.record, view.delivery)
         view.save()
         generation = view.record['generation']
         stored = view.store.agy_get('source', view.sid, generation)
@@ -2799,7 +2798,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Run every native verb on the host core loop. state, list, changes, select and context without a binding are stored reads, answered by agy_reads.answer on the core (until the Reader routes them): no observation, no write, no card computed; inputs, events and turn_reply stay stored reads here. Mutations and native boundaries (launch, send, close, fork, resume, load, hooks, the bound context) await the existing ACP owner and answer the stored state.,
+    #   comment=Run every native verb on the host core loop. state, list, changes, select and context without a binding are stored reads, answered by agy_reads.answer on the core (until the Reader routes them): no observation, no write, no card computed; inputs, events and turn_reply stay stored reads here. Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
@@ -2839,7 +2838,6 @@ class Runtime:
             session = self.sessions.get(record['host_uuid'])
             if session and session.last_hook_reference:
                 self.reconcile_owned(session.view())  # the generation's own helper: a native boundary (§5.6)
-                return copy.deepcopy(session.record['context_report'])
             delivery = session.delivery if session else Delivery(self.store, record)
             return context_report(self.store, session.record if session else record, delivery)
         if operation == '_hook':

@@ -432,8 +432,9 @@ def test_natural_hooks_and_acp_response_store_done_without_a_state_read(tmp_path
             assert session.record['setup_complete']
             # Launch has already answered its state. From here only the feed may be read.
             monkeypatch.setattr(agy_reads, 'stored_state', lambda *a, **k: pytest.fail('No state read allowed.'))
-            # The context report is computed at each native boundary and stored with the record ([ap:NQ6Z23] §5.6),
-            # so the hooks compute it; reads only answer the stored one.
+            # No boundary on the loop computes a context report: the card publisher computes it off the loop, in
+            # agy_reads.card_body (DECISION [ap:MBACWL] item 1); only the bound context computes one fresh.
+            monkeypatch.setattr(antigravity, 'context_report', lambda *a, **k: pytest.fail('No context read allowed.'))
             eid, mid = session.record['execution_id'], str(uuid.uuid4())
             await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=1,
                                   message_uuid=mid, original='ordinary work', submitted='ordinary work')

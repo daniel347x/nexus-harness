@@ -15,7 +15,7 @@ from .errors import LIMIT_TOO_LARGE, UNFILTERED_LIST, coded
 LIST_LIMIT = 200  # rows one filtered `list` answers (§5.3); more is refused, never cropped
 ID_LIST_CAP = 200  # ids a stored delivery report keeps per list, its full length under <name>_count (§5.5)
 CARD_PENDING, CARD_STALE = 'card_pending', 'card_stale'
-NO_BOUNDARY = {'ok': False, 'reason': 'no boundary yet'}
+CONTEXT_PENDING = {'ok': False, 'reason': 'card_pending: the context report is published with the card'}
 OPERATIONS = ('state', 'list', 'changes', 'select', 'context')
 _RECORD_KEYS = ('execution_id', 'host_uuid', 'native_session_id', 'generation', 'role', 'agent', 'model', 'effort',
                 'program', 'socket', 'parent', 'last_input_uuid', 'last_input_at', 'owner', 'durability',
@@ -200,15 +200,21 @@ def _bounded(report):
 #   id=opc@agy_card,
 #   slice_labels=opc-neon-host,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one card function and the only writer of agy_cards.body, run by the card publisher in a worker thread over its own read-only connection: record identity and writer occupancy, the work_status projection of a full stored delivery report (an unreconciled source reads observation_pending), that report bounded to scalars and id lists, and the stored context report; never run for a read.,
+#   comment=The one card function and the only writer of agy_cards.body, run by the card publisher in a worker thread over its own read-only connection: record identity and writer occupancy, the work_status projection of a full stored delivery report (an unreconciled source reads observation_pending), that report bounded to scalars and id lists, and the context report computed here from the stored records (the publication's clock); never run for a read.,
 # ]
 def card_body(store_like, record):
     """One execution's card from its stored records (§5.5): today's card without ``version``, ``agy_version``,
     ``updated_at`` and ``recency`` (a read adds those from ``agy_versions``), plus ``delivery_report`` and
-    ``context``. A pure function of the execution's stored records."""
+    ``context``. A pure function of the execution's stored records, stamped with the publication's clock.
+
+    ``context`` is ``context_report`` computed here, off the loop, from the same stored records: the Conductor's
+    ruling (DECISION [ap:MBACWL] item 1), a named deviation from §5.5/§5.6's "saved with the execution record", so
+    the report never lags the boundary's own handling and its history-sized decode never runs on the loop."""
+    from .agy_context import context_report
     from .agy_delivery import Delivery
     from .antigravity import work_status
-    report = Delivery(store_like, record, create=False).report()
+    delivery = Delivery(store_like, record, create=False)
+    report = delivery.report()
     source = store_like.agy_get('source', record['host_uuid'], record['generation']) or {}
     if source.get('reconciled') is False:
         # A partial observation never reads settled (§5.6): the observer has not finished applying it.
@@ -221,12 +227,21 @@ def card_body(store_like, record):
                 'incomplete_count': len(report['incomplete_result_ids']),
                 'source': 'stored host delivery report'},
             'delivery_report': _bounded(report),
-            'context': copy.deepcopy(record.get('context_report') or NO_BOUNDARY)}
+            'context': context_report(store_like, record, delivery)}
+
+
+def _card_context(record, card):
+    """The context report a read answers: the stored card's, when it is this generation's; else ``card_pending``.
+    A stale card's report is the last one published, stamped with its own ``as_of``."""
+    context = (card or {}).get('context')
+    if isinstance(context, dict) and context.get('generation') == record.get('generation'):
+        return copy.deepcopy(context)
+    return copy.deepcopy(CONTEXT_PENDING)
 
 
 def _unsettled(record, card, reason):
     """The card a read answers while the stored one is stale or absent (§5.7): phase unknown, delivery.complete null,
-    and the record-derived fields from the record. Never a computed card."""
+    and the record-derived fields from the record. Never a computed card or report."""
     from .antigravity import work_status
     status = work_status(record, _NO_REPORT)
     status.update(phase='unknown', delivery_attention=None, reasons=[reason])
@@ -240,7 +255,7 @@ def _unsettled(record, card, reason):
         'reason': reason, 'total_results': None, 'states': {}, 'source': 'stored host delivery report'})
     report['complete'] = None
     return {**_record_fields(record), **status, 'busy': False, 'delivery': summary, 'delivery_report': report,
-            'context': copy.deepcopy(record.get('context_report') or NO_BOUNDARY), 'card_pending': card is None}
+            'context': _card_context(record, card), 'card_pending': card is None}
 
 
 def card_row(conn, record, version, updated_at):
@@ -285,7 +300,6 @@ def stored_state(conn, execution_id):
         card = _unsettled(record, card, CARD_STALE if card is not None else CARD_PENDING)
     answer = copy.deepcopy(record)
     answer.pop('system_prompt', None)
-    answer.pop('context_report', None)
     if last_receipt and isinstance(last_receipt.get('result_boundary'), dict):
         answer['last_input_result_boundary'] = copy.deepcopy(last_receipt['result_boundary'])
     answer['delivery'] = card['delivery_report']
@@ -294,7 +308,7 @@ def stored_state(conn, execution_id):
     answer.update({key: value for key, value in projected.items()
                    if key != 'terminal_error' or 'terminal_error' in record})
     answer['pending_message_uuids'] = list(record.get('pending_inputs') or [])
-    answer['context'] = card['context'] if 'context' in card else copy.deepcopy(NO_BOUNDARY)
+    answer['context'] = card['context']
     answer['work'] = {key: record.get(key) for key in (
         'own_turn', 'tasks', 'wake_pending', 'fully_idle', 'active_response', 'owner', 'terminal_error')}
     answer['work']['pending_message_uuids'] = answer['pending_message_uuids']
@@ -345,12 +359,14 @@ def _listed(conn, execution_ids=None, socket=None, **_):
 
 
 def _context(conn, execution_id, generation, **_):
-    """``context`` from any caller but the generation's own helper: the stored report, never an observation."""
+    """``context`` from any caller but the generation's own helper: the stored card's report, never an observation
+    or a computed report; ``card_pending`` until this generation's card is published."""
     from .antigravity import host_id
-    record = get(conn, 'execution', host_id(execution_id))
+    sid = host_id(execution_id)
+    record = get(conn, 'execution', sid)
     if record is None or type(generation) is not int or generation != record['generation']:
         raise ValueError('Antigravity context names no current generation')
-    return copy.deepcopy(record.get('context_report') or NO_BOUNDARY)
+    return _card_context(record, stored_card(conn, sid)[1])
 
 
 # @beacon[
