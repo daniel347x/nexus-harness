@@ -340,9 +340,33 @@ def test_reconstruct_only_marks_the_close_until_the_post_serve_act(feed, monkeyp
         assert not feed.close_tasks and process.returncode is None
         with pytest.raises(host.SendBusy, match='closing'):
             await adopted.send(1, '00000000-0000-4000-8000-000000000004', 'Input.', 'Input.')
-        await asyncio.wait_for(close_task.start(feed, adopted, first_step='terminate'), 2)
-        assert record['close']['state'] == 'closed' and session.sid not in feed.sessions
-        assert calls == []
+        feed.host.server = None
+
+        async def idle_publisher():
+            await asyncio.Event().wait()
+
+        async def no_background_work(*args):
+            return None
+
+        feed.card_publisher = idle_publisher
+        feed._observer_spawn = no_background_work
+        feed.scan_schedule_prefix = no_background_work
+        await feed.start()
+        try:
+            if reason == 'reconstruct':
+                task = feed.close_tasks[session.sid]
+                assert not task.done() and process.returncode is None
+            else:
+                assert not feed.close_tasks  # failed setup is handed to the paced collector after serve
+                task = None
+            feed.host.server = SimpleNamespace()
+            close_task.served(feed.host)
+            task = task or close_task.start(feed, adopted, first_step='terminate')
+            await asyncio.wait_for(asyncio.shield(task), 2)
+            assert record['close']['state'] == 'closed' and session.sid not in feed.sessions
+            assert calls == []
+        finally:
+            await feed.stop()
     asyncio.run(scenario())
 
 

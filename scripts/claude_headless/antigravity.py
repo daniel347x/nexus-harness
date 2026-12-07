@@ -1843,6 +1843,13 @@ class Runtime:
                 await asyncio.gather(*(event.wait() for event in session.catchup.values()))
                 if (session.record.get('close') or {}).get('state') != 'closing' and not session.record.get('close_pending'):
                     session.ready.set()
+            if session.record.get('close_pending') == 'reconstruct':
+                from . import close_task
+                evidence = session.record.get('owner_evidence') or {}
+                close_task.start(self, session,
+                    first_step='release' if evidence.get('process_absent') else 'terminate')
+                # The task waits for Host.serve's bind. A failed setup remains
+                # the collector's paced post-serve act, never a start-up pass.
         self.observer.stopping = False
         await self._observer_spawn()
         task = asyncio.create_task(self.scan_schedule_prefix())
