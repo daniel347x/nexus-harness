@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""oc.sh neon_close — close idle Neon (Antigravity) sessions by hand, without loading the host it relieves.
+"""oc.sh neon_close — a by-hand stop-gap: close idle Neon (Antigravity) sessions without loading the host.
 
-Design rev 2.1 [ap:E7O4O0] §9 proposal 2 (with §4.2 and §4.6): until a Neon collector exists, an operator closes the
-settled seats of finished jobs by hand with the existing idle-guarded close (`oc_agy.close`). A close ends the
-generation's processes, deletes nothing and leaves the conversation resumable; its residual risk (ticket [ap:HN2K34]:
-work the runtime starts during the close) is accepted for a finished seat. Nothing here runs on a timer.
+Design rev 2.1 [ap:E7O4O0] §9 proposal 2 (with §4.2 and §4.6): until automatic Neon closing exists, an operator
+closes the settled seats of finished work by hand with the existing idle-guarded close (`oc_agy.close`). A close ends
+the generation's processes, deletes nothing and leaves the conversation resumable; its residual risk (ticket
+[ap:HN2K34]: work the runtime starts during the close) is accepted for a finished seat. Nothing here runs on a timer,
+and it is not the fix: the collector of design §4.2 is.
 
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh neon_close           # dry run
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh neon_close --apply   # close them
@@ -13,20 +14,26 @@ work the runtime starts during the close) is accepted for a finished seat. Nothi
 Host-light by construction:
   * Candidates come from the host's stored, paged `changes` feed: stored cards, no transcript read, no reconciliation,
     no write, a page at a time. Never `oc_agy.records()` or an unfiltered `list`, which runs `state` for every stored
-    execution on the host's one loop and answered with replies up to ~14 MB (design §6.1).
-  * Program facts are local files only: the seal ledger and the 📇 program cards.
-  * Closes go one at a time, by exact id and generation, `only_if_idle`, 2 s apart, each after a fresh stored card of
-    that one session. Host `health` is read before, every ten closes and after; the run stops when
-    `load.loop_lag_ms_max_60s` passes 2 s (or health cannot be read), and on a timed-out or uncertain close.
+    execution on the host's one loop and answered with replies up to ~14 MB (design §6.1). The end of a candidate's
+    last turn is one keyed stored read (`receipt`: its ACP response time, which ends the episode, §2.2).
+  * Owner and waiter facts are local, read-only: the seal ledger and the 📇 program cards; the engine store's live
+    Switchboard watches, commitments, Dan's wait marks and busy sessions (`Store.reader`); process command lines.
+  * Closes go one at a time, by exact id and generation, `only_if_idle`, 2 s apart, each after a fresh look at that
+    one session. Host `health` is read before, after the census, after every ten closes and at the end; the run stops
+    when `load.loop_lag_ms_max_60s` passes 2 s (or health cannot be read), and on a timed-out or uncertain close.
 
-Eligible (anything in doubt is skipped, with its reason in the table):
-  * a job session (quick worker, helper, dispatched seat or fork) idle 3 h or more since its last input, or
-  * any job or Conductor session whose program is done (its card's current Result) or sealed (the seal ledger),
-and in either case settled now: phase done, native state ready, socket not occupied (turn, inputs, tasks and wake
-positively empty) and no record write for 15 minutes (the design's job grace; a write means it just finished or
-someone is reading it). Never a Manager, a Conductor of a program that is not done or sealed, a standing seat, a
-parked base, or a session with no lifetime class or kind stamped. Sessions the host does not own (legacy pipe
-transport, uncertain ownership) are listed apart: `oc_agy.close` refuses them by design.
+Eligible (Desk-355's limits, DR-20261207-002 [ap:LSZJ7J]; anything in doubt is skipped with its reason):
+  * a job (quick worker, helper, dispatched seat, fork) or Conductor session whose program is done (its card's current
+    Result) or sealed (the seal ledger): no live owner. A session of a running, halted or unknown program, or with no
+    program, is held;
+  * no live waiter: no live Switchboard watch on it, no live watch or commitment on its socket, no Dan's wait mark on
+    its program, no busy session on its socket, no process command line naming it or its socket, and for a Conductor
+    no armed wait of its own;
+  * settled now: phase done, native state ready, socket not occupied (turn, inputs, tasks and wake positively empty),
+    and its last turn's response recorded at least 15 minutes ago (the design's job grace).
+Never a Manager, a standing seat, a parked base, or a session with no lifetime class or kind stamped. Sessions the
+host does not own (legacy pipe transport, uncertain ownership) are listed apart: `oc_agy.close` refuses them by design.
+A plain `oc_seat.sh wait` run in a background shell is stored nowhere; only its process command line can show it.
 
 Every run writes one JSONL log under ~/.local/state/opencode-companion/neon-close/.
 """
@@ -47,13 +54,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_agy  # noqa: E402
 import oc_backend  # noqa: E402
 
-IDLE_HOURS = 3.0          # a finished job's idle time since its last input (the RECON's reading of design §9)
-QUIET_MINUTES = 15.0      # no record write for the design's job grace (§4.2)
+GRACE_MINUTES = 15.0      # the last turn ended at least this long ago (the design's job grace, §4.2)
 GAP_SECONDS = 2.0         # between closes
 LAG_STOP_MS = 2000.0      # stop when the host's loop lag passes 2 s
-HEALTH_EVERY = 10         # closes between health reads
+HEALTH_EVERY = 10         # closes between health reads: the first falls at the end of the first batch of ten
 PAGE_SIZE = 10            # stored cards per `changes` page
-PAGE_PAUSE = 0.3          # seconds between census pages
+PAGE_PAUSE = 0.3          # seconds between census pages and between receipt reads (x 1/3)
 MAX_PAGES = 5000          # a runaway-cursor guard, far above any real store
 STATE_DIR = (Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
              / "opencode-companion" / "neon-close")
@@ -62,6 +68,7 @@ NEVER = {"manager": "a Manager: never closed here",
          "standing": "a standing seat: held by its tenure",
          "base": "a parked warm base: held by its claim",
          "unknown": "no lifetime class or kind stamped: held (design §3.1)"}
+PENDING = object()        # classify: the last turn's end is not read yet
 
 
 class Stop(Exception):
@@ -74,6 +81,15 @@ def utc(ts: float | None = None) -> str:
 
 def short(eid: str) -> str:
     return str(eid)[:12]
+
+
+def core_of(value) -> str | None:
+    """`ABC123` from `[ap:ABC123]` or a bare core; None otherwise."""
+    if isinstance(value, str):
+        match = re.fullmatch(r"\s*(?:\[ap:)?([A-Za-z0-9]{6})\]?\s*", value)
+        if match:
+            return match.group(1).upper()
+    return None
 
 
 # ------------------------------------------------------------------------------------------------ stored facts
@@ -98,13 +114,11 @@ def lifetime(card: dict) -> str:
 
 
 def program_core(card: dict) -> str | None:
-    """The session's program core (`ABC123`) from its record or a Conductor's `program_core` label; None for none."""
+    """The session's program core from its record or a Conductor's `program_core` label; None for none."""
     labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
     for value in (card.get("program"), labels.get("program"), labels.get("program_core")):
-        if isinstance(value, str):
-            match = re.fullmatch(r"\s*(?:\[ap:)?([A-Za-z0-9]{6})\]?\s*", value)
-            if match:
-                return match.group(1).upper()
+        if core := core_of(value):
+            return core
     return None
 
 
@@ -144,24 +158,84 @@ def program_states(cores) -> tuple[dict, list[str]]:
     return states, problems
 
 
+def stored_waiters(path=None) -> tuple[dict | None, str | None]:
+    """Who still waits on or works beside a session, from the engine store read-only (`Store.reader`):
+    {targets: {session: owner}, sockets: {core: what}, conductor_waits: {program core}, dan_waits: {program core},
+    busy: {socket core: [session ids]}}, or (None, why) when the store cannot be read (then nothing is eligible)."""
+    try:
+        from engine.store import Store
+        store = Store.reader(path)
+    except Exception as error:   # noqa: BLE001
+        return None, f"engine store unreadable ({type(error).__name__}: {error})"
+    facts = {"targets": {}, "sockets": {}, "conductor_waits": set(), "dan_waits": set(), "busy": {}}
+    try:
+        for row in store.read("SELECT target, socket, program, owner FROM sb_watches WHERE state <> 'closed'"):
+            if row["target"]:
+                facts["targets"].setdefault(row["target"], row["owner"])
+            if core := core_of(row["socket"]):
+                facts["sockets"].setdefault(core, f"a live {row['owner']} watch")
+            if str(row["owner"] or "").startswith("conductor:") and (core := core_of(row["owner"][10:])):
+                facts["conductor_waits"].add(core)
+        for row in store.read("SELECT socket FROM sb_commitments WHERE state IN ('armed','held','suspended')"):
+            if core := core_of(row["socket"]):
+                facts["sockets"].setdefault(core, "a live Switchboard commitment")
+        for row in store.read("SELECT program FROM seats_waits WHERE cleared_at IS NULL"):
+            if core := core_of(row["program"]):
+                facts["dan_waits"].add(core)
+        for row in store.read("SELECT id, socket FROM meta_sessions WHERE busy=1 AND socket IS NOT NULL"):
+            if core := core_of(row["socket"]):
+                facts["busy"].setdefault(core, []).append(row["id"])
+    except Exception as error:   # noqa: BLE001 - a missing table or a locked file: not known, so nothing is eligible
+        return None, f"engine store unreadable ({type(error).__name__}: {error})"
+    finally:
+        store.close()
+    return facts, None
+
+
+def process_lines(proc: Path = Path("/proc")) -> list[str]:
+    """Command lines of the companion's scripts now running (a CLI wait, a doorbell, a steer), never this process."""
+    lines, me = [], os.getpid()
+    for entry in proc.iterdir():
+        if not entry.name.isdigit() or int(entry.name) == me:
+            continue
+        try:
+            text = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if ("oc_" in text or "oc.sh" in text) and "oc_neon_close" not in text and "neon_close" not in text:
+            lines.append(text)
+    return lines
+
+
+def local_facts() -> dict:
+    """The waiter facts that change between closes, read again before each one."""
+    waiters, problem = stored_waiters()
+    try:
+        processes = process_lines()
+    except OSError as error:
+        processes, problem = None, problem or f"process table unreadable ({error})"
+    return {"waiters": waiters, "processes": processes, "problem": problem}
+
+
 # @beacon[
 #   id=oc-neon-close@classify,
 #   slice_labels=opc-neon-host,
 #   kind=ast,
-#   comment=The by-hand close rule over one stored Neon card: never a Manager, a Conductor of a program not done or sealed, a standing seat, a base or an unstamped class; a job idle 3 h since its last input, or any job or Conductor of a done or sealed program, and only when settled now (phase done, state ready, socket not occupied, no record write for 15 min). Owners the host does not hold are listed apart; anything in doubt is skipped with its reason.,
+#   comment=The by-hand stop-gap's close rule over one stored Neon card (Desk-355 limits): never a Manager, a standing seat, a base or an unstamped class; only a job or Conductor of a done or sealed program (no live owner); no live waiter (a Switchboard watch on it, a watch or commitment on its socket, Dan's wait mark, a busy session on its socket, a process naming it, a Conductor's own armed waits); settled now (phase done, state ready, socket not occupied) and its last turn's response at least 15 min old. Owners the host does not hold are listed apart; anything in doubt is skipped with its reason.,
 # ]
-def classify(card: dict, *, now: float, programs: dict, pipe_ids=(), idle_hours: float = IDLE_HOURS,
-             quiet_minutes: float = QUIET_MINUTES) -> dict:
-    """One row of the table: verdict close · skip · gone · unattached, with the reason."""
+def classify(card: dict, *, now: float, programs: dict, facts: dict, pipe_ids=(), ended_at=PENDING,
+             grace_minutes: float = GRACE_MINUTES) -> dict:
+    """One row of the table: verdict close · skip · gone · unattached, or `pending` while only the last turn's end
+    (`ended_at`, its receipt's response time) is still to read."""
     eid = card.get("execution_id") or card.get("id")
-    core = program_core(card)
-    started = card.get("last_input_at") or card.get("created") or card.get("first_launched_at")
-    updated = card.get("updated_at")
+    core, socket = program_core(card), core_of(card.get("socket"))
+    last_input = card.get("last_input_at")
     row = {"execution_id": eid, "generation": card.get("generation"), "class": lifetime(card),
            "program": f"[ap:{core}]" if core else None, "program_state": programs.get(core) if core else None,
-           "phase": card.get("phase"), "owner": card.get("owner"), "agent": card.get("agent"),
-           "idle_hours": round((now - started) / 3600, 1) if type(started) in (int, float) else None,
-           "quiet_minutes": round((now - updated) / 60, 1) if type(updated) in (int, float) else None}
+           "socket": f"[ap:{socket}]" if socket else None, "phase": card.get("phase"), "owner": card.get("owner"),
+           "agent": card.get("agent"), "last_input_uuid": card.get("last_input_uuid"),
+           "input_hours": round((now - last_input) / 3600, 1) if type(last_input) in (int, float) else None,
+           "ended_hours": (round((now - ended_at) / 3600, 2) if type(ended_at) in (int, float) else None)}
 
     def verdict(kind, reason):
         return {**row, "verdict": kind, "reason": reason}
@@ -175,27 +249,45 @@ def classify(card: dict, *, now: float, programs: dict, pipe_ids=(), idle_hours:
     klass, state = row["class"], row["program_state"]
     if klass in NEVER:
         return verdict("skip", NEVER[klass])
-    program_over = state in ("done", "sealed")
-    if klass == "conductor" and not program_over:
-        return verdict("skip", f"a Conductor of a program that is not done or sealed ({state or 'no program'})")
-    if program_over:
-        rule = f"program {state}"
-    elif row["idle_hours"] is None:
-        return verdict("skip", "no input or launch time stored")
-    elif row["idle_hours"] < idle_hours:
-        return verdict("skip", f"last input {row['idle_hours']} h ago (< {idle_hours:g} h)")
-    else:
-        rule = f"finished job, idle {row['idle_hours']} h"
+    # no live owner: only a done or sealed program's sessions
+    if core is None:
+        return verdict("skip", "no program recorded: its owner cannot be established")
+    if state not in ("done", "sealed"):
+        who = "a Conductor of a program" if klass == "conductor" else "its program"
+        return verdict("skip", f"{who} is {state or 'unknown'}, not done or sealed: a live owner")
+    # settled now
     if row["phase"] != "done":
         return verdict("skip", f"phase {row['phase']}, not done")
     if card.get("state") != "ready":
         return verdict("skip", f"native state {card.get('state')}, not ready")
     if card.get("occupied") is not False:
         return verdict("skip", "turn, inputs, tasks or wake not positively empty (socket occupied)")
-    if row["quiet_minutes"] is None or row["quiet_minutes"] < quiet_minutes:
-        return verdict("skip", f"record written {row['quiet_minutes']} min ago (< {quiet_minutes:g} min: "
-                               "just finished, or someone is reading it)")
-    return verdict("close", rule)
+    # no live waiter
+    waiters, processes = facts.get("waiters"), facts.get("processes")
+    if waiters is None or processes is None:
+        return verdict("skip", f"waiter facts unknown ({facts.get('problem') or 'unread'}): not closed")
+    if eid in waiters["targets"]:
+        return verdict("skip", f"a live {waiters['targets'][eid]} watch waits on it")
+    if socket and socket in waiters["sockets"]:
+        return verdict("skip", f"{waiters['sockets'][socket]} on its socket")
+    if socket and [s for s in waiters["busy"].get(socket, ()) if s != eid]:
+        return verdict("skip", f"another session is busy on its socket ({short(waiters['busy'][socket][0])})")
+    if core in waiters["dan_waits"]:
+        return verdict("skip", "Dan's wait mark stands on its program")
+    if klass == "conductor" and core in waiters["conductor_waits"]:
+        return verdict("skip", "a Conductor with armed waits of its own")
+    names = [n for n in (eid, str(eid)[4:], f"[ap:{socket}]" if socket else None) if n]
+    if any(n in line for line in processes for n in names):
+        return verdict("skip", "a running process names it or its socket (a wait or a steer)")
+    # its last turn ended long enough ago
+    if ended_at is PENDING:
+        return verdict("pending", "its last turn's end is still to read")
+    if ended_at is None:
+        return verdict("skip", "no recorded response to its last input")
+    if now - ended_at < grace_minutes * 60:
+        return verdict("skip", f"its last turn ended {round((now - ended_at) / 60, 1)} min ago "
+                               f"(< {grace_minutes:g} min job grace)")
+    return verdict("close", f"program {state}; last turn ended {row['ended_hours']} h ago")
 
 
 # ------------------------------------------------------------------------------------------------ host calls
@@ -250,6 +342,18 @@ def census(host, log, *, page_size: int = PAGE_SIZE, pause: float = PAGE_PAUSE, 
     return cards
 
 
+def turn_ended(host, card: dict) -> float | None:
+    """When the last input's ACP response arrived (one keyed stored read of its receipt); None when not recorded."""
+    uuid = card.get("last_input_uuid")
+    if not uuid:
+        return None
+    receipt = oc_agy.call(host, "receipt", execution_id=card["execution_id"], message_uuid=uuid)
+    if not isinstance(receipt, dict) or not receipt.get("responded"):
+        return None
+    at = receipt.get("response_at")
+    return float(at) if type(at) in (int, float) else None
+
+
 def fresh_card(host, eid: str) -> dict | None:
     """One session's stored card again, by exact id (indexed select; no transcript read)."""
     answer = oc_agy.call(host, "select", by="execution_id", value=eid)
@@ -257,10 +361,31 @@ def fresh_card(host, eid: str) -> dict | None:
     return rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else None
 
 
+def judge(host, cards, log, *, now, programs, facts, pipe_ids, grace_minutes, lag_stop_ms, sleep=time.sleep):
+    """Every card's row; a row that only waits on its last turn's end gets its receipt read (paced)."""
+    rows, reads = [], 0
+    for card in cards:
+        row = classify(card, now=now, programs=programs, facts=facts, pipe_ids=pipe_ids, grace_minutes=grace_minutes)
+        if row["verdict"] == "pending":
+            if reads and reads % 25 == 0:
+                check_lag(host, log, f"after {reads} receipt reads", lag_stop_ms)
+            reads += 1
+            try:
+                ended = turn_ended(host, card)
+            except oc_backend.SeatError:
+                ended = None
+            row = classify(card, now=now, programs=programs, facts=facts, pipe_ids=pipe_ids, ended_at=ended,
+                           grace_minutes=grace_minutes)
+            sleep(PAGE_PAUSE / 3)
+        rows.append(row)
+    return rows
+
+
 def close_all(host, rows: list[dict], log, *, programs: dict, pipe_ids, now=time.time, sleep=time.sleep,
-              gap: float = GAP_SECONDS, lag_stop_ms: float = LAG_STOP_MS, idle_hours: float = IDLE_HOURS,
-              quiet_minutes: float = QUIET_MINUTES) -> tuple[list[dict], str | None]:
-    """Close each row in turn by exact id and generation, only_if_idle; returns (outcomes, stop reason or None)."""
+              gap: float = GAP_SECONDS, lag_stop_ms: float = LAG_STOP_MS, grace_minutes: float = GRACE_MINUTES,
+              facts=local_facts) -> tuple[list[dict], str | None]:
+    """Close each row in turn by exact id and generation, only_if_idle, after a fresh look at its card, its last
+    turn's end and the waiter facts; returns (outcomes, stop reason or None)."""
     outcomes, failures = [], 0
     try:
         for n, row in enumerate(rows):
@@ -270,8 +395,9 @@ def close_all(host, rows: list[dict], log, *, programs: dict, pipe_ids, now=time
             outcome = {"execution_id": eid, "generation": generation, "class": row["class"], "rule": row["reason"]}
             try:
                 card = fresh_card(host, eid)
-                again = classify(card, now=now(), programs=programs, pipe_ids=pipe_ids, idle_hours=idle_hours,
-                                 quiet_minutes=quiet_minutes) if card else None
+                again = None if card is None else classify(
+                    card, now=now(), programs=programs, facts=facts(), pipe_ids=pipe_ids,
+                    ended_at=turn_ended(host, card), grace_minutes=grace_minutes)
                 if again is None or again["verdict"] != "close" or card.get("generation") != generation:
                     why = ("no stored card" if again is None else
                            "a new generation" if card.get("generation") != generation else again["reason"])
@@ -323,14 +449,13 @@ class Log:
 
 
 def table(rows: list[dict]) -> list[str]:
-    head = f"  {'verdict':<10} {'id':<12}  {'class':<9} {'program':<11} {'prog':<8} {'phase':<9} " \
-           f"{'idle h':>6} {'quiet m':>7}  reason"
-    lines = [head]
+    lines = [f"  {'verdict':<10} {'id':<12}  {'class':<9} {'program':<11} {'prog':<8} {'phase':<9} "
+             f"{'input h':>7} {'ended h':>7}  reason"]
     for r in rows:
         lines.append(f"  {r['verdict']:<10} {short(r['execution_id']):<12}  {r['class']:<9} "
                      f"{(r['program'] or '-'):<11} {(r['program_state'] or '-'):<8} {str(r['phase']):<9} "
-                     f"{('-' if r['idle_hours'] is None else r['idle_hours']):>6} "
-                     f"{('-' if r['quiet_minutes'] is None else round(r['quiet_minutes'])):>7}  {r['reason']}")
+                     f"{('-' if r['input_hours'] is None else r['input_hours']):>7} "
+                     f"{('-' if r['ended_hours'] is None else r['ended_hours']):>7}  {r['reason']}")
     return lines
 
 
@@ -338,14 +463,14 @@ def table(rows: list[dict]) -> list[str]:
 #   id=oc-neon-close@main,
 #   slice_labels=opc-neon-host,
 #   kind=ast,
-#   comment=oc.sh neon_close, the by-hand interim relief of design §9 proposal 2: dry run by default, --apply closes eligible idle Neon sessions one at a time by exact id and generation with only_if_idle, 2 s apart; candidates from the stored paged changes feed only; host health before, every ten closes and after, stopping past 2 s loop lag; one run at a time; a JSONL log per run.,
+#   comment=oc.sh neon_close, the by-hand stop-gap of design §9 proposal 2 until automatic Neon closing exists: dry run by default; --apply closes eligible sessions one at a time by exact id and generation with only_if_idle, 2 s apart. Candidates from the stored paged changes feed and keyed receipt reads only; owner and waiter facts from local stores; host health before, after the census, every ten closes and after, stopping past 2 s loop lag; one run at a time; a JSONL log per run.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh neon_close", description=__doc__.split("\n\n")[0])
     parser.add_argument("--apply", action="store_true", help="close the eligible sessions (default: dry run)")
     parser.add_argument("--max", type=int, default=None, help="close at most N this run")
-    parser.add_argument("--idle-hours", type=float, default=IDLE_HOURS, help="a job's idle hours since its last input")
-    parser.add_argument("--quiet-minutes", type=float, default=QUIET_MINUTES, help="minutes with no record write")
+    parser.add_argument("--grace-minutes", type=float, default=GRACE_MINUTES,
+                        help="minutes since the last turn's response (default 15, the design's job grace)")
     parser.add_argument("--lag-stop-ms", type=float, default=LAG_STOP_MS, help="stop past this host loop lag")
     parser.add_argument("--page-size", type=int, default=PAGE_SIZE, help="stored cards per census page")
     parser.add_argument("--all", action="store_true", help="also list the sessions already closed")
@@ -361,7 +486,7 @@ def main(argv=None) -> int:
         print("❌ another neon_close run holds the lock; nothing done", file=sys.stderr)
         return 2
     log = Log(STATE_DIR, "apply" if args.apply else "dry")
-    log.write("start", apply=args.apply, max=args.max, idle_hours=args.idle_hours, quiet_minutes=args.quiet_minutes,
+    log.write("start", apply=args.apply, max=args.max, grace_minutes=args.grace_minutes,
               lag_stop_ms=args.lag_stop_ms, page_size=args.page_size)
     try:
         host = oc_agy.connect(wait=False)
@@ -369,11 +494,12 @@ def main(argv=None) -> int:
         print(f"{error}", file=sys.stderr)
         log.write("end", stop=str(error))
         return 3
-    if not all(oc_agy.supports_operation(host, op) for op in ("changes", "select", "close")):
-        print("❌ the running host does not offer the stored changes feed, select and close; nothing done",
+    if not all(oc_agy.supports_operation(host, op) for op in ("changes", "select", "receipt", "close")):
+        print("❌ the running host does not offer the stored changes feed, select, receipt and close; nothing done",
               file=sys.stderr)
-        log.write("end", stop="host lacks changes, select or close")
+        log.write("end", stop="host lacks changes, select, receipt or close")
         return 3
+    print("By-hand stop-gap until automatic Neon closing exists (design rev 2.1 §9 proposal 2); not the fix.")
     try:
         lag, answer = health(host)
         log.write("health", when="before", loop_lag_ms_max_60s=lag)
@@ -384,7 +510,18 @@ def main(argv=None) -> int:
         pipe_ids = set(warm.get("pipe") or ())
         print(f"host health before: loop lag {lag:.0f} ms (max over 60 s)", flush=True)
         cards = census(host, log, page_size=args.page_size, lag_stop_ms=args.lag_stop_ms)
-        lag = check_lag(host, log, "after the census", args.lag_stop_ms)
+        check_lag(host, log, "after the census", args.lag_stop_ms)
+        now = time.time()
+        live = [c for c in cards.values() if c.get("owner") != "gone"]
+        programs, problems = program_states(filter(None, (program_core(c) for c in live)))
+        facts = local_facts()
+        if facts["problem"]:
+            problems.append(facts["problem"])
+        for problem in problems:
+            print(f"⚠️ {problem}: the facts it holds read as unknown, so nothing they decide is eligible", flush=True)
+        rows = judge(host, cards.values(), log, now=now, programs=programs, facts=facts, pipe_ids=pipe_ids,
+                     grace_minutes=args.grace_minutes, lag_stop_ms=args.lag_stop_ms)
+        lag = check_lag(host, log, "after the receipt reads", args.lag_stop_ms)
     except Stop as stop:
         print(f"⛔ {stop}", file=sys.stderr)
         log.write("end", stop=str(stop))
@@ -394,18 +531,11 @@ def main(argv=None) -> int:
         log.write("end", stop=f"census failed: {error}")
         return 4
 
-    now = time.time()
-    live = [c for c in cards.values() if c.get("owner") != "gone"]
-    programs, problems = program_states(filter(None, (program_core(c) for c in live)))
-    for problem in problems:
-        print(f"⚠️ {problem}: program facts read as unknown (nothing is eligible by program)", flush=True)
-    rows = [classify(c, now=now, programs=programs, pipe_ids=pipe_ids, idle_hours=args.idle_hours,
-                     quiet_minutes=args.quiet_minutes) for c in cards.values()]
     for row in rows:
         log.write("candidate", **row)
     order = {"close": 0, "skip": 1, "unattached": 2, "gone": 3}
     rows.sort(key=lambda r: (order[r["verdict"]], r["reason"] if r["verdict"] == "skip" else "",
-                             -(r["idle_hours"] or 0)))
+                             -(r["ended_hours"] or r["input_hours"] or 0)))
     eligible = [r for r in rows if r["verdict"] == "close"]
     skipped = [r for r in rows if r["verdict"] == "skip"]
     unattached = [r for r in rows if r["verdict"] == "unattached"]
@@ -425,10 +555,11 @@ def main(argv=None) -> int:
         print("\n".join(table(gone)))
     reasons = {}
     for r in skipped:
-        key = re.sub(r"[\d.]+", "N", r["reason"])
+        key = re.sub(r"\([^)]*\)|[\d.]+", "N", r["reason"])
         reasons[key] = reasons.get(key, 0) + 1
     if reasons:
         print("\nSkips by reason: " + " · ".join(f"{n} {why}" for why, n in sorted(reasons.items(), key=lambda i: -i[1])))
+    print(f"host loop lag after the census and receipt reads: {lag:.0f} ms")
 
     if not args.apply:
         print(f"\nDry run: nothing closed. Log: {log.path}")
@@ -438,8 +569,7 @@ def main(argv=None) -> int:
     batch = eligible[:args.max] if args.max else eligible
     print(f"\nClosing {len(batch)} of {len(eligible)}, one at a time, {GAP_SECONDS:g} s apart:", flush=True)
     outcomes, stop = close_all(host, batch, log, programs=programs, pipe_ids=pipe_ids,
-                               lag_stop_ms=args.lag_stop_ms, idle_hours=args.idle_hours,
-                               quiet_minutes=args.quiet_minutes)
+                               lag_stop_ms=args.lag_stop_ms, grace_minutes=args.grace_minutes)
     lag, _ = health(host)
     log.write("health", when="after", loop_lag_ms_max_60s=lag)
     counts = {}
