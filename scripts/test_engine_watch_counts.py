@@ -28,11 +28,15 @@ def watched_programs(monkeypatch):
     }
     meta = meta_indexed(
         roots=roots,
-        claude=[card(OLD_BAD, title=f"{P}-001 · Demo"),
-                card(C1, title=f"{P}-002 · Demo"),
-                card(OLD_GOOD, program=OTHER, title=f"{OTHER}-001 · Demo"),
-                card(C2, program=OTHER, title=f"{OTHER}-002 · Demo"),
-                card(W1, program=OTHER, labels={"program": OTHER, "conductor_sid": C2})],
+        claude=[card(OLD_BAD, title=f"{P}-001 · Demo",
+                     labels={"kind": "conductor", "conductor_id": OLD_BAD}),
+                card(C1, title=f"{P}-002 · Demo",
+                     labels={"kind": "conductor", "conductor_id": C1}),
+                card(OLD_GOOD, program=OTHER, title=f"{OTHER}-001 · Demo",
+                     labels={"kind": "conductor", "conductor_id": OLD_GOOD}),
+                card(C2, program=OTHER, title=f"{OTHER}-002 · Demo",
+                     labels={"kind": "conductor", "conductor_id": C2}),
+                card(W1, program=OTHER, labels={"program": OTHER, "conductor_id": C2})],
     )
     board = switchboard.Switchboard(meta.store, meta=meta)
     for program in roots:
@@ -107,7 +111,7 @@ def test_a_recovered_program_counts_only_its_current_conductor_again(watched_pro
 
 
 def test_the_existing_delivery_switch_state_and_commitment_filters_are_unchanged(watched_programs):
-    from engine.switchboard import commitments, watches
+    from engine.switchboard import commitments, return_lanes, watches
 
     meta, board, _reads = watched_programs
     store = meta.store
@@ -123,7 +127,7 @@ def test_the_existing_delivery_switch_state_and_commitment_filters_are_unchanged
     with store.write("sb") as tx:
         tx.execute("UPDATE sb_watches SET state='rang' WHERE id=?", (rang["id"],))
     watch("no rule", mode="deliver")
-    watch("return", mode="deliver", rule="return")
+    watch("return", mode="deliver", rule=return_lanes.RETURN_WATCH_RULE)
     watch("unarmed custom", mode="deliver", rule="author_to_worker")
     armed = watch("armed custom", mode="deliver", rule="author_to_worker")
     commitment = commitments.make(store, program=OTHER, socket="[ap:SOCK99]", watch=armed["id"],
