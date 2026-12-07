@@ -233,20 +233,29 @@ def _title(name: str, core: str) -> str:
 #   id=opc-history@oc_seal_status.scan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The status scan over unsealed programs: one cached root read each (archived roots answered automatically, 🗄️ recorded), notes unescaped, joined with the caller's live evidence and cards into one status word, finished flag and as-of; a root pointer with no index line says Finish. A root holding Dan's pause block asks Program Core's index (meta.program(p).pause): in force, the word Paused, finished and accepts false and the row's paused field; one it cannot answer, Status unknown, never Finished. Shared by the Manager App and oc.sh seal --unsealed.,
+#   comment=The status scan over unsealed programs: reuse only the caller's revision-matched Workflowy root reads and read the missing roots (archived roots answered automatically, 🗄️ recorded). Reparse and rejudge every program against fresh cards, live evidence, seal lines, Program Core pauses and the clock; never cache a status. A root pointer with no index line says Finish. A pause in force says Paused and never accepts; an unknown pause says Status unknown. Shared by the Manager App and oc.sh seal --unsealed.,
 # ]
-async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time) -> list[dict]:
+async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time, roots=None,
+               versions=None) -> list[dict]:
     """One row per core. cards: {core: card}; live: {core: bool|None}; latest: oc_seal_ledger.latest() snapshot.
     `accepts`: an App press (auto) would seal it completed (Program Core's ``auto_outcome``), never for a program
     Program Core reads paused. `paused`: Program Core's pause while in force (since, by, via, why, ref, underlying), or
     ``{'unknown': why}`` while it cannot tell, for a root holding Dan's pause block (only such a root asks it: the
-    index, a display reader's read); else None."""
+    index, a display reader's read); else None. ``roots``, when supplied, is the child's input/output cache of
+    revision-matched root reads, not judgments: a missing core is read and a successful root is stamped with
+    ``versions[core]`` and ``read_at``; every core still goes through the whole status calculation."""
     from engine.meta import rules
     cards, live = cards or {}, live or {}
     latest = oc_seal_ledger.latest() if latest is None else latest
     rows = []
     for core in cores:
-        root = await read_root(wf, f'[ap:{core}]')
+        entry = roots.get(core) if roots is not None else None
+        if entry is None:
+            root = await read_root(wf, f'[ap:{core}]')
+            if roots is not None and not root['error']:
+                roots[core] = {'version': (versions or {}).get(core), 'root': root, 'read_at': clock()}
+        else:
+            root = entry['root']
         parsed = None if root['error'] else parse_root(root['note'])
         card = cards.get(core)
         pause = None
@@ -446,14 +455,82 @@ async def ancestors_of(wf, parent_id: str | None, memo: dict, limit: int = 12) -
 #   id=opc-history@oc_seal_status.unsealed,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh seal --unsealed: every program the Library knows minus the sealed index, scanned for status, each row with its session ★ count (Seal all's preview); --under keeps roots beneath the given handles (resolved by cached reads) and warns when the seals Dock sits beneath one, since an export would take every archived program's seal with it.,
+#   comment=oc.sh seal --unsealed: re-read cards, seal lines and session stars and rejudge every Library-known unsealed program each scan. Optional --changed-since carries an opaque per-program version map; the child alone loads and atomically replaces --root-cache, keeping only successful Workflowy root reads whose stored and marked versions still match Program Core. Missing or unreadable MARK or cache and unreadable Program Core scan fully; missing entries and unindexed programs are read. Without the new flags the existing envelope and reads stay unchanged. --under still filters ancestry and warns about a seals Dock inside the export.,
 # ]
-async def unsealed(wf, under=(), *, seals_dock=None) -> dict:
-    """The listing's JSON: {schema, action: list, ok, as_of, programs, warnings}."""
+async def unsealed(wf, under=(), *, seals_dock=None, changed_since=None, root_cache=None) -> dict:
+    """The listing's JSON: {schema, action: list, ok, as_of, programs, warnings}.
+
+    The new flags add ``changed_since``: an opaque URL-safe base64 encoding of the JSON {core: version} map, or
+    None while Program Core cannot be read. Only root reads live in ``root_cache`` ({core: {version, root, read_at}}).
+    No MARK or an unreadable MARK/file starts fully; a missing program or a moved version is read. Neither the
+    pane nor the cache owns any judgment: ``scan`` recomputes every row and the local inputs are read every time.
+    """
     from program_cards import ProgramCards
     cores = sorted(known_cores() - set(oc_seal_ledger.read()))
     cards = ProgramCards().all(cores)
-    rows = await scan(cores, wf, cards=cards)
+    revision = changed_since is not None or root_cache is not None
+    versions, roots = None, None
+    if revision:
+        import base64
+        from pathlib import Path
+        from engine.meta import index
+        from engine.store import Store
+
+        wanted = set(cores)
+        try:
+            with Store.reader() as store:
+                if index.present(store):
+                    versions = {row['core']: int(row['version']) for row in index.programs(store)
+                                if row['core'] in wanted}
+        except Exception:  # noqa: BLE001 — without Program Core, read all roots and return no MARK
+            versions = None
+        roots = {}
+        if changed_since is not None and root_cache is not None and versions is not None:
+            try:
+                prior = json.loads(base64.urlsafe_b64decode(changed_since.encode('ascii')))
+                if not isinstance(prior, dict) or any(type(value) is not int for value in prior.values()):
+                    raise ValueError('The MARK is not a program version map')
+                held = json.loads(Path(root_cache).read_text(encoding='utf-8'))
+                if not isinstance(held, dict):
+                    raise ValueError('The root cache is not a mapping')
+                for entry in held.values():
+                    if (not isinstance(entry, dict) or not {'version', 'root', 'read_at'} <= entry.keys()
+                            or (entry['version'] is not None and type(entry['version']) is not int)
+                            or not isinstance(entry['read_at'], (int, float))
+                            or not isinstance(entry['root'], dict)
+                            or not {'error', 'detail', 'archived'} <= entry['root'].keys()
+                            or entry['root']['error'] is not None
+                            or not isinstance(entry['root'].get('name'), str)
+                            or not isinstance(entry['root'].get('note'), str)):
+                        raise ValueError('The root cache has an unreadable entry')
+                roots = {core: held[core] for core in cores
+                         if core in held and core in versions and prior.get(core) == versions[core]
+                         and held[core]['version'] == versions[core]}
+            except (OSError, ValueError, TypeError, AttributeError):  # unreadable MARK or file means a full scan
+                roots = {}
+    if revision:
+        rows = await scan(cores, wf, cards=cards, roots=roots, versions=versions, clock=time.time)
+    else:
+        rows = await scan(cores, wf, cards=cards)
+    if root_cache is not None:
+        import os
+        import tempfile
+
+        path = Path(root_cache)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staged = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                             prefix=f'.{path.name}.', suffix='.tmp', delete=False) as stream:
+                staged = Path(stream.name)
+                json.dump(roots, stream, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+                stream.write('\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(staged, path)
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
     stars = session_star_counts(cores)
     for row in rows:
         row['session_stars'] = stars.get(row['core'], 0)
@@ -480,5 +557,10 @@ async def unsealed(wf, under=(), *, seals_dock=None) -> dict:
                 warnings.append('⚠️ the 🔒 Seals of archived programs Dock is inside this export: exporting it would '
                                 'archive every seal of an archived program with it. Move it out first, or export '
                                 'around it.')
-    return {'schema': 1, 'action': 'list', 'ok': True, 'as_of': time.time(), 'programs': rows,
-            'warnings': warnings}
+    answer = {'schema': 1, 'action': 'list', 'ok': True, 'as_of': time.time(), 'programs': rows,
+              'warnings': warnings}
+    if revision:
+        answer['changed_since'] = (base64.urlsafe_b64encode(
+            json.dumps(versions, sort_keys=True, separators=(',', ':')).encode('utf-8')).decode('ascii')
+            if versions is not None else None)
+    return answer

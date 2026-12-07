@@ -1662,9 +1662,17 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   minutes later (the script looks before it writes). An `account` refusal pauses everything until Resume and nothing
   is re-sent; two deadlines, or two unwritable-seals-Dock refusals, in a row pause too; an `uncertain` reply runs
   again after ten minutes; every other refusal stays on its row. A Seal all leaves the History copy to the daily
-  sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json` (nice 19) a minute after start and
-  every 30 minutes, independently of `universe_idle_scan_minutes`, with a five-minute process-group
-  deadline and `--seal-notes` hourly, keeping the last answer when one fails.
+  sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json --root-cache PATH` (nice 19) a minute
+  after start and every 30 minutes, independently of `universe_idle_scan_minutes`, with a five-minute
+  process-group deadline and `--seal-notes` hourly, keeping the last answer when one fails. It passes the last
+  `--changed-since MARK` between full scans at start and every 24 hours. The child alone reads and replaces
+  `$XDG_STATE_HOME/opencode-companion/pane/seal-roots.json` (the usual `~/.local/state` when unset):
+  `{CORE: {version, root, read_at}}`. Only unchanged Workflowy root reads are reused; cards, seal lines, session
+  stars and every status judgment are refreshed each scan. Missing cache entries and unindexed programs are read;
+  an unreadable root file or Program Core makes the whole scan full. The pane retains MARK, never the root file's
+  contents. The child's JSON returns the next MARK under `changed_since` (URL-safe base64 of the JSON
+  `{CORE: version}` map, or `null` without readable Program Core); an unreadable MARK also scans fully.
+  Without the new flags, CLI callers keep the existing listing output and exit codes.
 - **Release uses that same queue and route**, not a release store or another poll. In Programs and the shared Running
   strip (desktop and phone), an unsealed program's ⋯ offers **📤 Release** beside Seal; the selection bar's
   **Actions ▾** offers it for the same eligible programs. A half-written seal that offers Finish, a sealed program,
