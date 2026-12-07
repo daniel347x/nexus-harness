@@ -133,7 +133,6 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
             # tombstone (the execution row, its versions row, its tombstone card and its backfill mark).
             host.launch_lock = asyncio.Lock()
             host.antigravity = SimpleNamespace(sessions={}, cards_woken=set(), card_retry={})
-            host.agy_native_root = tmp_path / "no-native-store"
             refused = await host.forget({"execution_ids": [neon_id]})
             assert refused["skipped"] == [{"id": neon_id, "reason": "not-ended"}]
             run_dir = str(neon_folder / "generation-2")

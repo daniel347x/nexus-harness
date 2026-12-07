@@ -36,6 +36,7 @@ from .agy_lifecycle import (
     LifecycleTranscript,
     agy_attach_blockers,
     agy_fork_blockers,
+    forgotten_refusal,
     reconcile_history_on_attach,
     snapshot_fork_provenance,
 )
@@ -3041,7 +3042,7 @@ class Runtime:
     #   id=opc@agy_fork,
     #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Fork an Antigravity execution through the existing ACP owner: self-binding admits a live Manager or Conductor, while every child remains a worker with its own workspace, lock, binding and generation. Parent delivered results stay provenance-only and unresolved delivery remains honest child-local evidence.,
+    #   comment=Fork an Antigravity execution through the existing ACP owner: self-binding admits a live Manager or Conductor, while every child remains a worker with its own workspace, lock, binding and generation. A forgotten source is refused with code forgotten before any write or spawn (P4 N1.2). Parent delivered results stay provenance-only and unresolved delivery remains honest child-local evidence.,
     # ]
     async def fork(self, *, execution_id, host_uuid, model=None, effort=None, system_prompt=None,
                    doctrine_source=None, agent=None, program=None, socket=None, parent=None,
@@ -3060,6 +3061,8 @@ class Runtime:
             source_record = self.store.agy_get('execution', source_sid)
             if source_record is None:
                 raise ValueError('no such source Antigravity execution')
+            if source_record.get('forgotten'):  # P4 rev 2.8 §6.1 N1.2: a tombstone; zero writes, no agy spawned
+                raise forgotten_refusal('fork', source_record)
             source_session = self.sessions.get(source_sid)
             if source_session and source_session.last_hook_reference:
                 self.reconcile_owned(source_session.view())  # the fork's own boundary on its source
@@ -3150,7 +3153,7 @@ class Runtime:
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Resume or load an ended native conversation with a new frontend generation and binding after checked owner absence; reuse the workspace, retain prior evidence, reconcile actual history and reassert choices without replaying uncertain inputs.,
+    #   comment=Resume or load an ended native conversation with a new frontend generation and binding after checked owner absence; a forgotten execution is refused with code forgotten before any write or spawn (P4 N1.2). Reuse the workspace, retain prior evidence, reconcile actual history and reassert choices without replaying uncertain inputs.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
         from .host import owner_lock
@@ -3165,6 +3168,8 @@ class Runtime:
             record = self.store.agy_get('execution', sid)
             if record is None:
                 raise ValueError('no such Antigravity execution')
+            if record.get('forgotten'):  # P4 rev 2.8 §6.1 N1.2: a tombstone; zero writes, no agy spawned
+                raise forgotten_refusal(mode, record)
             live_session = self.sessions.get(sid)
             evidence = owner_evidence(record)
             blockers = agy_attach_blockers(record, live_session, evidence)
