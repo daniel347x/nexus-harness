@@ -126,21 +126,24 @@ def last_context(store: Store, action_id) -> dict:
 #   id=engine-sb@fork_head,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U3's program serialization (contract 1AJIEE §2 inv. 4, §7): a program's oldest unfinished fork_return action is its one head; waiting_behind names it for any other, so U2's settler and the child leave a queued action pending in the store (once key durable, no child) until the head settles its page or hands its return to the base. Other programs are never consulted.,
+#   comment=U3's program serialization through page settlement (contract 1AJIEE §2 inv. 4, §7): the oldest unfinished handling action is the head. A settled page waiting only on its named or batch wake no longer holds that slot, and its original wake reconciles independently. Queued actions retain their once keys without a child until their turn; other programs are never consulted.,
 # ]
 def head(store: Store, program) -> dict | None:
-    """The program's oldest unfinished handling action: the only one whose chain may run."""
+    """The oldest action still handling a return; a settled page's pending wake holds no fork slot."""
     core = _core(program)
     for r in store.read("SELECT id, program FROM sb_actions WHERE kind=? AND would=0 AND state='intended' ORDER BY id",
                         (KIND,)):
         if _core(r["program"]) == core:
-            return _row(store, r["id"])
+            row = _row(store, r["id"])
+            if ((row or {}).get("evidence") or {}).get("phase") != "wake":
+                return row
     return None
 
 
 def waiting_behind(store: Store, row: dict) -> int | None:
     """The head this handling action waits behind, or None (it is the head, or not a fork action)."""
-    if (row or {}).get("kind") != KIND or row.get("state") != "intended":
+    if (row or {}).get("kind") != KIND or row.get("state") != "intended" \
+            or (row.get("evidence") or {}).get("phase") == "wake":
         return None
     first = head(store, row.get("program"))
     return first["id"] if first and first["id"] != row["id"] else None
@@ -1102,8 +1105,10 @@ class ForkLane:
         return digest.add(self.store, row["program"], line, key=f"fork:{row['id']}:delta")
 
     def _phase_settle(self, row, act) -> tuple:
+        """Release handling serialization after the page and its episodes settle, not after wake delivery."""
         self._settle_returns(row, handler="fork")
         self._phase(row, "wake")
+        self._dispatch(row["program"])
         return True, "its returns are settled"
 
     def _settle_returns(self, row, *, handler: str, wake=None) -> None:
@@ -1145,20 +1150,29 @@ class ForkLane:
         lanes._warm(self.sb, row["program"], now=now)   # §6.10: U2's one reconciler; a closed watch's claim released
 
     def _phase_wake(self, row, act) -> tuple:
+        """Keep the first wake decision and its text until the original Door identity is reconciled."""
         ev = row["evidence"]
         control = ev.get("control") or {}
         named = control.get("wake") or "none"
         pending = [q for q in digest.queued(self.store, row["program"])
                    if str(q.get("source_key") or "").startswith("fork:") and str(q["source_key"]).endswith(":delta")]
         batch = int(ev.get("fork_batch") or FORK_BATCH)
-        route = named if named != "none" else ("batch" if len(pending) >= batch else "none")
+        wake = ev.get("wake") or {}
+        # A wake intended before this code was loaded still owns its native identity, even if another real
+        # delivery has taken all deltas meanwhile. It must be reconciled, never silently abandoned.
+        existing = self.store.read("SELECT id FROM sb_actions WHERE key=?",
+                                   (actions.key_of("wake", None, rule=f"fork:{row['id']}:wake"),))
+        route = wake.get("route") or (named if named != "none" else (
+            "batch" if existing or len(pending) >= batch else "none"))
         if route == "none":
             return self._finish(row, act, "done", wake={"route": "none", "pending": len(pending), "batch": batch})
-        got = self._notice(row, self._wake_text(row, route, control, len(pending), batch),
-                           rule=f"fork:{row['id']}:wake")
+        text = wake.get("text") or self._wake_text(row, route, control, len(pending), batch)
+        wake = {**wake, "route": route, "text": text}
+        _merge(self.store, row["id"], wake=wake)        # durable before a send whose reply may be lost
+        got = self._notice(row, text, rule=f"fork:{row['id']}:wake")
         if "delivered" not in got:
-            _merge(self.store, row["id"], wake={"route": route, "held": got.get("held") or got.get("refused"),
-                                                "why": got.get("why")})
+            _merge(self.store, row["id"], wake={**wake, "held": got.get("held") or got.get("refused"),
+                                               "why": got.get("why")})
             return self._pending(row, f"its {route} wake is held: {got.get('why')}")
         return self._finish(row, act, "done", wake={"route": route, "delivered": got.get("delivered")})
 

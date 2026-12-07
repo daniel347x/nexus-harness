@@ -91,8 +91,9 @@ stateDiagram-v2
     page --> execute: _validate_page holds
     execute --> delta: the page's bookkeeping operation completed
     delta --> settle: one keyed digest line
-    settle --> wake: episodes handled
+    settle --> wake: episodes handled, handling slot released
     wake --> settled: named wake delivered, a fork_batch wake, or none
+    wake --> wake: held or unknown, original decision and native identity retained
     launch --> retry_or_hand_back: refused
     running --> retry_or_hand_back: failed, or ended without a page
     page --> retry_or_hand_back: not this action's page
@@ -113,8 +114,10 @@ door's call, a fork still running or unknown after one bounded observation
 history moved past the arm before any fork was made (the OpenCode door's
 `BoundaryMoved`) is re-armed on its current boundary for the same attempt
 (`_rebind`); an unchanged or unreadable boundary stays pending. A program's oldest
-unfinished action is its one head; every other action of the program waits behind
-it with its once key durable and no child running.
+unfinished handling action is its one head; every other handling action waits
+behind it with its once key durable and no child running. A settled page's pending
+wake reconciles independently and holds no handling slot. Its original wake is
+still reconciled if another real delivery takes the queued deltas first.
 
 Sources: `scripts/engine/switchboard/conductor_forks.py:action,ForkLane.step_action,ForkLane._phase_queued,ForkLane._phase_arm,ForkLane._phase_launch,ForkLane._rebind,ForkLane._phase_running,ForkLane._phase_page,ForkLane._phase_execute,ForkLane._phase_delta,ForkLane._phase_settle,ForkLane._phase_wake,ForkLane._attempt_done,ForkLane._transfer,ForkLane._finish,head,waiting_behind,FORK_WAIT_S,ATTEMPTS`;
 `scripts/engine/switchboard/return_actions.py:ACTION_KINDS,settle`.

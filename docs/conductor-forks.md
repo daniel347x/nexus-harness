@@ -144,7 +144,10 @@ The Conductor is woken by the page's named wake, by the settled fork pages queue
 for it reaching `fork_batch`, and by a return handed back. Otherwise each page's
 delta line rides the Conductor's next message. Every wake goes through the
 return loop's notice path and the Door; a wake that cannot be delivered is held,
-and the action stays pending with its reason.
+and the action stays pending with its reason. A settled page's held wake does not
+hold the program's next fork slot. Its first wake decision and native identity
+remain owned until reconciled, even if another real wake takes the queued deltas
+first; the same message is never resent under a new identity.
 
 ## Failures and recovery
 
