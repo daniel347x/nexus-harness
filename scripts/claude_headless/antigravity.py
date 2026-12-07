@@ -1959,8 +1959,9 @@ class Runtime:
             observer.restart_at = time.monotonic() + min(self.OBSERVER_BACKOFF_MAX_S, 2 ** (observer.deaths - 1))
 
     def _observer_backoff(self, watch, now=None):
-        """A run that ended incomplete or failed: retry at 1, 2, 4 ... 60 s, for as long as it keeps failing."""
-        if watch is None:
+        """A run that ended incomplete or failed: retry at 1, 2, 4 ... 60 s, for as long as it keeps failing. A
+        generation whose obligation has ended (``watch.gone``) is never re-armed."""
+        if watch is None or watch.gone:
             return
         now = time.monotonic() if now is None else now
         watch.failures += 1
@@ -2055,7 +2056,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.observer_tick,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=The owner-side observer: asks its worker process about one candidate a tick and applies a shadow job's frames, each checked against records_version; never runs a step of the sequence, a stat or a file read on the loop. Retires a job silent past its deadline by killing the worker; restarts a dead worker with backoff.,
+    #   comment=The owner-side observer: asks its worker process about one candidate a tick (with an ended generation's owner facts, which the worker proves gone or not) and applies a shadow job's frames, each checked against records_version; never runs a step of the sequence, a stat or a file read on the loop. Retires a job silent past its deadline by killing the worker; restarts a dead worker with backoff.,
     # ]
     async def observer_tick(self):
         """One request a tick, for the next candidate round-robin (§5.6 step 1). No stat, no stored record."""
@@ -2085,11 +2086,16 @@ class Runtime:
             watch.attempt = job.attempt
             if 'task' in dues:
                 watch.next_task_check = now + self.OBSERVER_TASK_S
+            record = session.record
+            # An ended generation's owner facts: the worker proves the owner gone before its run (§5.6, rev 13).
+            owner = None if record.get('owner') == 'owned' else {
+                'pid': record.get('pid'), 'process_witness': record.get('process_witness'),
+                'run_dir': record.get('run_dir')}
             observer.link.send({
                 'type': 'job', 'sid': session.sid, 'generation': job.generation, 'attempt': job.attempt,
                 'db': str(Path(self.store.root) / 'host.sqlite3'),
-                'reference': session.last_hook_reference or session.record.get('last_hook_reference'),
-                'baseline': watch.baseline, 'dues': dues, 'quiet': quiet})
+                'reference': session.last_hook_reference or record.get('last_hook_reference'),
+                'baseline': watch.baseline, 'dues': dues, 'quiet': quiet, 'owner': owner})
         finally:
             self._observer_step(time.perf_counter() - started)
 
@@ -2188,7 +2194,10 @@ class Runtime:
         watch.unobserved = watch.void = False
         facts = header.get('facts') or {}
         if facts.get('gone'):
+            # observation_unavailable for this generation (§5.6, rev 13): never a candidate again, and no longer
+            # failing; its backoff is over.
             watch.gone = True
+            watch.failures, watch.failing_since, watch.retry_at = 0, None, None
             return
         watch.facts = facts
         if header.get('complete'):
@@ -2329,7 +2338,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Reattach the same witnessed generation without input replay and mark source reconciled false; closing records finish from terminate after start, while failed setups are marked close_pending for the post-serve collector and are never readied.,
+    #   comment=Reattach the same witnessed generation without replay, mark source reconciled false and observe it once unless observation_unavailable ends this generation's obligation; an admitted close resumes from terminate after serve, while failed setups stay close_pending for the collector and are never readied.,
     # ]
     def reconstruct(self, record):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
@@ -2404,7 +2413,10 @@ class Runtime:
                 self.sessions[sid] = session
                 watch = self.watches[sid] = _Watch(record['generation'])
                 watch.unobserved = True
-                watch.gone = bool(record.get('observation_unavailable'))
+                # Gone only from this generation's stored end (§5.6, rev 13); an earlier generation's, or one
+                # without a generation (rev 12's), is observed once more.
+                unavailable = record.get('observation_unavailable')
+                watch.gone = isinstance(unavailable, dict) and unavailable.get('generation') == record['generation']
                 watch.facts = {'pending': bool(source.get('pending')), 'prefix_ok': source.get('prefix_ok'),
                                'reconciled': source.get('reconciled'), 'reason': source.get('reason'),
                                'continuity_lost': bool(source.get('continuity_lost')),
@@ -3339,7 +3351,8 @@ class Runtime:
             for stale_key in ('terminal_error', 'start_failure', 'close_timed_out', 'close_requested_at',
                               'close_authority', 'ownership_reason', 'exit_code', 'exit_code_unknown',
                               'exited_at', 'owner_evidence', 'protocol_unknown_reason', 'native_model_mismatch',
-                              'setup_native_candidate', 'load_replay_updates'):
+                              'setup_native_candidate', 'load_replay_updates',
+                              'observation_unavailable'):  # the ended generation's; this one's obligation is fresh
                 record.pop(stale_key, None)
             record.update(
                 generation=new_gen,

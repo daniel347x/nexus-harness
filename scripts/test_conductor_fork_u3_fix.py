@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -164,10 +165,11 @@ def _big_sources(manifest):
         "[ap:93GK36]": doc("# [ap:93GK36]\n" + "é" * 40_000 + "\ncore-marker-[ap:93GK36].\n", "[ap:93GK36]", 100)})
 
 
-def _cli(monkeypatch, env, docs):
+def _cli(monkeypatch, env, docs, tmp_path):
     import oc_conductor_loads as cli
     monkeypatch.setattr(cli, "CLIENT", lambda: _PointRead(docs))
     monkeypatch.setattr(cli, "STORE", lambda: env.store)
+    monkeypatch.setattr(cli, "CACHE_DIR", tmp_path / "startup-cache", raising=False)
 
     async def pointers(program, client, *, base=None):
         return deepcopy(POINTERS)
@@ -186,10 +188,11 @@ def _run_part(cli, capsys, argv) -> str:
     return out
 
 
-def test_startup_material_arrives_in_whole_parts_and_the_record_holds_only_printed_spans(env, monkeypatch, capsys):
+def test_startup_material_arrives_in_whole_parts_and_the_record_holds_only_printed_spans(env, monkeypatch, tmp_path,
+                                                                                     capsys):
     manifest = conductor_loads.load_manifest()
     docs = _big_sources(manifest)
-    cli = _cli(monkeypatch, env, docs)
+    cli = _cli(monkeypatch, env, docs, tmp_path)
     material = conductor_loads.startup_material({**deepcopy(POINTERS), "sources": docs}, manifest)
     layout = conductor_loads.startup_parts(material)
     count = layout["count"]
@@ -203,7 +206,8 @@ def test_startup_material_arrives_in_whole_parts_and_the_record_holds_only_print
     assert layout["parts"][0]["body"] in out and "Recorded as cc-conductor's startup inventory" in out
     follow = re.search(r"Run next: `(.+)`", out).group(1)
     assert follow.startswith("bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh "
-                             "conductor_loads summary") and follow.endswith("--record --part 2")
+                             "conductor_loads summary") and follow.endswith("--part 2")
+    assert f"--record --material-sha256 {layout['material_sha256']}" in follow
     first = conductor_forks.startup_record(env.store, P, "cc-conductor")
     assert first["parts"] == {"material_sha256": layout["material_sha256"], "of": count, "printed": [1]}
     in_part_two = {e["witness"] for e in material["inventory"]["entries"]
@@ -230,7 +234,7 @@ def test_startup_material_arrives_in_whole_parts_and_the_record_holds_only_print
     printed = [1]
     while follow:
         number = int(follow.rsplit("--part ", 1)[1])
-        out = _run_part(cli, capsys, ["summary", P, "--record", "--part", str(number)])
+        out = _run_part(cli, capsys, shlex.split(follow)[3:])
         assert f"· part {number} of {count} ·" in out and layout["parts"][number - 1]["body"] in out
         printed.append(number)
         match = re.search(r"Run next: `(.+)`", out)
@@ -239,6 +243,53 @@ def test_startup_material_arrives_in_whole_parts_and_the_record_holds_only_print
     last = conductor_forks.startup_record(env.store, P, "cc-conductor")
     assert last["parts"]["printed"] == printed and set(last["witnesses"]) == whole
     assert last["card"] == material["inventory"]["card"] and last["baton"] == material["inventory"]["baton"]
+
+
+def test_summary_later_parts_use_part_one_snapshot_without_workflowy(env, monkeypatch, tmp_path, capsys):
+    """A later command reads the first assembly, even after sources move; losing that snapshot never reassembles."""
+    manifest = conductor_loads.load_manifest()
+    docs = _big_sources(manifest)
+    cli = _cli(monkeypatch, env, docs, tmp_path)
+    reads = []
+    read_documents = conductor_loads.read_documents
+
+    async def counted(handles, wf):
+        reads.append(list(handles))
+        return await read_documents(reads[-1], wf)
+    monkeypatch.setattr(conductor_loads, "read_documents", counted)
+    initial = ["summary", P, "--json", "--record", "--base", "cc-cache-base",
+               "--init-model-page", "[ap:P7G3HA]", "--running-relay"]
+    assert cli.main(initial) == 0
+    first = json.loads(capsys.readouterr().out)
+    digest = first["part"]["material_sha256"]
+    follow = shlex.split(first["part"]["next"])[3:]   # after bash, oc.sh and conductor_loads
+    material = conductor_loads.startup_material({**deepcopy(POINTERS), "live_relay": True, "sources": docs}, manifest)
+    layout = conductor_loads.startup_parts(material)
+    assert len(reads) == 1 and layout["material_sha256"] == digest
+
+    docs["[ap:RDT0YE]"] = doc("A newer, much shorter source.\n", "[ap:RDT0YE]", 101)
+    assert cli.main(follow) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert len(reads) == 1, "part 2 must not call read_documents again"
+    assert second["part"]["number"] == 2 and second["part"]["material_sha256"] == digest
+    assert layout["parts"][1]["body"] in second["text"]
+    assert second["inventory"] == first["inventory"] and second["profile"] == "running_relay"
+    assert second["recorded"]["parts"] == [1, 2]
+    assert conductor_forks.startup_record(env.store, P, "cc-cache-base")["parts"]["material_sha256"] == digest
+    assert follow[follow.index("--material-sha256") + 1] == digest and len(digest) == 64
+    snapshot = cli.CACHE_DIR / f"{digest}.json"
+    assert json.loads(snapshot.read_text(encoding="utf-8"))["text"] == material["text"]
+    snapshot.unlink()
+
+    for missing in (follow, ["summary", P, "--part", "2"]):
+        with pytest.raises(SystemExit) as bad:
+            cli.main(missing)
+        assert bad.value.code == 2 and "--part 1" in capsys.readouterr().err
+        assert len(reads) == 1, "a missing snapshot must not fall back to live Workflowy"
+    assert cli.main(initial) == 0                              # a fresh part 1 does read the new sources
+    fresh = json.loads(capsys.readouterr().out)
+    assert len(reads) == 2 and fresh["part"]["material_sha256"] != digest
+    assert fresh["recorded"]["parts"] == [1]                   # different material never unions old printed parts
 
 
 def test_a_material_that_fits_one_part_is_one_part_and_parts_never_drop_a_line():
