@@ -612,7 +612,10 @@ def test_the_held_changes(tmp_path):
         started = time.monotonic()
         quiet = _changes(sock, since=head, hold_ms=700)
         assert 0.6 <= time.monotonic() - started < 3.0
-        assert quiet == {'store': quiet['store'], 'version': head, 'has_more': False, 'rows': []}
+        assert {key: value for key, value in quiet.items() if key != 'writer'} == {
+            'store': quiet['store'], 'version': head, 'has_more': False, 'rows': []}
+        assert set(quiet['writer']) >= {'tick_age_ms', 'stalled'}
+        assert quiet['writer']['tick_age_ms'] >= 0 and quiet['writer']['stalled'] is False
 
         # A commit between the caller's last answer and its hold: answered at once.
         moved = _bump(root, sid)
