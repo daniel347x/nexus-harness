@@ -255,3 +255,24 @@ def test_a_damaged_legacy_set_is_saved_unreadable_and_no_other_conversation_wait
         if one is not None:
             one.close()
         close(host)
+
+
+def test_the_rows_file_connection_caps_its_wal_at_64_mib(tmp_path):
+    """Stop-gap beside host.sqlite3's own cap (daad068d): the Projector opens rows.sqlite3 with journal_size_limit
+    64 MiB, so once a checkpoint has copied the log back, a restarted rows log truncates a grown WAL file."""
+    host = host_in(tmp_path / 'store', 'file')
+    one = None
+    try:
+        other(host, 2)
+        one = projector._Projector(str(host.root), {'root': str(host.root), 'events_from': 0})
+        one.open()
+        assert projector.ROWS_WAL_LIMIT == 67108864
+        assert one.db.execute('PRAGMA main.journal_size_limit').fetchone()[0] == 67108864
+        _, more = one.run_pass()  # the capped connection still projects
+        while more:
+            _, more = one.run_pass()
+        assert one.error is None
+    finally:
+        if one is not None:
+            one.close()
+        close(host)

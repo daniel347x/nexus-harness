@@ -54,7 +54,8 @@ META_KEY = 'rows_projection'                  # the next start's mode: written b
 RUNNING_KEY = 'rows_projection_running'       # this start's mode: written by attach, read by every answer
 ENV_KEY = 'CLAUDE_HOST_ROWS'                  # scratch hosts built with a test launch_builder or auth_check only
 ROWS_FILE = 'rows.sqlite3'
-ROW_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+ROWS_WAL_LIMIT = 64 * 1024 * 1024  # rows.sqlite3's PRAGMA journal_size_limit, as host.sqlite3's (store.HOST_WAL_LIMIT)
+ROW_TABLES =('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 # A seed copies one conversation's legacy set table by table in primary-key order; row_sets comes last, so a reader
 # never sees a set before all of it is there.
 SEED_TABLES = (('row_parts', ('origin', 'part')), ('rows', ('scope', 'seq')), ('row_keys', ('kind', 'k')),
@@ -1194,6 +1195,9 @@ class _Projector:
         db.row_factory = sqlite3.Row
         # Every file a Projector makes is WAL; the whole-file check's reader never holds up its writes only in WAL.
         self.journal = str(db.execute('PRAGMA journal_mode=WAL').fetchone()[0]).lower()
+        # Stop-gap beside host.sqlite3's cap: once a checkpoint has copied the log back, the first commit of the
+        # restarted log truncates the rows WAL file to this size, so a log that grew gives its disk back.
+        db.execute(f'PRAGMA journal_size_limit={ROWS_WAL_LIMIT}')
         db.execute('PRAGMA synchronous=NORMAL')  # derived: a tail lost in a power cut is projected again
         db.execute('ATTACH DATABASE ? AS store', (f'file:{quote(str(self.root / "host.sqlite3"))}?mode=ro',))
         return db
@@ -1202,7 +1206,7 @@ class _Projector:
     #   id=opc@projector._Projector._make,
     #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=Make rows.sqlite3 (0600, auto_vacuum=INCREMENTAL, WAL, synchronous NORMAL), or a scratch rows_path, built beside it: copies the six row tables and their indexes from host.sqlite3's own sqlite_master, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0, high_water/mark, rebuild cursor, legacy_debt_version, compaction_generation and parts_cursor).,
+    #   comment=Make rows.sqlite3 (0600, auto_vacuum=INCREMENTAL, WAL with journal_size_limit 64 MiB, synchronous NORMAL), or a scratch rows_path, built beside it: copies the six row tables and their indexes from host.sqlite3's own sqlite_master, plus rows_meta (schema, store identity and store_epoch, events_through from this start's head, legacy_seen 0, high_water/mark, rebuild cursor, legacy_debt_version, compaction_generation and parts_cursor).,
     # ]
     def _make(self, identity, epoch='0'):
         # Built whole under a temporary name, then renamed into place: a reader sees no file or all of it. A stray
