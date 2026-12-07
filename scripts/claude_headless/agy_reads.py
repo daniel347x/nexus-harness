@@ -530,6 +530,49 @@ def _kept_rows(conn, sql, args):
 
 
 # @beacon[
+#   id=opc-neon-host@native_rows_range,
+#   slice_labels=opc-neon-host,opc-host-store,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Normalized rows from one call's native step onward by the kept order and view-store keyed reads, overlaid with a shadow observation's buffered increment; preserve current-generation replay cursors and the legacy full-row fallback while order is pending.,
+# ]
+def native_rows_range(store, record, *, start_step=0):
+    """The missing-hook verifier's native range, including a shadow view's newly observed rows.
+
+    Only the selected range is decoded. Before H3.3 removes replay copies, prefer the current generation's copy of
+    a kept identity, so its proof cursor remains the one Transcript.rows returned. A pending order retains that
+    function's full-row behavior until backfill completes; no boundary is refused."""
+    sid, generation = record['host_uuid'], record['generation']
+    ordered, epoch, _ = order_state(store.db, sid)
+    if ordered != 1 or not epoch:
+        return sorted((entry['normalized'] for entry in store.agy_records('native', sid)
+                       if entry['generation'] == generation and entry['normalized']['step_index'] >= start_step),
+                      key=lambda row: row['step_index'])
+    keys = store.db.execute(
+        'SELECT record_key FROM agy_event_order WHERE host_uuid=? AND epoch=? AND native_session_id=? '
+        'AND step_index>=? ORDER BY step_index', (sid, epoch, record.get('native_session_id'), start_step))
+    rows = {}
+    for key, in keys:
+        _, separator, suffix = key.partition(':')
+        current_key = str(generation) + separator + suffix if separator else key
+        entry = store.agy_get('native', sid, current_key)
+        if entry is None and current_key != key:
+            entry = store.agy_get('native', sid, key)
+        if entry is not None:
+            row = entry['normalized']
+            rows[row['step_index']] = row
+    # ShadowStore's snapshot has no order rows for this job's buffered native puts yet. That overlay is only the
+    # observation's increment, never the retained history; keyed snapshot reads above already see replacements.
+    for (kind, owner, key), (position, text) in sorted(
+            getattr(store, 'overlay', {}).items(), key=lambda item: item[1][0]):
+        if kind == 'native' and owner == sid:
+            entry = json.loads(text)
+            row = entry['normalized']
+            if entry['generation'] == generation and row['step_index'] >= start_step:
+                rows[row['step_index']] = row
+    return [rows[step] for step in sorted(rows)]
+
+
+# @beacon[
 #   id=opc-manager@Runtime.events,
 #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
 #   kind=ast,

@@ -253,8 +253,14 @@ flowchart LR
   hook response. An execution's first hook builds every historical key once and stores `hook_index = 1`; a new hook
   and its index commit together. Response ownership and native acceptance are unchanged. The new kind leaves with
   `hook` at N1's closure point and Neon forget (P2 §11 seam note 5).
-- **What stays history-sized:** the sequence at the four boundaries, `missing_hooks` at a hook, attach and start-up
-  reconstruction (P2's remaining H3 work). The worker's own run reads the whole transcript each job.
+- **Missing hooks** (P2 H3.1): `open_calls` keeps Workflowy candidates at PreToolUse, PostToolUse and ACP updates,
+  including ACP-only calls whose pre-hook never arrived. Legacy executions build the set once. Closed calls are not
+  decoded, including by `reconcile_owned`'s predicate. Only a completed candidate reads native rows, from its known
+  step onward through `agy_reads.native_rows_range` and `agy_event_order`; an unknown step starts at the trajectory's
+  beginning. The shadow view merges its buffered native increment. A pending kept order uses the old full-row
+  fallback until backfill completes. Verification and response ownership are unchanged.
+- **What stays history-sized:** the other steps of the sequence at the four boundaries, attach and start-up
+  reconstruction (P2's remaining H3 work). The worker's own run still reads the whole transcript each job.
 
 ## Every Antigravity operation and its cost
 
@@ -284,7 +290,7 @@ retained native history, R its result history, B its batches and U its input rec
 | `fork_call` | Private generation binding, exact call/control evidence | None | No | Binding validation and stored call evidence. Native Manager self-fork proof. |
 | `launch` | Immutable launch facts, source and executable files | Workspace, generation snapshots, registered execution; scheduled ACP setup | Yes | File creation/hashing plus asynchronously awaited native startup; answers the stored `state` once its card is published (off the loop, awaited). Seat quick and native Manager/Conductor adapters. |
 | `send` | Exact receipt, current owner/generation, optional idle gate | Durable input receipt and execution, then scheduled prompt/control/raw writes | Yes | Durable admission followed by ACP round trip; duplicate input reads its receipt without replay. `oc_agy.deliver`, steer/ask and App Send. |
-| `_hook` | Keyed `hook_sha` duplicate lookup and the selected response; `reconcile_owned` (transcript, calls and delivery histories) | Raw hook, source/native evidence, work state, hook response and its index together, result/batch evidence; each changed write marks the card | Yes | O(1) duplicate search after one historical index build per execution; the remaining boundary scans and proofs are history-sized. Durable response, not a timer poll. Copied `agy_hooks.main`. |
+| `_hook` | Keyed `hook_sha` duplicate lookup and the selected response; `reconcile_owned`, whose missing-hook check reads keyed open calls and a completed call's native range | Raw hook, source/native evidence, work state, open call membership, hook response and its index together, result/batch evidence; each changed write marks the card | Yes | O(1) duplicate search after one historical index build; missing-hook work follows open calls and their native ranges. The other boundary scans and proofs remain history-sized. Durable response, not a timer poll. Copied `agy_hooks.main`. |
 | `_hook_emitted` | Bound hook response and exact response hash | Hook state and emitted batch/result state | Yes | Stored batch/result updates; stdout emission is not native acceptance. Copied `agy_hooks.main`. |
 | `close` | Current record, owner, optional idle gate and process evidence | Closing/closed/timeout records; ACP close and exit evidence | Yes | Native round trip, drains and process wait, bounded by default 30 s. Explicit `oc_agy.close`; internal failed-start close uses `Native.close`. |
 | `fork` | Source state, fork admissibility, transcript and delivery provenance | Child execution, unresolved child delivery, workspace and frontend setup | Yes | Source history/proof scan plus new native session; `oc_agy.fork` and seat fork/self-fork. |
