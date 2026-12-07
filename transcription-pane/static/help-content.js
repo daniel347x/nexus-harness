@@ -6605,8 +6605,8 @@ window.opcHelpContent = {
           {group: 'Straight to you', cat: 'ab-tell'},
           {
             id: 'ab-m-box', cat: 'ab-tell', name: 'The amber 💾 box', tag: 'in the Manager App',
-            in: 'A box under the App\'s header, on the desktop and on the phone, when the backup or History\'s copy has needed attention for five minutes.',
-            lives: '*WSL backup needs attention*. It names the problem and the one command, `oc.sh backup status`. It appears only after five unbroken minutes of trouble, and goes at the first good reading.',
+            in: 'A compact expandable amber item in the desktop title bar (right of the pane toggles, opening an overlay so it never pushes the panes down), and an amber box under the phone header, when the backup or History\'s copy has needed attention for five minutes.',
+            lives: '*WSL backup needs attention*. On desktop, click it to expand the problem lines and the one command, `oc.sh backup status`, in an overlay (click again, click away or press Escape to close). It appears only after five unbroken minutes of trouble, and goes at the first good reading.',
             back: '**Once a minute**, the Manager App looks. It never acts.',
             fields: [
               ['Why five minutes', 'So that one slow or failed reading, during a restart for instance, shows nothing.'],

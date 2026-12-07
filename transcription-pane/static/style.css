@@ -264,6 +264,32 @@ body.claude-mode #claude-viewer { display: flex; min-width: 0; min-height: 600px
    off that frame goes, as does the editor with ✎ and ⚙ off. */
 /* All seven stay available in a narrow CodeNomad split too: wrap the buttons, never widen the page or hide an action. */
 .pane-toggles { display: inline-flex; flex-wrap: wrap; max-width: 100%; gap: 3px; }
+/* 💾 Desktop backup warning (backup-warning.js): compact amber item right of #pane-toggles, taking no extra
+   header height; clicking expands the full amber .claude-login-warning in a fixed overlay over the panes. */
+.backup-warning-bar { position: relative; display: inline-flex; align-items: center; flex: none; max-width: 100%; }
+.backup-warning-bar[hidden], .backup-warning-panel[hidden] { display: none; }
+.backup-warning-toggle {
+  display: inline-flex; align-items: center; max-width: 100%;
+  border: 1px solid #b3813d; background: #352713; color: #fff0cf;
+  font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.backup-warning-toggle:hover, .backup-warning-toggle[aria-expanded="true"] {
+  background: #593611; border-color: #eab35c; color: #fff7e6;
+}
+.backup-warning-toggle:focus-visible { outline: 2px solid #ffcc73; outline-offset: 1px; }
+.backup-warning-panel {
+  position: fixed; z-index: 55; top: 44px; left: 12px;
+  width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 60px); overflow-y: auto;
+  border-radius: 8px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
+}
+.backup-warning-panel .claude-login-warning {
+  width: 100%; align-items: flex-start; padding: 8px 10px; gap: 6px 12px;
+}
+.backup-warning-panel .claude-login-warning code {
+  padding: 2px 6px; border-radius: 4px; background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(234, 179, 92, 0.45); color: #fff6e0;
+  font: 12px/1.35 ui-monospace, Consolas, monospace; user-select: text;
+}
 /* Pane titles, Claude mode only: each desktop pane opens with one small, bright, bold title and a thin rule across the pane
    under it, Dictation's and Tool's here, the sessions frame's four the same in sessions.css (.pane-title). */
 .pane-title { display: none; }

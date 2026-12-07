@@ -78,8 +78,8 @@
     return frame.contentDocument;
   };
   try {
-    const [html, controller, phone, defaults, refineSettings, app] = await Promise.all(
-      ['index.html', 'account-switch.js', 'm.html', 'refine-defaults.js', 'refine-settings.js', 'app.js'].map(read));
+    const [html, controller, phone, defaults, refineSettings, app, backupWarning] = await Promise.all(
+      ['index.html', 'account-switch.js', 'm.html', 'refine-defaults.js', 'refine-settings.js', 'app.js', 'backup-warning.js'].map(read));
     const appWithoutMain = app.replace(/main\(\);\s*$/, '');
     const desktop = new DOMParser().parseFromString(html, 'text/html');
     desktop.body.innerHTML = desktop.querySelector('header').outerHTML + '<main id="panes">The panes start here.</main>';
@@ -248,6 +248,63 @@
         rResetUnknown.glow === 0 && /reset time unknown/.test(rResetUnknown.title) &&
         rPooledOnly.glow === 0 && /unknown/.test(rPooledOnly.title));
       headerFixture.neon = neon;
+      // 5. Desktop title-bar backup warning on the actual 1440 px header (Usage collapsed, desktop default):
+      // sits right of #pane-toggles, keeps header height < 40 px and #panes stationary, expands/closes on real clicks & Escape.
+      d.getElementById('account-usage').hidden = true;
+      await sleep(20);
+      const panes = d.getElementById('panes'), toggles = d.getElementById('pane-toggles');
+      const bwBaseH = rect(header).height, bwBasePaneTop = rect(panes).top;
+      w.eval(backupWarning.replace(/else if \(typeof document !== 'undefined'\)[\s\S]*\}\)\(/, '})('));
+      let bwNow = Date.UTC(2026, 11, 7, 11, 0), bwBody = {
+        ok: true, backup: {ok: true, state: 'red', lastSuccessAt: '2026-12-07T10:22:00Z', problems: [
+          'wsl-backup-15m.service: last result exit-code',
+          'wsl-backup-6h.service: last result exit-code',
+          'wsl-backup-daily.service: last result timeout',
+          'no good run for 66 min (limit 45 min)',
+          'Library: no daily set for 30 h (limit 26 h)',
+        ]}, history: {ok: true, captureState: 'ok'},
+      };
+      const bw = w.OCBackupWarning.mount(d, {fetchJson: async () => bwBody, now: () => bwNow, every: () => 0});
+      await bw.poll();
+      for (let m = 1; m <= 5; m++) {
+        bwNow += 60 * 1000;
+        await bw.poll();
+      }
+      const bwBtn = bw.trigger, bwPanel = bw.panel;
+      const bwHdr = rect(header), bwPane = rect(panes), bwToggles = rect(toggles), bwRect = rect(bwBtn);
+      measurements.push({backupWarning1440: {
+        baseHeaderH: bwBaseH, activeHeaderH: bwHdr.height, basePaneTop: bwBasePaneTop, activePaneTop: bwPane.top,
+        togglesRight: bwToggles.right, buttonLeft: bwRect.left, buttonRight: bwRect.right,
+        statusLeft: rect(d.getElementById('status-history')).left,
+      }});
+      check('1440 px: backup warning sits right of #pane-toggles in one row (< 40 px) without moving panes or overlapping header controls',
+        !bw.box.hidden && bwPanel.hidden && bwBtn.textContent === '💾 Backup needs attention ▾' &&
+        bwRect.left >= bwToggles.right - 1 && bwRect.right <= rect(d.getElementById('status-history')).left + 1 &&
+        Math.abs(bwRect.top - bwToggles.top) < 8 && bwHdr.height < 40 &&
+        Math.abs(bwHdr.height - bwBaseH) < 0.5 && Math.abs(bwPane.top - bwBasePaneTop) < 0.5 &&
+        rect(count).right <= rect(login).left && rect(login).right <= bwToggles.left + 1 &&
+        d.documentElement.scrollWidth <= 1441);
+      await click(bwBtn);
+      const openPanelRect = rect(bwPanel);
+      check('1440 px: trusted click expands amber backup overlay over panes without moving header or panes',
+        !bwPanel.hidden && bwBtn.getAttribute('aria-expanded') === 'true' && bwBtn.textContent === '💾 Backup needs attention ▴' &&
+        w.getComputedStyle(bwPanel.querySelector('.claude-login-warning')).backgroundColor === 'rgb(53, 39, 19)' &&
+        /and 1 more/.test(bwPanel.textContent) && bwPanel.querySelector('code').textContent === 'oc.sh backup status' &&
+        openPanelRect.top >= bwRect.bottom && openPanelRect.left >= 0 && openPanelRect.right <= 1441 &&
+        Math.abs(rect(header).height - bwBaseH) < 0.5 && Math.abs(rect(panes).top - bwBasePaneTop) < 0.5);
+      await shot('backup-warning-open-1440');
+      await click(panes);
+      check('1440 px: clicking away on the panes closes the backup overlay', bwPanel.hidden && bwBtn.getAttribute('aria-expanded') === 'false');
+      await click(bwBtn);
+      check('1440 px: clicking the backup item again toggles the overlay closed', !bwPanel.hidden);
+      await click(bwBtn);
+      check('1440 px: second click closed the backup overlay', bwPanel.hidden && bwBtn.getAttribute('aria-expanded') === 'false');
+      await click(bwBtn); await escape();
+      check('1440 px: Escape closes the backup overlay and returns focus to its button', bwPanel.hidden && d.activeElement === bwBtn);
+      bwBody = {ok: true, backup: {ok: true, state: 'ok', problems: []}, history: {ok: true, captureState: 'ok'}};
+      bwNow += 60 * 1000;
+      await bw.poll();
+      check('1440 px: green backup reading hides the title-bar item completely', bw.box.hidden && bwPanel.hidden);
     }
     const mobile = new DOMParser().parseFromString(phone, 'text/html');
     mobile.body.innerHTML = mobile.getElementById('m-neon').outerHTML;
