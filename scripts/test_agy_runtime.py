@@ -167,16 +167,20 @@ async def until(predicate):
             await asyncio.sleep(.01)
 
 
-def publish_cards(runtime):
+def publish_cards(runtime, *, extra_fields=()):
     """Publish every owed Neon card now, on this thread, with the production card function and compare-and-set write
-    (what the card publisher and the backfill do off the loop, [ap:NQ6Z23] §5.7)."""
+    (what the card publisher and the backfill do off the loop, [ap:NQ6Z23] §5.7).
+    ``extra_fields`` copies explicitly named synthetic payload fields into the outer test card only. Transport
+    fixtures can then be large without pretending that immutable launch labels, or card1, hold megabytes."""
     from claude_headless import agy_reads
     db = runtime.store.db
     for sid in agy_reads.marked(db, 1_000_000):
         version, _ = agy_reads.version_of(db, sid)
         record = agy_reads.get(db, 'execution', sid)
-        runtime.store_card(sid, version, None if record is None else
-                           agy_reads.card_body(agy_reads.StoredRecords(db), record))
+        body = None if record is None else agy_reads.card_body(agy_reads.StoredRecords(db), record)
+        if body is not None:
+            body.update({key: record[key] for key in extra_fields if key in record})
+        runtime.store_card(sid, version, body)
 
 
 def stored(runtime, operation, **params):

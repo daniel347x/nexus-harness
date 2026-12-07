@@ -110,6 +110,21 @@ def test_catalog_flat_currency_and_stored_adapter_are_the_same_card(tmp_path, mo
         _close(host)
 
 
+def test_activity_only_updates_publish_one_card_each(tmp_path):
+    """P2 §3.5 maps last activity into the card's boundary fact; quantify the cost without a coalescing change."""
+    host = _host(tmp_path / 'state')
+    try:
+        record = {**copy.deepcopy(BASE), 'native_uuid': CC[3:]}
+        host.store.put('sessions', CC[3:], record)
+        before = host.catalog.version
+        for number in range(10):
+            host.store.put('sessions', CC[3:], {**record, 'last_activity_at': 1796610001.0 + number})
+        assert host.catalog.version - before == 10
+        print('Activity-only fixture: 10 updates, 10 card writes; 1 card write per update')
+    finally:
+        _close(host)
+
+
 def test_format_three_restages_once_in_background(tmp_path, monkeypatch):
     root = tmp_path / 'state'
     old_derive = cards.derive
