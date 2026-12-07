@@ -59,7 +59,8 @@ FINISHED_BY = (None, 'reply', 'rpc_bound', 'sigterm', 'sigkill', 'natural_exit',
 
 STATE_GROUPS = ('process', 'turn', 'episode', 'work', 'schedule')
 IDENTITY_KEYS = ('program', 'socket', 'parent', 'role', 'agent')
-SEND_CODES = ('forgotten', 'closing', 'unknown', 'not_ready', 'own_turn', 'pending_input', 'wake_due', 'retry')
+SEND_CODES = ('forgotten', 'closing', 'unknown', 'account_unknown', 'not_ready', 'own_turn', 'pending_input',
+              'wake_due', 'retry')
 CLOSE_CODES = ('card_behind', 'gone', 'closing', 'owner_uncertain', 'not_ready', 'own_turn', 'pending_input',
                'wake_due', 'retry', 'work_unknown', 'schedule', 'schedule_unknown', 'advisory', 'class_unknown',
                'never_started', 'held', 'not_settled', 'grace')
@@ -233,6 +234,18 @@ def lifetime_class(labels, role=None):
 
 # ---------------------------------------------------------------------------------------------- the format (§3.2)
 
+def _account(given):
+    """A ``{identity, label}`` Neon account stamp (rev 2.5 §3.2, §4.8.2 (b)), or None."""
+    if given is None:
+        return None
+    if not isinstance(given, dict):
+        raise ValueError("a card/1's account is None or {identity, label}")
+    identity, label = given.get('identity'), given.get('label')
+    if not isinstance(identity, str) or not identity or not isinstance(label, str) or not label:
+        raise ValueError("a card/1's account needs nonempty string identity and label")
+    return {'identity': identity, 'label': label}
+
+
 def _process(given):
     given = given if isinstance(given, dict) else {}
     witness = given.get('witness')
@@ -375,8 +388,9 @@ def _shed(card):
 
 
 def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknown', identity=None, labels=None,
-         process=None, turn=None, episode=None, work=None, schedule=None, settled_since=None, close=None, holds=(),
-         items=(), faults=(), forgotten=None, unknown=(), store=None, version=0, updated_at=None):
+         account=None, process=None, turn=None, episode=None, work=None, schedule=None, settled_since=None,
+         close=None, holds=(), items=(), faults=(), forgotten=None, unknown=(), store=None, version=0,
+         updated_at=None):
     """Build one ``card/1`` from a writer's facts, every key present. A fact the writer does not pass reads
     ``unknown`` (the state groups, the coverages and the wake) or empty (lists), never settled; ``unknown`` lists each
     state group that reads unknown beside the writer's own codes. Lists are capped (``CAPS``) with their full length
@@ -393,7 +407,7 @@ def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknow
     built = {
         'format': FORMAT, 'id': id, 'runtime': runtime, 'native_id': _text(native_id), 'generation': generation,
         'class': lifetime_class, 'identity': {key: _text(identity.get(key)) for key in IDENTITY_KEYS},
-        'labels': copy.deepcopy(labels) if isinstance(labels, dict) else {},
+        'labels': copy.deepcopy(labels) if isinstance(labels, dict) else {}, 'account': _account(account),
         'process': _process(process), 'turn': _turn(turn), 'episode': _episode(episode), 'work': _work(work),
         'schedule': _schedule(schedule), 'settled_since': _stamp(settled_since), 'close': _close(close, generation)}
     holds = [_hold_row(row) for row in holds or ()]
@@ -583,13 +597,15 @@ def phase_reasons(card):
 #   id=opc@session_card.may_send,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Send admission over card/1; background work admits a Send, while recorded launch-blocked or launch-failed faults refuse input without refusing an operator close.,
+#   comment=Send admission over card/1; background work admits a Send; a closed Neon session with no stamped account is never resumed, while recorded launch-blocked or launch-failed faults refuse input without refusing an operator close.,
 # ]
 def may_send(card, *, only_if_idle=True):
     """``{ok, code, resume}``: may an input be sent now (§3.3)? ``code`` is ``SendBusy``'s (``not_ready``,
-    ``own_turn``, ``pending_input``, ``wake_due``, ``retry``, ``unknown``) or ``closing`` / ``forgotten``; ``resume`` is
-    true when the next input resumes a new generation of a closed session. Background tasks admit a Send.
-    Recorded launch faults refuse Send only; neither close predicate nor the settled clock reads those faults."""
+    ``own_turn``, ``pending_input``, ``wake_due``, ``retry``, ``unknown``) or ``closing`` / ``forgotten`` /
+    ``account_unknown``; ``resume`` is true when the next input resumes a new generation of a closed session. A closed
+    Neon session with no stamped account answers ``account_unknown`` and is never resumed (rev 2.5 §3.3 rule 3).
+    Background tasks admit a Send. Recorded launch faults refuse Send only; neither close predicate nor the settled
+    clock reads those faults."""
     def no(code):
         return {'ok': False, 'code': code, 'resume': False}
     if isinstance(card, dict) and card.get('forgotten'):
@@ -602,6 +618,11 @@ def may_send(card, *, only_if_idle=True):
         return no('not_ready')
     process = _get(card, 'process', 'state')
     if process == 'absent':
+        if card.get('runtime') == 'neon':
+            acct = card.get('account')
+            if not (isinstance(acct, dict) and isinstance(acct.get('identity'), str) and acct['identity']
+                    and isinstance(acct.get('label'), str) and acct['label']):
+                return no('account_unknown')
         return {'ok': True, 'code': None, 'resume': True}
     if process in ('starting', 'draining', 'unknown') or _get(card, 'process', 'ready') is not True:
         return no('not_ready')
@@ -765,6 +786,7 @@ def _answer_writer(built, writer):
 
 def _from_stored(stored, *, version, store, overlay=None, writer=None):
     built = copy.deepcopy(stored)
+    built.setdefault('account', None)
     built['version'] = version
     built['store'] = store
     if overlay:

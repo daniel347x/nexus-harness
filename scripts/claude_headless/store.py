@@ -866,6 +866,23 @@ class Store:
         row = self.db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
         return str(row[0]) if row is not None and row[0] is not None else '0'
 
+    def meta_get(self, key, default=None):
+        """Read one JSON-encoded host lifecycle value from the existing ``meta`` table (§5.3)."""
+        row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+        if row is None or row[0] is None:
+            return default
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return default
+
+    def meta_put(self, key, value):
+        """Durably write one JSON-encoded host lifecycle value to the existing ``meta`` table (§5.3)."""
+        encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+        with self.batch():
+            self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (key, encoded))
+        return value
+
     def _working_store_row(self, sid):
         try:
             row = self.db.execute('SELECT body FROM working_store WHERE sid=?', (sid,)).fetchone()

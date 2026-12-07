@@ -29,6 +29,15 @@ RAW_UNAVAILABLE = 'raw_unavailable'
 UNFILTERED_LIST = 'unfiltered_list'
 LIMIT_TOO_LARGE = 'limit_too_large'
 ORDER_PENDING = 'order_pending'
+# P2 rev 2.5 (§4.8.2, §5.2): Neon account-bound generations, start gate and quota-switch refusals.
+NEON_GATE_CLOSED = 'neon_gate_closed'
+LOGIN_CHANGED = 'login_changed'
+ACCOUNT_UNKNOWN = 'account_unknown'
+ACCOUNT_MISMATCH = 'account_mismatch'
+NOT_QUIET = 'not_quiet'
+ACCOUNT_NOT_EXPECTED = 'account_not_expected'
+VALIDATION_REQUIRED = 'validation_required'
+QUOTA_UNREAD = 'quota_unread'
 
 BUSY_CODES = frozenset((
     SEND_BUSY,

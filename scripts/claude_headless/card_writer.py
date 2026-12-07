@@ -160,6 +160,7 @@ def claude_card(record, *, live):
         id=record.get('execution_id'), runtime='claude', native_id=record.get('native_uuid'), generation=generation,
         lifetime_class=lifetime_class(labels, record.get('role')),
         identity={key: record.get(key) for key in ('program', 'socket', 'parent', 'role', 'agent')}, labels=labels,
+        account=None,
         process=process, turn=turn, episode=episode, work=work,
         schedule={'coverage': 'complete', 'calls': [], 'denied': 0},  # DISABLE_CRON=1, proved per generation
         settled_since=settled_since, close=record.get('close'), holds=record.get('holds') or (),
@@ -206,7 +207,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon from the execution and stored source; maps pending inputs to open episodes and host terminal tasks to ended, work and schedule coverage, whole witness or census-proved absence, per-generation release and summarized delivery faults without a file or clock read.,
+#   comment=The one writer of card/1 for Neon from the execution and stored source; maps stamped account, pending inputs to open episodes and inherited prior-generation inputs to unknown outcome, host terminal tasks to ended, work and schedule coverage, whole witness or census-proved absence, per-generation release and summarized delivery faults without a file or clock read.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5), never observe, reconcile or decide a phase.
@@ -264,10 +265,15 @@ def neon_card(record, *, source, delivery=None):
     error = terminal_error(record.get('terminal_error'))
     outcome = 'interrupted' if error and error['category'] == 'interrupted' else 'failed' if error else 'succeeded'
     current = record.get('last_input_uuid')
+    history = record.get('generation_history')
+    prior_input = (history[-1].get('last_input_uuid')
+                   if isinstance(history, list) and history and isinstance(history[-1], dict) else None)
+    inherited_input = bool(current and prior_input is not None and current == prior_input)
     if record.get('active_response') or pending:
         episode = {'state': 'open', 'input': current or (pending[0] if pending else None), 'outcome': None}
     elif current:
-        episode = {'state': 'closed', 'input': current, 'outcome': outcome}
+        episode = {'state': 'closed', 'input': current,
+                   'outcome': 'unknown' if inherited_input else outcome}
     else:
         episode = {'state': 'none', 'input': None, 'outcome': None}
 
@@ -285,6 +291,8 @@ def neon_card(record, *, source, delivery=None):
             'pending_inputs': len(pending), 'retry': bool(record.get('native_retry_active')),
             'recovery': False, 'native_idle': native_idle, 'advisories': []}
     unknown = []
+    if episode['outcome'] == 'unknown':
+        unknown.append('outcome')
     if native_idle is not True and not task_items and record.get('wake_pending') is not True:
         work['coverage'] = 'unknown'
         unknown.append('native_idle')
@@ -308,11 +316,18 @@ def neon_card(record, *, source, delivery=None):
                   for row in delivery.get('results') or ())
         if bad:
             faults.append({'code': 'delivery_incomplete', 'detail': {'count': bad}})
+    raw_account = record.get('account')
+    account = ({'identity': raw_account['identity'], 'label': raw_account['label']}
+               if isinstance(raw_account, dict)
+               and isinstance(raw_account.get('identity'), str) and raw_account['identity']
+               and isinstance(raw_account.get('label'), str) and raw_account['label']
+               else None)
     labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
     return card(
         id=record.get('execution_id'), runtime='neon', native_id=record.get('native_session_id'), generation=generation,
         lifetime_class=lifetime_class(labels, record.get('role')),
         identity={key: record.get(key) for key in ('program', 'socket', 'parent', 'role', 'agent')}, labels=labels,
+        account=account,
         process=process, turn={'state': turn_state, 'started_by': record.get('turn_started_by'),
                               'boundary_at': record.get('boundary_at')},
         episode=episode, work=work, schedule=_neon_schedule(record, source),
