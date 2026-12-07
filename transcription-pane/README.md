@@ -1614,16 +1614,23 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   shared editor retain their inline versions list, Use this version and Keep both joined. Those ordinary saves omit base,
   so the prior current stays as displaced evidence and a distinct unsent buffer stays for the next Save. A failed versions
   read does not block Save. A join over 16,000 characters stays whole on screen and is not stored as the current note.
-- `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
-  `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
+- `GET /api/program-cards[?rev=R&after=CORE&limit=N]` — one immutable builder publication,
+  schema 1, `revision`, epoch-seconds `as_of`, and `groups` in order
+  `needs_you`, `running`, `paused`, `forgettable`, `unjudged`, each with the page's favorites' local Purpose,
   Progress, Result, Reports, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
   `card_cores` names every available local card (starred or not), so only those headings show 📇.
   The same snapshot carries `reports:{CORE:[items]}` for all loaded local cards, including unstarred and History
-  programs; this reuses `cards.all()` rather than fetching their cards separately. Each program's `reports`
+  programs; this reuses the builder's card read rather than fetching their cards separately. Each program's `reports`
   part retains `{items,at,by}` from the shared card projection; the App never parses the note.
   `GET /api/program-cards?core=CORE` returns one `program`, including `starred`, even when not a
-  favorite. `&fresh=1` requests the bounded single-card heal and adds `fresh_status` (`checked`
-  or `unavailable`); failure keeps the last local card. Same `/m` origin policy, including
+  favorite, from that same publication. `&fresh=1` requests the bounded single-card heal, refreshes
+  the same builder after a successful heal and adds `fresh_status` (`checked`
+  or `unavailable`); failure keeps the last local card. A matching `rev` without `after` answers only
+  `{schemaVersion:1,revision:R,unchanged:true}`. Full reads default to at most 100 cores per page,
+  including each core's reports, pauses and seals; `nextAfter` is the last core or `null` at the end.
+  A changed revision restarts at the first current page. The browser sends its held revision and
+  adopts only a complete single-revision walk. One `program-cards-builder` thread joins local
+  evidence and rebuilds changed cores; no request performs that join. Same `/m` origin policy, including
   loopback callers without Origin; no CORS preflight.
 - `GET /api/program-shape?program=CORE` — one program's shape for a pinned Running card (engine unit 2 §25 MA): Meta's
   `program(p, shape=True).shape` (lines → legs, Conductor tenures, support, markers, `shape_version`), read-only from Meta's
@@ -1646,8 +1653,9 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   `reconciled` — the whole retained entries of requested cores an earlier clear or unstar had already made
   inactive — beside an empty `cleared`, so Undo keeps its exact entries either way (the page pushes `cleared` and
   `reconciled` together; restoring `reconciled` entries is the same exact Undo).
-- `GET /api/program-cards` also carries `seals`: `{sealed: {CORE: {sealed_at, seal, via, outcome}}, reopened: [CORE…],
-  queue, scan_as_of}`, from the Library seal index and the seal queue, never Workflowy. `GET /api/program-seal` answers
+- `GET /api/program-cards` also carries the page's `seals`: `{sealed: {CORE: {sealed_at, seal, via, outcome}}, reopened: [CORE…],
+  queue, scan_as_of}`, from the Library seal index and the seal queue, never Workflowy, on the same revision as its cards.
+  `GET /api/program-seal` answers
   the same block plus `scan` (the last status scan: every unsealed program's status word, 🗄️ `archived`, `accepts`,
   `session_stars`, and the hourly `seal_notes` check). `POST /api/program-seal` (same-origin JSON, schema 1) takes
   `{action:"seal", via:"app:phone"|"app:desktop", items:[{core, outcome:"auto"|"completed"|"stopped", clear_star}],
