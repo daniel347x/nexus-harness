@@ -404,6 +404,12 @@ class Exporter:
         return None
 
     # ------------------------------------------------------------------ one unit
+    # @beacon[
+    #   id=oc-export@export_unit,
+    #   slice_labels=opc-export,
+    #   kind=ast,
+    #   comment=One program or tagged Dock brought up to date, always under its caller's writer lock (tick, sweep, now): the daemon's records and render (Source), files written beside and renamed on E:, exact add and rm, then at most two commits (a promotion's move first). A failure resets staging (files already written stay; not a rollback); a promotion's move committed before the failure stays, its Journal-Through computed without this unit's own changes. A unit gone from Workflowy keeps its files.,
+    # ]
     async def export_unit(self, unit: Unit, *, paths=None, deletes=(), reason: str, journal_through: str | None,
                           full: bool = False, extra_written=(), archived=None, leaving: dict | None = None) -> Outcome:
         """Bring one program (or tagged Dock) up to date: at most two commits (a promotion's move, then the rest).
@@ -660,7 +666,7 @@ class Exporter:
     #   id=oc-export@tick,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=One timer tick: read the write journal from the cursor, mark each known program or Dock a line touches (a new #prog-root joins at once), and export those quiet two minutes or waiting fifteen, oldest first; each commit's Journal-Through is the position before every change not yet committed, so a killed run repeats cleanly; a run that commits nothing records its position locally.,
+    #   comment=One timer tick, inside cmd_run's writer lock: read the write journal from the cursor, mark each known program or Dock a line touches (a new #prog-root joins at once), and export those quiet two minutes or waiting fifteen, oldest first, each through export_unit with its daemon reads and renders under the lock; each commit's Journal-Through is the position before every change not yet committed, so a killed run repeats cleanly; the cursor is saved once, at the end of the tick.,
     # ]
     async def tick(self) -> list[Outcome]:
         if self.journal is None:
@@ -737,7 +743,7 @@ class Exporter:
     #   id=oc-export@sweep,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The nightly sweep (or run --sweep): every live program found from the Library and every exported Dock rendered again in full, one commit each and only when Git sees a change; STARRED.md rebuilt from the App's star and pin files; Git's housekeeping. Afterwards the cursor moves to where the journal stood when the sweep began.,
+    #   comment=The nightly sweep (the first run at or after 03:00 Eastern, or run --sweep), inside the same run's writer lock: every live program found from the Library and every exported Dock rendered again in full, one commit each and only when Git sees a change; STARRED.md rebuilt from the App's star and pin files; Git's housekeeping (git gc in the foreground, up to 3600 s). Afterwards the cursor moves to where the journal stood when the sweep began.,
     # ]
     async def sweep(self, reason: str = "nightly sweep", only: list[Unit] | None = None) -> list[Outcome]:
         start = self.journal.end() if self.journal else None
@@ -1163,7 +1169,7 @@ async def acquire_async(repo: Repo, wait: float) -> None:
 #   id=oc-export@checkpoint,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The delete checkpoint (one hook, fail closed): called first by oc_freeze.archive_delete with the archive's own Workflowy connection. Not set up (no settings file) → None, the delete goes through as today. Set up → every program and earlier-record Dock at, above or beneath the handle committed with an Archive line, else ExportFailed or Busy (a missing repository, a lock held past ten minutes, any failed render or commit).,
+#   comment=The delete checkpoint (one hook, fail closed): called first by oc_freeze.archive_delete with the archive's own Workflowy connection. Not set up (no settings file) → None, the delete goes through as today. Set up → waits for writer.lock (acquire_async: a try every 2 s, up to 600 s) and holds it through now(): every program and earlier-record Dock at, above or beneath the handle rendered and committed with an Archive line, else ExportFailed or Busy (a missing repository, a lock held past ten minutes, any failed render or commit).,
 # ]
 async def checkpoint(wf, handle: str, *, archive: str | None = None, reason: str | None = None):
     if not settings_path().exists():
@@ -1182,6 +1188,12 @@ async def checkpoint(wf, handle: str, *, archive: str | None = None, reason: str
         repo.unlock()
 
 
+# @beacon[
+#   id=oc-export@acquire,
+#   slice_labels=opc-export,
+#   kind=ast,
+#   comment=How export now and an HTML land wait for writer.lock (checkpoint uses its async twin, acquire_async): a non-blocking try every 2 s until the deadline (600 s for now and the checkpoint, 120 s for land), then Busy. No queue and no turn: a back-to-back export run can take the lock in the gap between tries.,
+# ]
 def acquire(repo: Repo, wait: float) -> None:
     deadline = time.monotonic() + wait
     while True:
@@ -1215,6 +1227,12 @@ async def with_source(repo: Repo, settings: Settings, body, *, journal=True):
         return await body(exporter)
 
 
+# @beacon[
+#   id=oc-export@cmd_run,
+#   slice_labels=opc-export,
+#   kind=ast,
+#   comment=The timer's entry (oc-export.service, every minute): tries writer.lock non-blocking (held by anyone: 'this tick skips', exit 0) and holds it for the whole run: the Workflowy connection, tick (each ripe unit's daemon reads, renders, writes on E:, staging and commit, then the cursor) and, once a night, the sweep with git gc; a foreground writer waiting meanwhile gets no turn. Released only when the run ends.,
+# ]
 def cmd_run(args) -> int:
     settings = load_settings()
     created = not settings.configured

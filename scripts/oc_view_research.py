@@ -66,6 +66,14 @@ OUTSIDE_OPENING = ("Material the gatherer brought from outside the packet, in it
                    "not empty sources.")
 RESEARCH_INCOMPLETE = "Research incomplete"
 WAIT_SECONDS = 540  # One existing native wait observation, never a research deadline.
+# Dan's headless rule: lengthen timeouts, and add one only where it ends something that otherwise never ends. This is
+# that case. A seat whose turn end reads `unknown` without a break (its host cannot settle the turn, e.g. a Neon first
+# input it never marks consumed) re-armed WAIT_SECONDS forever: on 12-05/06 four boom answers sat 25-27 h in
+# `summarizing`, each with answer.md written, until the Desk stopped their owners ([ap:LG2JNG]). After this long
+# unknown, _settled ends the turn as `attention` ("turn end unknown"): a usable deliverable is used, labelled partial;
+# otherwise the existing ladder and the one-hour failed-key retry apply. A turn that reads running is never bounded.
+UNKNOWN_BOUND_SECONDS = 3 * 3600
+UNKNOWN_CATEGORY = "turn end unknown"
 _QUICK_AGENT = re.compile(r"quick-[a-zA-Z0-9-]+")
 _WINDOW_KEYS = ("start_line", "end_line", "offset", "limit")
 _BODY_KEYS = {"text", "body", "note", "content", "rendered", "renderedtext", "currenttext", "account"}
@@ -1332,8 +1340,17 @@ def _session_on_socket(row):
     return (found[0].get("id") or found[0].get("execution_id")) if found else None
 
 
+# @beacon[
+#   id=oc-view-research@_settled,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The boom's one turn waiter: a typed done attention or gone closes the turn; a live phase re-arms without limit; an unknown turn end re-arms only until it has read unknown without a break for UNKNOWN_BOUND_SECONDS (unknownSince on the row survives an owner restart and clears on any live reading), then ends the turn as attention with category "turn end unknown" so the deliverable check, the ladder and the one-hour retry decide.,
+# ]
 async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
-    """Typed turn_end phase (`done`, `attention`, `gone`) closes a turn; running and unknown re-arm without a decision."""
+    """Typed turn_end phase (`done`, `attention`, `gone`) closes a turn; a live phase re-arms without a decision.
+    An `unknown` phase re-arms too, until it has read unknown without a break for UNKNOWN_BOUND_SECONDS (counted from
+    the row's unknownSince, which a live reading clears): then the turn ends as `attention` with category
+    UNKNOWN_CATEGORY, the one end this waiter decides itself (the bound's comment says why)."""
     while True:
         try:
             code = await asyncio.to_thread(_quiet_call, log, seat.wait_any, row["session"], seconds)
@@ -1341,7 +1358,15 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
             code = None
             row["waitError"] = str(error) or type(error).__name__
         turn = await asyncio.to_thread(turn_end, row["session"])
-        row["observed"] = {"phase": turn.phase, "at": time.time(), "waitExit": code, "reasons": list(turn.reasons)}
+        now = time.time()
+        row["observed"] = {"phase": turn.phase, "at": now, "waitExit": code, "reasons": list(turn.reasons)}
+        if turn.phase == "unknown" and now - row.setdefault("unknownSince", now) >= UNKNOWN_BOUND_SECONDS:
+            hours = (now - row["unknownSince"]) / 3600
+            reason = (f"Its turn end read unknown for {hours:.1f} h without a break (last wait exit {code}); the boom "
+                      f"stopped waiting after {UNKNOWN_BOUND_SECONDS // 3600} h.")
+            turn = TurnEnd("attention", error={"category": UNKNOWN_CATEGORY, "text": reason}, reasons=(reason,))
+        elif turn.live:
+            row.pop("unknownSince", None)  # a live reading breaks the unknown stretch; a settled one keeps its record
         if turn.phase in ("done", "attention", "gone"):
             reasons = list(row.get("reasons") or [])
             row.update(end={"phase": turn.phase, "category": (turn.error or {}).get("category")},
@@ -1351,8 +1376,6 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
                 row["reasons"].append(row["error"])
             await save()
             return turn
-        if turn.phase == "unknown" or code == 5:
-            row.setdefault("unknownSince", time.time())
         await save()
         if not rearm:
             return None
@@ -1364,7 +1387,7 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
 #   id=oc-view-research@seat_lifecycle,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat with a socket-kind child when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Unknown and silence are recorded only; error words never choose an action.,
+#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat with a socket-kind child when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Silence and a live turn are recorded only; an unknown turn end is recorded until _settled's bound ends it as attention (turn end unknown); error words never choose an action.,
 # ]
 async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=None,
                          seconds=WAIT_SECONDS, rearm=True, start_only=False):

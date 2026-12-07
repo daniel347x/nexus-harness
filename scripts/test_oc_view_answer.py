@@ -875,6 +875,95 @@ def test_a_running_or_unknown_seat_re_arms_and_never_starts_a_second_seat(tmp_pa
                for event in boom.events if "seats" in event)
 
 
+def waits_advance_the_clock(monkeypatch, boom, start=1_000_000.0):
+    """Each native wait takes its whole window on a fake wall clock, as an unknown seat's 540 s waits did on 12-05/06."""
+    clock = [start]
+    wait = boom.seat.wait_any
+
+    def timed_wait(sid, seconds):
+        clock[0] += seconds
+        return wait(sid, seconds)
+    monkeypatch.setattr(answering.seat, "wait_any", timed_wait)
+    monkeypatch.setattr(research.time, "time", lambda: clock[0])
+    return clock
+
+
+def unknown_waits(count):
+    return ((5, "unknown"),) * count
+
+
+BOUND_WAITS = research.UNKNOWN_BOUND_SECONDS // research.WAIT_SECONDS  # 20 windows of 540 s are the 3 h bound
+
+
+def test_an_unknown_turn_end_ends_at_its_bound_and_a_written_answer_is_used_labelled_partial(tmp_path, monkeypatch):
+    """The 12-05/06 hang: the seat wrote answer.md but its turn end read unknown for 26 h. Now the stretch ends at the
+    bound (the first unknown reading starts it), as attention with its own category, and the file is the answer."""
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(answer="The answer.\n", script=unknown_waits(BOUND_WAITS + 1))])
+    waits_advance_the_clock(monkeypatch, boom)
+    result = boom.result()
+    assert result["status"] == "ready"
+    assert result["text"] == ("Partial answer — The answering turn ended attention (turn end unknown).\n\n"
+                              "The answer.\n")
+    assert len(boom.seat.waited) == BOUND_WAITS + 1 and len(boom.seat.starts) == 1 and boom.seat.resumes == []
+    row = boom.run["seats"]["answerer"][0]
+    assert row["end"] == {"phase": "attention", "category": research.UNKNOWN_CATEGORY}
+    assert row["error"] in row["reasons"] and "read unknown for 3.0 h without a break" in row["error"]
+    assert result["answerer"]["partialReason"] == research.UNKNOWN_CATEGORY
+
+
+def test_a_live_reading_breaks_the_unknown_stretch_so_a_working_seat_is_never_cut_off(tmp_path, monkeypatch):
+    """Only an unbroken unknown stretch is bounded: two stretches just under the bound with a running reading between
+    them re-arm throughout, and the turn's own done ends it unlabelled."""
+    short = unknown_waits(BOUND_WAITS - 1)
+    boom = BoomAnswer(tmp_path, monkeypatch,
+                      [Plan(answer="The answer.\n", script=(*short, (2, "running"), *short, (0, "done")))])
+    waits_advance_the_clock(monkeypatch, boom)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The answer.\n"
+    assert len(boom.seat.waited) == 2 * (BOUND_WAITS - 1) + 2
+    assert boom.run["seats"]["answerer"][0]["end"] == {"phase": "done", "category": None}
+
+
+def test_an_unknown_seat_with_no_answer_at_its_bound_takes_the_ladder_or_fails_the_build(tmp_path, monkeypatch):
+    """No usable file at the bound: no nudge (the end is not a clean done), the next rung starts once; with no rung
+    left the answer fails, which the owner records as a failed attempt with the one-hour retry."""
+    choices = ("quick-opus55-xhigh", "quick-opus55-max")
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(script=unknown_waits(BOUND_WAITS + 1)),
+                                              Plan(answer="The second seat's answer.\n")], choices=choices)
+    waits_advance_the_clock(monkeypatch, boom)
+    result = boom.result()
+    assert result["status"] == "ready" and result["text"] == "The second seat's answer.\n"
+    assert len(boom.seat.starts) == 2 and boom.seat.resumes == []
+    first = boom.run["seats"]["answerer"][0]
+    assert first["failed"] is True and first["end"]["category"] == research.UNKNOWN_CATEGORY
+
+    alone = BoomAnswer(tmp_path / "alone", monkeypatch, [Plan(script=unknown_waits(BOUND_WAITS + 1))])
+    waits_advance_the_clock(monkeypatch, alone)
+    failed = alone.result()
+    assert failed["status"] != "ready" and "no usable deliverable" in failed["error"]
+    assert len(alone.seat.starts) == 1
+
+
+def test_a_restarted_owner_keeps_the_recorded_unknown_stretch_and_ends_it_at_once_past_the_bound(tmp_path, monkeypatch):
+    """unknownSince is on the seat's row, so an owner restarted (or a dead owner resumed by a look) four hours into an
+    unknown stretch ends it on its first unknown reading instead of starting the count again."""
+    start = 1_000_000.0
+    run = run_record(tmp_path, seatChoices={"answerer": ["quick-opus55-xhigh"]})
+    boom = BoomAnswer(tmp_path, monkeypatch, [Plan(script=unknown_waits(1))], run=run)
+    scratch = Path(run["scratch"])
+    scratch.mkdir(parents=True)
+    (scratch / "answer.md").write_text("Written before the owner stopped.\n", encoding="utf-8")
+    run["seats"] = {"answerer": [{
+        "rung": 0, **research.research_launch("quick-opus55-xhigh"), "session": SID, "socket": "[ap:CAPT0]",
+        "startedAt": start - 5 * 3600, "end": None, "deliverable": str(scratch / "answer.md"),
+        "unchecked": str(scratch / "unchecked.md"), "nudged": False, "reasons": [], "unknownSince": start - 4 * 3600}]}
+    waits_advance_the_clock(monkeypatch, boom, start=start)
+    result = boom.result()
+    assert boom.seat.starts == [] and len(boom.seat.waited) == 1
+    assert result["status"] == "ready" and result["text"].endswith("Written before the owner stopped.\n")
+    assert run["seats"]["answerer"][0]["end"]["category"] == research.UNKNOWN_CATEGORY
+
+
 def test_a_refused_start_with_no_session_is_that_rungs_failure_and_the_next_starts(tmp_path, monkeypatch):
     choices = ("quick-opus55-xhigh", "quick-opus55-max")
     boom = BoomAnswer(tmp_path, monkeypatch, [

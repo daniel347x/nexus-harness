@@ -61,9 +61,9 @@ def recover(repo: Repo, state_dir: Path) -> str | None:
 
 # @beacon[
 #   id=memory-gitwriter@MemoryWriter,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-export,
 #   kind=ast,
-#   comment=Writes exact memory paths under the export's polled lock; deferred batches prepare from recovered HEAD under that same lock before isolated staging and memory-authored commits; never pushes.,
+#   comment=The one writer of nexus-data/memory/ (the Desk, claims, horizon, modes, README seed): _lock tries the export's writer.lock every 2 s up to lock_wait_s (900 s) with no queue or turn, then raises Busy; git-intent.json is written only once the lock is held, so a wait that ends or is killed persists nothing. Under the lock: recover, staging reset, prepare from HEAD (a callable), write, exact add, memory-authored commit; never pushes.,
 # ]
 class MemoryWriter:
     """One intent-backed writer, with locked post-recovery batch preparation."""
