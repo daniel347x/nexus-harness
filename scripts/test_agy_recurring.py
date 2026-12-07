@@ -532,8 +532,8 @@ def test_c5_bounded_close_guards_and_clean_exit(tmp_path, transport):
             assert session.process.returncode is None
             assert session.record['owner'] == 'owned'
 
-            # only_if_idle=False without operator authority is refused
-            with pytest.raises(HostError, match='operator authority'):
+            # only_if_idle=False without an operator decider is refused
+            with pytest.raises(HostError, match='operator decider'):
                 await rig.client.acall('antigravity', operation='close', execution_id=eid, only_if_idle=False)
             assert session.process.returncode is None
 
@@ -543,18 +543,20 @@ def test_c5_bounded_close_guards_and_clean_exit(tmp_path, transport):
 
             # Bounded close now succeeds cleanly and leaves no ghost!
             res = await rig.client.acall('antigravity', operation='close', execution_id=eid, timeout=10.0)
-            assert res['closed'] is True and res['timed_out'] is False and res['already_gone'] is False
-            assert res['owner'] == 'gone'
-            assert res['owner_evidence']['process_absent'] is True
-            assert res['owner_evidence']['lock_held'] is False
-            assert res['state']['phase'] == 'done'
-            assert oc_agy.socket_occupied(res['state']) is False
+            assert res['closed'] is True and res['timed_out'] is False
+            assert res['card']['process']['state'] == 'absent'
+            assert res['card']['process']['absence_proved'] is True
+            assert res['close']['state'] == 'closed'
+            assert res['close']['decider'] == {'kind': 'unknown', 'ref': None, 'attested': False}
+            from session_card import phase as card_phase, socket_occupied as card_occupied
+            assert card_phase(res['card']) == 'done'
+            assert card_occupied(res['card']) is False
             assert session.sid not in rig.host.antigravity.sessions
             assert witness(session.record['pid']) != session.record['process_witness']
 
-            # Idempotent second close reports already_gone=True, closed=True
+            # Idempotent second close reports closed=True with no second admission
             again = await rig.client.acall('antigravity', operation='close', execution_id=eid)
-            assert again['already_gone'] is True and again['closed'] is True
+            assert again['closed'] is True and again['close']['state'] == 'closed'
         finally:
             await rig.finish()
     asyncio.run(scenario())
@@ -573,13 +575,15 @@ def test_c5_close_force_with_authority_timeout_and_unknown_owner(tmp_path):
                                    message_uuid=mid, original='hold turn', submitted='hold turn')
             await until(lambda: (tmp_path / 'turn-gate.holding').exists())
 
-            # Force close with explicit authority works cleanly on channels
+            # Force close with explicit operator decider works cleanly on channels
             rig.turn_gate.touch()
-            res = await rig.client.acall('antigravity', operation='close', execution_id=eid,
-                                         force=True, authority='operator test close', timeout=10.0)
-            assert res['closed'] is True and res['owner'] == 'gone'
+            res = await rig.client.acall(
+                'antigravity', operation='close', execution_id=eid, force=True,
+                decider={'kind': 'dan', 'ref': 'operator test close', 'attested': False}, timeout=10.0)
+            assert res['closed'] is True and res['card']['process']['state'] == 'absent'
+            assert res['close']['decider'] == {'kind': 'dan', 'ref': 'operator test close', 'attested': False}
 
-            # Unknown owner (no observer) is refused, never called gone!
+            # Unknown owner (no observer) is refused without force, never called gone!
             ghost_sid = str(uuid.uuid4())
             ghost_eid = 'agy-' + ghost_sid
             rig.host.store.agy_put('execution', ghost_sid, {
@@ -587,7 +591,7 @@ def test_c5_close_force_with_authority_timeout_and_unknown_owner(tmp_path):
                 'owner': 'unknown', 'durability': 'verified', 'state': 'observer gap',
                 'run_dir': str(tmp_path / 'ghost'),
             })
-            with pytest.raises(HostError, match='never replace an unknown owner'):
+            with pytest.raises(HostError, match='owner_uncertain'):
                 await rig.client.acall('antigravity', operation='close', execution_id=ghost_eid)
             assert rig.host.store.agy_get('execution', ghost_sid)['owner'] == 'unknown'
         finally:
@@ -602,9 +606,12 @@ def test_c5_close_force_with_authority_timeout_and_unknown_owner(tmp_path):
         try:
             _, session = await rig.launch()
             eid = session.record['execution_id']
-            res = await rig.client.acall('antigravity', operation='close', execution_id=eid, timeout=0.3)
+            res = await rig.client.acall(
+                'antigravity', operation='close', execution_id=eid, force=True,
+                decider={'kind': 'dan', 'ref': 'timeout test', 'attested': False}, timeout=0.3)
             assert res['closed'] is False and res['timed_out'] is True
-            assert res['owner'] == 'owned'
+            assert res['close']['state'] == 'closing'
+            assert res['close']['timed_out'] is True
         finally:
             await rig.finish()
     asyncio.run(scenario_timeout())

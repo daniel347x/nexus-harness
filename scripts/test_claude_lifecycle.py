@@ -42,7 +42,7 @@ async def setup(tmp_path, *, launch_environment=None):
         return {'argv': [sys.executable, str(Path(__file__).parent / 'fixtures/claude_lifecycle_cli.py')],
             'env': dict(os.environ), 'safe': {'collector_envelope': {'eligible': True}}}
     host = Host(tmp_path / 'state', tmp_path / 'h.sock', auth_check=auth,
-        launch_builder=builder, monotonic=clock, collection_threshold=10, collection_cadence=180)
+        launch_builder=builder, monotonic=clock, grace_override=10)
     serving = asyncio.create_task(host.serve())
     await until(lambda: host.socket_path.exists())
     row = await host.launch(native_uuid=str(uuid.uuid4()), cwd=str(tmp_path), model='haiku',
@@ -132,12 +132,12 @@ def test_real_launch_from_parent_claude_context_reaches_native_proof_collection(
                 assert session.process.returncode is None
                 assert session.settled_since == clock.value
             assert not await collect_session(host, session)  # still need the entire settled span
-            clock.value += host.collection_threshold + 1
+            clock.value += host.collector.grace_for('manager') + 1
             assert await collect_session(host, session)
             await until(lambda: session.record.get('owner') == 'gone')
             assert session.record['close_reason'] == 'collected'
             proof = session.record['collection_proof']
-            assert proof['settled_age_seconds'] >= host.collection_threshold
+            assert proof['settled_age_seconds'] >= host.collector.grace_for('manager')
             assert proof['response_cursor'] and proof['snapshot_cursor']
         finally:
             await teardown(host, serving)
@@ -171,7 +171,7 @@ def test_open_escalation_does_not_pin_idle_process(tmp_path, resume):
             assert settlement_advisories(session.record) == [
                 'pending escalation(s) awaiting operator disposition']
             assert session.settled_since == clock.value
-            clock.value += host.collection_threshold - 1
+            clock.value += host.collector.grace_for('manager') - 1
             assert not await collect_session(host, session)  # no shorter idle threshold
             assert session.process.returncode is None
             clock.value += 2

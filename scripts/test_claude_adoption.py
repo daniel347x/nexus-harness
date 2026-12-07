@@ -1306,7 +1306,7 @@ def test_adopted_idle_session_keeps_settled_since_and_collects_after_remaining_t
         clock = [saved + 10790.0]
 
         async def scenario():
-            async with serving(scratch, monotonic=lambda: clock[0], collection_threshold=10800) as host:
+            async with serving(scratch, monotonic=lambda: clock[0]) as host:
                 session = host.sessions[sid]
                 assert session.settled_since == saved
                 assert session.record['settled_since'] == saved
@@ -1378,7 +1378,7 @@ def test_adopted_settled_since_resets_on_gap_work_rejects_invalid_and_persists_r
         clock[0] = saved + 20000.0
 
         async def gap_work_check():
-            async with serving(scratch, monotonic=lambda: clock[0], collection_threshold=10800) as host:
+            async with serving(scratch, monotonic=lambda: clock[0]) as host:
                 session = host.sessions[sid]
                 await caught_up(host, session)
                 assert session.settled_since != saved

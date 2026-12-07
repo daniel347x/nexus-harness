@@ -15,6 +15,7 @@ import pytest
 
 from claude_headless import census, close_task, host
 from claude_headless.antigravity import Native
+from session_card import decider
 from test_agy_feed import execution, feed, put  # noqa: F401
 
 
@@ -224,7 +225,7 @@ def test_a_forced_unknown_owner_uses_witnesses_and_not_the_rpc(feed, monkeypatch
         with pytest.raises(host.SendBusy, match='owner'):
             await feed.close(session.record['execution_id'])
         monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (session.process.exit() or True))
-        answer = await feed.close(session.record['execution_id'], force=True, authority='Fixture operator')
+        answer = await feed.close(session.record['execution_id'], force=True, decider=decider('dan', 'fixture:operator'))
         assert answer['closed'] and calls == []
         assert answer['card']['process']['absence_proved']
     asyncio.run(scenario())
@@ -239,7 +240,7 @@ def test_an_absent_unknown_frontend_is_never_force_closed(feed, monkeypatch, tmp
         session.process.exit()
         monkeypatch.setattr(close_task, '_signal', lambda *a: pytest.fail('An absent frontend was forced.'))
         with pytest.raises(host.SendBusy, match='absent'):
-            await feed.close(session.record['execution_id'], force=True, authority='Fixture operator')
+            await feed.close(session.record['execution_id'], force=True, decider=decider('dan', 'fixture:operator'))
         assert not feed.close_tasks
     asyncio.run(scenario())
 
@@ -419,7 +420,7 @@ def test_terminate_by_witness_includes_a_bound_lock_holder(feed, monkeypatch, tm
 
         monkeypatch.setattr(close_task, '_signal', frontend)
         monkeypatch.setattr(census, '_signal_bound', bound)
-        answer = await feed.close(session.record['execution_id'], force=True, authority='Fixture operator')
+        answer = await feed.close(session.record['execution_id'], force=True, decider=decider('dan', 'fixture:operator'))
         assert answer['closed'] and answer['card']['process']['absence_proved']
         assert signals == [(PROOF['pid'], signal.SIGTERM), (101, signal.SIGTERM)]
     asyncio.run(scenario())

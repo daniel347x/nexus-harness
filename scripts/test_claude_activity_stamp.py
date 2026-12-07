@@ -191,7 +191,7 @@ def test_a_collection_s_readback_and_end_session_never_stamp_last_activity(tmp_p
         try:
             before = session.record['last_activity_at']
             await asyncio.sleep(.05)
-            clock.value += host.collection_threshold + 1
+            clock.value += host.collector.grace_for('manager') + 1
             assert await collect_session(host, session)
             await until(lambda: session.record.get('owner') == 'gone')
             assert rows_of(host, session.sid, 'collection_readback_requested')

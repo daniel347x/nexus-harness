@@ -308,47 +308,6 @@ def test_an_ended_session_is_released_and_everything_reads_its_stored_record(tmp
     asyncio.run(scenario())
 
 
-def test_every_live_process_is_checked_each_collection_pass(tmp_path, monkeypatch):
-    async def scenario():
-        now = [0.0]
-        host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth, monotonic=lambda: now[0],
-                    collection_cadence=180)
-        checked, gate = [], asyncio.Event()
-
-        async def collect(host_, session):
-            checked.append(session.sid)
-            if session.sid == 'slow':
-                await gate.wait()  # a readback still being observed
-            return False
-        import claude_headless.collection as collection
-        monkeypatch.setattr(collection, 'collect_session', collect)
-
-        class Live:
-            def __init__(self, sid, returncode=None):
-                self.sid, self.process = sid, type('P', (), {'returncode': returncode})()
-        for sid in ('a', 'b', 'c', 'slow'):
-            host.sessions[sid] = Live(sid)
-        host.sessions['ended'] = Live('ended', returncode=0)
-        try:
-            await host.lifecycle_tick()
-            assert checked == []  # not before the first cadence
-            now[0] += 180
-            await host.lifecycle_tick()
-            await asyncio.sleep(0)
-            assert sorted(checked) == ['a', 'b', 'c', 'slow']  # every live process in one pass
-            now[0] += 180
-            await host.lifecycle_tick()
-            await asyncio.sleep(0)
-            assert sorted(checked) == ['a', 'a', 'b', 'b', 'c', 'c', 'slow']  # one still being checked is skipped
-            gate.set()
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            assert 'slow' not in host.collection_tasks
-        finally:
-            host.store.db.close()
-    asyncio.run(scenario())
-
-
 def _assistant_frames():
     return [_line({'type': 'stream_event', 'event': event}) for event in [
         {'type': 'message_start', 'message': {'id': 'message'}},

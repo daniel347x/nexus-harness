@@ -266,13 +266,20 @@ def turn_reply(host, eid: str, message_uuid: str | None = None) -> dict | None:
 
 
 def close(host, eid: str, *, generation: int | None = None, only_if_idle: bool = True,
-          force: bool = False, authority: str | None = None, timeout: float = 30.0) -> dict:
-    """Bounded close around Native.close; idle-guarded by default, requiring operator authority to force."""
+          force: bool = False, decider: dict | None = None, binding: str | None = None,
+          timeout: float = 30.0, **extra) -> dict:
+    """Bounded host-owned close; idle-guarded by default, requiring an operator decider to force."""
+    if "authority" in extra:
+        raise ValueError("authority is replaced by decider")
+    if extra:
+        raise TypeError(f"close() got unexpected keyword argument(s): {', '.join(sorted(extra))}")
     params = {"execution_id": eid, "only_if_idle": only_if_idle, "force": force, "timeout": timeout}
     if generation is not None:
         params["generation"] = generation
-    if authority is not None:
-        params["authority"] = authority
+    if decider is not None:
+        params["decider"] = decider
+    if binding is not None:
+        params["binding"] = binding
     return call(host, "close", **params)
 
 

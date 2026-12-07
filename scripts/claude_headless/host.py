@@ -766,16 +766,31 @@ class NativeSession:
     #   id=opc@NativeSession.close_input,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Admit the runtime's EOF through the shared blockers, journal its close and decider, and queue the one writer; its stdin_closed hands the end of input to the shared host-owned close task, whose 30 second wait starts there.,
+    #   comment=Admit EOF with optional force and typed decider, journal its close and decider, and queue the one writer; its stdin_closed hands the end of input to the shared host-owned close task, whose 30 second wait starts there.,
     # ]
-    def close_input(self, *, reason='manual', settled_age=None):
+    def close_input(self, *, reason='manual', settled_age=None, decider_obj=None, force=False):
         if (self.record.get('close') or {}).get('state') in ('closing', 'closed'):
-            return
-        blockers = self.close_blockers(self.record, reason)
-        if blockers:
-            raise RuntimeError('cannot close input with unsettled work: ' + '; '.join(blockers))
+            return (self.record.get('close') or {}).get('decider')
+        if force and reason == 'manual':
+            reason = 'forced'
+        skip_blockers = bool(force or reason == 'final')
+        if skip_blockers:
+            if (self.record.get('owner') != 'host' or self.process is None
+                    or getattr(self.process, 'returncode', None) is not None):
+                raise RuntimeError('no owned live writer to close')
+        else:
+            blockers = self.close_blockers(self.record, reason)
+            if blockers:
+                raise RuntimeError('cannot close input with unsettled work: ' + '; '.join(blockers))
         from session_card import decider
-        decided = decider('collector', 'collected', attested=True) if reason == 'collected' else decider('unknown')
+        if decider_obj is not None:
+            decided = copy.deepcopy(decider_obj)
+        elif reason == 'collected':
+            decided = decider('collector', 'collected', attested=True)
+        elif reason in ('quota_halt', 'login_expiry'):
+            decided = decider('collector', reason, attested=True)
+        else:
+            decided = decider('unknown')
         self.event('input_close_authorized', {'reason': reason, 'settled_age_seconds': settled_age,
                                             'decider': decided})
         self.close_revision = self.work_revision
@@ -785,6 +800,7 @@ class NativeSession:
                         'timed_out': False, 'finished_by': None, 'decider': decided,
                         'requested_at': time.time(), 'closed_at': None})
         self.writes.put_nowait('close_input')
+        return decided
 
     def close_blockers(self, record, reason):
         from .settlement import settlement_blockers
@@ -1132,14 +1148,16 @@ class NativeSession:
                                               and item[3].get('request_id') == end.get('request_id'))
             try:
                 if item == 'close_input':
-                    blockers = self.close_blockers({**self.record, 'state': 'ready'}, self.record.get('close_reason'))
-                    if blockers or self.close_revision != self.work_revision:
-                        self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
-                        if self.infrastructure_error:  # P1: it stays storage-failed; its release restores readiness
-                            self.update(state_before_infrastructure_error=readiness(), **revoked)
-                        else:
-                            self.update(state=readiness(), **revoked)  # 147: a ready session's update is today's
-                        continue
+                    close_reason = self.record.get('close_reason')
+                    if close_reason not in ('forced', 'final'):
+                        blockers = self.close_blockers({**self.record, 'state': 'ready'}, close_reason)
+                        if blockers or self.close_revision != self.work_revision:
+                            self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
+                            if self.infrastructure_error:  # P1: it stays storage-failed; its release restores readiness
+                                self.update(state_before_infrastructure_error=readiness(), **revoked)
+                            else:
+                                self.update(state=readiness(), **revoked)  # 147: a ready session's update is today's
+                            continue
                     self.process.end_input()
                     if not channel:  # a pipe's input ends here; a channel's at its end_session's write, below (H1)
                         ending = self.store.commit_seq
@@ -2624,23 +2642,16 @@ class Host:
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
-                 collection_threshold=10800, collection_cadence=180, grace_override=None, host_lock_fd=None,
+                 grace_override=None, host_lock_fd=None,
                  operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None,
                  login_observer=None, agy_launch_builder=None):
-        import math
         from .accounts import observe_login
         from .host_start import _identity_from_file
-        if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
-                not math.isfinite(collection_cadence) or collection_cadence <= 0):
-            raise ValueError('collection threshold must be finite nonnegative; cadence positive')
         self.source = _identity_from_file(__file__)
         self.monotonic = monotonic
-        self.collection_threshold, self.collection_cadence = collection_threshold, collection_cadence
         self.grace_override = grace_override
         self.reconnect_locks = {}
         self._hold_locks = {}
-        self.collection_tasks = {}  # sid -> its running collection check (at most one per session)
-        self.next_collection = monotonic() + collection_cadence
         self.next_orphan_check = monotonic() + 60
         self.next_observer_publish = 0  # due on the first lifecycle tick, then every OBSERVER_PUBLISH_CADENCE
         self.root, self.socket_path = Path(root), Path(socket_path)
@@ -5129,7 +5140,7 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,opc-host-core,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One-second lifecycle pass: drive both runtimes' outstanding release checklists, channel storage, bounded working-store and Neon backfill slices, the owner-side observer, agenda publication and the existing orphan and collection cadences; release startup notes once the Catalog serves.,
+    #   comment=One-second lifecycle pass: drive both runtimes' release checklists, channel storage, bounded working-store and Neon backfill/observer slices, agenda publication, orphan recheck, and the one Collector tick over Claude and Neon; no 180 s sweep.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
@@ -5169,20 +5180,9 @@ class Host:
         if now >= self.next_orphan_check:
             self.next_orphan_check = now + 60
             self.recheck_orphans()
-        if now < self.next_collection:
-            return
-        self.next_collection = now + self.collection_cadence
-        from .collection import collect_session
-        # Every live process each pass: an eligible one is closed within one cadence of its settled threshold,
-        # however many processes there are. Most checks return at once (busy, refused, not settled long enough);
-        # a readback runs in its own task, and a session still being checked is skipped, never checked twice.
-        for session in [s for s in self.sessions.values() if s.process.returncode is None]:
-            running = self.collection_tasks.get(session.sid)
-            if running is not None and not running.done():
-                continue
-            task = asyncio.create_task(collect_session(self, session))
-            self.collection_tasks[session.sid] = task
-            task.add_done_callback(lambda done, session=session: self.collection_finished(session, done))
+        collector = getattr(self, 'collector', None)
+        if collector is not None:
+            collector.tick()
 
     # @beacon[
     #   id=opc@Host.channel_storage_tick,
@@ -5257,20 +5257,6 @@ class Host:
                 except (Exception, asyncio.CancelledError):
                     pass  # publisher retains pending/uncertain identity and exact failure
             task.add_done_callback(finished)
-
-    def collection_finished(self, session, task):
-        if self.collection_tasks.get(session.sid) is task:
-            del self.collection_tasks[session.sid]
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            pass
-        except (OSError, sqlite3.Error) as error:
-            session.failed_storage(error)  # this session's own evidence could not be written
-        except Exception as error:
-            self.supervisor.session_failure(session.sid, 'collection', error)
-        else:
-            self.supervisor.session_passed(session.sid, 'collection')
 
     # @beacon[
     #   id=opc@Host.release_ended,
@@ -5373,6 +5359,83 @@ class Host:
                 return {'released': False, 'reason': 'no such hold', 'card': card}
             return {'released': True, 'hold': entry, 'card': card}
 
+    def _start_claude_witness_close(self, sid, record, decided, *, reason):
+        """Terminate-by-witness close for an unattached Claude record whose owner is unknown and frontend is alive."""
+        from types import SimpleNamespace
+        from . import close_task
+        record.update(
+            state='input_closing',
+            close_reason=reason,
+            close={
+                'state': 'closing', 'step': 'terminate', 'generation': record['generation'],
+                'timed_out': False, 'finished_by': None, 'decider': copy.deepcopy(decided),
+                'requested_at': time.time(), 'closed_at': None,
+            },
+        )
+        self.store.put('sessions', sid, record)
+        self.store.event(sid, record['generation'], 'input_close_authorized',
+                         {'reason': reason, 'settled_age_seconds': None, 'decider': decided, 'by_witness': True})
+        if getattr(self, 'catalog', None) is not None:
+            self.catalog.touch(sid)
+        self.changed.set()
+        self.collector.note(record['execution_id'])
+
+        def update(**values):
+            record.update(values)
+            self.store.put('sessions', sid, record)
+            if getattr(self, 'catalog', None) is not None:
+                self.catalog.touch(sid)
+            self.changed.set()
+            self.collector.note(record['execution_id'])
+
+        def event(kind, detail=None, **raw):
+            result = self.store.event(sid, record['generation'], kind, detail, **raw)
+            self.changed.set()
+            return result
+
+        witness_session = SimpleNamespace(
+            sid=sid, host=self, store=self.store, record=record,
+            process=None, tasks=[], lock_fd=None,
+            update=update, event=event,
+        )
+        close_task.start(self, witness_session, first_step='terminate')
+        return decided
+
+    async def _collector_final_close(self, sid, generation, decider_obj):
+        """Collector's mode='final' close for Claude (§4.1, §4.3); never reachable as an operator verb."""
+        from session_card import may_close
+        from .card_writer import claude_card
+        from . import close_task
+        session = self.sessions.get(sid)
+        if session is not None and session.generation == generation:
+            async with session.command_lock:
+                if self.sessions.get(sid) is not session or session.generation != generation:
+                    return False
+                if (session.record.get('close') or {}).get('state') in ('closing', 'closed'):
+                    return False
+                live = (True, None, session.collection_in_progress, None)
+                card = claude_card(session.record, live=live)
+                if not may_close(card, mode='final')['ok']:
+                    return False
+                session.close_input(reason='final', decider_obj=decider_obj, force=True)
+                return True
+        lock = self._hold_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            if sid in self.sessions:
+                return False
+            record = self.store.get('sessions', sid)
+            if record is None or record.get('generation') != generation or record.get('owner') != 'unknown':
+                return False
+            if (record.get('close') or {}).get('state') in ('closing', 'closed'):
+                return False
+            card = claude_card(record, live=(False, None, False, None))
+            if not may_close(card, mode='final')['ok']:
+                return False
+            if not await asyncio.to_thread(close_task._alive, record):
+                return False
+            self._start_claude_witness_close(sid, record, decider_obj, reason='final')
+            return True
+
     def stored_session(self, sid):
         """A read-only stand-in for an ended session (record, store, pending) for readers written against a live
         one, or None for an unknown id."""
@@ -5387,12 +5450,14 @@ class Host:
         sid = native_id(execution_id)
         if sid in self.sessions:
             session = self.sessions[sid]
+            from session_card import lifetime_class
             from .collection import collection_refusal
             refusal = collection_refusal(session)
             refusal_text = refusal['text'] if isinstance(refusal, dict) else refusal
+            cls = lifetime_class(session.record.get('labels'), session.record.get('role'))
             return {**session.record, 'settled_age_seconds': (max(0, self.monotonic() - session.settled_since)
                 if session.settled_since is not None else None),
-                'collection_threshold_seconds': self.collection_threshold,
+                'collection_threshold_seconds': self.collector.grace_for(cls),
                 'collection_eligible': refusal is None, 'collection_refusal': refusal_text,
                 'collection_check_in_progress': session.collection_in_progress,
                 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid, session.record)}
@@ -5752,6 +5817,7 @@ class Host:
                 'working_store_status', *catalog.QUESTIONS}:
             raise RuntimeError('host stopping; mutating work not admitted')
         if method == 'health':
+            from session_card import CLASSES, PAST_GRACE_SLACK
             from .collection import NATIVE_PROOF
             answer = {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path), 'source': self.source,
@@ -5803,9 +5869,9 @@ class Host:
                     # oc_ask passes it only to a host advertising this, as with send_stamp.
                     'send_only_if_idle': 1,
                     'silence_observation_seconds': self.supervisor.silence_threshold,
-                    'collection_threshold_seconds': self.collection_threshold,
-                    'collection_cadence_seconds': self.collection_cadence,
-                    'collection_scope': 'every live process each pass',
+                    'collection_threshold_seconds': {cls: self.collector.grace_for(cls) for cls in CLASSES},
+                    'collection_cadence_seconds': PAST_GRACE_SLACK,
+                    'collection_scope': 'card-change and deadline collector over Claude and Neon',
                     # Everything one native read produces is one store transaction, after the raw bytes' fsync.
                     'store_transactions': 'one per native read',
                     'collection_basis': 'fresh native idle and empty registered tasks, qualified execution envelope; never silence',
@@ -6064,10 +6130,45 @@ class Host:
         if method == 'tool_snapshot':
             return self.tool_snapshot(**params)
         if method == 'close_input':
-            session = self.session(params['execution_id'], params['generation'])
-            async with session.command_lock:
-                session.close_input()
-            return {'status': 'input_close_queued', 'settlement': 'not_claimed'}
+            from .collector import resolve_close_decider
+            if set(params) - {'execution_id', 'generation', 'decider', 'force', 'binding'}:
+                raise ValueError('unexpected close_input parameters')
+            if 'execution_id' not in params or 'generation' not in params:
+                raise ValueError('close_input requires execution_id and generation')
+            force = params.get('force', False)
+            if type(force) is not bool:
+                raise ValueError('force must be a boolean')
+            decided = resolve_close_decider(self, params.get('decider'), binding=params.get('binding'), force=force)
+            sid = native_id(params['execution_id'])
+            generation = params['generation']
+            session = self.sessions.get(sid)
+            if session is not None and type(generation) is int and session.generation == generation:
+                async with session.command_lock:
+                    decided = session.close_input(
+                        reason='forced' if force else 'manual', decider_obj=decided, force=force)
+                return {'status': 'input_close_queued', 'settlement': 'not_claimed', 'decider': decided}
+            if force and type(generation) is int:
+                lock = self._hold_locks.setdefault(sid, asyncio.Lock())
+                async with lock:
+                    session = self.sessions.get(sid)
+                    if session is not None and session.generation == generation:
+                        async with session.command_lock:
+                            decided = session.close_input(reason='forced', decider_obj=decided, force=True)
+                        return {'status': 'input_close_queued', 'settlement': 'not_claimed', 'decider': decided}
+                    record = self.store.get('sessions', sid)
+                    if record is not None and record.get('generation') == generation:
+                        if (record.get('close') or {}).get('state') in ('closing', 'closed'):
+                            return {'status': 'input_close_queued', 'settlement': 'not_claimed',
+                                    'decider': (record.get('close') or {}).get('decider') or decided}
+                        if record.get('owner') == 'unknown':
+                            from . import close_task
+                            if not await asyncio.to_thread(close_task._alive, record):
+                                raise SendBusy(
+                                    'gone',
+                                    'the witnessed frontend is absent; its census and owner re-read end it by rule')
+                            decided = self._start_claude_witness_close(sid, record, decided, reason='forced')
+                            return {'status': 'input_close_queued', 'settlement': 'not_claimed', 'decider': decided}
+            self.session(params['execution_id'], params['generation'])
         if method == 'hold':
             return await self.hold(params)
         if method == 'release':
@@ -6223,7 +6324,7 @@ class Host:
             self.server.close()
         if self.supervisor_task:
             self.supervisor_task.cancel()
-        for task in self.collection_tasks.values():
+        for task in list(self.collector.tasks.values()):
             task.cancel()
         for session in (*self.sessions.values(), *self.antigravity.sessions.values()):
             if session.on_channels:
@@ -6298,6 +6399,7 @@ class Host:
                 probe.close()
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
         close_task.served(self)
+        self.collector.ensure_epoch()
         getattr(self.frontdoor, 'listen', lambda server: None)(self.server)  # one pass per connection ([ap:BQKQDF] 133)
         self.socket_path.chmod(0o600)
         self.resume_forgets()
@@ -6355,7 +6457,7 @@ class Host:
             if self.rows_backfill_task is not None:
                 self.rows_backfill_task.cancel()
                 await asyncio.gather(self.rows_backfill_task, return_exceptions=True)
-            running = [task for task in self.collection_tasks.values() if not task.done()]
+            running = [task for task in self.collector.tasks.values() if not task.done()]
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)

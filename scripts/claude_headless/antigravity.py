@@ -3186,22 +3186,35 @@ class Runtime:
     #   id=opc@agy_close,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit a close under the command lock through its durable closing record, then hand it to the host-owned close task; a caller waits with shield, a timeout cancels no close, and every answer carries card/1 rather than full state.,
+    #   comment=Admit a close under the command lock with typed decider/binding attestation through its durable closing record, then hand it to the host-owned close task; rejects legacy authority, refuses unattested/forbidden deciders on forced closes, never cancels on caller timeout, and answers with card/1.,
     # ]
     async def close(self, execution_id, *, generation=None, only_if_idle=True, force=False,
-                    authority=None, timeout=30.0):
+                    decider=None, binding=None, timeout=30.0, _internal_mode=None, **extra):
         """Admission is the only refusal point; the host owns every step after the durable closing record."""
         from .host import SendBusy
         from . import close_task
         from .card_writer import neon_card
-        from session_card import may_close, decider
+        from .collector import BOOT_ID, resolve_close_decider, validate_decider
+        from session_card import may_close
+        if 'authority' in extra:
+            raise ValueError('authority is replaced by decider')
+        if extra:
+            raise ValueError('unexpected close parameters')
         sid = host_id(execution_id)
         if type(only_if_idle) is not bool or type(force) is not bool:
             raise ValueError('only_if_idle and force must be booleans')
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('timeout must be a positive finite number')
-        if (not only_if_idle or force) and (not isinstance(authority, str) or not authority.strip()):
-            raise ValueError('closing without only_if_idle requires a nonempty operator authority')
+        if _internal_mode not in (None, 'automatic', 'final'):
+            raise ValueError(f'invalid internal close mode: {_internal_mode!r}')
+        if _internal_mode is not None:
+            resolved_decider = validate_decider(decider, default_kind=None, allow_attested=True)
+            gate_mode = _internal_mode
+        else:
+            force_requested = bool(force or not only_if_idle)
+            resolved_decider = resolve_close_decider(
+                self.host, decider, binding=binding, force=force_requested)
+            gate_mode = 'forced' if force_requested else 'operator'
         record = self.store.agy_get('execution', sid)
         if record is None:
             raise ValueError('no such Antigravity execution')
@@ -3221,35 +3234,52 @@ class Runtime:
             return answer(session.record if session is not None else record)  # no second admission
         if record.get('owner') == 'gone':
             return answer(record)
+        created_witness = False
         if session is None:
-            if not force:
+            if gate_mode not in ('forced', 'final'):
                 raise SendBusy('owner_uncertain', 'the native owner is not attached to this host')
             if not await asyncio.to_thread(close_task._alive, record):
                 raise SendBusy('gone', 'the witnessed frontend is absent; its census and owner re-read end it by rule')
             session = Native(self, record, None, None)  # terminate by witness, never a second native writer
             self.sessions[sid] = session  # Send can now give the same typed closing answer throughout the act.
-        async with session.command_lock:
-            record = session.record
-            if (record.get('close') or {}).get('state') in ('closing', 'closed'):
-                return answer(record)
-            gate = may_close(neon_card(record, source=session.transcript.source()),
-                             mode='forced' if force or not only_if_idle else 'operator')
-            if not gate['ok']:
-                raise SendBusy(gate['code'], 'the session close gate refuses: ' + gate['code'])
-            record.update(state='closing', close={
-                'state': 'closing', 'step': 'rpc', 'generation': record['generation'], 'timed_out': False,
-                'finished_by': None, 'decider': decider('unknown'), 'requested_at': time.time(), 'closed_at': None})
-            session.event('close_admitted', {'decider': record['close']['decider']})
-            session.save()
-            fence = asyncio.create_task(session.durable())
-            try:
-                await asyncio.shield(fence)
-            except asyncio.CancelledError:
-                # Admission already wrote closing: a lost caller cannot strand it during the fence.
-                await fence
-                close_task.start(self, session, first_step='rpc' if session.process is not None else 'terminate')
-                raise
-            task = close_task.start(self, session, first_step='rpc' if session.process is not None else 'terminate')
+            created_witness = True
+        try:
+            async with session.command_lock:
+                record = session.record
+                if (record.get('close') or {}).get('state') in ('closing', 'closed'):
+                    return answer(record)
+                card = neon_card(record, source=session.transcript.source())
+                if gate_mode == 'automatic':
+                    collector = getattr(self.host, 'collector', None)
+                    if collector is not None:
+                        gate = collector.check_automatic(card, self.host.monotonic())
+                    else:
+                        gate = may_close(card, mode='automatic', now_mono=self.host.monotonic(), boot_id=BOOT_ID)
+                else:
+                    gate = may_close(card, mode=gate_mode)
+                if not gate['ok']:
+                    raise SendBusy(gate['code'], 'the session close gate refuses: ' + gate['code'])
+                first_step = 'rpc' if session.process is not None else 'terminate'
+                record.update(state='closing', close={
+                    'state': 'closing', 'step': first_step, 'generation': record['generation'], 'timed_out': False,
+                    'finished_by': None, 'decider': copy.deepcopy(resolved_decider),
+                    'requested_at': time.time(), 'closed_at': None})
+                session.event('close_admitted', {'decider': record['close']['decider'], 'mode': gate_mode})
+                session.save()
+                fence = asyncio.create_task(session.durable())
+                try:
+                    await asyncio.shield(fence)
+                except asyncio.CancelledError:
+                    # Admission already wrote closing: a lost caller cannot strand it during the fence.
+                    await fence
+                    close_task.start(self, session, first_step=first_step)
+                    raise
+                task = close_task.start(self, session, first_step=first_step)
+                created_witness = False
+        except Exception:
+            if created_witness and self.sessions.get(sid) is session:
+                self.sessions.pop(sid, None)
+            raise
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout)
         except TimeoutError:
@@ -3539,12 +3569,6 @@ class Runtime:
         """Attach a new frontend generation to an ended Antigravity execution through ACP session/load."""
         return await self._attach(mode='load', execution_id=execution_id, model=model, effort=effort)
 
-    # @beacon[
-    #   id=opc-manager@Runtime.dispatch,
-    #   slice_labels=opc-manager,opc-neon-host,
-    #   kind=ast,
-    #   comment=Dispatch stored reads without observation or clock changes; mutations await the ACP owner and card publication. Hooks and the generation-bound context are actual native boundaries: stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
-    # ]
     async def hold(self, **params):
         """Admit a session hold (class tenure, base or stays) under command_lock; survives resume, refuses forgotten (§4.11)."""
         from .card_writer import neon_card
@@ -3562,7 +3586,7 @@ class Runtime:
             record = session.record if session is not None else self.store.agy_get('execution', sid)
             if record is None:
                 raise ValueError('no such Antigravity execution')
-            if record.get('forgotten'):
+            if record.get('forgotten') or record.get('archived'):
                 raise coded(RuntimeError('session is forgotten'), 'forgotten')
             now = self.host.supervisor.clock()
             changed, entry = admit_hold_on_record(
@@ -3601,7 +3625,7 @@ class Runtime:
             record = session.record if session is not None else self.store.agy_get('execution', sid)
             if record is None:
                 raise ValueError('no such Antigravity execution')
-            if record.get('forgotten'):
+            if record.get('forgotten') or record.get('archived'):
                 raise coded(RuntimeError('session is forgotten'), 'forgotten')
             now = self.host.supervisor.clock()
             released_ok, entry = release_hold_on_record(
@@ -3624,6 +3648,12 @@ class Runtime:
                 return {'released': False, 'reason': 'no such hold', 'card': card}
             return {'released': True, 'hold': entry, 'card': card}
 
+    # @beacon[
+    #   id=opc-manager@Runtime.dispatch,
+    #   slice_labels=opc-manager,opc-neon-host,
+    #   kind=ast,
+    #   comment=Dispatch stored reads without observation or clock changes; mutations (including hold, release, and decider-bearing close) await the ACP owner and card publication. Hooks and the generation-bound context are actual native boundaries: stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
+    # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
         if operation in agy_reads.OPERATIONS and (operation != 'context' or 'binding' not in params):
@@ -3631,6 +3661,10 @@ class Runtime:
         if operation == 'launch':
             return await self.launch(**params)
         if operation == 'close':
+            if 'authority' in params:
+                raise ValueError('authority is replaced by decider')
+            if set(params) - {'execution_id', 'generation', 'only_if_idle', 'force', 'decider', 'binding', 'timeout'}:
+                raise ValueError('unexpected close parameters')
             return await self.close(**params)
         if operation == 'hold':
             return await self.hold(**params)

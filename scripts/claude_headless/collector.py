@@ -361,6 +361,8 @@ class Collector:
         self.in_flight: set[str] = set()
         self.pending_rereads: set[str] = set()
         self.owner_reread_at: dict[str, float] = {}
+        self.item_raised_mono: dict[tuple[str, str, float], float] = {}
+        self.stays_released_mono: dict[tuple[str, float], float] = {}
         self.tasks: dict[str, asyncio.Task] = {}
 
     def grace_for(self, cls: str) -> float:
@@ -1024,20 +1026,27 @@ class Collector:
                 final_candidates.append((idx, row))
             if final_candidates:
                 # Latest of: item raised, release of last stays hold naming it (or any stays hold), last boundary.
-                stays_releases = [
-                    h['released']['at'] for h in (card.get('holds') or ())
-                    if h.get('class') == 'stays' and isinstance(h.get('released'), dict)
-                    and type(h['released'].get('at')) in (int, float)
-                ]
-                last_stays_wall = max(stays_releases) if stays_releases else None
-                last_stays_mono = (now_mono - max(0.0, now_wall - last_stays_wall)
-                                   if last_stays_wall is not None else None)
+                stays_monos = []
+                for h in (card.get('holds') or ()):
+                    if (h.get('class') == 'stays' and isinstance(h.get('released'), dict)
+                            and type(h['released'].get('at')) in (int, float)):
+                        rel_wall = h['released']['at']
+                        skey = (eid, rel_wall)
+                        if skey not in self.stays_released_mono:
+                            self.stays_released_mono[skey] = now_mono - max(0.0, now_wall - rel_wall)
+                        stays_monos.append(self.stays_released_mono[skey])
+                last_stays_mono = max(stays_monos) if stays_monos else None
                 earliest_final_at = None
                 chosen = None
                 for idx, row in final_candidates:
                     raised_at = row.get('raised_at')
-                    raised_mono = (now_mono - max(0.0, now_wall - raised_at)
-                                   if type(raised_at) in (int, float) else first_watch)
+                    if type(raised_at) in (int, float):
+                        ikey = (eid, row.get('reason', ''), raised_at)
+                        if ikey not in self.item_raised_mono:
+                            self.item_raised_mono[ikey] = now_mono - max(0.0, now_wall - raised_at)
+                        raised_mono = self.item_raised_mono[ikey]
+                    else:
+                        raised_mono = first_watch
                     anchors = [raised_mono, boundary_anchor]
                     if last_stays_mono is not None:
                         anchors.append(last_stays_mono)
@@ -1129,9 +1138,9 @@ class Collector:
         if settled(card):
             since = card.get('settled_since')
             if (isinstance(since, dict) and since.get('boot_id') == BOOT_ID
-                    and type(since.get('mono')) in (int, float)):
-                return now_mono >= max(since['mono'], epoch) + self.grace_for(cls) + PAST_GRACE_SLACK
-            return False
+                    and type(since.get('mono')) in (int, float)
+                    and now_mono >= max(since['mono'], epoch) + self.grace_for(cls) + PAST_GRACE_SLACK):
+                return True
         for dl in (entry.get('stalled_deadline'), entry.get('own_item_deadline')):
             if dl is not None and now_mono >= dl:
                 return True

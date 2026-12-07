@@ -107,10 +107,10 @@ def snapshot_refusal(probe):
 #   id=opc@collect_settled_process,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Under the Send gate reinitializes an owned PID and requires its fresh idle empty-task snapshot plus every shared hold before EOF; unknown or late readback never closes. Under group sync (line R2, item 94(c)) its commits are deferred scopes between awaits, the close's own journal inline before the writer ends input.,
+#   comment=Under the Send gate checks the class grace through may_close (Collector.check_automatic), reinitializes an owned PID and requires its fresh idle empty-task snapshot plus every shared hold before EOF with its typed collector decider; unknown or late readback never closes. Under group sync (line R2, item 94(c)) its commits are deferred scopes between awaits, the close's own journal inline before the writer ends input.,
 # ]
-async def collect_session(host, session):
-    """No reference counts: a push-observed age followed by native state/level readback.
+async def collect_session(host, session, *, decider_obj=None):
+    """No reference counts: a push-observed class grace via ``may_close`` followed by native state/level readback.
 
     The two-frame native readback has no lease. We serialize companion admissions and recheck
     every observed native change up to EOF; the execution envelope excludes unenumerated wakes.
@@ -118,6 +118,8 @@ async def collect_session(host, session):
     """
     if session.command_lock.locked() or session.collection_in_progress:
         return False
+    from session_card import decider as make_decider
+    from .card_writer import claude_card
     async with session.command_lock:
         # Line R2 (item 94(c), a sixth converted path): the collector's commits acknowledge nothing outside the store,
         # so each part between awaits is one deferred scope (group sync: the Syncer's next log round; the readback's
@@ -138,12 +140,15 @@ async def collect_session(host, session):
         blockers = settlement_blockers(session.record, require_native=True)
         # The first initialize omits the task level on a never-tasked process (2.1.299, 2.1.300).
         # Seed it with a repeat readback, never close on this first observation.
-        seed_only = blockers == ['native background task level is unknown']
+        seed_only = blockers == [UNKNOWN_LEVEL]
         if refusal or (blockers and not seed_only):
             return False
+        card = claude_card(session.record, live=(True, None, False, None))
+        if not seed_only:
+            gate = host.collector.check_automatic(card, host.monotonic())
+            if not gate['ok']:
+                return False
         since = session.settled_since
-        if not seed_only and (since is None or host.monotonic() - since < host.collection_threshold):
-            return False
         age = host.monotonic() - since if since is not None else None
         if host.sessions.get(session.sid) is not session or session.process.returncode is not None:
             return False
@@ -158,8 +163,10 @@ async def collect_session(host, session):
             if kind == 'snapshot':
                 blockers = settlement_blockers(session.record, require_native=True,
                     ignore_control=probe['request_id'])
+                fresh_card = claude_card(session.record, live=(True, None, False, None))
+                gate_ok = seed_only or host.collector.check_automatic(fresh_card, host.monotonic())['ok']
                 if (probe.get('valid') is True and probe.get('session_state') == 'idle' and
-                        probe.get('tasks') == [] and not blockers and eligible(session) and
+                        probe.get('tasks') == [] and not blockers and eligible(session) and gate_ok and
                         probe.get('snapshot_revision') == revision and
                         witness(session.process.pid) == session.record['process_witness']):
                     if seed_only:
@@ -168,12 +175,18 @@ async def collect_session(host, session):
                                 'request_id': probe['request_id'], 'snapshot_cursor': probe['snapshot_cursor'],
                                 'execution_action': 'none; start monotonic settled span, do not close'})
                         return False
+                    if decider_obj is None:
+                        cls = fresh_card['class']
+                        grace_s = host.collector.grace_for(cls)
+                        grace_str = str(int(grace_s)) if grace_s == int(grace_s) else f'{grace_s:g}'
+                        decider_obj = make_decider('collector', f'grace:{cls}:{grace_str}', attested=True)
                     # No await between the final recheck and EOF admission. Input has been
                     # gated throughout the query; the ordinary writer/drains prove exit.
-                    session.close_input(reason='collected', settled_age=age)
+                    session.close_input(reason='collected', settled_age=age, decider_obj=decider_obj)
                     proof = {'settled_age_seconds': age,
                         'request_id': probe['request_id'], 'response_cursor': probe['response_cursor'],
-                        'snapshot_cursor': probe['snapshot_cursor'], 'pid': session.process.pid}
+                        'snapshot_cursor': probe['snapshot_cursor'], 'pid': session.process.pid,
+                        'decider': decider_obj}
                     session.update(collection_proof=proof)
                     session.event('collection_close_authorized', proof)
                     return True

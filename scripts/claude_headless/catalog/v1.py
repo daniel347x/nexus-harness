@@ -108,12 +108,18 @@ def render(context, entry, record):
         return record
     attention = json.loads(entry['attention']) if entry['attention'] else None
     if entry['resident']:
+        from session_card import GRACE, lifetime_class
         refusal = rules.collection_refusal(record)
         refusal_text = refusal['text'] if isinstance(refusal, dict) else refusal
         settled_at = entry['settled_at']
+        if isinstance(context.threshold, dict):
+            cls = lifetime_class(record.get('labels'), record.get('role'))
+            threshold = context.threshold.get(cls, GRACE['unknown'])
+        else:
+            threshold = context.threshold
         return {**record, 'settled_age_seconds': (max(0, context.settled_now - settled_at)
                                                   if settled_at is not None else None),
-                'collection_threshold_seconds': context.threshold, 'collection_eligible': refusal is None,
+                'collection_threshold_seconds': threshold, 'collection_eligible': refusal is None,
                 'collection_refusal': refusal_text, 'collection_check_in_progress': bool(entry['collecting']),
                 'reconnect_policy': RECONNECT_POLICY, 'supervision_attention': attention}
     return {**record, 'reconnect_policy': RECONNECT_POLICY, 'supervision_attention': attention}
