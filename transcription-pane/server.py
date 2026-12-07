@@ -69,7 +69,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                    (boom_bridge.py). Questions go on stdin; exact CLI answers are not re-derived.
                                    Ordinary program reuse lasts 600 s unless refresh; same origin policy as /m
   GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
-                                  each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
+                                   each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
+  GET  /api/neon/sessions          a fresh exact native agy process count from `oc.sh neon_close --open --json`;
+                                   stored host cards name only those live processes; no cache, history walk or count timeout
   GET  /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]  the inbox's history (`oc.sh inbox_agent log --json`),
                                   its events unchanged; read-only, nothing stored; same origin policy as /m
   GET  /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]  ⚖️ the Desk's decisions in View: every ruling of every
@@ -3899,6 +3901,42 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
 
     # @beacon[
+    #   id=opc-pane@Handler._neon_sessions_route,
+    #   slice_labels=opc-pane,opc-neon-host,
+    #   kind=ast,
+    #   comment=GET /api/neon/sessions runs the existing neon_close script's read-only --open --json census through the shared child runner, with no cache or timeout. The exact native process count is independent of stored host names. Shared origin checks apply; a failed or malformed reading is unavailable, never zero.,
+    # ]
+    def _neon_sessions_route(self, query):
+        """One explicit count button press: fixed read-only command, no time limit and no close operation."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "Neon session counts are GET only")
+            if query:
+                raise ToolError(400, "Neon session counts take no query")
+            runner = getattr(self.server, "neon_sessions_runner", standing_agents.run_child)
+            code, out, _ = runner(["bash", str(HERE.parent / "scripts" / "oc.sh"),
+                                   "neon_close", "--open", "--json"], HERE.parent, timeout=None)
+            try:
+                reading = json.loads(out)
+            except (ValueError, TypeError):
+                reading = None
+            if isinstance(reading, dict) and reading.get("ok") is False and isinstance(reading.get("error"), str):
+                return self._json(502, reading)
+            if (code != 0 or not isinstance(reading, dict) or reading.get("schemaVersion") != 1
+                    or reading.get("ok") is not True or type(reading.get("count")) is not int
+                    or reading["count"] < 0 or not isinstance(reading.get("sessions"), list)
+                    or len(reading["sessions"]) != reading["count"]
+                    or not all(isinstance(row, dict) and type(row.get("pid")) is int and row["pid"] > 0
+                               and isinstance(row.get("label"), str) for row in reading["sessions"])):
+                raise ToolError(502, "Neon process count unavailable: the census did not return a complete reading")
+            return self._glimpse_json(200, reading)
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
+        except OSError:
+            return self._json(502, {"schemaVersion": 1, "ok": False, "error": "Neon process count unavailable: the census could not run"})
+
+    # @beacon[
     #   id=opc-pane@_program_shape_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -5631,7 +5669,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._dispatch,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends /oc/* and JSON /api/send through the existing _claude_origin policy before upstream access; stamps served HTML with commit-addressed /src/companion/<commit>/ and /src/nexus/<commit>/ asset URLs (serving pinned or already-materialized immutable commits, 404 unknown), exposes source identity on /api/pane-quiet, keeps specialized routes on their own funnels and keeps the CodeNomad watcher local.,
+    #   comment=Desktop HTTP dispatch sends /oc/* and JSON /api/send through the existing _claude_origin policy before upstream access; stamps served HTML with commit-addressed /src/companion/<commit>/ and /src/nexus/<commit>/ asset URLs (serving pinned or already-materialized immutable commits, 404 unknown), exposes source identity on /api/pane-quiet, routes the explicit Neon process count to its read-only census funnel, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
     # ]
     def _dispatch(self):
         parsed = urlsplit(self.path)
@@ -5679,6 +5717,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._standing_agents_route(parsed.path, parsed.query)
         if parsed.path == "/api/backup/status":
             return self._backup_status_route(parsed.query)
+        if parsed.path == "/api/neon/sessions":
+            return self._neon_sessions_route(parsed.query)
         if parsed.path == "/api/desk/history":
             return self._desk_history_route(parsed.query)
         if parsed.path == "/api/desk/explain":
