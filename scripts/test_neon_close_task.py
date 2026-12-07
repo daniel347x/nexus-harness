@@ -548,3 +548,22 @@ def test_an_exited_adopted_frontend_waits_for_serve_before_the_census(feed, monk
         await asyncio.wait_for(asyncio.shield(task), 2)
         assert checked and session.sid not in feed.sessions
     asyncio.run(scenario())
+
+
+def test_a_fresh_generation_without_first_input_gets_known_work_and_closes_idle(tmp_path):
+    """A successful setup must not need a user turn or a state read to establish its initial work facts."""
+    from test_agy_runtime import Harness, until
+
+    async def scenario():
+        rig = Harness(tmp_path)
+        await rig.start()
+        try:
+            _, session = await rig.launch()
+            await until(lambda: session.record['tasks']['coverage'] == 'complete'
+                        and session.record.get('wake_pending') is False)
+            assert not session.record.get('last_input_uuid')
+            answer = await rig.host.antigravity.close(session.record['execution_id'])
+            assert answer['closed'] and session.sid not in rig.host.antigravity.sessions
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())

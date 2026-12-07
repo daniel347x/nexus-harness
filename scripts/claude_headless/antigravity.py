@@ -850,7 +850,7 @@ class Native:
     #   id=opc-neon-host@Native.setup,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Spawn one witnessed frontend and its observer tasks, open ACP and verify choices; every setup failure before ready hands the generation to the host-owned close at terminate, with no input replay.,
+    #   comment=Spawn the witnessed frontend and verify ACP choices; successful setup arms the one owner observer for this generation's initial work facts, while every failure before ready enters the host-owned close at terminate without replay.,
     # ]
     async def setup(self):
         """Bind and verify before any prompt; every failed setup ends through the same host-owned close."""
@@ -993,6 +993,7 @@ class Native:
                     self.record['workflowy_invocation_probe'] = self.capability
             self.record.update(state='ready', own_turn='idle', setup_complete=True)
             self.save()
+            self.runtime._watch(self).unobserved = True
         except asyncio.CancelledError:
             raise
         except Exception as error:
