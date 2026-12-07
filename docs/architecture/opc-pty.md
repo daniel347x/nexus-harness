@@ -6,9 +6,10 @@ replacement) and `opc-runtime-code` for how the restart script itself is loaded.
 
 **Scope:** the shared shell-host process OpenCode runs for every OpenCode shell
 (`opencode-pty daemon`), what this repository does with it (only the warm handoff
-across an OpenCode restart, the tripwire's exemption and the checks), and what nothing
-does with it (supervise, measure or release it). The daemon's own source is upstream
-OpenCode; only the pinned excerpts under `scripts/fixtures/upgrade_source/` are here.
+across an OpenCode restart, the tripwire's exemption and the checks), and what releases
+it: OpenCode's own hourly shell-output cleanup, never this repository. The daemon's own
+source is upstream OpenCode 2.4.5; only the pinned excerpts under
+`scripts/fixtures/upgrade_source/` are here.
 
 ## Processes and ownership
 
@@ -19,7 +20,8 @@ flowchart TD
     Daemon["opencode-pty daemon<br/>~/.cache/opencode/bin/opencode-pty/‹version›/<br/>parent: init, not the service<br/>runtime dir ~/.local/state/opencode/pty/‹name›/<br/>(service.lock, service.json: socket, token, instance_id)"]
     Sock["Unix socket /tmp/opencode-pty-‹uid›/‹hash›.sock"]
     Shells["every OpenCode shell (bash tool, background jobs)<br/>stdout/stderr pipes held by the daemon"]
-    Out["~/.local/share/opencode/shell/‹session›/sh_‹id›.out<br/>(kept after session DELETE)"]
+    Out["~/.local/share/opencode/shell/*/sh_‹id›.out<br/>(outlive session DELETE; removed after 7 days)"]
+    Clean["shell-output-cleanup (upstream core/src/shell.ts)<br/>hourly in the server: deletes .out past 7 days by mtime,<br/>pty.terminatePipe on finished shells past 7 days"]
     Ours["opencode-companion: no unit, no config,<br/>no start, stop, signal or health check"]
 
     Service --> PtySvc
@@ -27,6 +29,9 @@ flowchart TD
     PtySvc <-- "connects" --> Sock
     Daemon --- Sock
     Daemon --> Shells --> Out
+    PtySvc --> Clean
+    Clean -- "delete" --> Out
+    Clean -- "terminatePipe" --> Daemon
     Ours -.-> Service
 ```
 
@@ -73,11 +78,21 @@ server stops the shells it owns, their completion notices are lost, and
 
 ## What grows, and what releases it
 
-- Grows with shells ever run, not shells running: open pipe descriptors, threads and
-  resident memory (observed about 1.75 GiB, about 1,500 descriptors and threads after
-  six days, two live shells), and the `.out` files.
+- Grows with shells run within the last week, not with shells running: open pipe
+  descriptors, threads and resident memory (about 1.75 GiB, about 1,500 descriptors and
+  threads after six days with two live shells; 1.76 GiB and 1,471 threads at 6 days
+  8 hours, 2026-12-07 04:09Z), and the `.out` files.
 - A shell ends by finishing, by `DELETE /api/shell/‹id›`, by a job cancel, by its
-  session's DELETE, or by a restart without a ticket. Archiving a session ends nothing.
-- Nothing in this repository or in its timers stops, restarts, measures or reports the
-  daemon, and nothing removes its runtime directory or the `.out` files. Its memory and
-  descriptors are released only when the process exits, which no code path asks for.
+  session's DELETE, or by a restart without a ticket. Archiving a session ends nothing,
+  and a session's DELETE leaves its `.out` file.
+- OpenCode 2.4.5 releases them itself (`packages/core/src/shell.ts:55, 196–245`): the
+  server's `shell-output-cleanup` runs once at start and then hourly, never starts the
+  daemon, deletes every `.out` file of a shell not running whose mtime is past 7 days
+  (`RETENTION`), and calls `pty.terminatePipe` for each finished shell that exited more
+  than 7 days ago or whose file is gone, so the daemon drops that pipe. Up to 25 exited
+  shells are also kept in memory for their results (`EXITED_LIMIT`).
+- On disk the `.out` files match that 7-day window. Whether the daemon's resident memory
+  levels off once its first shells pass 7 days is still being observed; the process
+  itself is never restarted by OpenCode or by this repository.
+- Nothing in this repository or in its timers stops, restarts or recycles the daemon,
+  and nothing here removes its runtime directory or the `.out` files.
