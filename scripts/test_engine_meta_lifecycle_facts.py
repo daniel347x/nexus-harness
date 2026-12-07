@@ -28,11 +28,17 @@ def tracked():
     return meta, f
 
 
+# every decider carries attested (P3 [ap:Y1I5DT] §4.4, E1.1): a card decider without it reads false
 @pytest.mark.parametrize("closed,decider", [
-    ({"close_reason": "collected", "exit_code": 0}, {"kind": "collector", "ref": "close_reason:collected"}),
-    ({"exit_code": 0}, {"kind": "unknown", "ref": None}),
-    ({"decider": {"kind": "watch_seat", "ref": "[ap:WATCH1]"}}, {"kind": "watch_seat", "ref": "[ap:WATCH1]"}),
-    ({"decider": {"kind": "because it looked idle", "ref": None}}, {"kind": "unknown", "ref": None}),   # never prose
+    ({"close_reason": "collected", "exit_code": 0},
+     {"kind": "collector", "ref": "close_reason:collected", "attested": False}),
+    ({"exit_code": 0}, {"kind": "unknown", "ref": None, "attested": False}),
+    ({"decider": {"kind": "watch_seat", "ref": "[ap:WATCH1]"}},
+     {"kind": "watch_seat", "ref": "[ap:WATCH1]", "attested": False}),
+    ({"decider": {"kind": "session", "ref": W1, "attested": True}},
+     {"kind": "session", "ref": W1, "attested": True}),                                       # carried unchanged
+    ({"decider": {"kind": "because it looked idle", "ref": None}},
+     {"kind": "unknown", "ref": None, "attested": False}),                                   # never prose
 ])
 def test_a_claude_process_closed_is_recorded_once_with_its_proof_and_decider(closed, decider):
     meta, f = tracked()
@@ -50,7 +56,7 @@ def test_a_neon_close_needs_its_absence_proved_and_opencode_has_no_process():
     proved = {**gone, "facts": {**gone["facts"], "occupied": False}}
     assert _closed(proved) and _close_fact(proved) == {
         "proof": {"owner": "gone", "occupied": False, "generation": 1, "agy_version": None},
-        "decider": {"kind": "unknown", "ref": None}}
+        "decider": {"kind": "unknown", "ref": None, "attested": False}}
     assert not _closed({"backend": "opencode", "facts": {"owner": "gone"}})
 
 
@@ -70,7 +76,7 @@ def test_history_records_captures_and_forgets_past_its_cursor_with_the_history_d
     assert (captured.session, captured.program, captured.at) == (W1, P, T0 + 30)
     [forgotten] = facts(meta, "session.forgotten")
     assert (forgotten.session, forgotten.at, forgotten.facts["decider"]) == (
-        SID, T0 + 40, {"kind": "history", "ref": f"pruned_at:{int((T0 + 40) * 1000)}"})
+        SID, T0 + 40, {"kind": "history", "ref": f"pruned_at:{int((T0 + 40) * 1000)}", "attested": False})
 
 
 def test_a_session_gone_outside_history_is_forgotten_with_its_decider_unknown_and_never_twice():
@@ -89,4 +95,5 @@ def test_a_session_gone_outside_history_is_forgotten_with_its_decider_unknown_an
     assert meta.step(T0 + 15)["errors"] == []
     assert {e.session for e in facts(meta, "seat.ended")} >= {SID, "ses_facts002"}
     [forgotten] = facts(meta, "session.forgotten")                    # History's own prune is recorded from History
-    assert (forgotten.session, forgotten.facts["decider"]) == (SID, {"kind": "unknown", "ref": None})
+    assert (forgotten.session, forgotten.facts["decider"]) == (SID, {"kind": "unknown", "ref": None,
+                                                                     "attested": False})

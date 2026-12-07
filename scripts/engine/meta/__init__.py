@@ -2180,19 +2180,19 @@ def _closed(row: dict | None) -> bool:
 #   id=engine-meta@_close_fact,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=session.closed's proof and typed decider from the card that proved the close (E7O4O0 §3.3): the owner's own facts as the card states them, and the decider the card records (a typed {kind, ref}, the host build's to write), else the collector when Claude's typed close_reason is collected, else unknown. Never read from prose.,
+#   comment=session.closed's proof and typed decider from the card that proved the close (E7O4O0 §3.3, P3 §4.4): the owner's own facts as the card states them, and the decider the card records carried unchanged, all three keys (a card decider without attested is carried attested false; one that does not type is unknown), else the collector when Claude's typed close_reason is collected, else unknown. Never read from prose.,
 # ]
 def _close_fact(row: dict) -> dict:
     """``session.closed``'s fields: ``proof`` (the card's owner facts) and ``decider`` (``holds.decider``): the card's
-    own typed decider when it carries one, else ``collector`` for Claude's typed ``close_reason`` ``collected``, else
-    ``unknown``."""
+    own typed decider carried unchanged (``kind``, ``ref``, ``attested``; one without ``attested`` reads
+    ``attested: false``), else ``collector`` for Claude's typed ``close_reason`` ``collected``, else ``unknown``."""
     facts = row.get("facts") or {}
     keys = (("state", "owner", "exit_code", "close_reason") if row.get("backend") == "claude"
             else ("owner", "occupied", "generation", "agy_version"))
     held = facts.get("decider")
     try:
         if isinstance(held, dict):
-            told = decider(held.get("kind"), held.get("ref"))
+            told = decider(held.get("kind"), held.get("ref"), held.get("attested", False))
         elif facts.get("close_reason") == "collected":
             told = decider("collector", "close_reason:collected")
         else:
