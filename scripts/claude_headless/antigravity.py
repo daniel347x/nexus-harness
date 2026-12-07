@@ -34,6 +34,7 @@ from .errors import (
     ACCOUNT_MISMATCH,
     ACCOUNT_NOT_EXPECTED,
     ACCOUNT_UNKNOWN,
+    EVENT_NOT_RETAINED,
     LOGIN_CHANGED,
     NEON_GATE_CLOSED,
     NOT_QUIET,
@@ -5112,7 +5113,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch stored reads (state, list, changes, select, unbound context, inputs, events, tool_step, turn_reply, card, resolve, export_original) via agy_reads.answer without observation or clock changes; mutations (launch, fork, resume, load, hold, release, and decider-bearing close) await the ACP owner and card publication; routes neon_gate, drain and quota_read through the shared spawn lock. Native boundaries (hooks, generation-bound context) stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
+    #   comment=Dispatch stored reads (state, list, changes, select, unbound context, inputs, events, tool_step, turn_reply, card, resolve, export_original) via agy_reads.answer without observation or clock changes; mutations (launch, fork, resume, load, hold, release, and decider-bearing close) await the ACP owner and card publication; routes neon_gate, drain and quota_read through the shared spawn lock. Native boundaries (hooks, generation-bound context) stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report. _hook_emitted for a generation N1.1 retired (its hook row gone, retired names it) answers emitted false with code event_not_retained and writes nothing.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence; stored reads including events and tool_step delegate to agy_reads.answer."""
@@ -5169,6 +5170,15 @@ class Runtime:
         if operation == '_hook_emitted':
             record = self.bound(params['execution_id'], params['generation'], params['binding'])
             hook = self.store.agy_get('hook', record['host_uuid'], params['callback_id'])
+            retired = record.get('retired') if isinstance(record.get('retired'), dict) else {}
+            if (hook is None and 'hook' in (retired.get('kinds') or ())
+                    and record['generation'] in (retired.get('generations') or ())):
+                # P4 rev 2.8 §6.1 N1.1: a late emit acknowledgement for a generation the closure point retired. Its
+                # hook row is gone (the payload stays in hooks.bin): a typed answer, nothing written, the callback
+                # process exits cleanly. Checked before the not-owned answer, which claims no retirement.
+                return {'emitted': False, 'code': EVENT_NOT_RETAINED, 'reason': EVENT_NOT_RETAINED,
+                        'generation': record['generation'],
+                        'detail': 'this generation was closed with proof and its hook rows are retired'}
             if hook is None or hook['instance_id'] != params['instance_id']:
                 return {'emitted': False, 'reason': 'this callback process does not own the retained response'}
             if hook['response_sha256'] != params['response_sha256']:
