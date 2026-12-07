@@ -56,11 +56,13 @@ route. :func:`unsynced_acceptance` is the one rule naming the answers that repor
 receipt not yet written, ``session``'s ``last_receipt``, a callback's decision, a pending control); the core answers
 them after :meth:`Syncer.durable`, and the Reader, another process that sees a commit before its sync, after the
 boundary the Syncer publishes (``BOUNDARY`` in the state root, rewritten only after a sync completed) covers its
-snapshot: :func:`reader_fence` inside the snapshot, :func:`wait_fence` once it ended. A file of another run is never
+snapshot: :func:`reader_fence` inside the snapshot, then the Reader front's non-blocking :func:`fence_covered`
+once it ended (part 1 R8: the query worker never waits on the boundary). A file of another run is never
 trusted; inline there is nothing to fence.
 
 Entry points, and nothing else is imported from this module: :func:`attach`, :func:`start_override` and
-:func:`rederive`; :func:`unsynced_acceptance`, :func:`reader_fence` and :func:`wait_fence` (clarification 143); on the
+:func:`rederive`; :func:`unsynced_acceptance`, :func:`reader_fence` and :func:`fence_covered` (clarification 143,
+part 1 R8); on the
 :class:`Syncer` that :func:`attach` answers, :meth:`Syncer.durable` and :meth:`Syncer.health`
 (``health``'s ``sync``), ``Host.launch``'s :meth:`Syncer.private_dir`, :meth:`Syncer.private_file`,
 :meth:`Syncer.write_private` (the builder's writer) and :meth:`Syncer.laps` (with :data:`NO_LAPS` inline), plus the
@@ -365,8 +367,11 @@ def _position(frames, page, salt):
 BOUNDARY = 'sync-boundary'
 BOUNDARY_MAGIC, BOUNDARY_VERSION, BOUNDARY_GROUP, BOUNDARY_INLINE = b'R2SB', 1, 0, 1
 _BOUNDARY = struct.Struct('<4sBBxxIxxxxQ32sQ')   # magic, version, mode, generation, bytes, run digest, publications
-FENCE_POLL_SECONDS = .001       # a Reader's wait on the boundary: no deadline (a sync, a fall back or a stop ends it)
-FENCE_RUN_POLLS = 50            # ... and every this many polls it reads meta.sync_run again, as a statement of its own
+FENCE_POLL_SECONDS = .001       # the Reader front's poll cadence while any fenced answer is held (part 1 R8)
+FENCE_RUN_POLLS = 50            # ... and meta.sync_run is re-checked at most every 50 ms (zero busy timeout)
+FENCE_RUN_SECONDS = FENCE_POLL_SECONDS * FENCE_RUN_POLLS
+_RUN_UNKNOWN = object()
+_UNSET = object()
 
 
 def _run_digest(text):
@@ -456,32 +461,60 @@ def _antigravity_acceptance(operation, result):
     return False
 
 
+def _shm_position(root):
+    """Read the WAL-index header once without waiting: ``(frames, page, salt)``, or None if absent/torn/unreadable."""
+    try:
+        fd = os.open(Path(root) / 'host.sqlite3-shm', os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        frames, _, page, _, salt = _wal_header(fd)
+    finally:
+        os.close(fd)
+    return (frames, page, salt) if frames is not None else None
+
+
+def _sync_run_nowait(db):
+    """Read ``meta.sync_run`` with zero busy timeout: stored text, None when absent, or ``_RUN_UNKNOWN`` if
+    busy or unreadable."""
+    if db is None:
+        return _RUN_UNKNOWN
+    previous = None
+    try:
+        row = db.execute('PRAGMA busy_timeout').fetchone()
+        previous = int(row[0]) if row is not None else None
+        if previous != 0:
+            db.execute('PRAGMA busy_timeout=0')
+        found = db.execute('SELECT value FROM meta WHERE key=?', (RUN_KEY,)).fetchone()
+        return None if found is None else found[0]
+    except sqlite3.Error:
+        return _RUN_UNKNOWN
+    finally:
+        if previous not in (None, 0):
+            try:
+                db.execute(f'PRAGMA busy_timeout={previous}')
+            except sqlite3.Error:
+                pass
+
+
 # @beacon[
 #   id=opc@syncer.reader_fence,
 #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Inside a read-only answer snapshot, identify acceptance that may precede group durability and capture this sync_run plus its visible WAL position. No group run or no acceptance needs no fence; wait_fence runs after the read transaction ends.,
+#   comment=Inside a read-only answer snapshot, identify acceptance that may precede group durability and capture this sync_run plus its visible WAL position. No group run or no acceptance needs no fence; returned to the Reader front, which checks fence_covered without occupying its worker (part 1 R8).,
 # ]
 def reader_fence(store, method, result, operation=None):
-    """Clarification 143, in the Reader, inside the answer's read snapshot: ``None`` when the answer may be sent at
-    once, else the fence :func:`wait_fence` waits on once the snapshot has ended: this run's ``meta.sync_run`` and the
-    log position read now (the snapshot's own or later: it holds its read mark, so the log cannot restart under it).
-    ``operation`` is an ``antigravity`` packet's (part 1 R5)."""
+    """Clarification 143 / part 1 R8, in the Reader worker, inside the answer's read snapshot: ``None`` when the
+    answer may be sent at once, else the fence ``(text, where)`` the Reader front checks with :func:`fence_covered`:
+    this run's ``meta.sync_run`` and the log position read now (the snapshot's own or later: it holds its read mark,
+    so the log cannot restart under it). ``operation`` is an ``antigravity`` packet's (part 1 R5)."""
     if not unsynced_acceptance(method, result, operation):
         return None
     row = store.db.execute('SELECT value FROM meta WHERE key=?', (RUN_KEY,)).fetchone()
     if row is None:
         return None             # no group run: inline, every commit synced as it was made
-    try:
-        fd = os.open(Path(store.root) / 'host.sqlite3-shm', os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        frames = page = salt = None
-    else:
-        try:
-            frames, _, page, _, salt = _wal_header(fd)
-        finally:
-            os.close(fd)
-    return row[0], (frames, page, salt)
+    where = _shm_position(store.root) or (None, None, None)
+    return row[0], where
 
 
 def _covered(record, text, where):
@@ -499,36 +532,32 @@ def _covered(record, text, where):
 
 
 # @beacon[
-#   id=opc@syncer.wait_fence,
+#   id=opc@syncer.fence_covered,
 #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=After ending the snapshot, wait without a held read transaction until this run's published boundary covers its WAL position or becomes inline; a cleanly ended sync_run also releases it. Never trust another run's boundary; core death ends its Reader processes.,
+#   comment=Non-blocking durability-fence check called by the Reader front (part 1 R8): tests whether this run's published boundary covers the fence's WAL position (re-reading host.sqlite3-shm when unknown) or whether meta.sync_run ceased to name this run with zero busy timeout. Unreadable/torn boundary, unreadable header or busy DB count as not covered; never waits.,
 # ]
-def wait_fence(store, fence):
-    """Clarification 143: wait, holding no read transaction and with no deadline, until the boundary this run's
-    Syncer published covers the fence's log position (a position unknown at the snapshot is read again here: later
-    is only more). Ends too when ``meta.sync_run`` no longer names this run: a clean stop removes it after its last
-    sync. Answers the polls it took (0: covered at once)."""
+def fence_covered(root, fence, *, db=None, boundary=_UNSET, shm=_UNSET, check_run=True, run=_UNSET):
+    """Part 1 R8 ([ap:NQ6Z23] §6 R8): non-blocking check whether ``fence`` (``(text, where)`` from
+    :func:`reader_fence`) is covered, holding no read transaction and never waiting.
+
+    Covered when this run's published boundary covers ``where`` (or is inline; an unknown ``where`` re-reads
+    ``host.sqlite3-shm`` once), or when ``check_run`` is true and ``meta.sync_run`` read with zero busy timeout
+    no longer names this run. Unreadable/torn boundary, unreadable header or busy DB count as not covered.
+    The Reader front passes one shared ``boundary``, optional ``shm`` and periodic ``run`` across all held fences."""
     text, where = fence
-    polls = 0
-    while not _covered(_boundary_read(store.root), text, where):
-        if where[0] is None:
-            try:
-                fd = os.open(Path(store.root) / 'host.sqlite3-shm', os.O_RDONLY | os.O_CLOEXEC)
-                try:
-                    frames, _, page, _, salt = _wal_header(fd)
-                finally:
-                    os.close(fd)
-                where = (frames, page, salt) if frames is not None else where
-            except OSError:
-                pass
-        time.sleep(FENCE_POLL_SECONDS)
-        polls += 1
-        if polls % FENCE_RUN_POLLS == 0:
-            row = store.db.execute('SELECT value FROM meta WHERE key=?', (RUN_KEY,)).fetchone()
-            if row is None or row[0] != text:
-                break           # this run stopped cleanly: its last sync covered every commit
-    return polls
+    record = _boundary_read(root) if boundary is _UNSET else boundary
+    if _covered(record, text, where):
+        return True
+    if where[0] is None:
+        resolved = _shm_position(root) if shm is _UNSET else shm
+        if resolved is not None and _covered(record, text, resolved):
+            return True
+    if check_run:
+        current = _sync_run_nowait(db) if run is _UNSET else run
+        if current is not _RUN_UNKNOWN and current != text:
+            return True
+    return False
 
 
 def _machine_crash(host, run, epoch):
