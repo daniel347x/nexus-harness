@@ -7,12 +7,14 @@ import io
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +27,107 @@ import build_manager_gpt_agent  # noqa: E402
 import build_manager_quick_agent  # noqa: E402
 import memory_cap_host  # noqa: E402
 import oc_restart  # noqa: E402
+
+
+def test_stopped_store_maintenance_removes_snapshots_and_compacts_without_changing_session_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'HOME', tmp_path)
+    data = tmp_path / '.local/share/opencode'
+    snapshots = data / 'snapshot/project/worktree'
+    snapshots.mkdir(parents=True)
+    (snapshots / 'old-tree').write_text('A snapshot of an earlier file edit.')
+    database = data / 'opencode.db'
+    with sqlite3.connect(database) as connection:
+        connection.execute('CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT)')
+        connection.execute('INSERT INTO session_v2 VALUES (?, ?)', ('ses_open_fixture', 'An open fixture session'))
+        connection.execute('CREATE TABLE payload (body BLOB)')
+        connection.executemany('INSERT INTO payload VALUES (?)', [(b'x' * 4096,)] * 300)
+        connection.execute('DELETE FROM payload')
+    before = database.stat().st_size
+    s.maintain_stopped_store({'snapshots': False}, compact_store=True)
+    assert not (data / 'snapshot').exists()
+    assert database.stat().st_size < before
+    with sqlite3.connect(database) as connection:
+        assert connection.execute('SELECT * FROM session_v2').fetchall() == [
+            ('ses_open_fixture', 'An open fixture session')]
+        assert connection.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
+
+
+def test_stopped_store_maintenance_never_turns_a_normal_restart_into_another_compaction(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'HOME', tmp_path)
+    snapshots = tmp_path / '.local/share/opencode/snapshot'
+    snapshots.mkdir(parents=True)
+    (snapshots / 'keep').write_text('Snapshots remain enabled in this fixture.')
+    with patch.object(sqlite3, 'connect', side_effect=AssertionError('No requested compaction')):
+        s.maintain_stopped_store({'snapshots': True})
+    assert (snapshots / 'keep').is_file()
+
+
+def test_restart_maintenance_runs_after_exact_stop_and_before_ticket_publication_and_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, 'HOME', tmp_path)
+    for warm, ticket in ((False, None), (False, {'ticket': 'fixture'}), (True, {'ticket': 'fixture'})):
+        events = []
+        monkeypatch.setattr(s, 'clean_env', lambda: ({}, []))
+        monkeypatch.setattr(s, 'restart_proxy', lambda cfg: events.append('proxy'))
+        monkeypatch.setattr(s, 'request_pty_handoff', lambda pid: (ticket, 'fixture'))
+        monkeypatch.setattr(s, 'running_shell_jobs', lambda: set())
+        monkeypatch.setattr(s, 'stop_service_warm', lambda pid, label: events.append('stop'))
+        monkeypatch.setattr(s, 'ensure_service_settings', lambda: events.append('settings'))
+        monkeypatch.setattr(s, 'maintain_stopped_store', lambda cfg, **kw: events.append('maintenance'), raising=False)
+        monkeypatch.setattr(s, 'publish_pty_handoff', lambda value: events.append('publish'))
+        monkeypatch.setattr(s, 'service_pid', lambda: 456)
+
+        def run(argv, **kwargs):
+            assert argv[-1] == 'start', 'Maintenance needs an explicit stopped interval, even without a ticket.'
+            events.append('start')
+            return Mock(returncode=0, stdout='ok', stderr='')
+
+        monkeypatch.setattr(s.subprocess, 'run', run)
+        assert s.replace_service(123, warm=warm, cfg={}, compact_store=True)[0] == 456
+        expected = ([] if warm else ['proxy']) + ['stop', 'settings', 'maintenance']
+        if ticket:
+            expected.append('publish')
+        assert events == expected + ['start']
+
+
+def test_a_maintenance_failure_still_starts_the_service(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(s, 'HOME', tmp_path)
+    monkeypatch.setattr(s, 'clean_env', lambda: ({}, []))
+    monkeypatch.setattr(s, 'request_pty_handoff', lambda pid: (None, 'fixture'))
+    monkeypatch.setattr(s, 'stop_service_warm', lambda *args: None)
+    monkeypatch.setattr(s, 'ensure_service_settings', lambda: None)
+    monkeypatch.setattr(s, 'service_pid', lambda: 456)
+    def failed(*args, **kwargs):
+        raise OSError('The fixture disk is full')
+    monkeypatch.setattr(s, 'maintain_stopped_store', failed, raising=False)
+    run = Mock(return_value=Mock(returncode=0, stdout='ok', stderr=''))
+    monkeypatch.setattr(s.subprocess, 'run', run)
+    assert s.replace_service(123, warm=True, cfg={}, compact_store=True)[0] == 456
+    assert run.call_args.args[0][-1] == 'start'
+    assert 'maintenance failed' in capsys.readouterr().out
+
+
+def test_snapshot_capture_probe_keeps_its_open_session_and_detects_an_unwanted_store(tmp_path, monkeypatch):
+    calls = []
+    writes_snapshot = False
+    def post(base, path, password, payload=None, **kwargs):
+        calls.append(path)
+        if path == '/api/session':
+            return {'id': 'ses_snapshot_fixture'}
+        assert path == '/api/session/ses_snapshot_fixture/revert/stage'
+        if writes_snapshot:
+            snapshot = tmp_path / 'data/opencode/snapshot/project'
+            snapshot.mkdir(parents=True)
+            (snapshot / 'tree').write_text('An unwanted snapshot.')
+        try:
+            raise urllib.error.HTTPError(path, 404, 'A fixture message is absent', {}, None)
+        except urllib.error.HTTPError as error:
+            raise RuntimeError('MessageNotFoundError') from error
+    monkeypatch.setattr(s, 'http_post', post)
+    monkeypatch.setattr(s, 'http_get', lambda *a, **kw: {'id': 'ses_snapshot_fixture'})
+    assert s.probe_snapshot_capture('http://fixture', 'fixture password', tmp_path) is None
+    assert calls.count('/api/session/ses_snapshot_fixture/revert/stage') == 2
+    writes_snapshot = True
+    assert 'snapshot' in s.probe_snapshot_capture('http://fixture', 'fixture password', tmp_path)
 
 
 CALLER_CGROUPS = {

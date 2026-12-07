@@ -13,7 +13,8 @@
 #   --activate   probe, install, reload only changed opencode.json; no session check or service/proxy restart.
 #   --warm   probe/install, refuse only a running OpenCode Manager, SIGTERM/wait/start; proxy untouched.
 #   --check-managers   read-only: fails while an OpenCode Manager turn is running (the upgrade's preflight).
-#   --help   the full usage. At most one flag; an unknown or second one is refused before anything runs.
+#   --compact-store   with a planned restart, the one offline VACUUM after the first Keep trim.
+#   --help   the full usage. At most one mode; --compact-store and --json are options beside it.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [ ! -f "$HERE/../.published-source.json" ]; then
