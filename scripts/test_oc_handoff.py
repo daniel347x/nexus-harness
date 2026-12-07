@@ -782,6 +782,185 @@ def test_production_reconciliation_reads_native_identity_not_a_title(tmp_path, m
         assert value["phase"] == "ignited" and not value.get("absence_proven")
 
 
+class DeadStartRuntime(HandoffRuntime):
+    """The first self-resume starts a Conductor that dies before any input; the seat step must replace it once."""
+
+    def __init__(self, directory, *, reconcile_result, quick=False):
+        super().__init__(directory, quick=quick)
+        self.reconcile_result = reconcile_result
+        self.first_launch = {"status": "unknown", "phase": "created", "target": "cc-dead0001",
+                             "number": 4, "raw_exit": 2, "child_finished": True,
+                             "error": "The existing successor is not yet proved ignited and bound."}
+
+    async def launch_handoff(self, *, journal, facts):
+        self.events.append(("launch", {}))
+        self.launched.append(copy.deepcopy(facts))
+        return copy.deepcopy(self.first_launch if len(self.launched) == 1 else self.launch_result)
+
+    async def reconcile_handoff(self, *, journal, receipt):
+        self.events.append(("reconcile launch", {}))
+        return copy.deepcopy(self.reconcile_result)
+
+
+def dead_reconcile(**changes):
+    """The production reconcile's own classification for a start its launch owner proves dead before any input."""
+    return {**{"status": "dead", "phase": "dead before input", "dead_before_input": ["cc-dead0001"],
+               "lifecycle": "replaceable", "target": "cc-dead0001", "number": 4,
+               "evidence": {"basis": "The owner finished; the only native start it names died before any input."}},
+            **changes}
+
+
+def test_handoff_replaces_a_claude_start_proved_dead_before_input(tmp_path):
+    """The complete retry boundary: an uncertain first self-resume whose only native start died before any input
+    seats a fresh successor, and the dead id stays on the receipt as the evidence it is. Fails before the fix: the
+    seat step stopped at `successor_incomplete` with nothing launched twice."""
+    runtime = DeadStartRuntime(tmp_path, reconcile_result=dead_reconcile())
+    result = execute(runtime, request_for(runtime))
+    assert result["outcome"] == "completed"
+    assert len(runtime.launched) == 2                     # the dead start, then its replacement
+    assert result["successor"]["status"] == "bound" and result["successor"]["target"] == "cc-successor"
+    assert result["successor"]["replaced_dead"]["ids"] == ["cc-dead0001"]
+    assert "died before any input" in result["successor"]["replaced_dead"]["basis"]
+    assert state(runtime)["handoff"]["successor"]["session_id"] == "cc-successor"
+    assert [name for name, _ in runtime.events].count("launch") == 2
+
+
+def test_handoff_preserves_fresh_uncertainty_and_can_retry_a_later_proven_death(tmp_path):
+    """An unproved replacement retains its own evidence; a later proven no-input death has no new retry cap."""
+    class TwiceDead(DeadStartRuntime):
+        async def launch_handoff(self, *, journal, facts):
+            self.events.append(("launch", {}))
+            self.launched.append(copy.deepcopy(facts))
+            return {**copy.deepcopy(self.first_launch), "target": f"cc-dead-{len(self.launched)}"}
+
+        async def reconcile_handoff(self, *, journal, receipt):
+            return dead_reconcile(target=receipt["target"], dead_before_input=[receipt["target"]])
+
+    runtime = TwiceDead(tmp_path, reconcile_result=dead_reconcile())
+    request = request_for(runtime)
+    result = execute(runtime, request)
+    assert result["outcome"] == "unknown"
+    assert len(runtime.launched) == 2
+    assert result["successor"]["replaced_dead"]["ids"] == ["cc-dead-1"]
+    assert result["successor"]["target"] == "cc-dead-2"
+    assert "manual_resume" not in result or not result["manual_resume"]
+    repeated = execute(runtime, request)
+    assert repeated["outcome"] == "unknown" and len(runtime.launched) == 3
+    assert repeated["successor"]["replaced_dead"]["ids"] == ["cc-dead-1", "cc-dead-2"]
+
+
+def test_handoff_preserves_proved_absence_of_the_replacement(tmp_path):
+    runtime = DeadStartRuntime(tmp_path, reconcile_result=dead_reconcile())
+    runtime.launch_result = {"status": "absent", "absence_proven": True, "number": 4, "child_finished": True}
+    result = execute(runtime, request_for(runtime))
+    assert result["outcome"] == "failed" and len(runtime.launched) == 2
+    assert result["manual_resume"] and result["successor"]["replaced_dead"]["ids"] == ["cc-dead0001"]
+
+
+@pytest.mark.parametrize("reconcile_result,why", [
+    ({"status": "unknown", "number": 4, "error": "The existing successor is not yet proved ignited and bound."},
+     "not yet proved ignited and bound"),
+    ({"status": "absent", "absence_proven": True, "number": 4}, "no successor was created"),
+])
+def test_handoff_starts_no_replacement_for_a_doubtful_or_absent_successor(tmp_path, reconcile_result, why):
+    """UNKNOWN and proved absence keep today's behaviour exactly: one self-resume, no replacement, and only proved
+    absence prints the manual resume sentence."""
+    runtime = DeadStartRuntime(tmp_path, reconcile_result=reconcile_result)
+    result = execute(runtime, request_for(runtime))
+    assert len(runtime.launched) == 1
+    assert "replaced_dead" not in result["successor"]
+    if reconcile_result["status"] == "absent":
+        assert result["outcome"] == "failed"
+        assert "Open a fresh session and paste:" in __import__("oc_handoff").render(result)
+    else:
+        assert result["outcome"] == "unknown"
+        assert "manual_resume" not in result or not result["manual_resume"]
+        assert why in result["successor"]["error"]
+
+
+def claude_dead(**changes):
+    """A Claude host record for row 4 that died before any input (the launch owner's own excuse, ff14711c)."""
+    return {"execution_id": "cc-dead0001", "role": "conductor", "program": "[ap:PROG]",
+            "labels": {"registry_n": 4, "program_core": "PROG", "title": "[ap:PROG]-004 · Program"},
+            "state": "exited", "owner": "gone", "last_input_uuid": None, "last_input_at": None,
+            "pending_message_uuids": [], "pending_recovery": None, "native_wake_pending": False, **changes}
+
+
+def claude_reconcile(tmp_path, monkeypatch, record, *, bound=False, target=None):
+    """Run the production reconcile against a registry holding no row-4 candidate and this one host record."""
+    from types import SimpleNamespace
+    import oc_claude
+    import oc_launch
+    fake = HandoffRuntime(tmp_path)
+    if bound:
+        async def registry(*args, **kwargs):
+            return None, [{"number": 4, "opencode_session_id": record["execution_id"]}]
+        monkeypatch.setattr("oc_registry.read_registry", registry)
+    monkeypatch.setattr(oc_launch, "claude_records",
+                        lambda *args, **kwargs: (None, {record["execution_id"]: record}, None))
+    monkeypatch.setattr(oc_claude, "status",
+                        lambda target: {"record": record, "phase": "gone", "labels": record.get("labels") or {}})
+    runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path)
+    journal = SimpleNamespace(program="[ap:PROG]", plan={
+        "input": {"session_number": 3}, "session": {"number": 3, "opencode_session_id": "cc-conductor"}})
+    receipt = {"number": 4, "argv": ["launch", "[ap:PROG]", "--self-resume"], "child_finished": True,
+               "output": "CREATED cc-dead0001\nThe launch never got its first input.\n"}
+    if target:
+        receipt["target"] = target
+    return asyncio.run(runtime.reconcile_handoff(journal=journal, receipt=receipt))
+
+
+def test_reconcile_handoff_classifies_a_row_stamped_dead_start_as_replaceable_never_absent(tmp_path, monkeypatch):
+    """The production classification the seat step relies on: the launch owner's dead_before_input rule decides,
+    and the row-stamped dead start is neither a doubtful successor nor proved creation absence."""
+    value = claude_reconcile(tmp_path, monkeypatch, claude_dead())
+    assert value["status"] == "dead" and value["dead_before_input"] == ["cc-dead0001"]
+    assert value["lifecycle"] == "replaceable" and not value.get("absence_proven")
+    assert value["phase"] == "dead before input"
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_reconcile_handoff_uses_the_same_dead_rule_for_a_stored_or_bound_target(tmp_path, monkeypatch, bound):
+    record = claude_dead()
+    value = claude_reconcile(tmp_path, monkeypatch, record, bound=bound, target=record["execution_id"])
+    assert value["status"] == "dead" and value["dead_before_input"] == [record["execution_id"]]
+
+
+def test_reconcile_handoff_does_not_excuse_a_stored_target_for_another_row(tmp_path, monkeypatch):
+    record = claude_dead()
+    record["labels"]["registry_n"] = 9
+    value = claude_reconcile(tmp_path, monkeypatch, record, target=record["execution_id"])
+    assert value["status"] == "unknown" and "dead_before_input" not in value
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"owner": "host"}, "not proved dead"),
+    ({"state": "ready", "owner": "host"}, "not proved dead"),
+    ({"last_input_uuid": "msg-1"}, "not proved dead"),
+    ({"last_input_at": 1796633769}, "not proved dead"),
+    ({"pending_message_uuids": ["msg-9"]}, "not proved dead"),
+    ({"pending_recovery": {"at": 1}}, "not proved dead"),
+    ({"native_wake_pending": True}, "not proved dead"),
+])
+def test_reconcile_handoff_keeps_todays_doubt_for_a_start_the_rule_cannot_excuse(tmp_path, monkeypatch, change, why):
+    """The exclusion is exactly the launch owner's: anything it cannot prove dead before input stays a doubtful
+    successor — no absence, no replacement, the existing recovery instructions."""
+    value = claude_reconcile(tmp_path, monkeypatch, claude_dead(**change))
+    assert value["status"] == "unknown" and not value.get("absence_proven")
+    assert "dead_before_input" not in value
+    assert "recovery instructions" in value["error"] and why in "not proved dead"
+
+
+def test_reconcile_handoff_leaves_a_dead_start_its_labels_do_not_claim_as_doubt(tmp_path, monkeypatch):
+    """The launch owner applies its rule to the row's own labelled records; a dead Conductor-looking record this
+    row's labels never claim stays an unverified native candidate, exactly as today."""
+    record = claude_dead()
+    record["labels"] = {"title": "[ap:PROG]-004 · Unlabelled"}
+    value = claude_reconcile(tmp_path, monkeypatch, record)
+    assert value["status"] == "unknown" and value["candidates"] == ["cc-dead0001"]
+    assert "neither a successor binding nor its absence is established" in value["error"]
+
+
 def test_native_launch_releases_the_program_mutation_section(tmp_path):
     import fcntl
     class Runtime(HandoffRuntime):

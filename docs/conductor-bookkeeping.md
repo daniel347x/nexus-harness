@@ -501,6 +501,14 @@ retry blindly, use `--force` or paste into a fresh session while it is doubtful.
 The universal manual resume sentence is printed only after absence of any created
 successor is established.
 
+One case is proved rather than doubtful: a Claude start the launch owner's own
+`dead_before_input` rule excuses — its process exited, its owner is gone, no input
+was ever accepted and nothing is pending — is no successor to adopt and no
+creation absence. The seat step seats a fresh successor in its place and retains
+the dead ids on the receipt. Every start the rule cannot excuse keeps the existing
+reconciliation path; a later proven death can be retried by the same operation,
+without a new retry limit.
+
 ## Receipts and interruption
 
 Operation identity is program UUID, instruction UUID (or hand-over session number)
