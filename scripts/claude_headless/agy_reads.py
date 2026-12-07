@@ -8,6 +8,7 @@ read transaction: on the core nothing commits between these statements; a read-o
 """
 import copy
 import json
+import re
 
 from .catalog.rules import socket_core
 from .errors import LIMIT_TOO_LARGE, UNFILTERED_LIST, coded
@@ -16,7 +17,10 @@ LIST_LIMIT = 200  # rows one filtered `list` answers (§5.3); more is refused, n
 ID_LIST_CAP = 200  # ids a stored delivery report keeps per list, its full length under <name>_count (§5.5)
 CARD_PENDING, CARD_STALE = 'card_pending', 'card_stale'
 CONTEXT_PENDING = {'ok': False, 'reason': 'card_pending: the context report is published with the card'}
-OPERATIONS = ('state', 'list', 'changes', 'select', 'context')
+OPERATIONS = ('state', 'list', 'changes', 'select', 'context', 'card', 'resolve')
+PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND = 'prefix_ambiguous', 'prefix_not_found'  # `resolve`'s codes (§5.3)
+_PREFIX = re.compile(r'[0-9a-f]{8,32}')
+_UUID_GROUPS = (8, 4, 4, 4, 12)
 _RECORD_KEYS = ('execution_id', 'host_uuid', 'native_session_id', 'generation', 'role', 'agent', 'model', 'effort',
                 'program', 'socket', 'parent', 'last_input_uuid', 'last_input_at', 'owner', 'durability',
                 'state', 'own_turn', 'fully_idle', 'wake_pending')
@@ -118,6 +122,46 @@ def stored_card(conn, host_uuid):
     """``(card_version, body)`` of one execution's stored card, or ``(None, None)``."""
     row = conn.execute('SELECT version, body FROM agy_cards WHERE host_uuid=?', (host_uuid,)).fetchone()
     return (row[0], json.loads(row[1])) if row else (None, None)
+
+
+def _dashed(flat):
+    """A run of hex digits laid out as the leading part of a canonical UUID (``8-4-4-4-12``)."""
+    parts, at = [], 0
+    for size in _UUID_GROUPS:
+        if at >= len(flat):
+            break
+        parts.append(flat[at:at + size])
+        at += size
+    return '-'.join(parts)
+
+
+# @beacon[
+#   id=opc-neon-host@agy_reads.resolve,
+#   slice_labels=opc-neon-host,opc-host-callers,
+#   kind=ast,
+#   comment=an id prefix by primary-key range, at most two rows,
+# ]
+def resolve(conn, prefix):
+    """``resolve`` (§5.3): the one execution whose host UUID starts with ``prefix`` (8 to 32 lowercase hex, dashes
+    ignored), read by the ``agy_versions`` primary-key range ``[P, P_next)`` with P the prefix re-dashed to UUID form,
+    ``LIMIT 2``: ``{execution_id}``, else ``prefix_ambiguous`` or ``prefix_not_found``. Never an inventory walk."""
+    flat = prefix.replace('-', '') if isinstance(prefix, str) else None
+    if flat is None or not _PREFIX.fullmatch(flat):
+        raise ValueError('resolve takes a prefix of 8 to 32 lowercase hex digits (dashes ignored)')
+    low, following = _dashed(flat), int(flat, 16) + 1
+    if following < 16 ** len(flat):
+        high = _dashed(format(following, f'0{len(flat)}x'))
+        rows = conn.execute('SELECT host_uuid FROM agy_versions WHERE host_uuid>=? AND host_uuid<? '
+                            'ORDER BY host_uuid LIMIT 2', (low, high)).fetchall()
+    else:  # all f: every id at or above it starts with it
+        rows = conn.execute('SELECT host_uuid FROM agy_versions WHERE host_uuid>=? ORDER BY host_uuid LIMIT 2',
+                            (low,)).fetchall()
+    if not rows:
+        raise coded(ValueError(f'no Antigravity execution matches the prefix {prefix!r}'), PREFIX_NOT_FOUND)
+    if len(rows) > 1:
+        raise coded(ValueError(f'the prefix {prefix!r} matches more than one Antigravity execution (at least '
+                               f'agy-{rows[0][0]} and agy-{rows[1][0]}): give more digits'), PREFIX_AMBIGUOUS)
+    return {'execution_id': 'agy-' + rows[0][0]}
 
 
 def marked(conn, limit, skip=()):
@@ -324,6 +368,25 @@ def stored_state(conn, execution_id):
     return answer
 
 
+def stored_card_answer(conn, execution_id):
+    """``card`` (§5.3; seam 2's ``card(session)``): the execution's ``agy_cards.body`` exactly as the publisher wrote
+    it, with the record's ``version`` and ``updated_at``, the card's ``card_version`` (equal means current, §5.7) and
+    the store's identity; before its first publication ``card: None`` with ``card_pending: True``; None for an
+    execution the host does not hold. The caller judges currency (``session_card.from_neon_body``); nothing here is
+    computed."""
+    from .antigravity import host_id
+    sid = host_id(execution_id)
+    version, updated_at = version_of(conn, sid)
+    if version is None:
+        return None
+    card_version, body = stored_card(conn, sid)
+    answer = {'card': body, 'version': version, 'card_version': card_version, 'updated_at': updated_at,
+              'store': identity(conn)}
+    if body is None:
+        answer['card_pending'] = True
+    return answer
+
+
 # -------------------------------------------------------------------------------------------------- the answer
 
 def _listed(conn, execution_ids=None, socket=None, **_):
@@ -373,11 +436,11 @@ def _context(conn, execution_id, generation, **_):
 #   id=opc-neon-host@agy_reads.answer,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=The one answer for every stored Neon operation (state, list, changes, select, unbound context), on the core until the Reader routes it: today's reply shapes from stored rows; never writes, never computes a card or report, refuses an unfiltered list; a stale or absent card answers phase unknown,
+#   comment=The one answer for every stored Neon operation (state, card, list, changes, select, resolve, unbound context), on the core until the Reader routes it: today's reply shapes from stored rows; never writes, never computes a card or report, refuses an unfiltered list; a stale or absent card answers phase unknown,
 # ]
 def answer(conn, operation, **params):
-    """The one answer for a stored Neon operation (``state``, ``list``, ``changes``, ``select``, unbound
-    ``context``) over ``conn``, today's reply shapes from stored rows: never a write, an observation, a card or a
+    """The one answer for a stored Neon operation (``state``, ``card``, ``list``, ``changes``, ``select``,
+    ``resolve``, unbound ``context``) over ``conn``, today's reply shapes from stored rows: never a write, an observation, a card or a
     report computation."""
     if operation == 'state':
         return stored_state(conn, params['execution_id'])
@@ -392,4 +455,8 @@ def answer(conn, operation, **params):
                 'rows': [card_row(conn, **entry) for entry in selected(conn, params['by'], params['value'])]}
     if operation == 'context':
         return _context(conn, **params)
+    if operation == 'card':
+        return stored_card_answer(conn, params['execution_id'])
+    if operation == 'resolve':
+        return resolve(conn, params['prefix'])
     raise ValueError('not a stored Antigravity read')
