@@ -153,6 +153,8 @@ class Seats:
                 with queue.edit(self.store, name) as doc:
                     pruned += queue.prune(doc, old)
         pruned += policy.prune(self.store, old)
+        from . import batch
+        batch.prune_offer_folders(self.store, now=now)
         address.ensure(self.store)
         recover.ensure(self.store)
         with self.store.write("seats") as tx:

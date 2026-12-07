@@ -92,11 +92,22 @@ def keeper_rings(s, program, world, now, *, target=COND):
 
 
 def advance(s, now, *, desk=None):
-    """One pass of the keeper's batch duty (the primary adopted; nothing read back). No ``desk``: the default offer,
-    which the suite's OC_ENGINE_SENDS=off keeps from ever starting a real Desk."""
-    return batch.advance(s, "inbox", now=now, primary=lambda seats: seats.holder("primary"),
-                         reader=lambda conversation, message_id: ("not yet", ""), relay=lambda **line: (1, "-"),
-                         log=lambda *a, **k: None, publisher=lambda: None, desk=desk)
+    """One pass of the keeper's batch duty (the primary adopted; nothing read back), plus the reconciling pass when
+    ``desk`` runs a detached offer child to completion. No ``desk``: the default offer, which the suite's
+    OC_ENGINE_SENDS=off keeps from ever starting a real Desk."""
+    from test_engine_batch import spawn_for_desk
+    spawn, ran = (spawn_for_desk(s, desk, at=now) if desk is not None else (None, []))
+    kwargs = dict(primary=lambda seats: seats.holder("primary"),
+                  reader=lambda conversation, message_id: ("not yet", ""), relay=lambda **line: (1, "-"),
+                  log=lambda *a, **k: None, publisher=lambda: None,
+                  spawn=spawn, alive=lambda *a: False, stop_unit=lambda *a: None)
+    first = batch.advance(s, "inbox", now=now, **kwargs)
+    if not ran:
+        return first
+    second = batch.advance(s, "inbox", now=now, **kwargs)
+    if first and second:
+        return f"{first}; {second}"
+    return second if second is not None else first
 
 
 def sent_to_primary(backend):
@@ -665,8 +676,8 @@ def test_a_waited_on_programs_rung_question_goes_to_the_desk_first_and_its_halt_
         assert said == f"B0001 with the Desk: all 1 item ({RUN}), none for the primary"
         assert sent_to_primary(backend) == [] and offered["primary_copy"] is False
     else:
-        assert said == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its at-once copy: 1 with "
-                        f"the Desk ({RUN})")
+        assert said == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+                        f"B0001 offered after its at-once copy: 1 with the Desk ({RUN})")
         copy, = sent_to_primary(backend)
         assert copy["when"] == "now" and f"{program} halted: May I deploy?" in copy["message"]
         assert offered["primary_copy"] is True

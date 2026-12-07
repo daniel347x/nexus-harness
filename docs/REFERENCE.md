@@ -1353,7 +1353,12 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   nothing reads the posture). One batch is out at a time, except that an urgent item (one the table sends at once)
   goes now, with whatever else waits, as `⚡ Urgent B0008`: it waits neither for the primary's turn to close nor for
   an earlier batch's reply. Before the primary sees a composed batch, it is offered once to the Desk (`oc.sh desk run`,
-  spec [ap:UPUFQU] §8.10): the Desk keeps the items it accepts, and the primary gets the rest under their own positions
+  spec [ap:UPUFQU] §8.10, P3 [ap:Y1I5DT] §E3.1) in a detached transient user unit (`oc-desk-offer-<token>`,
+  `engine/seats/offer_wrapper.py`) so the keeper pass never waits on a Desk start; `batch.reconcile_offers` settles
+  outcomes on a later pass, using monotonic CAS ownership on `seats_batches` (`offering → claimed → accepted |
+  released | withdrawn`) and `batch.confirm_offer` (enforced by `desk rule` and `desk finish`, and by P4 S10
+  `gitwriter.drain` before commit) so no withdrawn Desk run can rule or finish while the primary also holds the
+  batch: the Desk keeps the items it accepts, and the primary gets the rest under their own positions
   (`B0141.2`), the head saying how many went to the Desk. An urgent batch goes to the primary at once first, then its items are offered;
   the Desk answers what it takes. A program's question goes the other way (Dan, [ap:C7XHYT]): a message the inbox held
   by the table's `hold` row (a program's question, or a HALT stated only in its words; a recorded HALT rings as itself)
@@ -1366,7 +1371,8 @@ Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08P
   under its current holder's page and left out of an urgent batch's at-once copy (with no urgent item that keeps the
   copy, the batch is offered first). Only the offer is readdressed: the stored item, and what the primary gets when the Desk
   does not take it, keep `role:allocator`.
-  A Desk that cannot start, fails or does not answer within 120 s leaves the whole batch to the primary:
+  A Desk that cannot start, fails, never answers within 120 s (with host-receipt confirmation before withdrawing a
+  claimed launch), or leaves an unstarted offer past 180 s leaves the whole batch to the primary:
   nothing is dropped and no offer is retried. Each line shows where its answer goes, a program's root or a standing role by name
   (`→ allocator`). The primary answers in its own chat, one line per item: `B0007.N → TARGET: …`, with
   `(rules, under [ap:X])` or `(Dan rules)` after the target for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
