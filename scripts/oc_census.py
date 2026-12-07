@@ -17,6 +17,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import struct
@@ -352,14 +353,71 @@ def map_reading(record, repo, now):
             "refreshed_through": through, "main": main, "record": record}
 
 
+def _workflowy_inventory(status_path):
+    """The nightly report already owns all text sizes and derived root facts."""
+    status = _json(status_path)
+    if not status or not isinstance(status.get("report"), str):
+        return None
+    report = _json(Path(status["report"]))
+    if report is None or "programs" not in report or "manager_sessions" not in report:
+        return None
+    return report
+
+
+def _workflowy_releases(folder):
+    """Release is the archive owner's existing freeze fact, not another release register."""
+    reports = sorted(folder.glob("daily-*.json"))
+    report = _json(reports[-1]) if reports else None
+    if report is None:
+        return None
+    result = {}
+    unclear = {"freeze_unavailable", "freeze_facts_unread", "freeze_register_malformed"}
+    for row in report.get("programs", []):
+        facts = row.get("freeze_facts") or {}
+        kinds = {hold.get("kind") for hold in row.get("hold_records") or []}
+        if row.get("program") and "release" in facts and not (kinds & unclear):
+            result[row["program"]] = bool(facts["release"])
+    return result
+
+
+def _workflowy_statuses(inventory):
+    """Reuse the seal reader over measured root facts and local JSON cards and seal lines; no SQLite or daemon call."""
+    import oc_seal_ledger
+    import oc_seal_status
+    from program_cards import ProgramCards
+    programs = inventory.get("programs") or []
+    cores = [match[1] for row in programs if (match := re.fullmatch(r"\[ap:([A-Z0-9]{6})\]", row["handle"]))]
+    cards, seals = ProgramCards().all(cores), oc_seal_ledger.latest()
+    result = {}
+    for row in programs:
+        match = re.fullmatch(r"\[ap:([A-Z0-9]{6})\]", row["handle"])
+        if not match:
+            continue
+        core, facts = match[1], row.get("seal_facts")
+        if facts is None:
+            result[core] = {"unknown": "the nightly measure has no seal-reader root facts"}
+            continue
+        pause = {"unknown": "the measured root has a pause record; its current state was not read"} if facts.get("pause") else None
+        word = oc_seal_status.status_word(facts, cards.get(core), None, pause=pause)
+        result[core] = {"kind": facts.get("kind"), "finished": word == oc_seal_status.FINISHED,
+                        "sealed": core in seals or bool(facts.get("pointer")),
+                        "unknown": word in {oc_seal_status.UNKNOWN, oc_seal_status.UNREADABLE}}
+    return result
+
+
+def _workflowy_primary():
+    from oc_common import load_config
+    return load_config().get("manager_session")
+
+
 # @beacon[
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure the one limits table and every top-level entry at idle priority: headers, allocated-byte walks, executable-path RSS, owners' records, installed backup units and vitals. Latch first-observation clocks in reports; N1 needs forget_neon in host health, S3 needs the snapshot store absent with snapshots false published. Missing evidence stays pending. Weekly dbstat is a separate backup-only step.,
+#   comment=Measure the one limits table at idle priority: headers, folder bytes, process RSS, owners' records, installed backup units and vitals; add S6's three program lines from nightly sizes, the seal reader and existing archive Release and held records. Latch only observed activation in reports: N1 needs forget_neon and S3 needs no snapshot store with snapshots false published. Missing evidence stays pending; unknown status clears no item. No program is marked or moved and weekly dbstat stays separate.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None):
-    """Measure read-only inputs and latch only observed activation evidence in the existing daily report."""
+    """Measure read-only inputs and S6's program lines; latch only observed activation in the existing report."""
     home, proc, now = Path(home or Path.home()), Path(proc or "/proc"), time.time() if now is None else now
     previous = previous or {}
     supplied = sources is not None
@@ -442,6 +500,63 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 reading.update(value=(record or {}).get("text_bytes"), record=record)
                 if record is None:
                     reading["missing"] = "no nightly Workflowy status record"
+            elif kind in {"workflowy_finished", "workflowy_manager_sessions", "workflowy_held"}:
+                inventory = source("workflowy_inventory",
+                                   lambda: _workflowy_inventory(_path(spec["path"], home)), None)
+                matches, unknown = [], []
+                reading.update(value=None, matches=matches)
+                if inventory is None:
+                    reading["missing"] = "the nightly Workflowy census inventory is unavailable"
+                elif kind == "workflowy_finished":
+                    statuses = source("workflowy_statuses", lambda: _workflowy_statuses(inventory), None)
+                    releases = source("workflowy_releases",
+                                      lambda: _workflowy_releases(_path(spec["daily_path"], home)), None)
+                    if statuses is None or releases is None:
+                        reading["missing"] = "seal status or the archive's Release facts are unavailable"
+                    else:
+                        for program in inventory["programs"]:
+                            core = program["handle"].removeprefix("[ap:").removesuffix("]")
+                            status = statuses.get(core)
+                            if status is None or status.get("unknown"):
+                                if program["bytes"] > line["line"]:
+                                    unknown.append(program["handle"])
+                            elif status.get("kind") == "full" and status.get("finished") and not status.get("sealed"):
+                                released = releases.get(program["handle"])
+                                if released is False:
+                                    matches.append(program)
+                                elif released is None and program["bytes"] > line["line"]:
+                                    unknown.append(program["handle"])
+                        value = max((row["bytes"] for row in matches), default=0)
+                        reading["value"] = None if unknown and value <= line["line"] else value
+                elif kind == "workflowy_manager_sessions":
+                    primary = source("primary_manager", _workflowy_primary, None)
+                    if not str(primary).isdigit():
+                        reading["missing"] = "the current primary Manager Session number is unavailable"
+                    else:
+                        matches.extend(row for row in inventory["manager_sessions"]
+                                       if row["newest_session"] < int(primary))
+                        reading.update(value=max((row["bytes"] for row in matches), default=0), primary=int(primary))
+                else:
+                    holds = source("workflowy_holds", lambda: _json(_path(spec["holds_path"], home)), None)
+                    if holds is None:
+                        reading["missing"] = "the archive's current held list is unavailable"
+                    else:
+                        programs = {row["handle"]: row for row in inventory["programs"]}
+                        for handle, held in holds.items():
+                            if handle not in programs:
+                                continue
+                            started = epoch(held.get("first_held"))
+                            if started is None:
+                                unknown.append(handle)
+                            else:
+                                matches.append({**programs[handle], "held_seconds": max(0, now - started),
+                                                "first_held": held["first_held"], "why": held.get("why")})
+                        value = max((row["held_seconds"] for row in matches), default=0)
+                        reading["value"] = None if unknown and value <= line["line"] else value
+                if unknown:
+                    reading["unknown"] = unknown
+                    if reading["value"] is None:
+                        reading["missing"] = "some program states are unknown"
             elif kind == "map":
                 record = records.get(line["id"])
                 if record:
@@ -562,7 +677,8 @@ def _causes(line, now, baseline):
     if line["kind"] == "sqlite":
         detail["tables_command"] = f"oc.sh census --tables {line['id']}"
     for key in ("rule", "record", "missing", "rule_missing", "duration_seconds", "memory_peak",
-                "oldest_unrefreshed", "refreshed_through", "main", "lifecycle", "lifecycle_memory"):
+                "oldest_unrefreshed", "refreshed_through", "main", "lifecycle", "lifecycle_memory",
+                "matches", "unknown", "primary"):
         if key in line:
             detail[key] = line[key]
     spec = line.get("source") or {}

@@ -37,8 +37,11 @@ from . import rules, schema
 from .. import wire
 
 CARD_COLUMNS = ('sid', 'phase', 'kept', 'role', 'socket', 'program', 'recency', 'archived_at', 'resident',
-                'settled_at', 'collecting', 'attention', 'card')
-_SELECT = f"SELECT {', '.join(CARD_COLUMNS)} FROM cards"
+                'settled_at', 'collecting', 'attention', 'card', 'version', 'record_rowid', 'session_rowid')
+# P1 [ap:NQ6Z23] §5.9, R4's session_rowid join: the session record's current rowid, joined by sid inside every query
+# that reads cards (one primary-key lookup in the same statement), never a record read per row.
+_JOINED = {'session_rowid': '(SELECT rowid FROM sessions WHERE sessions.sid=cards.sid)'}
+_SELECT = f"SELECT {', '.join(_JOINED.get(column, column) for column in CARD_COLUMNS)} FROM cards"
 CHUNK = 128
 ROWID_CHUNK = 500      # rowids per read when a walk plan reads its cards' ids
 NARROW = 4096          # a role or socket set at most this large drives a windowed walk

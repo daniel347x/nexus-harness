@@ -132,6 +132,17 @@ def plain(answer):
     return {key: value for key, value in answer.items() if key not in ('version', 'store', 'fallback')}
 
 
+CURRENCY = {'version', 'record_rowid', 'session_rowid', 'resident', 'settled_at'}  # P1 §5.9, flat in a card row
+
+
+def bodies(rows, fields='card'):
+    """Card rows as an old client reads them (P1 §5.9): the body, the five currency keys ignored; each is there."""
+    if fields != 'card':
+        return rows
+    assert all(CURRENCY <= set(row) for row in rows)
+    return [{key: value for key, value in row.items() if key not in CURRENCY} for row in rows]
+
+
 def same(a, b):
     return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
 
@@ -156,6 +167,8 @@ def test_session_equals_its_fallback(tmp_path, seed, monkeypatch):
                     params = dict(fields=fields, include=['recovery', 'last_receipt', 'synthetic'],
                                   **({'window_for': window_for} if window_for else {}))
                     mine = asked(host, 'session', id=eid, **params)
+                    if mine['row'] is not None:
+                        mine['row'], = bodies([mine['row']], fields)
                     assert same(plain(mine), plain(ask_session(call, eid, **params))), (eid, params)
     finally:
         close(host)
@@ -172,6 +185,7 @@ def test_live_equals_its_fallback_less_kept_tombstones(tmp_path, seed, monkeypat
             for role in (None, 'worker', 'Manager'):
                 params = dict(fields=fields, **({'role': role} if role else {}))
                 rows, _ = walked(host, 'live', limit=5, **params)
+                rows = bodies(rows, fields)
                 theirs = ask_live(call, **params)['rows']
                 kept = [row for row in theirs if (row.get('execution_id') or row.get('id')) not in tombs]
                 assert same(by_id(rows), by_id(kept)), params  # item 40: kept tombstones stay on v1 list live
@@ -197,6 +211,7 @@ def test_inventory_equals_its_fallback_by_every_key(tmp_path, seed, monkeypatch)
                     params = dict(fields=fields, **({'value': value} if value is not None else {}),
                                   **({'purpose': 'maintenance'} if by == 'all' else {}))
                     rows, _ = walked(host, 'inventory', by=by, limit=4, **params)
+                    rows = bodies(rows, fields)
                     theirs = ask_inventory(call, by, **params)['rows']
                     assert same(rows, theirs), (by, value, fields)
                     if fields != 'card':  # newest: N on records (a card body cannot say its record's recency)
@@ -317,7 +332,9 @@ def test_a_rebuilt_or_dropped_catalog_answers_with_a_new_store_token(tmp_path, m
         assert host.catalog.run_pending() and host.catalog.serving()
         rebuilt = asked(host, 'session', id=sid)
         assert rebuilt['store'] != before['store'] and rebuilt['version'] > before['version']
-        assert same(plain(rebuilt), plain(before)) and same(base.ask(host, 'list', {'all': True}), listed)
+        # its row's version is the rebuilt Catalog's (P1 §5.9): the body is the same
+        assert same(bodies([rebuilt['row']]), bodies([before['row']]))
+        assert same(base.ask(host, 'list', {'all': True}), listed)
         changed = asked(host, 'changes', since=before['version'], limit=500)
         assert len(changed['rows']) == len(asked(host, 'inventory', by='all', purpose='maintenance', limit=500)['rows'])
     finally:
@@ -331,7 +348,7 @@ def test_a_rebuilt_or_dropped_catalog_answers_with_a_new_store_token(tmp_path, m
         assert not again.catalog.serving() and again.catalog.run_pending()
         dropped = asked(again, 'session', id=sid)
         assert dropped['store'] not in (before['store'], rebuilt['store'])
-        assert same(plain(dropped)['row'], plain(rebuilt)['row'])
+        assert same(bodies([dropped['row']]), bodies([rebuilt['row']]))
     finally:
         close(again)
 

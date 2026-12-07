@@ -112,12 +112,25 @@ def _resume(kind, params):
     return last, extra
 
 
+# P1 [ap:NQ6Z23] §5.9: the card row's currency, added flat into each stored card body a card answer carries (never
+# nested under a key: an old client reads the row as the body). A card whose record_rowid differs from session_rowid
+# is behind its record.
+CURRENCY = ('version', 'record_rowid', 'session_rowid', 'resident', 'settled_at')
+
+
+def _card_row(entry, session_rowid):
+    """The stored card body with §5.9's five keys added flat: its ``cards`` columns and the record's rowid."""
+    return {**json.loads(entry['card']), 'version': entry['version'], 'record_rowid': entry['record_rowid'],
+            'session_rowid': session_rowid, 'resident': entry['resident'], 'settled_at': entry['settled_at']}
+
+
 def _rows(context, entries, fields):
-    """Cards rendered as the asked fields (one record read and completion per row, never more)."""
+    """Cards rendered as the asked fields (one record read and completion per row, never more); a card row is the
+    stored body with §5.9's five keys, all from the paging query itself."""
     rows = []
     for entry in entries:
         if fields == 'card':
-            rows.append(json.loads(entry['card']))
+            rows.append(_card_row(entry, entry['session_rowid']))
             continue
         found = v1.stored_record(context.db, entry['sid'], strict=False)
         if found is None:
@@ -194,7 +207,7 @@ def session(db, **params):
     if record is not None:
         answer['row'] = (record if fields == 'record' else
                          rules.summary_of(v1.render(context, entry, found[1])) if fields == 'summary' else
-                         json.loads(entry['card']) if entry is not None else rules.card_of(found[1]))
+                         _card_row(entry, found[0]) if entry is not None else rules.card_of(found[1]))
     if 'recovery' in include:
         rid = (record or {}).get('pending_recovery')
         answer['recovery'] = next((body for body in (json.loads(text) for (text,) in context.db.execute(
@@ -348,17 +361,17 @@ def changes(db, **params):
             value = _text(f'changes by {key}', value)
             value = _program(value) if key == 'program' else rules.socket_core(value) if key == 'socket' else value
             where, args = f' AND {key}=?', (value,)
-    rows = context.db.execute(f'SELECT {", ".join(v1.CARD_COLUMNS)}, version FROM cards INDEXED BY cards_by_version '
-                              f'WHERE version > ?{where} ORDER BY version LIMIT ?',
-                              (since, *args, size + 1)).fetchall()
-    entries = [dict(zip((*v1.CARD_COLUMNS, 'version'), row)) for row in rows]
+    rows = v1.card_rows(context.db.execute(f'{v1._SELECT} INDEXED BY cards_by_version '
+                                           f'WHERE version > ?{where} ORDER BY version LIMIT ?',
+                                           (since, *args, size + 1)).fetchall())
+    entries = rows
     if keys and keys[0] == 'ids':
         entries = [entry for entry in entries if json.loads(entry['card']).get('id') in wanted]
     more = len(rows) > size
-    entries = entries[:size] if not more else [e for e in entries if e['version'] <= rows[size - 1][-1]]
+    entries = entries[:size] if not more else [e for e in entries if e['version'] <= rows[size - 1]['version']]
     head = _head(context)
     return {'rows': _rows(context, entries, fields), 'has_more': more,
-            'version': rows[size - 1][-1] if more else head['version'], 'store': head['store']}
+            'version': rows[size - 1]['version'] if more else head['version'], 'store': head['store']}
 
 
 # ----------------------------------------------------------------------------------------------------- quota
