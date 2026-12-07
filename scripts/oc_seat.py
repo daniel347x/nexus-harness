@@ -2223,14 +2223,15 @@ def resolve_worker_ladder(socket_role: str | None, row: str | None, policy: dict
 #   id=oc-seat@worker_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Choose a quick worker against its program's allocator overlay. RESEARCH.explain lets the recorded prose worker seat replace only the built-in writer and uses prose_writers step_down with subscription-only Claude room. Closed DeepSeek subscription pools (workers and relay step-down legs) move by room on helpers; closed explicit non-DeepSeek workers step down their role's ladder (socket role, else --row, through allocator roles: and RULES['no_chinese'], skipping unnamed OpenRouter cash; unmapped roles warn and start as asked; no open rung refuses in helper shape).,
+#   comment=Choose a quick worker against its program allocator overlay. Ordinary RESEARCH.explain and automatic MGR_TOOL.desk_report writers keep prose_writers fallback and subscription-only Claude room; automatic Desk writers always exclude Neon. Preserve helper-pool selection closed-family role step-down company rules and cash admission; ordinary program report writers remain unchanged.,
 # ]
 def worker_seat(agent: str, *, model: str | None = None, variant: str | None = None, program: str | None = None,
                 closure=None, row: str | None = None, socket_role=None,
                 read_policy=None) -> tuple[str, str | None, str | None]:
     """(agent, model, variant) for a quick worker started by `oc.sh seat quick` or `oc_relay.Runtime.start_leg` (a
     helper's is helper_seat). `closure` is its program's closed_families, read once at the call site and shared with
-    posture lines. RESEARCH.explain uses the recorded prose worker default and prose_writers step_down with
+    posture lines. RESEARCH.explain and MGR_TOOL.desk_report use the recorded prose worker default and prose_writers
+    step_down; the automatic Desk row always excludes Neon. Both keep
     subscription-only Claude quota checks. A DeepSeek pool the program closes moves by room on the helpers ladder (never
     leaving DeepSeek pools; stops when none is open or company-facing). An explicit non-DeepSeek worker whose family the
     program closes steps down its role's ladder (socket role first, else --row, through the allocator's `roles:` map),
@@ -2240,7 +2241,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
     closure = closure or posture.Closure()
     families = posture.call_families()
     load_policy = read_policy or posture.read_ladder_policy
-    if row == "RESEARCH.explain" and not posture.disabled():
+    if row in {"RESEARCH.explain", "MGR_TOOL.desk_report"} and not posture.disabled():
         from oc_html import WRITER_AGENT
         from oc_view_research import company_facing, non_chinese_agent
         requested = agent
@@ -2255,6 +2256,8 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
         bands, at, error = posture.read_bands()
         warnings = [w for w in (closure.warning, error) if w]
         blocked = set(closure.families) | {f for f, band in (bands or {}).items() if band == "wall"}
+        if row == "MGR_TOOL.desk_report":
+            blocked.add("neon")  # The automatic Desk writer keeps report fallback, but never Neon.
         # A family's other logins may have room while the selected new-work login is already spending extra usage.
         # Reuse native admission, without spawning, changing accounts or granting that paid allowance to support.
         if "claude" not in blocked and (family == "claude" or family in blocked):

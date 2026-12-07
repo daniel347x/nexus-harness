@@ -60,6 +60,13 @@ def test_family_wall_steps_down_without_trying_paid_claude(reading):
     assert not reading["checks"]
 
 
+def test_automatic_desk_report_keeps_fallback_but_never_uses_the_neon_rung(reading):
+    reading["bands"]["claude"] = "wall"
+    assert seat.worker_seat(DEFAULT, row="MGR_TOOL.desk_report") == ("quick-glm54sub-max", None, None)
+    # The same ladder remains unchanged for an ordinary, explicitly requested report job.
+    assert choose() == ("quick-neon-xhigh", None, None)
+
+
 def test_selected_login_at_weekly_wall_steps_down_even_when_other_claude_logins_have_room(reading):
     reading["quota"] = backend.SeatError("The selected third login needs paid extra usage.", backend.EXIT_QUOTA)
     assert choose() == ("quick-neon-xhigh", None, None)

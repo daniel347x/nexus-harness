@@ -23,7 +23,11 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
     All settings are arguments; this module never loads memory.config.
     """
     from background_seat_policy import check_launch
-    check_launch(model=model, launcher=f"memory.{kind}")
+    from oc_backend import SeatError
+    try:
+        check_launch(model=model, launcher=f"memory.{kind}")
+    except ValueError as error:
+        raise SeatError(f"❌ {error}") from None
     if start is None or new_execution_id is None or launch_choice is None:
         import oc_claude
         start = oc_claude.start if start is None else start

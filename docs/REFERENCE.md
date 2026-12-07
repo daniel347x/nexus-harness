@@ -2326,7 +2326,7 @@ cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's r
 
 Neon is never an optimizer, Tower or scheduled once-over seat, including explicit `--agent` overrides.
 `background_seat_policy` enforces Dan's standing/background exclusion independently of posture and editable or
-cached ladders. The same policy covers the inbox, allocator, watch, memory/Desk seats, engine daily pass,
+cached ladders. The same policy covers the inbox, allocator, watch, memory/Desk seats, automatic Desk report writers, engine daily pass,
 boom gatherer/answerer/finder and their helpers; other model families remain subject only to their existing rules.
 Retained background Neon executions cannot create a new resume/load generation. Ordinary program workers,
 Conductors and Dan's own Manager conversation are not banned.

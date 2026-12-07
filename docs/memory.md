@@ -246,6 +246,8 @@ The Desk, proxy, claim writer and engine daily seat use `memory.seats.start_seat
 It refuses Neon before launch even if a user settings overlay names it. Their helpers inherit the same
 background exclusion through the shared quick launcher. Existing non-Neon model and quota rules are unchanged;
 ingest embeddings and sealed note classification remain on their existing hosted and Claude routes.
+The Desk's automatic HTML writer is stamped `MGR_TOOL.desk_report`: it keeps report-writer fallback while
+excluding Neon. Ordinary program HTML reports retain `RESEARCH.explain` and their existing model choices.
 
 Only levels 4 and 5 live under `memory/`; the other four levels are indexed in
 place. Its README describes the levels and who writes each file. Agent-written

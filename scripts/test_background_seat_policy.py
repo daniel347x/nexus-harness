@@ -8,7 +8,7 @@ import oc_seat
 
 @pytest.mark.parametrize("stamp", [
     {"standing_role": "inbox"}, {"standing_role": "allocator"}, {"standing_role": "watch"},
-    {"row": "MGR_TOOL.boom"}, {"row": "MGR_TOOL.finder"}, {"row": "ANALYST.wallclock"},
+    {"row": "MGR_TOOL.boom"}, {"row": "MGR_TOOL.finder"}, {"row": "MGR_TOOL.desk_report"}, {"row": "ANALYST.wallclock"},
     {"launcher": "oc_optimizer.fleet"}, {"launcher": "oc_view.answer"},
     {"launcher": "memory.claim-writer"}, {"role": "engine-daily"}, {"role": "background helper"},
 ])
@@ -45,7 +45,7 @@ def test_shared_native_start_refuses_before_any_host_or_first_input(start, monke
 
 def test_memory_launcher_refuses_neon_before_any_effect(tmp_path):
     from memory.seats import start_seat
-    with pytest.raises(ValueError, match="Neon is forbidden"):
+    with pytest.raises(oc_backend.SeatError, match="Neon is forbidden"):
         start_seat("desk", tmp_path, "A test prompt", model="antigravity/gemini-4-neon",
                    effort="xhigh", context_target=0.3)
 
