@@ -1494,7 +1494,4 @@ async def run_now(args) -> int:
     if unfinished:
         from oc_doorbell import normal_code
         return normal_code(2, manager is not None and envelope["status"] == "ok")
-    if any(r.group == "running" for r in snapshot.rows) and wait is None:
-        from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
-        print(wake_line("a running row's session stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))
     return 0 if envelope["status"] == "ok" else 2

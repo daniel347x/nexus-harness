@@ -373,7 +373,7 @@ def test_case_1_a_session_on_the_socket_is_waited_on_by_id(monkeypatch, opencode
                              "time": {"created": 2}}]
     code, out = cli(monkeypatch, "wait", "--socket", "[ap:SOCK]", "--max", "60")
     assert code == 2 and seen["sid"] == "ses_new" and 59 <= seen["max"] <= 60
-    assert '🛎️ No doorbell: nothing will wake you when the job on [ap:SOCK] stops' in out
+    assert '🛎️ No doorbell (' in out
     assert 'wait --socket "[ap:SOCK]" --max 3000`' in out          # the socket form, never the id it delegated to
     opencode["status"] = {"ses_old": "busy"}
     cli(monkeypatch, "wait", "--socket", SOCK)

@@ -1441,7 +1441,7 @@ def test_a_foreground_one_call_forks_and_returns_with_the_doorbell_line(forking,
     assert oc_seat.main() == 0
     kw = forking["started"][-1]
     out = capsys.readouterr().out
-    assert "🛎️ No doorbell: nothing will wake you when" in out and "this call ran in the foreground" in out
+    assert "🛎️ No doorbell (" in out and "this call ran in the foreground" in out
     assert f"wait --fork {kw['execution_id']}" in out and "--forklift" not in out.replace("--fork-self --forklift", "")
     assert ("--doorbell program" in out) is ("program" in extra)
     assert kw["labels"]["fork_mode"] == "foreground" and BELLS["foreground"] in kw["prompt"]
@@ -1474,7 +1474,7 @@ def test_the_background_call_is_every_forks_doorbell(forking, monkeypatch, capsy
     eid = forking["started"][-1]["execution_id"]
     assert log == [("arm", eid), ("disarm", eid)]
     assert waits[0][:2] == (eid, 60) and waits[0][2] is not None and waits[0][3] == oc_seat.FORK_RESULT_TAIL == 20000
-    assert f"oc_seat.sh wait --fork {eid} --max 60` before you end your turn" in capsys.readouterr().out
+    assert f"oc_seat.sh wait --fork {eid} --max 60` in bg" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("forklift", [False, True])

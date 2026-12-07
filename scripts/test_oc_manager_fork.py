@@ -991,7 +991,7 @@ def test_a_native_forks_doorbell_waits_with_the_full_20000_tail(monkeypatch, cap
     assert [(w[0], w[1], w[3]) for w in waits] == [(NEW, 60, 20000)] and callable(waits[0][2])
     assert log == [("arm", NEW), ("disarm", NEW)]
     out = capsys.readouterr().out
-    assert f"🛎️ No doorbell: nothing will wake you when {NEW} stops" in out
+    assert "🛎️ No doorbell (" in out
     assert f"oc_seat.sh wait --fork {NEW} --max 60`" in out
 
 

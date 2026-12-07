@@ -284,7 +284,7 @@ def test_dispatch_then_wait_info_and_socket_on_a_claude_seat(host, monkeypatch):
     code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", "[ap:JOB]", "--program", "[ap:PROG]",
                     "--no-wait")
     eid = next(e for e in host.records)
-    assert code == 0 and f"🛎️ No doorbell: nothing will wake you when {eid} stops" in out
+    assert code == 0 and "🛎️ No doorbell (" in out
     assert f"oc_seat.sh wait {eid} --max 3000`" in out                # its one background doorbell, id filled in
     done_receipt(host, eid, text="WORKER DONE")
     host.records[eid].update(state="ready", native_session_state="idle", pending_message_uuids=[],
