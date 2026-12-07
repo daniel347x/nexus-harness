@@ -94,8 +94,8 @@ held-deadline answers. The stored card remains unchanged. Filtered Neon
 `list` rows are state projections without `card1` and gain neither key;
 callers needing the lifecycle card read `card`. The stored-form adapters
 preserve answer-time age, so `session_card.phase` reads a stalled card
-`unknown`. The Neon legacy phase switch is a separate H2 activation piece
-([ap:W43TUI]), not part of the additive H1 landing.
+`unknown`. Neon's `work_status` reads its `phase` directly from
+`session_card.phase(neon_card(...))` (H2).
 
 ## Exact routing, not a generic read/write split
 
@@ -216,7 +216,7 @@ channels have a different lifetime.
 | `metrics.VerbCounters` via `Host.connection` | Parsed core request through written reply: counts, errors/lost replies, total/max latency, latency buckets and reply bytes, per method (`verbs`), per operation (`verbs_by_operation`) and per caller label (`verbs_by_caller`; P1 [ap:NQ6Z23] §5.2). It includes await time; it is not core CPU time and excludes requests routed before the timer starts. |
 | `metrics.StepRecorder` | Individual event-loop callbacks holding the thread at least 50 ms, coroutine/verb/operation/caller and peer-pid attribution and busy fraction. It is not a complete end-to-end request trace. |
 | `Host.measure_loop_lag` | Loop scheduling delay sampled independently; load/startup evidence is exposed by `Host.load_health`. Each wake also writes the memory-only `CorePage` that Readers use for card writer age. |
-| `reader.ReaderLink.health`, `DoorLink` | Reader handoffs, refusals, queues, held/running/sending work, process RSS/CPU, door `to_core` / `to_reader`, stage histograms, and the Reader's answers per operation and per caller (`health.reader.verbs_by_operation`, `verbs_by_caller`: the core's fields and keys, every front since the core started; a held request is timed from its last look). These calls do not enter the core verb timer. |
+| `reader.ReaderLink.health`, `DoorLink` | Reader handoffs, refusals, queues, held/fenced/running/sending work (`health.reader.fenced` count, peak and oldest age), process RSS/CPU, door `to_core` / `to_reader`, stage histograms, and the Reader's answers per operation and per caller (`health.reader.verbs_by_operation`, `verbs_by_caller`: the core's fields and keys, every front since the core started; a held request is timed from its last look). These calls do not enter the core verb timer. |
 | `call_timing.CallTimings.observe` | Native model-call send/first-token/last-token clocks, with late-read qualification. This is not the host IPC latency meter. |
 | `collector.Collector.health` / `measure_lifecycle_memory` | `health.lifecycle` summarizes resident counts by class, `past_grace` (`count`, `by_class`, `without_item`), `causes_open`, `oldest_cause_age_s`, `closes_in_flight`, `close_stuck`, `defunct_children`, `deadlines` and `judged_last_minute` from the collector's in-memory index with zero store reads; `health` with `lifecycle_memory: true` computes `/proc/*/smaps_rollup` RSS/PSS per class and over past-grace sessions in a worker thread. |
 | `metrics.render`, `render_reader`; `scripts/oc_claude.py:main` | `oc.sh claude health` presents the above counters; `--json` retains the underlying fields. Health capability flags do not certify native work, collection or feature acceptance. |
