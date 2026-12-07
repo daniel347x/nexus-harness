@@ -90,7 +90,10 @@ flowchart TD
   batching; it does not inject into an active ACP turn. The existing `--max`
   deadline still reports an unsent message explicitly if the turn does not end.
 - The Manager self-fork entry owns its call proof, result page, inherited-read
-  packet and one doorbell. Native fork transport remains the runtime's job.
+  packet and one doorbell. That doorbell validates the final `seat report` header
+  and populated `Programs:` block before success. A zero-tool native Manager fork
+  gets one stable-receipt continuation, never a replayed launch; a second plan-only
+  stop is needs attention. Native fork transport remains the runtime's job.
 
 ## Integrated connections and remaining proof
 

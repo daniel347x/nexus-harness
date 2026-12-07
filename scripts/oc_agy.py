@@ -905,12 +905,12 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
 #   id=oc-agy@wait_turn,
 #   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Poll one socketless Neon state with 5 second sleeps, then collect its stored turn_reply on done with required delivery complete; this observes a turn rather than closing or reaping the native session.,
+#   comment=Poll one socketless Neon state with 5 second sleeps and collect its committed turn_reply after required delivery; a final-text collector announces only turn end until its caller checks the report. A targeted input waits for its own completion, never an older settled card.,
 # ]
 def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
               sleep=time.sleep, clock=time.monotonic, superseded=None, tail: int = 1500,
               result_text=None, message_uuid: str | None = None) -> int:
-    """Wait for a socketless Antigravity turn (Conductor fork) and return its committed turn_reply text."""
+    """Collect a socketless native turn; result_text leaves the report verdict to its caller."""
     start, eid = clock(), exact_id(execution_id)
     while True:
         if superseded and (line := superseded()):
@@ -948,6 +948,12 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
             except (SeatError, OSError) as error:
                 out(f"❓ {eid} UNKNOWN: could not read turn reply ({error})")
                 return EXIT_UNKNOWN
+            if message_uuid and (not isinstance(reply, dict) or not reply.get("completed")):
+                if clock() - start >= max_s:
+                    out(f"⏳ Still waiting for input {message_uuid}: {eid}; re-arm `{HINT} wait --fork {eid} --max {max_s:.0f}`.")
+                    return EXIT_RUNNING
+                sleep(max(0, min(poll, max_s - (clock() - start))))
+                continue
             text = (reply or {}).get("text") if isinstance(reply, dict) and reply.get("completed") else ""
             text = text.strip() if isinstance(text, str) else ""
             if not text:
@@ -955,7 +961,7 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
                 for line in wait_summary(record, host=host, socket_collection="socketless turn; no committed reply text"):
                     out(line)
                 return EXIT_ATTENTION
-            out(f"✅ {eid} done")
+            out(f"✅ {eid} done" if result_text is None else f"· {eid} turn ended")
             out(text[-tail:])
             for line in wait_summary(record, host=host, socket_collection="socketless turn; committed turn_reply collected"):
                 out(line)

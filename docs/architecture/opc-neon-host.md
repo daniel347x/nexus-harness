@@ -178,6 +178,12 @@ sets `agy_backfill.card = 0` in the same transaction, then wakes the publisher.
 Ordinary batch commits invoke the shared sync hook; `_inline` may wait on its raw lock
 and fsync on the calling thread.
 
+A checkpoint after the exact consuming invocation keeps `state: delivered` and
+the consuming receipt, with `residency: summary only`. `state: compacted` means
+compaction preceded proved consumption and remains required incomplete delivery.
+The same distinction applies to inline results and injected ranges, so existing
+phase, card and wait readers need no separate compaction exception.
+
 **The stored card** (§5.5, §5.7). `agy_reads.card_body` is the one card function and the
 only writer of `agy_cards.body`: record identity and writer occupancy, the `work_status`
 projection of the full delivery report (an unreconciled source reads

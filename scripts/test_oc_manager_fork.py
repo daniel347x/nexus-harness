@@ -937,7 +937,8 @@ def test_seat_quick_reaches_the_native_leg_without_a_claude_host(monkeypatch):
     monkeypatch.setattr(oc_doorbell, "identify_caller", lambda label: (None, None))
     def done(*args, result_text=None, **kwargs):
         if result_text is not None:
-            result_text.append("[ap:RESULT] The fork completed its result.")
+            result_text.append("[ap:RESULT]\nROUTE: PROCEED\nWorker: native worker\nPrograms:\n"
+                               "- none · The fork completed its result.")
         return 0
     monkeypatch.setattr(oc_seat, "wait_any", done)
     monkeypatch.setattr(sys, "argv", ["oc_seat.py", "quick", "--fork-self", "--title", TITLE, "--row", "IMPL.repair"])
@@ -1051,7 +1052,8 @@ def test_a_native_forklift_finds_its_opencode_conductor_with_the_claude_host_dow
     waits = []
     monkeypatch.setattr(oc_seat, "wait_any", lambda sid, max_s, superseded=None, tail=None, result_text=None:
                         (waits.append((sid, max_s, tail)), result_text is not None and result_text.append(
-                            "[ap:RESULT] Launched.\nROUTE: PROCEED"), 0)[2])
+                            "[ap:RESULT]\nROUTE: PROCEED\nWorker: native worker\nPrograms:\n"
+                            "- created [ap:ROOT] · The quick program · Its Conductor started."), 0)[2])
     assert oc_seat.fork_wait(NEW, doorbell="program", max_s=61, caller=None) == 0
     assert [w[0] for w in waits] == [NEW, COND] and waits[1][2] == 20000
     out = capsys.readouterr().out
@@ -1067,11 +1069,12 @@ def test_a_native_fork_that_launched_nothing_is_clean_with_the_claude_host_down(
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
 
     def wait(sid, max_s, superseded=None, tail=None, result_text=None):
-        result_text.append("[ap:RESULT] Done.\nROUTE: PROCEED")
+        result_text.append("[ap:RESULT]\nROUTE: PROCEED\nWorker: native worker\nPrograms:\n"
+                           "- none · The fork completed the work itself.")
         return 0
     monkeypatch.setattr(oc_seat, "wait_any", wait)
     code = oc_seat.fork_wait(NEW, doorbell=None, max_s=60, caller=None)
-    assert code == 0 and code.headline == "🍴 fork done: [ap:RESULT] Done."
+    assert code == 0 and code.headline == "🍴 fork done: [ap:RESULT]"
     out = capsys.readouterr().out
     # The lookup must not raise (the native id tolerates a missing Claude host); the gap is one line.
     assert "could not check every runtime for programs this fork launched (Claude host unavailable:" in out

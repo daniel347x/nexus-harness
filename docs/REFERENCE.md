@@ -1080,8 +1080,10 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh sea
 
 Run it with the OpenCode **`shell` tool's `background: true`** (Claude: Bash `run_in_background: true`,
 `timeout: 3600000`). No socket, job file or copied session id: the fork's job is the conversation up to this call,
-including this turn's reading. It retains the native agent, model, thinking level and cache affinity;
-`--variant V` changes only the fork's level. A Claude Manager's fork also takes `--model anthropic/M[#V]` (another
+including this turn's reading. It retains the native agent, model, supported thinking level and cache affinity;
+`--variant V` changes only the fork's level. An unsupported inherited native level resolves to the registered
+model default with one explanation line; an unsupported explicit level still refuses.
+A Claude Manager's fork also takes `--model anthropic/M[#V]` (another
 Claude model, e.g. Fable 5.2: a cold cache, its first call writes the conversation again); an OpenCode Manager's
 refuses it. A Claude self-fork also takes `--login parent|default|LABEL`: parent (default) keeps the
 Manager's recorded login (matched by identity) and its credential route, monthly sign-in or annual token (the
@@ -1147,8 +1149,11 @@ For a recorded relay under PARALLEL PROGRAMS [ap:8TRTVQ], use
 `oc.sh peek "[ap:PROG]" --wait-steer "[ap:STEER]" --deadline 2026-11-22T12:50:00Z` in the foreground. It never sends;
 it returns the linked native reply and live disposition or, at cutoff, the evidence it observed.
 
-**The call is its doorbell** (`oc_seat.fork_wait`). It decides after the fork ends, by the Conductors whose
-`launched_by` is the fork (`launched_conductors`), and prints the final message:
+**The call is its doorbell** (`oc_seat.fork_wait`). Success requires the `seat report` final message: the receipt
+AP-ID alone first, then `ROUTE:`, `Worker:` and a populated `Programs:` block. An arbitrary final reply or reading
+plan is not a report. A native Manager fork that ends with no tool calls and no report receives one continuation
+through the existing idle-only Send and a stable input receipt; re-arming does not send another. It then decides
+by the Conductors whose `launched_by` is the fork (`launched_conductors`), and prints the final message:
 
 | The fork ended … | It rings | Exit |
 |---|---|---|
@@ -1195,6 +1200,8 @@ or `seat wait --socket "[ap:JOB]"`. CAST lists the host-only alias, whose machin
 `config/native-quick-workers.json`, not an installed OpenCode agent/provider. An explicit `agy-` host id or unique prefix stays on Antigravity; its native
 conversation id is separate. Native setup, durable first-input admission and native consumption are separate facts.
 Wait uses the host's phase and requires a landed socket Result plus no required incomplete delivery before success.
+A checkpoint after proved tool-result consumption changes residency to summary only, not delivery to incomplete;
+a checkpoint before consumption remains unresolved.
 Ordinary wait prints one final bounded settlement: exact host/native ids, generation, work qualifiers, socket
 collection, delivery counts and at most three result samples (required unresolved results first), with retained run,
 sample artifact/manifest paths and the explicit `seat info agy-UUID` inspection command. Long diagnostic scalars are
