@@ -182,6 +182,51 @@ def _return_fork_proof(sb, a) -> int:
     return 0
 
 
+# @beacon[
+#   id=oc-switchboard@return_fork_manual,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The adopted manual native door's internal engine boundary: query delivered episodes, transfer the exact wake through ForkLane.manual_entry, read its serial action status and submit its native launch receipt. The seat process holds no store connection across launch or waiting; malformed request files exit 2. No new public fork flag or second handler.,
+# ]
+def _return_fork_manual(a) -> int:
+    """The manual native door's engine boundary: delivery lookup, transfer, status and launch receipt."""
+    from engine.store import default_path
+    from engine.switchboard import Switchboard, conductor_forks, return_lanes
+
+    try:
+        with open(a.file, encoding="utf-8") as source:
+            request = json.load(source)
+        if not isinstance(request, dict):
+            raise ValueError("the manual fork request must be a mapping")
+        operation = request.get("operation")
+        if operation not in ("has-deliveries", "transfer", "status", "launched"):
+            raise ValueError("the manual fork operation is not recognized")
+    except (OSError, ValueError) as error:
+        print(json.dumps({"error": str(error)}))
+        return 2
+    if not default_path().exists():
+        print(json.dumps({"delivered": False} if operation == "has-deliveries" else None))
+        return 0
+    sb = Switchboard.open()
+    lane = conductor_forks.ForkLane(sb)
+    if operation == "has-deliveries":
+        got = {"delivered": conductor_forks.has_deliveries(sb.store, request.get("program"), request.get("base"))}
+    elif operation == "transfer":
+        got = lane.manual_entry(request["program"], request["base"], request["input_id"],
+                                tenure=request.get("tenure"), proof=request["proof"],
+                                policy_reader=lambda p: return_lanes._policy_map(p)[0])
+    elif operation == "status":
+        row = conductor_forks._row(sb.store, request["action"]) or {}
+        evidence = row.get("evidence") or {}
+        got = {"state": row.get("state"), "phase": evidence.get("phase"), "attempt": evidence.get("attempt"),
+               "manual_launch": evidence.get("manual_launch"), "record": lane.manual_record(request["action"])}
+    else:
+        got = lane.manual_launched(request["action"], request["attempt"], request["native_id"],
+                                   state=request.get("state", "launched"), why=request.get("why"))
+    print(json.dumps(got, ensure_ascii=False, default=str))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     from oc_common import prose_flag
     ap = argparse.ArgumentParser(prog="oc.sh switchboard", description=__doc__.splitlines()[0])
@@ -235,8 +280,12 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--attempt", required=True, type=int, help="the action's current attempt (1 or 2)")
     rp.add_argument("--candidate", required=True, help="that attempt's reserved candidate creation key")
     rp.add_argument("--json", action="store_true")
+    manual = sub.add_parser("return-fork-manual", help="the adopted manual fork's internal engine boundary")
+    manual.add_argument("--file", required=True, help="the manual door's request file")
     a = ap.parse_args(argv)
 
+    if a.verb == "return-fork-manual":
+        return _return_fork_manual(a)
     if a.verb == "return-action":
         # U2's detached action child (contract YTGG90 §6.11): its own already-intended action, nothing else from argv.
         from engine.switchboard import return_actions

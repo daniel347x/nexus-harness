@@ -30,7 +30,8 @@ from test_conductor_bookkeeping_forms import run_block
 from test_engine_switchboard import T0
 from test_oc_manager_fork import CALL, ENTRY, ME as OC_ME, NEW as OC_NEW, NEXT as OC_NEXT, conducting as oc_conducting, native  # noqa: F401
 from test_oc_seat_conductor_fork import CON, PROGRAM, RET, conducting, fork  # noqa: F401
-from test_switchboard_conductor_forks import Native, episode_of, fork_page, fork_rows, forks, qualify, receipt, run_child
+from test_switchboard_conductor_forks import (Native, episode_of, fork_page, fork_rows, forks, qualify, receipt,
+                                              run_child, switchboard_verb)
 from test_switchboard_return_lanes import _QuietDoor
 
 AGY_CON = "agy-" + str(uuid.UUID(int=17))
@@ -109,6 +110,7 @@ def file_env(monkeypatch, tmp_path):
     monkeypatch.setattr(F, "USAGE_LEDGER", str(tmp_path / "no-usage-ledger.sqlite"))
     monkeypatch.setattr(F, "RUN_OPERATION", lambda page: env.ops.append(page) or receipt(page))
     monkeypatch.setattr(Switchboard, "open", lambda *a, **k: sb)
+    monkeypatch.setattr("oc_switchboard.VERB", switchboard_verb)
     try:
         yield env
     finally:

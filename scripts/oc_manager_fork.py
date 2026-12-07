@@ -386,7 +386,7 @@ def _wake_input_id(me: str, entry: str) -> str | None:
 #   id=oc-manager-fork@start_conductor,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=An OpenCode Conductor's fork --self (contract [ap:CCKOJZ] §9.2-§9.6, [ap:1AJIEE] §6.3), reached through oc_seat.start_conductor_fork: admits only its program's live registry-bound Conductor (a Manager, fork, worker, helper or seat is refused, Nothing started), proves the call by shellID with conductor_fork_door's words, checks room and model guards, then transfers adopted wake episodes into the engine's serial handling action via oc_seat._manual_transfer/_wait_manual_turn (launching attempt 1 through the shared native transaction with the common page prompt and recording manual_launched) or, when unadopted/no delivered return, runs today's §9.6 fork unchanged.,
+#   comment=An OpenCode Conductor's genuine current-turn self-fork: preserve registry, shellID proof, room and model admission. Adopted delivered returns transfer through the Switchboard verb and wait for their serial action's turn; the existing native transaction launches attempt 1 with the common packet and submits its launch receipts through that verb. Return the engine action to suppress a second caller-owned completion wait. With no transfer, retain the ordinary manual fork unchanged.,
 # ]
 def start_conductor(*, returns, note, variant=None, allow_high_context=False, environ=None, seat=None):
     """Fork the calling OpenCode Conductor where it stands (oc_seat fork --self). The caller (OPENCODE_SESSION_ID) must
@@ -396,7 +396,8 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
     (fork_source conductor, conductor_sid/conductor_id/forked_from the base, R9's returns string, launcher
     oc_seat.fork_self_conductor, row CONDUCTOR.fork) over the copied Conductor keys, with launched_by, quick_program and
     manager_session cleared. No socket, cap, fork packet or result AP; no Workflowy write but the reads of the registry
-    and the root's policy. Returns oc_seat.ConductorFork. Raises SystemExit (Nothing started before the fork exists)."""
+    and the root's policy. Returns oc_seat.ConductorFork with its engine action on an acknowledged adopted transfer.
+    Raises SystemExit (Nothing started before the fork exists)."""
     import oc_running
     if seat is None:
         import oc_seat as seat
@@ -480,7 +481,7 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
         waited = oc_seat._wait_manual_turn(adopted, call=call, background=background)
         if isinstance(waited, oc_seat.ConductorFork):
             return waited
-        lane, action_record = waited
+        action_record = waited
         action = adopted["action"]
         import oc_kimi_seats
         allocated = None
@@ -495,7 +496,7 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
                     allocated = "starting"
                     sid = allocate(me, call, entry, title, metadata, before, claims, save)
                     allocated = sid
-                    lane.manual_launched(action, 1, sid, state="launching")
+                    oc_seat._manual_fork_call("launched", action=action, attempt=1, native_id=sid, state="launching")
                     print(f"🍴 CONDUCTOR FORK {sid} · fork of {me} (Conductor -{n:03d} of {program}) · "
                           f"{model_ref_str(model)} · the engine's action {action}, attempt 1", flush=True)
                     if variant:
@@ -504,16 +505,18 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
                         sid=sid, base=me, n=n, program=program, record=action_record, runtime="opencode")
                     mid = send_first(sid, prompt, oc_seat.send_stamp_for("launch", leg=1))
                     settle_start(sid, call, mid, metadata, claims, save)
-                    lane.manual_launched(action, 1, sid, state="launched")
+                    oc_seat._manual_fork_call("launched", action=action, attempt=1, native_id=sid, state="launched")
             except oc_kimi_seats.SeatLimit as e:
-                lane.manual_launched(action, 1, "", state="refused", why=_first_line(e))
+                oc_seat._manual_fork_call("launched", action=action, attempt=1, native_id="",
+                                         state="refused", why=_first_line(e))
                 raise refuse("the Kimi Code plan has no open seat for the fork (above)") from None
             except SystemExit as e:
                 if allocated is None:
-                    lane.manual_launched(action, 1, "", state="refused", why=_first_line(e))
+                    oc_seat._manual_fork_call("launched", action=action, attempt=1, native_id="",
+                                             state="refused", why=_first_line(e))
                 raise
         print(f"   first message {mid} · context {tokens:,}/{window:,} · boundary before {before}", flush=True)
-        return oc_seat.ConductorFork(sid, call, background)
+        return oc_seat.EngineConductorFork(sid, call, background, action)
     try:
         quick = oc_seat.root_is_quick(program)
     except (Exception, SystemExit) as e:  # noqa: BLE001 — the variant is part of the contract: never guessed

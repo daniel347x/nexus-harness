@@ -7,8 +7,8 @@ action that carries it, the return proof and the native doors, the one page each
 action settles, and retry and hand-back. Custody, lanes 1 and 2 and the queue are
 on [the return loop](opc-return-loop.md).
 
-As built at companion main `c3e4a95e`.
-These are source facts, not an attestation of the code loaded by resident services.
+These are source facts at the paths below, not an attestation of the code loaded
+by resident services.
 
 ## The seam in lane 3
 
@@ -155,23 +155,25 @@ the proof through `oc.sh switchboard return-fork-proof`, a thin adapter over
 `ForkLane.proof`.
 
 A Conductor's own manual self-fork joins the same lane in an adopted program, on
-Claude, Antigravity and OpenCode alike: `oc_seat._manual_transfer` asks
-`ForkLane.manual_entry` for the episodes lane 2 delivered to the base's current
-wake input; with some, and the program adopted, `transfer_manual` moves them into
-the program's handling action, the call waits for that action's turn
+Claude, Antigravity and OpenCode alike: `oc_seat._manual_transfer` submits the
+current wake through `switchboard return-fork-manual`, whose `ForkLane.manual_entry`
+selects exactly the episodes lane 2 delivered to that input. `transfer_manual`
+retains their complete contexts, previous instructions and current policy,
+including `fork_batch`. The call waits only for that action's serial turn
 (`_wait_manual_turn`), launches attempt 1 itself with the common page prompt and
-records it (`manual_launched`). Its automatic retry goes through the return door,
+records it through the same verb (`manual_launched`), then returns without its own
+completion wait or base doorbell. Its automatic retry goes through the return door,
 reading the retry arm the chain wrote on the action's own row (its lane-2 watch
-closed at delivery). If attempt 1 ends without a page, the call's own wait
-(`conductor_fork_wait`) exits 4 saying the engine retries and hands the returns
-back by its own notice, never that the Conductor should fork again. With nothing
-delivered, or an unadopted program, the manual fork is unchanged.
+closed at delivery). The engine owns page settlement and every named or batch
+wake. The seat process never opens an engine-store connection. With nothing
+delivered, or an unadopted program, the manual fork and its caller-owned wait are
+unchanged.
 
 Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._phase_arm,ForkLane._write_arm,ForkLane.proof,ForkLane._launch,ForkLane._manual_door_launch,ForkLane.manual_entry,ForkLane.transfer_manual,ForkLane.manual_record,ForkLane.manual_launched,delivered_to,has_deliveries,manual_attempt_of`;
 `scripts/conductor_fork_return.py:resolve_return_action,_engine_arm,_manual_action_arm,proof_facts,action_receipts,conductor_fork_return_prompt,Pending,BoundaryMoved`;
-`scripts/oc_seat.py:start_return_conductor_fork,_start_return_conductor_fork_claude,_start_return_conductor_fork_agy,start_conductor_fork,_manual_transfer,_wait_manual_turn,_start_adopted_manual_fork,_start_adopted_manual_fork_agy,conductor_fork_wait,_adopted_manual_action`;
+`scripts/oc_seat.py:start_return_conductor_fork,_start_return_conductor_fork_claude,_start_return_conductor_fork_agy,start_conductor_fork,_manual_transfer,_manual_fork_call,_wait_manual_turn,_start_adopted_manual_fork,_start_adopted_manual_fork_agy,cmd_fork_self`;
 `scripts/oc_manager_fork.py:start_conductor_return,start_conductor`;
-`scripts/oc_switchboard.py:main`.
+`scripts/oc_switchboard.py:_return_fork_manual,main`.
 
 ## One page per action
 

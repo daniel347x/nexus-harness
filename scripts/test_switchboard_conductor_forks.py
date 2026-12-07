@@ -95,6 +95,18 @@ def receipt(page, *, outcome="completed", starts=None):
             "outcome": outcome, "starts": starts or {}, "produce": {"receipt": "[ap:RCPT]"}}
 
 
+def switchboard_verb(argv):
+    """Run the real thin CLI against the fixture's Switchboard.open, not a published-source child."""
+    import contextlib
+    import io
+    import oc_switchboard
+
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = oc_switchboard.main(argv)
+    return code, output.getvalue()
+
+
 @pytest.fixture()
 def env(monkeypatch, tmp_path):
     F = forks()

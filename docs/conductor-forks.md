@@ -169,12 +169,14 @@ frees the program's next queued action.
 In an adopted program, when the Conductor's current input carries returns lane 2
 delivered, `fork --self` hands them to the program's handling action (joining an
 action that already holds them) and launches attempt 1 itself with the engine's
-packet once the action's turn comes. The engine settles the page; a retry goes
-through the return door. The call still waits on its fork, but if attempt 1 ends
-without an account or a page, its words (exit 4) say the engine retries once and
-hands the returns back only by its own notice: never to fork again or to take the
-return. With nothing delivered, or in an unadopted program, the call is the
-manual fork, unchanged.
+packet once the action's turn comes. The transfer retains each delivered return's
+output, original instruction and current policy, including `fork_batch`. The seat
+script submits the transfer, status reads and launch receipts through the internal
+`switchboard return-fork-manual --file` boundary; it never opens the engine store.
+After launch the call returns without a second completion wait or base doorbell:
+the engine settles the page, retries a definite failed attempt once through the
+return door, and owns every named or batch wake. With nothing delivered, or in an
+unadopted program, the manual fork and its caller-owned wait are unchanged.
 
 ## Adoption
 

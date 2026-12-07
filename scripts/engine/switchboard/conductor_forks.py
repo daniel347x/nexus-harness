@@ -495,7 +495,7 @@ class ForkLane:
         return {"route": "owned", "action": got["action"]}
 
     def _create(self, program, returns: list, *, entry: str, context: dict, selection: dict | None,
-                proof=None, delivery=None, generation: int = 1) -> dict:
+                proof=None, delivery=None, generation: int = 1, contexts: list | None = None) -> dict:
         """One handling action per (program, ordered episode ids, handling generation): created with its evidence
         and once key before anything answers owned; the same identity joins."""
         ids = [r["return_id"] for r in returns]
@@ -513,7 +513,7 @@ class ForkLane:
                     "fork_batch": batch if isinstance(batch, int) and not isinstance(batch, bool) and batch > 0
                     else FORK_BATCH}
         if entry == "manual":
-            evidence.update(manual_proof=proof, delivery=delivery)
+            evidence.update(manual_proof=proof, delivery=delivery, contexts=contexts or [context])
         return_actions.annotate(self.store, row["id"], **evidence)
         return_actions.intend_once(self.store, row)              # the continuation is durable before owned
         if entry == "manual":
@@ -525,13 +525,29 @@ class ForkLane:
     #   id=engine-sb@ForkLane.transfer_manual,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The engine half of an adopted manual self-call (contract 1AJIEE §6.3, W2): the episodes the current wake delivered are transferred into the program's one serial handling action (entry manual, the captured manual proof, the adoption record and the lane-2 delivery receipt kept), joining an existing action for the same set; U2's claim is repointed to it. Reached through manual_entry from Claude, Antigravity and OpenCode manual fork --self doors; attempt 1 is launched by that door's own call (manual_launched), a definite failed attempt 1 retries once through the return door.,
+    #   comment=The engine half of an adopted manual self-call (contract 1AJIEE §6.3): transfer the delivered episodes into one serial handling action with each episode's original ReturnContext reconstructed from its watch and snapshot, its prior instruction and the current policy including fork_batch. Keep the captured manual proof, adoption and exact delivery receipt; join an existing action for the same set and repoint U2's claim. Attempt 1 belongs to the genuine manual door, and a definite failed attempt retries once through the return door.,
     # ]
     def transfer_manual(self, program, returns: list, *, proof: dict, delivery: dict, tenure: dict | None = None,
-                        adoption: dict | None = None) -> dict:
-        """Create or join the handling action for a manual self-call's delivered episodes; → {action, queued_behind}."""
+                        adoption: dict | None = None, policy: dict | None = None) -> dict:
+        """Transfer the delivered episodes with their original output, instruction and current policy contexts."""
+        lanes, contexts = _lanes(), []
+        for ret in returns:
+            rows = self.store.read("SELECT * FROM sb_watches WHERE id=?", (ret.get("watch"),))
+            if not rows:
+                continue
+            w = watches.view(rows[0])
+            ep = next((e for e in lanes._episode_records(w).values() if e.get("return_id") == ret["return_id"]), None)
+            if ep is None:
+                continue
+            w = lanes._route_watch(self.store, w, {"id": ep.get("route_action")})
+            context = lanes._context_map(self.sb, w, ep, ep.get("snapshot") or {}, policy=policy or {})
+            context["tenure"] = tenure or context.get("tenure") or {}
+            context["previous_job"] = {"reference": context.get("page"),
+                                       "basis": "the delivered arm's original U1 instruction"}
+            contexts.append(context)
+        context = contexts[0] if contexts else {"program": program, "tenure": tenure or {}, "policy": policy or {}}
         got = self._create(program, returns, entry="manual",
-                           context={"program": program, "tenure": tenure or {}, "policy": {}},
+                           context=context, contexts=contexts,
                            selection={"adoption": adoption, "reason": "the Conductor's own manual self-call"}
                            if adoption else None, proof=proof, delivery=delivery)
         first = head(self.store, program)
@@ -542,11 +558,10 @@ class ForkLane:
     #   id=engine-sb@ForkLane.manual_entry,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The manual door's engine entry (contract 1AJIEE §6.3): the episodes U2's lane 2 delivered to this base's current native wake input (the Door receipt's session and message id on each episode, never a title or a guessed recent return); none, or a program not adopted (its policy read only when there are some), answers None and the door keeps today's manual fork; otherwise transfer_manual with the captured manual proof, the delivery receipt and the adoption record.,
+    #   comment=The manual door's engine entry (contract 1AJIEE §6.3), reached through the Switchboard verb: select exactly the episodes delivered to this base's current native wake input; none or an unadopted program answers None and preserves the ordinary manual fork. Otherwise pass the complete policy, captured proof, delivery receipt and adoption to transfer_manual so its packet and fork_batch match the automatic lane.,
     # ]
     def manual_entry(self, program, base, input_id, *, proof: dict, policy_reader, tenure: dict | None = None):
-        """An adopted manual self-call's transfer, or None for today's manual fork. ``policy_reader(program)`` is
-        called only when the base's current input delivered episodes of this program."""
+        """Transfer this input's delivered episodes with the full policy, or preserve the ordinary manual fork."""
         returns = delivered_to(self.store, program, base, input_id)
         if not returns:
             return None
@@ -558,7 +573,7 @@ class ForkLane:
         if found is None:
             return None
         got = self.transfer_manual(program, returns, proof=proof, delivery={"session": base, "input_id": input_id},
-                                   tenure=tenure, adoption=found)
+                                   tenure=tenure, adoption=found, policy=policy)
         return {**got, "returns": [r["return_id"] for r in returns]}
 
     def manual_record(self, action_id) -> dict:
