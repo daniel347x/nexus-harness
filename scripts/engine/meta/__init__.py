@@ -659,7 +659,7 @@ class Meta:
             if _card(row) is None and _card(old) is not None:      # its last card stands until its writer's next
                 row["facts"] = {**(row.get("facts") or {}), "card1": _card(old)}
             if backend != "opencode" and rules.reading(_card(row)) == "idle":   # Program Core's own claim (§18)
-                row["facts"] = {**(row.get("facts") or {}), "watched": _owned_watches(sid, store=self.store, meta=self)}
+                row["facts"] = {**(row.get("facts") or {}), "watched": _owned_watches(sid)}   # as _claude_row did
             migrating = old is not None and _card(old) is None     # indexed before Meta read cards: a baseline
             plan.sessions[sid] = row
             if not row["tracked"]:
