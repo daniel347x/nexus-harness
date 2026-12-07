@@ -1017,18 +1017,28 @@ def program_hooks(args: argparse.Namespace) -> dict | None:
     return hooks if any(hooks.values()) else None
 
 
-def dispatch_hook(manager: dict | None, conversation: str, backend: str) -> dict:
+# @beacon[
+#   id=oc_steer@dispatch_hook,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Durably binds exact native message id and UTF-8 message_sha256 (when final composed message is passed at all four send call sites) via on_dispatch right before the first possible native write.,
+# ]
+def dispatch_hook(manager: dict | None, conversation: str, backend: str, *, message: str | None = None) -> dict:
     """Automation may durably bind the exact native message before the first possible write."""
     hook = (manager or {}).get("on_dispatch")
     if not hook:
         return {}
+    import hashlib
     import uuid
     from oc_client import new_message_id
 
     uuid_backend = backend in ("claude", "antigravity")
     mid = str(uuid.uuid4()) if uuid_backend else new_message_id(time.time() * 1000)
-    hook({"conversation": conversation, "backend": backend, "message_id": mid,
-          "inbox_item": manager.get("inbox_item"), "target": manager.get("target")})
+    info = {"conversation": conversation, "backend": backend, "message_id": mid,
+            "inbox_item": manager.get("inbox_item"), "target": manager.get("target")}
+    if message is not None:
+        info["message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+    hook(info)
     return {"message_uuid" if uuid_backend else "id": mid}
 
 
@@ -1319,7 +1329,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         try:
             receipt = claude_send(host, eid, verdict, record, message, changes=changes, stamp=send_stamp,
                                   budget=getattr(args, "deliver_wait", None),   # its acknowledgement's watch too
-                                  **dispatch_hook(manager or program_hooks(args), eid, "claude"))
+                                  **dispatch_hook(manager or program_hooks(args), eid, "claude", message=message))
             break
         except oc_backend.SeatError as e:
             if _host_refused_busy(e) and args.queue:
@@ -1346,7 +1356,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if verdict == "steer":
         try:
             receipt = oc_claude.steer(host, eid, record["generation"], message, budget=args.deliver_wait,
-                                      stamp=send_stamp, **dispatch_hook(manager or program_hooks(args), eid, "claude"))
+                                      stamp=send_stamp,
+                                      **dispatch_hook(manager or program_hooks(args), eid, "claude", message=message))
         except oc_backend.SeatError as e:
             print(f"❌ {e}")
             print(NOT_SENT_LINE if isinstance(e, oc_claude.NotSent) else
@@ -1740,7 +1751,7 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
             return 1
         try:
             receipt = agy_send(host, eid, record, message, stamp=send_stamp,
-                               **dispatch_hook(manager or program_hooks(args), eid, "antigravity"))
+                               **dispatch_hook(manager or program_hooks(args), eid, "antigravity", message=message))
             break
         except oc_backend.SeatError as e:
             if _host_refused_busy(e):
@@ -2672,7 +2683,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         return 0
 
     send_kw = {"delivery": delivery, "metadata": {"stamp": steer_stamp(message, who)},
-               **dispatch_hook(manager or program_hooks(args), sid, "opencode")}
+               **dispatch_hook(manager or program_hooks(args), sid, "opencode", message=message)}
     deadline = time.monotonic() + OPENCODE_STEER_WAIT
     try:
         code, item = await _opencode_call(lambda: oc_prompt(sid, message, **send_kw), OPENCODE_STEER_WAIT)
