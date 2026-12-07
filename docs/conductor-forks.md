@@ -101,21 +101,29 @@ return page and stop, ending with `CONDUCTOR PAGE · [ap:PAGE]`; no nested fork,
 start, registry rewrite, map refresh, self-resume or Manager question.
 
 The packet (`conductor_loads.packet_material`, rendered with `chunk_text`) holds
-the return's output with its SHA-256; the current ConductorState, identified by
-its inherited whole-copy witness when the base's recorded inventory holds that
-exact version, else whole with prior and current witnesses; the decisions queued
-since the Conductor's last delivery (read, not taken); the previous job's *For
-the next seat*; any changed, new or withdrawn standing source as an identified
-complete replacement; and §6.8's act chunk with resident spans subtracted. The
-base's inventory comes from the context's `base_inventory` or from that base's
-earlier fork actions; its startup record is written by `oc.sh conductor_loads
-summary PROGRAM --record`, run in the base's own turn (INIT's minimal base). A
-base with neither gets a packet that says its inventory is unrecorded: the baton
+each return's current Result, PARTIAL or Continuation — sliced at its boundary by
+the shared landing reader, never the preserved instruction prompt — with its
+report-detail children in source order, each under its own handle, revision and
+source boundary (an action carrying one context per return reads them in that
+order); the current ConductorState, identified by its inherited whole-copy
+witness when the base's recorded inventory holds that exact version, else whole
+with prior and current witnesses; the decisions queued
+since the Conductor's last delivery (read, not taken); each context's previous
+job's *For the next seat*; any changed, new or withdrawn standing source as an
+identified complete replacement; and §6.8's act chunk with resident spans
+subtracted. The base's inventory comes from the context's `base_inventory` or
+from that base's earlier fork actions; its startup record is written by `oc.sh
+conductor_loads summary PROGRAM --record`, run in the base's own turn (INIT's
+minimal base). A base with neither gets a packet that says its inventory is
+unrecorded: the baton
 goes whole, standing sources go as references with their current witnesses, and
-the chunk subtracts nothing. If the material cannot be assembled, the packet names why and
-keeps the whole baton and the focused self-fetch. The packet witness and the
-inventory used are recorded on the action. A retry's packet adds what each
-earlier attempt produced. Detail: [conductor-loads.md](conductor-loads.md).
+the chunk subtracts nothing. A required return or baton that cannot be obtained
+hands the return to the current Conductor with the gap named, and the action
+launches no apparently complete packet; a material failure that still yields the
+whole baton keeps it and the focused self-fetch, with the reason named. The
+packet witness and the inventory used are recorded on the action. A retry's
+packet adds what each earlier attempt produced. Detail:
+[conductor-loads.md](conductor-loads.md).
 
 ## The page and its control block
 
@@ -144,7 +152,10 @@ The Conductor is woken by the page's named wake, by the settled fork pages queue
 for it reaching `fork_batch`, and by a return handed back. Otherwise each page's
 delta line rides the Conductor's next message. Every wake goes through the
 return loop's notice path and the Door; a wake that cannot be delivered is held,
-and the action stays pending with its reason.
+and the action stays pending with its reason. A settled page's held wake does not
+hold the program's next fork slot. Its first wake decision and native identity
+remain owned until reconciled, even if another real wake takes the queued deltas
+first; the same message is never resent under a new identity.
 
 ## Failures and recovery
 
@@ -169,12 +180,14 @@ frees the program's next queued action.
 In an adopted program, when the Conductor's current input carries returns lane 2
 delivered, `fork --self` hands them to the program's handling action (joining an
 action that already holds them) and launches attempt 1 itself with the engine's
-packet once the action's turn comes. The engine settles the page; a retry goes
-through the return door. The call still waits on its fork, but if attempt 1 ends
-without an account or a page, its words (exit 4) say the engine retries once and
-hands the returns back only by its own notice: never to fork again or to take the
-return. With nothing delivered, or in an unadopted program, the call is the
-manual fork, unchanged.
+packet once the action's turn comes. The transfer retains each delivered return's
+output, original instruction and current policy, including `fork_batch`. The seat
+script submits the transfer, status reads and launch receipts through the internal
+`switchboard return-fork-manual --file` boundary; it never opens the engine store.
+After launch the call returns without a second completion wait or base doorbell:
+the engine settles the page, retries a definite failed attempt once through the
+return door, and owns every named or batch wake. With nothing delivered, or in an
+unadopted program, the manual fork and its caller-owned wait are unchanged.
 
 ## Adoption
 

@@ -69,28 +69,27 @@ def _attempt_two_launches_once(env, row_id, first) -> None:
                                              (oc_backend.EXIT_DONE, "API Error: 529 overloaded; the turn stopped")])
 def test_a_failed_adopted_manual_fork_on_claude_leaves_the_return_to_the_engine(conducting, file_env, monkeypatch,
                                                                                  capsys, code, last_words):
-    """Through cmd_fork_self's real wait: attempt 1 ends with no account (4), or with last words that are no page (an
-    error printed as its "account" before this fix); either way the engine's retry is named and nothing tells the base
-    to fork again or take the return, and the engine's attempt 2 launches once."""
+    """The adopted command returns after launch; an explicit later wait retains the engine-owned failure wording."""
     env = file_env
     monkeypatch.delenv("AGY_CONTEXT_EXECUTION_ID", raising=False)
     rid, lane2 = _deliver_lane2(env, "ses_w1c", base_session=CON, monkeypatch=monkeypatch)
     conducting["host"].record["last_input_uuid"] = lane2["input_id"]
     monkeypatch.setattr(oc_seat, "_turn_pause", lambda _s: run_child(env, fork_rows(env, PROGRAM)[-1]["id"]))
     monkeypatch.setattr(oc_claude, "wait", waits(code, last_words)[0])
-    got = oc_seat.cmd_fork_self(_args())
-    out = capsys.readouterr().out
+    assert oc_seat.cmd_fork_self(_args()) == 0
     row, = fork_rows(env, PROGRAM)
     first = row["evidence"]["manual_launch"]["native_id"]
+    got = oc_seat.conductor_fork_wait(first, max_s=3000)
+    out = capsys.readouterr().out
     assert int(got) == oc_backend.EXIT_ATTENTION and first == conducting["started"][-1]["execution_id"]
     _engine_owns_it(out, row["id"])
     assert not last_words or last_words not in out                       # no error passed off as an account
     _attempt_two_launches_once(env, row["id"], first)
 
 
-def test_an_adopted_manual_fork_that_names_its_page_still_prints_its_account(conducting, file_env, monkeypatch,
-                                                                             capsys):
-    """The success path is unchanged: a fork whose last message names its page prints it as its account, exit 0."""
+def test_an_explicit_wait_on_an_adopted_manual_fork_can_still_print_its_page(conducting, file_env, monkeypatch,
+                                                                          capsys):
+    """Only an explicit later wait prints the page; the adopted launch command owns no completion doorbell."""
     env = file_env
     monkeypatch.delenv("AGY_CONTEXT_EXECUTION_ID", raising=False)
     _, lane2 = _deliver_lane2(env, "ses_w1p", base_session=CON, monkeypatch=monkeypatch)
@@ -99,13 +98,15 @@ def test_an_adopted_manual_fork_that_names_its_page_still_prints_its_account(con
     monkeypatch.setattr(oc_claude, "wait", waits(oc_backend.EXIT_DONE, "Done.\n\nCONDUCTOR PAGE · [ap:PAGE01]")[0])
     monkeypatch.setattr(oc_seat, "_fork_end_lines", lambda fork: [])
     assert oc_seat.cmd_fork_self(_args()) == 0
+    row, = fork_rows(env, PROGRAM)
+    assert oc_seat.conductor_fork_wait(row["evidence"]["manual_launch"]["native_id"], max_s=3000) == 0
     out = capsys.readouterr().out
     assert "── account ──\nDone.\n\nCONDUCTOR PAGE · [ap:PAGE01]" in out and "retries once" not in out
 
 
 def test_a_failed_adopted_manual_fork_on_opencode_leaves_the_return_to_the_engine(oc_conducting, file_env,
                                                                                    monkeypatch, capsys):
-    """The same postcondition on an OpenCode Conductor (the released door's manual transfer), through cmd_fork_self."""
+    """The OpenCode command returns after transfer; an explicit later wait keeps the same recovery wording."""
     env = file_env
     rid, lane2 = _deliver_lane2(env, "ses_w1o", base_session=OC_ME, monkeypatch=monkeypatch)
     history = [{"id": OC_NEXT, "type": "assistant"}, {"id": ENTRY, "type": "assistant"},
@@ -122,7 +123,8 @@ def test_a_failed_adopted_manual_fork_on_opencode_leaves_the_return_to_the_engin
         print(f"⚙️  {OC_NEW} idle · no assistant text")
         return oc_backend.EXIT_DONE
     monkeypatch.setattr(oc_seat, "wait_any", wait_any)
-    got = oc_seat.cmd_fork_self(_args())
+    assert oc_seat.cmd_fork_self(_args()) == 0
+    got = oc_seat.conductor_fork_wait(OC_NEW, max_s=3000)
     out = capsys.readouterr().out
     row, = fork_rows(env, PROGRAM)
     assert row["evidence"]["manual_launch"]["native_id"] == OC_NEW and int(got) == oc_backend.EXIT_ATTENTION
