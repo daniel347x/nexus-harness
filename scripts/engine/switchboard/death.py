@@ -10,7 +10,8 @@ What a caller learns:
 - ``stalled(target, now, world=None) → {stalled, why} | None``: a target whose backend reads busy and whose newest
   activity is older than ``HANG_MINUTES``, read by the relay's own two stall readers (``oc_relay.claude_stall``,
   ``opencode_stall``: an open tool or a background wait is never a hang); None when it cannot be read (UNKNOWN decides
-  nothing). It only tells; it never acts.
+  nothing). Neon reads the stored card's in-progress turn and native boundary, with no host call, at the same
+  threshold floored at two minutes. It only tells; it never acts.
 
 What it hides: where each restart is recorded (the host's ``health`` start time, its guarded restarts' ``closed_idle``
 lists, OpenCode's ``service.json`` process), and the cheap first read (the record's own last activity) before the full
@@ -135,14 +136,25 @@ def _cheap_activity(target: str) -> tuple[bool, float | None]:
 #   id=engine-sb@stalled,
 #   slice_labels=opc-engine,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Read busy-target activity before the conditional Relay stall probe for Claude and OpenCode, excluding open tools and background waits from hang diagnosis. The keeper checks eligible busy targets at most once per five minutes. Antigravity has no native stall reader and returns no verdict without a host call; thresholds diagnose inactivity, not process death.,
+#   comment=For Neon, read only the stored card's in-progress turn and native boundary_at wall time; diagnose inactivity past the existing threshold, floored at two minutes because byte-only boundaries stamp once a minute. Claude/OpenCode retain the conditional Relay probe excluding tools and waits. No Neon host call; this diagnoses a stall, never death.,
 # ]
 def stalled(target: str, now: float, world: dict | None = None) -> dict | None:
     if world and "stall" in world:
         return world["stall"](target, now)
-    if backend_of(target) == "antigravity":   # no native stall reader: unread, and never asked of OpenCode
-        return None
     try:
+        if backend_of(target) == "antigravity":
+            from .checks import stored_card
+            card = (world or {}).get("card", stored_card)(target) or {}
+            turn = card.get("turn") or {}
+            if turn.get("state") != "in_progress":
+                return {"stalled": False, "why": "no turn in progress"} if turn.get("state") == "idle" else None
+            last = (turn.get("boundary_at") or {}).get("at")
+            if last is None:
+                return None
+            minutes = max(0.0, now - float(last)) / 60
+            stale = minutes >= max(2.0, HANG_MINUTES)
+            return {"stalled": stale, "minutes": round(minutes),
+                    "why": f"no native boundary for {minutes:.0f} min while a turn is in progress" if stale else "active"}
         busy, last = _cheap_activity(target)
         if not busy or last is None or now - float(last) < HANG_MINUTES * 60:
             return {"stalled": False, "why": "not busy" if not busy else "active"}
