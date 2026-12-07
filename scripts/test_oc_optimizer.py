@@ -1173,9 +1173,9 @@ def test_tower_start_skips_digest_preserves_clock_state_and_writes_tower_prompt(
 def test_tower_start_dry_run_agent_override_wall_and_running_clock_pass(start_env, state, monkeypatch, capsys):
     import oc_seat_posture as P
     # Dry run writes nothing and does not build a digest
-    assert O.main(["start", "ROOTAA", "--mode", "tower", "--agent", "neon-xhigh", "--dry-run"]) == 0
+    assert O.main(["start", "ROOTAA", "--mode", "tower", "--agent", "sol61-xhigh", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "quick-neon-xhigh" in out and "THE TOWER" in out and "dry run: nothing written" in out
+    assert "quick-sol61-xhigh" in out and "THE TOWER" in out and "dry run: nothing written" in out
     assert "--row ANALYST.wallclock --no-wait" in out
     assert "digest_since" not in start_env and "content" not in start_env and not (state / "programs").exists()
     # A running clock pass never blocks starting Tower mode

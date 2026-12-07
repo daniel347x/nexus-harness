@@ -2531,7 +2531,8 @@ def quick_parent(handle: str) -> tuple[str, str | None]:
         _HELPER_ROWS[pid] = helper_row(md)
     from background_seat_policy import background_role
     parent_stamp = oc_stamp.read_launch_stamp(parent_fields) or {}
-    background = background_role(standing_role=parent_fields.get("standing_role"),
+    background = background_role(standing_role=parent_fields.get("standing_role") or (
+                                     "standing" if parent_fields.get("lifetime_class") == "standing" else None),
                                  row=parent_stamp.get("row"), launcher=parent_stamp.get("launcher"),
                                  role=parent_fields.get("memory_role") or parent_fields.get("kind") or parent_role)
     if background:
@@ -2664,8 +2665,8 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     allocated receives session, socket and agent after matched registration and
     successful setup, immediately before delivery. Consumers persist that id as
     their live seat, so a discarded preload attempt must not publish it.
-    standing_role enables Q4 standing launch mode: omits result_boundary and Result
-    instructions, and writes labels.standing_role and labels.result_required='false'.
+    Historical standing labels remain readable, but new background standing roles
+    are refused before effects. Ordinary Conductor launch labels are unchanged.
     """
     from background_seat_policy import check_launch
     try:
@@ -5772,7 +5773,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket or socketless Manager forks with existing rows model/login admission result APs maps and posture; read the worker's program overlay once and pass its row, lazy single socket role read, and cached ladder policy to worker_seat and posture_lines so closed workers step down their role's ladder (or helpers for DeepSeek pools, prose_writers for RESEARCH.explain) with zero duplicate socket or ladder reads. Forward explicit GPT-6.2 replay overrides and Q4 --standing-role (refused with --fork-self). Valid inline self-forks read no stdin; file titles refuse before any start. Shared doorbells retain exact re-arms and started/no-bell outcomes; only the CLI normalizes proven Manager notifications.,
+#   comment=Start fresh socket seats or socketless Manager forks with existing row model login result map and posture owners; forward standing-role declarations to shared launch admission which refuses Neon background work. Read closure socket role and ladders once and preserve helper selection report-writer posture GPT replay flags inline self-fork proofs and exact doorbell outcomes.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -8119,9 +8120,8 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
     q.add_argument("--row", help=ROW_HELP + "; REQUIRED on the Manager's forms: --fork-self (a forklift: "
                     "FORKLIFT.seed_launch), and a start with no --program, --parent-seat or --helper")
-    q.add_argument("--standing-role", help="Q4 standing-seat role name (Antigravity: omits Result boundary and "
-                   "instructions, writes labels.standing_role and labels.result_required='false'; refused with "
-                   "--fork-self)")
+    q.add_argument("--standing-role", help="declare a standing role; Neon standing or background seats are forbidden "
+                   "independently of posture and ladders; refused with --fork-self")
     prose_flag(q, "--line", help=LINE_HELP + "; refused with --fork-self (a Manager's fork has no socket)")
     q.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     q.add_argument("--then-start", action="store_true", help=THEN_START_HELP)

@@ -7,12 +7,9 @@ Manager conversations.
 from __future__ import annotations
 
 
-BACKGROUND_LADDERS = frozenset({
-    "wallclock_optimizers", "boom_gatherers", "boom_answerers", "inbox_agent", "allocator_agent",
-})
 BACKGROUND_ROLES = frozenset({
-    "inbox", "allocator", "watch", "desk", "claim-writer", "desk-proxy",
-    "engine-daily", "fleet-optimizer", "wall-clock optimizer", "fleet optimizer",
+    "inbox", "allocator", "watch", "desk", "proxy", "claim-writer", "desk-proxy",
+    "engine-daily", "fleet-optimizer", "wall-clock optimizer", "wallclock optimizer", "fleet optimizer", "tower",
     "boom gatherer", "boom answerer", "boom finder", "delete-reviewer",
     "background helper",
 })
@@ -23,7 +20,9 @@ def is_neon(*, agent: str | None = None, model=None) -> bool:
     if isinstance(model, dict):
         model = f"{model.get('providerID', '')}/{model.get('id', '')}"
     ref = str(model or "").strip().lower().split("#", 1)[0]
-    if ref.startswith("antigravity/") or ref in {"gemini-4-neon", "neon", "neon-xhigh", "quick-neon-xhigh"}:
+    if ref.startswith("antigravity/") or ref.rsplit("/", 1)[-1] in {
+        "gemini-4-neon", "neon", "neon-xhigh", "quick-neon-xhigh",
+    }:
         return True
     if agent:
         from oc_backend import SeatError, agent_front_matter, native_quick_worker
@@ -79,5 +78,6 @@ def check_record(record: dict) -> None:
     labels = record.get("labels") or {}
     stamp = read_launch_stamp(labels) or {}
     check_launch(agent=record.get("agent"), model="antigravity/gemini-4-neon",
-                 standing_role=labels.get("standing_role"), row=stamp.get("row"),
+                 standing_role=labels.get("standing_role") or (
+                     "standing" if labels.get("lifetime_class") == "standing" else None), row=stamp.get("row"),
                  launcher=stamp.get("launcher"), role=labels.get("memory_role") or labels.get("kind"))

@@ -2624,9 +2624,8 @@ def test_tool_mode_s_ceiling_never_drops_a_decision_and_the_sealed_writer_s_drop
     assert [row["locator"] for row in dropped] == ["[ap:B]"]
 
 
-def test_claude_answerer_quota_refusal_steps_down_to_neon_backup_rung(tools_env, monkeypatch):
-    """When posture has not yet walled Claude so Opus is rung 0 and Neon is rung 1, a Max quota refusal records
-    the refused Claude rung and steps down to Neon instead of failing with quotaRefused."""
+def test_claude_answerer_quota_refusal_skips_cached_neon_and_steps_down_to_sol(tools_env, monkeypatch):
+    """A stale ladder cannot restore Neon when the admitted Claude rung refuses quota."""
     import oc_seat_posture as posture
     monkeypatch.setattr(posture, "disabled", lambda: False)
     monkeypatch.setattr(posture, "read_bands", lambda: ({"claude": "hot", "neon": "hot", "grok": "wall"}, "now", None))
@@ -2640,9 +2639,9 @@ def test_claude_answerer_quota_refusal_steps_down_to_neon_backup_rung(tools_env,
     result = build.owner(cache, run, quota=lambda: ("the Max quota is exhausted; no summary sent", "🔋 Max quota: 100%"))
     assert result["state"] == "ready", result.get("error")
     assert not result.get("quotaRefused")
-    assert "stepped down to quick-neon-xhigh" in (result.get("quota") or "")
+    assert "stepped down to quick-sol61-xhigh" in (result.get("quota") or "")
     answer_run = build.answer_runs[0]
-    assert answer_run["seatChoices"]["answerer"] == ["quick-opus55-xhigh", "quick-neon-xhigh"]
+    assert answer_run["seatChoices"]["answerer"] == ["quick-opus55-xhigh", "quick-sol61-xhigh"]
     refused_row = answer_run["seats"]["answerer"][0]
     assert refused_row["rung"] == 0 and refused_row["agent"] == "quick-opus55-xhigh"
     assert refused_row["failed"] is True

@@ -280,7 +280,7 @@ def close(host, eid: str, *, generation: int | None = None, only_if_idle: bool =
 #   id=oc-agy@fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Fork an ordinary native conversation after capability admission and the non-Neon background-role policy on child labels; forward the preallocated identity and existing ABI and verify the distinct child without retrying a possible fork.,
+#   comment=Fork an ordinary native conversation after capability admission and the non-Neon background-role policy on both source and child labels; forward the preallocated identity and existing ABI and verify the distinct child without retrying a possible fork.,
 # ]
 def fork(host, source_eid: str, *, host_uuid: str, model: str | None = None, effort: str | None = None,
          system_prompt: str | None = None, doctrine_source: str | None = None, agent: str | None = None,
@@ -293,6 +293,7 @@ def fork(host, source_eid: str, *, host_uuid: str, model: str | None = None, eff
                         "Nothing started; activate the updated host first.", EXIT_NO_HOST)
     from background_seat_policy import check_record
     try:
+        check_record(state(host, source_eid) or {})
         check_record({"agent": agent, "labels": labels or {}})
     except ValueError as error:
         raise SeatError(f"❌ {error}") from None
