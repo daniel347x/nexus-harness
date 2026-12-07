@@ -3519,7 +3519,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                 totals[store] += size
         eligible = [r for r in offered if r.get('eligible')]
         reasons = Counter(r['rule'] for r in offered if not r.get('eligible'))
-        forget = 'forget' in (health.get('implemented') or [])
+        implemented = health.get('implemented') or []
+        forget = 'forget' in implemented
+        hold_advertised = 'hold' in implemented
         originals = sum(not r.get('delete_with') and (r['backend'] == 'opencode' or forget) for r in eligible)
         return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
                 'keep_rule_since': keep_since or None,
@@ -3537,7 +3539,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                                                     if 'session:' + rows[tree_root(r['key'])]['key'] in pinned}),
                                'unverified_sessions': sum(r.get('verification') != 'ok' for r in eligible)},
                     'excluded_by_rule': dict(reasons)},
-                'host': {'forget': forget, 'state_root': health.get('state_root')},
+                'host': {'forget': forget, 'hold': hold_advertised, 'state_root': health.get('state_root')},
                 'originals': {'dir': settings.originals_dir, 'files': originals},
                 'program_facts': facts, 'source_failures': failures, 'metrics': json.loads(compact(vars(sources.metrics))),
                 'duration_seconds': time.perf_counter() - start,
@@ -4159,7 +4161,7 @@ def _moved_since_verified(con, sources, rows, removed):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions: serialize maintenance, not captures. Lock each removal closure through fresh verification originals deletion and stamping; reread OpenCode time.updated just before its unconditional DELETE, keeping changed sources and enlarged closures. Pack a program's bookkeeping after all its conversations are observed trimmed. Preserve hand-restore protection children-first actions observed completion and snapshot exports; explicit forget waits and tombstone observations stay fast.,
+#   comment=The ONE trim executor for prune/sweep/sessions: serialize maintenance, not captures. Lock each removal closure through fresh verification originals deletion and stamping; reread OpenCode time.updated just before its unconditional DELETE, keeping changed sources and enlarged closures. Pass History's typed decider('history', 'trim:<plan id>') to Host.forget when the host advertises hold. Pack a program's bookkeeping after all its conversations are observed trimmed. Preserve hand-restore protection children-first actions observed completion and snapshot exports; explicit forget waits and tombstone observations stay fast.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
@@ -4318,7 +4320,11 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                             result['deleted'].extend(_mark_pruned(con, removed))
                     else:
                         try:
-                            answer = host.call('forget', execution_ids=[row['id']], wait=True)   # an explicit control
+                            forget_kwargs = {}
+                            if plan.get('host', {}).get('hold'):
+                                from session_card import decider as card_decider
+                                forget_kwargs['decider'] = card_decider('history', f'trim:{Path(path).stem}')
+                            answer = host.call('forget', execution_ids=[row['id']], wait=True, **forget_kwargs)   # an explicit control
                         except Exception as error:
                             from claude_headless.errors import UNKNOWN_METHOD, error_code
                             if error_code(error) != UNKNOWN_METHOD or getattr(error, 'lost', False):

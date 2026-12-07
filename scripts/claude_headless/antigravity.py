@@ -804,6 +804,9 @@ class Native:
         self.store.agy_put('execution', self.sid, self.record)
         self.host.changed.set()
         self.changed.set()
+        collector = getattr(self.host, 'collector', None)
+        if collector is not None:
+            collector.note(self.record['execution_id'])
 
     # @beacon[
     #   id=opc-session-lifecycle@Native.native_boundary,
@@ -1912,6 +1915,7 @@ class Runtime:
         self.host, self.store, self.builder = host, host.store, builder
         self.sessions, self.setup_tasks = {}, {}
         self.close_tasks, self.release_tasks, self.releasing = {}, {}, {}
+        self._hold_locks = {}
         # The card publisher (§5.7): started and stopped with the Runtime; the marks themselves persist in the store.
         self.cards_woken, self.card_tasks, self.card_retry = set(), {}, {}
         self.card_wake = self.card_pool = self.card_task = self.backfill_task = None
@@ -2424,8 +2428,8 @@ class Runtime:
                 'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
                                           'changes', 'select', 'inputs', 'events', 'turn_reply', 'close',
-                                          'fork', 'resume', 'load', 'fork_call', 'card', 'resolve',
-                                          'export_original'],
+                                          'hold', 'release', 'fork', 'resume', 'load', 'fork_call', 'card',
+                                          'resolve', 'export_original'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
@@ -3541,6 +3545,85 @@ class Runtime:
     #   kind=ast,
     #   comment=Dispatch stored reads without observation or clock changes; mutations await the ACP owner and card publication. Hooks and the generation-bound context are actual native boundaries: stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
     # ]
+    async def hold(self, **params):
+        """Admit a session hold (class tenure, base or stays) under command_lock; survives resume, refuses forgotten (§4.11)."""
+        from .card_writer import neon_card
+        from .collector import admit_hold_on_record
+        from .host import coded
+        if set(params) - {'execution_id', 'class', 'ref', 'expiry', 'decider'}:
+            raise ValueError('unexpected hold parameters')
+        if 'execution_id' not in params or 'class' not in params or 'ref' not in params:
+            raise ValueError('hold requires execution_id, class and ref')
+        sid = host_id(params['execution_id'])
+        session = self.sessions.get(sid)
+        lock = session.command_lock if session is not None else self._hold_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            session = self.sessions.get(sid)
+            record = session.record if session is not None else self.store.agy_get('execution', sid)
+            if record is None:
+                raise ValueError('no such Antigravity execution')
+            if record.get('forgotten'):
+                raise coded(RuntimeError('session is forgotten'), 'forgotten')
+            now = self.host.supervisor.clock()
+            changed, entry = admit_hold_on_record(
+                record, hold_class=params['class'], ref=params['ref'],
+                expiry=params.get('expiry'), decider_obj=params.get('decider'), now=now)
+            if session is not None:
+                session.save()
+                if changed:
+                    session.event('hold_admitted', {'hold': entry})
+            else:
+                record['settled_since'] = None
+                self.store.agy_put('execution', sid, record)
+                if changed:
+                    self.store.agy_event(sid, record.get('generation', 1), 'hold_admitted', {'hold': entry})
+                self.host.changed.set()
+            collector = getattr(self.host, 'collector', None)
+            if collector is not None:
+                collector.note(record['execution_id'])
+            source = self.store.agy_get('source', sid, record['generation']) or {}
+            return {'hold': entry, 'card': neon_card(record, source=source)}
+
+    async def release(self, **params):
+        """Release a standing hold matching ref under command_lock and restart the settled clock (§4.11)."""
+        from .card_writer import neon_card
+        from .collector import release_hold_on_record
+        from .host import coded
+        if set(params) - {'execution_id', 'ref', 'decider'}:
+            raise ValueError('unexpected release parameters')
+        if 'execution_id' not in params or 'ref' not in params or 'decider' not in params:
+            raise ValueError('release requires execution_id, ref and decider')
+        sid = host_id(params['execution_id'])
+        session = self.sessions.get(sid)
+        lock = session.command_lock if session is not None else self._hold_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            session = self.sessions.get(sid)
+            record = session.record if session is not None else self.store.agy_get('execution', sid)
+            if record is None:
+                raise ValueError('no such Antigravity execution')
+            if record.get('forgotten'):
+                raise coded(RuntimeError('session is forgotten'), 'forgotten')
+            now = self.host.supervisor.clock()
+            released_ok, entry = release_hold_on_record(
+                record, ref=params['ref'], decider_obj=params['decider'], now=now)
+            if session is not None:
+                if released_ok:
+                    session.save()
+                    session.event('hold_released', {'hold': entry})
+            else:
+                if released_ok:
+                    self.store.agy_put('execution', sid, record)
+                    self.store.agy_event(sid, record.get('generation', 1), 'hold_released', {'hold': entry})
+                    self.host.changed.set()
+            collector = getattr(self.host, 'collector', None)
+            if collector is not None:
+                collector.note(record['execution_id'])
+            source = self.store.agy_get('source', sid, record['generation']) or {}
+            card = neon_card(record, source=source)
+            if not released_ok:
+                return {'released': False, 'reason': 'no such hold', 'card': card}
+            return {'released': True, 'hold': entry, 'card': card}
+
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
         if operation in agy_reads.OPERATIONS and (operation != 'context' or 'binding' not in params):
@@ -3549,6 +3632,10 @@ class Runtime:
             return await self.launch(**params)
         if operation == 'close':
             return await self.close(**params)
+        if operation == 'hold':
+            return await self.hold(**params)
+        if operation == 'release':
+            return await self.release(**params)
         if operation == 'receipt':
             return self.store.agy_get('receipt', host_id(params['execution_id']), params['message_uuid'])
         if operation == 'fork_call':

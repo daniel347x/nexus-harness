@@ -700,6 +700,7 @@ class NativeSession:
         # or control written to it, from start() on. Never stored or restored; the record's last_activity_at dates the
         # session's own activity (supervision.activity_event).
         self.seen_at = None
+        self.boundary_mono = None  # P2 §4.1: monotonic stamp on native frames, admitted input and hold writes only
         self.work_revision = 0
         self.frame_number = 0
         self.collection_in_progress = False
@@ -736,6 +737,9 @@ class NativeSession:
         self.record['settled_since'] = self.settled_since
         self.record.pop('settled_age_seconds', None)
         self.store.put('sessions', self.sid, self.record)
+        collector = getattr(self.host, 'collector', None)
+        if collector is not None:
+            collector.note(self.record['execution_id'])
 
     def completed_call(self, call):
         """One completed primary model call: the context reading's basis; a fork's FIRST one is also kept
@@ -754,6 +758,9 @@ class NativeSession:
                 store.put('sessions', self.sid, self.record)
         if getattr(self.host, 'catalog', None) is not None:
             self.host.catalog.touch(self.sid)  # the card's settled_at when no record write ran (contract rev 1 §2)
+        collector = getattr(self.host, 'collector', None)
+        if collector is not None:
+            collector.note(self.record['execution_id'])
 
     # @beacon[
     #   id=opc@NativeSession.close_input,
@@ -1382,6 +1389,11 @@ class NativeSession:
         if kind == 'native_frame':
             detail['source_index'] = stream_header(text, event)
         cursor = self.event(kind, detail, _frame=data, _task_frame=event, **raw_ref)
+        if activity_event(kind, detail):
+            self.boundary_mono = self.host.monotonic()
+            from .collector import end_items_on_record
+            end_items_on_record(self.record, lambda row: row.get('reason', '').startswith('stalled:'),
+                                at=self.host.supervisor.clock())
         self.update(last_native_cursor=cursor, **self.dated(kind, detail, raw_ref))
         self.frame_number += 1
         if kind == 'unknown_frame' or unterminated:
@@ -2491,6 +2503,10 @@ class NativeSession:
                 # An input is the session's own activity (fix θ: its stdin_intent, journaled next, dates it in the
                 # journal) and supervision's clock sees it too.
                 self.seen_at = self.host.supervisor.clock()
+                self.boundary_mono = self.host.monotonic()
+                from .collector import end_items_on_record
+                end_items_on_record(self.record, lambda row: row.get('reason', '').startswith('stalled:'),
+                                    at=self.seen_at)
                 self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.seen_at,
                             **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': rate_info}),
                             last_input_uuid=mid, last_input_at=time.time(),
@@ -2608,7 +2624,7 @@ class Host:
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
-                 collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
+                 collection_threshold=10800, collection_cadence=180, grace_override=None, host_lock_fd=None,
                  operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None,
                  login_observer=None, agy_launch_builder=None):
         import math
@@ -2620,7 +2636,9 @@ class Host:
         self.source = _identity_from_file(__file__)
         self.monotonic = monotonic
         self.collection_threshold, self.collection_cadence = collection_threshold, collection_cadence
+        self.grace_override = grace_override
         self.reconnect_locks = {}
+        self._hold_locks = {}
         self.collection_tasks = {}  # sid -> its running collection check (at most one per session)
         self.next_collection = monotonic() + collection_cadence
         self.next_orphan_check = monotonic() + 60
@@ -2701,6 +2719,8 @@ class Host:
         self.antigravity = AntigravityRuntime(self, builder=agy_launch_builder)
         self.health_parts.append(self.antigravity.health)
         self.serve_parts.append(self.antigravity)
+        from .collector import Collector
+        self.collector = Collector(self, grace_override=grace_override)
         self.syncer = syncer.attach(self)  # line R2 (R2.2, R2.6): first, so a raised store_epoch precedes every other
         self.catalog = catalog.attach(self)
         self.metrics = metrics.attach(self)
@@ -2905,7 +2925,7 @@ class Host:
     #   id=opc@Host.forget,
     #   slice_labels=opc-basic,opc-rows,opc-claude-host-sessions,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Admit exact proved-gone Claude conversations by committing an archived tombstone stamped with final local working_store revision/conversation_forgotten loss metadata (advancing global forgotten_through) and forget_pending before the single background deleter. History owns archive eligibility; this is admission rather than completion. The separate empty_sid selector queues only six derived row tables.,
+    #   comment=Admit exact proved-gone Claude conversations by committing an archived tombstone stamped with the typed decider (absent: unknown), final local working_store revision/conversation_forgotten loss metadata (advancing global forgotten_through) and forget_pending before the single background deleter. History owns archive eligibility; this is admission rather than completion. The separate empty_sid selector queues only six derived row tables.,
     # ]
     async def forget(self, params):
         """Answer with admissions, not deletion completion; no cap on requested IDs.
@@ -2913,16 +2933,19 @@ class Host:
         The empty-sid job is represented by '' in accepted/current, never a session
         ID, tombstone or file path. Its meta marker is committed before admission.
         """
+        from .collector import validate_decider
         if set(params) == {'empty_sid'} and params['empty_sid'] is True:
             with self.store.batch():
                 self.store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('forget_empty_sid',
                     json.dumps({'status': 'started', 'at': int(self.supervisor.clock() * 1000)})))
             return {'job': self.queue_forget(''), 'accepted': [''], 'skipped': []}
-        if set(params) != {'execution_ids'} or not isinstance(params['execution_ids'], list):
-            raise ValueError('forget requires exactly one of execution_ids (a list of exact IDs) or empty_sid: true')
+        if ('execution_ids' not in params or set(params) - {'execution_ids', 'decider'}
+                or not isinstance(params['execution_ids'], list)):
+            raise ValueError('forget requires execution_ids (a list of exact IDs, optional decider) or empty_sid: true')
         ids = params['execution_ids']
         if not all(isinstance(eid, str) for eid in ids):
             raise ValueError('execution_ids must be a list of exact IDs')
+        decided = validate_decider(params.get('decider'), default_kind='unknown')
         sids = [native_id(eid) for eid in ids]  # validate the whole request before writing anything
         accepted, skipped = [], []
         job = self.forget_job
@@ -2938,7 +2961,8 @@ class Host:
                     await asyncio.sleep(0)
                     continue
                 record.update(state='exited', owner='gone', archived={
-                    'at': int(self.supervisor.clock() * 1000), 'key': 'claude:' + eid, 'by': 'forget'},
+                    'at': int(self.supervisor.clock() * 1000), 'key': 'claude:' + eid, 'by': 'forget',
+                    'decider': decided},
                     forget_pending=True)
                 with self.store.batch():
                     self.store.record_forget_tombstone(sid, record)
@@ -4737,6 +4761,8 @@ class Host:
                     'pending_recovery': pending_recovery,
                     'pending_escalations': (old or {}).get('pending_escalations', []),
                     'recovery_attempt_failed': (old or {}).get('recovery_attempt_failed', False),
+                    'holds': copy.deepcopy((old or {}).get('holds') or []),
+                    'items': copy.deepcopy((old or {}).get('items') or []),
                     'prompt_sha256': hashlib.sha256(system_prompt.encode()).hexdigest(),
                     'native_transcript_path_expected': str(Path.home() / '.claude/projects' /
                          re.sub(r'[^a-zA-Z0-9]', '-', cwd) / (sid + '.jsonl')),
@@ -5265,6 +5291,88 @@ class Host:
         for phase in ('silence', 'collection'):
             self.supervisor.session_passed(session.sid, phase)
 
+    async def hold(self, params):
+        """Admit a session hold (class tenure, base or stays) under command_lock; survives resume, refuses forgotten (§4.11)."""
+        from .card_writer import claude_card
+        from .collector import admit_hold_on_record
+        if set(params) - {'execution_id', 'class', 'ref', 'expiry', 'decider'}:
+            raise ValueError('unexpected hold parameters')
+        if 'execution_id' not in params or 'class' not in params or 'ref' not in params:
+            raise ValueError('hold requires execution_id, class and ref')
+        sid = native_id(params['execution_id'])
+        session = self.sessions.get(sid)
+        lock = session.command_lock if session is not None else self._hold_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            session = self.sessions.get(sid)
+            record = session.record if session is not None else self.store.get('sessions', sid)
+            if record is None:
+                raise coded(ValueError('unknown exact execution ID'), EXECUTION_NOT_FOUND)
+            if record.get('archived'):
+                raise coded(RuntimeError('session is forgotten'), 'forgotten')
+            now = self.supervisor.clock()
+            changed, entry = admit_hold_on_record(
+                record, hold_class=params['class'], ref=params['ref'],
+                expiry=params.get('expiry'), decider_obj=params.get('decider'), now=now)
+            if session is not None:
+                session.boundary_mono = self.monotonic()
+                session.settled_since = None
+                session.update()
+                if changed:
+                    session.event('hold_admitted', {'hold': entry})
+                live = (True, None, session.collection_in_progress, None)
+            else:
+                record['settled_since'] = None
+                self.store.put('sessions', sid, record)
+                if changed:
+                    self.store.event(sid, record.get('generation', 1), 'hold_admitted', {'hold': entry})
+                if getattr(self, 'catalog', None) is not None:
+                    self.catalog.touch(sid)
+                self.changed.set()
+                live = (False, None, False, None)
+            self.collector.note(record['execution_id'])
+            return {'hold': entry, 'card': claude_card(record, live=live)}
+
+    async def release(self, params):
+        """Release a standing hold matching ref under command_lock and restart the settled clock (§4.11)."""
+        from .card_writer import claude_card
+        from .collector import release_hold_on_record
+        if set(params) - {'execution_id', 'ref', 'decider'}:
+            raise ValueError('unexpected release parameters')
+        if 'execution_id' not in params or 'ref' not in params or 'decider' not in params:
+            raise ValueError('release requires execution_id, ref and decider')
+        sid = native_id(params['execution_id'])
+        session = self.sessions.get(sid)
+        lock = session.command_lock if session is not None else self._hold_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            session = self.sessions.get(sid)
+            record = session.record if session is not None else self.store.get('sessions', sid)
+            if record is None:
+                raise coded(ValueError('unknown exact execution ID'), EXECUTION_NOT_FOUND)
+            if record.get('archived'):
+                raise coded(RuntimeError('session is forgotten'), 'forgotten')
+            now = self.supervisor.clock()
+            released_ok, entry = release_hold_on_record(
+                record, ref=params['ref'], decider_obj=params['decider'], now=now)
+            if session is not None:
+                if released_ok:
+                    session.boundary_mono = self.monotonic()
+                    session.update()
+                    session.event('hold_released', {'hold': entry})
+                live = (True, None, session.collection_in_progress, None)
+            else:
+                if released_ok:
+                    self.store.put('sessions', sid, record)
+                    self.store.event(sid, record.get('generation', 1), 'hold_released', {'hold': entry})
+                    if getattr(self, 'catalog', None) is not None:
+                        self.catalog.touch(sid)
+                    self.changed.set()
+                live = (False, None, False, None)
+            self.collector.note(record['execution_id'])
+            card = claude_card(record, live=live)
+            if not released_ok:
+                return {'released': False, 'reason': 'no such hold', 'card': card}
+            return {'released': True, 'hold': entry, 'card': card}
+
     def stored_session(self, sid):
         """A read-only stand-in for an ended session (record, store, pending) for readers written against a live
         one, or None for an unknown id."""
@@ -5649,7 +5757,7 @@ class Host:
                     'state_root': str(self.root), 'socket_path': str(self.socket_path), 'source': self.source,
                      'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                          'replay', 'subscribe',
-                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
+                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'hold', 'release', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
                          'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
@@ -5728,7 +5836,15 @@ class Host:
                     # Seat scripts (scripts/oc_claude.py) require this interface: launch labels,
                     # first_launched_at and last_input_uuid on records.
                     'seat_interface': 1,
+                    'lifecycle': self.collector.health(),
                     'pending_unit': {'seats': 'scripts/oc_claude.py core adapter (U1a); oc_seat wiring U1b+'}}
+            if 'lifecycle_memory' in params:
+                if type(params['lifecycle_memory']) is not bool:
+                    raise ValueError('lifecycle_memory must be a boolean')
+                if params['lifecycle_memory']:
+                    from .collector import measure_lifecycle_memory
+                    answer['lifecycle_memory'] = await asyncio.to_thread(
+                        measure_lifecycle_memory, self.collector.memory_snapshot_inputs())
             for part in self.health_parts:
                 answer.update(part())  # attached modules' health (contract rev 1 §6, §10)
             return answer
@@ -5952,6 +6068,10 @@ class Host:
             async with session.command_lock:
                 session.close_input()
             return {'status': 'input_close_queued', 'settlement': 'not_claimed'}
+        if method == 'hold':
+            return await self.hold(params)
+        if method == 'release':
+            return await self.release(params)
         if method == 'settle_for_restart':
             # The guarded restart's settle: native readback first; a stop only on the explicit
             # allow_stop AND the process-tree proof (collection.settle_for_restart). Never a blind kill.
