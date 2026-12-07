@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for `oc_map_refresh.py`: the cheap summary poll (WaveSpec rev 3 §5.4) and the persistent probe.
+"""Offline tests for `oc_map_refresh.py`: C11.1 ranges, the cheap summary poll and the persistent probe.
 
 What is pinned, all through a fake MCP client that records every call (no network, no daemon, no real waiting):
 
@@ -10,7 +10,9 @@ What is pinned, all through a fake MCP client that records every call (no networ
     still running at `--timeout` returns 5;
   * the dead `result_summary.warnings` read is gone: only top-level `warnings` reach the output;
   * `progress.*` and `result_summary.files_refreshed` are still printed;
-  * exactly one launch (`beacon.map.refresh`) per run, and the adopt step's job LIST call carries no `view`;
+  * exactly one launch per explicit targeted run, and the adopt step's job LIST call carries no `view`;
+  * repository-root calls plan mark to main from joined snapshot paths, use up to three FILE jobs or one FOLDER,
+    wait on cooldown and re-read the mark, publish success atomically, and do no daemon work for empty ranges;
   * an older daemon's `forbidden_parameter` refusal whose message names `view` logs ONE fallback line and every
     poll after it omits `view`; any other error — a different code, or `forbidden_parameter` for a different
     parameter — never triggers the fallback;
@@ -34,6 +36,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -643,3 +646,442 @@ def test_unknown_launch_keeps_probe_and_never_adopts_or_refires(client, monkeypa
     assert len(_launches(wf.calls)) == 1 and not _job_list_calls(wf.calls)
     assert 'def oc_map_refresh_probe_' in (repo / client.PROBE_NAME).read_text()
     assert 'do NOT re-fire' in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------- P4 rev 2.6, C11.1: mark to main, entirely offline
+
+LEFT = "11111111-aaaa-bbbb-cccc-dddddddddddd"
+RIGHT = "22222222-aaaa-bbbb-cccc-dddddddddddd"
+GUIDE = "33333333-aaaa-bbbb-cccc-dddddddddddd"
+FOURTH = "44444444-aaaa-bbbb-cccc-dddddddddddd"
+
+
+@pytest.fixture(autouse=True)
+def _private_map_cache(tmp_path, monkeypatch):
+    import oc_archive
+    monkeypatch.setattr(oc_archive, "runtime_path", lambda: tmp_path / "absent-daemon")
+
+
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                          text=True, timeout=15).stdout.strip()
+
+
+@pytest.fixture()
+def range_repo(tmp_path, monkeypatch):
+    """A real scratch main and the daemon's manifest-named snapshot, never the live cache."""
+    import oc_archive
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Map refresh fixture")
+    _git(repo, "config", "user.email", "map-refresh@example.invalid")
+    _git(repo, "config", "core.autocrlf", "false")
+    contents = {
+        ".nexusignore": "tests\ntest_*\n*.png\nscratch\n",
+        "scripts/left/twin.py": "def left():\n    return 1\n",
+        "scripts/right/twin.py": "def right():\n    return 1\n",
+        "docs/guide.md": "# Guide\n",
+        "scripts/fourth.py": "def fourth():\n    return 1\n",
+        "tests/test_ignored.py": "# Not mapped\n",
+    }
+    for name, text in contents.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Initial map fixture")
+    base = _git(repo, "rev-parse", "main")
+    nodes = [
+        {"id": NODE, "parent_id": None, "name": "[ap:MAPTEST] Source map", "note": f"Root: {repo}"},
+        {"id": "scripts", "parent_id": NODE, "name": "scripts", "note": "Path: scripts"},
+        {"id": "left", "parent_id": "scripts", "name": "left", "note": "Path: left"},
+        {"id": "right", "parent_id": "scripts", "name": "right", "note": "Path: right"},
+        {"id": LEFT, "parent_id": "left", "name": "twin.py", "note": "Path: twin.py"},
+        {"id": RIGHT, "parent_id": "right", "name": "twin.py", "note": "Path: twin.py"},
+        {"id": "docs", "parent_id": NODE, "name": "docs", "note": "Path: docs"},
+        {"id": GUIDE, "parent_id": "docs", "name": "guide.md", "note": "Path: guide.md"},
+        {"id": FOURTH, "parent_id": "scripts", "name": "fourth.py", "note": "Path: fourth.py"},
+        # Neither another map's basename nor a folder is the requested FILE node.
+        {"id": "other-map", "parent_id": None, "name": "Other map", "note": "Root: /elsewhere"},
+        {"id": "other-twin", "parent_id": "other-map", "name": "twin.py", "note": "Path: twin.py"},
+    ]
+    runtime = tmp_path / "daemon"
+    account = runtime / "cartographer_jobs" / ".coherence" / ("a" * 32)
+    account.mkdir(parents=True)
+    snapshot = account / "snapshot.json"
+    snapshot.write_text(json.dumps({"epoch_number": 7, "nodes_export": {"nodes": nodes}}), encoding="utf-8")
+    (account / "manifest.json").write_text(json.dumps({
+        "epoch_number": 7, "base_snapshot_path": str(snapshot),
+    }), encoding="utf-8")
+    monkeypatch.setattr(oc_archive, "runtime_path", lambda: runtime)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    mark = tmp_path / "state" / "opencode-companion" / "map-refresh" / (NODE + ".json")
+    return argparse.Namespace(repo=repo, base=base, nodes=nodes, snapshot=snapshot, mark=mark)
+
+
+def _commit_changes(fixture, *paths):
+    for name in paths:
+        path = fixture.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text((path.read_text(encoding="utf-8") if path.exists() else "") + "# Changed\n", encoding="utf-8")
+    _git(fixture.repo, "add", ".")
+    _git(fixture.repo, "commit", "-m", "Change mapped files")
+    return _git(fixture.repo, "rev-parse", "main")
+
+
+def _seed_mark(fixture, *, through=None):
+    fixture.mark.parent.mkdir(parents=True, exist_ok=True)
+    fixture.mark.write_text(json.dumps({
+        "at": "2026-12-07T00:00:00Z", "ok": True,
+        "refreshed_through": through or fixture.base, "mode": "folder", "error": None,
+    }), encoding="utf-8")
+
+
+class _RangeWorkflowy(_FakeWorkflowy):
+    def __init__(self, fixture, *, launches=None, polls=None, on_launch=None, on_poll=None):
+        super().__init__(polls=polls or [_completed(1)], adopt=_NO_ACTIVE_JOBS,
+                         note_text=f"Root: {fixture.repo}")
+        self.launch_replies = list(launches or [_GOOD_LAUNCH])
+        self.on_launch, self.on_poll = on_launch, on_poll
+        self._launch_i = 0
+
+    async def call(self, family, verb, params=None, **kwargs):
+        if (family, verb) == ("beacon", "map.refresh"):
+            self.calls.append((family, verb, dict(params)))
+            if self.on_launch:
+                self.on_launch(self._launch_i, params)
+            reply = self.launch_replies[min(self._launch_i, len(self.launch_replies) - 1)]
+            self._launch_i += 1
+            return json.dumps(reply)
+        if (family, verb) == ("system", "job.status") and "job_id" in (params or {}) and self.on_poll:
+            self.on_poll(self._poll_i)
+        return await super().call(family, verb, params, **kwargs)
+
+
+def _run_range(client, fixture, monkeypatch, capsys, *, wf=None, on_sleep=None, dry_run=False, timeout=600, node=NODE):
+    wf = wf or _RangeWorkflowy(fixture)
+    clock, sleeps = _FakeClock(), []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        if on_sleep:
+            on_sleep(delay)
+        clock.advance(delay)
+
+    monkeypatch.setattr(client, "Workflowy", lambda: wf)
+    monkeypatch.setattr(client, "time", _FakeTime(clock))
+    monkeypatch.setattr(client, "asyncio", _FakeAsyncio(sleep))
+    args = argparse.Namespace(node=node, mode="folder", repo_path=None, no_probe=False,
+                              expect_symbol=None, timeout=timeout, poll=1, dry_run=dry_run)
+    code = asyncio.run(client.main(args))
+    output = capsys.readouterr()
+    return code, output.out, output.err, wf.calls, sleeps
+
+
+def _planned(client, fixture):
+    return client.plan_range(fixture.repo, NODE, fixture.base, nodes=fixture.nodes)
+
+
+@pytest.mark.parametrize("paths,expected", [
+    (["scripts/left/twin.py"], [LEFT]),
+    (["scripts/left/twin.py", "scripts/right/twin.py"], [LEFT, RIGHT]),
+    (["scripts/left/twin.py", "scripts/right/twin.py", "docs/guide.md"], [GUIDE, LEFT, RIGHT]),
+])
+def test_c11_range_joins_path_segments_and_uses_file_nodes_through_three_files(client, range_repo, paths, expected):
+    target = _commit_changes(range_repo, *paths)
+    plan = _planned(client, range_repo)
+    assert plan["through"] == target and plan["mode"] == "file"
+    assert [item["node_handle"] for item in plan["targets"]] == expected
+    assert all(item["mode"] == "file" for item in plan["targets"])
+
+
+@pytest.mark.parametrize("change", ["four_files", "added", "removed", "renamed", "missing_node", "folder_not_file"])
+def test_c11_structural_large_or_unmapped_ranges_take_one_folder(client, range_repo, change):
+    if change == "four_files":
+        _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py", "docs/guide.md", "scripts/fourth.py")
+    elif change == "added":
+        _commit_changes(range_repo, "scripts/new.py")
+    elif change == "removed":
+        _git(range_repo.repo, "rm", "scripts/left/twin.py")
+        _git(range_repo.repo, "commit", "-m", "Remove mapped file")
+    elif change == "renamed":
+        _git(range_repo.repo, "mv", "scripts/left/twin.py", "scripts/left/renamed.py")
+        _git(range_repo.repo, "commit", "-m", "Rename mapped file")
+    else:
+        _commit_changes(range_repo, "scripts/left/twin.py")
+        if change == "missing_node":
+            range_repo.nodes[:] = [row for row in range_repo.nodes if row["id"] != LEFT]
+        else:
+            # A joined Path for the directory cannot stand in for the changed file.
+            row = next(row for row in range_repo.nodes if row["id"] == LEFT)
+            row["note"] = "Path: ."
+    plan = _planned(client, range_repo)
+    assert plan["mode"] == "folder"
+    assert plan["targets"] == [{"node_handle": NODE, "mode": "folder"}]
+
+
+def test_c11_excluded_changes_do_not_refresh_or_hide_mapped_markdown(client, range_repo):
+    _commit_changes(range_repo, "tests/test_ignored.py", "scratch/ignored.py")
+    plan = _planned(client, range_repo)
+    assert plan["mode"] == "none" and plan["targets"] == []
+    _commit_changes(range_repo, "docs/guide.md")
+    plan = _planned(client, range_repo)
+    assert plan["mode"] == "file" and plan["targets"][0]["node_handle"] == GUIDE
+
+
+def test_c11_two_file_jobs_advance_the_mark_only_after_both_succeed_and_wait_one_grace(
+        client, range_repo, monkeypatch, capsys):
+    target = _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
+    _seed_mark(range_repo)
+    observed = []
+
+    def before_terminal(index):
+        observed.append(json.loads(range_repo.mark.read_text())["refreshed_through"])
+
+    wf = _RangeWorkflowy(range_repo, on_poll=before_terminal)
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
+    assert code == 0, out + err
+    assert _launches(calls) == [{"node_handle": LEFT, "mode": "file"}, {"node_handle": RIGHT, "mode": "file"}]
+    assert observed == [range_repo.base, range_repo.base]
+    assert sleeps.count(client.BLIND_GRACE_S) == 1
+    assert not _sentinels(calls) and not (range_repo.repo / client.PROBE_NAME).exists()
+    record = json.loads(range_repo.mark.read_text())
+    assert set(record) == {"at", "ok", "refreshed_through", "mode", "error"}
+    assert record["ok"] is True and record["error"] is None
+    assert record["refreshed_through"] == target and record["mode"] == "file"
+    assert record["at"].endswith("Z") and "folder_refreshes=0" in out
+
+
+def test_c11_failed_later_file_never_advances_the_mark(client, range_repo, monkeypatch, capsys):
+    _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
+    _seed_mark(range_repo)
+    wf = _RangeWorkflowy(range_repo, polls=[_completed(1), {"status": "failed", "error": {
+        "code": "test_failure", "message": "The second file failed",
+    }}])
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
+    assert code == 4, out + err
+    assert len(_launches(calls)) == 2
+    assert json.loads(range_repo.mark.read_text())["refreshed_through"] == range_repo.base
+    assert client.BLIND_GRACE_S not in sleeps
+
+
+@pytest.mark.parametrize("initial_mark", [False, True], ids=["first_call", "added_file"])
+def test_c11_first_call_or_added_file_refreshes_one_folder_and_marks_launch_main(
+        client, range_repo, monkeypatch, capsys, initial_mark):
+    target = _commit_changes(range_repo, "scripts/new.py")
+    if initial_mark:
+        _seed_mark(range_repo)
+
+    def move_main(index, params):
+        if index == 0:
+            _commit_changes(range_repo, "scripts/fourth.py")
+
+    wf = _RangeWorkflowy(range_repo, on_launch=move_main)
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
+    assert code == 0, out + err
+    assert _launches(calls) == [{"node_handle": NODE, "mode": "folder"}]
+    assert json.loads(range_repo.mark.read_text())["refreshed_through"] == target
+    assert "folder_refreshes=1" in out and _sentinels(calls)
+
+
+def test_c11_cooldown_wait_rereads_mark_and_exits_zero_when_another_call_covered_it(
+        client, range_repo, monkeypatch, capsys):
+    target = _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
+    _seed_mark(range_repo)
+    refused = {"success": False, "error": {
+        "code": "cooldown_active", "message": "Cooling down", "detail": {"retry_after": 73},
+    }}
+    wf = _RangeWorkflowy(range_repo, launches=[refused])
+
+    def another_call(delay):
+        if delay == 73:
+            _seed_mark(range_repo, through=target)
+
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf, on_sleep=another_call)
+    assert code == 0, out + err
+    assert sleeps == [73] and len(_launches(calls)) == 1
+    assert not _loop_polls(calls) and "already covered" in out.lower()
+    assert json.loads(range_repo.mark.read_text())["refreshed_through"] == target
+
+
+def test_c11_later_file_cooldown_waits_then_takes_one_folder(client, range_repo, monkeypatch, capsys):
+    target = _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
+    _seed_mark(range_repo)
+    refused = {"success": False, "error": {
+        "code": "cooldown_active", "message": "Cooling down", "retry_after": 67,
+    }}
+    wf = _RangeWorkflowy(range_repo, launches=[_GOOD_LAUNCH, refused, _GOOD_LAUNCH])
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
+    assert code == 0, out + err
+    assert _launches(calls) == [
+        {"node_handle": LEFT, "mode": "file"}, {"node_handle": RIGHT, "mode": "file"},
+        {"node_handle": NODE, "mode": "folder"},
+    ]
+    assert 67 in sleeps and "folder_refreshes=1" in out
+    assert json.loads(range_repo.mark.read_text())["refreshed_through"] == target
+
+
+def test_c11_cooldown_without_coverage_replans_from_the_new_mark(client, range_repo, monkeypatch, capsys):
+    middle = _commit_changes(range_repo, "scripts/left/twin.py")
+    target = _commit_changes(range_repo, "scripts/right/twin.py")
+    _seed_mark(range_repo)
+    refused = {"success": False, "error": {
+        "code": "cooldown_active", "message": "Cooling down", "retry_after": 61,
+    }}
+    wf = _RangeWorkflowy(range_repo, launches=[refused, _GOOD_LAUNCH])
+
+    def another_call(delay):
+        if delay == 61:
+            _seed_mark(range_repo, through=middle)
+
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf, on_sleep=another_call)
+    assert code == 0, out + err
+    assert _launches(calls) == [{"node_handle": LEFT, "mode": "file"}, {"node_handle": RIGHT, "mode": "file"}]
+    assert json.loads(range_repo.mark.read_text())["refreshed_through"] == target
+
+
+@pytest.mark.parametrize("handle", [NODE, NODE[:8], "[ap:MAPTEST]"])
+def test_c11_mark_identity_uses_the_full_cached_root_uuid(client, range_repo, monkeypatch, capsys, handle):
+    _seed_mark(range_repo)
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, node=handle)
+    assert code == 0, out + err
+    assert not _launches(calls) and "already covered" in out.lower()
+    assert sorted(path.name for path in range_repo.mark.parent.iterdir()) == [NODE + ".json"]
+
+
+def test_c11_dry_run_reads_snapshot_but_writes_no_probe_or_mark(client, range_repo, monkeypatch, capsys):
+    _commit_changes(range_repo, "scripts/left/twin.py")
+    _seed_mark(range_repo)
+    before = range_repo.mark.read_bytes()
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, dry_run=True)
+    assert code == 0, out + err
+    assert not _launches(calls) and not sleeps
+    assert range_repo.mark.read_bytes() == before
+    assert not (range_repo.repo / client.PROBE_NAME).exists()
+    assert LEFT in out and "DRY RUN" in out
+
+
+def test_c11_ignore_edit_is_a_folder_refresh_even_when_it_excludes_itself(client, range_repo, monkeypatch, capsys):
+    ignore = range_repo.repo / ".nexusignore"
+    ignore.write_text(ignore.read_text() + ".nexusignore\nscripts/left\n", encoding="utf-8")
+    _git(range_repo.repo, "add", ".")
+    _git(range_repo.repo, "commit", "-m", "Change mapping rules")
+    target = _git(range_repo.repo, "rev-parse", "main")
+    _seed_mark(range_repo)
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys)
+    assert code == 0, out + err
+    assert _launches(calls) == [{"node_handle": NODE, "mode": "folder"}]
+    assert json.loads(range_repo.mark.read_text())["refreshed_through"] == target
+
+
+@pytest.mark.parametrize("initial_mark", [False, True])
+def test_c11_failure_status_keeps_the_old_mark_or_null(client, range_repo, monkeypatch, capsys, initial_mark):
+    _commit_changes(range_repo, "scripts/left/twin.py")
+    if initial_mark:
+        _seed_mark(range_repo)
+    wf = _RangeWorkflowy(range_repo, polls=[{"status": "failed", "error": {
+        "code": "fixture_failure", "message": "The refresh failed",
+    }}])
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
+    assert code == 4, out + err
+    record = json.loads(range_repo.mark.read_text())
+    assert record["ok"] is False and "fixture_failure" in record["error"]
+    assert record["refreshed_through"] == (range_repo.base if initial_mark else None)
+    assert record["at"].endswith("Z")
+
+
+def test_c11_atomic_mark_publication_leaves_no_temporary_record(client, range_repo, monkeypatch, capsys):
+    target = _commit_changes(range_repo, "scripts/left/twin.py")
+    _seed_mark(range_repo)
+    replace, published = client.os.replace, []
+
+    def publish(source, destination):
+        published.append((json.loads(range_repo.mark.read_text()), json.loads(Path(source).read_text())))
+        assert Path(destination) == range_repo.mark
+        replace(source, destination)
+
+    monkeypatch.setattr(client.os, "replace", publish)
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys)
+    assert code == 0, out + err
+    assert len(published) == 1
+    assert published[0][0]["refreshed_through"] == range_repo.base
+    assert published[0][1]["refreshed_through"] == target
+    assert list(range_repo.mark.parent.iterdir()) == [range_repo.mark]
+
+
+def test_c11_mark_never_regresses_when_another_call_covers_newer_main(client, range_repo, monkeypatch, capsys):
+    target = _commit_changes(range_repo, "scripts/left/twin.py")
+    _seed_mark(range_repo)
+    newer = []
+
+    def cover_newer(index):
+        newer.append(_commit_changes(range_repo, "scripts/right/twin.py"))
+        _seed_mark(range_repo, through=newer[-1])
+
+    wf = _RangeWorkflowy(range_repo, on_poll=cover_newer)
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
+    assert code == 0, out + err
+    assert newer and newer[0] != target
+    assert _launches(calls) == [{"node_handle": LEFT, "mode": "file"}]
+    assert json.loads(range_repo.mark.read_text())["refreshed_through"] == newer[0]
+
+
+@pytest.mark.parametrize("cache_only", [False, True], ids=["later_job_running", "final_cache_grace"])
+def test_c11_timeout_only_marks_a_completely_refreshed_range(
+        client, range_repo, monkeypatch, capsys, cache_only):
+    target = _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
+    _seed_mark(range_repo)
+    polls = [_completed(1), _completed(1) if cache_only else _running(0, 1)]
+    wf = _RangeWorkflowy(range_repo, polls=polls)
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf, timeout=3)
+    assert code == (0 if cache_only else 5), out + err
+    record = json.loads(range_repo.mark.read_text())
+    assert record["refreshed_through"] == (target if cache_only else range_repo.base)
+    assert record["ok"] is cache_only
+    assert len(_launches(calls)) == 2
+
+
+def test_c11_unknown_range_launch_stops_without_another_job_or_mark_advance(
+        client, range_repo, monkeypatch, capsys):
+    _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
+    _seed_mark(range_repo)
+    unknown = {"success": False, "error": {
+        "code": "upstream_outcome_unknown", "outcome": "unknown", "message": "Receipt unavailable",
+    }}
+    wf = _RangeWorkflowy(range_repo, launches=[unknown])
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
+    assert code == 4, out + err
+    assert len(_launches(calls)) == 1 and not _job_list_calls(calls) and not sleeps
+    record = json.loads(range_repo.mark.read_text())
+    assert record["refreshed_through"] == range_repo.base and record["ok"] is False
+
+
+def test_c11_excluded_only_range_succeeds_without_any_daemon_call(client, range_repo, monkeypatch, capsys):
+    target = _commit_changes(range_repo, "tests/test_ignored.py", "scratch/ignored.py")
+    _seed_mark(range_repo)
+    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys)
+    assert code == 0, out + err
+    assert calls == [] and sleeps == []
+    record = json.loads(range_repo.mark.read_text())
+    assert record["refreshed_through"] == target and record["mode"] == "none" and record["ok"] is True
+    assert not (range_repo.repo / client.PROBE_NAME).exists()
+
+
+def test_c11_bursts_need_at_most_one_folder_and_current_calls_do_no_work(client, range_repo, monkeypatch, capsys):
+    first = _run_range(client, range_repo, monkeypatch, capsys)
+    same = _run_range(client, range_repo, monkeypatch, capsys)
+    _commit_changes(range_repo, "scripts/new.py")
+    _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
+    burst = _run_range(client, range_repo, monkeypatch, capsys)
+    covered = _run_range(client, range_repo, monkeypatch, capsys)
+    _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
+    small = _run_range(client, range_repo, monkeypatch, capsys)
+    assert all(result[0] == 0 for result in (first, same, burst, covered, small))
+    assert _launches(first[3]) == [{"node_handle": NODE, "mode": "folder"}]
+    assert _launches(burst[3]) == [{"node_handle": NODE, "mode": "folder"}]
+    assert same[3] == covered[3] == []
+    assert _launches(small[3]) == [{"node_handle": LEFT, "mode": "file"}, {"node_handle": RIGHT, "mode": "file"}]
+    assert "folder_refreshes=1" in first[1] and "folder_refreshes=1" in burst[1]
+    assert "folder_refreshes=0" in small[1]
