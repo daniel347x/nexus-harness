@@ -798,19 +798,19 @@ def test_help_advertises_the_summary_default(capsys):
     words = " ".join(output.out.split()).replace("quick- ", "quick-").replace("claude- ", "claude-")  # argparse wraps at -
     assert "--research-agent" in output.out and "boom_gatherers" in words and "quick-grok47sub-xhigh" in words
     assert not re.search(r"--research(?!-agent)", output.out)  # [ap:GMOCN3] §12: --research is gone
-    assert "--tools [SIZE]" in output.out and "small (60K), medium (150K), large (250K, the default)" in words
+    assert "--tools [SIZE]" in output.out and "small (60K), medium (150K), large (250K, default)" in words
     for flag in ("--answer-agent AGENT", "--helper-agent AGENT", "--combiner-model MODEL[:EFFORT]",
                  "--check-model MODEL[:EFFORT]"):
         assert flag in output.out
     assert "quick-opus55-xhigh" in words and "claude-opus-5-5:xhigh" in words and "claude-haiku-5-5:xhigh" in words
     assert "--wait SECONDS" in output.out and "--wait-on RUN" in output.out
-    assert "--refresh" in output.out and "one hour" in " ".join(output.out.split())
-    assert "--standalone" in output.out and "accepted and ignored" in " ".join(output.out.split())
+    assert "--refresh" in output.out and "1h retry wait" in words
+    assert "--standalone" in output.out and "accepted and ignored" in words
     for flag in ("--asked", "--answer RUN", "--limit N", "--keep-under HANDLE"):  # B1: the boom's history
         assert flag in output.out
-    # H4: --hint and --prompt-author name the question selector, its base (a delta) and related, never a "follow-up"
-    assert "the question selector attaches the earlier question it repeats or nearly repeats" in words
-    assert "as a delta on that answer" in words and "the question selector tells it" in words
+    # H4: concise --help names the question selector and --prompt-author, never "follow-up"; full prose lives in docs/REFERENCE.md
+    assert "question selector" in words and "--prompt-author" in output.out
+    assert "docs/REFERENCE.md" in output.out
     assert "follow-up" not in words and "follow- up" not in words  # argparse may wrap at the hyphen
 
 
@@ -1184,10 +1184,10 @@ def test_rewait_line_tells_a_manager_to_wait_again_in_the_background():
     assert "never resending the question" in plain and "A Manager never waits in its foreground" in plain
     assert "--wait 3000" in plain
     capped = N.rewait_line("Still building", "bash oc.sh view --wait-on run-1", 30, {"runtime": "claude", "foreground": True})
-    assert "start `bash oc.sh view --wait-on run-1 --wait 3000` with Bash run_in_background: true and timeout: 3600000" in capped
+    assert "start `bash oc.sh view --wait-on run-1 --wait 3000` in bg (Bash run_in_background: true, timeout: 3600000)" in capped
     assert "stops at 30 s" in capped and "answer Dan meanwhile" in capped and "again in the background" in capped
     shell = N.rewait_line("Still searching", "bash oc.sh view --wait-on find-1", 3000, {"runtime": "opencode", "foreground": False})
-    assert "with the shell tool's background: true" in shell and "stops at" not in shell
+    assert "in bg (shell background: true)" in shell and "stops at" not in shell
 
 
 def test_a_managers_foreground_wait_stops_early_and_says_background(world, capsys, monkeypatch):
@@ -1200,7 +1200,7 @@ def test_a_managers_foreground_wait_stops_early_and_says_background(world, capsy
         V.main(["-v", "AAAAAA", "--hint", "What now?", "--wait", "540"])
     line = next(line for line in capsys.readouterr().out.splitlines() if "--wait-on run-1" in line)
     assert raised.value.code == 0 and asked == [540] and waited == [30]
-    assert "--wait-on run-1 --wait 3000` with Bash run_in_background: true" in line and "stops at 30 s" in line
+    assert "--wait-on run-1 --wait 3000` in bg (Bash run_in_background: true" in line and "stops at 30 s" in line
 
 
 def test_a_managers_background_wait_and_rewait_are_clean_but_machine_pending_stays_2(world, capsys, monkeypatch):

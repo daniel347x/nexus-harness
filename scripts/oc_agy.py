@@ -518,9 +518,10 @@ def _wait_scalar(value, limit=240) -> str:
 
 
 def _wait_reasons(reasons) -> str:
-    """Show a bounded reason sample; the full reasons remain in the host record."""
-    sample = "; ".join(_wait_scalar(reason) for reason in reasons[:3])
-    return sample + (f"; {len(reasons) - 3} more reasons omitted" if len(reasons) > 3 else "")
+    """Show a bounded deduplicated reason sample; the full reasons remain in the host record."""
+    deduped = _dedupe_reasons(reasons)
+    sample = "; ".join(_wait_scalar(reason) for reason in deduped[:3])
+    return sample + (f"; {len(deduped) - 3} more reasons omitted" if len(deduped) > 3 else "")
 
 
 # @beacon[
@@ -821,11 +822,11 @@ def collection(record: dict, *, read=None, receipt: dict | None = None) -> tuple
 #   id=oc-agy@wait,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=Read one live Neon state then sleep 5 seconds by default while running, waiting or unknown; done additionally needs attributed socket collection and required delivery, compact output does not reduce host reconciliation cost, and no process is closed.,
+#   comment=Read one live Neon state then sleep 5 seconds by default while running, waiting or unknown; done additionally needs attributed socket collection and required delivery, printing only outcome and final message on done (and deduplicated reasons + info --diagnostics pointer on attention), never closing the process.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None) -> int:
-    """Wait on existing host truth; only the final presentation is compact, never the collected Result."""
+    """Wait on existing host truth; print outcome + collected Result on done, concise reasons + pointer on attention."""
     start, eid = clock(), exact_id(execution_id)
     while True:
         if superseded and (line := superseded()):
@@ -853,22 +854,21 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
             label = "done" if code == 0 else "NOT COLLECTED" if code == EXIT_ERROR else "UNKNOWN" if code == EXIT_UNKNOWN else "NEEDS ATTENTION"
             out(f"{icon} {eid} {label}")
             out(text[-tail:] if code == 0 else _wait_scalar(text))
-            for line in wait_summary(record, host=host, socket_collection=(
-                    "collected; current execution/input attributed Result" if code == 0 else "not collected; " + text)):
-                out(line)
+            if code != 0:
+                if dline := _delivery_issue_line(record):
+                    out("   " + dline)
+                out(f"   inspect: oc.sh seat info {eid} --diagnostics")
             if result_text is not None and code == 0:
                 result_text.append(text)
             return code
         if phase == "attention":
             out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
-            for line in wait_summary(record, host=host, socket_collection="not checked; native attention"):
-                out(line)
+            if dline := _delivery_issue_line(record):
+                out("   " + dline)
+            out(f"   inspect: oc.sh seat info {eid} --diagnostics")
             return EXIT_ATTENTION
         if clock() - start >= max_s:
             code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
-            if record:
-                for line in wait_summary(record, host=host, socket_collection="not checked; native " + phase):
-                    out(line)
             out(f"{'❓ UNKNOWN' if code == EXIT_UNKNOWN else '⏳ Still ' + phase}: {eid or execution_id}"
                 f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait {eid or execution_id} --max {max_s:.0f}`. "
                 "Native work was not stopped.")
@@ -880,7 +880,7 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
 #   id=oc-agy@wait_turn,
 #   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Poll one socketless Neon state with 5 second sleeps and collect its committed turn_reply after required delivery; a final-text collector announces only turn end until its caller checks the report. A targeted input waits for its own completion, never an older settled card.,
+#   comment=Poll one socketless Neon state with 5 second sleeps and collect its committed turn_reply after required delivery; prints only outcome and reply on done (deduplicated reasons + info --diagnostics pointer on attention), waiting on a targeted input when given.,
 # ]
 def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
               sleep=time.sleep, clock=time.monotonic, superseded=None, tail: int = 1500,
@@ -914,8 +914,9 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
                 return EXIT_UNKNOWN
             if delivery["required_incomplete"]:
                 out(f"⚠️ {eid} NEEDS ATTENTION: required tool delivery is incomplete")
-                for line in wait_summary(record, host=host, socket_collection="socketless turn; required delivery incomplete"):
-                    out(line)
+                if dline := _delivery_issue_line(record):
+                    out("   " + dline)
+                out(f"   inspect: oc.sh seat info {eid} --diagnostics")
                 return EXIT_ATTENTION
             target_mid = message_uuid or record.get("last_input_uuid")
             try:
@@ -933,20 +934,18 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
             text = text.strip() if isinstance(text, str) else ""
             if not text:
                 out(f"⚠️ {eid} NEEDS ATTENTION: turn completed without committed assistant reply text")
-                for line in wait_summary(record, host=host, socket_collection="socketless turn; no committed reply text"):
-                    out(line)
+                out(f"   inspect: oc.sh seat info {eid} --diagnostics")
                 return EXIT_ATTENTION
             out(f"✅ {eid} done" if result_text is None else f"· {eid} turn ended")
             out(text[-tail:])
-            for line in wait_summary(record, host=host, socket_collection="socketless turn; committed turn_reply collected"):
-                out(line)
             if result_text is not None:
                 result_text.append(text)
             return 0
         if phase == "attention":
             out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
-            for line in wait_summary(record, host=host, socket_collection="socketless turn; native attention"):
-                out(line)
+            if dline := _delivery_issue_line(record):
+                out("   " + dline)
+            out(f"   inspect: oc.sh seat info {eid} --diagnostics")
             return EXIT_ATTENTION
         if clock() - start >= max_s:
             code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING

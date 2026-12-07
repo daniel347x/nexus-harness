@@ -34,10 +34,11 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
     oc.sh inbox_agent watch (SESSION | "[ap:PROG]") [--program "[ap:PROG]"] [--by WHO]
     oc.sh inbox_agent unwatch (SESSION | "[ap:PROG]")  oc.sh inbox_agent watches [--json]
   Reading (anyone):
-    oc.sh inbox_agent log [--since 24h] [--json] [--publish] [--batch B0141]
-                                                       in · held · done · replied · ruled · batched · relayed, and the
-                                                       watches' journal (new input and its cause, rang, logged only);
-                                                       --batch prints one batch whole: text, sent, answered, relays
+    oc.sh inbox_agent log [--since 6h] [--limit 50 | --all] [-v] [--json] [--publish] [--batch B0141]
+                                                       recent inbox activity and watch outcomes (in · held · done ·
+                                                       replied · ruled · desk · batched · relayed · rang · rested);
+                                                       -v adds low-level engine journal lines; --batch prints one
+                                                       batch whole: text, sent, answered, relays
     oc.sh inbox_agent queue                            the open items: what the next batch carries
 
 While it covers (or is starting), a program's `oc.sh steer --manager` (bare or naming the current primary by number)
@@ -211,7 +212,7 @@ def log_event(event: str, *, state_dir=None, now=None, **fields) -> dict:
 #   id=oc-inbox-agent@read_log,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The inbox's history, read together (spec §26.3): log.jsonl (every item, hold, batch composed, sent, answered and relayed, kept for good) and the store's journal (engine_events: each watched program's new input with its cause, each ring, each turn end logged only), merged by time; journal=False reads log.jsonl alone. `oc.sh inbox_agent log` prints it; `--batch B0141` prints one batch whole.,
+#   comment=The inbox's raw history, read together (spec §26.3): log.jsonl (every item, hold, batch composed, sent, answered and relayed, kept for good) and the store's journal (engine_events), merged by time; journal=False reads log.jsonl alone. `oc.sh inbox_agent log` filters and caps it via render_log (default --since 6h --limit 50, dropping RECORD_ONLY and return_clock heartbeats; -v adds low-level engine journal lines); `--batch B0141` prints one batch whole.,
 # ]
 def read_log(state_dir=None, since: float | None = None, *, journal: bool = True) -> list[dict]:
     out = []
@@ -1594,6 +1595,30 @@ def render_event(e: dict) -> str:
     if ev == "ruled":
         return (f"{t} ⚖️ {e.get('n')} ruled by the inbox, under {e.get('under')} → {e.get('to')} · {clip(e.get('text'))}"
                 + ("" if e.get("rc") == 0 else f" · FAILED (exit {e.get('rc')})"))
+    if ev == "composed":
+        items = ", ".join(map(str, e.get("items") or []))
+        return f"{t} 📦 {e.get('batch')} composed{' (urgent)' if e.get('urgent') else ''} · items {items}"
+    if ev == "desk":
+        who = e.get("label") or "Desk"
+        state = e.get("state") or "?"
+        bits = [f"{e.get('batch')} → {who} · {state}"]
+        if e.get("items"):
+            bits.append(f"items {', '.join(map(str, e['items']))}")
+        if e.get("left"):
+            bits.append(f"left {', '.join(map(str, e['left']))}")
+        if e.get("run"):
+            bits.append(str(e["run"]))
+        return f"{t} ⚖️ " + " · ".join(bits)
+    if ev == "desk-note":
+        return f"{t} ⚖️ {e.get('batch')} desk-note · {clip(e.get('text'))}"
+    if ev == "start":
+        return (f"{t} ▶ started {e.get('title') or e.get('session') or '?'}"
+                + (f" · {e['agent']}" if e.get("agent") else "")
+                + (f" · page {e['page']}" if e.get("page") else ""))
+    if ev == "stop":
+        return f"{t} ■ stood down {e.get('session') or '?'}"
+    if ev == "expired":
+        return f"{t} ⚠️ {e.get('batch')} expired · {clip(e.get('why') or e.get('verdict'))}"
     if ev == "batched":
         return f"{t} 📦 {e.get('batch')} → {e.get('to')} · items {', '.join(map(str, e.get('items') or []))}"
     if ev == "answered":
@@ -1660,6 +1685,34 @@ def render_event(e: dict) -> str:
 # the Manager): a pause's record (U03), the coarse lifecycle facts (U05, [ap:E7O4O0] §3.3) and the hold step's (E1.5)
 RECORD_ONLY = ("pause.changed", "session.closed", "session.captured", "session.forgotten",
                "hold.admitted", "hold.released", "hold.refused", "hold.orphaned")
+DEFAULT_LOG_SINCE = "6h"
+DEFAULT_LOG_LIMIT = 50
+# High-volume Program Core / Switchboard journal kinds omitted from default `inbox_agent log` so recent inbox activity
+# and watch outcomes fit in a screen; `-v` / `--verbose` includes them when diagnosing why a watch did or did not ring.
+VERBOSE_JOURNAL = ("seat.started", "seat.ended", "steer.arrived", "seat.waiting",
+                   "leg.changed", "conductor.seated", "action.done", "commitment.changed", "timer.fired")
+
+
+def _is_heartbeat(e: dict) -> bool:
+    """Switchboard's 5-second return_clock tick: pure heartbeat noise, always dropped from inbox_agent log."""
+    return e.get("event") == "timer.fired" and (e.get("rule") or e.get("key")) == "return_clock"
+
+
+def _log_events(events: list[dict], *, verbose: bool = False) -> list[dict]:
+    """Filter merged log events for `inbox_agent log`: always drop RECORD_ONLY and return_clock heartbeats;
+    omit high-volume low-level engine journal kinds unless verbose=True."""
+    kept = []
+    for e in events:
+        if e.get("journal"):
+            ev = e.get("event")
+            if ev in RECORD_ONLY or _is_heartbeat(e):
+                continue
+            if not verbose and ev in VERBOSE_JOURNAL:
+                continue
+            if render_journal(e) is None:
+                continue
+        kept.append(e)
+    return kept
 
 
 def render_journal(e: dict) -> str | None:
@@ -1694,7 +1747,9 @@ def render_journal(e: dict) -> str | None:
         return f"{t} 🎛️ {who} seated Conductor {e.get('key') or '?'} ({session})"
     if ev == "conductor.gone":
         return f"{t} ⚠️ {who} has no live Conductor ({session} · {e.get('cause') or '?'})"
-    if ev == "timer.fired":    # the Switchboard's decisions (§7)
+    if ev == "timer.fired":    # the Switchboard's decisions (§7); return_clock ticks every 5 s (heartbeat, dropped)
+        if _is_heartbeat(e):
+            return None
         return f"{t} ⏰ {who} · timer {e.get('rule') or e.get('key') or '?'} came due"
     if ev == "commitment.changed":
         return (f"{t} 📌 {who} · {e.get('key') or '?'} {e.get('state') or '?'}"
@@ -1705,15 +1760,39 @@ def render_journal(e: dict) -> str | None:
     return None
 
 
-def render_log(events: list[dict]) -> str:
+# @beacon[
+#   id=oc-inbox-agent@render_log,
+#   slice_labels=opc-allocator-agent,
+#   kind=ast,
+#   comment=Renders merged inbox and watch history grouped by UTC day, dropping RECORD_ONLY rows and return_clock heartbeats (and omitting high-volume engine journal lines unless verbose=True), capping to the newest limit rows via oc_common.cap_list(tail=True) with a trailing +N more line when truncated.,
+# ]
+def render_log(
+    events: list[dict],
+    *,
+    limit: int | None = None,
+    verbose: bool = False,
+    flag: str = "--all",
+) -> str:
+    from oc_common import cap_list
+
+    rows: list[tuple[dict, str]] = []
+    for e in _log_events(events, verbose=verbose):
+        rendered = render_journal(e) if e.get("journal") else render_event(e)
+        if rendered is not None:
+            rows.append((e, rendered))
+    if not rows:
+        return "(no inbox history yet)"
+    shown, more = cap_list(rows, limit, flag=flag, noun="events", tail=True)
     out, day = [], None
-    for e in events:
+    for e, rendered in shown:
         d = datetime.fromtimestamp(e.get("at") or 0, timezone.utc).strftime("%Y-%m-%d")
         if d != day:
             out.append(f"## {d} (UTC)")
             day = d
-        out.append((render_journal(e) if e.get("journal") else None) or render_event(e))
-    return "\n".join(out) if out else "(no inbox history yet)"
+        out.append(rendered)
+    if more:
+        out.append(more)
+    return "\n".join(out)
 
 
 def _failed(e: dict) -> bool:
@@ -1738,19 +1817,19 @@ def _fingerprint(path: Path) -> tuple[str | None, int]:
 #   id=oc-inbox-agent@render_digest,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The day's published log page body (publish): the authored digest [ap:LIXS1L] writes to Workflowy instead of the copied history — the day's event counts, every failure by name (render_event's lines, capped at DIGEST_FAILURES), the open items now, and log.jsonl's path, sha256 fingerprint, size and last event. The full history stays on disk; `oc.sh inbox_agent log` reads it whole.,
+#   comment=The day's published log page body (publish): the authored digest [ap:LIXS1L] writes to Workflowy instead of the copied history — the day's event counts, every failure by name (render_journal/render_event lines, capped at DIGEST_FAILURES), the open items now, and log.jsonl's path, sha256 fingerprint, size and last event. The full history stays on disk; `oc.sh inbox_agent log --since 0 --all` reads it whole.,
 # ]
 def render_digest(day: str, events: list[dict], *, state_dir=None, open_now: int | None = None) -> str:
     """What [ap:LIXS1L] keeps of a day's log: what was learned from it (counts, and every failure by name), plus the
     path and fingerprint of the log.jsonl the full history stays in. The whole day remains one
-    ``oc.sh inbox_agent log`` away; ``--batch B0141`` prints one batch whole."""
+    ``oc.sh inbox_agent log --since 0 --all`` away; ``--batch B0141`` prints one batch whole."""
     counts: dict[str, int] = {}
     for e in events:
         kind = str(e.get("event") or "?")
         counts[kind] = counts.get(kind, 0) + 1
     what = " · ".join(f"{kind} {n}" for kind, n in counts.items()) or "no events yet"
     lines = [f"## {day} (UTC) · {len(events)} event{'' if len(events) == 1 else 's'}", "", what, ""]
-    failures = [line for line in ((render_journal(e) if e.get("journal") else None) or render_event(e)
+    failures = [line for line in ((render_journal(e) if e.get("journal") else render_event(e))
                                   for e in events if _failed(e)) if line]
     lines.append(f"Failures ({len(failures)}):" if failures else "Failures: none.")
     lines += [f"- {line}" for line in failures[:DIGEST_FAILURES]]
@@ -1806,10 +1885,12 @@ def publish(day: str | None = None, *, state_dir=None) -> str:
         raise RuntimeError("not published: the inbox has no session page to publish under; log.jsonl stays the record")
     day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
-    events = [e for e in read_log(state_dir, since=start) if (e.get("at") or 0) < start + 86400]
+    events = [e for e in read_log(state_dir, since=start)
+              if (e.get("at") or 0) < start + 86400
+              and not (e.get("journal") and (e.get("event") in RECORD_ONLY or _is_heartbeat(e)))]
     body = ("*Written by `oc.sh inbox_agent log --publish` after each batch: the day's digest — what came in, what "
             "went out, what failed. The full history stays in log.jsonl (path and fingerprint below); "
-            "`oc.sh inbox_agent log` reads it whole.*\n\n"
+            "`oc.sh inbox_agent log --since 0 --all` reads it whole.*\n\n"
             + render_digest(day, events, state_dir=state_dir, open_now=len(open_items(state))) + "\n")
     from oc_common import Workflowy, note_json, find_yaml_key
 
@@ -1968,9 +2049,18 @@ def main(argv=None) -> int:
     unwatches.add_argument("handle")
     lists = verbs.add_parser("watches", help="the engine's keeper and every watched program")
     lists.add_argument("--json", action="store_true")
-    logs = verbs.add_parser("log", help="the history: in, held, settled, answered, ruled, batched, relayed")
-    logs.add_argument("--since", default="24h", help="how far back (default 24h; 0 = everything)")
-    logs.add_argument("--json", action="store_true")
+    logs = verbs.add_parser("log", help="recent inbox and watch history (default: last 6h, newest 50 events)")
+    logs.add_argument("--since", default=DEFAULT_LOG_SINCE,
+                      help=f"how far back (default {DEFAULT_LOG_SINCE}; 0 or all = everything)")
+    logs.add_argument("--limit", type=int, default=None,
+                      help=f"max events to print (default {DEFAULT_LOG_LIMIT} in text mode; 0 or --all = every event)")
+    logs.add_argument("--all", action="store_true",
+                      help="show every event in the --since window without the default row cap")
+    logs.add_argument("-v", "--verbose", action="store_true",
+                      help="include low-level engine journal lines (seat.started/ended, steer.arrived, seat.waiting, "
+                           "leg.changed, action.done, context_watchdog) for watch debugging")
+    logs.add_argument("--json", action="store_true",
+                      help="emit JSON array of events in the window (uncapped unless --limit is given)")
     logs.add_argument("--publish", action="store_true",
                       help="also publish today's digest page into Workflowy (a refusal is printed and exits 2)")
     logs.add_argument("--batch", help="print one batch whole (B0141): its text, sent, answered, its relays")
@@ -2066,9 +2156,23 @@ def main(argv=None) -> int:
             if args.batch:
                 print(render_batch(args.batch))
                 return 0
+            if args.limit is not None and args.limit < 0:
+                raise ValueError(f"--limit must be >= 0 (got {args.limit})")
             since = None if str(args.since).strip() in ("0", "all") else since_of(args.since)
-            events = read_log(since=since)
-            print(json.dumps(events, indent=1, ensure_ascii=False) if args.json else render_log(events))
+            events = _log_events(read_log(since=since), verbose=args.verbose)
+            if args.json:
+                from oc_common import cap_list
+                limit = None if (args.all or args.limit in (None, 0)) else args.limit
+                if limit is not None:
+                    events, _ = cap_list(events, limit, tail=True)
+                print(json.dumps(events, separators=(",", ":"), ensure_ascii=False))
+            else:
+                limit = None if (args.all or args.limit == 0) else (
+                    DEFAULT_LOG_LIMIT if args.limit is None else args.limit)
+                if not events and since is not None:
+                    print(f"(no inbox history in the last {args.since} · try --since 24h or --since 0)")
+                else:
+                    print(render_log(events, limit=limit, verbose=args.verbose))
             if args.publish:
                 print(f"published: {publish()}")   # a refusal raises: the handler below prints it and exits 2
             return 0

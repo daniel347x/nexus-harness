@@ -2,7 +2,8 @@
 """oc_usage.py — every subscription's quota in one call: Claude, ChatGPT, Kimi, z.ai, Ollama Cloud, Grok and OpenRouter.
 
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh usage
-    bash …/oc.sh usage --json                             # raw legacy keys + normalized `subscriptions`
+    bash …/oc.sh usage --verbose                          # full per-account prose blocks, notes and disabled ledgers
+    bash …/oc.sh usage --json                             # normalized `subscriptions` snapshot (no duplicate keys)
     bash …/oc.sh usage --account work                     # a bare label still means Claude
     bash …/oc.sh usage --account kimi:main --json         # any provider's P:LABEL account → `subscription`
     bash …/oc.sh usage --provider chatgpt --account work --json
@@ -1927,6 +1928,203 @@ def _pace_lines(reading: dict) -> list[str]:
     return lines
 
 
+def _short_age(reading: dict) -> str:
+    age = reading.get("age_seconds")
+    if type(age) not in (int, float) or not math.isfinite(age):
+        return ""
+    age = max(0.0, float(age))
+    return f"{age:.0f}s" if age < 60 else f"{age / 60:.0f}m" if age < 3600 else f"{age / 3600:.1f}h"
+
+
+def _short_pct(value: Any) -> str:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        return "?"
+    return f"{value:.1f}".rstrip("0").rstrip(".") + "%"
+
+
+def _short_rate(value: float, unit: str) -> str:
+    num = (f"{value:,.0f}" if abs(value) >= 100 else
+           f"{value:.1f}".rstrip("0").rstrip(".") if abs(value) >= 10 else
+           f"{value:.2f}".rstrip("0").rstrip("."))
+    if unit == "usd":
+        return f"${num}/h"
+    sfx = {"percent": "", "credits": "cr", "tokens": "tok", "requests": "req"}.get(unit, unit)
+    return f"{num}{sfx}/h"
+
+
+def _short_window_label(window: dict) -> str:
+    wid = str(window.get("id") or "")
+    lbl = str(window.get("label") or wid).strip()
+    low = lbl.lower()
+    if wid == "weekly:fable" or "fable" in low:
+        return "Fable"
+    if wid == "monthly:code" or "code" in low:
+        return "code"
+    if wid == "weekly" or low in ("weekly", "weekly pool", "weekly coding plan"):
+        return "wk"
+    if wid == "5h" or low in ("5h", "5-hour", "five-hour"):
+        return "5h"
+    if wid == "monthly" or low in ("month", "monthly"):
+        return "mo"
+    return lbl or "?"
+
+
+def _compact_window(window: dict, *, stale: bool = False) -> str:
+    lbl = _short_window_label(window)
+    pct = window.get("percent_used")
+    pace = window.get("pace") if isinstance(window.get("pace"), dict) else None
+    est = " est" if pace and pace.get("estimated") else ""
+    part = f"{lbl} ?" if pct is None else f"{lbl} {_short_pct(pct)}{est}"
+    resets = window.get("resets_at")
+    if resets is not None:
+        stamp = when(resets)
+        part += f" (rec {stamp})" if stale else f" →{stamp}"
+    if pace:
+        bits = []
+        state = pace.get("state")
+        if isinstance(state, str) and state:
+            bits.append(state.replace("_", "-"))
+        line_v = pace.get("line_per_hour")
+        if isinstance(line_v, (int, float)) and not isinstance(line_v, bool) and math.isfinite(line_v):
+            bits.append("line " + _short_rate(float(line_v), str(window.get("unit") or "percent")))
+        projs = pace.get("projected_percent_at_reset")
+        proj = next((projs[k] for k in ("h24", "h6", "h1")
+                     if isinstance(projs, dict) and isinstance(projs.get(k), (int, float))
+                     and not isinstance(projs.get(k), bool) and math.isfinite(projs[k])), None)
+        if proj is not None and (pct is None or abs(proj - float(pct)) >= 1.0):
+            bits.append(f"→{proj:.0f}%")
+        if bits:
+            if len(bits) >= 2 and bits[1].startswith("line "):
+                text = bits[0] + ", " + " ".join(bits[1:])
+            else:
+                text = " ".join(bits)
+            part += " [" + text + "]"
+    return part
+
+
+def _compact_balance(balance: dict) -> str | None:
+    kind = balance.get("kind")
+    bid = balance.get("id")
+    enabled = balance.get("enabled")
+    rem = balance.get("remaining")
+    cur = "$" if balance.get("currency") == "USD" else balance.get("currency")
+    if kind == "prepaid" and enabled is not False:
+        text = f"bal {oc_usage_api.fmt_money(rem, cur)}"
+        pace = balance.get("pace") if isinstance(balance.get("pace"), dict) else None
+        rates = (pace.get("burn_per_day") or {}) if pace else {}
+        burns = []
+        for k, tag in (("d1", "1d"), ("d7", "7d")):
+            b = rates.get(k) if isinstance(rates, dict) else None
+            if isinstance(b, dict) and isinstance(b.get("rate"), (int, float)):
+                burns.append(f"{oc_usage_api.fmt_money(b['rate'], cur)}/d {tag}")
+        if burns:
+            text += " (" + " · ".join(burns) + ")"
+        if balance.get("low"):
+            text += " ⚠️ LOW"
+        return text
+    if bid == "extra_usage" and enabled is True:
+        return f"extra on ({oc_usage_api.fmt_money(rem, cur)} left)" if rem is not None else "extra on"
+    if kind == "wallet" and enabled is True and isinstance(rem, (int, float)) and rem > 0:
+        return f"wallet {oc_usage_api.fmt_money(rem, cur)}"
+    return None
+
+
+def _compact_row(reading: dict, raw: dict | None = None) -> str:
+    account = reading.get("account") if isinstance(reading.get("account"), dict) else {}
+    ident = str(reading.get("id") or f"{reading.get('provider') or '?'}:{account.get('label') or 'main'}")
+    if account.get("active") is True:
+        ident += " *"
+    raw_status = str(reading.get("status") or ("ok" if reading.get("ok") else "stale" if reading.get("stale") else "unavailable"))
+    short_st = {"unavailable": "unavail", "auth_needed": "auth", "refresh_triggered": "refresh"}.get(raw_status, raw_status)
+    age = _short_age(reading)
+    st_col = f"{short_st} {age}" if age and short_st in ("ok", "stale") else short_st
+    stale = bool(reading.get("stale") or raw_status == "stale")
+    parts: list[str] = []
+    for w in reading.get("windows") or []:
+        if isinstance(w, dict):
+            parts.append(_compact_window(w, stale=stale))
+    for b in reading.get("balances") or []:
+        if isinstance(b, dict):
+            text = _compact_balance(b)
+            if text:
+                parts.append(text)
+    credits = reading.get("banked_resets")
+    if isinstance(credits, list) and credits:
+        total = sum(int(c.get("count") or 1) for c in credits if isinstance(c, dict))
+        if total > 0:
+            parts.append(f"{total} banked")
+    peak = oc_usage_api.peak_note(reading).strip()
+    if peak:
+        parts.append(peak.lstrip("· ").replace("⏰ ×", "⏰×").replace(" peak ", " "))
+    src = raw if isinstance(raw, dict) else reading
+    if src.get("limit_reached"):
+        parts.append("⏸️ LIMIT")
+    if raw_status == "refresh_triggered":
+        retry = reading.get("retry_at")
+        rt = time.strftime("%H:%M", time.localtime(round(retry / 60) * 60)) if isinstance(retry, (int, float)) else "?"
+        parts.append(f"⏳ refresh (retry ~{rt})")
+    login = src.get("login") if isinstance(src.get("login"), dict) else None
+    if login and login.get("warning"):
+        parts.append(f"⚠️ {login['warning']}")
+    overage = src.get("native_overage") if isinstance(src.get("native_overage"), dict) else None
+    if overage and overage.get("state") == "allowed":
+        parts.append("overage: allowed")
+    for mname, mval in (reading.get("models") or {}).items():
+        if isinstance(mval, dict) and mval.get("available") is False:
+            parts.append(f"{mname} unavail")
+    err = reading.get("error")
+    if (not reading.get("ok") and not reading.get("stale")
+            and reading.get("provider") == "ollama" and oc_usage_ollama._no_credential(reading)):
+        parts.append("no credential saved — `opencode auth login ollama-cloud`")
+    elif not reading.get("ok") and err and (not parts or raw_status in ("auth_needed", "unavailable")):
+        parts.append(str(err))
+    if not parts:
+        parts.append("no windows")
+    return f"{ident:<20} {st_col:<10} " + " · ".join(parts)
+
+
+# @beacon[
+#   id=oc-usage@render_compact_table,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Compact one-line-per-account subscription table for default `oc.sh usage`: shows active marker, status/age, each window's used %, reset time, pace band and line, actionable balances/banked resets/peak/warnings, and collapses disabled accounts via oc_common.cap_line.,
+# ]
+def _render_compact_table(readings: list[dict], raw_readings: dict[str, dict],
+                          fallback_api: dict[str, dict] | None = None,
+                          fallback_blocks: dict[str, list[str]] | None = None) -> list[str]:
+    """One compact row per enabled account; disabled accounts collapse to one cap_line."""
+    import oc_subscriptions as subs
+    from oc_common import cap_line
+
+    fallback_api = fallback_api or {}
+    fallback_blocks = fallback_blocks or {}
+    rows: list[str] = []
+    disabled = 0
+    for provider in subs.PROVIDERS:
+        group = [reading for reading in readings if reading.get("provider") == provider]
+        if not group and provider in fallback_blocks:
+            rows.extend(fallback_blocks[provider])
+            continue
+        if not group and provider in fallback_api:
+            fb = fallback_api[provider]
+            if isinstance(fb, dict) and ("windows" in fb or "balances" in fb or "status" in fb):
+                rows.append(_compact_row(fb, fb))
+            else:
+                rows.extend(oc_usage_api.PROVIDERS[provider]["render"](fb))
+            continue
+        for reading in group:
+            if reading.get("status") == "disabled":
+                disabled += 1
+                continue
+            rows.append(_compact_row(reading, raw_readings.get(reading["id"], reading)))
+    header = "Account              Status     Usage (used · resets · [band line])  (* = active)"
+    lines = [header, *rows] if rows else []
+    more = cap_line(disabled, noun="disabled", flag="--verbose")
+    if more:
+        lines.append(more)
+    return lines
+
+
 def _render_subscription_blocks(readings: list[dict], raw_readings: dict[str, dict],
                                 claude_frames: dict[str, str | None] | None = None,
                                 fallback_api: dict[str, dict] | None = None,
@@ -2021,7 +2219,7 @@ def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
         follow = (["--account", f"{provider}:{label}"] if label else ["--provider", provider]) + ["--refresh-only"]
     buffer = io.StringIO()
     with redirect_stdout(buffer):
-        code = main(follow + (["--json"] if args.json else []))
+        code = main(follow + (["--json"] if args.json else []) + (["--verbose"] if args.verbose else []))
     text = buffer.getvalue()
     if args.json:
         try:
@@ -2040,7 +2238,7 @@ def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Compose native and normalized subscription views; Neon uses its one global hourly quota owner before registry discovery and never preloads pooled history into named accounts, while Claude and GPT retain their existing independent readers.,
+#   comment=Compose native and normalized subscription views: default text prints a compact one-line-per-account table (--verbose for full blocks, notes and disabled ledgers); bare --json prints only the normalized subscriptions envelope without duplicate top-level provider copies, while focused --provider/--account --json keeps legacy keys for the Manager App; Neon uses its one global hourly quota owner.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Read native and registered subscriptions; Neon shares one hourly owner and never switches login."""
@@ -2063,6 +2261,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "
                          "reading no quota")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of lines")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="full per-account blocks with notes, credentials, sign-in windows, banked-reset expiry and disabled ledgers")
     ap.add_argument("--refresh", action="store_true", help="deliberately renew a due Claude login with native /context and refresh quota/banked resets; never bypasses provider backoff")
     ap.add_argument("--refresh-only", action="store_true", help="force readings without starting Claude, renewing its login, or triggering a background renewal; provider backoff always wins")
     ap.add_argument("--refresh-codex", action="store_true",
@@ -2182,7 +2382,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"provider": provider, "account_requested": args.account,
                               provider: primary, "subscriptions": result}, indent=1))
         else:
-            lines = registry_notice() + _render_subscription_blocks(
+            render_fn = _render_subscription_blocks if args.verbose else _render_compact_table
+            lines = registry_notice() + render_fn(
                 readings, raws, fallback_api={provider: primary})
             print("\n".join(lines))
         return 0 if any(reading.get("ok") for reading in readings) else 1
@@ -2228,8 +2429,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if account_label is not None:
                 lines = render_claude_account_census(accounts) if accounts else render(claude, None, frame)
-            else:
+            elif args.verbose:
                 lines = _render_subscription_blocks(readings, raws, frames)
+            else:
+                lines = _render_compact_table(readings, raws)
             if accounts_error:
                 lines.append("   " + accounts_error)
             print("\n".join(registry_notice() + lines))
@@ -2250,24 +2453,44 @@ def main(argv: list[str] | None = None) -> int:
         readings.extend(subs._read_selected(
             registry, provider, force=args.refresh_only if provider in oc_usage_api.PROVIDERS else False,
             renew=renew_mode, ctx=ctx, raw_readings=raws))
+    if not any(r.get("provider") == "claude" for r in readings):
+        if accounts:
+            for row in accounts:
+                rraw = row.get("reading")
+                label = row.get("label")
+                if label and isinstance(rraw, dict):
+                    norm_r = normalized_one(_compat_subscription_account("claude", label), rraw)
+                    if isinstance(norm_r.get("account"), dict):
+                        norm_r["account"]["active"] = bool(row.get("selected"))
+                    readings.append(norm_r)
+        elif isinstance(claude, dict):
+            label = (claude.get("account") or {}).get("label") or "default"
+            readings.append(normalized_one(_compat_subscription_account("claude", label), claude))
+    if not any(r.get("provider") == "chatgpt" for r in readings) and isinstance(chatgpt, dict):
+        label = (chatgpt.get("account") or {}).get("label") or "default"
+        readings.append(normalized_one(_compat_subscription_account("chatgpt", label), chatgpt))
+    for provider, raw in api_readings.items():
+        if not any(r.get("provider") == provider for r in readings) and isinstance(raw, dict):
+            label = (raw.get("account") or {}).get("label") or "main"
+            readings.append(normalized_one(_compat_subscription_account(provider, label), raw))
     result = subs._snapshot_from_readings(registry, readings, time.time())
     if args.json:
-        payload = {"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame}
-        if accounts is not None:
-            payload["claude_accounts"] = accounts
+        payload = {"subscriptions": result}
         if accounts_error:
             payload["claude_accounts_error"] = accounts_error
-        payload.update(api_readings)
-        payload["subscriptions"] = result
-        print(json.dumps(payload, indent=1))
+        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     else:
         fallback = {}
         if not any(reading["provider"] == "claude" for reading in readings):
             fallback["claude"] = (render_claude_account_census(accounts) if accounts else render(claude, None, frame))
         if not any(reading["provider"] == "chatgpt" for reading in readings):
             fallback["chatgpt"] = render_chatgpt(chatgpt)
-        lines = registry_notice() + _render_subscription_blocks(
-            readings, raws, frames, fallback_api=api_readings, fallback_blocks=fallback)
+        if args.verbose:
+            lines = registry_notice() + _render_subscription_blocks(
+                readings, raws, frames, fallback_api=api_readings, fallback_blocks=fallback)
+        else:
+            lines = registry_notice() + _render_compact_table(
+                readings, raws, fallback_api=api_readings, fallback_blocks=fallback)
         if accounts_error:
             lines.append("   " + accounts_error)
         print("\n".join(lines))

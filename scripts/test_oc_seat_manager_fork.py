@@ -942,7 +942,8 @@ def test_the_call_pre_creates_the_result_ap_prints_it_first_and_names_it_in_the_
         sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max", cwd=kw["cwd"], title="X",
         tool_use_id="toolu_1", forklift=forklift, bell="auto", receipt=RCPT), FIRST_PACKET, NEW)
     first = capsys.readouterr().out.splitlines()[0]
-    assert first.startswith(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {NEW} · fork of {MGR} ")
+    assert first.startswith(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {NEW} · ")
+    assert f"fork of {MGR}" not in first
     assert first.endswith(f" · X · {'receipt' if forklift else 'result'} {RCPT}")
     assert forking["dropped"] == []
     assert kw["labels"]["result"] == RCPT   # where oc_ask files the fork's own 💬 Q&As
@@ -1100,7 +1101,7 @@ def test_fork_self_model_runs_the_fork_on_another_claude_model_with_one_cold_cac
     assert cold == ["⚠️  --model claude-fable-5-2 (the Manager runs claude-opus-5-5): a cold cache, since the prompt "
                     "cache is per model, so the fork's first call writes the Manager's whole conversation again "
                     "(~301K tokens)"]
-    assert f"anthropic/claude-fable-5-2#{effort} · Claude Code on Max" in out   # the announce line names the model
+    assert f"anthropic/claude-fable-5-2#{effort} · {TITLE}" in out   # the announce line names the model
 
 
 def test_fork_self_model_on_the_managers_own_model_is_no_cold_fork(forking, monkeypatch, capsys):
@@ -1441,7 +1442,7 @@ def test_a_foreground_one_call_forks_and_returns_with_the_doorbell_line(forking,
     assert oc_seat.main() == 0
     kw = forking["started"][-1]
     out = capsys.readouterr().out
-    assert "🛎️ No doorbell: nothing will wake you when" in out and "this call ran in the foreground" in out
+    assert "🛎️ No doorbell (" in out and "this call ran in the foreground" in out
     assert f"wait --fork {kw['execution_id']}" in out and "--forklift" not in out.replace("--fork-self --forklift", "")
     assert ("--doorbell program" in out) is ("program" in extra)
     assert kw["labels"]["fork_mode"] == "foreground" and BELLS["foreground"] in kw["prompt"]
@@ -1474,7 +1475,7 @@ def test_the_background_call_is_every_forks_doorbell(forking, monkeypatch, capsy
     eid = forking["started"][-1]["execution_id"]
     assert log == [("arm", eid), ("disarm", eid)]
     assert waits[0][:2] == (eid, 60) and waits[0][2] is not None and waits[0][3] == oc_seat.FORK_RESULT_TAIL == 20000
-    assert f"oc_seat.sh wait --fork {eid} --max 60` before you end your turn" in capsys.readouterr().out
+    assert f"oc_seat.sh wait --fork {eid} --max 60` in bg" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("forklift", [False, True])

@@ -1511,22 +1511,27 @@ def _quiet_async(work) -> tuple[int, str]:
 #   id=oc-optimizer@ring_conductor,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Sends a wall-clock doorbell steer to a program's live Conductor. Currently splits `if backend == 'claude': run_claude else: run_opencode`, misrouting Antigravity/Neon (agy-) Conductors to run_opencode.,
+#   comment=Sends a wall-clock doorbell steer to a program's live Conductor across Claude (run_claude), Antigravity/Neon (run_agy), and OpenCode (run_opencode) via 3-backend dispatch.,
 # ]
 def ring_conductor(program: str, text: str) -> tuple[int, str]:
     """One steer to the program's live Conductor, labelled `Wall-clock doorbell writes: … (from Wall-clock doorbell,
-    not Dan)`: oc_steer's own resolve and send, with this script's sender (as the engine's check sends with its own)."""
+    not Dan)`: oc_steer's own resolve and send across all three backends, with this script's sender (as the engine's
+    check sends with its own)."""
     async def work() -> int:
         import oc_steer
+        from engine.meta.rules import backend_of
         from oc_common import oc_sessions
         args = oc_steer.build_parser().parse_args([program, "--asks", "--file", "-"])
         try:
             sessions, error = oc_sessions(), None
-        except Exception as e:  # noqa: BLE001 — a Claude Conductor is still steered
+        except Exception as e:  # noqa: BLE001 — a Claude or Antigravity Conductor is still steered
             sessions, error = None, str(e)
         session, _root, short, row = await oc_steer.resolve_conductor(program, None, sessions, error)
-        if session.get("backend") == "claude":
+        backend = session.get("backend") or backend_of(session.get("id"))
+        if backend == "claude":
             return await oc_steer.run_claude(args, session, short, row, text, None, who=_who())
+        if backend == "antigravity":
+            return await oc_steer.run_agy(args, session, short, row, text, None, who=_who())
         return await oc_steer.run_opencode(args, session, short, row, text, None, who=_who())
     return _quiet_async(work)
 

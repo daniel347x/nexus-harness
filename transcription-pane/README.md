@@ -46,14 +46,19 @@ orange on a gradient—growing slightly larger and glowing brighter, and pulsing
 the active Neon account's weekly use is ≥60% and its week-average pace would run out before the deterministic weekly
 reset; safe pace, brief spikes, unknown, stale and erroring readings stay quiet, and the hover text reports room left,
 reset, pace run-out, the 5h window, or why no warning is shown (browser-only; activate with a guarded pane-server restart, then a desktop page reload). The separate
-**#** button immediately to its left counts the machine's
-live processes whose executable is exactly `agy` or a path ending `/agy`, through `oc.sh neon_close --open --json`.
-It shows **0 Neon sessions open: safe to sign in**, or the nonzero count and **not safe to sign in**, in large text,
-then names each process by program handle and phrase, a known standing role, or **quick session**. An unmatched
-process says **not on the host's list**; host records enrich names but never decide the count. Each press reads
-again without a cache or timeout; an unreadable count is unavailable, never zero. Copy remains a separate plain
-copy, with no confirmation or state gate. This census endpoint needs the guarded pane-server restart after
-publication, then a desktop page reload. **Usage**, right of the header's **Status**, shows or hides the Claude
+**#** button immediately to its left reads open Neon and Claude sessions together, with independent results and
+reading times together above collapsed session details in one popover. Neither reads until clicked; each press reads again without a cache or timeout,
+shows **Checking…** while waiting and **unavailable** on failure, never an invented zero. The button keeps its
+original title-bar slot, without moving the panes. Neon reuses `oc.sh neon_close --open --json`:
+the session figure counts distinct execution ids among exact live `agy` executables; each process with an
+unreadable id counts separately. The raw process count remains secondary detail, with each session's PIDs,
+program phrase or standing role and any **not on the host's list** warning. Host records enrich names but never
+decide either Neon count. **Safe to sign in** means zero live `agy` processes, not zero host records or readable
+ids; otherwise it says **not safe to sign in**. Claude reuses `oc.sh unbog show --json`, paging the existing live
+host list and counting sessions not proved closed, including idle sessions; unknown ownership stays labelled.
+No new host API or automatic closer is involved. Copy remains separate and ungated.
+Activate with the guarded pane-server restart after publication, then desktop and `/m` page reloads.
+**Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
 Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **?** after ☀
 at the end of the top row), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.

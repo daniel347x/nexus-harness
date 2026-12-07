@@ -1,4 +1,8 @@
 """oc_unbog: the operator's by-hand way to see and clear what blocks the guarded Claude host restart."""
+import json
+
+import pytest
+
 import oc_unbog as U
 from claude_headless.client import QUESTIONS, HostError
 from claude_headless.errors import UNKNOWN_METHOD
@@ -93,3 +97,61 @@ def test_an_explicit_control_uses_required_call_while_a_status_view_stays_fast(m
 def test_usage_without_a_verb_exits_2(capsys):
     assert U.main([]) == 2
     assert 'oc.sh unbog show' in capsys.readouterr().out
+
+
+def test_json_open_count_pages_the_live_list_and_excludes_only_proved_gone(capsys):
+    rows = [
+        {**MANAGER, 'pid': 42, 'first_launched_at': 1},
+        {**STUCK, 'pid': 42},
+        {'execution_id': 'cc-unknown', 'owner': 'unknown', 'state': 'ownership_unknown'},
+        {'execution_id': 'cc-draining', 'owner': 'draining', 'state': 'exited_draining'},
+        {'execution_id': 'cc-collected', 'owner': 'gone', 'state': 'exited',
+         'pending_message_uuids': ['stale marker']},
+    ]
+    class Paged:
+        def __init__(self):
+            self.calls = []
+        def call(self, method, **params):
+            self.calls.append((method, params))
+            assert method == 'list' and params['live'] is True and params['summary'] is True
+            assert 'all' not in params
+            if params['cursor'] is None:
+                return {'records': rows[:2], 'has_more': True, 'cursor': 'next'}
+            assert params['cursor'] == 'next'
+            return {'records': rows[2:], 'has_more': False, 'cursor': None}
+    client = Paged()
+    reading = U.show(client, json_output=True)
+    assert reading['ok'] is True and reading['count'] == 4
+    assert len(client.calls) == 2
+    assert [r['execution_id'] for r in reading['sessions']] == ['cc-2', 'cc-1', 'cc-unknown', 'cc-draining']
+    assert all(set(row) == {'execution_id', 'label', 'pid', 'owner'} for row in reading['sessions'])
+    assert json.loads(capsys.readouterr().out) == reading
+
+
+@pytest.mark.parametrize('rows', [[], [{'execution_id': 'cc-one', 'owner': 'host', 'state': 'ready'}]])
+def test_json_cli_reads_only_and_returns_real_zero_or_one(monkeypatch, capsys, rows):
+    client = FakeClient(rows)
+    monkeypatch.setattr(U, 'Client', lambda *_: client)
+    assert U.main(['show', '--json']) == 0
+    reading = json.loads(capsys.readouterr().out)
+    assert reading['count'] == len(rows) and reading['ok'] is True
+    assert [method for method, _ in client.calls] == ['list']
+
+
+@pytest.mark.parametrize('rows', [
+    [{'owner': 'host'}], [{'execution_id': 'cc-one'}, {'execution_id': 'cc-one'}], ['not a record'],
+])
+def test_json_malformed_inventory_is_unavailable_not_a_partial_count(capsys, rows):
+    reading = U.show(FakeClient(rows), json_output=True)
+    assert reading['ok'] is False and 'count' not in reading
+    assert json.loads(capsys.readouterr().out) == reading
+
+
+def test_json_failure_never_prints_private_host_error_text(monkeypatch, capsys):
+    class Down:
+        def call(self, *_args, **_kwargs):
+            raise OSError('PRIVATE_TOKEN from socket failure')
+    monkeypatch.setattr(U, 'Client', lambda *_: Down())
+    assert U.main(['show', '--json']) == 1
+    text = capsys.readouterr().out
+    assert 'PRIVATE_TOKEN' not in text and 'count' not in json.loads(text)

@@ -864,9 +864,23 @@ def identity(s):
                                          f"fork_mode {md['fork_mode']}" if md.get("fork_mode") else None) if v)
 
 
-def inbox_lines(inbox: dict | None, by_id: dict) -> list[str]:
-    """The engine's watches (oc_inbox_agent.watch_report: its keeper and each watched program, owner the Manager on
+def _watch_active(w: dict, active: set[str] | None = None) -> bool:
+    """True when an engine watch is actively waiting (open and never rung, fork-claimed, or its target is active)."""
+    if w.get("state") != "open":
+        return False
+    if not w.get("rang_at") or w.get("claimed_by"):
+        return True
+    target = w.get("target")
+    if active is not None:
+        return bool(target and target in active)
+    return w.get("kind") not in ("finished", "result")
+
+
+def inbox_lines(inbox: dict | None, by_id: dict, *, active: set[str] | None = None,
+                collapse_all: bool = False) -> list[str]:
+    """The engine's watches (oc_inbox_agent.watch_report: its keeper and watched programs, owner the Manager on
     duty), listed beside the Managers' bells and never registered as a Manager waiter."""
+    from oc_common import cap_line, cap_list
     watches = (inbox or {}).get("watches") or []
     keeper = (inbox or {}).get("keeper") or {}
     if not watches and not keeper.get("live"):
@@ -876,7 +890,16 @@ def inbox_lines(inbox: dict | None, by_id: dict) -> list[str]:
              f"  keeper · {'live' if keeper.get('live') else 'down'}" + (f" · pid {keeper['pid']}" if keeper.get("pid")
                                                                           else "")
              + (f" · {keeper['why']}" if keeper.get("why") else "")]
-    for w in watches:
+    if collapse_all:
+        active_count = sum(1 for w in watches if _watch_active(w, active))
+        noun = f"engine {'watch' if len(watches) == 1 else 'watches'} ({active_count} active)"
+        shown, more = cap_list(watches, 0, flag="oc.sh inbox_agent watches", noun=noun)
+    else:
+        shown = [w for w in watches if _watch_active(w, active)]
+        omitted = len(watches) - len(shown)
+        more = cap_line(omitted, flag="oc.sh inbox_agent watches",
+                        noun="rang/idle watch" if omitted == 1 else "rang/idle watches")
+    for w in shown:
         target = w.get("target")
         lines.append(f"  {w.get('program') or '-'} · "
                      + (f"{target} · {identity(by_id[target])}" if target in by_id else target or "its Conductor not "
@@ -887,10 +910,20 @@ def inbox_lines(inbox: dict | None, by_id: dict) -> list[str]:
                      + (f" · rang {time.strftime('%H:%M', time.gmtime(w['rang_at']))} UTC ({w.get('kind')})"
                         if w.get("rang_at") else "")
                      + (f" · its stop goes to fork {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
+    if more:
+        lines.append("  " + more)
     return lines
 
 
-def render(managers, scopes, bells, started, sessions, notes, now, coverage_bells=None, registry=None, inbox=None):
+# @beacon[
+#   id=oc-doorbells@render,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Render Manager doorbells, engine watch status/count, and started sessions with watched/unwatched coverage and re-arm lines; collapses quiet Managers under --all and collapses engine watches (--session/--manager to one count line; bare/--all to active open watches plus one count line for rang/idle watches) via oc_common.cap_line/cap_list.,
+# ]
+def render(managers, scopes, bells, started, sessions, notes, now, coverage_bells=None, registry=None, inbox=None,
+           *, active=None, collapse_watches=False, collapse_quiet_managers=False):
+    from oc_common import cap_line
     by_id = {s["id"]: s for s in sessions}
     coverage_bells = bells if coverage_bells is None else coverage_bells
     waiters = resolved_waiters(list(registry or []), sessions)
@@ -905,32 +938,44 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
                 else ""), "", "Live doorbells:"]
     if not managers:
         lines.append("  (none)")
-    for eid in managers:
-        scope = scopes[eid]
-        title = plain(scope["title"])
-        if not title:
-            title = session_name(scope["record"]) if scope.get("backend") == "claude" else (
-                "Antigravity Manager" if scope.get("backend") == "antigravity" else "OpenCode Manager")
-        lines.append(f"  {eid} · {title}" + (
-            " (Antigravity)" if scope.get("backend") == "antigravity" else
-            " (OpenCode)" if scope.get("backend") == "opencode" else ""))
-        own = [b for b in bells if b["manager"] == eid]
-        if not own:
-            lines.append("    (none)")
-        for b in own:
-            targets = []
-            for call in b["targets"]:
-                target = call["target"]
-                targets.append(target + (" · " + identity(by_id[target]) if target in by_id else ""))
-            lines.append(f"    {b['id']} · {b['kind']} · {'; '.join(targets) or b['description']} · "
-                         f"age {age(b['task'].get('started_at'), now)}")
-            if b["label"]:
-                lines.append(f"      {plain(b['label'])}")
-            if not b["targets"] or b["note"]:
-                lines.append(f"      exposed: {plain(b['command']) or plain(b['source']) or '(no tool input)'}")
-            if b["note"]:
-                lines.append("      " + b["note"])
-    lines.extend(inbox_lines(inbox, by_id))
+    else:
+        quiet = 0
+        shown_managers = 0
+        for eid in managers:
+            own = [b for b in bells if b["manager"] == eid]
+            if collapse_quiet_managers and not own:
+                quiet += 1
+                continue
+            shown_managers += 1
+            scope = scopes[eid]
+            title = plain(scope["title"])
+            if not title:
+                title = session_name(scope["record"]) if scope.get("backend") == "claude" else (
+                    "Antigravity Manager" if scope.get("backend") == "antigravity" else "OpenCode Manager")
+            lines.append(f"  {eid} · {title}" + (
+                " (Antigravity)" if scope.get("backend") == "antigravity" else
+                " (OpenCode)" if scope.get("backend") == "opencode" else ""))
+            if not own:
+                lines.append("    (none)")
+            for b in own:
+                targets = []
+                for call in b["targets"]:
+                    target = call["target"]
+                    targets.append(target + (" · " + identity(by_id[target]) if target in by_id else ""))
+                lines.append(f"    {b['id']} · {b['kind']} · {'; '.join(targets) or b['description']} · "
+                             f"age {age(b['task'].get('started_at'), now)}")
+                if b["label"]:
+                    lines.append(f"      {plain(b['label'])}")
+                if not b["targets"] or b["note"]:
+                    lines.append(f"      exposed: {plain(b['command']) or plain(b['source']) or '(no tool input)'}")
+                if b["note"]:
+                    lines.append("      " + b["note"])
+        if collapse_quiet_managers and not shown_managers:
+            lines.append("  (none)")
+        more_quiet = cap_line(quiet, flag="", noun="quiet manager" if quiet == 1 else "quiet managers")
+        if more_quiet:
+            lines.append("  " + more_quiet)
+    lines.extend(inbox_lines(inbox, by_id, active=active, collapse_all=collapse_watches))
     lines.extend(["", "Started: running / scheduled / liveness unknown (idle is not an accepted Result):"])
     if not started:
         lines.append("  (none)")
@@ -970,7 +1015,7 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 #   id=oc-doorbells@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only Manager doorbell inventory across Claude OpenCode and Antigravity: reuse stored native role and parent selections, existing runtime task readers and lock-free waiter proof, retain independent backend UNKNOWNs, and list engine watches without registering sending or re-arming anything.,
+#   comment=Read-only Manager doorbell inventory across Claude OpenCode and Antigravity: reuse stored native role and parent selections, existing runtime task readers and lock-free waiter proof, retain independent backend UNKNOWNs, and show concise engine watches (count line for --session/--manager; active open watches plus rang/idle count line for bare/--all) and quiet-manager collapsing under --all without registering sending or re-arming anything.,
 # ]
 def main(argv=None, *, environ=None):
     """List selected typed Managers and their existing task or waiter evidence on each runtime."""
@@ -1127,12 +1172,17 @@ def main(argv=None, *, environ=None):
             inbox = oc_inbox_agent.watch_report()
         except Exception as e:  # noqa: BLE001
             notes.append("The engine's watches UNKNOWN: " + (plain(e) or type(e).__name__))
-        watched = [w.get("target") for w in (inbox or {}).get("watches") or []]
+        collapse_watches = args.session is not None or bool(args.manager)
+        watched = [] if collapse_watches else [
+            w.get("target") for w in (inbox or {}).get("watches") or []
+            if _watch_active(w, active)
+        ]
         if call is not None and any(t not in {s["id"] for s in sessions} for t in watched if t):
             sessions = sessions + sessions_from([r for r in related_records(call, [], ids=watched)
                                                  if r["execution_id"] not in {s["id"] for s in sessions}], [])
         print(render(managers, {**scopes, **agy_scopes, **oc_scopes}, bells, started, sessions, notes, time.time(),
-                     coverage_bells, registry, inbox=inbox))
+                     coverage_bells, registry, inbox=inbox, active=active,
+                     collapse_watches=collapse_watches, collapse_quiet_managers=bool(args.all)))
         return 1 if any("UNKNOWN" in n or "incomplete" in n or "liveness" in n for n in notes) else 0
     except (oc_backend.SeatError, ValueError, OSError) as e:
         print("oc.sh doorbells: " + str(e), file=sys.stderr)

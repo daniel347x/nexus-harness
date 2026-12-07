@@ -1816,10 +1816,11 @@ exposes no catalog receipt over ACP. Missing or changed diagnostic formats remai
 unavailable in `mcp_preload`, and normal successful setup retains that qualification.
 `ready` means setup and applied choices verified, not work done. The host's `phase`
 owns native work/task/wake state; job collection also requires its socket Result and no required incomplete
-delivery. Ordinary wait emits one bounded final summary, not per-lap delivery inventories: host/native identities,
-generation, work and collection qualifiers, delivery counts, at most three priority result samples and retained
-run/artifact paths. Full proof arrays stay in the existing host records and explicit `seat info agy-UUID`
-inspection (potentially large; redirect to a file). Result tails and numeric wait outcomes are unchanged.
+delivery. Ordinary wait emits the concise outcome line and `--tail` Result excerpt (pointing to
+`seat info agy-UUID --diagnostics` on attention or failure, with deduplicated reasons once). `seat info agy-UUID`
+prints concise status by default (`--tail N` reads the committed `turn_reply`); full diagnostics and proof arrays
+stay in the existing host records and explicit `seat info agy-UUID --diagnostics` inspection (potentially large;
+redirect to a file). Result tails and numeric wait outcomes are unchanged.
 Operator output retains delivery and context qualifications. Native `fork`, `resume` and `load` (`antigravity_native_fork`/`_resume`/`_load`, `agy_lifecycle.py`, contract [ap:YZLENT] §3.5.5) use ACP `session/fork`, `session/resume` and `session/load` with distinct child ownership, new generation bindings, verified choice readback and honest uncertain delivery (`oc_seat` `fork --base`/`--self`, `wait --fork`, `forks`, `resume`).
 
 A gone native owner never reports its historical own turn as running: positive settled completion
@@ -2161,7 +2162,8 @@ labels a Claude lead seat `pre_pass: true` (an OpenCode agent refuses); `resume`
 base's Y KT (Z%), wrote W KT`, with ` · warm: no extra cost` appended on HIT: the fork's first completed
 call read at least 95% of the base's last
 occupancy (input + cache read + cache write of the base's last completed call when it was forked), else MISS
-(cold after an hour, or another model); `not measured yet` before that call. A host without `seat_fork` refuses
+(cold after an hour, or another model); `not measured yet` before that call. A fork that ended before its first
+message is forked again by `resume`. A host without `seat_fork` refuses
 (exit 8) until Dan's guarded host restart.
 
 **Owned fork-base warmth.** All native seat/pre-pass forks now use the same `capture_fork_account`

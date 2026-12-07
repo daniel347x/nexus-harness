@@ -151,3 +151,19 @@ def test_steering_a_conductor_whose_last_input_was_withheld_says_so_and_delivers
     assert "was never delivered" in out and stuck in out and RELEASE in out
     assert steer_env.host.steered == [MESSAGE] and steer_env.host.sent == []      # the steer; nothing resent
     assert "✅ delivered" in out
+
+
+def test_steering_a_conductor_whose_last_input_was_uncertain_warns_on_one_line_in_compact_receipt(steer_env):
+    eid, rec = conductor(steer_env)
+    steer_env.host.auto_ack = False
+    stuck = str(uuid.uuid4())
+    steer_env.host.receipts[stuck] = stuck_receipt(stuck, "uncertain")
+    rec.update(pending_message_uuids=[stuck], last_input_uuid=stuck)
+    code, out = steer(steer_env)
+    assert code == 0, out
+    warn_lines = [line for line in out.splitlines() if "may not have reached" in line]
+    assert len(warn_lines) == 1
+    assert warn_lines[0].lstrip().startswith("⚠️ ") and stuck in warn_lines[0] and RELEASE in warn_lines[0]
+    assert f"resolve {eid} {RELEASE}" in warn_lines[0]
+    assert "✅ delivered" in out
+    assert "=" * 10 not in out and "-" * 10 not in out and "Max quota" not in out

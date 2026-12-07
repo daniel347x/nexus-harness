@@ -346,7 +346,8 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch):
     assert host.writes[0]["message_uuid"] == first["message_id"]
     assert host.writes[0]["stamp"] == first["stamp"]
     assert len(host.writes) == 1
-    assert "registered" in capsys.readouterr().out
+    start_out = capsys.readouterr().out
+    assert f"⚡ QUICK WORKER {eid}" in start_out and "durable admission" not in start_out
 
     assert oc_seat.main(["info", eid]) == 0
     info = capsys.readouterr().out
@@ -461,7 +462,7 @@ def test_required_incomplete_delivery_is_never_success(host, delivery_state, cap
         {"result_id": "result-1", "tool_call_id": "call-1", "source_bytes": 323239,
          "state": delivery_state, "reason": "No consuming invocation proof"}]})
     assert oc_seat.main(["wait", eid, "--max", "0"]) == 4
-    assert oc_seat.main(["info", eid]) == 0
+    assert oc_seat.main(["info", eid, "--diagnostics"]) == 0
     output = capsys.readouterr().out
     assert delivery_state in output and "call-1" in output and "323239" in output
 

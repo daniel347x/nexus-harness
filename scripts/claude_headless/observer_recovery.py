@@ -78,7 +78,7 @@ def _group(row):
 #   id=opc@observer_recovery_route,
 #   slice_labels=opc-basic,opc-claude-restart,opc-addressing,
 #   kind=ast,
-#   comment=Classifies a Conductor session id for restart recovery notices; currently recognizes only cc- and ses_, raising ValueError on Antigravity/Neon (agy-) Conductors.,
+#   comment=Classifies a Conductor session id for restart recovery notices across all three backends: cc- (claude), agy- (antigravity), and ses_ (opencode).,
 # ]
 def _route(value):
     if value is None:
@@ -93,6 +93,7 @@ def _route(value):
     if not isinstance(sid, str) or not sid:
         raise ValueError('current-Conductor resolver returned no session identity')
     backend = value.get('backend') or ('claude' if sid.startswith('cc-') else
+                                     'antigravity' if sid.startswith('agy-') else
                                      'opencode' if sid.startswith('ses_') else None)
     if not backend:
         raise ValueError('current-Conductor resolver returned no backend identity')

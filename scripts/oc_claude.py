@@ -1477,7 +1477,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Observe Claude lifecycle through state and conditional recovery, receipt or input reads with 5 s sleeps; UNKNOWN retries to the caller deadline and done never closes the process. Final-text collectors announce turn end rather than report success; preserve waiting and 0/2/4/5/9 exits.,
+#   comment=Observe Claude lifecycle through state and conditional recovery, receipt or input reads with 5 s sleeps; prints concise outcome and final message on done (no quota banner except while recovering) and deduplicated reasons on attention; preserves 0/2/4/5/9 exits and never closes the process.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -1485,7 +1485,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
     """Observe until done / attention, or until max_s; exit codes as above. A host that cannot be reached is UNKNOWN,
     observed again until max_s (a restarting host reconciles its records), never "done". `superseded` (a Manager's
     doorbell, oc_doorbell) returns the handed-over line once a newer Manager has taken it: printed, exit 9.
-    Quota lines describe this generation's account, including after a default-only switch.
+    Quota lines print only while recovering on this generation's account.
     Typed end facts are available through seat_turn.turn_end, not a prompt-bound side channel."""
     h = (execution_id or "").strip().strip("`'\"")
     body = (h[3:] if h.startswith("cc-") else h).lower()
@@ -1527,10 +1527,9 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             if (record.get("labels") or {}).get("fork_source") in ("manager", "conductor") and not final:
                 out(f"⚠️ needs attention: {eid} ended without a final Result.")
                 return EXIT_ATTENTION
+            sock = f" · socket {record['socket']}" if record.get("socket") else ""
             out((f"✅ {eid} done" if result_text is None else f"· {eid} turn ended")
-                + f" · {describe(record)} · socket {record.get('socket') or '—'} · generation "
-                f"{record.get('generation')} · Max subscription (no per-call charge)")
-            out("   " + _quota(host, record))
+                + f" · {describe(record)}{sock}")
             if fork := fork_cache(record):
                 out("   " + fork["line"])
             if notice := fork_notice_line(record):
@@ -1540,7 +1539,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             return EXIT_DONE
         if phase == "attention":
             out(f"⚠️  {eid} NEEDS ATTENTION · {describe(record)} · socket {record.get('socket') or '—'}")
-            for reason in reasons:
+            for reason in _dedupe_reasons(reasons):
                 out(f"   - {reason}")
             if record.get("pending_recovery") and (recovery or {}).get("status") == "blocked":
                 out(f"   after inspecting: `{HINT} resolve {eid} --recovery {record['pending_recovery']} --note-file ‹file›`")

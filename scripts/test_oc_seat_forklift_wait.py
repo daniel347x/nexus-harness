@@ -316,7 +316,7 @@ def test_a_quick_programs_default_doorbell_rings_at_its_launch_when_the_forklift
     out = capsys.readouterr().out
     assert f"🚀 launched: {cid} · [ap:ROOT20] · quick" in out
     assert "🔔 no RING line in its final message: this doorbell rings now" in out
-    assert f"🛎️ No doorbell: nothing will wake you when {cid} stops" in out           # nothing watches the program
+    assert "🛎️ No doorbell (" in out           # nothing watches the program
     assert f"oc_seat.sh wait {cid} --max 3000 --tail 20000`" in out
 
 
@@ -333,8 +333,8 @@ def test_two_programs_ring_once_now_with_every_launch_line_and_one_claude_plus_o
     out = capsys.readouterr().out
     assert f"🚀 launched: {a['execution_id']} · [ap:ROOT10] · quick\n" in out
     assert f"🚀 launched: {b['execution_id']} · [ap:ROOT11] · full\n" in out
-    assert f"🛎️ No doorbell: nothing will wake you when {a['execution_id']} stops" in out   # the unwatched quick one
-    assert f"nothing will wake you when {b['execution_id']} stops" not in out
+    assert "🛎️ No doorbell (" in out and f"oc_seat.sh wait {a['execution_id']}" in out   # the unwatched quick one
+    assert f"oc_seat.sh wait {b['execution_id']}" not in out
     world["host"] = Host()
     add(world, conductor(12))
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: world["host"])
@@ -390,7 +390,7 @@ def test_max_in_either_phase_is_2_with_the_exact_re_arm(world, monkeypatch, caps
     for phase2_code in (2, 5):
         code, _ = run(world, monkeypatch, {FORK: 0, cid: phase2_code}, max_s=60, doorbell="program")
         assert code == phase2_code
-        assert f"🛎️ No doorbell: nothing will wake you when {cid} stops" in (out := capsys.readouterr().out)
+        assert "🛎️ No doorbell (" in (out := capsys.readouterr().out)
         assert f"oc_seat.sh wait {cid} --max 60 --tail 20000`" in out         # the re-arm keeps the whole message
         assert "📌" not in out and world["reads"] == []                      # still running: no result line
     code, _ = run(world, monkeypatch, {FORK: 2}, max_s=60, doorbell="program")

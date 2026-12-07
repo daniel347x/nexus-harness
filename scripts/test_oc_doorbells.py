@@ -412,7 +412,6 @@ def test_another_managers_doorbell_counts_as_watched_without_showing_it_as_ours(
 
 
 def test_the_engines_watches_are_listed_never_registered_and_what_it_watches_counts_as_watched():
-    import time
     s = session(FORK, kind="fork", forked_from=M)
     item = {"session": s, "kind": "fork", "via": M}
     rang = 1_795_000_000
@@ -425,8 +424,8 @@ def test_the_engines_watches_are_listed_never_registered_and_what_it_watches_cou
     assert ("The engine's watches (for the Manager on duty: a change of state reaches it, the inbox's batch while "
             "it covers, else the primary at once):") in output
     assert "  keeper · live · pid 4242" in output and "  [ap:PROGQ1] · " + FORK in output
-    assert (f"  [ap:PROGF1] · ses_full1 · rang · rang {time.strftime('%H:%M', time.gmtime(rang))} UTC (finished)"
-            in output)
+    assert "[ap:PROGF1]" not in output
+    assert "  +1 more rang/idle watch · oc.sh inbox_agent watches" in output
     assert "watched · engine/watch" in output and "re-arm:" not in output
     quiet = {"keeper": {"live": False, "pid": None, "why": ""}, "watches": []}
     assert db.render([M], scopes(record()), [], [], [], [], 165, inbox=quiet) == \
@@ -786,3 +785,137 @@ def test_main_refuses_a_calling_opencode_manager_when_the_session_list_is_unread
     monkeypatch.setattr(db, "oc_list", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
     assert db.main([], environ={"OPENCODE_SESSION_ID": OP}) == 1
     assert "OpenCode sessions UNKNOWN" in capsys.readouterr().err
+
+
+def test_session_and_manager_modes_collapse_engine_watches_to_one_cap_line(monkeypatch, capsys):
+    import sys
+    import oc_inbox_agent
+    import oc_seat
+    sys.path.append(str(db.REPO / "transcription-pane"))
+    from claude_launch import SessionNames
+
+    watched_prog = "cc-66666666-6666-4666-8666-666666666666"
+    rows = [
+        record(M, labels={"manager_session": "375"},
+               background_tasks={"t1": task(f"bash oc.sh seat wait --fork {FORK} --max 3000")}),
+        record(FORK, "worker", forked_from=M, native_session_state="running",
+               labels={"kind": "fork", "manager_session": "375"}),
+        record(LIFT, "worker", forked_from=M, native_session_state="running",
+               labels={"kind": "fork", "manager_session": "375"}),
+        record(watched_prog, "conductor", native_session_state="running", program="[ap:ACTV01]",
+               labels={"kind": "conductor", "launched_by": LIFT, "quick_program": True}),
+    ]
+    inbox = {
+        "keeper": {"live": True, "pid": 4242, "why": "the engine's keeper runs (pass 99)"},
+        "watches": [
+            {"key": "ACTV01", "program": "[ap:ACTV01]", "target": watched_prog, "state": "open", "waiting": True},
+            {"key": "OLD001", "program": "[ap:OLD001]", "target": "ses_old1", "state": "open", "waiting": True,
+             "rang_at": 1_795_000_000, "kind": "finished"},
+            {"key": "RANG01", "program": "[ap:RANG01]", "target": "ses_rang1", "state": "rang", "waiting": False,
+             "rang_at": 1_795_000_100, "kind": "result"},
+        ],
+    }
+    host = Host(rows)
+    monkeypatch.setattr(db.oc_backend, "connect", lambda *a, **k: host)
+    monkeypatch.setattr(db, "oc_list", lambda *a, **k: [])
+    monkeypatch.setattr(db, "oc_get", lambda *a, **k: {})
+    monkeypatch.setattr(oc_seat, "live_manager_forks", lambda *a: [])
+    monkeypatch.setattr(oc_seat, "launched_conductors", lambda *a, **k: ([], None))
+    monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: inbox)
+    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-375"})
+    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {M[3:]: "375"})
+
+    for argv in (["--session", "375"], ["--manager", M]):
+        assert db.main(argv, environ={}) == 0
+        out = capsys.readouterr().out
+        assert out.startswith("1 doorbells live · 1 started session unwatched · the engine watches 3")
+        assert f"  {M} · Manager-Session-375" in out
+        assert "  keeper · live · pid 4242 · the engine's keeper runs (pass 99)" in out
+        assert "  +3 more engine watches (1 active) · oc.sh inbox_agent watches" in out
+        assert "[ap:OLD001]" not in out and "[ap:RANG01]" not in out
+        # Engine watch still marks started session covered without dumping watch rows.
+        assert f"{watched_prog} · quick program · watched · engine/watch" in out
+        assert f"{LIFT} · forklift · unwatched" in out
+        assert f"re-arm: oc.sh seat wait --fork {LIFT} --max 3000" in out
+        assert "each one's re-arm line above" in out
+
+
+def test_bare_doorbells_shows_active_watches_and_collapses_rang_and_idle_watches(monkeypatch, capsys):
+    import sys
+    import oc_inbox_agent
+    import oc_seat
+    sys.path.append(str(db.REPO / "transcription-pane"))
+    from claude_launch import SessionNames
+
+    resumed_cond = "cc-66666666-6666-4666-8666-666666666666"
+    rows = [
+        record(M, labels={"manager_session": "376"}),
+        record(resumed_cond, "conductor", native_session_state="running", program="[ap:RESUM1]",
+               labels={"kind": "conductor"}),
+    ]
+    inbox = {
+        "keeper": {"live": True, "pid": 4242, "why": "running"},
+        "watches": [
+            {"key": "FRESH1", "program": "[ap:FRESH1]", "target": "agy-fresh", "state": "open", "waiting": True},
+            {"key": "CLAIM1", "program": "[ap:CLAIM1]", "target": "cc-claim", "state": "open", "waiting": True,
+             "rang_at": 1_795_000_000, "kind": "result", "claimed_by": LIFT},
+            {"key": "RESUM1", "program": "[ap:RESUM1]", "target": resumed_cond, "state": "open", "waiting": True,
+             "rang_at": 1_795_000_000, "kind": "result"},
+            {"key": "IDLE01", "program": "[ap:IDLE01]", "target": "ses_idle1", "state": "open", "waiting": True,
+             "rang_at": 1_795_000_000, "kind": "finished"},
+            {"key": "RANG01", "program": "[ap:RANG01]", "target": "ses_rang1", "state": "rang", "waiting": False,
+             "rang_at": 1_795_000_100, "kind": "result"},
+        ],
+    }
+    monkeypatch.setattr(db.oc_backend, "connect", lambda *a, **k: Host(rows))
+    monkeypatch.setattr(db, "oc_list", lambda *a, **k: [])
+    monkeypatch.setattr(db, "oc_get", lambda *a, **k: {})
+    monkeypatch.setattr(oc_seat, "live_manager_forks", lambda *a: [])
+    monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: inbox)
+    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-376"})
+    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {M[3:]: "376"})
+
+    assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
+    out = capsys.readouterr().out
+    assert "  [ap:FRESH1] · agy-fresh · open · the keeper looks at it" in out
+    assert f"  [ap:CLAIM1] · cc-claim · open · the keeper looks at it" in out and f"fork {LIFT}'s doorbell" in out
+    assert f"  [ap:RESUM1] · {resumed_cond}" in out
+    assert "[ap:IDLE01]" not in out and "[ap:RANG01]" not in out
+    assert "  +2 more rang/idle watches · oc.sh inbox_agent watches" in out
+
+
+def test_all_mode_collapses_quiet_managers_with_cap_line(monkeypatch, capsys):
+    import sys
+    import oc_inbox_agent
+    import oc_seat
+    sys.path.append(str(db.REPO / "transcription-pane"))
+    from claude_launch import SessionNames
+
+    third = "cc-99999999-9999-4999-8999-999999999999"
+    rows = [
+        record(M, labels={"manager_session": "376"},
+               background_tasks={"t1": task(f"bash oc.sh seat wait {SEAT} --max 3000")}),
+        record(OTHER, labels={"manager_session": "375"}),
+        record(third, labels={"manager_session": "374"}),
+    ]
+    monkeypatch.setattr(db.oc_backend, "connect", lambda *a, **k: Host(rows))
+    monkeypatch.setattr(db, "oc_list", lambda *a, **k: [])
+    monkeypatch.setattr(db, "oc_get", lambda *a, **k: {})
+    monkeypatch.setattr(oc_seat, "live_manager_forks", lambda *a: [])
+    monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: {})
+    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-376",
+                                                        OTHER[3:]: "Manager-Session-375",
+                                                        third[3:]: "Manager-Session-374"})
+    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {})
+
+    assert db.main(["--all"], environ={}) == 0
+    out = capsys.readouterr().out
+    assert f"  {M} · Manager-Session-376" in out
+    assert OTHER not in out and third not in out
+    assert "  +2 more quiet managers" in out
+
+    # When zero Managers have live doorbells under --all, keep explicit (none) plus the count line.
+    rows[0]["background_tasks"] = {}
+    assert db.main(["--all"], environ={}) == 0
+    out = capsys.readouterr().out
+    assert "Live doorbells:\n  (none)\n  +3 more quiet managers" in out
