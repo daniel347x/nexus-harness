@@ -14,9 +14,10 @@ Meta keys read here, as the readers write them:
   L5  outcome, bar, bar_met, rests_on  -> the ruling label and header
   L6  (title and ap only)
 
-hit_header is one line: its bracketed label first, then the date in
-America/New_York with EST/EDT and the age in days, then where it lives, then
-the ranks that brought it. hit_json carries the same label without brackets.
+hit_header is one concise line: its bracketed level/authority label first, then
+the date in America/New_York with EST/EDT and age in days, then its compact
+location (plus non-default author/kind, live badge, or claim freshness when
+relevant). hit_json carries the same label without brackets plus full fields.
 """
 from __future__ import annotations
 
@@ -507,49 +508,35 @@ def _doc_id(hit: dict, pattern: str) -> str | None:
     return found.group(0) if found else None
 
 
-def _rest_short(entry) -> str | None:
-    if isinstance(entry, dict):
-        ref = entry.get("ref") or entry.get("id") or entry.get("climbs_to")
-        level = entry.get("level")
-    else:
-        ref, level = str(entry), None
-    if not ref:
-        return None
-    text = str(ref)
-    if text.startswith("claim:"):
-        found = re.search(r"CLM-\d{8}-\d{3}", text)
-        if found:
-            return found.group(0)
-    if text.startswith("ruling:"):
-        found = re.search(r"DR-\d{8}-\d{3}", text)
-        if found:
-            return found.group(0)
-    if level == 1:
-        short = _turn_short(text)
-        return f"L1 turn {short}" if short else _clean(text)
-    return _clean(text)
+TITLE_CAP = 80
+
+
+def _clip_title(text: str, limit: int = TITLE_CAP) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1].rstrip() + "…"
 
 
 def _when(hit: dict, meta: dict, level: int, now_ms: int) -> list[str]:
     ts = _event_ts(hit, meta)
     if level == 3 and _stream_root(hit, meta):
         modified = _int_ts(hit.get("modified_ts")) or ts
-        first = (f"modified {_stamp(modified)}" if modified is not None
-                 else "modified date unknown")
-        return [first, f"{int(_age(modified, now_ms))} d ago", "no date per line"]
+        first = (f"modified {_stamp(modified)} ({int(_age(modified, now_ms))}d)"
+                 if modified is not None else "modified date unknown")
+        return [first, "no date per line"]
     if level == 3 and _book_record(hit, meta):
         created = _int_ts(meta.get("program_created")) or ts
         if created is None:
             return ["program created date unknown"]
         updated = (_int_ts(hit.get("modified_ts")) or _int_ts(meta.get("updated_ts"))
                    or created)
-        return [f"program created {_day(created)} ({int(_age(created, now_ms))} d ago)",
+        return [f"program created {_day(created)} ({int(_age(created, now_ms))}d)",
                 f"updated {_stamp(updated)}"]
     if ts is None:
         return ["date unknown"]
     if level == 4:
-        return [f"said {_day(ts)} ({int(_age(ts, now_ms))} d ago)"]
-    return [_stamp(ts), f"{int(_age(ts, now_ms))} d ago"]
+        return [f"said {_day(ts)} ({int(_age(ts, now_ms))}d)"]
+    return [f"{_stamp(ts)} ({int(_age(ts, now_ms))}d)"]
 
 
 def _location(hit: dict, meta: dict, level: int) -> list[str]:
@@ -559,13 +546,13 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
         if session:
             parts.append(session)
         if hit.get("kind") == "note":
-            place = _ap_title(hit, meta) or _clean(hit.get("path")) or _doc(hit)
-            return parts + ([place] if place else [])
-        turn, seq = _turn_short(hit), _seq(hit)
-        if turn:
-            parts.append(f"turn {turn}" + (f" ¶{seq}" if seq is not None else ""))
-        elif seq is not None:
-            parts.append(f"¶{seq}")
+            place = _ap_title(hit, meta) or _clean(hit.get("path"))
+            if place and not (session and place.startswith("Note on ")):
+                parts.append(_clip_title(place))
+            elif not parts:
+                doc = _doc(hit)
+                if doc:
+                    parts.append(_clip_title(doc))
         return parts
     if level == 2:
         parts = []
@@ -574,30 +561,31 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
             parts.append(session)
         place = _ap_title(hit, meta)
         if place:
-            parts.append(place)
+            parts.append(_clip_title(place))
         return parts
     if level == 3:
         if hit.get("kind") in ("assistant-turn", "reply-context", "note-summary"):
-            return [part for part in (_clean(hit.get("session")), _ap_title(hit, meta),
-                                      _doc(hit)) if part]
+            session = _clean(hit.get("session"))
+            if session:
+                return [session]
+            place = _ap_title(hit, meta)
+            return [_clip_title(place)] if place else []
         if _stream_root(hit, meta):
             place = _ap_title(hit, meta) or _clean(hit.get("path"))
-            return [place] if place else []
+            return [_clip_title(place)] if place else []
         parts = []
         program = _ap(hit.get("program") or meta.get("program"))
         if program:
             parts.append(f"program {program}")
         place = _ap_title(hit, meta) or _clean(hit.get("path"))
         if place:
-            parts.append(place)
+            parts.append(_clip_title(place))
         return parts
     if level == 4:
         parts = []
         holds = meta.get("holds_until")
         if holds:
-            parts.append(f"holds until {_until_day(holds)}")
-        else:
-            parts.append("holds until replaced")
+            parts.append(f"until {_until_day(holds)}")
         claim_id = _doc_id(hit, r"CLM-\d{8}-\d{3}")
         if claim_id:
             parts.append(claim_id)
@@ -610,7 +598,7 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
                 verified = bool(hit.get("verified") or _claim_verified(hit, meta)) and not meta.get("unverified")
             if short:
                 mark = "✓" if verified else "✗"
-                parts.append(f"quotes L1 turn {short} {mark}")
+                parts.append(f"quotes L1 {short} {mark}")
         return parts
     if level == 5:
         parts = []
@@ -628,32 +616,19 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
                 parts.append(f"bar {numbers} not met")
             else:
                 parts.append(f"bar {numbers}")
-        rests = meta.get("rests_on") or hit.get("rests_on")
-        if isinstance(rests, (list, tuple)) and rests:
-            short = _rest_short(rests[0])
-            if short:
-                more = len(rests) - 1
-                parts.append(f"rests on {short}" + (f" +{more}" if more else ""))
         ruling_id = _doc_id(hit, r"DR-\d{8}-\d{3}")
         if ruling_id:
             parts.append(ruling_id)
         return parts
     if level == 6:
         place = _ap_title(hit, meta) or _clean(hit.get("path"))
-        return [place] if place else []
+        return [_clip_title(place)] if place else []
     return []
 
 
 def _rank_line(hit: dict) -> str:
-    kw, meaning, live = _ranks(hit)
-    parts = []
-    if _num(kw) is not None:
-        parts.append(f"kw #{_num(kw)}")
-    if _num(meaning) is not None:
-        parts.append(f"meaning #{_num(meaning)}")
-    if live:
-        parts.append("live")
-    return " · ".join(parts)
+    _, _, live = _ranks(hit)
+    return "live" if live else ""
 
 
 # @beacon[
@@ -714,22 +689,28 @@ def label(hit: dict) -> str:
 #   id=opc-memory@hit_header,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Prints every hit with level kind author date age location and ranks; legacy undated notes say date unknown and agent-written context is never labelled as Dan.,
+#   comment=Prints one concise hit header with locked level/authority label, date/age, compact location, live badge and claim freshness; omits author/kind/scoring tails already implied by the label while keeping legacy undated notes and non-Dan markers explicit.,
 # ]
 def hit_header(hit: dict, now_ms: int | None = None) -> str:
-    """The one-line text header for one hit; search prints the text and ref below it."""
+    """The concise one-line text header for one hit; search prints text and ref below it."""
     now = int(now_ms) if now_ms is not None else int(time.time() * 1000)
     level = _level(hit)
     meta = _meta(hit)
     when = _when(hit, meta, level, now)
+    kind = str(hit.get("kind") or KINDS.get(level, ("other",))[0])
+    default_author = ("manager" if level == 3 and _stream_root(hit, meta)
+                      else KIND_AUTHORS.get(kind) or AUTHORS.get(level))
+    author = str(hit.get("author") or default_author)
     pieces: list[str] = []
     first = f"[{label(hit)}]"
     if when:
         first += " " + when[0]
     pieces.append(first)
     pieces.extend(when[1:])
-    pieces.append("author " + str(hit.get("author") or KIND_AUTHORS.get(hit.get("kind")) or AUTHORS.get(level)))
-    pieces.append("kind " + str(hit.get("kind") or KINDS.get(level, ("other",))[0]))
+    if author != default_author:
+        pieces.append("author " + author)
+    if level == 2 and kind != "anchor-point":
+        pieces.append(kind)
     pieces.extend(_location(hit, meta, level))
     ranks = _rank_line(hit)
     if ranks:

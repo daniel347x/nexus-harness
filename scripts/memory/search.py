@@ -502,7 +502,14 @@ def render_json(answer: Answer) -> str:
     return json.dumps(answer, ensure_ascii=False, indent=2)
 
 
+# @beacon[
+#   id=opc-memory@render_text,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Renders concise labelled search blocks: compact hit header, hit text, canonical ref, optional bar line, and compact index/meaning footer; omits ↳ pre-context and edge echoes (use mem show, mem walk, or --json for those).,
+# ]
 def render_text(answer: Answer) -> str:
+    """Render concise labelled search results: header, text, and canonical ref per hit."""
     lines = []
     now_ms = answer["query"].get("now_ms")
     for level, hits in answer["levels"].items():
@@ -510,26 +517,7 @@ def render_text(answer: Answer) -> str:
         lines.append(f"── LEVEL {level} · {name} · {str(len(hits)) + ' hits' if hits else 'nothing'} ──")
         for hit in hits:
             lines.append(getattr(answer, "_headers", {}).get(hit["ref"]) or labels.hit_header(hit, now_ms=now_ms))
-            detail = getattr(answer, "_details", {}).get(hit["ref"], hit)
             lines.extend("   " + line for line in hit["text"].splitlines())
-            extras = []
-            if hit.get("answering"):
-                relation, separator, context = hit["answering"].partition(": ")
-                extras.append((relation + ": " if separator else "") + json.dumps(
-                    (context if separator else hit["answering"])[:300], ensure_ascii=False))
-            for item in detail.get("climbs_to", []):
-                wording = ("related Dan words at" if item.get("via") in (
-                    "replies_to", "reply_context", "annotates", "note_summary") else "rests on")
-                extras.append(f"{wording} L1 {item['date'] or 'date unknown'} {item.get('session') or ''}: "
-                              + json.dumps(item["text"][:160], ensure_ascii=False))
-            carried = detail.get("carried_into") or []
-            if carried:
-                extras.append(("sent to " if hit["level"] == 5 else "carried into: ")
-                              + " · ".join((f"{c.get('program') or ''} 📨 Steer {c.get('ap') or c['ref']}"
-                              if hit["level"] == 5 else f"L{c['level']} {c['ref']}")
-                              + (f" ({c['state']})" if c.get("state") else "") for c in carried[:3])
-                              + (f" · {len(carried) - 3} more places" if len(carried) > 3 else ""))
-            lines.extend("   ↳ " + line for line in extras[:3])
             lines.append("   ref " + hit["ref"])
     if answer["bar"]:
         lines.append(answer["bar"]["line"])
@@ -538,17 +526,25 @@ def render_text(answer: Answer) -> str:
         f["searched"]) == 6 else ",".join("L" + str(n) for n in f["searched"])
     meaning = f"meaning ✓ {f['meaning_model']}" if f["meaning"] else f"meaning ✗ keyword only ({f['meaning_reason']})"
     live = f["live"]
-    live_text = (f"live: {live.get('turns', 0)} turns read from "
-                 f"{', '.join(live.get('sessions') or []) or 'recent Managers'} "
-                 f"({live.get('age_seconds', 0)} s old)" if live["on"] else
-                 "live: off" + (f" ({live['reason']})" if live.get("reason") else ""))
+    live_text = None
+    if live["on"]:
+        live_text = (f"live: {live.get('turns', 0)} turns from "
+                     f"{', '.join(live.get('sessions') or []) or 'recent Managers'} "
+                     f"({live.get('age_seconds', 0)} s old)")
+    elif live.get("reason") and live["reason"] != "not requested":
+        live_text = f"live: off ({live['reason']})"
     watermark = f["index"].get("l1_archived_at")
     l1 = datetime.fromtimestamp(int(watermark) / 1000, NY).strftime("%Y-%m-%d %H:%M") if watermark else "not filled"
     history_watermark = f["index"].get("l3_history_archived_at")
     history = datetime.fromtimestamp(int(history_watermark) / 1000, NY).strftime(
         "%Y-%m-%d %H:%M") if history_watermark else "not filled"
-    lines.append(f"searched {searched} · keyword ✓ · {meaning} · {live_text} · "
-                 f"index: L1 through {l1}, L3 through nexus-data {f['index'].get('l3_commit') or 'not filled'}, "
-                 f"Manager History through {history} · "
-                 f"{f['elapsed_s']:.3f} s")
+    l3_commit = f["index"].get("l3_commit")
+    l3_short = str(l3_commit)[:8] if l3_commit else "not filled"
+    index_parts = ([f"L1/hist {l1}"] if history == l1 else [f"L1 {l1}", f"hist {history}"]) + [f"L3 {l3_short}"]
+    footer_parts = [f"searched {searched}", "keyword ✓", meaning]
+    if live_text:
+        footer_parts.append(live_text)
+    footer_parts.append("index " + " · ".join(index_parts))
+    footer_parts.append(f"{f['elapsed_s']:.2f} s")
+    lines.append(" · ".join(footer_parts))
     return "\n".join(lines)

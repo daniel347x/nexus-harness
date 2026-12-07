@@ -215,7 +215,7 @@ def test_transient_keyword_phrases_and_stream_age():
     assert not search.live_keyword_score("These words are out of order.", ["words"], exact=["order words"])
     header = labels.hit_header({"level": 3, "kind": "residue", "event_ts": NOW,
                                 "modified_ts": NOW, "text": "a line"}, now_ms=NOW)
-    assert "0 d ago" in header and "no date per line" in header
+    assert "(0d)" in header and "no date per line" in header
 
 
 @pytest.mark.parametrize("counts", [{"chunks": 3, "tokens": 120, "dollars": 0.001}, {"chunks": 3}])
@@ -331,16 +331,110 @@ def test_json_and_text_call_a_mechanical_predecessor_only_the_message_before_his
     db.upsert_doc(doc, doc["chunks"], doc["edges"])
     answer = search.search(db, search.Query("dropdown", levels=[1], no_vectors=True, now_ms=NOW))
     assert answer.levels["1"][0]["answering"].startswith("the message before his: ")
-    assert "answering the Manager" not in search.render_text(answer)
-    assert "\\n\\nAnother paragraph" in search.render_text(answer)
-    assert "\n\nAnother paragraph" not in search.render_text(answer)
+    rendered = search.render_text(answer)
+    assert "answering the Manager" not in rendered
+    assert "   ↳ " not in rendered
+    assert "Another paragraph" not in rendered
     monkeypatch.setattr(manager_turns, "history_turns", lambda key: [previous, turn])
     assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=doc["key"], around=2, json=True), {}) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown["answering_sources"][0]["relation"] == "the message before his"
+    assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=doc["key"], around=2, json=False), {}) == 0
+    show_text = capsys.readouterr().out
+    assert "the message before his (mechanical)" in show_text
+    assert "answering the Manager" not in show_text
     db.execute("UPDATE chunks SET text='Dan, old generated opening, answering the Manager:' "
                "WHERE doc_id=? AND seq=0", (db.chunk_by_ref(doc["key"])["doc_id"],))
     assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=doc["key"], around=2, json=True), {}) == 0
     legacy = json.loads(capsys.readouterr().out)
     assert "the message before his:" in legacy["chunks"][0]["text"]
     assert "answering the Manager:" not in legacy["chunks"][0]["text"]
+
+
+def test_status_text_is_concise_and_omits_raw_watermark_and_run_dumps(db, tmp_path, monkeypatch, capsys):
+    state = tmp_path / "state"
+    state.mkdir(parents=True)
+    cfg = {**CFG, "state_dir": str(state),
+           "retention_days": {"1": None, "2": 730, "3": 180, "4": None, "5": 730, "6": None}}
+    add(db, "h:dan#t1", "Dan's concise status fixture words.")
+    store.set_meta(db, "app_note:deadbeef", "x" * 5000)
+    store.set_meta(db, "l1_archived_at", str(NOW))
+    store.set_meta(db, "l3_history_archived_at", str(NOW))
+    store.set_meta(db, "l2_scan_at", str(NOW))
+    store.set_meta(db, "l3_commit", "c56e578f3f22953d35c17c47c0aff6d01bd10d48")
+    store.set_meta(db, "embed_mode", "contextual")
+    run_record = {
+        "at": NOW, "command": "ingest", "exit_code": 0, "seconds": 12.34,
+        "levels": {"1": {"changed": 3, "deleted": 0, "dropped": {"noise": 999}},
+                   "3": {"documents": 5, "stream_documents": 1, "deleted": 2, "history": {"changed": 4, "deleted": 0}}},
+        "embed": {"chunks": 20, "failed_requests": 1}, "dollars": 0.015,
+    }
+    store.set_meta(db, "last_ingest", json.dumps(run_record))
+    (state / "ingest.log").write_text(json.dumps(run_record) + "\n", encoding="utf-8")
+    fake_timers = {"units": {
+        "oc-mem-ingest.service": {"installed": True, "enabled": "static", "active": "inactive", "matches": True, "need_daemon_reload": "no"},
+        "oc-mem-ingest.timer": {"installed": True, "enabled": "enabled", "active": "active", "matches": True, "need_daemon_reload": "no"},
+        "oc-mem-claims.service": {"installed": True, "enabled": "static", "active": "inactive", "matches": True, "need_daemon_reload": "no"},
+        "oc-mem-claims.timer": {"installed": True, "enabled": "enabled", "active": "active", "matches": False, "need_daemon_reload": "yes"},
+    }}
+    monkeypatch.setattr(oc_mem, "lazy", lambda mod, name: (lambda a, c: fake_timers) if (mod, name) == ("units", "status") else None)
+    assert oc_mem.cmd_status(SimpleNamespace(store=db, json=False), cfg) == 0
+    out = capsys.readouterr().out
+    assert "L1 · Dan's own words · 1 documents" in out
+    assert "last run:" in out and "L1:+3 L3:+10/-2" in out and "embed 20 chunks (1 failed)" in out
+    assert "watermarks: L1/hist" in out and "nexus c56e578f" in out
+    assert "retention: L2 730d · L3 180d · L5 730d" in out
+    assert "oc-mem-ingest.timer active (enabled)" in out
+    assert "WARN: oc-mem-claims.timer mismatch, oc-mem-claims.timer needs reload" in out
+    assert "app_note:deadbeef" not in out and "last runs:" not in out and "noise" not in out
+    assert len(out) < 2000
+    assert oc_mem.cmd_status(SimpleNamespace(store=db, json=True), cfg) == 0
+    wire = json.loads(capsys.readouterr().out)
+    assert wire["watermarks"]["app_note:deadbeef"] == "x" * 5000
+    assert len(wire["last_runs"]) == 1
+
+
+def test_search_cli_defaults_to_four_per_level_in_text_and_keeps_json_contract(db, tmp_path, monkeypatch, capsys):
+    for i in range(6):
+        add(db, f"h:turn{i}#m{i}", f"Concise search fixture item {i}.", age=i, session="Manager-Session-375")
+    db.commit()
+    cfg = {**CFG, "index_path": str(tmp_path / "index.sqlite3"), "state_dir": str(tmp_path / "state")}
+    monkeypatch.setattr(oc_mem.config, "load", lambda: cfg)
+    assert oc_mem.main(["search", "Concise search fixture", "--levels", "1", "--no-vectors", "--no-live"]) == 0
+    text = capsys.readouterr().out
+    assert "── LEVEL 1 · Dan's own words · 4 hits ──" in text
+    assert text.count("   ref h:turn") == 4
+    assert "kw #" not in text and "author dan" not in text and "kind turn" not in text
+    assert "live: off" not in text
+    assert oc_mem.main(["search", "Concise search fixture", "--levels", "1", "--top", "6", "--no-vectors", "--no-live"]) == 0
+    wider = capsys.readouterr().out
+    assert "── LEVEL 1 · Dan's own words · 6 hits ──" in wider
+    assert oc_mem.main(["search", "Concise search fixture", "--levels", "1", "--no-vectors", "--no-live", "--json"]) == 0
+    wire = json.loads(capsys.readouterr().out)
+    assert len(wire["levels"]["1"]) == 6
+
+
+def test_show_text_caps_preceding_message_and_compacts_edges(db, monkeypatch, capsys):
+    from memory import l1_history, manager_turns
+    session = {"key": "claude:cc-fixture", "chosen_name": "Manager-Session-375"}
+    long_prev = "Manager inbox batch line.\n\n" + ("Detailed status prose. " * 40)
+    previous = {"seq": 1, "id": "prevmsg", "role": "assistant", "text": long_prev}
+    dan_words = "Dan's own words stay completely intact even when the preceding reply is huge."
+    turn = {"seq": 2, "id": "danmsg", "role": "user", "text": dan_words, "ts": NOW}
+    doc = l1_history.make_doc(session, turn, previous)
+    db.upsert_doc(doc, doc["chunks"], doc["edges"])
+    target = add(db, "wf:carry1", "A Manager Anchor Point quoting Dan.", level=2)
+    db.add_edges([{"src": target["ref"], "rel": "quotes", "dst": doc["key"] + "¶2", "how": "verified"}])
+    monkeypatch.setattr(manager_turns, "history_turns", lambda key: [previous, turn])
+    ref = doc["key"] + "¶2"
+    assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=ref, around=0, json=False), {}) == 0
+    out = capsys.readouterr().out
+    assert dan_words in out
+    assert "the message before his (mechanical) · author source assistant, not Dan · ref h:claude:cc-fixture#prevmsg:" in out
+    assert "… (+" in out and "chars)" in out
+    assert "← quotes (verified) wf:carry1¶0" in out
+    assert f"{doc['key']} -- the message before his" not in out
+    assert f"ref {ref}" in out
+    assert oc_mem.cmd_show(SimpleNamespace(store=db, ref=ref, around=0, json=True), {}) == 0
+    wire = json.loads(capsys.readouterr().out)
+    assert wire["answering_sources"][0]["text"] == long_prev
