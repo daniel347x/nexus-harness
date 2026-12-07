@@ -1831,31 +1831,47 @@ belong to native exit and reconstruction, never to a feed or CLI read.
 The same `antigravity` method serves these operations through `agy_reads.answer`, on the Reader
 when its switch is on and attached, or on the core through the same function otherwise.
 Every read is stored-only: no observation, reconciliation, write, card computation or report
-computation. `health.antigravity.reads_on` reports `reader` or `core`; the operation list is
-`health.antigravity_operations`.
+computation. The operation list is `health.antigravity_operations`; `health.reader`
+reports Reader readiness and handoffs. The combined host does not yet expose the
+specified `health.antigravity.reads_on` field.
 
 | Operation | Parameters | Answer |
 | --- | --- | --- |
 | `state` | Exact `execution_id` | Stored execution without `system_prompt`, its card's delivery/context/work/usage facts and the last input's receipt boundary; `None` for an unknown execution. |
-| `card` | Exact `execution_id` | `{card, version, updated_at, store}`, or `None` for an unknown execution; an absent publication has `card: null, card_pending: true`. |
+| `card` | Exact `execution_id` | `{card, version, card_version, updated_at, store}`, or `None` for an unknown execution; an absent publication has `card: null, card_pending: true`. |
 | `resolve` | `prefix`: 8–32 lowercase hex digits, dashes ignored | `{execution_id: "agy-<uuid>"}` from an indexed UUID range, at most two rows; ambiguous or absent prefixes have the codes below. |
 | `list` | `socket` or `execution_ids` (at most 200); optional `after`, `limit` (at most 200) | `{rows, has_more, next_after, version}` of stored states in host UUID order; no unfiltered form. |
-| `select` | `by: role \| program \| socket \| parent \| execution_id`, text `value`; optional `after`, `limit` (default 200, at most 200) | `{rows: [AgyCard], has_more, next_after, version}` in host UUID order. |
+| `select` | `by: role \| program \| socket \| parent \| execution_id`, text `value`; optional `after`, `limit` (default 200, at most 200) | `{store, rows: [AgyCard], has_more, next_after, version}` in host UUID order. |
 | `changes` | `since=0`, `limit=200` (at most 200), optional `ids` (at most 200), `hold_ms` (at most 30000) | `{store, version, has_more, rows: [AgyCard]}` in `(version, host_uuid)` order. |
-| `inputs` | Exact `execution_id`, optional receipt UUIDs `seen`, `newest`, and page continuation `after` | `{complete, inputs, has_more, next_after, version}`; `complete` describes the requested interval, not whether this is its last page. |
+| `inputs` | Exact `execution_id`, optional receipt UUIDs `seen`, `newest`, page continuation `after`, and `limit` (default 200, at most 200) | `{complete, inputs, has_more, next_after, version}`; `complete` describes the requested interval, not whether this is its last page. |
 | `events` | Exact `execution_id`, `offset=0`, `limit` (at most 200) | Ordered conversation `rows`, `total`, `epoch`, `next_offset`, `has_more` and identity fields described above. |
 | `turn_reply` | Exact `execution_id`, optional `message_uuid` (otherwise the last input) | That receipt's committed reply, read over its turn's kept-order range. |
 | `receipt` | Exact `execution_id` and `message_uuid` | One stored receipt, behind the durability fence. |
-| `delivery` | Exact `execution_id`, optional `after`, `limit` (default 100, at most 100) | `{results, has_more, next_after, version}`; each result is `{result_id, required, state, proof}`, in result ID order. |
+| `export_original` | Exact `execution_id`, `part: records \| events`, optional `after`, `limit` (default 200, at most 200) | `{execution_id, part, rows, has_more, next_after, cut}`, with the full execution `record` on the first records page. Stored rows only, no files or derived tables. |
 | Unbound `context` | Exact execution/generation, without a private generation `binding` | The published card's context report; bound context is still a native boundary. |
 
-Multi-row pages stop before 1 MiB with at least one row: an indivisible large row travels whole.
+`changes`, `select`, `list`, `events` and `export_original` apply the 1 MiB page
+rule with at least one row: an indivisible large row travels whole.
 Follow `after=next_after` while `has_more`; for `events`, use `next_offset`; for `changes`, use
 the returned `version` as `since`. A single-record read or mutation reply is never byte-capped.
 The complete-through `changes.version` is the last row's version while `has_more`, otherwise the
 store head in that read transaction. A changed `store` identity requires a full resync.
 Held `changes` use the Reader's existing `data_version` watcher, occupy no worker or read
 transaction, query immediately on registration, and query once more at the hold deadline.
+
+`export_original` records are ordered by `(kind, record_key)`, events by `seq`;
+`next_after` is respectively `[kind, record_key]` or the last sequence. Each row's
+`body` is the stored JSON decoded as a value. Read records, then events, accepting
+the pages as one original only if every `cut: {records_version, events_through}`
+is equal; otherwise restart from the first page. An unknown execution answers
+`None`, and an execution with no events has `events_through: 0` and one empty
+events page. Native conversation files remain the consumer's responsibility.
+
+The `delivery(execution_id, after?, limit ≤ 100)` contract is not yet implemented
+in `agy_reads.answer` or advertised by `Runtime.health`, although it is routed
+to the Reader. Its intended answer is `{results, has_more, next_after, version}`,
+with stored `{result_id, required, state, proof}` rows in result ID order.
+C1 uses it only when advertised; it currently keeps its stored-report display path.
 
 | Code | Meaning |
 | --- | --- |
@@ -1869,6 +1885,9 @@ These use the existing coded-error envelope. `oc_agy.resolve_id` returns an exac
 locally and makes one `resolve` request for a prefix, never a `list` or `changes` scan.
 `oc_agy.records` forwards `list`; the host's `unfiltered_list` becomes a `SeatError`, with
 no duplicate client refusal. Reply lines carry exact `agy-` IDs; display labels may stay short.
+`seat_turn.read_state` recognizes the host's `prefix_ambiguous` as its existing
+ambiguous-handle error and `prefix_not_found` as gone, without changing the
+resolver's host error object.
 
 `agy_put` advances the backend-only version only when a record's JSON body changes, including
 plain execution saves that have no event. A changed write marks the card for publication;
@@ -1892,8 +1911,9 @@ Phase keeps its six native values; a missing id is an empty selection, never a n
 
 `agy_reads.card_body` is the one card function. The publisher computes delivery and context from stored
 records in its worker thread, then writes by version compare-and-set. Reads only load that card.
-The report keeps scalars and ID lists capped at 200, with full lengths in `<name>_count`; result
-proofs come from `delivery` pages. Context carries the publication's clock and age, not a read-time
+The report keeps scalars and ID lists capped at 200, with full lengths in `<name>_count`;
+proofs remain in stored result records, with the `delivery` page contract pending.
+Published cards also carry P2's additive `card1` body. Context carries the publication's clock and age, not a read-time
 refresh. Observation belongs to native boundaries and the owner-side observer worker, never `state`
 or unbound `context`. Input rows are ordered by the receipt index `(accepted_at, message_uuid)`,
 strictly after `seen` through `newest` inclusive (omitted boundaries mean the beginning/end).

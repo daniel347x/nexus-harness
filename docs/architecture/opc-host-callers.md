@@ -63,7 +63,7 @@ flowchart TD
     READER["Reader processes: Claude catalog, state and replay; stored Neon reads"]
     CORE["Host core asyncio loop"]
     AGY["Runtime.dispatch: native mutations and bound context"]
-    STORED["agy_reads.answer: state, card, filtered list, changes, select,<br/>inputs, events, turn_reply, receipt, resolve, delivery, unbound context"]
+    STORED["agy_reads.answer: state, card, filtered list, changes, select,<br/>inputs, events, turn_reply, receipt, resolve, export_original, unbound context"]
     OWNED["Runtime.reconcile_owned: one sequence at native boundaries"]
     OBSERVER["Owner-side observer worker: same sequence on a shadow snapshot;<br/>core applies version-checked frames"]
     RECORDS["agy_records: one core writer; changed records mark the card"]
@@ -115,6 +115,14 @@ Neon operations use the Reader while its switch is on and attached; with it off,
 the core calls the same `agy_reads.answer`, never an observing fallback. `list`
 requires a socket or execution ID filter and pages stored states. A prefix is
 one keyed `resolve`, never a feed walk; exact reply IDs make no resolution call.
+`seat_turn.read_state` maps the host's `prefix_ambiguous` to its existing
+ambiguous-handle error and `prefix_not_found` to gone. The resolver itself
+preserves the host's coded `SeatError`.
+
+The `delivery` page contract is routed but not implemented or advertised by
+the combined host yet. C1 asks for it only when advertised; until then its
+display reads the stored report and its counts. This does not add a scan,
+change a wait decision or restore the retired prefix pager.
 
 ## The observation owners
 
