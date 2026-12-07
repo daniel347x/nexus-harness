@@ -66,6 +66,9 @@ acknowledged for every target, the receipt keeps `Wait owner: caller`, records
 with the bounded caller-owned waits above and their exact re-arm commands; no
 job is started again. A foreground timeout shorter than the bound ends only that
 observation, and the same command run in the background resumes the operation.
+A page that starts nothing acknowledges its clock-only or explicit-wait custody
+the same way; with no such obligations it acknowledges an empty watch list,
+without an `arming_failure` or a caller-owned wait.
 
 Wrapper exits: `0` completed or a successful preview; `2` malformed input or
 failed preflight; `3` incomplete or uncertain work requiring reconciliation;

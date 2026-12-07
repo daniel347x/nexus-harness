@@ -617,7 +617,8 @@ class ReturnLanes:
         """Arm one U1 operation's return custody (contract §§5.2, 6.2–6.3): the exact stored targets, the validated
         ``then`` grammar, one ``return_start`` commitment per authored start (an identical existing arrangement
         joined, a conflicting one refused), the schedule's instants stored. → {operation, watches, commitments,
-        receipts}; raises ReturnRuleError (input_conflict) for a change under the same identity."""
+        receipts}. An operation with no targets, explicit waits or scheduled starts acknowledges empty custody;
+        a clock-only operation acknowledges its synthetic clock target. A changed identity raises input_conflict."""
         now = time.time() if now is None else now
         if not isinstance(request, dict) or request.get("schema_version") != 1:
             raise ReturnRuleError("The arming request needs schema_version 1.", code="malformed_rule",
@@ -636,8 +637,6 @@ class ReturnLanes:
         targets = [*targets, *_wait_targets(then)]   # each then.waits entry is a watched target of its own
         if not targets and _clock_rules(then):       # a page that starts no worker: its clock rules' own custody
             targets = [{"kind": "clock", "label": "clock"}]
-        if not targets:
-            raise ReturnRuleError("The arming request names no target.", code="malformed_rule", field="targets")
         on_return = request.get("on_return")
         if on_return is not None and not isinstance(on_return, dict):
             raise ReturnRuleError("on_return is opaque JSON-compatible data, not prose.", code="malformed_rule",
