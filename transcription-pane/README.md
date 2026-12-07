@@ -966,16 +966,16 @@ flags and notes. Each page's collapsed **list info · key to the telemetry** blo
 plain-words key to all of this (`TELE_KEY` in `sessions.js`). Viewport rows read `GET /api/telemetry?program=CORE` (one per program with a visible row) or `?sid=…`
 (one per freestanding tree, up to 40): again when the drawn rows' own stamps move, every 15 s while something in it is
 busy or waiting, 5 s after `computing`, 30 s after a failure (the last numbers stay). The server
-(`pane_telemetry.PaneTelemetry`) computes in-process with `oc_telemetry.pane_program`/`pane_session`, one worker
-thread, local records only and no Workflowy call; it probes the program's sessions first (OpenCode rows/last
-seq/last update, a Claude transcript's size) and reuses its last answer while none moved, else reclassifies the
-implementer candidates (parsed messages from the tool's incremental disk cache) and re-reads another role's session
-only if its own probe moved. A request answers the last memo with its `computedAt` immediately, or `computing`
-when cold; it never waits for the worker. A telemetry rule change in `oc_telemetry.py`
-reaches the pane at its next restart.
+(`pane_telemetry.PaneTelemetry`) answers its last memo with `computedAt` immediately, or `computing` when cold;
+the answer path opens no file or database. One niced `oc.sh telemetry --pane-batch --json` child runs at most
+once a minute for programs and session groups asked within the last 120 s. It reads one inventory, probes and
+skips unchanged signatures, computes changed answers with the CLI's own rules and streams one JSON line per key.
+A child still running at 120 s gets SIGTERM, then SIGKILL 10 s later; finished lines remain published, old memos
+for unfinished keys carry the failure, and those keys lead the next run. No in-process computation remains.
+The App and its child use the same published snapshot, loaded at the App's next restart.
 
 The regenerable disk parses in `~/.local/state/opencode-companion/telemetry/` are collected silently on CLI
-startup and by the pane's telemetry worker while idle, at most once every six hours across processes.
+startup and by the pane's batch child after its requested keys finish, at most once every six hours across processes.
 Superseded extractor versions, archived/removed sources and entries unused for seven days go; recent
 reads/publications and in-flight cache operations are spared. A miss reparses authoritative records.
 `bash scripts/oc.sh telemetry --sweep-cache` runs the same collection once without printing a success message.

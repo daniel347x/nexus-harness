@@ -13,6 +13,7 @@
     oc.sh telemetry "[ap:PROG]" --phases       per session, total and by role; --role filters without asserting a role
         --since ISO --until ISO                select steps by request start, inclusive/exclusive; keep whole steps
         --full                                also show each step, with the same indexes as peek --index
+    oc.sh telemetry --pane-batch --json        the App's child: requests and last signatures on stdin; one JSON line per key
 
 The cut-down line:
     N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/13 min · ⚑2
@@ -52,7 +53,7 @@ repeat call reads only new messages.
 Silent startup/idle GC drops superseded/removed-source parses and seven-day idle entries on a shared six-hour
 throttle. Cache hits refresh their use clock at most hourly; recent and in-flight entries are spared.
 
-The Transcription Pane's program views use the same rules in-process (pane_program / pane_session, below): these
+The Transcription Pane's batch child uses the same rules (pane_program / pane_session, below): these
 records for implementer jobs, and for every other session its context at each job segment's first and last response
 and wall clock; GPT, Claude and helper runs also carry their --phases totals (pane_stream_phases).
 """
@@ -2938,7 +2939,7 @@ def program_signature(inv: Inventory, prog: str) -> tuple:
 #   id=oc-telemetry@pane_program,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The pane's program views, in-process: implementer jobs use the CLI's own context fields; other roles get per-run context/wall. GPT and Claude runs also carry shared phase_measure totals (native host clocks or explicit unavailability); memo probes include native event heads so live partials invalidate promptly. Its sessions are Meta's members (Inventory.program); a program Meta could not answer whole opens problems with one lower-bound line.,
+#   comment=The batch child's program views: implementer jobs use the CLI's own context fields; other roles get per-run context/wall. GPT and Claude runs also carry shared phase_measure totals (native host clocks or explicit unavailability); memo probes include native event heads so live partials invalidate promptly. Its sessions are Meta's members (Inventory.program); a program Meta could not answer whole opens problems with one lower-bound line.,
 # ]
 def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict | None = None) -> dict:
     """Every session of a program for the pane's rows: {program, sessions: {sid: entry}, rollup, problems, timing_ms}."""
@@ -2984,6 +2985,68 @@ def pane_session(inv: Inventory, sid: str, use_cache: bool = True) -> dict | Non
     if role is not None and role not in SUPPORTED:
         return pane_entry(s, role, "listed", basic_records(s, first[0]), False, first[0])
     return entries_of(sid_run(inv, s, use_cache, first), {sid: s}, {sid: first[0]}).get(sid)
+
+
+# @beacon[
+#   id=oc-telemetry@pane_batch,
+#   slice_labels=opc-pane,opc-host-callers,
+#   kind=ast,
+#   comment=The App's one batch child entry: one inventory, program and session-group signatures, unchanged-key skips and the existing pane computations. Flush one JSON line per finished key before the next begins; run the existing throttled cache sweep only after all requested keys, and close the inventory's read-only connection.,
+# ]
+def pane_batch(requests: list[dict]) -> int:
+    """stdin requests carry {key: ["p", program] | ["s", ids], signature}; stdout is JSON lines.
+
+    A changed key carries {key, signature, answer: {computedAt, sessions, problems, rollup?}}; an unchanged key
+    carries {key, signature, unchanged: true}; a failed key carries {key, error}. Signatures are JSON values, so
+    the App can return one verbatim on the next run without interpreting or probing it.
+    """
+    inv, basic = Inventory(), {}
+
+    def emit(row):
+        print(json.dumps(row, ensure_ascii=False), flush=True)
+
+    try:
+        for request in requests:
+            key = request["key"]
+            try:
+                kind, name = key
+                if kind == "p":
+                    raw_signature = program_signature(inv, name)
+                elif kind == "s":
+                    raw_signature = [(sid, probe(inv, session) if (session := inv.get(sid)) else None)
+                                     for sid in name]
+                else:
+                    raise ValueError("Unknown telemetry batch key")
+                signature = json.loads(json.dumps(raw_signature))
+                if signature is not None and signature == request.get("signature"):
+                    emit({"key": key, "signature": signature, "unchanged": True})
+                    continue
+                if kind == "p":
+                    result = pane_program(inv, name, True, basic)
+                    answer = {"sessions": result["sessions"], "rollup": result["rollup"],
+                              "problems": result["problems"]}
+                else:
+                    sessions, problems = {}, []
+                    for sid in name:
+                        try:
+                            entry = pane_session(inv, sid)
+                            if entry is not None:
+                                sessions[sid] = entry
+                        except Exception as error:  # noqa: BLE001 — one unreadable session does not lose its group
+                            problems.append({"sid": sid, "error": str(error) or type(error).__name__})
+                    answer = {"sessions": sessions, "problems": problems}
+                answer["computedAt"] = time.time()
+                emit({"key": key, "signature": signature, "answer": answer})
+            except Exception as error:  # noqa: BLE001 — finish the other keys and retain this one's last App memo
+                emit({"key": key, "error": str(error) or type(error).__name__})
+    finally:
+        if inv.con is not None:
+            inv.con.close()
+        try:
+            cache_sweep()
+        except Exception:  # noqa: BLE001 — optional housekeeping must not invalidate finished answers
+            pass
+    return 0
 
 
 # ---------------------------------------------------------------------------------------------- stream/tool phases
@@ -4350,7 +4413,7 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Implementer context telemetry or every-role --phases from read-only records; cached CLI reads share silent throttled GC with the pane and --sweep-cache runs it alone. Native/OpenCode clocks and pane/helper phase_measure windows stay unchanged.,
+#   comment=Implementer context telemetry or every-role --phases from read-only records, plus the additive --pane-batch --json entry that streams the App's program and session-group answers from one child inventory. Cached CLI reads and the child's idle sweep retain the same throttled GC; existing CLI shapes and exit codes stay unchanged.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
@@ -4367,8 +4430,12 @@ def main(argv: list[str] | None = None) -> int:
     out.add_argument("--json", action="store_true", help="machine-readable records")
     ap.add_argument("--no-cache", action="store_true", help="read every message again; leave the cache alone")
     ap.add_argument("--sweep-cache", action="store_true", help="silently collect disposable telemetry cache entries")
+    ap.add_argument("--pane-batch", action="store_true", help="the App's batch child; JSON requests on stdin and JSON lines on stdout")
     args = ap.parse_args(argv)
-    if not args.sweep_cache and bool(args.program) == bool(args.sid):
+    if args.pane_batch and (not args.json or args.program or args.sid or args.phases or args.role
+                            or args.no_cache or args.sweep_cache):
+        ap.error("--pane-batch is used with --json alone")
+    if not args.pane_batch and not args.sweep_cache and bool(args.program) == bool(args.sid):
         ap.error("give a program handle or --sid (one of them)")
     if args.sweep_cache and (args.program or args.sid or args.no_cache):
         ap.error("--sweep-cache is used alone")
@@ -4381,6 +4448,12 @@ def main(argv: list[str] | None = None) -> int:
         return subprocess.run(cmd, env=dict(os.environ, OC_TELEMETRY_IN_WSL="1")).returncode
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if args.pane_batch:
+        try:
+            return pane_batch(json.load(sys.stdin)["requests"])
+        except Exception as error:  # noqa: BLE001 — an unreadable batch is a failed child, not an empty success
+            print(str(error) or type(error).__name__, file=sys.stderr)
+            return 1
     if not args.no_cache:
         cache_sweep(force=args.sweep_cache)
     if args.sweep_cache:
