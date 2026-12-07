@@ -36,7 +36,7 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                             → direct native fork of a COMPLETED marked lead pre-pass:
                                                               full settled reading/tools; the NEW socket is its authority
   quick   --agent quick-… --socket "[ap:S]" [--program "[ap:PROG]"] [--parent-seat ses_…|cc-…] [--variant V] [--target F]
-          [--map HANDLE ... | --no-map] [--row CODE] [--title T] [--no-wait] [--timeout 540]
+          [--map HANDLE ... | --no-map] [--map-levels N] [--row CODE] [--title T] [--no-wait] [--timeout 540]
                                                            (--row, every code: oc.sh stamp --rows; required, as on
                                                              --fork-from and --fork-self, with no --program, --parent-seat
                                                              or --helper; an unknown code is refused on every command)
@@ -62,7 +62,10 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                               instead: CLAUDE SEATS below. Its first message names every
                                                               --map (repeatable; several values or comma lists), else the
                                                               program's maps, else maps inferred from repositories named
-                                                              in the job; --no-map omits them. Helpers get only explicit maps.
+                                                              in the job; --no-map omits them, and so does a job naming a
+                                                              standing pack (*standing-pack.md) unless --map or
+                                                              --map-levels N (its maps at reading levels 1 to N; 1 = render
+                                                              once, standing rules bind). Helpers get only explicit maps.
                                                               Its session id and its first message's id are chosen and
                                                               recorded before anything is created (record_first_input), so
                                                               an interrupted start is finished, never repeated, by
@@ -1878,20 +1881,31 @@ QUICK_DIR = "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker"
 #   id=oc-seat@quick_prompt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The fresh quick worker/helper first message: identity and socket, plus every supplied Project Map with the full-render instruction, then a nonblank attachment (the boom's brief and material) after one blank line, verbatim; no maps and no attachment leave the original message unchanged.,
+#   comment=The fresh quick worker/helper first message: identity and socket, plus every supplied Project Map with the full-render instruction (or, with map_levels N, reading levels 1 to N assigned: render once, standing rules bind, nothing deeper unless the prompt asks), then a nonblank attachment (the boom's brief and material) after one blank line, verbatim; no maps and no attachment leave the original message unchanged.,
 # ]
 def quick_prompt(*, sid: str, socket: str, program: str | None, helper: bool,
                  as_said: str = "as your instructions file says", map_handles: list[str] | None = None,
-                 attachment: str | None = None) -> str:
+                 attachment: str | None = None, map_levels: int | None = None) -> str:
     """The one message a quick worker or quick helper receives: who it is, its session id, and its socket, whose note is
-    its prompt. Supplied maps get the shared §3 full-render instruction. A nonblank `attachment` (the boom's brief and
+    its prompt. Supplied maps get the shared §3 full-render instruction; with `map_levels` N (1 to 4, --map-levels)
+    they get reading levels 1 to N instead (§3's "reading levels, when your prompt names them"): render once, their
+    standing rules bind, nothing deeper unless the prompt asks. A nonblank `attachment` (the boom's brief and
     material, any length) follows the line and any map sentence as "\\n\\n" + attachment, verbatim: never trimmed,
     cropped or re-wrapped. A Claude seat's instructions are its system prompt (as_said='as your instructions say');
     without maps, and with no attachment (None, empty or whitespace only), the original message is byte-identical."""
     who = "a QUICK HELPER" if helper else "a QUICK WORKER"
     text = (f"You are {who} (session {sid})" + (f" in program {program}" if program else "") + ". "
             f"Your socket is {socket}: its note is your prompt. Read it in full and follow it, {as_said}.")
-    if map_handles:
+    if map_handles and map_levels:
+        one = len(map_handles) == 1
+        maps = map_handles[0] if one else ", ".join(map_handles[:-1]) + " and " + map_handles[-1]
+        levels = "level 1 only" if map_levels == 1 else f"levels 1 to {map_levels}"
+        deeper = "" if map_levels == 1 else (f", then read {'it' if one else 'them'} to level {map_levels} as §3 of "
+                                             "your instructions says")
+        text += (f" Your Project Map{' is' if one else 's are'} {maps}, at reading {levels}: render "
+                 f"{'it' if one else 'each'} in full once before you act{deeper}; {'its' if one else 'their'} standing "
+                 "rules bind you." + (" Go no deeper unless your prompt asks." if map_levels < 4 else ""))
+    elif map_handles:
         if len(map_handles) == 1:
             text += (f" Your Project Map is {map_handles[0]}: render it in full before you act, then read it as §3 "
                      "of your instructions says.")
@@ -2393,7 +2407,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                 map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                 default_row: str | None = None, attachment: str | None = None,
                 allow_gpt62: bool = False, line: str | None = None, allocated=None,
-                socket_result: bool = True, standing_role: str | None = None, socket_source=None) -> str:
+                socket_result: bool = True, standing_role: str | None = None, socket_source=None,
+                map_levels: int | None = None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Both ids are the
     starter's own: the session id (new_session_id; the server creates the session under it) and the first message's,
@@ -2403,8 +2418,9 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     oc_backend.SeatError (with its exit code) on the Claude side. conductor_n numbers a seat started without the
     Conductor lookup (oc_quick's worker, started before its Conductor: row 001). Program workers carry their own
     role/remediation marker after the socket; --title supplies detail. Fresh workers append an optional stored
-    per-socket run number; helpers retain name-only titles. Numbering never holds launch preparation. Maps are passed
-    through to the first message, never resolved or inferred by this starter. The launch stamp (launch_stamp_for)
+    per-socket run number; helpers retain name-only titles. Numbering never holds launch preparation. Maps, and
+    map_levels (their assigned reading levels, --map-levels), are passed through to the first message on every
+    backend, never resolved or inferred by this starter. The launch stamp (launch_stamp_for)
     names `launcher`; its row is `row` (--row), else `default_row` (oc_view's boom and finder), else a helper's
     HELPER.<the parent's t3 row name> (helper_row), else HELPER.<parent kind>, else the worker's declared role.
     `attachment` (text of any length: the boom's brief and material) rides in the first message after the usual line,
@@ -2442,7 +2458,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                **({"allocated": allocated} if allocated is not None else {}),
                                **({"socket_result": False} if not socket_result else {}),
                                **({"standing_role": standing_role} if standing_role else {}),
-                               **({"socket_source": socket_source} if socket_source is not None else {}))
+                               **({"socket_source": socket_source} if socket_source is not None else {}),
+                               **({"map_levels": map_levels} if map_levels else {}))
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
@@ -2451,7 +2468,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                   attachment=attachment, line=line, parent=parent,
                                   **({"allocated": allocated} if allocated is not None else {}),
                                   **({"socket_result": False} if not socket_result else {}),
-                                  **({"socket_source": socket_source} if socket_source is not None else {}))
+                                  **({"socket_source": socket_source} if socket_source is not None else {}),
+                                  **({"map_levels": map_levels} if map_levels else {}))
     parent_program = None
     if parent_seat:
         parent_seat, parent_program = parent
@@ -2489,7 +2507,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     mid = new_message_id(time.time() * 1000)            # the input id, chosen before the send (P3 E1.3)
     boundary, result_attachment = result_stamp(sid, socket, mid, attachment, socket_result=socket_result)
     first = record_first_input(sid, "opencode", quick_prompt(sid=sid, socket=socket, program=program, helper=helper,
-                                                             map_handles=map_handles, attachment=result_attachment),
+                                                             map_handles=map_handles, attachment=result_attachment,
+                                                             map_levels=map_levels),
                                send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
                                message_id=mid, result_boundary=boundary)
     with oc_kimi_seats.launch_gate(model_ref, agent=agent, variant=variant):
@@ -2584,7 +2603,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
                        map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                        default_row: str | None = None, attachment: str | None = None, line: str | None = None,
                        parent: tuple[str, str | None] | None = None, allocated=None, socket_source=None,
-                       socket_result: bool = True) -> str:
+                       socket_result: bool = True, map_levels: int | None = None) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit. Program titles keep socket then role/context
@@ -2638,7 +2657,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     with claude_hints():
         first = record_first_input(eid, "claude", quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
                                                                as_said="as your instructions say",
-                                                               map_handles=map_handles, attachment=result_attachment),
+                                                               map_handles=map_handles, attachment=result_attachment,
+                                                               map_levels=map_levels),
                                    send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
                                    message_id=mid, result_boundary=boundary)
         res = oc_claude.start(socket_guard=not force, model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
@@ -2662,7 +2682,8 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
                     line=None, parent=None, allocated=None, socket_result: bool = True,
-                    standing_role: str | None = None, socket_source=None, _mcp_retry=True) -> str:
+                    standing_role: str | None = None, socket_source=None, _mcp_retry=True,
+                    map_levels: int | None = None) -> str:
     """Refuse background Neon before effects; preserve ordinary exact-input launch and one safe preload retry.
 
     allocated receives session, socket and agent after matched registration and
@@ -2714,7 +2735,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     first = record_first_input(eid, "antigravity",
                                quick_prompt(sid=eid, socket=socket, program=program, helper=helper,
                                             as_said="as your instructions say", map_handles=map_handles,
-                                            attachment=result_attachment),
+                                            attachment=result_attachment, map_levels=map_levels),
                                send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
                                message_id=mid, result_boundary=boundary)
     # No child host contact before the durable first-input record, including cosmetic history.
@@ -2785,7 +2806,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
             lookup_conductor=lookup_conductor, conductor_n=conductor_n, map_handles=map_handles,
             launcher=launcher, row=row, default_row=default_row, attachment=attachment, line=line,
             parent=parent, allocated=allocated, socket_result=socket_result, standing_role=standing_role,
-            socket_source=socket_source, _mcp_retry=False)
+            socket_source=socket_source, _mcp_retry=False, map_levels=map_levels)
     if allocated is not None:
         allocated(session=eid, socket=socket, agent=agent)
     receipt = oc_agy.deliver(host, eid, ready["generation"], first["text"], first["message_id"], first["stamp"])
@@ -5771,6 +5792,27 @@ async def infer_maps(job_text: str | None = None, *, socket: str | None = None,
     return maps
 
 
+STANDING_PACK = "standing-pack.md"
+"""A job naming a file whose path ends so carries its program's standing rules itself (a Conductor's worker standing
+pack, read instead of the map): a fresh seat's default then adds no Project Map; --map or --map-levels still do."""
+
+
+def socket_job_text(socket: str | None) -> str | None:
+    """The socket's whole note, read once for a fresh seat's map default (the standing-pack check, then inference);
+    None with no socket or on any failure, which leaves the earlier default (inference reads the socket itself)."""
+    if not socket:
+        return None
+
+    async def _read() -> str:
+        async with Workflowy() as wf:
+            _, note = await wf.read_note(socket)
+            return note
+    try:
+        return asyncio.run(_read())
+    except (Exception, SystemExit):   # an unreadable job never prevents a start
+        return None
+
+
 def program_quick_maps(program: str | None) -> list[str]:
     """The Project Maps a program root's policy names, for a fresh worker's first message or a fork's restamp; [] when none. A quick
     program's, and still its own after the program is promoted in place to the full procedure ([ap:XUWU84])."""
@@ -5796,7 +5838,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket seats or socketless Manager forks with existing row model login result map and posture owners; forward standing-role declarations to shared launch admission which refuses Neon background work. Read closure socket role and ladders once and preserve helper selection report-writer posture GPT replay flags inline self-fork proofs and exact doorbell outcomes.,
+#   comment=Start fresh socket seats or socketless Manager forks with existing row model login result map and posture owners; forward standing-role declarations to shared launch admission which refuses Neon background work. A fresh seat whose job names a standing pack (*standing-pack.md) gets no default map unless --map or --map-levels; --map-levels N assigns the maps' reading levels 1 to N. Read closure socket role and ladders once and preserve helper selection report-writer posture GPT replay flags inline self-fork proofs and exact doorbell outcomes.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -5813,6 +5855,7 @@ def cmd_quick(a) -> int:
     allow_high_context = getattr(a, "allow_high_context", False)
     fork_from, before = getattr(a, "fork_from", None), getattr(a, "before", None)
     maps, no_map = getattr(a, "map", None), getattr(a, "no_map", False)
+    map_levels = getattr(a, "map_levels", None)
     agent, program = getattr(a, "agent", None), getattr(a, "program", None)
     parent_seat, helper = getattr(a, "parent_seat", None), getattr(a, "helper", False)
     model, variant, target = getattr(a, "model", None), getattr(a, "variant", None), getattr(a, "target", None)
@@ -5840,7 +5883,8 @@ def cmd_quick(a) -> int:
                              "a fresh Manager Session has the new one. "
                              "Nothing started.")
         given = [flag for flag, value in (("--fork-from", fork_from), ("--before", before), ("--map", maps),
-                                          ("--no-map", no_map), ("--agent", agent), ("--program", program),
+                                          ("--no-map", no_map), ("--map-levels", map_levels),
+                                          ("--agent", agent), ("--program", program),
                                           ("--parent-seat", parent_seat), ("--helper", helper),
                                           ("--target", target is not None),
                                           ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
@@ -5891,6 +5935,12 @@ def cmd_quick(a) -> int:
             settle_packet(fork)
     if not fork_from and before:
         raise SystemExit("❌ --before belongs to the fork route (--fork-from)")
+    if map_levels and fork_from:
+        raise SystemExit("❌ --map-levels assigns a fresh seat's map reading levels; a fork worker (--fork-from) "
+                         "cross-checks its maps in full. Nothing started.")
+    if map_levels and no_map:
+        raise SystemExit("❌ --map-levels sets the reading levels of the maps a seat is given; --no-map gives none: "
+                         "choose one. Nothing started.")
     then_start(a, program)   # --then-start's check, before anything starts
     row = checked_row(row, required=not (program or parent_seat or helper), where=(
         "`oc.sh seat quick --fork-from` with no --program, a Manager's fork worker" if fork_from else
@@ -5940,12 +5990,20 @@ def cmd_quick(a) -> int:
         if maps:
             map_handles = resolve_maps(map_arguments(maps))
         elif not no_map and not (parent_seat or helper):
-            try:
-                map_handles = program_quick_maps(program)
-            except (Exception, SystemExit):
-                pass   # an unavailable default map never prevents a start
-            if not map_handles:
-                map_handles = asyncio.run(infer_maps(socket=socket))
+            job = None if map_levels else socket_job_text(socket)   # --map-levels asks for the default maps
+            if job is not None and STANDING_PACK in job:
+                print("🗺️ no Project Map added (the job names a standing pack); --map or --map-levels to add one",
+                      flush=True)
+            else:
+                try:
+                    map_handles = program_quick_maps(program)
+                except (Exception, SystemExit):
+                    pass   # an unavailable default map never prevents a start
+                if not map_handles:
+                    map_handles = asyncio.run(infer_maps(job, socket=socket) if job is not None
+                                              else infer_maps(socket=socket))
+        if map_levels and not map_handles:
+            print(f"🗺️ --map-levels {map_levels} unused: no Project Map was added", flush=True)
         socket_source = None
         if not (parent_seat or helper):
             import oc_seat_posture as posture   # the program's closures, read once: worker_seat, then the warning
@@ -6008,6 +6066,7 @@ def cmd_quick(a) -> int:
         sid = start_quick(agent=agent, socket=socket, program=program, title=title, model=model,
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
                           map_handles=map_handles, row=row, line=line,
+                          **({"map_levels": map_levels} if map_levels and map_handles else {}),
                           **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}),
                           **({"allocated": _on_allocated} if rec is not None else {}),
                           **({"standing_role": standing_role} if standing_role else {}),
@@ -8116,8 +8175,13 @@ def parser() -> argparse.ArgumentParser:
     maps.add_argument("--map", action="extend", nargs="+", metavar="HANDLE",
                       help="Project Maps in the fresh worker's first message (fork: cross-check each); repeat, pass "
                            "several handles or comma lists. Default: program policy.maps (legacy policy.map), else "
-                           "infer from repositories named in a fresh job; helpers get only explicit maps")
+                           "infer from repositories named in a fresh job; none when a fresh job names a standing pack "
+                           "(a path ending standing-pack.md); helpers get only explicit maps")
     maps.add_argument("--no-map", action="store_true", help="omit Project Maps: no program default or inference")
+    q.add_argument("--map-levels", type=int, choices=range(1, 5), metavar="N",
+                   help="a fresh seat's maps (--map, else the default, even when its job names a standing pack) at "
+                        "reading levels 1 to N (1-4): 1 renders each map once, its standing rules binding, nothing "
+                        "deeper unless the prompt asks; refused with --no-map and the fork routes")
     q.add_argument("--program", help="the program root (stamped on the session; a helper inherits its lead's)")
     q.add_argument("--parent-seat", help="a quick worker starting a helper: its own session id (ses_… or cc-…)")
     q.add_argument("--helper", action="store_true", help="start a quick HELPER without naming its parent (the Manager's "
