@@ -10,16 +10,25 @@ import oc_usage_neon as neon
 NOW = 1_800_000_000.0
 NATIVE_COMMAND = neon._native_command
 ENGINE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin"
+EMAIL_ONE = "one@example.invalid"
+EMAIL_TWO = "two@example.invalid"
+ID_ONE = neon.identity_hash(EMAIL_ONE)
+ID_TWO = neon.identity_hash(EMAIL_TWO)
+LOGIN_ONE = {"identity": ID_ONE, "label": "neon:personal"}
+LOGIN_TWO = {"identity": ID_TWO, "label": "neon:work"}
+LOGIN_UNKNOWN = {"identity": None, "label": "neon:unknown"}
 
 
 @pytest.fixture(autouse=True)
 def private_registry(tmp_path, monkeypatch):
+    from claude_headless import antigravity
     import oc_subscriptions as subs
     from dataclasses import replace
     monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "subscriptions.json"))
     monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
     for name in ("claude", "chatgpt"):
         monkeypatch.setitem(subs.ADAPTERS, name, replace(subs.ADAPTERS[name], discover=lambda ctx: []))
+    monkeypatch.setattr(antigravity, "login_account", lambda: dict(LOGIN_UNKNOWN), raising=False)
 
 
 def payload(identity="one@example.invalid", fraction=.7):
@@ -35,24 +44,30 @@ def test_one_durable_hour_shared_by_accounts_callers_and_force_like_rechecks(tmp
     def run():
         seen.append(1)
         return payload()
-    first = neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=run)
+    first = neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=run,
+                                      login_account=lambda: dict(LOGIN_ONE))
     assert first["last_attempt_at"] == NOW and first["next_read_at"] == NOW + 3600
     for clock in (NOW, NOW + 1800, NOW + 3599, NOW - 100):
-        assert neon.refresh_native_quota(now=clock, cache_dir=tmp_path, run=run)["last_success_at"] == NOW
+        assert neon.refresh_native_quota(now=clock, cache_dir=tmp_path, run=run,
+                                         login_account=lambda: dict(LOGIN_ONE))["last_success_at"] == NOW
     assert len(seen) == 1
     second = neon.refresh_native_quota(now=NOW + 3600, cache_dir=tmp_path,
-                                      run=lambda: payload("two@example.invalid", .9))
-    assert set(second["accounts"]) == {"one@example.invalid", "two@example.invalid"}
-    assert second["accounts"]["one@example.invalid"]["observed_at"] == NOW
+                                       run=lambda: payload(EMAIL_TWO, .9),
+                                       login_account=lambda: dict(LOGIN_TWO))
+    assert set(second["accounts"]) == {ID_ONE, ID_TWO}
+    assert second["accounts"][ID_ONE]["observed_at"] == NOW
+    assert second["accounts"][ID_TWO]["attribution"]["kind"] == "native_verified"
     text = (tmp_path / neon.NATIVE_STATE.name).read_text()
     assert "NEVER RETAIN" not in text and "access_token" not in text
+    assert EMAIL_ONE not in text and EMAIL_TWO not in text
 
 
 def test_concurrent_callers_invoke_native_only_once(tmp_path):
     seen = []
     def read(_):
         return neon.refresh_native_quota(now=NOW, cache_dir=tmp_path,
-                                         run=lambda: seen.append(1) or payload())
+                                         run=lambda: seen.append(1) or payload(),
+                                         login_account=lambda: dict(LOGIN_ONE))
     with ThreadPoolExecutor(max_workers=4) as pool:
         rows = list(pool.map(read, range(4)))
     assert len(seen) == 1
@@ -60,40 +75,48 @@ def test_concurrent_callers_invoke_native_only_once(tmp_path):
 
 
 def test_failed_attempt_keeps_previous_accounts_and_consumes_the_hour(tmp_path):
-    neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=payload)
+    neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=payload,
+                              login_account=lambda: dict(LOGIN_ONE))
     def fail():
         raise TimeoutError("PRIVATE DIAGNOSTIC")
-    failed = neon.refresh_native_quota(now=NOW + 3600, cache_dir=tmp_path, run=fail)
-    assert failed["accounts"]["one@example.invalid"]["observed_at"] == NOW
+    failed = neon.refresh_native_quota(now=NOW + 3600, cache_dir=tmp_path, run=fail,
+                                       login_account=lambda: dict(LOGIN_ONE))
+    assert failed["accounts"][ID_ONE]["observed_at"] == NOW
     assert "PRIVATE DIAGNOSTIC" not in json.dumps(failed)
     neon.refresh_native_quota(now=NOW + 3601, cache_dir=tmp_path,
-                              run=lambda: pytest.fail("No second attempt"))
+                              run=lambda: pytest.fail("No second attempt"),
+                              login_account=lambda: dict(LOGIN_ONE))
 
 
 def test_reservation_survives_interrupted_native_process(tmp_path):
     def interrupt():
         raise KeyboardInterrupt()
     with pytest.raises(KeyboardInterrupt):
-        neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=interrupt)
+        neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=interrupt,
+                                  login_account=lambda: dict(LOGIN_ONE))
     state = neon.refresh_native_quota(now=NOW + 1, cache_dir=tmp_path,
-                                      run=lambda: pytest.fail("The reserved hour survives"))
+                                      run=lambda: pytest.fail("The reserved hour survives"),
+                                      login_account=lambda: dict(LOGIN_ONE))
     assert state["next_read_at"] == NOW + 3600
     assert not state["accounts"]
 
 
 def test_unknown_native_identity_is_not_assigned_to_a_guessed_account(tmp_path):
-    state = neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=lambda: payload(None))
-    assert state["last_observed_account"] is None and set(state["accounts"]) == {"unattributed"}
+    state = neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=lambda: payload(None),
+                                      login_account=lambda: dict(LOGIN_UNKNOWN))
+    assert state["last_read_status"] == "discarded" and state["accounts"] == {}
 
 
 def test_decoder_recovery_does_not_spend_another_quota_read(tmp_path, monkeypatch):
     parser = neon.parse_native_quota
-    monkeypatch.setattr(neon, "parse_native_quota", lambda *a: (_ for _ in ()).throw(ValueError()))
-    assert neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=payload)["error"]
+    monkeypatch.setattr(neon, "parse_native_quota", lambda *a, **kw: (_ for _ in ()).throw(ValueError()))
+    assert neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=payload,
+                                     login_account=lambda: dict(LOGIN_ONE))["error"]
     monkeypatch.setattr(neon, "parse_native_quota", parser)
     restored = neon.refresh_native_quota(now=NOW + 10, cache_dir=tmp_path,
-                                         run=lambda: pytest.fail("No re-read"))
-    assert restored["accounts"]["one@example.invalid"]["observed_at"] == NOW
+                                         run=lambda: pytest.fail("No re-read"),
+                                         login_account=lambda: dict(LOGIN_ONE))
+    assert restored["accounts"][ID_ONE]["observed_at"] == NOW
     assert restored["error"] is None
 
 
@@ -111,90 +134,100 @@ def test_observation_projection_keeps_its_clock_and_does_not_invent_a_refill():
 
 
 def test_native_command_is_only_the_official_current_login_usage_read(monkeypatch):
-    from claude_headless import antigravity
-    from types import SimpleNamespace
+    """P2 rev 2.5 d5/N10: _native_command calls the host verb antigravity quota_read and never runs agy itself."""
+    import oc_agy
     seen = []
-    monkeypatch.setenv("GEMINI_API_KEY", "never forward")
-    monkeypatch.setattr(neon.subprocess, "run", lambda command, **kwargs:
-                        seen.append((command, kwargs)) or SimpleNamespace(returncode=0, stdout=json.dumps(payload())))
+
+    class FakeHost:
+        health = {"antigravity_interface": True, "antigravity_operations": ["quota_read"]}
+
+        def call(self, method, **params):
+            seen.append((method, params))
+            return payload()
+
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **kw: FakeHost())
     result = NATIVE_COMMAND()
-    assert seen[0][0] == [antigravity.CLI, "usage", "--json"]
-    assert "GEMINI_API_KEY" not in seen[0][1]["env"]
+    assert seen == [("antigravity", {"operation": "quota_read"})]
     assert "NEVER RETAIN" not in json.dumps(result)
+    assert EMAIL_ONE not in json.dumps(result)
 
 
 @pytest.mark.parametrize("caller", ["read_all", "read_usage"])
 def test_native_callers_resolve_shared_executable_under_engine_path(tmp_path, monkeypatch, caller):
-    """Run the actual native command through each registry caller, outside the service PATH."""
+    """Run the actual _native_command through each registry caller via host verb antigravity quota_read."""
     from claude_headless import antigravity
+    import oc_agy
     import oc_subscriptions as subs
-    binary = tmp_path / "local-bin" / "agy"
-    binary.parent.mkdir()
-    receipt = tmp_path / "native-invocations.jsonl"
-    binary.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, pathlib, sys\n"
-        f"with pathlib.Path({str(receipt)!r}).open('a') as output:\n"
-        "    output.write(json.dumps({'argv': sys.argv[1:], 'path': os.environ['PATH'],\n"
-        "                             'api_key_present': 'GEMINI_API_KEY' in os.environ}) + '\\n')\n"
-        f"print({json.dumps(payload())!r})\n"
-    )
-    binary.chmod(0o700)
-    monkeypatch.setattr(antigravity, "CLI", str(binary))
+    receipt = []
+
+    class FakeHost:
+        health = {"antigravity_interface": True, "antigravity_operations": ["quota_read"]}
+
+        def call(self, method, **params):
+            receipt.append((method, params))
+            return payload()
+
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **kw: FakeHost())
+    monkeypatch.setattr(antigravity, "login_account", lambda: dict(LOGIN_ONE), raising=False)
     monkeypatch.setattr(neon, "_native_command", NATIVE_COMMAND)
     monkeypatch.setenv("PATH", ENGINE_PATH)
-    monkeypatch.setenv("GEMINI_API_KEY", "never forward")
-    subs.enroll_neon("neon:personal", "one@example.invalid")
+    subs.enroll_neon("neon:personal", EMAIL_ONE)
     def read():
         if caller == "read_all":
             return next(row for row in subs.read_all("neon") if row["id"] == "neon:personal")
         return subs.read_usage("neon:personal")
     first, cached = read(), read()
     assert first["provider_data"]["measurement"] == "native", first
+    assert first["provider_data"]["attribution"]["kind"] == "native_verified"
     assert first["windows"][0]["remaining"] == 70
     assert cached["observed_at"] == first["observed_at"]
-    assert [json.loads(line) for line in receipt.read_text().splitlines()] == [
-        {"argv": ["usage", "--json"], "path": ENGINE_PATH, "api_key_present": False}]
+    assert receipt == [("antigravity", {"operation": "quota_read"})]
     state = neon.native_state()
     assert state["next_read_at"] - state["last_attempt_at"] == 3600
     assert state["error"] is None
     assert "NEVER RETAIN" not in json.dumps(state)
+    assert EMAIL_ONE not in json.dumps(state)
 
 
 def test_missing_native_executable_names_path_and_retains_prior_observations(tmp_path, monkeypatch):
-    """An actual failed exec names its canonical path and consumes only the private reserved hour."""
-    from claude_headless import antigravity
-    first = neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=payload)
-    binary = tmp_path / "missing-local-bin" / "agy"
-    monkeypatch.setattr(antigravity, "CLI", str(binary))
+    """P2 rev 2.5 d5: an unreachable host starts no agy process, retains prior observations and consumes the hour."""
+    import oc_agy
+    first = neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, run=payload,
+                                      login_account=lambda: dict(LOGIN_ONE))
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **kw: (_ for _ in ()).throw(
+        oc_agy.SeatError("no host", oc_agy.EXIT_NO_HOST)))
     monkeypatch.setattr(neon, "_native_command", NATIVE_COMMAND)
-    monkeypatch.setenv("PATH", ENGINE_PATH)
-    failed = neon.refresh_native_quota(now=NOW + 3600, cache_dir=tmp_path)
-    assert str(binary) in failed["error"]
-    assert "FileNotFoundError" in failed["error"] and "previous observations are retained" in failed["error"]
+    failed = neon.refresh_native_quota(now=NOW + 3600, cache_dir=tmp_path,
+                                       login_account=lambda: dict(LOGIN_ONE))
+    assert "HostUnavailableError" in failed["error"] and "previous observations are retained" in failed["error"]
     assert failed["accounts"] == first["accounts"]
     assert failed["last_success_at"] == NOW
     assert failed["last_attempt_at"] == NOW + 3600
     assert failed["next_read_at"] == NOW + 7200
-    assert neon.refresh_native_quota(now=NOW + 3601, cache_dir=tmp_path) == failed
+    assert neon.refresh_native_quota(now=NOW + 3601, cache_dir=tmp_path,
+                                     login_account=lambda: dict(LOGIN_ONE)) == failed
 
 
 def test_operator_declaration_binds_only_future_observations_and_never_switches_auth(tmp_path):
+    """P2 rev 2.5 d1: native_verified replaces operator_declared; unknown login discards, metadata CLI stays read-only."""
     import oc_subscriptions as subs
-    subs.enroll_neon("neon:personal")
-    subs.enroll_neon("neon:work")
-    original = neon.refresh_native_quota(now=NOW, run=lambda: payload(None))
-    assert set(original["accounts"]) == {"unattributed"}
+    subs.enroll_neon("neon:personal", EMAIL_ONE)
+    subs.enroll_neon("neon:work", EMAIL_TWO)
+    original = neon.refresh_native_quota(now=NOW, run=lambda: payload(None),
+                                         login_account=lambda: dict(LOGIN_UNKNOWN))
+    assert original["accounts"] == {} and original["last_read_status"] == "discarded"
     declared = subs.declare_neon("neon:personal", now=NOW + 5)
     assert declared["kind"] == "operator_declared"
     cached = neon.refresh_native_quota(now=NOW + 6, run=lambda: pytest.fail("No extra quota read"))
-    assert set(cached["accounts"]) == {"unattributed"}
-    first = neon.refresh_native_quota(now=NOW + 3600, run=lambda: payload(None))
-    assert first["accounts"]["declared:personal"]["attribution"]["declared_at"] == NOW + 5
+    assert cached["accounts"] == {}
+    first = neon.refresh_native_quota(now=NOW + 3600, run=lambda: payload(None),
+                                      login_account=lambda: dict(LOGIN_ONE))
+    assert first["accounts"][ID_ONE]["attribution"] == {"kind": "native_verified", "identity": ID_ONE, "label": "personal"}
     subs.declare_neon("neon:work", now=NOW + 3605)
-    second = neon.refresh_native_quota(now=NOW + 7200, run=lambda: payload(None, .8))
-    assert second["accounts"]["declared:personal"]["observed_at"] == NOW + 3600
-    assert second["accounts"]["declared:work"]["observed_at"] == NOW + 7200
+    second = neon.refresh_native_quota(now=NOW + 7200, run=lambda: payload(None, .8),
+                                       login_account=lambda: dict(LOGIN_TWO))
+    assert second["accounts"][ID_ONE]["observed_at"] == NOW + 3600
+    assert second["accounts"][ID_TWO]["observed_at"] == NOW + 7200
     assert subs.neon_declaration()["label"] == "work"
     assert subs.switch_account("neon:personal")["command"] == "agy acp --login"
     assert subs.neon_declaration()["label"] == "work"
@@ -202,11 +235,11 @@ def test_operator_declaration_binds_only_future_observations_and_never_switches_
 
 def test_enrollment_and_observation_discovery_share_one_registry_identity(tmp_path):
     import oc_subscriptions as subs
-    neon.refresh_native_quota(now=NOW, run=payload)
-    subs.enroll_neon("neon:personal", "one@example.invalid")
+    neon.refresh_native_quota(now=NOW, run=payload, login_account=lambda: dict(LOGIN_ONE))
+    subs.enroll_neon("neon:personal", EMAIL_ONE)
     accounts = [row for row in subs.load().accounts if row.provider == "neon"]
     assert [row.label for row in accounts] == ["personal", "host"]
-    assert accounts[0].credentials[0]["id"] == "one@example.invalid"
+    assert accounts[0].credentials[0]["id"] == EMAIL_ONE
     assert subs.status("neon:personal")[0]["active"] is None
 
 
@@ -274,21 +307,24 @@ def test_named_accounts_do_not_multiply_pooled_capacity_or_invent_zero_burn(tmp_
 
 
 def test_ordinary_usage_and_focused_usage_publish_the_same_neon_accounts(monkeypatch, capsys):
+    from claude_headless import antigravity
     import oc_usage
-    neon.refresh_native_quota(now=NOW, run=lambda: payload(None))
+    monkeypatch.setattr(antigravity, "login_account", lambda: dict(LOGIN_ONE), raising=False)
+    neon.refresh_native_quota(now=NOW, run=lambda: payload(None), login_account=lambda: dict(LOGIN_ONE))
     monkeypatch.setattr(oc_usage, "account_usage", lambda *a, **kw: ({"ok": False}, None))
     monkeypatch.setattr(oc_usage, "chatgpt_account_usage", lambda *a, **kw: {"ok": False})
     monkeypatch.setattr(oc_usage, "claude_account_census", lambda *a, **kw: [])
     monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: {"neon": neon.neon_usage(now=NOW)})
     oc_usage.main(["--json"])
     ordinary = json.loads(capsys.readouterr().out)
-    assert {row["id"] for row in ordinary["subscriptions"]["accounts"]} == {"neon:host", "neon:unattributed"}
+    assert {row["id"] for row in ordinary["subscriptions"]["accounts"]} == {"neon:host", "neon:personal"}
     assert oc_usage.main(["--provider", "neon", "--json"]) == 0
     focused = json.loads(capsys.readouterr().out)
-    native = next(row for row in focused["subscriptions"]["accounts"] if row["id"] == "neon:unattributed")
+    native = next(row for row in focused["subscriptions"]["accounts"] if row["id"] == "neon:personal")
     assert native["provider_data"]["measurement"] == "native"
+    assert native["provider_data"]["attribution"]["kind"] == "native_verified"
     assert native["windows"][0]["remaining"] == 70
-    assert native["account"]["identity"] is None
+    assert native["account"]["identity"] == ID_ONE
 
 
 def test_cli_enrollment_and_declaration_are_metadata_only(capsys):

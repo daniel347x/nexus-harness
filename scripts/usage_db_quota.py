@@ -482,13 +482,13 @@ def _row(*, provider: str, account: str, window: str, unit: str, used: float | N
 #   id=usage-db-quota@rows_from_reading,
 #   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Serialize normalized readings with original clocks and typed Neon provenance; a cache sample never becomes a new quota observation.,
+#   comment=Serialize normalized readings with original clocks and typed Neon provenance; skip signed-out Neon projections (never a reading) and exclude local-only validation_url from persisted quota_readings rows.,
 # ]
 def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = None, *,
                        account_override: str | None = None, binding: str | None = None,
                        extra_raw: dict | None = None, provider_override: str | None = None,
                        window_id: Any = None) -> list[dict]:
-    """Persist source observations and typed provenance, never a new meter."""
+    """Persist source observations and typed provenance, never a signed-out Neon projection or validation_url."""
     if not isinstance(reading, dict):
         return []
     provider = str(provider_override or reading.get("provider") or "unknown")
@@ -509,9 +509,14 @@ def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = No
     }
     if provider == "neon":
         data = reading.get("provider_data") or {}
+        if data.get("signed_in") is False:
+            return []
         base_raw.update(estimated=bool(data.get("estimated")), provider_data={
             key: data[key] for key in ("measurement", "observation_state", "account_identity", "attribution",
-                                       "expired_windows", "observed_windows", "next_read_at", "last_attempt_at", "last_read_error")
+                                       "account_state", "validation_required", "validation_since",
+                                       "last_read_status", "last_skipped_at", "last_skip_reason",
+                                       "expired_windows", "observed_windows", "next_read_at", "last_attempt_at",
+                                       "last_read_error")
             if key in data})
     if provider == "claude":
         data = reading.get("provider_data") or {}

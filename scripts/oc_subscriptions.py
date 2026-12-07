@@ -77,7 +77,10 @@ ALLOWED_PROVIDER_DATA = {
              "burn_per_hour", "totals", "calibration_source", "reset_sources", "errored_calls",
              "pending_future_calls", "pending_future_skew_limit_seconds", "pending_future_max_skew_seconds",
              "manual_reading_age_seconds", "manual_reading_stale", "native_invocations", "host_invocations",
-             "plan_tiers", "cache_hits", "attribution", "observed_windows"},
+             "plan_tiers", "cache_hits", "attribution", "observed_windows",
+             "account_state", "validation_required", "validation_since", "validation_url",
+             "signed_in", "projected", "projected_windows", "last_read_status",
+             "last_skipped_at", "last_skip_reason", "saved_at_drain"},
     "ledger": {"opencode_providers", "spend_usd", "unpriced_calls", "unlimited_calls"},
 }
 
@@ -425,20 +428,64 @@ def _discover_opencode(ctx: Context, provider: str) -> list[Account]:
 #   id=oc-subscriptions@discover_neon,
 #   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Discover persisted Neon public or operator-declared account observations through the existing registry merge; listing never reads live quota and explicit identity bindings suppress duplicate aliases.,
+#   comment=Discover persisted Neon native_verified or legacy operator-declared account observations through the existing registry merge; listing never reads live quota and explicit identity bindings suppress duplicate aliases.,
 # ]
 def _discover_neon(ctx: Context) -> list[Account]:
     """Discover only persisted public identities; listing accounts never invokes native quota."""
     import oc_usage_neon as neon
     rows = [Account("neon", "host", "neon:host", True, None, ({"kind": "local", "id": None},), {}, "discovered")]
+    enrolled_by_id: dict[str, str] = {}
+    try:
+        file_rows, _ = _validate_file(registry_path())
+        for item in file_rows:
+            if item.provider == "neon" and item.credentials:
+                hashed = neon.identity_hash((item.credentials[0] or {}).get("id"))
+                if hashed:
+                    enrolled_by_id[hashed] = item.label
+    except RegistryError:
+        pass
     for identity, reading in (neon.native_state().get("accounts") or {}).items():
         attribution = reading.get("attribution") or {}
-        label = (attribution.get("label") if attribution.get("kind") == "operator_declared" else
-                 "unattributed" if identity == "unattributed" else "login-" + hashlib.sha256(identity.encode()).hexdigest()[:10])
+        kind = attribution.get("kind")
+        hashed_key = neon.identity_hash(reading.get("identity") or attribution.get("identity") or identity)
+        raw_label = enrolled_by_id.get(hashed_key) if hashed_key else None
+        if not raw_label:
+            raw_label = attribution.get("label") or reading.get("label")
+        if (hashed_key and hashed_key in enrolled_by_id) or (
+                kind in ("native_verified", "operator_declared") and isinstance(raw_label, str) and raw_label):
+            label = str(raw_label).removeprefix("neon:")
+        elif identity == "unattributed":
+            label = "unattributed"
+        else:
+            label = "login-" + hashlib.sha256(identity.encode()).hexdigest()[:10]
+        if label == "host":
+            continue
         rows.append(Account("neon", label, f"neon:{label}", True, reading.get("plan"),
-                            ({"kind": "local", "id": reading.get("identity") or attribution.get("identity")},),
+                            ({"kind": "local", "id": reading.get("identity") or attribution.get("identity") or (None if identity == "unattributed" else identity)},),
                             {"selected_at": None}, "discovered"))
     return rows
+
+
+def _active_neon(rows: list[Account], ctx: Context) -> dict[str, bool | None]:
+    """Match Neon accounts against antigravity.login_account() by immutable identity, falling back to declaration only when unknown."""
+    import oc_usage_neon as neon
+    current_id, current_label, _ = neon._login_account_parts(neon._login_account())
+    if current_id is not None:
+        result: dict[str, bool | None] = {}
+        for account in rows:
+            if account.label in ("host", "unattributed"):
+                result[account.id] = None
+                continue
+            cred_id = (account.credentials[0] or {}).get("id") if account.credentials else None
+            acct_id = neon.identity_hash(cred_id) if cred_id else None
+            if acct_id is not None:
+                result[account.id] = acct_id == current_id
+            else:
+                result[account.id] = False if current_label != account.label else None
+        return result
+    decl = neon_declaration()
+    return {a.id: (None if a.label in ("host", "unattributed") else
+                   a.label == decl.get("label") if decl else None) for a in rows}
 
 
 def _merge(file_accounts: list[Account], path: Path, source: str, error: str | None,
@@ -1265,7 +1312,7 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
 #   id=oc-subscriptions@ADAPTERS,
 #   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Built-in account adapters in display order; Neon joins persisted public identities and operator labels to the existing local meter without credential extraction or an automated account switch.,
+#   comment=Built-in account adapters in display order; Neon joins persisted native_verified identities to the local meter and derives active state from antigravity.login_account() without credential extraction or automated switching.,
 # ]
 ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
     Adapter("claude", "Claude Max", "enrolled", None, {}, "claude", _discover_claude, _active_claude,
@@ -1294,8 +1341,7 @@ ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
             _new_discover("commandcode"), _new_active("commandcode"), _new_reader("commandcode"),
             _new_normalize, _new_capabilities("commandcode")),
     Adapter("neon", "Neon", "local", None, {"selected_at": None}, "neon", _discover_neon,
-            lambda rows, ctx: {a.id: (None if a.label in ("host", "unattributed") else a.label == (neon_declaration() or {}).get("label")
-                                      if neon_declaration() else None) for a in rows},
+            _active_neon,
             _new_reader("neon"), _new_normalize,
             _new_capabilities("neon")),
     Adapter("ledger", "Usage-ledger estimate", "ledger", None,

@@ -585,14 +585,16 @@ def _band(ratio, logins, aim, peak_now) -> str | None:
 #   id=oc-posture@neon_logins,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,
 #   kind=ast,
-#   comment=Project one normalized Neon account observation or the explicitly pooled fallback onto existing pacing; preserve account provenance and unknown burn rather than multiplying pooled capacity across labels.,
+#   comment=Project one normalized Neon account observation or the explicitly pooled fallback onto existing pacing; signed-out projections and validation_required accounts never count as fresh capacity, preserving account provenance and unknown burn.,
 # ]
 def neon_logins(reading, now, aim):
-    """Project a normalized account; only actual source or sampled pace supplies burn."""
-    good = reading.get("ok") is True and not reading.get("stale")
-    windows = reading.get("windows") or [{"id": key} for key in ("5h", "weekly")]
-    rates = (reading.get("provider_data") or {}).get("burn_per_hour") or {}
+    """Project a normalized account; signed-out projections and validation_required never supply fresh capacity."""
     data = reading.get("provider_data") or {}
+    good = (reading.get("ok") is True and not reading.get("stale")
+            and data.get("signed_in") is not False and data.get("validation_required") is not True)
+    windows = reading.get("windows") or [{"id": key} for key in ("5h", "weekly")]
+    rates = data.get("burn_per_hour") or {}
+    projected_windows = set(data.get("projected_windows") or ())
     logins = []
     for window in windows:
         reset = window.get("resets_at") if good else None
@@ -606,8 +608,14 @@ def neon_logins(reading, now, aim):
             "line": line, "refilled": refilled, "burn_h1": (burns.get("h1") or {}).get("rate") if good else None,
             "burn_h6": (burns.get("h6") or {}).get("rate") if good else None,
             "span_h6": (burns.get("h6") or {}).get("measured_over_hours") if good else None,
-            "state": None, "estimated": bool(data.get("estimated")),
+            "state": "validation_required" if data.get("validation_required") is True else None,
+            "estimated": bool(data.get("estimated")),
             "measurement": data.get("measurement", "unknown"), "attribution": data.get("attribution"),
+            "signed_in": data.get("signed_in"),
+            "validation_required": bool(data.get("validation_required")),
+            "validation_since": data.get("validation_since"),
+            "validation_url": data.get("validation_url"),
+            "projected_full_after_reset": window["id"] in projected_windows,
             "age_minutes": reading["age_seconds"] / 60 if reading.get("age_seconds") is not None else None,
             "stale": not good, "peak_now": False,
         })
@@ -927,15 +935,27 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
         native_family = next(row for row in families if row["family"] == "neon")
         pooled = all((row.get("account") or {}).get("label") == "host" for row in capacity_readings)
         first = capacity_readings[0]
+        active_reading = next((row for row in native_readings
+                               if (row.get("account") or {}).get("active") is True), None)
+        active_data = (active_reading.get("provider_data") or {}) if active_reading else {}
+        active_attr = (active_data.get("attribution") or {}).get("kind")
+        if active_attr is None and active_data.get("signed_in") is True:
+            active_attr = "native_verified"
+        validation_required = bool(active_data.get("validation_required"))
         native_family.update(meter="estimate" if pooled else "account observations", estimated=pooled,
                              source=first["source"], note=" ".join(first.get("notes") or []),
-                             error=first.get("error"), evidence=first.get("provider_data") or {},
+                             error=active_reading.get("error") if validation_required and active_reading else first.get("error"),
+                             evidence=first.get("provider_data") or {},
                              accounts=native_readings,
                              enrolled_account_count=sum((row.get("account") or {}).get("origin") == "file"
                                                         and (row.get("account") or {}).get("label") != "host"
                                                         for row in native_readings),
-                             active_account=next(((row.get("account") or {}).get("label") for row in native_readings
-                                                  if (row.get("account") or {}).get("active") is True), None),
+                             active_account=(active_reading.get("account") or {}).get("label") if active_reading else None,
+                             active_attribution=active_attr,
+                             validation_required=validation_required,
+                             validation_since=active_data.get("validation_since") if validation_required else None,
+                             validation_url=active_data.get("validation_url") if validation_required else None,
+                             closed_reason="validation_required" if validation_required else None,
                              band_scope=("pooled unattributed history" if pooled else
                                          "current native observation; account identity unknown"
                                          if (first.get("account") or {}).get("label") == "unattributed" else
@@ -1148,14 +1168,41 @@ def render(report: dict, *, show_all: bool = False) -> str:
     out.append("FAMILY / login       USED   RESETS (h left)       LINE  LOWERED  BURN 1h · 6h   RATIO 6h · 1h  BAND")
     for family in report["families"]:
         if family["family"] == "neon" and "accounts" in family:
-            out.append(f"Neon accounts: {family['enrolled_account_count']} enrolled · operator-declared current "
-                       f"{family.get('active_account') or 'unknown'} · {family['band_scope']}")
+            active_label = family.get("active_account") or "unknown"
+            active_desc = (f"signed-in {active_label} (native_verified)"
+                           if family.get("active_attribution") == "native_verified"
+                           else f"current {active_label}")
+            closed_tail = " · CLOSED (validation_required)" if family.get("validation_required") else ""
+            out.append(f"Neon accounts: {family['enrolled_account_count']} enrolled · {active_desc}"
+                       f"{closed_tail} · {family['band_scope']}")
             for account in family["accounts"]:
                 data = account.get("provider_data") or {}
-                out.append(f"  {account['id']} · {data.get('measurement', 'unknown')} · "
-                           f"{data.get('observation_state', 'missing')} · "
-                           f"attribution {(data.get('attribution') or {}).get('kind', 'unknown')} · "
-                           f"observed {account.get('observed_at') or 'unknown'}")
+                if data.get("validation_required") is True:
+                    since_raw = data.get("validation_since")
+                    since_text = iso(since_raw) if isinstance(since_raw, (int, float)) else (since_raw or "unknown")
+                    out.append(f"  {account['id']} · BLOCKED · validation_required · "
+                               f"Google asks to verify the account (since {since_text})")
+                    if data.get("validation_url"):
+                        out.append(f"    verify: open {data['validation_url']} and complete Google's second verification")
+                elif data.get("signed_in") is False:
+                    projected = data.get("projected_windows") or []
+                    if projected:
+                        out.append(f"  {account['id']} · signed out · projected full after reset "
+                                   f"({', '.join(projected)}; not a reading) · "
+                                   f"observed {account.get('observed_at') or 'unknown'}")
+                    else:
+                        resets = ", ".join(f"{w.get('id')}:{hm(w.get('resets_at')) if isinstance(w.get('resets_at'), (int, float)) else (w.get('resets_at') or '—')}"
+                                           for w in account.get("windows") or [] if isinstance(w, dict))
+                        out.append(f"  {account['id']} · signed out · no live reading"
+                                   + (f" · resets {resets}" if resets else "")
+                                   + f" · observed {account.get('observed_at') or 'unknown'}")
+                else:
+                    skip_tail = (f" · last read skipped ({data.get('last_skip_reason')})"
+                                 if data.get("last_read_status") == "skipped" and data.get("last_skip_reason") else "")
+                    out.append(f"  {account['id']} · {data.get('measurement', 'unknown')} · "
+                               f"{data.get('observation_state', 'missing')} · "
+                               f"attribution {(data.get('attribution') or {}).get('kind', 'unknown')} · "
+                               f"observed {account.get('observed_at') or 'unknown'}{skip_tail}")
         if family.get("meter") == "unmetered":
             out.append(f"  → {family['family']} unmetered · {family['note']}")
             continue
@@ -1181,7 +1228,9 @@ def render(report: dict, *, show_all: bool = False) -> str:
                            f"{'  refilled at reset' if login['refilled'] else ''}"
                            f"{'  STALE ' + _f(login['age_minutes']) + ' min' if login['stale'] else ''}"
                            f"{'  estimated' if login['estimated'] else ''}")
-        if family["band"]:
+        if family.get("validation_required"):
+            out.append(f"  → {family['family']} BLOCKED (validation_required · closed for new seat starts)")
+        elif family["band"]:
             out.append(f"  → {family['family']} {family['band']}{estimated} (decided by {family['decided_by']})")
         else:
             out.append(f"  → {family['family']} unknown{estimated}")

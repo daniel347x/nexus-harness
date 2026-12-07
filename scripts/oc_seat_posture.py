@@ -530,20 +530,36 @@ class Closure:
         return _normalize_cash(raw)
 
 
+def neon_validation_closed() -> str | None:
+    """Return a URL-free closure source when the signed-in Neon account carries validation_required."""
+    try:
+        import oc_usage_neon
+        info = oc_usage_neon.signed_in_validation_required()
+    except Exception:  # noqa: BLE001 — an unreadable meter closes nothing beyond what is known
+        return None
+    if not info:
+        return None
+    label = info.get("label") or "neon"
+    return f"Neon quota meter: {label} validation_required"
+
+
 # @beacon[
 #   id=oc-seat-posture@closed_families,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read a program's allocator overlay once per start: closed families are the union of the deterministic loop's last look (its state.json, written only when oc.sh allocator run or its timer has run) and the allocator line recorded in the program (quick_state.allocator, else the ConductorState allocator block: closed, seats, last_line). Keeps the line's role seat defaults and named routes (program-named OpenRouter cash); typed closed and seats fields win over last_line; set_aside never counts. The Workflowy read is bounded; an unreadable record is named in the warning and each live read is kept under last-read/.,
+#   comment=Read a program's allocator overlay once per start: closed families are the union of the deterministic loop's last look (state.json), the allocator line recorded in the program (quick_state.allocator, else ConductorState allocator block), and Neon automatically closed while the signed-in Neon account carries validation_required in the quota meter (lifted at once when switched to another account or cleared on the next successful read). Keeps role seat defaults and named routes; bounded Workflowy read with last-read fallback for helpers.,
 # ]
 def closed_families(program: str | None, *, recorded=None, last_known: bool = False) -> Closure:
-    """The allocator's look and recorded line in force as one Closure, including role seat defaults and named seats.
+    """The allocator's look, recorded line in force, and Neon validation_required closure as one Closure.
     A read that fails or times out is named in `warning`; it adds no recorded restrictions, except that `last_known`
     (a helper start) binds the program's line as last read live (recorded_blocks keeps each reading), its sources
     marked with when it was read."""
     where: dict = {}
     for family in sorted(look_closed(program)):
         where.setdefault(family, []).append("the allocator's look")
+    neon_closed = neon_validation_closed()
+    if neon_closed:
+        where.setdefault("neon", []).append(neon_closed)
     warning = None
     try:
         blocks = (recorded or recorded_blocks)(program) if program else []

@@ -51,30 +51,36 @@ def test_neon_script_entry_keeps_one_module_and_hand_import_offline(tmp_path, js
         ):
             db.execute("INSERT INTO agy_records VALUES (?,?,?,?)", (kind, "offline-host", key, json.dumps(body)))
 
-    binary = tmp_path / "fake-agy"
     invocations = tmp_path / "native-invocations.txt"
     payload = {"status": "success", "command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
         {"window": key, "remaining_fraction": .7, "reset_time": now + seconds}
         for key, seconds in (("5h", 3600), ("weekly", 6 * 86400))]}]}}}
-    binary.write_text("#!/bin/sh\n"
-                      f"printf '%s\\n' \"$*\" >> {shlex.quote(str(invocations))}\n"
-                      f"printf '%s\\n' {shlex.quote(json.dumps(payload))}\n")
-    binary.chmod(0o700)
+    payload_file = tmp_path / "quota-payload.json"
+    payload_file.write_text(json.dumps(payload))
     bootstrap = tmp_path / "bootstrap"
     bootstrap.mkdir()
     identity = tmp_path / "module-identity.json"
-    # This does not import Neon before __main__. It changes only the existing native
-    # executable seam and discovery input; the actual CLI and registration still run.
+    # This does not import Neon before __main__. It forbids any subprocess.Popen (P2 rev 2.5 N10)
+    # and wires the host verb antigravity quota_read and antigravity.login_account to offline doubles.
     (bootstrap / "sitecustomize.py").write_text(
         "import atexit, json, os, pathlib, sys\n"
         "def offline(event, args):\n"
         "    if event == 'socket.connect':\n"
         "        raise RuntimeError('No network connection in the CLI fixture')\n"
-        "    if event == 'subprocess.Popen' and args[0] != os.environ['NEON_TEST_BINARY']:\n"
-        "        raise RuntimeError('Only the private fake executable may run')\n"
+        "    if event == 'subprocess.Popen':\n"
+        "        raise RuntimeError('oc_usage_neon must never spawn a subprocess (N10)')\n"
         "sys.addaudithook(offline)\n"
         "from claude_headless import antigravity\n"
-        "antigravity.CLI = os.environ['NEON_TEST_BINARY']\n"
+        "antigravity.login_account = lambda: {'identity': '0123456789abcdef', 'label': 'neon:home'}\n"
+        "import oc_agy\n"
+        "class FakeHost:\n"
+        "    health = {'antigravity_interface': True, 'antigravity_operations': ['quota_read']}\n"
+        "    def call(self, method, **params):\n"
+        "        assert method == 'antigravity'\n"
+        "        with pathlib.Path(os.environ['NEON_TEST_INVOCATIONS']).open('a') as out:\n"
+        "            out.write(params['operation'] + '\\n')\n"
+        "        return json.loads(pathlib.Path(os.environ['NEON_TEST_PAYLOAD']).read_text())\n"
+        "oc_agy.connect = lambda *a, **kw: FakeHost()\n"
         "import oc_subscriptions\n"
         "oc_subscriptions.Context.integrations = lambda self: []\n"
         "if 'oc_usage_neon' in sys.modules:\n"
@@ -90,8 +96,8 @@ def test_neon_script_entry_keeps_one_module_and_hand_import_offline(tmp_path, js
     )
     env = {**os.environ, "HOME": str(home), "XDG_STATE_HOME": str(state_root),
            "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
-           "OC_SUBSCRIPTIONS": str(registry), "NEON_TEST_BINARY": str(binary),
-           "NEON_TEST_IDENTITY": str(identity),
+           "OC_SUBSCRIPTIONS": str(registry), "NEON_TEST_INVOCATIONS": str(invocations),
+           "NEON_TEST_PAYLOAD": str(payload_file), "NEON_TEST_IDENTITY": str(identity),
            "PYTHONPATH": os.pathsep.join((str(bootstrap), str(scripts)))}
     command = [sys.executable, str(scripts / "oc_usage_neon.py")]
     if hand_import:
@@ -120,7 +126,8 @@ def test_neon_script_entry_keeps_one_module_and_hand_import_offline(tmp_path, js
         saved = json.loads((cache / "neon-manual-calibration.json").read_text())
         assert saved["accounts"]["home"] == hand
     else:
-        assert invocations.read_text().splitlines() == ["usage --json"]
+        assert invocations.read_text().splitlines() == ["quota_read"]
         state = json.loads((cache / "neon-native-quota.json").read_text())
         assert state["error"] is None
+        assert state["last_read_status"] == "ok"
         assert state["next_read_at"] - state["last_attempt_at"] == 3600
