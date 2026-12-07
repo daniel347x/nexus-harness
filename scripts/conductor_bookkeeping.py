@@ -3748,6 +3748,37 @@ def _atomic_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def _operation_finished(data):
+    """Old completed journals and newly published final receipts are finished."""
+    return data.get("outcome") == "completed" and (
+        "finished_at" not in data or data["finished_at"] is not None)
+
+
+def _cut_input(path):
+    """Atomically retain only the accepted identity, digest and submitted words."""
+    path = Path(path)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    plan, identity = saved["plan"], saved["identity"]
+    reduced = {
+        "kind": plan["kind"], "program": plan["program"],
+        "context": {"root": {key: plan["context"]["root"].get(key) for key in ("id", "ap_id")}},
+        "page": plan.get("page"), "instruction": identity[1], "operation": identity[2],
+    }
+    if plan == reduced:
+        return False
+    _atomic_json(path, {key: saved[key] for key in ("identity", "input_sha256", "submitted")} |
+                 {"plan": reduced})
+    return True
+
+
+def _finish_operation(journal, *, runtime):
+    """Date the successful final publication before cutting its accepted input."""
+    if journal.data.get("outcome") == "completed":
+        journal.data["finished_at"] = journal.data.get("finished_at") or _clock(runtime)
+        journal.save()
+        _cut_input(journal.input_path)
+
+
 @asynccontextmanager
 async def _file_lock(path):
     """A real local flock, acquired off the event loop so duplicate callers can join."""
@@ -3772,11 +3803,14 @@ async def _file_lock(path):
 #   id=conductor-bookkeeping@OperationJournal,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Keep one atomically published input and resumable effect journal per operation with execution and short mutation locks; project native ids waits opaque U2 mappings hand-over sizes and actual successor evidence while detailed process output stays local and no second registry is created.,
+#   comment=Keep one atomically published full input only while an operation can resume; reject identity-only cut plans before constructing an executor. Execution and short mutation locks retain native ids waits return evidence and successor facts without a second registry.,
 # ]
 class OperationJournal:
-    """Durable evidence for one operation, never another Conductor or session registry."""
+    """Resume a full accepted plan, never a finished operation's identity-only input."""
     def __init__(self, plan, *, directory=None):
+        _require("tree" in plan.get("context", {}),
+                 "This operation's input was cut to identity; read its final journal receipt instead.",
+                 code="input_cut", step="receipt")
         self.plan = copy.deepcopy(plan)
         self.requested_max_s = plan.get("max_s")
         root = plan["context"]["root"]
@@ -3830,11 +3864,20 @@ class OperationJournal:
         async with _file_lock(self.program_directory / "mutation.lock"):
             yield self
 
+    # @beacon[
+    #   id=conductor-bookkeeping@OperationJournal.initialize,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Persist and restore the full accepted input before resumable effects; refuse an identity-only cut input rather than re-executing a finished operation. Finished repeats return their journal before this method runs.,
+    # ]
     def initialize(self):
-        """Persist the exact accepted input before the first external effect."""
+        """Persist the accepted resume input; a cut input is never an executable plan."""
         self.directory.mkdir(parents=True, exist_ok=True)
         if self.input_path.exists():
             saved = json.loads(self.input_path.read_text(encoding="utf-8"))
+            _require("tree" in saved["plan"].get("context", {}),
+                     "This operation's input was cut to identity; read its final journal receipt instead.",
+                     code="input_cut", step="receipt")
             _require(saved["identity"] == self.identity, "The operation journal has a different identity.",
                      code="input_conflict", step="receipt")
             current_sha256 = self.input_sha256
@@ -3852,6 +3895,7 @@ class OperationJournal:
                 "kind": self.plan["kind"], "program": self.program, "instruction": self.plan.get("page"),
                 "input_sha256": self.input_sha256, "journal": str(self.journal_path),
                 "outcome": "in progress", "steps": {}, "effects": {}, "produce": {},
+                "finished_at": None,
                 "next": "Publish the operation receipt; no native work has started.",
             }
             self.save()
@@ -5299,8 +5343,14 @@ def _step_outcome(journal):
     return "completed"
 
 
+# @beacon[
+#   id=conductor-bookkeeping@_saved_step,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Match a stored step by its journal identity before reading any input; return a finished receipt directly and load a full plan only for an unfinished operation. Worker-filled pages and resolved instruction aliases retain the same operation.,
+# ]
 async def _saved_step(page, *, runtime):
-    """Find this page's stored operation before reparsing a worker-filled instruction."""
+    """Read the journal first: a finished receipt needs neither input nor an executor."""
     _, note = await runtime.wf.read_note(page)
     run = _record(note, "run")
     directory = Path(getattr(runtime, "journal_directory", None) or
@@ -5308,19 +5358,28 @@ async def _saved_step(page, *, runtime):
     candidates = []
     identity = None
     for path in directory.glob("*/*/input.json") if directory.exists() else ():
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        plan = saved["plan"]
-        if plan["kind"] != "step" or run and plan["input"]["run"]["id"] != run.get("id"):
+        saved = None
+        try:
+            data = json.loads(path.with_name("journal.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            # An interruption between the accepted input and the first journal
+            # leaves no effects, but still retains that exact submitted snapshot.
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            plan = saved["plan"]
+            data = {"kind": plan["kind"], "operation": saved["identity"][2],
+                    "identity": saved["identity"], "instruction": plan.get("page")}
+        if data["kind"] != "step" or run and data["operation"] != run.get("id"):
             continue
-        if plan["page"] != page:
+        if data["instruction"] != page:
             if identity is None:
                 try:
                     identity = await _resolve_reference(runtime, page)
                 except BookkeepingError:
                     identity = {}
-            if saved["identity"][1] not in (identity.get("uuid"), identity.get("id")):
+            if data["identity"][1] not in (identity.get("uuid"), identity.get("id")):
                 continue
-        candidates.append(plan)
+        candidates.append(data if _operation_finished(data) else
+                          (saved or json.loads(path.read_text(encoding="utf-8")))["plan"])
     _require(len(candidates) <= 1, "The filled page names several operations; retain its Run id to select the continuation.",
              code="input_conflict", step="receipt")
     return candidates[0] if candidates else None
@@ -5330,20 +5389,22 @@ async def _saved_step(page, *, runtime):
 #   id=conductor-bookkeeping@execute_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Execute one authored full or quick return with resumable sockets write-ahead rows frozen logs human projection native-owner starts cards parse checks bounded waits and measuring-only observations; freeze only its exact receipt after the completed pass's settled final publication, never the submitted return page or human child. Never decide work or run U2 slots.,
+#   comment=Return finished steps directly from their journal before constructing an executor; otherwise carry the authored return through resumable effects native-owner starts cards and waits. Freeze only the final exact receipt and then cut its full input to identity; never freeze the return page or human child or decide work.,
 # ]
 async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
-    """Run or resume one return; freeze its exact completed receipt after settling, never its writable return page."""
+    """Replay a finished receipt, or resume the full plan and cut it after final publication."""
     plan = await _saved_step(page, runtime=runtime)
+    if plan and _operation_finished(plan):
+        return copy.deepcopy(plan)
     plan = plan or await plan_step(page, runtime=runtime, max_s=max_s)
     journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
     async with journal.executing():
+        # A duplicate admitted while the first call was active joins its lock.
+        # The first call may have finished and cut its input in the meantime.
+        if journal.data and _operation_finished(journal.data):
+            return copy.deepcopy(journal.data)
         journal.initialize()
         plan = journal.plan
-        if journal.data.get("outcome") == "completed":
-            await _flush_observations(journal)
-            await publish_receipt(journal, runtime=runtime, final=True)
-            return copy.deepcopy(journal.data)
         try:
             async with journal.mutating_program():
                 if journal.data["steps"].get("check", {}).get("status") != "completed":
@@ -5492,11 +5553,18 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                     await publish_receipt(journal, runtime=runtime, final=True)
                 except BookkeepingError as error:
                     journal.failure(error.step, error.outcome, str(error))
+        _finish_operation(journal, runtime=runtime)
         return copy.deepcopy(journal.data)
 
 
+# @beacon[
+#   id=conductor-bookkeeping@_saved_handoff,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Match a hand-over by journal program session number and operation id; return a finished receipt before reading its input and restore the full snapshot only for unfinished work, even after predecessor archival.,
+# ]
 async def _saved_handoff(program, request, *, runtime):
-    """A repeated stop resumes its accepted snapshot, even after its predecessor is archived."""
+    """A finished stop returns its journal; only unfinished stops need a full input."""
     base = Path(getattr(runtime, "journal_directory", None) or
                 Path.home() / ".local/state/opencode-companion/conductor-bookkeeping")
     core = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", program)
@@ -5504,20 +5572,27 @@ async def _saved_handoff(program, request, *, runtime):
     candidates = []
     identity = None
     for path in directory.glob("*/input.json" if core else "*/*/input.json") if directory.exists() else ():
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        plan = saved["plan"]
-        if (plan["kind"] != "handoff" or plan["input"]["id"] != request["id"] or
-                plan["input"]["session_number"] != request["session_number"]):
+        saved = None
+        try:
+            data = json.loads(path.with_name("journal.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            plan = saved["plan"]
+            data = {"kind": plan["kind"], "operation": saved["identity"][2],
+                    "identity": saved["identity"], "program": plan["program"]}
+        if (data["kind"] != "handoff" or data["operation"] != request["id"] or
+                data["identity"][1] != request["session_number"]):
             continue
-        saved_core = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", plan["program"])
-        same = program in (plan["program"], saved["identity"][0]) or bool(
+        saved_core = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", data["program"])
+        same = program in (data["program"], data["identity"][0]) or bool(
             core and saved_core and core[1].upper() == saved_core[1].upper())
         if not same and not core:
             if identity is None:
                 identity = await _resolve_reference(runtime, program)
-            same = saved["identity"][0] in (identity.get("uuid"), identity.get("id"))
+            same = data["identity"][0] in (identity.get("uuid"), identity.get("id"))
         if same:
-            candidates.append(plan)
+            candidates.append(data if _operation_finished(data) else
+                              (saved or json.loads(path.read_text(encoding="utf-8")))["plan"])
     _require(len(candidates) <= 1, "The hand-over identity names several stored operations.", code="input_conflict")
     return candidates[0] if candidates else None
 
@@ -5895,25 +5970,25 @@ async def _handoff_mutation_section(journal, step):
 #   id=conductor-bookkeeping@execute_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Execute or resume the authored stop through frozen log tidy baton Report human registry HTML before freeze and existing self-resume outside the short mutation section; after card, freeze only a completed pass's final receipt equal to its journal summary. Retain uncertain successors carried return ids and measuring-only sizes without deciding what to keep or replacing a doubtful launch.,
+#   comment=Return finished stops from their journal before constructing an executor; otherwise resume log tidy baton Report human registry HTML and existing self-resume outside the short mutation section. After card and exact final publication cut the input to identity; retain uncertain successors and return evidence without replacing a doubtful launch.,
 # ]
 async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
-    """Resume stored effects; after card and final publication, freeze only the exact completed receipt."""
+    """Replay a finished stop, or resume its full input through the final receipt and cut."""
     submitted = getattr(request, "submitted_text", None) or yaml.safe_dump({"handoff_request": dict(request)}, sort_keys=False)
     request = parse_handoff_file(submitted, program)
     plan = await _saved_handoff(program, request, runtime=runtime)
+    if plan and _operation_finished(plan):
+        return copy.deepcopy(plan)
     plan = plan or await plan_handoff(program, request, runtime=runtime)
     _require(plan["state_plan"]["selection_complete"],
              "Every entry in the reviewed tidy inventory needs its keep or retire disposition before execution.")
     journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
     journal.runtime = runtime
     async with journal.executing():
+        if journal.data and _operation_finished(journal.data):
+            return copy.deepcopy(journal.data)
         journal.initialize()
         plan = journal.plan
-        if journal.data["outcome"] == "completed":
-            await _carry_handoff_observations(journal, runtime=runtime)
-            await publish_receipt(journal, runtime=runtime, final=True)
-            return copy.deepcopy(journal.data)
         try:
             for step in plan["steps"]:
                 if journal.data["steps"].get(step, {}).get("status") == "completed":
@@ -5977,6 +6052,7 @@ async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
             await publish_receipt(journal, runtime=runtime, final=True)
         except BookkeepingError as error:
             journal.failure(error.step, error.outcome, str(error))
+        _finish_operation(journal, runtime=runtime)
         return copy.deepcopy(journal.data)
 
 

@@ -500,7 +500,7 @@ successor is established.
 ## Receipts and interruption
 
 Operation identity is program UUID, instruction UUID (or hand-over session number)
-and authored `id`. After preflight the exact input and digest are retained under:
+and authored `id`. After preflight the exact resume input and digest are retained under:
 
 ```text
 ~/.local/state/opencode-companion/conductor-bookkeeping/PROGRAM_CORE/OPERATION_KEY/
@@ -514,11 +514,21 @@ receipt AP is beneath the submitted return page, or beneath live state/the quick
 root for hand-over. It records operation, source, input digest, journal path,
 ordered steps/effects, outcome and the exact next unfinished act. It never claims
 an unacknowledged AP was published. This is evidence, not a second registry.
-Only a completed pass's final receipt, read back equal to `journal.summary()`, freezes; stale text stays writable and is logged, changed repeats unfreeze/edit/refreeze, and the return page and its human child stay writable.
+Only a completed pass's final receipt, read back equal to `journal.summary()`,
+freezes; stale text stays writable and is logged. An unfinished pass can update
+its owned receipt through unfreeze/edit/refreeze. The return page and its human
+child stay writable.
 
 Repeat the same command/id to resume the same receipt; completed effects do not
-run again. A later worker-filled page is recovered from its submitted snapshot,
-not overwritten by the old prompt. A genuinely new continuation uses a new id.
+run again. After final publication, `input.json` is atomically cut to identity:
+kind, program, root ids, page and resolved instruction id, operation id, input
+digest and the exact submitted text. The program tree and other context are
+removed. A finished repeat reads and prints its stored final `journal.json`
+receipt before constructing an `OperationJournal`, loading input or publishing
+anything to Workflowy. Identity-only inputs cannot be executed.
+An unfinished operation keeps its full submitted snapshot, so a later
+worker-filled page is recovered without overwriting it with the old prompt.
+A genuinely new continuation uses a new id.
 Unknown capture/send/start outcomes retain their invocation keys and evidence;
 reconcile, do not allocate replacements. A program mutation section ends before
 the long wait; a duplicate active invocation joins its operation rather than
