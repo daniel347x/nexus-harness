@@ -85,6 +85,12 @@ def _repo(cfg) -> Repo:
     return Repo(Path(path).expanduser())
 
 
+# @beacon[
+#   id=memory-claims@read_topics,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Reads every committed Markdown topic file under memory/claims at HEAD via repo.ls_files plus one git show subprocess per topic file; called by cmd_claim_add (inside writer.lock), _change_claim (outside lock), cmd_claims_list (even with --topic), cmd_claims_horizon and _start_run.,
+# ]
 def read_topics(repo: Repo) -> dict[str, dict]:
     """Read the exact §2.4 records at HEAD; uncommitted files are not inventory."""
     topics = {}
@@ -234,9 +240,9 @@ def _message(subject: str, reason: str, by: str) -> str:
 
 # @beacon[
 #   id=memory-claims@cmd_claim_add,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Writes verified level-4 claims for the claim writer or a terminal; prepares topic files and allocates ids from recovered HEAD inside the memory writer's lock so interrupted claims survive without id reuse; superseding and new claims share one exact-path commit.,
+#   comment=Writes verified level-4 claims for the claim writer or a terminal; inside MemoryWriter's writer.lock calls read_topics (1 git show per topic file) and then loops current_repo.ls_files + current_repo.show a second time to allocate CLM-YYYYMMDD-NNN ids before one exact-path commit.,
 # ]
 def cmd_claim_add(args, cfg) -> int:
     """Prepare and allocate after locked recovery; validate each draft independently."""
