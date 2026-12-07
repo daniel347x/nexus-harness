@@ -32,7 +32,7 @@ import time
 from engine.meta.rules import fork_boundary_epoch
 from oc_claude_usage import (FIELDS, auth_kind, classify, fork_base,
                               short_title, timestamp, usage_generation)
-from usage_db_store import (fold_skip_counts, state_get, state_put, upsert_call, upsert_session)
+from usage_db_store import (count_fold_skip, fold_skip_counts, state_get, state_put, upsert_call, upsert_session)
 
 # A transcript file older than the requested window by more than this margin
 # cannot hold a response inside it; mtimes and row timestamps are written
@@ -162,6 +162,8 @@ class _ClaudeIngest:
             self.db.execute(statement)
         self.db.execute("CREATE INDEX IF NOT EXISTS claude_ingest_claims_mid "
                         "ON claude_ingest_claims(mid)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS claude_ingest_calls_identity "
+                        "ON claude_ingest_session_calls(call_id,at,session_id)")
         self.db.execute("CREATE INDEX IF NOT EXISTS claude_ingest_timings_pending "
                         "ON claude_ingest_timings(applied, stopped_at)")
 
@@ -611,6 +613,13 @@ class _ClaudeIngest:
                 self.diagnostics["auth_unverified_calls"] += 1
             session_id = f"cc-{sid}" + (f"/agent-{agent}" if agent else "")
             call_id = "claude:" + mid
+            if self.db.execute("""
+                    SELECT 1 FROM claude_ingest_session_calls c JOIN sessions s ON s.id=c.session_id
+                    WHERE c.call_id=? AND c.at<s.folded_through LIMIT 1""", (call_id,)).fetchone():
+                # Calls rows are gone after a fold. A reset claim must still
+                # respect the response's retained old-owner retirement proof.
+                count_fold_skip(self.db, "calls")
+                continue
             if response["step_index"] is None:
                 response["step_index"] = self.db.execute(
                     "SELECT count(*) FROM claude_ingest_session_calls "
@@ -837,7 +846,7 @@ class _ClaudeIngest:
 #   id=usage-db-claude@ingest_claude,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=Streams native transcripts from byte offsets across timer gaps. Merges global response ids and fork claims, recovers generation-specific account attribution and optional clocks, and counts call replays skipped at the resolved owner's per-session fold mark.,
+#   comment=Streams native transcripts across timer gaps, merging global response ids and fork claims. Retained old-owner call bookkeeping protects retired responses even after a claim reset; skipped replays are counted and generation-specific account and timing evidence stays intact.,
 # ]
 def ingest_claude(db, projects, records, since, until, timings=None):
     """Upsert native Claude responses and sessions, continuing any intervening build gap.

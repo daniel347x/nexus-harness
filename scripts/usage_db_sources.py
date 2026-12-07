@@ -112,7 +112,7 @@ def retire_tap_files(db, path=TAP, *, now=None):
 def retire_legacy_tap(db, path=TAP):
     """Manager activation act after old proxy writers drain: ingest, commit, then check and retire the single file."""
     file = Path(path).parent / "openai-usage.jsonl"
-    receipt = ingest_tap(db, file, 0, time.time())
+    receipt = ingest_tap(db, file, state_get(db, "tap:" + str(file), {}).get("since", 0), time.time())
     db.commit()
     old = state_get(db, "tap:" + str(file), {})
     try:

@@ -4349,7 +4349,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The header's Neon login button copies its command through copyText and logs the result through status. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery goes directly through its retained-id adapter without staging desktop words. Only non-Manager OpenCode follow/manual transfers to the legacy owner until desktop migration. Main RA&S held Send and dictation actions stay unchanged.,
+//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The header's Neon copy button remains plain copyText/status; a separate count button waits without a timer for the exact live process census and shows its count before stored program or standing-role names. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery goes directly through its retained-id adapter without staging desktop words. Only non-Manager OpenCode follow/manual transfers to the legacy owner until desktop migration. Main RA&S held Send and dictation actions stay unchanged.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -4462,6 +4462,35 @@ function wire() {
     const command = $('neon-login-copy').dataset.copy;
     const copied = await copyText(command);
     status(copied ? 'copied: ' + command + ' · paste it in a WSL terminal' : 'clipboard unavailable: type ' + command + ' in a WSL terminal', copied ? 'ok' : 'err');
+  };
+  let neonCountRequest = 0;
+  if ($('neon-open-check')) $('neon-open-check').onclick = async () => {
+    const request = ++neonCountRequest, summary = $('neon-session-summary'), list = $('neon-session-list'), checked = $('neon-session-checked');
+    summary.textContent = 'Checking Neon sessions…';
+    checked.textContent = 'Waiting for the machine process count. Copy stays available.';
+    list.replaceChildren();
+    try {
+      // Deliberate reading: no timeout, polling, cached zero, or dependency on the copy button.
+      const response = await fetch('/api/neon/sessions', {cache: 'no-store'});
+      const reading = await response.json();
+      if (request !== neonCountRequest) return;
+      if (!response.ok || reading.ok !== true || !Number.isInteger(reading.count) || reading.count < 0 ||
+          !Array.isArray(reading.sessions) || reading.sessions.length !== reading.count) throw Error(reading.error || 'The census did not return a complete reading');
+      summary.textContent = `${reading.count} Neon sessions open: ${reading.count === 0 ? 'safe to sign in' : 'not safe to sign in'}`;
+      checked.textContent = reading.readAt ? 'Checked ' + new Date(reading.readAt).toLocaleTimeString() : '';
+      for (const session of reading.sessions) {
+        const item = document.createElement('li');
+        item.textContent = (session.program ? session.program + ' · ' : '') + session.label + ' · PID ' + session.pid +
+          (session.onHostList === false ? ' · not on the host’s list' : '') +
+          (session.namingError ? ' · ' + session.namingError : '');
+        list.append(item);
+      }
+    } catch (error) {
+      if (request !== neonCountRequest) return;
+      summary.textContent = 'Neon session count unavailable';
+      checked.textContent = error.message || 'The machine process count did not finish. Click # to try again.';
+      status('Neon session count unavailable: ' + checked.textContent, 'err');
+    }
   };
   // 📊 Tokens docks under every pane; its bar is the band's top edge, so dragging it up makes the band taller (fromRight).
   columnDivider($('tokens-divider'), document.body, '--tokens-split', K.tokensSplit, 40, 10, 85, true, {axis: 'y', pane: $('tokens-dock')});

@@ -1,8 +1,10 @@
 """S4's one totals seam and exact quota accounting across a retired prefix."""
 from datetime import datetime, timezone
 import json
+import sqlite3
 from pathlib import Path
 import sys
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -104,5 +106,20 @@ def test_demand_derivation_returns_the_preserved_fixed_population(tmp_path):
         store.state_put(db, "allocator:demand_derivation", fixed)
         # There need be no per-call history after the one fixed derivation.
         assert allocator_telemetry.derive_demand_language(db) == fixed
+    finally:
+        db.close()
+
+
+def test_totals_view_replacement_is_atomic_when_schema_publication_fails(tmp_path):
+    db = fixture(tmp_path)
+    try:
+        store.upsert_call(db, {"id": "one", "session_id": "s", "timestamp": BASE})
+        db.commit()
+        db.set_authorizer(lambda action, name, *args: sqlite3.SQLITE_DENY if (
+            action == sqlite3.SQLITE_CREATE_VIEW and name == "usage_totals") else sqlite3.SQLITE_OK)
+        with pytest.raises(sqlite3.DatabaseError):
+            store._totals_views(db)
+        db.set_authorizer(None)
+        assert db.execute("SELECT sum(call_count) FROM usage_totals").fetchone()[0] == 1
     finally:
         db.close()

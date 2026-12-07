@@ -19,7 +19,8 @@ Lines, kinds and components are the ledger's stored labels (usage_db_lines, rule
 other rules, still answers by program and by kind (kind_of, computed) and says the lines are unavailable.
 
 One worker thread does every read, one at a time, off the request thread. An answer is kept by (the newest completed
-build's `until`, the normalized request); identical requests in flight share one read. No poller here, no store, no
+build's `until`, the per-session fold marks' derived revision, the normalized request); identical requests in flight
+share one read. No poller here, no store, no
 write: a page that follows the ledger (static/tokens.js, while it shows) asks its smallest question again, which is a
 kept answer until the next build, and every answer carries the frontier (`asOf`, `builtAt`) and the builds' measured
 pace (`buildSeconds`), so the page knows when the next one is due.
@@ -320,7 +321,7 @@ class Directory:
                     'SELECT program_root,seat_role,min(first_call),max(last_call) FROM daily '
                     'WHERE calls>0 GROUP BY program_root,seat_role'):
                 sid = 'daily:' + json.dumps([root, role], ensure_ascii=False, separators=(',', ':'))
-                original = representatives.get((root, role)) or self.unknown
+                original = representatives.get((root, role)) or representatives.get((root or None, role)) or self.unknown
                 e = dict(original)
                 e.update(id=sid, root=root, role=role or None, first=first, last=last,
                          line=None, basis=HISTORY_NOTE, kind='unknown', component=None, row=None,
@@ -714,6 +715,15 @@ class Cache:
             self.bases.clear()
             self.rates.clear()
             self.burns.clear()
+
+
+def _retention_key(conn):
+    """Derive cache identity from the sole fold marks, not a second progress record."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='daily' AND type='table'").fetchone():
+        return ()
+    return tuple(conn.execute(
+        "SELECT count(*),coalesce(sum(folded_call_count),0),coalesce(sum(folded_through),0) "
+        "FROM sessions WHERE folded_through IS NOT NULL").fetchone())
 
 
 def _frontier(conn):
@@ -1436,7 +1446,7 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time):
     lib = lib or _Lib()
     cache = cache if cache is not None else Cache()
     asof, source, built, newest = _frontier(conn)
-    cache.turn(asof)
+    cache.turn((asof, _retention_key(conn)))
     if cache.directory is None:
         cache.directory = Directory(conn, lib, asof)
     directory = cache.directory
@@ -1761,7 +1771,7 @@ class _Job:
 #   id=opc-pane@PaneTokens,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/tokens's owner: one worker thread reads the usage ledger read-only (mode=ro, one BEGIN per answer; the path from usage_db_quota.default_db, OC_USAGE_DB honoured), never in a request thread. Answers are kept by (newest completed build's until, normalized request) and reused until a new build lands or refresh asks; identical requests in flight share one read; a gone page stops waiting. The body's burn flag is part of that key (a view with its subscription burn is another kept answer; a server that predates it refuses the body with a 400, and the page asks again without it), and so is gauges (the Running list's one answer per range, _gauges; a server that predates it refuses that body with a 400 too). 200 the answer plus servedAt and cacheHit; 502 a plain error (the page keeps its last good answer); 400 a bad body. No poller here (a shown page checks by asking its small kept question again), no store, no write, no provider read.,
+#   comment=One worker owns read-only Tokens answers and coalesces identical requests. Cache identity includes the completed build and a revision derived from per-session fold marks, so a committed session fold never reuses a pre-fold directory. Burn and gauges stay in the request key; no poller, store, writer or provider read is added.,
 # ]
 class PaneTokens:
     def __init__(self, *, path=None, clock=time.time, start=None, lib=None):
@@ -1771,7 +1781,7 @@ class PaneTokens:
         self.ready = threading.Condition(self.lock)
         self.queue = collections.deque()
         self.jobs = {}                                   # request key → the _Job pending or running for it
-        self.kept = collections.OrderedDict()            # (asOf, request key) → answer
+        self.kept = collections.OrderedDict()            # (build and fold revision, request key) → answer
         self.cache = Cache()                             # worker thread only
         self.worker = False
         self.reads = 0                                   # ledger reads done (tests)
@@ -1827,7 +1837,8 @@ class PaneTokens:
             return 502, self._failure(f'no usage ledger at {path}'), False
         with closing(open_ledger(path)) as conn:
             asof = _frontier(conn)[0]
-            kept_key = (asof, plan_['key'])
+            revision = (asof, _retention_key(conn))
+            kept_key = (revision, plan_['key'])
             if not plan_['refresh'] and kept_key in self.kept:
                 self.kept.move_to_end(kept_key)
                 return 200, self.kept[kept_key], True
@@ -1835,7 +1846,7 @@ class PaneTokens:
             answer = compute(conn, plan_, self.cache, self.lib, self.clock)
             answer['readSeconds'] = round(time.monotonic() - started, 3)
             self.reads += 1
-        for old in [k for k in self.kept if k[0] != asof]:
+        for old in [k for k in self.kept if k[0] != revision]:
             del self.kept[old]
         self.kept[kept_key] = answer
         while len(self.kept) > KEPT_ANSWERS:
