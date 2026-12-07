@@ -18,6 +18,7 @@ from test_turn_end_on_card import phase_card
 
 REAL_FOLLOW = st.follow
 REAL_CARD_TURN = st._card_turn
+REAL_TURN_END = st.turn_end
 
 
 @pytest.fixture
@@ -218,3 +219,23 @@ def test_steer_writer_stalling_during_an_empty_hold_is_unknown(monkeypatch, pres
     monkeypatch.setattr(st, "_card_turn", REAL_CARD_TURN)
     got = oc_steer.agy_queue(p.host, AGY, deadline=10, out=lambda *_: None, clock=p.clock, sleep=p.sleep)
     assert got is not None and got[0] == "unknown"
+
+
+@pytest.mark.parametrize("gap", ["Fixture receipt gap", ""])
+def test_claude_uncollected_receipt_keeps_done_phase_and_returns_unknown_at_deadline(
+        monkeypatch, presentation, gap):
+    """The Conductor's collection ruling: a failed read is not a second phase decision."""
+    p, out = presentation, []
+    p.selected["phase"] = "done"
+    monkeypatch.setattr(st, "turn_end", REAL_TURN_END)
+    monkeypatch.setattr(st, "_card_turn", REAL_CARD_TURN)
+    monkeypatch.setattr(st, "_stored_evidence", lambda *_a, **_kw: {"unavailable": gap})
+    monkeypatch.setattr(st, "_watched", lambda *_: 0)
+    current = phase_card("done", "claude", CC)
+    turn = st.turn_end(CC, host=p.host, record=current)
+    assert turn.phase == "done" and turn.live is False and "unavailable" in turn.evidence
+    code = oc_claude.wait(CC, max_s=10, host=p.host, out=out.append, clock=p.clock, sleep=p.sleep)
+    assert code == oc_backend.EXIT_UNKNOWN and p.now[0] == 10
+    assert turn.phase == "done" and current["turn"]["state"] == "idle"
+    assert out and "reply was not collected" in out[-1] and "card says done" in out[-1]
+    assert not any("✅" in line for line in out)

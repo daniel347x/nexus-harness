@@ -1420,12 +1420,13 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Follow Claude's stored card versions through seat_turn.follow and the one card verdict, retaining receipt, recovery, quota and final-result presentation. No state observation or timer remains; check the Manager doorbell on each yield and held return, preserving exits 0, 2, 4, 5 and 9.,
+#   comment=Follow Claude's stored card versions through the one card verdict, retaining receipt, recovery, quota and final-result presentation. A done card whose final receipt read fails stays done; uncollected reply evidence returns an unknown collection outcome at the existing deadline. No state observation or timer remains; Manager doorbells retain exits 0, 2, 4, 5 and 9.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
           superseded: Callable[[], str | None] | None = None, result_text: list[str] | None = None) -> int:
     """Follow until done, attention or the observer deadline; never close the process.
+    A failed final receipt read is an unknown collection outcome, not another phase.
     Existing poll and sleep arguments remain compatible but do not drive a second loop."""
     import seat_turn
     h = (execution_id or "").strip().strip("`'\"")
@@ -1435,6 +1436,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
     else:
         host, eid = _resolve(execution_id, host)
     t0, seen, channel_notice = clock(), None, None
+    collection_gap = None
     try:
         with seat_turn._watch_holds(superseded, host=host, clock=clock):
             if host is None:
@@ -1448,12 +1450,16 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
                 record, receipt, recovery = (turn.evidence.get(k) for k in ("record", "receipt", "recovery"))
                 record = record or {}
                 phase, reasons = turn.phase, list(turn.reasons)
+                collection_gap = (str(turn.evidence["unavailable"])
+                                  if phase == "done" and "unavailable" in turn.evidence else None)
                 if phase == "gone":
                     raise SeatError(f"❌ {eid}: {'; '.join(reasons)}; nothing more will happen there")
                 notice = channels_warning_line(record) if record else None
                 if notice and notice != channel_notice:
                     out("   " + notice)
                     channel_notice = notice
+                if phase == "done" and collection_gap is not None:
+                    continue
                 if phase == "done":
                     result = _last_result(receipt)
                     final = str((turn.evidence.get("result") or {}).get("result") or "").strip()
@@ -1493,6 +1499,12 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
         return EXIT_HANDED_OVER
     turn = seat_turn._card_turn(current, evidence=turn.evidence, watched=seat_turn._watched(eid))
     phase, reasons = turn.phase, list(turn.reasons)
+    if phase == "done" and collection_gap is not None:
+        detail = " ".join(collection_gap.split())[:200] or "the stored final receipt could not be read"
+        why = f"its card says done, but the reply was not collected ({detail})"
+        out(f"❓ {eid} UNKNOWN after {max_s:.0f}s: {why}. Never treat it as done; read its socket "
+            f"for landed work, and call `{HINT} wait {eid} --max {max_s:.0f}` again.")
+        return EXIT_UNKNOWN
     if phase == "unknown":
         out(f"❓ {eid} UNKNOWN after {max_s:.0f}s: {'; '.join(reasons)}. Never treat it as done; read its socket "
             f"for landed work, and call `{HINT} wait {eid} --max {max_s:.0f}` again.")

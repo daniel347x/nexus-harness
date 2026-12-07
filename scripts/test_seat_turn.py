@@ -235,10 +235,12 @@ def test_a_claude_turn_that_ended_on_an_error_is_attention(host, category, reaso
     assert (got.phase, got.error["category"], list(got.reasons)) == ("attention", category, reasons)
 
 
-def test_an_unreadable_receipt_is_unknown_never_done_and_no_receipt_lets_the_record_decide():
+def test_an_unreadable_receipt_keeps_card_phase_and_no_receipt_lets_the_card_decide():
     unreadable = Host(record(), {"u2": ConnectionError("the host is restarting")})
     got = seat_turn.turn_end(EID, host=unreadable)
-    assert (got.phase, got.error) == ("unknown", None)                       # [ap:NQMFIO], locked: never a clean end
+    # P3 section 4.1 and Conductor -003: phase stays on the card; collection failure is separate.
+    assert (got.phase, got.error) == ("done", None)
+    assert "unavailable" in got.evidence
     assert seat_turn.turn_end(EID, host=Host(record(), {"u2": None})).phase == "done"
 
 
@@ -303,9 +305,12 @@ def test_oc_claude_wait_and_status_read_an_unescalated_error_as_attention(tmp_pa
     assert s["phase"] == "attention" and s["last_result"]["result"] == "Prompt is too long"
     def restarting(**p):    # the host answers its record, never the receipt: how the turn ended is unknown
         raise oc_claude.SeatError("❌ Claude host receipt: restarting", 5)
+    done_receipt(host, eid, text="A clean completed reply.")
     host.m_receipt = restarting
+    assert seat_turn.turn_end(eid, host=host).phase == "done"
     lines = []
-    assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 5   # UNKNOWN
+    assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 5   # collection UNKNOWN
+    assert "reply was not collected" in lines[-1]
 
 
 def test_oc_ask_reads_the_questions_own_turn_through_the_one_call():
