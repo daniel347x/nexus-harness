@@ -1,5 +1,5 @@
 {
-  "revision": "P4-2.6-1",
+  "revision": "P4-2.6-2",
   "about": "P4 [ap:4DPUFC] rev 2.6 section 4: the one limits table. Decimal GB and MB, binary GiB and MiB. Missing activation evidence means measured, not yet judged.",
   "roots": [
     "~/.local/state/opencode-companion",
@@ -58,7 +58,7 @@
     },
     {
       "id": "store:claude-live", "kind": "tree",
-      "paths": ["~/.claude/projects", "~/.local/state/opencode-companion/claude-headless/cc-*"],
+      "paths": ["~/.claude/projects", "~/.local/state/opencode-companion/claude-headless/????????-????-????-????-????????????"],
       "way": "windowed", "line": 25000000000,
       "judged_from": {"activation": "S1:first_trim", "after_days": 30},
       "rule": "history:trim", "owner": "[ap:2250HK]", "basis": "rev 3 section 5.8, S1"

@@ -542,3 +542,49 @@ def test_old_host_antigravity_count_is_not_an_h1_activation_record(census, tmp_p
     data = census.measure(config, home=tmp_path, now=NOW, sources={"health": {"antigravity": 3}, "vitals": []})
     assert "H1" not in data["activations"]
     assert census.judge(config, data, now=NOW)["lines"][0]["judgment"] == "awaiting activation"
+
+
+def test_claude_live_includes_bare_uuid_run_folders_but_not_neon(census, tmp_path):
+    projects = tmp_path / ".claude/projects"
+    projects.mkdir(parents=True)
+    host = tmp_path / ".local/state/opencode-companion/claude-headless"
+    run = host / "000c8e6e-c3df-46a7-b938-0bd4bbd903ce"
+    run.mkdir(parents=True)
+    (run / "stdout.bin").write_bytes(b"x" * 16384)
+    neon = host / "antigravity/execution/generation-1"
+    neon.mkdir(parents=True)
+    (neon / "hooks.bin").write_bytes(b"y" * 32768)
+    config = census.load_table()
+    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "store:claude-live"]}
+    result = census.measure(config, home=tmp_path, sources={}, now=NOW)["lines"][0]
+    assert result["value"] == sum(p.stat().st_blocks * 512 for p in (projects, run, run / "stdout.bin"))
+    assert str(run) in result["paths"] and not any("antigravity" in p for p in result["paths"])
+
+
+def test_absent_folder_below_a_measured_root_is_zero_not_an_unread_source(census, tmp_path):
+    root = tmp_path / "cache"
+    root.mkdir()
+    absent = root / "v2/questions"
+    line = {**row(), "paths": [str(absent)]}
+    for roots in ([], [str(root)]):
+        result = census.measure({**table(line), "roots": roots}, home=tmp_path, sources={}, now=NOW)
+        assert result["lines"][0]["value"] == 0
+
+
+def test_backup_unit_discovery_includes_successful_inactive_units(census, monkeypatch):
+    names = ["wsl-backup-15m.service", "wsl-backup-1h.service", "wsl-backup-6h.service",
+             "wsl-backup-daily.service", "wsl-backup-weekly.service"]
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[:2] == ["systemctl", "list-unit-files"]:
+            return subprocess.CompletedProcess(argv, 0, "\n".join(name + " static -" for name in names), "")
+        assert argv[:2] == ["systemctl", "show"] and all(name in argv for name in names)
+        blocks = [f"Id={name}\nLoadState=loaded\nActiveState=inactive\nResult=success\nMemoryPeak=[not set]\n"
+                  for name in names]
+        return subprocess.CompletedProcess(argv, 0, "\n".join(blocks), "")
+
+    monkeypatch.setattr(census.subprocess, "run", run)
+    assert {r["Id"] for r in census._unit_rows(NOW)} == set(names)
+    assert len(calls) == 2

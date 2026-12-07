@@ -117,14 +117,17 @@ def sqlite_header(path):
 
 
 class _Trees:
-    """One metadata walk per outer root; keep only requested subtree totals and the roots' direct entries."""
+    """One metadata walk per outer root; absent target folders have zero bytes, unreadable ones stay unknown."""
 
     def __init__(self, roots, targets):
         self.sizes = {}
         self.errors = {}
         self.entries = []
         wanted = set(roots) | set(targets)
-        outer = [p for p in wanted if not any(p != q and _under(p, q) for q in wanted)]
+        outer = []
+        for path in sorted(wanted, key=lambda p: (len(p.parts), str(p))):
+            if not any(_under(path, parent) for parent in outer):
+                outer.append(path)
 
         def walk(path, top_root=None):
             try:
@@ -153,9 +156,9 @@ class _Trees:
                 return value
             except FileNotFoundError:
                 if path in wanted:
-                    self.sizes[path] = None
+                    self.sizes[path] = 0
                 self.errors[path] = "path is absent"
-                return None
+                return 0
             except OSError as error:
                 self.errors[path] = str(error)
                 if path in wanted:
@@ -164,6 +167,15 @@ class _Trees:
 
         for root in sorted(outer):
             walk(root)
+        # A requested descendant that does not exist is not visited by its parent's walk.
+        for target in wanted.difference(self.sizes):
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                self.sizes[target] = 0
+            except OSError as error:
+                self.sizes[target] = None
+                self.errors[target] = str(error)
 
 
 def _processes(proc):
@@ -266,9 +278,18 @@ def _loop_reading(records):
 
 
 def _unit_rows(now):
+    # A wildcard show sees only loaded units. Successful inactive units may already be unloaded.
+    listed = subprocess.run(["systemctl", "list-unit-files", "wsl-backup-*.service", "--no-legend", "--no-pager"],
+                            capture_output=True, text=True, timeout=10)
+    if listed.returncode:
+        raise RuntimeError(listed.stderr.strip() or "backup unit files could not be listed")
+    names = [line.split()[0] for line in listed.stdout.splitlines()
+             if line.startswith("wsl-backup-") and line.split()[0].endswith(".service")]
+    if not names:
+        return []
     properties = ("Id,LoadState,Result,ActiveState,ExecMainStartTimestampMonotonic,"
                   "ExecMainExitTimestampMonotonic,MemoryPeak")
-    done = subprocess.run(["systemctl", "show", "--property=" + properties, "wsl-backup-*.service"],
+    done = subprocess.run(["systemctl", "show", "--property=" + properties, *names],
                           capture_output=True, text=True, timeout=10)
     if done.returncode:
         raise RuntimeError(done.stderr.strip() or "backup units could not be read")
@@ -335,10 +356,10 @@ def map_reading(record, repo, now):
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure the one limits table and every top-level entry at idle I/O priority: SQLite headers only, one allocated-byte walk per outer root, executable-path RSS, owners' atomic records, backup units and 24 hours of vitals. Missing sources and pre-H1 scalar health fields never invent activation; weekly dbstat is a separate backup-only step.,
+#   comment=Measure the one limits table and every top-level entry at idle I/O priority: SQLite headers only, one allocated-byte walk including bare-UUID Claude run folders, executable-path RSS, owners' atomic records, every installed backup unit and 24 hours of vitals. Absent folders count zero; missing status sources and pre-H1 counts never invent activation. Weekly dbstat is a separate backup-only step.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None):
-    """Read-only census inputs, accepting the live host's pre-H1 counts without inventing an activation clock."""
+    """Measure paths and installed units as they exist, without opening SQLite or inventing activation clocks."""
     home, proc, now = Path(home or Path.home()), Path(proc or "/proc"), time.time() if now is None else now
     previous = previous or {}
     supplied = sources is not None
@@ -481,9 +502,8 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
     # Every direct entry is visible, even when its class is a family of stores below it.
     for entry in trees.entries:
         path = Path(entry["path"])
-        entry["classes"] = [line["id"] for line in lines for target in class_paths[line["id"]]
-                            if _under(path, target) or _under(target, path)]
-        entry["classes"] = list(dict.fromkeys(entry["classes"]))
+        entry["classes"] = [line["id"] for line in lines if any(
+            _under(path, target) or _under(target, path) for target in class_paths[line["id"]])]
         if not entry["classes"] and config.get("entry_default"):
             default = config["entry_default"]
             result.append({**default, "id": default["id"].replace("{path}", str(path)), "paths": [str(path)],
