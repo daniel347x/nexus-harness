@@ -1,7 +1,7 @@
 # Addressing, 3-backend holder liveness, and launcher paths — After U06
 
-**Status:** Target architecture (Phase B after-diagram for `UnitSpec · U06 addresses, never instances · rev 1 · DRAFT`, `[ap:C7MJ6Y]`).
-**Before-diagram (cleared by Takeoff Tower `[ap:Q6SMR7]`):** `docs/architecture/opc-addressing.md` (at `1fd0fa6f`, merged over `origin/main` `94b3851e` at `32a78d18`). On final build leg landing, this file replaces `docs/architecture/opc-addressing.md` in place and this temporary `-after.md` copy is deleted.
+**Status:** Target architecture (Phase B/C after-diagram for `UnitSpec · U06 addresses, never instances · rev 2 · DRAFT`, `[ap:C7MJ6Y]`).
+**Before-diagram (cleared by Takeoff Tower `[ap:Q6SMR7]`):** `docs/architecture/opc-addressing.md` (at `1fd0fa6f`, merged over `origin/main` `ed20f3b4` at `bb51c539`). On final build leg landing, this file replaces `docs/architecture/opc-addressing.md` in place and this temporary `-after.md` copy is deleted.
 **Beacon tag:** `opc-addressing` (with `opc-engine`, `opc-engage`, `opc-program-core`, `opc-seat-lifecycle`, `opc-desk-delivery`, `opc-runtime-code`).
 **Explicit seam (outside U06, never duplicated):** deferred sends as durable rows, obligation carryover across seal/handover (Case 2 `FYTPUR → X0TAAY`), fenced late rulings/deploy versions, and Docket's 3-runtime coverage belong to Docket (`[ap:T10QLX]`, `[ap:3X5TLR]`). Docket calls this engine's unified resolver and Meta liveness layer; no third resolver exists.
 
@@ -15,22 +15,22 @@ Every stored or sent target is an **address** (`manager`, `role:<r>`, `program:[
 flowchart TD
     subgraph PROD["Producers Emit Reusable Addresses (Never Bare Instance IDs)"]
         M_LINE["oc_managers.render + allocator/inbox line<br/>prints reusable role address (role:allocator, role:inbox) beside holder title<br/>(oc_seat.py fork prompt uses: oc.sh ask allocator)"]
-        M_ID["oc_managers.identity_of<br/>Conductor reply: program:[ap:PROG]<br/>Worker/helper reply: socket:[ap:SOCK] (session:SID only if socketless)"]
+        M_ID["oc_managers.identity_of<br/>stores canonical address in who[reply]: program:[ap:PROG] / socket:[ap:SOCK] / session:SID<br/>(oc_steer._reply_hint formats runnable 'oc.sh steer ...' prose tails; ZERO --sid minted)"]
         ST_OUT["oc_steer.run_standing / run_claude / run_agy / run_opencode<br/>prints reusable address (role:R, program:[ap:P], socket:[ap:S]) alongside delivery receipt"]
-        B_OFF["batch._as_offered<br/>passes role:allocator directly to Desk (NO [ap:PAGE] materialization workaround)"]
-        B_REP["batch.reply_target<br/>preserves role:, program:, socket: prefixes (legacy --sid mapped to session:SID)"]
+        B_OFF["batch._as_offered (Leg 3, after Leg 2 oc_desk consumer is live)<br/>passes role:allocator directly to Desk (NO [ap:PAGE] materialization workaround)"]
+        B_REP["batch.reply_target<br/>preserves role:, program:, socket: prefixes (legacy program+sid+socket -> socket/session + fallback_program)"]
     end
 
     subgraph CALLERS["Every Caller Enters One Seam"]
-        STEER["oc_steer.run (oc.sh steer)<br/>accepts role, manager, program:, socket:, or record handle<br/>prints .redirect; no _agy_without_meta_feed"]
-        ASK["oc_ask.ask -> oc_ask.resolve (oc.sh ask)<br/>same resolver as steer (Case 1 CLOSED: raw cc- of retired Allocator-127<br/>redirects visibly to current allocator; retired Conductor -> current Conductor)"]
-        DESK["oc_desk.target_of -> steer_argv<br/>accepts socket:[ap:S] and offered role:allocator<br/>NO --sid --force branch"]
-        SB["Switchboard._resolve<br/>thin 4-line delegate to address.resolve (duplicate resolver DELETED;<br/>no silent except-return-sid on unreadable Meta)"]
-        DOCK["Docket [ap:T10QLX] (EXTERNAL SEAM)<br/>owns durable deferred rows + seal/handover transfer (Case 2)<br/>calls address.resolve + Meta at execution time"]
+        STEER["oc_steer.run (oc.sh steer)<br/>positional manager/role:primary/role:inbox -> run_manager (policy.py);<br/>non-Manager targets -> Seats.resolve(..., meta, fresh=True);<br/>revalidates after --queue wait before first native write; no --sid override remedies"]
+        ASK["oc_ask.ask -> oc_ask.resolve (oc.sh ask)<br/>--wait-on bypasses resolve (exact receipt sid+mid);<br/>fresh ask uses Seats.resolve(..., meta, fresh=True) + revalidates after --when-idle wait<br/>(Case 1 CLOSED: raw cc- or session:cc- of retired Allocator-127 redirects visibly)"]
+        DESK["oc_desk.target_of -> steer_argv<br/>accepts socket:[ap:S] and offered role:allocator; carries fallback_program<br/>NO --sid --force branch (Leg 2 consumer before Leg 3 producer flip)"]
+        SB["Switchboard._resolve + _wake (fresh=False, SQLite index only — zero hot-loop I/O)<br/>thin delegate to address.resolve; ResolveStatus.UNKNOWN defers retryably<br/>(only terminal NOT_LIVE/SEALED/UNHELD/NO_ROW/CONFLICT finishes action failed)"]
+        DOCK["Docket [ap:T10QLX] (EXTERNAL SEAM)<br/>owns durable deferred rows + seal/handover transfer (Case 2)<br/>calls Seats.resolve + Meta at execution time"]
     end
 
     subgraph ONE["ONE Engine Address Resolver (engine/seats/address.py)"]
-        RES["address.resolve(seats, address, meta=...) -> Resolved<br/>1. manager -> inbox if covering/starting else primary (delivery gated by policy.py)<br/>2. role:R / bare role -> Seats.holder(R)<br/>3. tenure_of(page or session) -> standing role current holder + .redirect<br/>4. program:[ap:P] / conductor:[ap:P] -> Meta acting_conductor (3 backends, no older row)<br/>5. socket:[ap:S] -> live worker on [ap:S] via Meta, else visible fallback to program Conductor<br/>6. session:ID / bare cc-/ses_/agy- -> Meta session: retired Conductor -> current Conductor;<br/>ended/forgotten worker -> program Conductor; live worker -> sid (address=socket:[ap:S])"]
+        RES["Seats.resolve(address, meta=..., fresh=..., fallback_program=...) -> Resolved<br/>Real ResolveStatus Enum (default UNRESOLVED; LIVE iff session is not None)<br/>1. manager -> role inbox/primary (delivery gated by policy.py)<br/>2. role:R / bare role -> Seats.holder(R)<br/>3. strip session: prefix -> tenure_of(page/session) -> standing holder + .redirect<br/>4. program:[ap:P] / conductor:[ap:P] -> Meta.program(fresh) acting_conductor (3 backends, newest only)<br/>5. socket:[ap:S] -> Meta.socket(fresh): newest session ONLY (never older worker);<br/>if newest ended/forgotten -> fallback to program Conductor; conflicting programs -> CONFLICT<br/>6. session:ID / bare id -> Meta.session(fresh): retired Conductor -> current Conductor;<br/>superseded on socket -> socket:[ap:S]; ended/forgotten -> program Conductor (or fallback_program);<br/>silent/unread -> UNKNOWN (never silent sid pass-through)"]
     end
 
     subgraph DEL["Policy Gate & Once-Only Delivery"]
@@ -71,15 +71,15 @@ flowchart TD
     end
 
     subgraph META["Program Core / Meta (Sole 3-Backend Authority)"]
-        M_PROG["Meta.program / _fresh_program<br/>tenures + 3-backend live map + members"]
+        M_PROG["Meta.program(fresh) + Meta.socket(fresh)<br/>tenures + 3-backend live map + members (indexed for keeper, fresh for CLI)"]
         M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(2-backend rules.current_conductor DELETED)"]
         M_ST["Meta._state / _agy_state + seat_turn.turn_end<br/>3-backend phase & liveness"]
         M_CALL["Meta.calling_session + oc_switchboard._caller<br/>reads CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID"]
     end
 
     subgraph READERS["3-Backend Readers (Zero cc- vs OpenCode Splits)"]
-        VN["oc_view_now.window_inventory / program_sessions / session_status / program_rows<br/>3-BACKEND Window: opencode + claude + antigravity<br/>independent source_status per backend; agy- members never queried in OpenCode DB<br/>(Case 4 CLOSED: Neon handovers [ap:2250HK] / [ap:04SI9L] never read stuck)"]
-        ENG["oc_engage.conductor_card / build_card / workers_of / Rooms.reading<br/>Liveness ONLY from Meta acting_conductor (2-backend live_status DELETED)<br/>LIVE -> read turn phase + room on matching backend (cc-/agy-/ses_)<br/>OpenCode outage never marks a live Neon Conductor gone or unknown<br/>(Case 3 CLOSED: [ap:HP182G] / [ap:2250HK] show live + Neon workers)"]
+        VN["oc_view_now.window_inventory / program_sessions / session_status / program_rows<br/>3-BACKEND Window: opencode + claude + antigravity (Meta index + paged oc_agy.select, never unfiltered list)<br/>positive BUSY_STATES (attention/unknown never busy); per-program relevant coverage<br/>(agy- program on not_offered host -> UNKNOWN); Meta acting_conductor lead<br/>(Case 4 CLOSED: Neon handovers [ap:2250HK] / [ap:04SI9L] never read stuck)"]
+        ENG["oc_engage.conductor_card / build_card / workers_of / Rooms.reading<br/>Liveness ONLY from Meta acting_conductor (2-backend live_status DELETED)<br/>LIVE -> turn phase + room on matching backend (cc-/agy-/ses_); unreadable phase/room keeps LIVE<br/>OpenCode outage never marks a live Neon Conductor gone or unknown<br/>(Case 3 CLOSED: [ap:HP182G] / [ap:2250HK] show live + Neon workers)"]
         SIB["Sibling callers unified on rules.backend_of (3-backend):<br/>oc_common.current_conductor (agy- shim DELETED -> Meta)<br/>oc_managers._inbox_entry / inbox_conversation (unlocks agy- inbox)<br/>oc_optimizer.ring_conductor (routes agy- via run_agy / oc_steer)<br/>observer_recovery._route + ConductorNotices (clean agy- handling)<br/>allocator_actuation._steer_receipt + oc_registry.register"]
     end
 
