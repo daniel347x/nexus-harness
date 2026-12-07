@@ -4853,10 +4853,7 @@ def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: 
                                      f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
     beside: list[dict] = []
     try:
-        if oc_agy.supports_operation(host, "select"):
-            prog_rows = (oc_agy.call(host, "select", by="program", value=program) or {}).get("rows") or []
-        else:
-            prog_rows = [r for r in oc_agy.records(host) if r.get("program") == program]
+        prog_rows = oc_agy.select(host, "program", program)  # stored cards, never the unfiltered list
         for row in prog_rows:
             rlabels = row.get("labels") or {}
             if (oc_backend.conductor_fork(rlabels)
@@ -5135,10 +5132,10 @@ def _start_return_conductor_fork_agy(record: dict) -> dict:
     if not bound or bound[0] != me:
         raise refuse(f"{me} is not the live Conductor {program}'s registry binds ("
                      + (f"its live row is {bound[0]}, -{int(bound[1]):03d}" if bound else "it has no live row") + ")")
-    if oc_agy.supports_operation(host, "select"):
-        prog_rows = (oc_agy.call(host, "select", by="program", value=program) or {}).get("rows") or []
-    else:
-        prog_rows = [r for r in oc_agy.records(host) if r.get("program") == program]
+    try:
+        prog_rows = oc_agy.select(host, "program", program)  # stored cards, never the unfiltered list
+    except oc_backend.SeatError as e:
+        raise oc_backend.SeatError(f"{e}\n   Nothing started.", e.exit_code) from None
     for row in prog_rows:
         labels = row.get("labels") or {}
         if (oc_backend.conductor_fork(labels) and labels.get("fork_action") == action
@@ -5471,7 +5468,7 @@ def cmd_fork_return(a) -> int:
 #   id=oc-seat@cmd_forks,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat forks "[ap:ROOT]" [--live]`: a program's Conductor forks (labels fork_source conductor) across Claude members (oc_claude_view.program_members), Antigravity members (select by program / records when supported), and once CONDUCTOR_FORK_OPENCODE_RELEASED its OpenCode sessions: id, base and number, returns, started, live or its state; --live keeps the busy ones. What a successor reads at its start (§10).,
+#   comment=`oc_seat forks "[ap:ROOT]" [--live]`: a program's Conductor forks (labels fork_source conductor) across Claude members (oc_claude_view.program_members), Antigravity members (stored cards by indexed select on program; a host without select is refused, never listed whole), and once CONDUCTOR_FORK_OPENCODE_RELEASED its OpenCode sessions: id, base and number, returns, started, live or its state; --live keeps the busy ones. What a successor reads at its start (§10).,
 # ]
 def cmd_forks(a) -> int:
     """List the Conductor forks of one program, oldest first (contract [ap:CCKOJZ] §9.2's companion read)."""
@@ -5486,10 +5483,7 @@ def cmd_forks(a) -> int:
             rows = [r for r in program_members(observer_call(host), core).values()
                     if oc_backend.conductor_fork(r.get("labels"))]
             if oc_agy.supported(host):
-                if oc_agy.supports_operation(host, "select"):
-                    agy_raw = (oc_agy.call(host, "select", by="program", value=program) or {}).get("rows") or []
-                else:
-                    agy_raw = [r for r in oc_agy.records(host) if r.get("program") == program]
+                agy_raw = oc_agy.select(host, "program", program)  # stored cards, never the unfiltered list
                 for r in agy_raw:
                     if not oc_backend.conductor_fork(r.get("labels")):
                         continue

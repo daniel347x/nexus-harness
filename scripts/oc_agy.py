@@ -72,10 +72,47 @@ def call(host, operation: str, **params):
 
 
 def records(host, **params) -> list[dict]:
+    """The host's live `list`, filtered: by `socket` or `execution_ids`, never all at once. An unfiltered `list` runs
+    `state` for every stored execution on the host's one loop (replies up to ~14 MB); ask `select` or page `changes`."""
+    if not params.get("socket") and not params.get("execution_ids"):
+        raise SeatError("❌ an unfiltered Antigravity `list` is retired (it reads every stored session's state on the "
+                        "host loop): select by program, socket, parent or id, or page `changes`", code="unfiltered_list")
     rows = call(host, "list", **params)
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
         raise SeatError("❓ Antigravity inventory is unavailable or malformed, not an empty list", EXIT_UNKNOWN)
     return rows
+
+
+def select(host, by: str, value: str) -> list[dict]:
+    """Stored cards selected by the host's index (program, socket, parent, role or execution_id): no `state`, no
+    transcript read. A host that does not offer `select` is refused, never answered with an unfiltered `list`."""
+    if not supports_operation(host, "select"):
+        raise SeatError("❌ this host does not offer the Antigravity `select` read; activate the current host "
+                        "(the unfiltered `list` fallback is retired)", EXIT_NO_HOST)
+    answer = call(host, "select", by=by, value=value)
+    rows = answer.get("rows") if isinstance(answer, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise SeatError("❓ Antigravity select response is malformed", EXIT_UNKNOWN)
+    return rows
+
+
+def changed_cards(host, page: int = 200):
+    """Every stored execution card, one indexed `changes` page at a time (no `state`, no transcript read)."""
+    if not supports_operation(host, "changes"):
+        raise SeatError("❌ this host does not offer the Antigravity `changes` feed; give the exact agy- id "
+                        "(the unfiltered `list` fallback is retired)", EXIT_NO_HOST)
+    since = 0
+    while True:
+        answer = call(host, "changes", since=since, limit=page)
+        rows = answer.get("rows") if isinstance(answer, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise SeatError("❓ Antigravity changes page is malformed", EXIT_UNKNOWN)
+        yield from rows
+        if not answer.get("has_more"):
+            return
+        if type(answer.get("version")) is not int or answer["version"] <= since:
+            raise SeatError("❓ Antigravity changes cursor did not advance", EXIT_UNKNOWN)
+        since = answer["version"]
 
 
 def exact_id(handle: str) -> str | None:
@@ -85,6 +122,12 @@ def exact_id(handle: str) -> str | None:
     return None
 
 
+# @beacon[
+#   id=oc-agy@resolve_id,
+#   slice_labels=opc-host-callers,
+#   kind=ast,
+#   comment=Exact agy- id answers with no host call; an explicit agy- prefix of 8+ hex pages the stored changes feed (200 cards a request, no state or transcript read), never the unfiltered list; ambiguous or unmatched prefixes are refused.,
+# ]
 def resolve_id(handle: str, host) -> str:
     """Exact host UUID or unique explicit agy- prefix, never a native UUID or fuzzy match."""
     if eid := exact_id(handle):
@@ -94,7 +137,7 @@ def resolve_id(handle: str, host) -> str:
     if not re.fullmatch(r"[0-9a-f]{8,}", flat):
         raise SeatError(f"❌ {handle!r}: use an exact agy- host id or agy- plus at least 8 hex characters",
                         code="invalid_handle")
-    hits = sorted({r["execution_id"] for r in records(host)
+    hits = sorted({r["execution_id"] for r in changed_cards(host)
                    if exact_id(r.get("execution_id")) and r["execution_id"][4:].replace("-", "").startswith(flat)})
     if len(hits) == 1:
         return hits[0]

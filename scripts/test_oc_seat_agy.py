@@ -26,7 +26,7 @@ ALIAS, SOCKET, PROGRAM = "quick-neon-xhigh", "[ap:JOB001]", "[ap:ROOT01]"
 
 class RecordingHost:
     """Exact ABI fake with distinct registration, admission and native consumption."""
-    health = {"protocol_version": 1, "antigravity_interface": 1}
+    health = {"protocol_version": 1, "antigravity_interface": 1, "antigravity_operations": ["changes"]}
 
     def __init__(self):
         self.calls, self.rows, self.receipts, self.writes = [], {}, {}, []
@@ -68,8 +68,15 @@ class RecordingHost:
                 self.lose_launch = False
                 raise oc_backend.SeatError("Registration reply lost", 5, lost=True)
             return self.rows[eid]
+        if op == "changes":  # the stored feed, one page per call (a prefix resolve pages it)
+            assert set(params) == {"since", "limit"}
+            ids = sorted(self.rows)
+            page = ids[params["since"]:params["since"] + params["limit"]]
+            more = params["since"] + len(page) < len(ids)
+            return {"rows": [self.rows[i] for i in page], "has_more": more,
+                    "version": params["since"] + len(page) if more else len(ids)}
         if op == "list":
-            assert set(params) <= {"socket", "execution_ids"}
+            assert set(params) <= {"socket", "execution_ids"} and params, "never an unfiltered list"
             return [r for r in self.rows.values() if
                     (not params.get("socket") or oc_backend.same_socket(r.get("socket"), params["socket"])) and
                     (not params.get("execution_ids") or r["execution_id"] in params["execution_ids"])]
@@ -807,3 +814,23 @@ def test_p22_agy_seat_state_and_single_read_info(host, capsys):
     host.fail["state"] = oc_backend.SeatError("Host down", 5)
     assert oc_seat.main(["state", eid, "--json"]) == 5
     assert json.loads(capsys.readouterr().out.strip())["phase"] == "unknown"
+
+
+def test_no_caller_asks_the_host_for_every_neon_session_at_once(host):
+    """Stop-gap (quick job I4WXPW): an agy- prefix resolve pages the stored `changes` feed, a program read is `select`
+    only (a host without it is refused), and an unfiltered `list` is refused before it reaches the host."""
+    eid = launch()
+    for _ in range(4):
+        other = "agy-" + str(uuid.uuid4())
+        host.rows[other] = {**host.rows[eid], "execution_id": other}
+    before = len(host.calls)
+    assert oc_agy.resolve_id(eid[:12], host) == eid
+    assert {op for op, _ in host.calls[before:]} == {"changes"}
+    assert sorted(r["execution_id"] for r in oc_agy.changed_cards(host, page=2)) == sorted(host.rows)
+    assert [p["since"] for op, p in host.calls[-3:] if op == "changes"] == [0, 2, 4]
+    with pytest.raises(oc_backend.SeatError, match="unfiltered"):
+        oc_agy.records(host)
+    with pytest.raises(oc_backend.SeatError, match="select") as refused:
+        oc_agy.select(host, "program", PROGRAM)
+    assert refused.value.exit_code == oc_backend.EXIT_NO_HOST
+    assert not [op for op, _ in host.calls[before:] if op in ("list", "select")]

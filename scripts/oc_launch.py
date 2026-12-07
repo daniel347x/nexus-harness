@@ -279,7 +279,7 @@ def agy_binding(n: int, row_indent: str, eid: str, delivery: str, model_ref: str
 #   id=oc-launch@agy_records,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only Antigravity host lookup for oc_launch and handoff reconciliation: selects program records via indexed select (or list fallback) and reads each bound agy- registry row via oc_agy.state.,
+#   comment=Read-only Antigravity host lookup for oc_launch and handoff reconciliation: selects program records via indexed select only (a host without select is refused; the unfiltered list fallback is retired) and reads each bound agy- registry row via oc_agy.state.,
 # ]
 def agy_records(host: "oc_backend.HostConnection | None", *, required: bool, ids=(),
                 program: str | None = None) -> tuple:
@@ -301,18 +301,9 @@ def agy_records(host: "oc_backend.HostConnection | None", *, required: bool, ids
         if program:
             core = (ap_core(program) or "").upper()
             canonical_prog = f"[ap:{core}]" if core else program
-            if oc_agy.supports_operation(host, "select"):
-                selected = oc_agy.call(host, "select", by="program", value=canonical_prog)
-                rows = selected.get("rows") if isinstance(selected, dict) else None
-                if not isinstance(rows, list):
-                    raise oc_backend.SeatError("❓ Antigravity select response is malformed", oc_backend.EXIT_UNKNOWN)
-                for rec in rows:
-                    if isinstance(rec, dict) and rec.get("execution_id"):
-                        found[rec["execution_id"]] = rec
-            else:
-                for rec in oc_agy.records(host):
-                    if rec.get("execution_id"):
-                        found[rec["execution_id"]] = rec
+            for rec in oc_agy.select(host, "program", canonical_prog):  # never the unfiltered list
+                if rec.get("execution_id"):
+                    found[rec["execution_id"]] = rec
         for sid in dict.fromkeys(i for i in ids if isinstance(i, str) and i.startswith("agy-")):
             rec = oc_agy.state(host, sid)
             if rec is not None:

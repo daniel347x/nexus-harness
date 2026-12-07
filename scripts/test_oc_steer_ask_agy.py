@@ -82,7 +82,8 @@ class FakeAgyHost:
             "protocol_version": 1,
             "antigravity_interface": 1,
             "antigravity_send_only_if_idle": 1,
-            "antigravity_operations": ["launch", "state", "list", "receipt", "send", "context", "turn_reply", "close"],
+            "antigravity_operations": ["launch", "state", "list", "receipt", "send", "context", "turn_reply", "close",
+                                       "changes"],
         }
         self.records: dict[str, dict] = {}
         if record is not None:
@@ -100,7 +101,10 @@ class FakeAgyHost:
         op = params.pop("operation")
         self.calls.append((op, copy.deepcopy(params)))
         if op == "list":
+            assert params, "never an unfiltered list"
             return list(self.records.values())
+        if op == "changes":
+            return {"rows": list(self.records.values()), "has_more": False, "version": len(self.records)}
         eid = params["execution_id"]
         if op == "state":
             if self.states_queue:
