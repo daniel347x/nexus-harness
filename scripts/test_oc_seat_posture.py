@@ -282,37 +282,37 @@ def test_standing_skips_unlaunchable_rungs_and_uses_the_quick_wrappers_provider(
 
 
 @pytest.mark.parametrize("role", ["inbox_agent", "inbox"])
-def test_standing_inbox_still_refuses_native_alias_even_when_host_supports_standing(standing_agents, role):
+def test_standing_inbox_skips_the_neon_rung_whatever_the_host_capability(standing_agents, role):
     ladders = {role: {"preferred": ["neon-xhigh", "sol62-high"]}}
     pick = sp.pick_standing(role, ladders, {"chatgpt": "cold"}, sp.call_families(),
                             agents=standing_agents, native_standing=lambda: (True, ""))
     assert pick.agent == "quick-sol62-high"
-    assert "neon-xhigh (native quick alias refused on live role until the Manager's ladder line)" in pick.detail
+    assert "neon-xhigh (Neon forbidden for standing or background work)" in pick.detail
 
 
 @pytest.mark.parametrize("role", ["allocator_agent", "allocator"])
-def test_standing_allocator_accepts_native_alias_when_host_supports_standing_and_skips_with_reason_otherwise(
-    standing_agents, role
-):
+@pytest.mark.parametrize("native_standing", [
+    lambda: (True, ""),
+    lambda: (False, "Antigravity host does not advertise antigravity_send_only_if_idle"),
+    None,   # the real probe: conftest's nonexistent OC_CLAUDE_HOST_SOCKET is unreachable
+])
+def test_standing_roles_never_pick_neon_whatever_the_host_capability(standing_agents, role, native_standing):
+    """Dan's 12-07 instruction replaces the capability gate: Neon is never a standing seat."""
     ladders = {role: {"preferred": ["neon-xhigh", "sol62-high"]}}
-    families = sp.call_families()
+    pick = sp.pick_standing(role, ladders, {"chatgpt": "cold"}, sp.call_families(),
+                            agents=standing_agents, native_standing=native_standing)
+    assert pick.agent == "quick-sol62-high"
+    assert "neon-xhigh (Neon forbidden for standing or background work)" in pick.detail
 
-    ok = sp.pick_standing(role, ladders, {"chatgpt": "cold"}, families,
-                          agents=standing_agents, native_standing=lambda: (True, ""))
-    assert ok.agent == "quick-neon-xhigh"
-    assert "neon unknown" in ok.detail
 
-    no_cap = sp.pick_standing(
-        role, ladders, {"chatgpt": "cold"}, families, agents=standing_agents,
-        native_standing=lambda: (False, "Antigravity host does not advertise antigravity_send_only_if_idle"),
-    )
-    assert no_cap.agent == "quick-sol62-high"
-    assert "neon-xhigh (Antigravity host does not advertise antigravity_send_only_if_idle)" in no_cap.detail
-
-    # With conftest's nonexistent OC_CLAUDE_HOST_SOCKET and no probe override, an unreachable host skips loudly.
-    unreachable = sp.pick_standing(role, ladders, {"chatgpt": "cold"}, families, agents=standing_agents)
-    assert unreachable.agent == "quick-sol62-high"
-    assert "neon-xhigh (Antigravity host unreachable (" in unreachable.detail
+@pytest.mark.parametrize("role", ["allocator_agent", "allocator", "inbox_agent"])
+def test_standing_keeps_kimi_alive(standing_agents, role):
+    """Kimi and every other non-Neon route remain allowed on every standing role."""
+    ladders = {role: {"preferred": ["neon-xhigh", "kimi31-max"]}}
+    pick = sp.pick_standing(role, ladders, {"kimi": "cold"}, sp.call_families(), agents=standing_agents)
+    assert pick.agent == "quick-kimi31-max"
+    assert "kimi cold" in pick.detail
+    assert "neon-xhigh (Neon forbidden for standing or background work)" in pick.detail
 
 
 @pytest.mark.parametrize("reading,ladder_read,warning", [

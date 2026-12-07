@@ -116,8 +116,9 @@ history moved past the arm before any fork was made (the OpenCode door's
 (`_rebind`); an unchanged or unreadable boundary stays pending. A program's oldest
 unfinished handling action is its one head; every other handling action waits
 behind it with its once key durable and no child running. A settled page's pending
-wake reconciles independently and holds no handling slot. Its original wake is
-still reconciled if another real delivery takes the queued deltas first.
+wake reconciles independently and holds no handling slot. An existing wake intent
+is still reconciled if another real delivery takes the queued deltas first; an
+unsent held batch whose deltas were taken needs no later wake.
 
 Sources: `scripts/engine/switchboard/conductor_forks.py:action,ForkLane.step_action,ForkLane._phase_queued,ForkLane._phase_arm,ForkLane._phase_launch,ForkLane._rebind,ForkLane._phase_running,ForkLane._phase_page,ForkLane._phase_execute,ForkLane._phase_delta,ForkLane._phase_settle,ForkLane._phase_wake,ForkLane._attempt_done,ForkLane._transfer,ForkLane._finish,head,waiting_behind,FORK_WAIT_S,ATTEMPTS`;
 `scripts/engine/switchboard/return_actions.py:ACTION_KINDS,settle`.

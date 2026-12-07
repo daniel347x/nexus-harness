@@ -37,10 +37,11 @@ import math
 import time
 
 from . import rules, schema
+from ..card_writer import claude_card
 
-CARD_FORMAT = 2
+CARD_FORMAT = 3
 """This module's derivation of the columns and body: bumped with any change, beside ``rules.RULES_VERSION`` (2: the
-cards carrying live fields are listed in catalog_meta, so a store built before restages once)."""
+cards carrying live fields are listed in catalog_meta; 3: the body carries card1, so a store restages once)."""
 LIVELY = 'lively'
 """catalog_meta's key for the sids whose card carries a live field: one core's memory, cleared when the next attaches."""
 DERIVATION = f'{rules.RULES_VERSION}.{CARD_FORMAT}'
@@ -129,7 +130,7 @@ archived_at = rules.archived_ms  # the tombstone's archive time in ms as the win
 
 def derive(record, live):
     """(columns, body) of one decodable record: ``columns`` maps every DERIVED column to its value (REAL columns as
-    floats, so a card read back compares equal), ``body`` is ``rules.card_of``'s dict."""
+    floats, so a card read back compares equal), ``body`` is ``rules.card_of``'s dict plus the one writer's ``card1``."""
     labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
     archived = record.get('archived')
     try:
@@ -141,6 +142,7 @@ def derive(record, live):
     quota_at, quota_seq, quota_ok = quota_columns(record, group)
     resident, settled_at, collecting, attention = live
     body = rules.card_of(record)
+    body['card1'] = claude_card(record, live=live)
     columns = {
         'phase': 'tombstone' if archived else 'live' if rules.is_live(record) else 'finished',
         'busy': int(rules.is_busy(record)), 'kept': int(rules.is_kept(record)), 'settled': settled,

@@ -160,14 +160,17 @@ def test_a_retired_holder_is_told_so_and_a_stranger_holds_nothing():
     assert s.holds("inbox", A).ok and s.holds("inbox", A).tenure.title == "Inbox-003"
 
 
-def test_backend_of_reads_an_antigravity_session_id_and_a_handover_records_it():
+def test_backend_of_reads_antigravity_but_new_standing_tenures_refuse_it():
     from engine.seats.tenures import backend_of
 
     assert backend_of(AGY) == "antigravity"
     s = seats()
-    tenure = s.hand_over("allocator", to=AGY, page="[ap:AGY001]")
-    assert (tenure.backend, tenure.session, tenure.title) == ("antigravity", AGY, "Allocator-001")
-    assert s.holder("allocator") == tenure
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        s.hand_over("allocator", to=AGY, page="[ap:AGY001]")
+    assert s.holder("allocator") is None
+    from engine.seats import tenures
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        tenures.hand_over(s.store, s.roles, "allocator", to=AGY)
 
 
 def test_one_open_tenure_per_role_under_concurrent_hand_over_from_separate_processes(tmp_path):
@@ -426,9 +429,12 @@ def test_a_page_or_session_of_an_ended_tenure_redirects_to_the_holder_now_and_na
 
 
 def test_an_exact_antigravity_uuid_names_its_tenure_and_redirects_after_handover():
+    from unittest.mock import patch
     s, _ = wired()
     assert s.resolve(AGY).kind == "session"      # an exact agy UUID is a session address, not a program handle
-    s.hand_over("allocator", to=AGY, page="[ap:AGY001]", now=1_000)
+    # Seed a historical tenure only; the reader and real non-Neon handover keep the policy active.
+    with patch("background_seat_policy.check_launch"):
+        s.hand_over("allocator", to=AGY, page="[ap:AGY001]", now=1_000)
     current = s.resolve(AGY)
     assert (current.role, current.holder.session, current.redirect) == ("allocator", AGY, None)
     s.hand_over("allocator", to=B, page="[ap:AGY002]", now=19_080, tell=False)

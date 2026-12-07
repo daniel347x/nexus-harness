@@ -11,6 +11,14 @@
 - **One wait loop:** `seat_turn.follow` yields the current card and new versions, holding through `changes`. The five wait owners retain their presentation and collection rules. Empty holds refresh read-path writer age and check Manager doorbells without inventing heartbeat versions. OpenCode terminal message evidence is read once for accounting and completion identity, not for phase.
 - **Claude collection failure:** a card that says `done` keeps that phase when its final receipt cannot be read. The wait reports an `unknown` collection outcome at its existing deadline, not a phase of its own (Conductor -003's ruling in `[ap:BP7FXY]`, implementation `6e0042e3`).
 - **Three distinct Antigravity invariants:** (1) lifecycle (`antigravity.phase`), (2) writer-exclusion occupancy (`oc_agy.socket_occupied`), and (3) send-admission gating (`antigravity.idle_blocker` + `has_background_work`).
+- **Stored lifecycle seam (`card/1`, P2 [ap:DSXMTG] §3):** the Claude Catalog's `cards.derive` stores
+  `card_writer.claude_card` under `card1` (`CARD_FORMAT` 3, one background restage); the Neon publisher already
+  stores `card_writer.neon_card`. Readers add the core's shared tick age after their durability fence, never in the
+  store. `session_card.from_claude_row` accepts either the stored `cards` row or the flat Catalog body with
+  `version`, `record_rowid`, `session_rowid`, `resident` and `settled_at`. Both stored adapters preserve writer age:
+  stale or stalled reads are `unknown`, not stale idle. This is the additive H2.1-wire landing, not yet a replacement
+  of every caller below. The Neon `work_status` phase switch and deletion of its old oracle wait for H2's activation
+  and H2.3's absent-process amendment ([ap:W43TUI]).
 
 ---
 
@@ -226,7 +234,7 @@ The topic covers entry points, lifecycle decisions, occupancy/send gates and evi
 
 ## Evidence qualifications
 
-- Lifecycle `done`, an attributed socket Result, writer release and OS resource reclamation are four separate facts. Native exit waits for output readers, releases the owner lock and stores ownership evidence; reconstruction rechecks the same process and lock without replaying uncertain input. Q4 standing Neon launches (`oc_seat.start_quick_agy(..., standing_role=...)`) stamp `labels.standing_role` and `labels.result_required='false'` with no `result_boundary`, so `oc_agy.collection` refuses them (callers inspect receipts or `turn_reply` instead), and `oc_standing hand-over --to agy-…` requires an exact live owned `read_session` (`alive is True`).
+- Lifecycle `done`, an attributed socket Result, writer release and OS resource reclamation are four separate facts. Native exit waits for output readers, releases the owner lock and stores ownership evidence; reconstruction rechecks the same process and lock without replaying uncertain input. Historical Q4 standing Neon records carry `labels.standing_role` and `labels.result_required='false'` without a `result_boundary`, so `oc_agy.collection` still refuses them; readers use receipts or `turn_reply` instead. New standing/background Neon launches, tenures and resume/load generations are now forbidden by `background_seat_policy`; ordinary program work and the human primary Manager are unchanged.
 - Native background parsing prefers typed fields but has explicit anchored English-text fallbacks for task starts and completions. Pending wake is derived from transcript step ordering and the Stop frontier. The phase decision is typed over retained facts; its entire evidence chain is not an independent deterministic runtime API.
 - Fresh Meta is not a universal parity promise with `seat state`: single fresh Neon session reads select its stored card twice, batch refresh selects once per id, and neither observes live transcript state. `_ended` translates recorded non-interruption errors to `failed`; Meta then applies its operational vocabulary. Multiple reads are not an atomic snapshot.
 - `read_landing` intentionally parses exact report headings outside code fences. That is authored artifact evidence, not accidental prose used as a native process signal. A collected PARTIAL can leave contract work owed.

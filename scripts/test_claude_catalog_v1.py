@@ -277,18 +277,21 @@ def test_a_record_write_gains_no_commit(tmp_path):
 
 
 def test_coalescing_defers_activity_only_stages_without_a_timer(tmp_path):
+    """H2.1-wire: activity now changes card1's boundary fact, not just recency; no coalescing timer was added."""
     host, rng, records = build(tmp_path, 11, n=10)
     try:
         # A live record: coalescing is for live records only ([ap:BQKQDF] 97(1); a finished one is always written).
         value, mono = dict(records[0], state='ready', owner='host', exit_code=None, archived=None), host.monotonic
         host.store.put('sessions', value['native_uuid'], value)
         version = catalog.session(host.store.db, id=value['execution_id'])['version']
-        for step, moved in ((0.4, False), (0.4, False), (0.3, True)):  # 0.4 s, 0.8 s, then 1.1 s after the write
+        for step in (0.4, 0.4, 0.3):  # P2 §3.5 maps last_activity_at into card1.turn.boundary_at.
             mono.value += step
             value = dict(value, last_activity_at=value.get('last_activity_at', NOW) + 1)
             host.store.put('sessions', value['native_uuid'], value)
             card = catalog.session(host.store.db, id=value['execution_id'])
-            assert (card['version'] > version) is moved, step
+            assert card['version'] == version + 1, step
+            assert card['row']['card1']['turn']['boundary_at']['at'] == value['last_activity_at']
+            version = card['version']
         version = card['version']
         mono.value += 0.1
         host.store.put('sessions', value['native_uuid'], dict(value, last_activity_at=NOW + 50, close_reason='manual'))

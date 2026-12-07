@@ -21,6 +21,12 @@ and re-arm. Context/target refusals, missing answers, genuine attention and UNKN
 | `packages/` | `seatbases.json` (seat-base handle → parked session id) and manifests. |
 | `chrome-extension/` | Home for the Chrome extension for the OpenCode web view (README only so far). |
 
+OpenCode `oc.sh steer` sends and delivery checks share a 60 s wall-clock cap by default, including blocked HTTP
+reads and history pagination. The normal quick delivery check stays 4 s; explicit `--deliver-wait SECONDS` sets
+its observation window instead (the send remains capped at 60 s). An accepted message whose check expires reads
+`pending`, exit 0; no send receipt reads `NOT confirmed`, exit 1, with acceptance unknown. Neither means delivered
+or causes a resend. Claude and Antigravity retain their existing waits.
+
 Allocator steers use `oc.sh steer "[ap:ROOT]" --allocator --writes --file F`: the fixed label is
 `Seat allocator writes: ‹text› (from Seat allocator, not Dan)`, regardless of the calling session.
 There is no reply route, and `--allocator --rules` is refused. Its send stamp names sender `allocator`
@@ -1463,12 +1469,11 @@ engine check.
 - `oc.sh standing hand-over ROLE [--carry FILE] [--agent quick-…] [--page P] [--to SESSION]`: ends the tenure and
   opens the next: the first rung on the role's ladder [ap:UM3CSW] outside `hot` and `wall` (else the first `hot`;
   all at `wall`: said, and the first taken; unreadable: the declared fallback, Grok 4.7 high for the inbox, Opus 5.5
-  max for the allocator; native Neon aliases are gated on the host's advertised `antigravity_send_only_if_idle`
-  capability — open for the allocator and non-live roles, still refused on the inbox until its ladder line), a page in the role's Dock from its
-  launch template with the next number filled in, the start (`oc.sh seat quick --standing-role ROLE`: on Antigravity,
-  `role: worker`, `labels.standing_role`, `labels.result_required: "false"`, and no one-shot Result boundary), then one
-  stand-down line to the predecessor. `--to` adopts an existing session (a hand-launched holder; `agy-…` requires an
-  exact live owned execution checked through `read_session(..., resumable=False)`).
+  max for the allocator), a page in the role's Dock from its launch template with the next number filled in,
+  the start (`oc.sh seat quick --standing-role ROLE`), then one stand-down line to the predecessor.
+  Neon is forbidden for every standing or background role, including direct `--agent` and `--to agy-…` overrides;
+  the choice skips Neon even in old cached ladders. `--to` otherwise adopts an existing session.
+  The human primary Manager is adopted, not started as a background role, and is unchanged by this policy.
 - `oc.sh standing stop ROLE`: stands the role down (no successor; programs' messages reach the primary).
 - `oc.sh standing health [ROLE] [--json]`: one reading per role (covering · starting · overdue · stopped · unknown):
   the same reading `oc.sh managers` and the App's Standing agents list show. Every role reads `unknown` while the
@@ -2318,12 +2323,27 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 
 ## The wall-clock optimizer: `oc.sh optimizer`
 
-A frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1, Opus 5.5 or Neon at xhigh, by room) that a
+A non-Neon frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1 or Opus 5.5 at xhigh, by room) that a
 program's Conductor starts in two modes: **clock mode** (default, every two to six hours to find any way the program
 could finish sooner; rewrites `🏎️ Wall-clock hot list`) and **Tower mode** (`--mode tower`, clearing non-trivial
 specifications on mapped source in one combined flight by default, or optional takeoff and landing; reports in its socket without touching the hot list or clock
 cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority [ap:P7G3HA] §🏎️. Code:
 `scripts/oc_optimizer.py`.
+
+Neon is never an optimizer, Tower or scheduled once-over seat, including explicit `--agent` overrides.
+`background_seat_policy` enforces Dan's standing/background exclusion independently of posture and editable or
+cached ladders. The same policy covers the inbox, allocator, watch, memory/Desk seats, automatic Desk report writers, engine daily pass,
+boom gatherer/answerer/finder and their helpers; other model families remain subject only to their existing rules.
+Retained background Neon executions cannot create a new resume/load generation. Ordinary program workers,
+Conductors and Dan's own Manager conversation are not banned.
+
+For an account-switch census, `oc.sh neon_close --quiesce --json` reads **all** stored host executions and the
+machine's live `agy` processes independently. Programless, standing and unknown-owner host records count even
+when they are ineligible for the by-hand close; a detached process counts without a host record. `quiet: true`
+requires both complete counts to be zero (exit 0); not quiet exits 1 and wholly unknown quietness exits 3.
+This is a snapshot, not a launch freeze or an account switch, and it closes, resumes and signals nothing.
+The login button's `--open --json` native-process-only counter is unchanged. Normal `neon_close` prints both
+populations at census time without changing its close eligibility rules.
 
 - `start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]`: in `clock` mode (default), refuses
   while a clock pass runs (exit 2); builds the digest; picks the first open rung (not closed by the program's allocator
@@ -2343,6 +2363,8 @@ cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's r
   `release`, the operator's word (recorded even when the host reads it owned, and said so; `status` names it with its
   time and reason). A program done, halted or sealed by its own record (the seal, its 📇 card's current Result,
   or `quick_state`) reads `finished`, never due, even while leftover sessions make Program Core read it running.
+  A program Program Core reads `paused` is never reported due or reminded: its stored schedule, skip and reminder
+  records stay untouched, and the same schedule is used again when Core reads it unpaused.
 - `digest "[ap:ROOT]" [--since/--until ISO]`: the one file a pass reads first (the critical path, test-side model time,
   test runs, transitions, what several sessions read or ran again), in `…/optimizer/‹program›/‹stamp›/`, over every
   session of the program (Program Core's members, with their helpers) on OpenCode, Claude and Neon (Antigravity: timed

@@ -258,10 +258,11 @@ def session_name(card: dict, programs) -> tuple[str | None, str]:
 #   id=oc-neon-close@open_sessions,
 #   slice_labels=opc-neon-host,opc-pane,
 #   kind=ast,
-#   comment=The login button's read-only census counts live process argv[0] exactly agy or a path ending /agy, independently of host records. Only those processes' execution IDs get keyed stored select reads for program or standing-role names; name lookup failures cannot alter a completed count. No history walk, close, native launch, cache or count timeout. An unreadable process table never becomes zero.,
+#   comment=Count every exact live agy executable independently of host records. The default login view enriches names by keyed stored reads; with_names false returns the same process identities without host contact for quiescence. Name failures never change the count; no history walk close launch cache or login access and unreadable process evidence never becomes zero.,
 # ]
-def open_sessions(*, proc: Path = Path("/proc"), connect=None, programs=None, clock=time.time) -> dict:
-    """Count native processes first; host cards enrich their names and never decide the count."""
+def open_sessions(*, proc: Path = Path("/proc"), connect=None, programs=None, clock=time.time,
+                  with_names: bool = True) -> dict:
+    """Count native processes first; optional host names never decide the count."""
     try:
         live = [row for row in process_rows(proc)
                 if row["argv"][0] == "agy" or row["argv"][0].endswith("/agy")]
@@ -283,7 +284,7 @@ def open_sessions(*, proc: Path = Path("/proc"), connect=None, programs=None, cl
             pass  # The process is counted even when its naming metadata cannot be read.
         entry = {"pid": row["pid"], "execution_id": eid, "program": None,
                  "label": "quick session", "onHostList": False if eid is None else None}
-        if eid:
+        if eid and with_names:
             if host is None and host_error is None:
                 try:
                     host = (connect or oc_agy.connect)(wait=False)
@@ -408,7 +409,8 @@ def health(host) -> tuple[float | None, dict]:
 
 def check_lag(host, log, when: str, lag_stop_ms: float) -> float:
     lag, _ = health(host)
-    log.write("health", when=when, loop_lag_ms_max_60s=lag)
+    if log is not None:
+        log.write("health", when=when, loop_lag_ms_max_60s=lag)
     if lag is None:
         raise Stop(f"host health unreadable ({when}): stopping")
     if lag > lag_stop_ms:
@@ -420,7 +422,7 @@ def check_lag(host, log, when: str, lag_stop_ms: float) -> float:
 #   id=oc-neon-close@census,
 #   slice_labels=opc-neon-host,
 #   kind=ast,
-#   comment=Walk the host's stored changes feed a small page at a time (cards only: no transcript read, reconciliation or write) and keep each execution's newest card; never the unfiltered list or oc_agy.records, which run state for every stored execution on the host loop.,
+#   comment=Walk every host execution through stored paged changes including programless standing and unknown-owner records; keep each newest card without transcript reads reconciliation writes or program filters. Optional log None supports the read-only machine-wide quiesce report; never use the unfiltered list or oc_agy.records.,
 # ]
 def census(host, log, *, page_size: int = PAGE_SIZE, pause: float = PAGE_PAUSE, sleep=time.sleep,
            lag_stop_ms: float = LAG_STOP_MS) -> dict:
@@ -442,8 +444,50 @@ def census(host, log, *, page_size: int = PAGE_SIZE, pause: float = PAGE_PAUSE, 
         if pages % 10 == 0:
             check_lag(host, log, f"census page {pages}", lag_stop_ms)
         sleep(pause)
-    log.write("census", pages=pages, executions=len(cards))
+    if log is not None:
+        log.write("census", pages=pages, executions=len(cards))
     return cards
+
+
+# @beacon[
+#   id=oc-neon-close@quiescence,
+#   slice_labels=opc-neon-host,
+#   kind=ast,
+#   comment=Report an all-machine Neon quiet snapshot from every stored host execution and the independent exact agy process counter. Programless standing and unknown-owner records count; detached or unlabelled processes count even when the host has no record. Quiet requires both complete counts to be zero; unreadable evidence never becomes zero. No close signal resume login access or state-file write.,
+# ]
+def quiescence(*, cards=None, processes=None, host=None, proc: Path = Path("/proc"), clock=time.time) -> dict:
+    """Combine existing readers without turning close eligibility or program ownership into quietness."""
+    errors = []
+    if processes is None:
+        processes = open_sessions(proc=proc, clock=clock, with_names=False)
+    native = processes.get("count") if processes.get("ok") is True else None
+    if type(native) is not int or native < 0:
+        native = None
+        errors.append(processes.get("error") or "Native process count unavailable")
+    if cards is None:
+        try:
+            host = host or oc_agy.connect(wait=False)
+            cards = census(host, None)
+        except (Stop, oc_backend.SeatError, OSError, ValueError) as error:
+            errors.append(f"Host census unavailable ({type(error).__name__}: {error})")
+    live = None if cards is None else [
+        card for card in cards.values() if card.get("owner") != "gone" or card.get("occupied") is True]
+    host_open = len(live) if live is not None else None
+    complete = native is not None and host_open is not None
+    quiet = (native == 0 and host_open == 0) if complete else (
+        False if (native or 0) > 0 or (host_open or 0) > 0 else None)
+    return {
+        "schemaVersion": 1, "ok": complete, "quiet": quiet, "readAt": int(clock() * 1000),
+        "hostOpen": host_open, "nativeProcesses": native,
+        "programless": sum(program_core(card) is None for card in live) if live is not None else None,
+        "standing": sum(lifetime(card) == "standing" for card in live) if live is not None else None,
+        "hostSessions": [{"execution_id": card.get("execution_id"), "class": lifetime(card),
+                          "program": program_core(card), "agent": card.get("agent"),
+                          "owner": card.get("owner"), "state": card.get("state"), "phase": card.get("phase"),
+                          "socket": card.get("socket"), "last_input_uuid": card.get("last_input_uuid")}
+                         for card in live or []],
+        "processes": processes.get("sessions") or [], "errors": errors,
+    }
 
 
 def turn_ended(host, card: dict) -> float | None:
@@ -566,13 +610,15 @@ def table(rows: list[dict]) -> list[str]:
 #   id=oc-neon-close@main,
 #   slice_labels=opc-neon-host,
 #   kind=ast,
-#   comment=oc.sh neon_close: --open --json is the login button's read-only exact native process count with keyed stored names and no host-history walk. Otherwise the by-hand close remains dry run by default; --apply closes eligible sessions one at a time by exact id and generation with only_if_idle, 2 s apart. Candidates from stored changes and keyed receipts; owner and waiter facts from local stores; host health checks, one close run at a time and a JSONL log per close run stay unchanged.,
+#   comment=oc.sh neon_close: --quiesce reports every host record plus independent machine processes and never writes or closes; --open keeps the login button's native-only count and keyed names unchanged. The normal census prints both populations without changing close eligibility; apply retains exact idle-only paced closes health checks one-run locking and its JSONL log.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh neon_close", description=__doc__.split("\n\n")[0])
     parser.add_argument("--apply", action="store_true", help="close the eligible sessions (default: dry run)")
     parser.add_argument("--open", action="store_true", help="count live agy processes and name them; never close anything")
-    parser.add_argument("--json", action="store_true", help="JSON output for --open")
+    parser.add_argument("--quiesce", action="store_true",
+                        help="read-only all-machine quiet snapshot: host records and live agy processes")
+    parser.add_argument("--json", action="store_true", help="JSON output for --open or --quiesce")
     parser.add_argument("--max", type=int, default=None, help="close at most N this run")
     parser.add_argument("--grace-minutes", type=float, default=GRACE_MINUTES,
                         help="minutes since the last turn's response (default 15, the design's job grace)")
@@ -580,6 +626,25 @@ def main(argv=None) -> int:
     parser.add_argument("--page-size", type=int, default=PAGE_SIZE, help="stored cards per census page")
     parser.add_argument("--all", action="store_true", help="also list the sessions already closed")
     args = parser.parse_args(argv)
+    if args.quiesce:
+        if args.apply or args.open:
+            parser.error("--quiesce is read-only and cannot be combined with --apply or --open")
+        reading = quiescence()
+        if args.json:
+            print(json.dumps(reading, ensure_ascii=False))
+        else:
+            state = "quiet" if reading["quiet"] is True else "not quiet" if reading["quiet"] is False else "unknown"
+            print(f"Neon {state}: host open {reading['hostOpen'] if reading['hostOpen'] is not None else 'unknown'}"
+                  f" · native processes {reading['nativeProcesses'] if reading['nativeProcesses'] is not None else 'unknown'}"
+                  f" · programless {reading['programless']} · standing {reading['standing']}")
+            for card in reading["hostSessions"]:
+                print(f"  {card['execution_id']} · {card['class']} · {card['program'] or 'no program'}"
+                      f" · owner {card['owner']}")
+            for row in reading["processes"]:
+                print(f"  PID {row['pid']} · {row.get('execution_id') or 'no host identity'}")
+            for error in reading["errors"]:
+                print(f"⚠️ {error}")
+        return 0 if reading["quiet"] is True else 1 if reading["quiet"] is False else 3
     if args.open:
         if args.apply:
             parser.error("--open never closes sessions; it cannot be combined with --apply")
@@ -597,7 +662,7 @@ def main(argv=None) -> int:
                 print(f"  {name} · PID {row['pid']}{suffix}")
         return 0 if reading["ok"] else 1
     if args.json:
-        parser.error("--json requires --open")
+        parser.error("--json requires --open or --quiesce")
     if args.max is not None and args.max < 1 or args.page_size < 1:
         parser.error("--max and --page-size are positive")
 
@@ -633,6 +698,16 @@ def main(argv=None) -> int:
         pipe_ids = set(warm.get("pipe") or ())
         print(f"host health before: loop lag {lag:.0f} ms (max over 60 s)", flush=True)
         cards = census(host, log, page_size=args.page_size, lag_stop_ms=args.lag_stop_ms)
+        quiet = quiescence(cards=cards, host=host)
+        log.write("quiescence", **quiet)
+        print(f"All-machine census: host open {quiet['hostOpen']} · native agy processes "
+              f"{quiet['nativeProcesses'] if quiet['nativeProcesses'] is not None else 'unknown'}"
+              f" · programless {quiet['programless']} · standing {quiet['standing']}"
+              f" · quiet {'yes' if quiet['quiet'] is True else 'no' if quiet['quiet'] is False else 'unknown'}",
+              flush=True)
+        for row in quiet["processes"]:
+            print(f"  native PID {row['pid']} · {row.get('execution_id') or 'not attributed to a host record'}",
+                  flush=True)
         check_lag(host, log, "after the census", args.lag_stop_ms)
         now = time.time()
         live = [c for c in cards.values() if c.get("owner") != "gone"]

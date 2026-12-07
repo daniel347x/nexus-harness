@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import uuid
 
@@ -21,6 +22,7 @@ from claude_headless.client import Client, HostError
 from claude_headless.host import Host
 import oc_agy
 import oc_backend
+import oc_landing
 import oc_seat
 import oc_socket_wait
 from test_agy_runtime import publish_cards, until
@@ -565,6 +567,69 @@ def test_f2_resume_and_load_new_generation_history_verification_and_replay_suppr
             await until(lambda: rig.host.store.agy_get("receipt", s.sid, mid3).get("completed"))
             rep3 = await rig.client.acall("antigravity", operation="turn_reply", execution_id=eid, message_uuid=mid3)
             assert rep3["completed"] is True and "resume:gen3 resumed" in rep3["text"]
+        finally:
+            await rig.finish()
+    asyncio.run(scenario())
+
+
+def test_a_force_close_mid_tool_then_resume_keeps_context_wait_and_inputs(tmp_path, monkeypatch):
+    """A session force-closed in the middle of a tool call, then resumed ([ap:UMNHM5], Desk-385): Antigravity records
+    the cut call as a GENERIC step with status CANCELED. The resumed generation reads it as a completed tool fact
+    (agy_context.GENERIC_ENDS), so it keeps its context report, `seat wait` exits 0 and its input settles."""
+    async def scenario():
+        rig = LifecycleHarness(tmp_path)
+        await rig.start()
+        try:
+            _, s = await rig.launch()
+            eid = s.record["execution_id"]
+            mid1 = str(uuid.uuid4())
+            await rig.client.acall("antigravity", operation="send", execution_id=eid, generation=1,
+                                   message_uuid=mid1, original="hold midturn", submitted="hold midturn")
+            await until(lambda: (tmp_path / "turn-gate.holding").exists())
+            # Mid-turn, a tool call runs: its step is RUNNING.
+            transcript = tmp_path / "brain" / s.record["native_session_id"] / ".system_generated/logs/transcript_full.jsonl"
+            step = json.loads(transcript.read_bytes().splitlines()[-1])["step_index"] + 1
+            running = json.dumps({"step_index": step, "status": "RUNNING", "type": "GENERIC", "source": "MODEL",
+                                  "content": "run_command: sleep 90"})
+            with transcript.open("ab") as out:
+                out.write((running + "\n").encode())
+            # The force close ends the witnessed frontend mid-call (on channels it SIGTERMs it; this pipes peer, held
+            # inside the call, cannot answer session/close first).
+            os.kill(s.process.pid, signal.SIGTERM)
+            await until(lambda: rig.host.store.agy_get("execution", s.sid).get("owner") == "gone")
+            # Antigravity records the cut call in place: the same step, CANCELED.
+            canceled = json.dumps({**json.loads(running), "status": "CANCELED", "error": "Tool execution was canceled"})
+            transcript.write_bytes(transcript.read_bytes().replace(running.encode(), canceled.encode()))
+
+            resumed = await rig.client.acall("antigravity", operation="resume", execution_id=eid)
+            assert resumed["generation"] == 2
+            s2 = rig.host.antigravity.sessions[s.sid]
+            await s2.ready.wait()
+            mid2 = str(uuid.uuid4())
+            boundary = oc_landing.result_boundary(eid, s2.record["socket"], mid2)
+            await rig.client.acall("antigravity", operation="send", execution_id=eid, generation=2,
+                                   message_uuid=mid2, original="after the cut", submitted="after the cut",
+                                   result_boundary=boundary, only_if_idle=True)
+            # Its input settles: the resumed turn's rows are committed and its receipt is matched in them.
+            await until(lambda: rig.host.store.agy_get("receipt", s.sid, mid2).get("completed"))
+            source = rig.host.store.agy_get("source", s.sid, 2)
+            assert source["ok"] and source["prefix_ok"], source
+            assert [row["status"] for row in s2.transcript.rows() if row["step_index"] == step] == ["CANCELED"]
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
+            state = await rig.client.acall("antigravity", operation="state", execution_id=eid)
+            assert state["attach_reconciliation"]["continuity_ok"] is True
+            assert state["pending_inputs"] == [] and state["phase"] == "done", state
+            assert state["delivery"]["required_incomplete"] is False
+            # context_status: the generation's own helper asks with its binding.
+            context = await rig.client.acall("antigravity", operation="context", execution_id=eid, generation=2,
+                                             binding=rig.bindings[eid])
+            assert context["ok"] is True and context["occupancy"], context
+            # seat wait: done, with this input's attributed Result on the socket.
+            note = "## Result\n" + boundary["marker"] + "\nResumed after the cut.\n"
+            monkeypatch.setattr(oc_socket_wait, "read_socket", lambda socket: note)
+            monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(rig.host.socket_path))
+            code = await asyncio.to_thread(oc_seat.main, ["wait", eid, "--max", "10"])
+            assert code == 0
         finally:
             await rig.finish()
     asyncio.run(scenario())

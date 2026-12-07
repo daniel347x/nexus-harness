@@ -788,10 +788,10 @@ def _explain_line(result):
 #   id=opc-memory@ExplainCard,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=One card's recovery visit under the caller's card lock: reads back before minting finds socket sessions confirms first input and commits only report through the locked memory writer; failed manual retries preserve the old field until a new session exists.,
+#   comment=One card's recovery visit under the caller's card lock: read back before minting find socket sessions confirm first input and commit only report through the locked memory writer. Automatic writers carry MGR_TOOL.desk_report so shared launch admission and helpers cannot use Neon; failed manual retries preserve the old field until a new session exists.,
 # ]
 class _ExplainCard:
-    """One locked visit; external effects precede the report-only locked field merge."""
+    """One locked visit; stamp automatic writers as background before the report-only locked field merge."""
     def __init__(self, cfg, rid, path, *, again, writer, door, start, dock_pages, socket_sessions, first_input):
         self.cfg, self.rid, self.path, self.again = cfg, rid, path, again
         self.writer, self.door, self.start = writer, door, start
@@ -937,6 +937,11 @@ class _ExplainCard:
                 except Exception as error:
                     return self.fail(f"could not tell whether a writer already started on {socket}: " + _explain_error(error))
             argv[argv.index("--agent") + 1] = self.cfg["desk_reports"]["writer"]
+            # Desk reports start autonomously after a batch, unlike ordinary HTML writer jobs.
+            if "--row" in argv:
+                argv[argv.index("--row") + 1] = "MGR_TOOL.desk_report"
+            else:
+                argv += ["--row", "MGR_TOOL.desk_report"]
             if "--json" not in argv:
                 argv.append("--json")
             if "--no-map" not in argv:
