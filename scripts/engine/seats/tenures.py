@@ -117,7 +117,7 @@ def holder(store: Store, roles: Roles, role: str) -> Tenure | None:
 #   id=engine-seats@hand_over,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The commit step of a handover (§14.1 step 2), the only writer of a role's holder: one BEGIN IMMEDIATE transaction closes the open tenure and opens the next with number + 1 (assigned here only; a held role's title is Title-NNN, an adopted or elected role's comes from the caller's reading). expect= is a compare-and-swap; two processes at once serialise and the partial unique index keeps one open tenure per role. The prepare (seat, page, start) and tell (stand-down line) steps around it are handover.py's.,
+#   comment=The one transactional holder writer: refuse a new Neon standing tenure before store writes then compare and swap the open tenure and assign its next number. Held titles are numbered here; adopted or elected titles come from their reader. Human primary Manager adoption remains unchanged.,
 # ]
 def hand_over(store: Store, roles: Roles, role: str, *, to: str, page: str | None = None, title: str | None = None,
               agent: str | None = None, expect: int | None = None, ending: str = "handover",
@@ -126,6 +126,8 @@ def hand_over(store: Store, roles: Roles, role: str, *, to: str, page: str | Non
     ``title`` only for an adopted or elected role (its reading's name); ``expect`` (0: no holder) or HandoverConflict."""
     decl = roles.role(role)
     backend = backend_of(to)
+    from background_seat_policy import check_launch
+    check_launch(agent=agent, model="antigravity/neon" if backend == "antigravity" else None, standing_role=role)
     if ending not in HANDOVER_ENDINGS:
         raise ValueError(f"a handover ends the open tenure as one of {', '.join(HANDOVER_ENDINGS)}, not {ending!r}")
     if decl.how == "held" and title is not None:

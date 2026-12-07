@@ -1021,6 +1021,8 @@ _HELPER_ROWS: dict[str, str] = {}
 """quick_parent's reading of each parent seat → its helpers' row (helper_row: HELPER.<the parent's t3 row name>, else
 its launch form), kept here so quick_parent's (id, program) shape is unchanged; a parent not read here stamps the
 HELPER family."""
+_BACKGROUND_PARENTS: dict[str, str] = {}
+"""Background roles derived from the same parent read, so a helper cannot override away its parent's policy."""
 
 
 # @beacon[
@@ -2379,7 +2381,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   role=start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start through the selected backend; OpenCode quick workers share QUICK_DIR readiness and persist caller-chosen ses_ and first msg_ identities before create and send, with the msg_ id's result boundary (P3 E1.3, result_stamp) kept in the first-input record and its attribution line asked for in the input, as every runtime's start does. Stamp program socket helper-parent and launch facts through vocab, then report allocation before delivery; optional socket_result=False omits the ## Result attribution instruction for file-only seats (boom answerer) on every runtime, optional standing_role enables Q4 standing launch mode on Antigravity (standing_role label, result_required='false', no result_boundary), and optional socket_source reuses cmd_quick's single socket read without a second Workflowy call. Helper selection and optional native socket-result handling retain their existing owners.,
+#   comment=Start through the selected backend after refusing Neon standing or background roles including helpers of a background parent regardless of posture. Preserve exact first-input identities result attribution optional file-only results cached socket reads and native labels; report allocation before delivery through the existing backend owners.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2422,6 +2424,12 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     if helper:
         agent, model, variant = helper_seat(agent, model=model, variant=variant,
                                             program=program or (parent[1] if parent else None))
+    from background_seat_policy import check_launch
+    try:
+        check_launch(agent=agent, model=model, standing_role=standing_role, row=row or default_row,
+                     launcher=launcher, role="background helper" if parent and parent[0] in _BACKGROUND_PARENTS else None)
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ {error}") from None
     if seat_backend(agent, model) == "antigravity":
         return start_quick_agy(agent=agent, socket=socket, program=program, title=title, model=model,
                                variant=variant, target=target, parent_seat=parent_seat, helper=helper,
@@ -2505,17 +2513,31 @@ def quick_parent(handle: str) -> tuple[str, str | None]:
         if record is None:
             raise oc_backend.SeatError(f"❌ no Antigravity parent {pid}")
         labels = record.get("labels") or {}
+        parent_fields = labels
+        parent_role = record.get("role")
         kind, program = labels.get("kind"), record.get("program")
         _HELPER_ROWS[pid] = helper_row(labels, record.get("role"))
     elif oc_backend.is_claude_handle(handle):
         pid, status = claude_parent(handle)
         kind, program = (status.get("labels") or {}).get("kind"), status.get("program")
+        parent_fields = status.get("labels") or {}
+        parent_role = (status.get("record") or {}).get("role")
         _HELPER_ROWS[pid] = helper_row(status.get("labels") or {}, (status.get("record") or {}).get("role"))
     else:
         pid = resolve_sid(handle)
         md = (session_of(pid) or {}).get("metadata") or {}
         kind, program = md.get("kind"), md.get("program")
+        parent_fields, parent_role = md, None
         _HELPER_ROWS[pid] = helper_row(md)
+    from background_seat_policy import background_role
+    parent_stamp = oc_stamp.read_launch_stamp(parent_fields) or {}
+    background = background_role(standing_role=parent_fields.get("standing_role"),
+                                 row=parent_stamp.get("row"), launcher=parent_stamp.get("launcher"),
+                                 role=parent_fields.get("memory_role") or parent_fields.get("kind") or parent_role)
+    if background:
+        _BACKGROUND_PARENTS[pid] = background
+    else:
+        _BACKGROUND_PARENTS.pop(pid, None)
     if kind == "helper":
         raise SystemExit(f"❌ refusing: {pid} is itself a quick HELPER, and a helper never starts helpers "
                          "(one level only: quick worker → helper). Do the work yourself, or report it in your socket.")
@@ -2630,14 +2652,14 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias with exact first input persisted before host contact; retry once only after a typed closed never-written MCP preload failure. Emit allocated with session socket and agent for the ready registered execution immediately before delivery, never the discarded start. Optional socket_result=False omits ## Result prompt text while keeping result_boundary on launch records; optional standing_role enables Q4 standing launch mode (worker role, kind seat, quick true, standing_role label, result_required='false', no result_boundary or Result instructions). Preserve composition title map stamp and parent owners.,
+#   comment=Launch the host-only Neon alias only for ordinary program work; standing background and their helper roles refuse before first-input writes or host contact. Preserve exact input attribution file-only result mode composition and native ownership; retry only a typed closed never-written MCP preload failure and publish only the ready execution.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
                     line=None, parent=None, allocated=None, socket_result: bool = True,
                     standing_role: str | None = None, socket_source=None, _mcp_retry=True) -> str:
-    """Retry a closed never-written MCP failure once; publish only the ready execution before its exact input.
+    """Refuse background Neon before effects; preserve ordinary exact-input launch and one safe preload retry.
 
     allocated receives session, socket and agent after matched registration and
     successful setup, immediately before delivery. Consumers persist that id as
@@ -2645,6 +2667,11 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     standing_role enables Q4 standing launch mode: omits result_boundary and Result
     instructions, and writes labels.standing_role and labels.result_required='false'.
     """
+    from background_seat_policy import check_launch
+    try:
+        check_launch(agent=agent, model=model, standing_role=standing_role, row=row or default_row, launcher=launcher)
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ {error}") from None
     choice = oc_backend.native_quick_worker(agent)
     if not choice or choice.get("backend") != "antigravity":
         raise oc_backend.SeatError(f"❌ no native quick alias {agent}")
@@ -2660,6 +2687,11 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     who, facts = ("helper" if helper else "worker"), {}
     tail = socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper,
                         quick=True, facts=facts, role_read=not helper, socket_source=socket_source)
+    try:
+        check_launch(agent=agent, standing_role=standing_role, row=row or default_row, launcher=launcher,
+                     role="background helper" if parent_seat in _BACKGROUND_PARENTS else facts.get("role"))
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ {error}") from None
     line = vocab.clean_line(line) or facts.get("line")
     eid = oc_agy.new_execution_id()
     import uuid
@@ -7685,7 +7717,7 @@ def cmd_resume_claude(a) -> int:
 #   id=oc-seat@cmd_resume_agy,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resume agy-…`: Antigravity follow-up owner under §3.5.5: checks context target (--check-only / --force) and pre-pass guard, delivers idle-only on a live owned generation or reattaches an ended execution via host ACP session/resume (generation N+1 + verified choice readback), attaches per-input result_boundary, exports resume_scope before sending, and waits on the updated execution.,
+#   comment=Resume or follow up an ordinary Antigravity seat under context and pre-pass admission with exact per-input attribution; retained standing or background Neon executions refuse before sends or new generations while check-only remains readable. Preserve idle-only delivery native choice readback resume_scope and waiting.,
 # ]
 def cmd_resume_agy(a) -> int:
     """`resume` for an Antigravity (Neon) seat: idle-only follow-up on a live generation or native ACP session/resume
@@ -7725,6 +7757,11 @@ def cmd_resume_agy(a) -> int:
             rec.update(session=eid, socket=a.socket, agent=record.get("agent"),
                        root=record.get("program") or (record.get("labels") or {}).get("program"))
         return 0
+    from background_seat_policy import check_record
+    try:
+        check_record(record)
+    except ValueError as error:
+        raise oc_backend.SeatError(f"❌ {error}") from None
     labels = record.get("labels") or {}
     if labels.get("pre_pass") and not getattr(a, "extend", False):
         raise SystemExit(f"❌ {eid} is a pre-pass: each author job forks it "

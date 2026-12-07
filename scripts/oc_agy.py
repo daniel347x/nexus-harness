@@ -280,7 +280,7 @@ def close(host, eid: str, *, generation: int | None = None, only_if_idle: bool =
 #   id=oc-agy@fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Thin typed wrapper over the host's native Antigravity fork operation: checks antigravity_native_fork capability, forwards preallocated child host_uuid and fork parameters over the existing ABI, and verifies a distinct child execution_id without retrying a possible fork.,
+#   comment=Fork an ordinary native conversation after capability admission and the non-Neon background-role policy on child labels; forward the preallocated identity and existing ABI and verify the distinct child without retrying a possible fork.,
 # ]
 def fork(host, source_eid: str, *, host_uuid: str, model: str | None = None, effort: str | None = None,
          system_prompt: str | None = None, doctrine_source: str | None = None, agent: str | None = None,
@@ -291,6 +291,11 @@ def fork(host, source_eid: str, *, host_uuid: str, model: str | None = None, eff
     if not supports_fork(host):
         raise SeatError("❌ the running host does not expose native Antigravity fork (antigravity_native_fork). "
                         "Nothing started; activate the updated host first.", EXIT_NO_HOST)
+    from background_seat_policy import check_record
+    try:
+        check_record({"agent": agent, "labels": labels or {}})
+    except ValueError as error:
+        raise SeatError(f"❌ {error}") from None
     params: dict = {"execution_id": source_eid, "host_uuid": host_uuid}
     for key, value in (("model", model), ("effort", effort), ("system_prompt", system_prompt),
                        ("doctrine_source", doctrine_source), ("agent", agent), ("program", program),
@@ -309,13 +314,18 @@ def fork(host, source_eid: str, *, host_uuid: str, model: str | None = None, eff
 #   id=oc-agy@resume,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Thin typed wrapper over the host's native Antigravity resume operation (same native conversation, new frontend generation + verified choice readback); checks antigravity_native_resume capability first.,
+#   comment=Resume the same ordinary native conversation with a new frontend generation and verified choice readback; check capability and refuse retained standing or background executions before creating a generation.,
 # ]
 def resume(host, eid: str, *, model: str | None = None, effort: str | None = None) -> dict:
     """Attach a new frontend generation to an ended Antigravity execution through ACP session/resume."""
     if not supports_resume(host):
         raise SeatError("❌ the running host does not expose native Antigravity resume (antigravity_native_resume). "
                         "Nothing started; activate the updated host first.", EXIT_NO_HOST)
+    from background_seat_policy import check_record
+    try:
+        check_record(state(host, eid) or {})
+    except ValueError as error:
+        raise SeatError(f"❌ {error}") from None
     params: dict = {"execution_id": eid}
     if model is not None:
         params["model"] = model
@@ -331,13 +341,18 @@ def resume(host, eid: str, *, model: str | None = None, effort: str | None = Non
 #   id=oc-agy@load,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Thin typed wrapper over the host's native Antigravity load operation (same native conversation with replay suppressed as history, new frontend generation + verified choice readback); checks antigravity_native_load capability first.,
+#   comment=Load the same ordinary native conversation with replay suppressed and verified choice readback; check capability and refuse retained standing or background executions before creating a generation.,
 # ]
 def load(host, eid: str, *, model: str | None = None, effort: str | None = None) -> dict:
     """Attach a new frontend generation to an ended Antigravity execution through ACP session/load."""
     if not supports_load(host):
         raise SeatError("❌ the running host does not expose native Antigravity load (antigravity_native_load). "
                         "Nothing started; activate the updated host first.", EXIT_NO_HOST)
+    from background_seat_policy import check_record
+    try:
+        check_record(state(host, eid) or {})
+    except ValueError as error:
+        raise SeatError(f"❌ {error}") from None
     params: dict = {"execution_id": eid}
     if model is not None:
         params["model"] = model

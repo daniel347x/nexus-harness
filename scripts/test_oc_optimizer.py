@@ -331,31 +331,26 @@ def test_seat_by_room_sol_on_a_tie(agents):
     assert pick["agent"] == "quick-opus55-xhigh"
 
 
-def test_neon_native_quick_alias_takes_over_short_frontier_families(agents):
+def test_neon_never_takes_over_short_frontier_families_even_from_a_cached_ladder(agents):
     from oc_seat_posture import call_families
     ladders = {"wallclock_optimizers": {"preferred": ["sol61-xhigh", "opus55-xhigh", "neon-xhigh"]}}
     families = call_families()
-    pick, _ = O.choose_seat(ladders, {"chatgpt": "hot", "claude": "wall", "neon": None}, set(),
+    pick, passed = O.choose_seat(ladders, {"chatgpt": "hot", "claude": "wall", "neon": None}, set(),
                             families, agents=agents)
-    assert pick == {"agent": "quick-neon-xhigh", "seat": "neon-xhigh", "family": "neon",
-                    "band": "unknown", "tier": "preferred"}
+    assert pick["agent"] == "quick-sol61-xhigh"
+    assert any("Neon forbidden" in reason for reason in passed)
     pick, _ = O.choose_seat(ladders, {"chatgpt": "cold", "claude": "hot"}, set(), families, agents=agents)
     assert pick["agent"] == "quick-sol61-xhigh"
     pick, _ = O.choose_seat(ladders, {"chatgpt": "wall", "claude": "wall"}, {"neon"}, families, agents=agents)
     assert pick is None
 
 
-def test_native_launch_id_is_retained_for_the_optimizer_wait(monkeypatch):
-    from types import SimpleNamespace
-    import oc_receipt
-    sid = "agy-12345678-1234-4234-8234-123456789abc"
-    rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
-        "ok", session=sid, socket="[ap:SOCKET]", agent="quick-neon-xhigh", allocation="created", ignited=True))
-    monkeypatch.setattr(O.subprocess, "run", lambda *_a, **_k: SimpleNamespace(
-        returncode=0, stdout=f"⚡ QUICK WORKER {sid} · quick-neon-xhigh\n{rec}\n", stderr=""))
-    got, _, code = O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", None)
-    assert got == sid and code == 0
-    assert f"wait {sid}" in O.wait_line(got)
+def test_explicit_native_optimizer_refuses_before_any_start(monkeypatch):
+    monkeypatch.setattr(O.subprocess, "run", lambda *_a, **_k: pytest.fail("no subprocess may start"))
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", None)
+    for mode in ("clock", "tower"):
+        assert O.cmd_start("[ap:PROG01]", agent="quick-neon-xhigh", mode=mode) == 3
 
 
 def test_native_pass_liveness_reuses_the_host_occupancy_owner(meta, state, monkeypatch):

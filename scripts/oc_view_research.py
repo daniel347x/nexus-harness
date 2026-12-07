@@ -127,7 +127,7 @@ def run_no_chinese(run: dict) -> bool:
 #   id=oc-view-research@research_agent_choice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the gatherer from an explicit agent or its environment twin then the named boom ladder and posture. Standing accounts and questions share this choice; unavailable readings warn and use ladder order or the built-in default.,
+#   comment=Resolve the non-Neon gatherer from explicit or environment choices then the boom ladder and posture. Neon overrides refuse and cached Neon rungs are filtered; standing accounts and questions share this choice while unreadable readings retain ladder order or the default.,
 # ]
 def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
     """Flag, environment, then the first open boom_gatherers rung; tools has the same ladder."""
@@ -135,8 +135,14 @@ def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
 
 
 def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[str]:
-    """Up to two distinct seats, chosen once from measured walls and the named ladder, never error wording."""
+    """Up to two non-Neon seats from the ladder; explicit and environment Neon overrides refuse."""
+    from background_seat_policy import check_launch, is_neon
     name, _, env, default = BOOM_ROLES[role]
+    for requested in (value, os.environ.get(env)):
+        try:
+            check_launch(agent=str(requested or "").strip() or None, launcher=f"oc_view.{role}")
+        except ValueError as error:
+            raise ResearchError(str(error)) from None
     if reading is None:
         bands, at, why = ({}, None, None) if posture.disabled() else posture.read_bands()
         ladders, source = ({}, "posture check off") if posture.disabled() else posture.read_ladders()
@@ -161,6 +167,8 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
         if agent:
             print(f"⚠️ Boom {role} {agent!r} is not a registered quick agent; using the next default.", file=sys.stderr)
     rungs = posture.helper_rungs(ladders, company_facing=no_chinese, ladder_name=name)
+    rungs = [r for r in rungs if not is_neon(agent=r if r.startswith("quick-") else f"quick-{r}",
+                                          model=posture.seat_model(r, agents))]
     while len(chosen) < 2:
         remaining = [r for r in rungs if (r if r.startswith("quick-") else "quick-" + r) not in chosen]
         available = {name: {"preferred": remaining}}
@@ -207,6 +215,12 @@ def helper_agent_choice(value=None, *, no_chinese=False) -> str:
     """The tool-mode gatherer's legwork helper: an explicit name (--helper-agent), else OC_VIEW_HELPER_AGENT, else
     CAST's default quick-ds41go-flash; an unknown name warns and uses the next default. Under the no-Chinese rule it
     is always COMPANY_HELPER_AGENT (quick-haiku55-high), whatever was asked."""
+    from background_seat_policy import check_launch
+    for requested in (value, os.environ.get(HELPER_AGENT_ENV)):
+        try:
+            check_launch(agent=str(requested or "").strip() or None, launcher="oc_view.helper")
+        except ValueError as error:
+            raise ResearchError(str(error)) from None
     if no_chinese:
         return COMPANY_HELPER_AGENT
     for name, source in ((value, "helper agent"), (os.environ.get(HELPER_AGENT_ENV), "helper agent")):
@@ -219,7 +233,12 @@ def helper_agent_choice(value=None, *, no_chinese=False) -> str:
 
 
 def research_launch(agent: str) -> dict:
-    """Model and level from the native registry or agent file, as start_quick derives them; no second table."""
+    """Resolve the actual non-Neon boom model; old saved plans cannot restore a Neon fallback."""
+    from background_seat_policy import check_launch
+    try:
+        check_launch(agent=agent, launcher="oc_view.research")
+    except ValueError as error:
+        raise ResearchError(str(error)) from None
     native = oc_backend.native_quick_worker(agent)
     model = f"{native['backend']}/{native['model']}" if native else seat.agent_model(agent)
     variant = native["effort"] if native else seat.agent_variant(agent)
@@ -1451,7 +1470,12 @@ async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=
 
 def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom",
                attachment=None, target=None, socket_result=True):
-    """One boom start with a structured allocation callback, pinned agent and optional inline material."""
+    """One non-Neon boom start; saved launch dictionaries cannot bypass the shared role policy."""
+    from background_seat_policy import check_launch
+    try:
+        check_launch(agent=launch["agent"], model=launch.get("model"), launcher=launcher, row=default_row)
+    except ValueError as error:
+        raise ResearchError(str(error)) from None
     extra = {key: value for key, value in (("attachment", attachment), ("target", target)) if value is not None}
     if not socket_result:
         extra["socket_result"] = False
