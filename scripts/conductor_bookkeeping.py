@@ -17,11 +17,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
+import tarfile
 import tempfile
 import uuid
 from collections import defaultdict
-from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, asynccontextmanager, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -3975,6 +3977,274 @@ class OperationJournal:
                                  if k not in ("output", "compiled", "evidence")}
                            for key, receipt in self.data.get("starts", {}).items()}
         return value
+
+
+@contextmanager
+def _retention_lock(path, *, wait=True, create=True):
+    """Use the existing flock files; previews never create a lock file."""
+    path = Path(path)
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stream = path.open("a+b" if create else "rb")
+    except FileNotFoundError:
+        if not create:
+            yield True
+            return
+        raise
+    try:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    finally:
+        stream.close()
+
+
+def _pack_clock(value):
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, timezone.utc)
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _pack_stamp(value):
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _pack_seals(settings):
+    """Probe readability with the ledger's validator; its read() owns membership."""
+    import oc_seal_ledger
+    try:
+        with Path(settings.mark_path("seals")).open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip() and not oc_seal_ledger._entry(json.loads(line)):
+                    raise ValueError("The seal ledger contains an unreadable record.")
+        return oc_seal_ledger.read(), None
+    except (OSError, ValueError, UnicodeError) as error:
+        return None, str(error)
+
+
+def _pack_digest(stream):
+    digest = sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _pack_signature(member, digest=None):
+    return (member.name, member.type, member.size, member.linkname, digest)
+
+
+def _verify_pack(path, expected):
+    """Read every member, including prior monthly originals, before source removal."""
+    actual = []
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive:
+            if member.isfile():
+                with archive.extractfile(member) as stream:
+                    digest = _pack_digest(stream)
+            else:
+                digest = None
+            actual.append(_pack_signature(member, digest))
+    _require(actual == expected, f"The Library pack readback differs: {path}.",
+             code="pack_readback", step="pack", outcome="unknown")
+
+
+def _publish_pack(path, sources):
+    """Extend the one monthly Library file atomically, retaining every old member."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    expected, known = [], set()
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp",
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+        with tarfile.open(temporary, "w:gz") as target:
+            if path.exists():
+                with tarfile.open(path, "r:gz") as previous:
+                    for member in previous:
+                        if member.isfile():
+                            with previous.extractfile(member) as source:
+                                digest = _pack_digest(source)
+                                source.seek(0)
+                                target.addfile(member, source)
+                        else:
+                            digest = None
+                            target.addfile(member)
+                        signature = _pack_signature(member, digest)
+                        expected.append(signature)
+                        known.add(signature)
+            for name, source_path in sorted(sources.items()):
+                member = target.gettarinfo(str(source_path), arcname=name)
+                if member.isfile():
+                    with source_path.open("rb") as source:
+                        digest = _pack_digest(source)
+                        signature = _pack_signature(member, digest)
+                        if signature in known:
+                            continue  # A prior verified publication may have preceded a crash.
+                        source.seek(0)
+                        target.addfile(member, source)
+                else:
+                    signature = _pack_signature(member)
+                    if signature in known:
+                        continue
+                    target.addfile(member)
+                expected.append(signature)
+                known.add(signature)
+        _verify_pack(temporary, expected)
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        _verify_pack(path, expected)
+        with path.open("rb") as stream:
+            digest = _pack_digest(stream)
+        return {"path": str(path), "sha256": digest, "bytes": path.stat().st_size}
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+# @beacon[
+#   id=conductor-bookkeeping@pack_finished,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=The daily S8 pass cuts finished inputs and abandons sealed unfinished operations, then packs folders after fourteen days or History's completed program trim into one verified Library file per program and month. Serialize on pack.lock and skip held execution locks; keep unsealed resume inputs and whole return projections until the sealed program's last trim pack. Publish the daily census record atomically.,
+# ]
+def pack_finished(*, program=None, trimmed=False, directory=None, library_directory=None,
+                  now=None, dry_run=False):
+    """Judge every stored operation; the first daily run is the activation pass."""
+    import oc_history_settings
+    settings = oc_history_settings.load()
+    base = Path(directory) if directory is not None else Path.home() / ".local/state/opencode-companion/conductor-bookkeeping"
+    library = Path(library_directory if library_directory is not None else settings.library_dir) / "conductor-bookkeeping"
+    now = _pack_clock(now) if now is not None else datetime.now(timezone.utc)
+    result = {"kind": "pack", "dry_run": dry_run, "at": _pack_stamp(now), "ok": True,
+              "cut": 0, "packed": 0, "abandoned": 0, "held_unreadable_seal": 0,
+              "skipped_locked": 0, "error": None, "archives": []}
+    errors = []
+    seals, seal_error = _pack_seals(settings)
+    match = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", program) if program else None
+    selected = match[1].upper() if match else program
+    try:
+        programs = [base / selected] if selected else sorted(p for p in base.iterdir() if p.is_dir()) if base.exists() else []
+        for folder in programs:
+            if not folder.is_dir():
+                continue
+            try:
+                with _retention_lock(folder / "pack.lock", create=not dry_run):
+                    with ExitStack() as locks:
+                        groups = defaultdict(list)
+                        operations = sorted({p.parent for pattern in ("*/input.json", "*/journal.json")
+                                             for p in folder.glob(pattern)})
+                        for operation in operations:
+                            operation_locks = ExitStack()
+                            try:
+                                if not operation_locks.enter_context(_retention_lock(
+                                        operation / "execution.lock", wait=False, create=not dry_run)):
+                                    result["skipped_locked"] += 1
+                                    continue
+                                journal = operation / "journal.json"
+                                data = json.loads(journal.read_text(encoding="utf-8"))
+                                changed = False
+                                if _operation_finished(data):
+                                    if data.get("finished_at"):
+                                        closed_at = _pack_clock(data["finished_at"])
+                                    else:
+                                        # Old journals have no finish clock. Their final
+                                        # persisted modification predates this pass.
+                                        closed_at = _pack_clock(journal.stat().st_mtime)
+                                        data["finished_at"] = _pack_stamp(closed_at)
+                                        changed = True
+                                elif data.get("outcome") == "abandoned":
+                                    closed_at = _pack_clock(data["abandoned_at"])
+                                else:
+                                    if seals is None:
+                                        result["held_unreadable_seal"] += 1
+                                        continue
+                                    seal = seals.get(folder.name)
+                                    if not seal:
+                                        continue  # An unsealed operation's full input is resume state.
+                                    closed_at = _pack_clock(seal["sealed_at"] / 1000)
+                                    data.update(outcome="abandoned", abandoned_at=_pack_stamp(closed_at),
+                                                next="The program was sealed; this operation was abandoned.")
+                                    result["abandoned"] += 1
+                                    changed = True
+                                if changed and not dry_run:
+                                    _atomic_json(journal, data)
+                                input_path = operation / "input.json"
+                                if dry_run:
+                                    saved = json.loads(input_path.read_text(encoding="utf-8"))
+                                    result["cut"] += int("tree" in saved["plan"]["context"])
+                                else:
+                                    result["cut"] += int(_cut_input(input_path))
+                                if trimmed or (now - closed_at).total_seconds() >= 14 * 86400:
+                                    groups[closed_at.strftime("%Y-%m")].append(operation)
+                                    locks.enter_context(operation_locks.pop_all())
+                            except Exception as error:
+                                errors.append(f"{operation}: {error}")
+                            finally:
+                                operation_locks.close()
+                        projection = folder / "returns.jsonl"
+                        if trimmed and seals is not None and folder.name in seals and not operations and projection.exists():
+                            groups[now.strftime("%Y-%m")] = []
+                        preview_removed = set()
+                        for month, members in sorted(groups.items()):
+                            try:
+                                sources = {}
+                                for operation in members:
+                                    for path in operation.rglob("*"):
+                                        sources[str(path.relative_to(folder))] = path
+                                remaining = {p.parent for pattern in ("*/input.json", "*/journal.json")
+                                             for p in folder.glob(pattern)} - preview_removed
+                                last_pack = trimmed and seals is not None and folder.name in seals and remaining <= set(members)
+                                with _retention_lock(projection.with_suffix(".lock"),
+                                                     create=not dry_run) if last_pack and projection.exists() else ExitStack():
+                                    include_projection = last_pack and projection.exists()
+                                    if include_projection:
+                                        sources["returns.jsonl"] = projection
+                                    path = library / folder.name / (month + ".tar.gz")
+                                    if dry_run:
+                                        result["archives"].append({"path": str(path), "operations": len(members),
+                                                                   "returns": include_projection})
+                                        result["packed"] += len(members)
+                                        preview_removed.update(members)
+                                        continue
+                                    receipt = _publish_pack(path, sources)
+                                    result["archives"].append({**receipt, "operations": len(members),
+                                                               "returns": include_projection})
+                                    for operation in members:
+                                        shutil.rmtree(operation)
+                                        result["packed"] += 1
+                                    if include_projection:
+                                        projection.unlink()
+                            except Exception as error:
+                                errors.append(f"{folder.name} {month}: {error}")
+            except Exception as error:
+                errors.append(f"{folder}: {error}")
+    except Exception as error:
+        errors.append(str(error))
+    if result["held_unreadable_seal"]:
+        errors.append(f"The seal state is unreadable: {seal_error}.")
+    result["ok"], result["error"] = not errors, "; ".join(errors) or None
+    if program is None and not dry_run:
+        # A filtered History call must not make a stopped daily pass look fresh.
+        fields = ("at", "ok", "cut", "packed", "abandoned", "held_unreadable_seal", "skipped_locked", "error")
+        _atomic_json(base / "pack-status.json", {key: result[key] for key in fields})
+    return result
 
 
 def _reply(value):

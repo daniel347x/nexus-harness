@@ -4156,11 +4156,11 @@ def _moved_since_verified(con, sources, rows, removed):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions: serialize maintenance, not captures. Lock each planned removal closure before fresh R3/R4/R7 through originals/deletion/stamping, reusing the one verification gate again after original creation, then rereading each OpenCode session's time.updated just before its native DELETE (a session that moved is kept; this narrows, never closes, the window: OpenCode deletes unconditionally); changed sources or enlarged closures stay live. Capture defers only locked keys. Reuse relay extraction only for freshly read identical bytes, never verification. Carry automatic hand-restore protection, children-first actions, observed completion and snapshot exports; explicit forget waits, tombstone observations stay fast.,
+#   comment=The ONE trim executor for prune/sweep/sessions: serialize maintenance, not captures. Lock each removal closure through fresh verification originals deletion and stamping; reread OpenCode time.updated just before its unconditional DELETE, keeping changed sources and enlarged closures. Pack a program's bookkeeping after all its conversations are observed trimmed. Preserve hand-restore protection children-first actions observed completion and snapshot exports; explicit forget waits and tombstone observations stay fast.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
-    """Execute the one plan, or write only its dry run. No confirmation or cap.
+    """Execute the one plan and pack fully trimmed programs, or write only its dry run. No confirmation or cap.
 
     Claude completion is observed once through state after forget; an unfinished
     background job stays pending and the next run observes its tombstone again.
@@ -4341,6 +4341,19 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
         if con is not None:
             result['exports'] = export_archive(con, settings)
             result['failures'].extend({'source': 'export', **failure} for failure in result['exports']['failures'])
+            from conductor_bookkeeping import pack_finished
+            deleted = set(result['deleted'])
+            for group in plan['programs']:
+                core, members = group['core'], group['sessions']
+                if members and all(row['key'] in deleted or row.get('pruned_at') is not None for row in members) and not con.execute(
+                        'SELECT 1 FROM sessions WHERE program_core=? AND pruned_at IS NULL LIMIT 1', (core,)).fetchone():
+                    try:
+                        packed = pack_finished(program=f'[ap:{core}]', trimmed=True, library_directory=settings.library_dir)
+                        result.setdefault('bookkeeping', {})[core] = packed
+                        if not packed['ok']:
+                            result['failures'].append({'source': 'bookkeeping', 'core': core, 'reason': packed['error']})
+                    except Exception as error:
+                        result['failures'].append({'source': 'bookkeeping', 'core': core, 'reason': str(error)})
         history_log('prune ' + compact({k: v for k, v in result.items() if k != 'plan'}), settings)
         if print_report:
             print(f"Trim result: {len(result['deleted'])} conversations deleted; {len(result['skipped'])} skipped; {len(result['pending'])} forgotten on the host, recorded on the next run; {len(result['waiting'])} waiting for forget; {len(result['failures'])} failures.")
