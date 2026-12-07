@@ -170,8 +170,9 @@ def _steer_receipt(result, record) -> dict:
         errors.append("the printed target or message id could not be parsed; do not resend")
     if record_state == "recorded" and not recorded:
         errors.append("the tool reported a record but printed no parseable record handle")
-    return {"target": sid, "backend": "claude" if (sid or "").startswith("cc-") else
-            "opencode" if (sid or "").startswith("ses_") else None,
+    from engine.meta.rules import backend_of
+    backend = backend_of(sid) if sid and str(sid).startswith(("cc-", "agy-", "ses_")) else None
+    return {"target": sid, "backend": backend,
             "gate": gate, "delivery_state": state, "message_id": mid, "receipt_lines": evidence,
             "record_state": record_state, "record_handle": recorded,
             "labelled_message": "\n".join(lines[separators[0] + 1:separators[1]]) if len(separators) >= 2 else None,
@@ -182,7 +183,7 @@ def _steer_receipt(result, record) -> dict:
 #   id=allocator-actuation@send_steer,
 #   slice_labels=opc-allocator,opc-addressing,
 #   kind=ast,
-#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends. Note: _steer_receipt currently classifies backend only for cc- and ses_, returning None for agy-.,
+#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends, classifying backend across Claude (cc-), Antigravity/Neon (agy-), and OpenCode (ses_) via rules.backend_of.,
 # ]
 def send_steer(program, decision, *, test=False, record=True) -> dict:
     """Send once as Seat allocator with --allocator, never with a borrowed session identity.

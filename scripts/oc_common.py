@@ -382,43 +382,11 @@ from engine.meta.rules import current_conductor as _meta_current_conductor  # no
 #   id=oc-common@current_conductor,
 #   slice_labels=opc-basic,opc-claude-seats,opc-addressing,
 #   kind=ast,
-#   comment=Resolve a program's current Conductor across OpenCode, Claude and Antigravity rows (R9): handles an agy- newest bound row read-only via oc_agy.state until engine.meta.rules.current_conductor learns Antigravity liveness, and delegates every other row to engine.meta.rules.current_conductor without reading Workflowy twice.,
+#   comment=Resolve a program's current Conductor across OpenCode, Claude, and Antigravity (R9) by delegating directly to engine.meta.rules.current_conductor (Meta acting_conductor); inline agy- shim deleted.,
 # ]
-async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
-    """Resolve the program's current Conductor across OpenCode, Claude and Antigravity (R9)."""
-    from engine.meta.rules import ConductorUnknown, lifecycle, program_handle, seal_pointer, tenures
-    import oc_backend
-    import oc_seal_ledger
-    async with (workflowy or Workflowy)() as wf:
-        name, note = await wf.read_note(program)
-    rows = tenures(registry_rows(note))
-    bound = sorted((t for t in rows if t.get("session")), key=lambda t: int(t.get("number") or 0), reverse=True)
-    if bound and oc_backend.is_agy_handle(bound[0]["session"]):
-        sealed = lifecycle(oc_seal_ledger.latest().get((program_handle(program) or "")[4:-1]),
-                           seal_pointer(note))["sealed"]
-        if sealed:
-            return None
-        sid, number = str(bound[0]["session"]), int(bound[0].get("number") or 0)
-        import oc_agy
-        try:
-            host = oc_agy.connect(wait=False)
-            live = oc_agy.state(host, sid) is not None
-        except oc_backend.SeatError:
-            raise ConductorUnknown(f"{program}: UNKNOWN: row -{number:03d} ({sid}), the newest bound, is on the "
-                                   "antigravity backend, which cannot be read now") from None
-        return (sid, number) if live else None
-
-    class _CachedWF:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def read_note(self, _handle):
-            return name, note
-
-    return await _meta_current_conductor(program, workflowy=_CachedWF)
+async def current_conductor(program: str, *, workflowy=None, meta=None) -> tuple[str, int] | None:
+    """Resolve the program's current Conductor across OpenCode, Claude, and Antigravity (R9) via Meta."""
+    return await _meta_current_conductor(program, workflowy=workflowy, meta=meta)
 
 
 def pick_workers(parent_sid: str, sessions: list[dict], which: str, status: dict[str, str]) -> list[dict]:

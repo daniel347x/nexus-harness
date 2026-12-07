@@ -146,11 +146,12 @@ def proxy_states():
 
 
 def short_ids(sids):
+    from engine.meta.rules import backend_of
     sids = sorted(sids)
     result = {}
     for i, sid in enumerate(sids):
         # cc-<uuid>: the cc- and the uuid's first 8-hex segment, without its trailing dash.
-        width = min(11 if sid.startswith("cc-") else 12, len(sid))
+        width = min(11 if backend_of(sid) == "claude" else 12, len(sid))
         neighbors = sids[max(0, i - 1):i] + sids[i + 1:i + 2]
         while width < len(sid) and any(other.startswith(sid[:width]) for other in neighbors):
             width += 1
@@ -212,7 +213,8 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
         parts.append("socket " + brief(md["socket"], 48))
     if children.get(sid):
         parts.append(f"+{len(children[sid])} active child/helper")
-    if not sid.startswith("cc-") and proxy is not None:
+    from engine.meta.rules import backend_of
+    if backend_of(sid) == "opencode" and proxy is not None:
         from oc_relay_marker import backoff_note, relay_marker
         note = backoff_note(proxy, sid)
         marker = relay_marker(proxy, sid) if st not in ("idle", "idle?") else None
@@ -250,7 +252,9 @@ def render_lean_entry(inventory, entry, status_ok, status, proxy=None, active_on
         chosen = sorted((s for sid, s in inventory.by_id.items()
                          if sid in status and inventory.keys.get(sid) == entry.key), key=lambda s: s["id"])
     else:
-        active_ids = ({sid for sid, st in status.items() if st not in ("idle", "idle?", None)} if status_ok else set())
+        active_ids = ({sid for sid, st in status.items()
+                       if st not in ("idle", "idle?", "attention", "failed", "unknown", "UNKNOWN", None)}
+                      if status_ok else set())
         chosen = [s for s in entry.members if s["id"] in active_ids]
         if not chosen:
             head = entry.conductors[-1] if entry.conductors else (entry.leads[0] if entry.leads else (entry.members[0] if entry.members else None))
@@ -310,49 +314,76 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 #   id=oc-running@collect_running,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=One server-wide running observation shared by oc.sh view --running text, JSON, and --records (oc_view.py:1494-1501): calls OpenCode /api/session/active first and returns early on failure, joins Claude live states only, and never reads Antigravity/Neon (agy-) sessions (Case 4 --running route gap beside oc_view_now).,
+#   comment=One 3-backend running observation shared by oc.sh view --running text, JSON, and --records (oc_view.py:1494-1501): reads OpenCode, Claude, and Antigravity/Neon (via agy_inventory(live_only=True)) independently so live Claude/Neon sessions survive an OpenCode outage (exit 2, partial JSON, explicit note), while OpenCode down with zero active Claude/Neon or all backends down returns an explicit UNKNOWN error.,
 # ]
 async def collect_running(no_workflowy=False, verify_programs=False):
-    """The running observation both projections share; nothing prints here.
+    """The 3-backend running observation both projections share; nothing prints here.
 
-    Returns {'active', 'sessions', 'inventory', 'roots', 'proxy', 'notes', 'empty', 'exit'}, or
-    {'error': …} when the active list is unreadable (the caller reports UNKNOWN, not empty). `empty`
-    short-circuits the session inventory and proxy batch only after checking both backends' background work."""
-    try:
-        active = oc_get("/api/session/active", timeout=ACTIVE_SECONDS)
-        if not isinstance(active, dict):
-            raise ValueError("invalid active-session response")
-    except Exception as error:
-        return {"error": f"status UNKNOWN at {OPENCODE_BASE}: {brief(error, 180)}"}
+    Reads OpenCode, Claude, and Antigravity/Neon independently. Returns
+    {'active', 'sessions', 'inventory', 'roots', 'proxy', 'notes', 'empty', 'exit'}, or
+    {'error': …} when OpenCode failed with zero observed live Claude/Neon sessions or all backends failed."""
     from engine.meta.rules import ViewEntries  # Meta's grouping (spec VXED27 §5 M1)
-    # The Claude host's live sessions join OpenCode's active ones, with the host's own status (busy · bg-wait · …).
-    # Bare on purpose (every session, any age): ownership walks parent and conductor links of any age, a program's
-    # name is its first Conductor-titled session in this order, --verify-programs scans every session's conductor
-    # links (no host index holds them) and short ids stay unique among every known id.
     from oc_claude_view import inventory as claude_inventory
-    claude = claude_inventory()
-    notes = [claude["note"]] if claude["note"] else []
     from oc_client import oc_running_shells
+    from oc_view_now import BUSY_STATES, agy_inventory, db_sessions
+
+    notes: list[str] = []
     result = 0
+    active: dict = {}
+    opencode_ok = True
+    opencode_error = None
     try:
-        active = {**{sid: {"type": "bg-wait"} for sid in oc_running_shells()}, **active}
-    except Exception as error:  # noqa: BLE001 — keep observed turns, without claiming full shell coverage
-        notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
+        oc_active = oc_get("/api/session/active", timeout=ACTIVE_SECONDS)
+        if not isinstance(oc_active, dict):
+            raise ValueError("invalid active-session response")
+        active.update(oc_active)
+    except Exception as error:  # noqa: BLE001 — keep reading Claude and Antigravity independently
+        opencode_ok = False
+        opencode_error = f"status UNKNOWN at {OPENCODE_BASE}: {brief(error, 180)}"
+        notes.append(f"{opencode_error}; OpenCode running sessions UNKNOWN")
+        result = 2
+
+    if opencode_ok:
+        try:
+            active = {**{sid: {"type": "bg-wait"} for sid in oc_running_shells()}, **active}
+        except Exception as error:  # noqa: BLE001 — keep observed turns, without claiming full shell coverage
+            notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
+            result = 2
+
+    claude = claude_inventory()
+    if not claude["ok"]:
+        if claude["note"]:
+            notes.append(claude["note"])
         result = 2
     active = {**active, **{sid: {"type": token} for sid, token in claude["status"].items()}}
+
+    agy = agy_inventory(live_only=True)
+    if agy["status"] == "unavailable":
+        if agy["note"]:
+            notes.append(agy["note"])
+        result = 2
+    agy_live = {sid: {"type": token} for sid, token in agy["status_map"].items() if token in BUSY_STATES}
+    active = {**active, **agy_live}
+
+    all_failed = (not opencode_ok) and (not claude["ok"]) and (agy["status"] == "unavailable")
+    if (not opencode_ok and not active) or all_failed:
+        return {"error": opencode_error or "; ".join(notes) or f"status UNKNOWN at {OPENCODE_BASE}"}
     if not active:
         return {"active": {}, "sessions": [], "inventory": ViewEntries([], {}), "roots": {},
                 "proxy": None, "notes": notes, "empty": True, "exit": result}
-    from oc_view_now import db_sessions
-    sessions = db_sessions("1 = 1", ())  # OpenCode's own database, read-only: milliseconds under any load
-    if sessions is None:
-        try:
-            sessions = oc_list("/api/session", timeout=INVENTORY_SECONDS, deadline=time.monotonic() + INVENTORY_SECONDS)
-        except Exception as error:
-            sessions = []
-            notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
-            result = 2
-    sessions = sessions + claude["sessions"]
+
+    oc_sessions_list: list = []
+    if opencode_ok:
+        oc_sessions_list = db_sessions("1 = 1", ())  # OpenCode's own database, read-only: milliseconds under any load
+        if oc_sessions_list is None:
+            try:
+                oc_sessions_list = oc_list("/api/session", timeout=INVENTORY_SECONDS,
+                                           deadline=time.monotonic() + INVENTORY_SECONDS)
+            except Exception as error:
+                oc_sessions_list = []
+                notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
+                result = 2
+    sessions = oc_sessions_list + claude["sessions"] + agy["sessions"]
     roots = {}
     if verify_programs and not no_workflowy and sessions:
         from engine.meta.rules import RunningOwners  # Meta's ownership ladder (spec VXED27 §5 M1)

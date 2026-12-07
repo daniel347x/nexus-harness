@@ -126,7 +126,7 @@ def compose(record, program, recipient):
 #   id=opc@ConductorNotices,
 #   slice_labels=opc-claude-restart,opc-addressing,
 #   kind=ast,
-#   comment=After a verified account switch, delivers each staged program's notice once to its CURRENT Conductor on either backend: recipient/id/text recorded before any send, exact Claude receipt or OpenCode prompt evidence reconciled first, ended Claude Conductors resumed through resume_snapshot's single-writer guards, never a Manager and never a generation still on the old login.,
+#   comment=After a verified Claude account switch, delivers each staged program's notice once to its CURRENT Claude or OpenCode Conductor (and marks Antigravity/Neon agy- Conductors inapplicable cleanly instead of crashing recovery): recipient/id/text recorded before any send, exact Claude receipt or OpenCode prompt evidence reconciled first, ended Claude Conductors resumed through resume_snapshot's single-writer guards, never a Manager and never a generation still on the old login.,
 # ]
 class ConductorNotices:
     def __init__(self, host, clock=time.time, *, resolve=None, opencode=None):
@@ -189,8 +189,12 @@ class ConductorNotices:
                 entry = await self.prepare(record, program, entry)
                 if entry.get('status') not in OPEN:
                     return
-            if entry['recipient']['backend'] == 'claude':
+            backend = entry['recipient']['backend']
+            if backend == 'claude':
                 await self.deliver_claude(record, program, entry)
+            elif backend == 'antigravity':
+                self.save(operation_id, program, status='inapplicable',
+                          problem='Antigravity/Neon Conductors do not run on Claude logins; account-switch notice inapplicable')
             else:
                 await self.deliver_opencode(operation_id, program, entry)
         except Retry as wait:
@@ -211,6 +215,9 @@ class ConductorNotices:
         route = _route(await value if inspect.isawaitable(value) else value)
         if route['status'] != 'resolved':
             raise Retry(route.get('problem') or 'no current Conductor found')
+        if route['backend'] == 'antigravity':
+            return self.save(record['operation_id'], program, status='inapplicable', recipient=route,
+                             problem='Antigravity/Neon Conductors do not run on Claude logins; account-switch notice inapplicable')
         if route['backend'] == 'claude':
             try:
                 state = self.host.state(route['session'])
