@@ -14,6 +14,8 @@ from claude_headless.host import NativeSession
 from claude_headless.store import Store
 from test_agy_context import model_row, record_at, source_at
 
+REAL_MONOTONIC = antigravity.time.monotonic
+
 
 def mask_clock_times(record):
     """Mask only actual sampling times for independent twins; retain nullability, boot and all frontier facts."""
@@ -172,9 +174,16 @@ def test_the_stored_containers_exist_on_both_records(seat):
     assert cc.record['settled_since'] is None
 
 
-@pytest.mark.parametrize('change', ['none', 'boot', 'offset', 'hook', 'witness'])
+@pytest.mark.parametrize('change', ['none', 'boot', 'offset', 'committed byte', 'hook', 'witness'])
 def test_reconstruct_preserves_only_an_unchanged_same_boot_span(seat, monkeypatch, change):
     runtime, session, now, _reference = seat
+    if change == 'committed byte':
+        session.native_boundary(output_bytes=True)
+        session.save()
+        now[0] = 101
+        assert not session.native_boundary(output_bytes=True)  # Coalesced bytes still change the restore proof.
+        session.record['acp_offsets']['stdout'] = 1
+        session.save()
     record = copy.deepcopy(session.record)
     record['channels'] = 1
     run = Path(record['run_dir'])
@@ -184,6 +193,8 @@ def test_reconstruct_preserves_only_an_unchanged_same_boot_span(seat, monkeypatc
         record['settled_since']['boot_id'] = 'another boot'
     elif change == 'offset':
         (run / 'stdout.bin').write_bytes(b'\n')
+    elif change == 'committed byte':
+        (run / 'stdout.bin').write_bytes(b'x')
     elif change == 'hook':
         (run / 'hooks.bin').write_bytes(b'new hook\n')
     elif change == 'witness':
@@ -236,3 +247,67 @@ def test_bound_context_is_a_native_boundary_but_a_stored_read_is_not(seat):
     stored(runtime, 'state', execution_id=session.record['execution_id'])
     assert session.record['settled_since'] == before
     assert session.record['boundary_at']['mono'] == 200
+
+
+def test_the_settling_frame_records_its_final_committed_offset(seat):
+    _runtime, session, now, _reference = seat
+    now[0] = 200
+    raw = (json.dumps({'method': 'session/update', 'params': {'update': {
+        'sessionUpdate': 'usage_update', 'size': 1048576}}}) + '\n').encode()
+    path = Path(session.record['run_dir']) / 'stdout.bin'
+    path.write_bytes(raw)
+
+    class Reader:
+        def __init__(self, fd):
+            self.fd, self.path, self.offset, self.checkpoint = fd, path, 0, 0
+            self.chunks = iter([raw, b''])
+
+        async def read(self, size):
+            data = next(self.chunks)
+            self.offset += len(data)
+            return data
+
+    with path.open('rb') as source:
+        session.on_channels = True
+        session.backlog = {'stdout': 0}
+        session.process = SimpleNamespace(stdout=Reader(source.fileno()), pause=lambda: None)
+        asyncio.run(session.stdout())
+    assert session.record['settled_since']['mono'] == 200
+    assert session.record['settled_observation']['offsets']['stdout'] == len(raw)
+
+
+def test_a_coalesced_byte_ends_a_warm_restore_candidate(seat, monkeypatch):
+    runtime, session, now, _reference = seat
+    now[0] = 200
+    session.native_boundary()
+    session.save()
+    record = copy.deepcopy(session.record)
+    record['channels'] = 1
+    for name in ('stdout', 'stderr'):
+        (Path(record['run_dir']) / f'{name}.bin').write_bytes(b'')
+    monkeypatch.setattr(antigravity, 'owner_evidence', lambda _record: {
+        'observed_process': record['process_witness'], 'lock_held': True})
+    monkeypatch.setattr(antigravity.channels, 'attach', lambda *args, **kwargs: SimpleNamespace(
+        returncode=None, close_readers=lambda: None))
+    runtime.sessions.clear()
+    now[0] = 210
+    runtime.reconstruct(record)
+    adopted = runtime.sessions[session.sid]
+    assert adopted.record.get('settled_restore')
+    assert adopted.native_boundary(output_bytes=True)  # Save the lost proof, without a second minute stamp.
+    assert adopted.record['boundary_at']['mono'] == 200
+    adopted.save()
+    source = adopted.transcript.source()
+    adopted.store.agy_put('source', adopted.sid, {**source, 'reconciled': True}, 1)
+    adopted.save()
+    assert adopted.record['settled_since']['mono'] == 210
+
+
+def test_the_live_view_uses_its_hosts_monotonic_clock(seat, monkeypatch):
+    runtime, session, now, reference = seat
+    monkeypatch.setattr(antigravity.time, 'monotonic', REAL_MONOTONIC)
+    now[0] = 200
+    source = session.transcript.source()
+    session.store.agy_put('source', session.sid, {**source, 'reconciled': False}, 1)
+    runtime.reconcile_owned(session.view(reference))
+    assert session.record['settled_since']['mono'] == 200
