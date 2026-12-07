@@ -147,8 +147,8 @@ def _facts(store, sid, generation):
 def _sequence_owner(store):
     """``Runtime.reconcile_owned``'s owner in this process: the one sequence, no host and no live session."""
     from .antigravity import Runtime
-    owner = Runtime.__new__(Runtime)
-    owner.host, owner.store, owner.builder, owner.sessions = None, store, None, {}
+    owner = Runtime.__new__(Runtime)  # no host, no live session: every effect goes through the view's store
+    owner.host, owner.store, owner.builder, owner.sessions = None, None, None, {}
     return owner
 
 

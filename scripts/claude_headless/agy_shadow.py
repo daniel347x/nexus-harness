@@ -157,28 +157,20 @@ class ObservedTranscript(LifecycleTranscript):
             store.phase = 'effects'
 
 
-class ShadowView:
-    """``Runtime.reconcile_owned``'s view, for the observer: ``{sid, record, store, transcript, delivery,
-    hook_reference, save}`` over a :class:`ShadowStore` ([ap:NQ6Z23] §5.6)."""
-
-    def __init__(self, store, record, hook_reference):
-        self.store, self.record = store, record
-        self.sid = record['host_uuid']
-        self.transcript = ObservedTranscript(store, record)
-        self.delivery = Delivery(store, record, create=False)  # creates no folder
-        self.hook_reference = self.last_hook_reference = hook_reference
-
-    def save(self):
-        """``Native.save``'s write, into the buffer."""
-        from .antigravity import terminal_error
-        if self.record.get('terminal_error'):
-            self.record['terminal_error'] = terminal_error(self.record['terminal_error'])
-        self.store.agy_put('execution', self.sid, self.record)
-
-
 def shadow_view(store, record, hook_reference):
-    """The shadow view of one execution's current generation, as stored in the job's snapshot."""
-    return ShadowView(store, record, hook_reference)
+    """``Runtime.reconcile_owned``'s view for the observer ([ap:NQ6Z23] §5.6): the execution's current generation as
+    stored in the job's snapshot, over a :class:`ShadowStore`. Its transcript observes one page and notes the record
+    keys that step changed; its ``Delivery`` creates no folder; its ``save`` is ``Native.save``'s write, buffered."""
+    from .antigravity import ReconcileView, terminal_error
+
+    def save():
+        if record.get('terminal_error'):
+            record['terminal_error'] = terminal_error(record['terminal_error'])
+        store.agy_put('execution', record['host_uuid'], record)
+
+    return ReconcileView(sid=record['host_uuid'], record=record, store=store,
+                         transcript=ObservedTranscript(store, record), delivery=Delivery(store, record, create=False),
+                         hook_reference=hook_reference, save=save)
 
 
 def _record_keys(before, after):

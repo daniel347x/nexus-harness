@@ -677,6 +677,7 @@ def test_existing_host_and_backend_isolation(tmp_path):
             _, session = await rig.launch()
             health = await rig.client.acall('health')
             assert health['antigravity']['backfill']['failures'] == 0 and health['seat_interface'] == 1
+            assert health['antigravity']['observer']['worker'] in ('running', 'starting')
             assert health['antigravity_interface'] == 1 and 'antigravity' in health['implemented']
             assert rig.host.store.sessions() == [] and rig.host.store.cached_sessions() == []
             assert list(rig.host.store.records_by_key()) == []

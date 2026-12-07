@@ -1297,18 +1297,23 @@ class Store:
         if self.agy_card_hook is not None:
             self.agy_card_hook(host_uuid)  # wake the publisher; it reads the committed mark
 
-    def agy_file_put(self, path, data, *, exclusive=False):
+    def agy_file_put(self, path, data, *, exclusive=False, deferred=None):
         """The one seam for the files Delivery retains (its originals and manifests, [ap:NQ6Z23] §5.6). The file is
         immutable: an existing one must hold exactly these bytes (else ``ValueError``) and is left alone. With
         ``exclusive`` (the observer's apply, which reads no file) an existing file fails the create
-        (``FileExistsError``), and the job is void. Answers True when it created the file."""
+        (``FileExistsError``), and the job is void. ``deferred`` (the host's Syncer) defers the sync: under group sync
+        its ``private_dir`` and ``private_file`` hand the folder and the file to the next log round, which syncs them
+        before the log sync that covers the frame's commit; outside a run they sync at once, as today. Answers True
+        when it created the file."""
         path = Path(path)
-        private_dir(path.parent)
+        make_dir, make_file = ((deferred.private_dir, deferred.private_file) if deferred is not None
+                               else (private_dir, private_file))
+        make_dir(path.parent)
         if not exclusive and path.exists():
             if path.read_bytes() != data:
                 raise ValueError('immutable result artifact differs from its committed bytes')
             return False
-        private_file(path, data)
+        make_file(path, data)
         return True
 
     def agy_raw_append(self, path, offset, data):

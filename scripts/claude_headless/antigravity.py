@@ -1661,6 +1661,8 @@ class _Observer:
         self.steps = deque()        # (monotonic, ms) of each observer loop step in the last hour
         self.oversize = deque(maxlen=20)
         self.tick_error = None      # the last exception Host.lifecycle_tick caught from observer_tick
+        self.outcomes = {}          # how each job ended: idle, nothing, applied, void, error, retired
+        self.last_error = None      # the last job error the worker answered
         self.counts = {'applied': 0, 'void': 0, 'retired': 0, 'oversize_units': 0, 'frame_puts_max': 0,
                        'frame_bytes_max': 0, 'record_keys_bytes_max': 0}
 
@@ -1929,6 +1931,7 @@ class Runtime:
         together), count a failure for the session, and start a new worker."""
         observer = self.observer
         observer.counts['retired'] += 1
+        observer.outcomes['retired'] = observer.outcomes.get('retired', 0) + 1
         observer.consecutive_retired += 1
         link, observer.link = observer.link, None
         self._observer_void(job, 'retired: no frame or answer within the deadline', counted=False)
@@ -1945,6 +1948,7 @@ class Runtime:
             return
         if counted:
             observer.counts['void'] += 1
+            observer.outcomes['void'] = observer.outcomes.get('void', 0) + 1
         job.frames.clear()
         observer.job = None
         watch = self.watches.get(job.sid)
@@ -1961,6 +1965,8 @@ class Runtime:
             return  # a late answer of a void or retired job is never applied
         job.heard = time.monotonic()
         kind = header.get('type')
+        if kind != 'frame':
+            observer.outcomes[kind] = observer.outcomes.get(kind, 0) + 1
         if kind == 'frame':
             job.frames.append((header, payload))
             self._observer_schedule()
@@ -1970,6 +1976,7 @@ class Runtime:
             self._observer_finish(job, header)
         elif kind == 'error':
             observer.job = None
+            observer.last_error = header.get('reason')
             self._observer_backoff(self.watches.get(job.sid))
 
     def _observer_schedule(self):
@@ -2037,8 +2044,8 @@ class Runtime:
                 return False
             frame = decode_frame(header, payload)
             try:
-                for path, data in frame['files']:
-                    self.store.agy_file_put(path, data, exclusive=True)
+                for path, data in frame['files']:  # created, never read: their sync is the Syncer's round
+                    self.store.agy_file_put(path, data, exclusive=True, deferred=getattr(self.host, 'syncer', None))
                 if frame['raw'] is not None:
                     self.store.agy_raw_append(*frame['raw'])
                 self.store.agy_put_encoded(frame['puts'])
@@ -2068,6 +2075,7 @@ class Runtime:
             session.changed.set()
             if header.get('last'):
                 counts['applied'] += 1
+                observer.outcomes['applied'] = observer.outcomes.get('applied', 0) + 1
                 self._observer_finish(job, header)
             return True
         finally:
@@ -2102,6 +2110,7 @@ class Runtime:
                 'running': 'agy-' + observer.job.sid if observer.job is not None else None,
                 'failing': failing, 'oldest_failing_s': round(oldest, 1) if oldest is not None else None,
                 **observer.counts, 'oversize': list(observer.oversize), 'tick_error': observer.tick_error,
+                'last_error': observer.last_error,
                 'loop_ms_max': round(max(steps), 3) if steps else 0.0}
 
     # @beacon[
@@ -2280,6 +2289,9 @@ class Runtime:
         stored = view.store.agy_get('source', view.sid, generation)
         if stored is not None and stored.get('reconciled') is not True:
             view.store.agy_put('source', view.sid, {**stored, 'reconciled': True}, generation)
+        session = self.sessions.get(view.sid)
+        if session is not None and session.record is view.record:
+            self.observer_note(session, source)  # a boundary's run: the observer's baseline or its backoff
         return source
 
     # @beacon[
