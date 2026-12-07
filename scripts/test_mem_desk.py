@@ -1473,3 +1473,47 @@ def test_read_rulings_cache_warm_read_snapshot_and_error_generation_isolation(tm
     assert [e["path"] for e in errs_reconcile] == [p2]
     meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
     assert "tree" not in meta and list(cached) == [p1]
+
+
+# ------------------------------------------------------------------ U06-L2 · canonical addresses & allocator offer
+
+def test_u06_target_of_precedence_and_steer_argv_socket_and_allocator_offer(tmp_path, cfg, capsys):
+    # Precedence: role: > socket:[ap:S] > session:<sid> > program:[ap:P], keeping fallback_program.
+    sock_item = {
+        "ref": "B0300.1", "text": "Worker asks.", "program": "[ap:31RYU5]",
+        "reply": "socket:[ap:SOCK01]", "sid": "cc-stale-worker",
+    }
+    addr = oc_desk.target_of(sock_item)
+    assert addr == {"target": "socket:[ap:SOCK01]", "sid": None, "socket": "[ap:SOCK01]",
+                    "fallback_program": "[ap:31RYU5]"}
+    argv = oc_desk.steer_argv(sock_item, "Desk-014", "returned", tmp_path / "message.txt")
+    assert argv[0] == "socket:[ap:SOCK01]"
+    assert "--fallback-program" in argv and argv[argv.index("--fallback-program") + 1] == "[ap:31RYU5]"
+    assert "--sid" not in argv and "--force" not in argv
+
+    # Offered allocator's own notice (sender_kind == "allocator", reply == "role:allocator") IS accepted by cmd_run
+    # and steer_argv emits ["role:allocator", ...] with zero --sid/--force; non-allocator messages to role:allocator
+    # stay unaccepted!
+    alloc_own = {
+        "ref": "B0300.2", "text": "Pool quota notice.", "sender_kind": "allocator", "reply": "role:allocator",
+    }
+    alloc_other = {
+        "ref": "B0300.3", "text": "Someone else asks allocator.", "reply": "role:allocator",
+    }
+    alloc_argv = oc_desk.steer_argv(alloc_own, "Desk-014", "returned", tmp_path / "message.txt")
+    assert alloc_argv[0] == "role:allocator"
+    assert "--sid" not in alloc_argv and "--force" not in alloc_argv
+    with pytest.raises(ValueError, match="role target"):
+        oc_desk.steer_argv(alloc_other, "Desk-014", "returned", tmp_path / "message.txt")
+
+    batch_path = tmp_path / "batch_u06.json"
+    batch_path.write_text(json.dumps({
+        "format": "desk-batch/1", "batch": "B0300", "source": "engine",
+        "items": [alloc_own, alloc_other],
+    }))
+    rc = oc_desk.cmd_run(args("run", "--batch-file", str(batch_path), "--json"), cfg,
+                         start_seat=lambda *a, **k: {"execution_id": "cc-fake"}, caller_details=caller())
+    assert rc == 0
+    run_doc = json.loads(capsys.readouterr().out)
+    assert run_doc["items"][0]["accepted"] is True
+    assert run_doc["items"][1]["accepted"] is False

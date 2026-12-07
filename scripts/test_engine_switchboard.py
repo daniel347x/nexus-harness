@@ -12,6 +12,7 @@ import pytest
 
 from engine.door import Door, Native
 from engine.meta.views import coverage_entry
+from engine.seats import ResolveStatus, address as seats_address
 from engine.store import Store
 from engine.switchboard import Switchboard, SwitchboardError, actions, checks, commitments, digest, mirror
 from engine.switchboard import rules as R
@@ -28,22 +29,38 @@ class Meta:
     def __init__(self):
         self.conductor, self.sockets, self.sessions, self.fresh, self.silent = COND, {}, {}, 0, False
 
-    def program(self, handle, *, shape=False, fresh=False):
+    def program(self, handle, *, shape=False, fresh=False, index_only=False):
         self.fresh += 1 if fresh else 0
+        if self.conductor:
+            tenures = ({"number": 1, "session": "cc-old", "state": None, "live": False},
+                       {"number": 2, "session": self.conductor, "state": None,
+                        "live": None if self.silent else True})
+        elif self.silent:
+            tenures = ({"number": 1, "session": "cc-old", "state": None, "live": False},
+                       {"number": 2, "session": COND, "state": None, "live": None})
+        else:
+            tenures = ({"number": 1, "session": "cc-old", "state": None, "live": False},)
         return NS(handle=handle, conductor={"session": self.conductor, "number": 2} if self.conductor else None,
-                  tenures=({"number": 1, "session": "cc-old", "state": None},
-                           {"number": 2, "session": COND, "state": None}),
+                  tenures=tenures,
+                  lifecycle={"sealed": False},
                   running=(NS(socket=S, line="build", leg=1),),
                   coverage={"claude": coverage_entry("silent", why="host unreachable") if self.silent
-                            else coverage_entry("ok")},
+                            else coverage_entry("ok"),
+                            "opencode": coverage_entry("ok"),
+                            "antigravity": coverage_entry("ok"),
+                            "workflowy": coverage_entry("ok")},
                   records={"quick": None, "card": None, "why": []})
 
-    def socket(self, handle):
+    def socket(self, handle, *, fresh=False, index_only=False):
         s = self.sockets.get(handle, {})
         return NS(handle=handle, status=s.get("status", "dispatched"), heading=s.get("heading"),
-                  sessions=tuple(NS(id=i) for i in s.get("sessions", ())))
+                  program=s.get("program"), problems=(),
+                  coverage={"claude": coverage_entry("ok"), "opencode": coverage_entry("ok"),
+                            "antigravity": coverage_entry("ok")},
+                  sessions=tuple(NS(id=i, state="live", phase="running", created=100.0, facts={})
+                                 for i in s.get("sessions", ())))
 
-    def session(self, sid):
+    def session(self, sid, *, fresh=False, index_only=False):
         if sid not in self.sessions:
             raise LookupError(sid)
         return NS(**self.sessions[sid])
@@ -51,14 +68,41 @@ class Meta:
 
 class Seats:
     def __init__(self, door=None):
+        from engine.seats import roles as seat_roles
         self.delivered, self.door = [], door
+        self.store = getattr(door, "store", None)
+        self.roles = seat_roles.load()
+
+    def holder(self, role):
+        return NS(role=role, session="cc-manager", number=1, title="Manager", page=None)
 
     def deliver(self, address, text, **kw):
         self.delivered.append((address, text, kw))
         return NS(state="delivered", session="cc-manager")
 
-    def resolve(self, address):
-        return NS(holder=NS(session="cc-manager"))
+    def resolve(self, address, *, meta=None, fresh=False, index_only=False, inbox_health=None, fallback_program=None):
+        raw = str(address or "").strip()
+        if raw in ("manager", "primary", "inbox", "allocator") or raw.startswith("role:"):
+            role = raw.split(":", 1)[1] if raw.startswith("role:") else ("primary" if raw == "manager" else raw)
+            return seats_address.Resolved(
+                address=raw, kind="role", role=role, holder=self.holder(role),
+                status=ResolveStatus.LIVE, session="cc-manager", canonical=f"role:{role}",
+            )
+        if meta is not None:
+            if self.store is not None:
+                return seats_address.resolve(
+                    self, raw, meta=meta, fresh=fresh, index_only=index_only,
+                    inbox_health=inbox_health, fallback_program=fallback_program,
+                )
+            # Store-less fake Seats (e.g. unit checks without a Door): resolve program/socket/session directly.
+            return seats_address.resolve(
+                NS(roles=self.roles, store=Store.memory(), holder=self.holder), raw, meta=meta,
+                fresh=fresh, index_only=index_only, inbox_health=inbox_health, fallback_program=fallback_program,
+            )
+        return seats_address.Resolved(
+            address=raw, kind="role", role="primary", holder=self.holder("primary"),
+            status=ResolveStatus.LIVE, session="cc-manager", canonical="role:primary",
+        )
 
 
 class Adapter:
