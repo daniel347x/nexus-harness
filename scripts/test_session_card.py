@@ -391,8 +391,43 @@ def test_each_phase_rule(rule, changes, expected):
 
 
 def test_first_match_wins():
-    card = neon_card(process={'state': 'absent'}, turn={'state': 'in_progress'}, work={'recovery': True})
+    card = neon_card(turn={'state': 'in_progress'}, work={'recovery': True})
     assert sc._phase(card) == ('running', 4)  # rule 4 before 5 and 7: a running turn is read first
+
+
+@pytest.mark.parametrize('turn', ['in_progress', 'unknown'])
+def test_p2_rev24_an_absent_owner_is_attention_never_running(turn):
+    """H2.3: P2 rev 2.4 §3.3 rules 4, 6 and 7 restore the gone owner's attention reading."""
+    card = neon_card(process={'state': 'absent'}, turn={'state': turn})
+    assert sc.phase(card) == 'attention'
+    assert sc.phase_reasons(card)
+
+
+@pytest.mark.parametrize('mode', ['forced', 'final'])
+def test_p2_rev24_witnessed_nonready_and_unknown_owners_admit_the_terminal_act(mode):
+    """Admission does not signal: close_task confirms the witness at the act's instant."""
+    for state in ('starting', 'draining', 'unknown'):
+        assert sc.may_close(neon_card(process={'state': state, 'ready': False}), mode=mode)['ok']
+    assert sc.may_close(neon_card(process={'state': 'starting', 'witness': None}), mode=mode)['code'] == 'not_ready'
+    assert sc.may_close(neon_card(process={'state': 'absent'}), mode=mode)['code'] == 'gone'
+    assert sc.may_close(neon_card(process={'state': 'unknown'}), mode='operator')['code'] == 'owner_uncertain'
+
+
+def test_p2_rev24_stalled_bounds_and_unknown_class_grace():
+    assert sc.GRACE['unknown'] == 10800
+    assert sc.FINAL_S == 172800
+    assert sc.PAST_GRACE_SLACK == 300
+    for code in ('pending_input', 'not_ready', 'own_turn'):
+        assert sc.stalled_bound(neon_card(), code) == sc.QUIET
+    assert sc.stalled_bound(neon_card(turn={'state': 'in_progress'}), 'own_turn') == sc.STALL_BUSY == 10800
+    for code in ('wake_due', 'retry'):
+        assert sc.stalled_bound(neon_card(), code) == sc.STALL_BUSY
+    assert sc.stalled_bound(neon_card(), 'advisory') == sc.GRACE['job']
+    assert sc.stalled_bound(neon_card(), 'schedule') is None
+    own_item = sc.item(AGY, 1, 'self_started_turn', raised_at=1.0)
+    assert sc.stalled_bound(neon_card(items=[own_item]), 'own_turn') is None
+    unknown = neon_card(lifetime_class='unknown')
+    assert sc.may_close(unknown, mode='automatic', now_mono=10900, boot_id=BOOT)['ok']
 
 
 # --------------------------------------------------------------------------------------------- the predicates (§3.3)
@@ -444,8 +479,6 @@ CLOSE_RULES = [
     (11, {'schedule': {'calls': [{'key': 'transcript:1:0', 'generation': 1, 'source': 'transcript'}]}}, 'schedule'),
     (12, {'schedule': {'coverage': 'unknown'}}, 'schedule_unknown'),
     (14, {'work': {'advisories': ['settings_mismatch']}}, 'advisory'),
-    (15, {'lifetime_class': 'unknown'}, 'class_unknown'),
-    (15, {'episode': {'state': 'none', 'input': None, 'outcome': None}, 'lifetime_class': 'unknown'}, 'class_unknown'),
     ('15a', {'episode': {'state': 'none', 'input': None, 'outcome': None}}, 'never_started'),
     (16, {'holds': [sc.hold('stays', 'item:3', admitted_at=1.0, admitted_by=sc.decider('watch_seat', 'item:3'))]},
      'held'),
@@ -470,7 +503,7 @@ def test_may_close_by_mode():
     busy = neon_card(turn={'state': 'in_progress'}, work={'pending_inputs': 2})
     assert sc.may_close(busy, mode='forced')['ok'] is True        # rule 5: past the readiness rules only
     assert sc.may_close(busy, mode='operator')['code'] == 'own_turn'
-    assert sc.may_close(neon_card(process={'state': 'starting'}), mode='forced')['code'] == 'not_ready'
+    assert sc.may_close(neon_card(process={'state': 'starting'}), mode='forced')['ok']  # P2 rev 2.4: witnessed
     held = neon_card(holds=[sc.hold('tenure', 'role:watch', admitted_at=1.0, admitted_by=sc.decider('keeper'))])
     assert sc.may_close(held, mode='operator')['ok'] is True       # a hold binds the collector only
     with pytest.raises(ValueError):
@@ -699,7 +732,7 @@ def test_from_claude_row():
     missing = sc.from_claude_row(_claude_row(None), store_identity='t')
     assert (missing['id'], missing['class'], missing['identity']['agent']) == (CC, 'job', 'quick-opus55-xhigh')
     assert 'card1_missing' in missing['unknown'] and missing['writer']['behind'] is False
-    assert sc.phase(missing) == 'unknown' and sc.may_close(missing, mode='forced')['code'] == 'owner_uncertain'
+    assert sc.phase(missing) == 'unknown' and sc.may_close(missing, mode='forced')['ok']  # rev 2.4 rule 3
 
 
 @pytest.mark.parametrize('stale', [False, True])
