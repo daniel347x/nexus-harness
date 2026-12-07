@@ -57,15 +57,15 @@ def _code(call):
 
 
 def neon_fixture(root):
-    """One fixture store: executions on two sockets and roles (one with a 2 MB label), their cards published but one
+    """One fixture store: executions on two sockets and roles (one with a 2 MB synthetic payload), their cards published but one
     (left pending), a stored receipt and a 2 MB one. Answers the facts the tests ask about."""
     store = Store(root)
     try:
         runtime = Runtime(SimpleNamespace(store=store))
         on_socket = [_put(store, socket='[ap:SOCK]', role='worker') for _ in range(3)]
         manager = _put(store, socket='[ap:ELSE]', role='Manager', program='[ap:OTHER]')
-        large = _put(store, socket='[ap:BIG]', labels={'kind': 'seat', 'pad': 'x' * MB2})
-        publish_cards(runtime)
+        large = _put(store, socket='[ap:BIG]', labels={'kind': 'seat'}, fixture_payload='x' * MB2)
+        publish_cards(runtime, extra_fields=('fixture_payload',))
         pending = _put(store, socket='[ap:SOCK]', role='worker')  # its card not published yet
         mid, big_mid = str(uuid.uuid4()), str(uuid.uuid4())
         sid = on_socket[0]['host_uuid']
@@ -267,7 +267,13 @@ def test_the_reader_and_the_core_answer_alike_on_a_scratch_host(tmp_path):
         until(lambda: health(sock)['reader']['state'] == 'off', timeout=10)
         after = [exchange(sock, packet) for packet in packets]
         for packet, off1, with_reader, off2 in zip(packets, before, on, after):
-            assert with_reader in (off1, off2), (packet, with_reader[:300], off1[:300])
+            # H2.1-wire adds answer-time writer age only on the Reader. Old clients ignore that additive metadata.
+            def legacy(value):
+                if isinstance(value, dict):
+                    return {key: legacy(item) for key, item in value.items() if key != 'writer'}
+                return [legacy(item) for item in value] if isinstance(value, list) else value
+            assert legacy(json.loads(with_reader)) in (legacy(json.loads(off1)), legacy(json.loads(off2))), (
+                packet, with_reader[:300], off1[:300])
         receipt = json.loads(on[[p['params'].get('message_uuid') for p in packets].index(facts['big_mid'])])
         assert receipt['ok'] and len(receipt['result']['original']) == MB2  # a 2 MB receipt, whole
     finally:
@@ -405,9 +411,9 @@ def test_select_and_list_pages_continue_by_next_after(store):
 
 def test_pages_stop_before_one_mebibyte_and_one_large_record_is_whole(store):
     runtime = Runtime(SimpleNamespace(store=store))
-    heavy = [_put(store, socket='[ap:HEAVY]', role='heavy', labels={'pad': 'z' * (600 * 1024)}) for _ in range(3)]
-    huge = _put(store, socket='[ap:HEAVY]', role='heavy', labels={'pad': 'z' * MB2})
-    publish_cards(runtime)
+    heavy = [_put(store, socket='[ap:HEAVY]', role='heavy', fixture_payload='z' * (600 * 1024)) for _ in range(3)]
+    huge = _put(store, socket='[ap:HEAVY]', role='heavy', fixture_payload='z' * MB2)
+    publish_cards(runtime, extra_fields=('fixture_payload',))
     for operation, params in (('select', {'by': 'role', 'value': 'heavy'}), ('list', {'socket': '[ap:HEAVY]'}),
                               ('changes', {'since': 0})):
         pages = _walk(store, operation, **params)
@@ -417,12 +423,13 @@ def test_pages_stop_before_one_mebibyte_and_one_large_record_is_whole(store):
         rows = [row for page in pages for row in page['rows']]
         assert sorted(row['execution_id'] for row in rows) == sorted(r['execution_id'] for r in heavy + [huge])
         whole = next(row for row in rows if row['execution_id'] == huge['execution_id'])
-        assert len(whole['labels']['pad']) == MB2  # a row larger than the bound is a page by itself, whole
+        assert len(whole['fixture_payload']) == MB2  # a row larger than the bound is a page by itself, whole
         assert len(pages) == 4, operation  # 600 KiB + 600 KiB is over the bound: one heavy row a page
     state = agy_reads.answer(store.db, 'state', execution_id=huge['execution_id'])
-    assert len(state['labels']['pad']) == MB2  # a single record is never byte-capped
+    assert len(state['fixture_payload']) == MB2  # a single record is never byte-capped
     card = agy_reads.answer(store.db, 'card', execution_id=huge['execution_id'])
-    assert len(card['card']['labels']['pad']) == MB2
+    assert len(card['card']['fixture_payload']) == MB2
+    assert card['card']['card1']['labels'] == {}  # the large payload is not a launch label or a card1 field
 
 
 def test_limit_too_large(store):
@@ -605,7 +612,10 @@ def test_the_held_changes(tmp_path):
         started = time.monotonic()
         quiet = _changes(sock, since=head, hold_ms=700)
         assert 0.6 <= time.monotonic() - started < 3.0
-        assert quiet == {'store': quiet['store'], 'version': head, 'has_more': False, 'rows': []}
+        assert {key: value for key, value in quiet.items() if key != 'writer'} == {
+            'store': quiet['store'], 'version': head, 'has_more': False, 'rows': []}
+        assert set(quiet['writer']) >= {'tick_age_ms', 'stalled'}
+        assert quiet['writer']['tick_age_ms'] >= 0 and quiet['writer']['stalled'] is False
 
         # A commit between the caller's last answer and its hold: answered at once.
         moved = _bump(root, sid)
