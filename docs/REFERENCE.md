@@ -1611,7 +1611,8 @@ would look at, starting and writing nothing.
 
 **The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
 closed list of kinds (`store.EVENT_KINDS`, unit 2's spec [ap:VXED27] §7), each with one writer and one meaning.
-Program Core's observations: `seat.started`, `seat.ended` (phase done · attention · waiting · gone), `steer.arrived`
+Program Core's observations: `seat.started`, `seat.ended` (phase done · attention · failed · waiting · gone, told
+from the session's `card/1`), `steer.arrived`
 (with its cause), `leg.changed` (a landed leg's with the `episode` its landing is attributed to), `conductor.seated`,
 `conductor.gone`, and the coarse lifecycle facts the state machine reads, never rung and never in the inbox's log
 (`oc_inbox_agent.RECORD_ONLY`, beside `pause.changed`): `session.closed` (its `proof` and typed `decider`),
@@ -1630,10 +1631,12 @@ Unit 2 of the engine (spec [ap:VXED27]; what it is, in short: ⚙️ [ap:UTKAIP]
 same store. **Program Core** (Dan's name; `Meta` in the code and the spec, `scripts/engine/meta/`) is the session and
 program record: one read-only answer to five questions (a session, a socket, a program, the overview, the changes since
 a cursor), from four feeds it reads once a pass (the Claude host's catalog, OpenCode's session list, the host's stored
-Antigravity cards, the NEXUS write journal) into an index in the store that `oc.sh meta rebuild` can drop. An `agy-`
-session (a native Neon seat) is a first-class session: its state is the host's stored phase (`UNKNOWN` while the host is
-unsure or silent; `busy` while its card reads attention with its writer not proved settled; `ended` once its owner is
-gone), read through `changes`, `select` and `inputs` only, never the host's `state`. A host that does not advertise
+Antigravity cards, the NEXUS write journal) into an index in the store that `oc.sh meta rebuild` can drop. Every
+session's state is its `card/1` (P3 E2.1): `phase(card)` through one table (busy · waiting · idle · ended · attention ·
+`UNKNOWN`; a done session that owns open Switchboard watches reads waiting). Claude's and Neon's cards ride on their feeds'
+rows through part 2's adapters (a pending, behind or missing card reads `UNKNOWN`); OpenCode's is written by Program
+Core's card writer and kept as the row's `facts.card1`. An `agy-` session (a native Neon seat) is a first-class session,
+read through `changes`, `select` and `inputs` only, never the host's `state`. A host that does not advertise
 `antigravity_feed` leaves the feed `not offered` (its cursor row: `silent: host predates antigravity_feed`), which
 changes nothing for Claude, OpenCode or Workflowy. Durable record kinds live separately in
 `engine.meta.records` (`meta.records`, independent of the index); rebuilding the index never drops kinds or retype

@@ -307,7 +307,7 @@ observes its source, and never closes or deletes a native session itself:
 
 - **`session.closed`**, in the step, when a Claude card's owner turns gone or a Neon
   card's absence is proved. `_close_fact` carries the card's owner facts as proof and
-  a typed decider: the card's own `{kind, ref}` when the host records one, else
+  a typed decider: the one on its `card/1`'s close when the host records one, else
   `collector` for Claude's `close_reason: collected`, else `unknown`.
 - **`session.forgotten`**, in the step with decider `unknown` when a session is found
   gone (OpenCode 404, Claude tombstone) and History has no prune record for it; from
@@ -320,9 +320,13 @@ one short scalar, so a decider is never prose; it carries `attested`, true only 
 the host proved the caller. `Meta.claims` reads, for many sessions at once, the
 claims Program Core can see: a standing tenure (Seats' holder of a role), a retained
 base (lifetime class `base`, while the session is registered in the seat-base map)
-and an armed watch (open Switchboard watches the session owns). An OpenCode waiter
-and Meta's OpenCode turn end share one decision, `opencode.observe`, through
-`oc_seat.wait_phase`. Every runtime's start that names a socket stamps
+and an armed watch (open Switchboard watches the session owns). Every reading Meta
+makes comes from the session's `card/1` (P3 E2.1): `rules.reading` and
+`rules.turn_ended`, `phase(card)` through one table, `failed` for an attention card
+whose episode failed, and `waiting` for a done session that owns open watches.
+Claude's and Neon's cards ride on their feeds' rows through part 2's adapters;
+OpenCode's is written by Program Core's card writer (`opencode.observe`, which a
+waiter's `oc_seat.wait_phase` shares) and stored as the row's `facts.card1`. Every runtime's start that names a socket stamps
 `oc_landing.result_boundary` on the input it sends, its id chosen before the send:
 fresh starts, dispatches and forks keep it with their first-input record, and a
 follow-up stamps its own input; a Result carrying its line is attributed `named`.
@@ -339,6 +343,9 @@ Not built yet, and so not drawn above as behaviour:
   state on their own clocks; `index.session_changes` is the engine-side feed such an
   interface would follow, and `meta_cursors.opencode.at` its OpenCode age bound.
 - **No items and no watch queue intake.**
+- **No `card/1` on host cards until H2's warm restart.** Until then every Claude and
+  Neon card reads `UNKNOWN` (pending, behind its record or without `card1`), which is
+  why Meta on `card/1` activates with H2.
 
 The existing source still does not join exact native completion, a complete socket
 Result revision, Program Core ingestion and conversation archive / row durability
