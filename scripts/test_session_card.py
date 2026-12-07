@@ -6,8 +6,8 @@
 
 - **Neon:** each row's record also runs through today's pure deciders (``_phase_with_flags``, ``idle_blocker``,
   ``oc_agy.socket_occupied``), so both sides of the equivalence are asserted here. The card is the one §3.5's Neon
-  table writes for that record, written out by hand until ``card_writer.neon_card`` lands (R2); that leg replaces each
-  hand-written card with ``neon_card(record, …)`` and today's deciders with the card's, which it deletes.
+  table writes for that record, built by ``card_writer.neon_card``. The pure predicate tests below still construct
+  cards directly so they test one rule at a time. Deleting today's host deciders belongs to H2.1-wire, not this leg.
 - **Claude:** the card is ``card_writer.claude_card(record)``; today's phase is ``oc_claude._read_turn``'s, today's
   settled ``settlement_blockers(require_native=True) == []``.
 - **OpenCode:** the card is hand-written (Program Core's writer is P3's); today's phase is the one U1, A1 and A2 assert
@@ -29,6 +29,7 @@ import oc_claude
 import seat_turn
 import session_card as sc
 from claude_headless.antigravity import _phase_with_flags, idle_blocker
+from claude_headless import card_writer
 from claude_headless.card_writer import claude_card
 from engine import switchboard
 from engine.meta import holds as engine_holds
@@ -168,7 +169,11 @@ NEON_ROWS = [
 
 @pytest.mark.parametrize('name,facts,report_facts,groups,expected,changed', NEON_ROWS, ids=[r[0] for r in NEON_ROWS])
 def test_neon_rows_through_card1(name, facts, report_facts, groups, expected, changed):
-    card = neon_card(**groups)
+    record = execution(**{'last_input_uuid': MID, 'turned_generation': 1,
+                          'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': 0},
+                          'schedule_denied': [], **copy.deepcopy(facts)})
+    card = card_writer.neon_card(record, source={'prefix_ok': True, 'reconciled': True},
+                                 delivery=delivery(**report_facts))
     before = copy.deepcopy(card)
     assert answers(card) == expected
     assert card == before  # pure: the card is never mutated
