@@ -733,6 +733,31 @@ def test_from_claude_row():
     assert sc.phase(missing) == 'unknown' and sc.may_close(missing, mode='forced')['ok']  # rev 2.4 rule 3
 
 
+@pytest.mark.parametrize('stale', [False, True])
+def test_flat_claude_rows_keep_currency_and_answer_time_writer(stale):
+    card1 = sc.card(**_merge(NEON_BASE, {'id': CC, 'runtime': 'claude', 'store': {'kind': 'host_claude'}}))
+    stored = _claude_row(card1, session_rowid=10 if stale else 9)
+    flat = {**json.loads(stored['card']), **{key: value for key, value in stored.items() if key != 'card'}}
+    writer = {'tick_age_ms': 10001.0, 'stalled': True}
+    stored['writer'] = flat['writer'] = writer
+    before = copy.deepcopy((stored, flat))
+    first = sc.from_claude_row(stored, store_identity='catalog')
+    assert first == sc.from_claude_row(flat, store_identity='catalog')
+    assert first['writer'] == {**writer, 'behind': stale}
+    assert sc.phase(first) == 'unknown'
+    assert (stored, flat) == before
+
+
+@pytest.mark.parametrize('pending,card_version', [(False, 12), (False, 11), (True, None)])
+def test_neon_adapter_keeps_answer_time_writer_even_while_behind(pending, card_version):
+    body = {'execution_id': AGY, 'card1': neon_card(),
+            'writer': {'tick_age_ms': 10001.0, 'stalled': True}}
+    before = copy.deepcopy(body)
+    read = sc.from_neon_body(body, version=12, card_version=card_version, card_pending=pending, store_identity='s')
+    assert read['writer'] == {**body['writer'], 'behind': pending or card_version < 12}
+    assert sc.phase(read) == 'unknown' and body == before
+
+
 @pytest.mark.parametrize('columns', [{'session_rowid': 10}, {'session_rowid': None}])
 def test_a_claude_card_behind_its_record_keeps_only_its_levels(columns):
     stays = sc.hold('stays', 'item:2', admitted_at=1.0, admitted_by=sc.decider('watch_seat', 'item:2'))

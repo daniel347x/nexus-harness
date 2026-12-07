@@ -97,7 +97,7 @@ def test_deepseek_by_room_triggers_on_boom_gatherers_after_walled_rungs():
         "quick-grok47sub-xhigh", "quick-ds41cmdcode-flash"]
 
 
-def test_antigravity_neon_allowed_under_no_chinese_rule(monkeypatch):
+def test_neon_is_non_chinese_but_still_forbidden_for_background_finders(monkeypatch):
     import oc_view_find
     assert "antigravity" in research.NON_CHINESE_PROVIDERS
     assert research.non_chinese_model("antigravity/gemini-4-neon#xhigh")
@@ -105,7 +105,7 @@ def test_antigravity_neon_allowed_under_no_chinese_rule(monkeypatch):
     assert research.non_chinese_agent("quick-neon-xhigh")
     started = []
     monkeypatch.setattr(research, "_start_one", lambda launch, **kw: started.append(launch) or "agy-00000000-1111-2222-3333-444444444444")
-    sid, launch = oc_view_find.launch_finder("quick-neon-xhigh", socket="[ap:FIND01]", title="Find",
-                                             log_path="/tmp/find.log", no_chinese=True)
-    assert sid == "agy-00000000-1111-2222-3333-444444444444"
-    assert launch["agent"] == "quick-neon-xhigh" and started[0]["model"].startswith("antigravity/")
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        oc_view_find.launch_finder("quick-neon-xhigh", socket="[ap:FIND01]", title="Find",
+                                  log_path="/tmp/find.log", no_chinese=True)
+    assert started == []

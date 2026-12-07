@@ -1623,19 +1623,19 @@ def test_a_run_with_fixed_seat_choices_never_reads_live_posture(monkeypatch):
     assert run["seatChoices"] == {"gatherer": ["quick-grok47sub-xhigh"]}
 
 
-def test_neon_gatherer_runs_under_no_chinese_rule(tmp_path, monkeypatch):
+def test_neon_gatherer_is_refused_even_under_no_chinese_rule(tmp_path, monkeypatch):
     wf = FakeWF()
     run = run_record(tmp_path, target="[ap:SWSMP1]", noChinese=True, choices=("quick-neon-xhigh",))
     seats = FakeSeats(monkeypatch, wf, script=((0, "done"),), manifests=[usable_manifest(False, tmp_path)])
-    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
-    assert [launch["agent"] for launch in seats.launches] == ["quick-neon-xhigh"]
-    assert result["investigator"]["agent"] == "quick-neon-xhigh"
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert seats.launches == [] and wf.captures == []
 
 
 def test_exit_unknown_from_collection_on_done_turn_settles_without_rearm_spin(tmp_path, monkeypatch):
-    """oc_agy.wait returning EXIT_UNKNOWN (5) from collection on an already-done turn settles from turn_end phase."""
+    """EXIT_UNKNOWN from collection on an already-done turn settles from the typed phase."""
     wf = FakeWF()
-    run = run_record(tmp_path, choices=("quick-neon-xhigh",))
+    run = run_record(tmp_path, choices=("quick-grok47sub-xhigh",))
     seats = FakeSeats(monkeypatch, wf, script=((5, "done"),), manifests=[usable_manifest(False, tmp_path)])
     result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
     assert len(seats.waits) == 1
@@ -1645,28 +1645,17 @@ def test_exit_unknown_from_collection_on_done_turn_settles_without_rearm_spin(tm
 
 def test_backend_without_resume_capability_skips_nudge_socket_and_moves_to_next_rung(tmp_path, monkeypatch):
     wf = FakeWF(sockets=["[ap:FIRST]", "[ap:SECOND]", "[ap:UNEXPECTED]"])
-    run = run_record(tmp_path, choices=("quick-neon-xhigh", "quick-grok47sub-xhigh"))
+    run = run_record(tmp_path, choices=("quick-sol61-high", "quick-grok47sub-xhigh"))
     seats = FakeSeats(monkeypatch, wf, script=((0, "done"), (0, "done")),
                       manifests=[None, usable_manifest(False, tmp_path)])
-    # Force antigravity resume capability False hermetically so this test does not depend on live backend capability flips.
-    monkeypatch.setitem(research.seat.BACKEND_CAPABILITIES, "antigravity", {"resume": False})
-    orig_start = seats.start
-
-    def start_with_agy(**kwargs):
-        sid = orig_start(**kwargs)
-        if kwargs["agent"] == "quick-neon-xhigh":
-            agy_sid = "agy-11111111-2222-3333-4444-555555555555"
-            kwargs["allocated"](session=agy_sid, socket=kwargs["socket"], agent=kwargs["agent"])
-            return agy_sid
-        return sid
-
-    monkeypatch.setattr(research.seat, "start_quick", start_with_agy)
+    # Keep the capability contract without launching a now-forbidden Neon boom seat.
+    monkeypatch.setitem(research.seat.BACKEND_CAPABILITIES, "opencode", {"resume": False})
     result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
     assert seats.resumes == []
     assert [c["name"] for c in wf.captures] == [c["name"] for c in wf.captures if "finish the deliverable" not in c["name"]]
     assert len(wf.captures) == 2
     first = run["seats"]["gatherer"][0]
-    assert first["resumeCapability"] == {"backend": "antigravity", "supported": False}
+    assert first["resumeCapability"] == {"backend": "opencode", "supported": False}
     assert "nudgeSocket" not in first and first["failed"] is True
     assert result["investigator"]["agent"] == "quick-grok47sub-xhigh"
 

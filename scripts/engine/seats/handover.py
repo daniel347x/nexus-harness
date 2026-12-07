@@ -88,8 +88,11 @@ def hand_over(seats, role: str, *, to: str | None = None, page: str | None = Non
               carry: str | None = None, title: str | None = None, expect: int | None = None,
               ending: str = "handover", starter: Starter | None = None, tell: bool = True,
               now: float | None = None) -> Handover:
-    """End ``role``'s tenure and open the next: prepared (seat, page, start) unless ``to`` names the session."""
+    """Prepare, commit and tell a non-Neon standing successor; direct adoption is guarded too."""
     decl = seats.roles.role(role)
+    from background_seat_policy import check_launch
+    check_launch(agent=agent, model="antigravity/neon" if str(to or "").startswith("agy-") else None,
+                 standing_role=role)
     current = seats.holder(role)
     found = current.number if current else 0
     if expect is not None and expect != found:
@@ -107,6 +110,7 @@ def hand_over(seats, role: str, *, to: str | None = None, page: str | None = Non
             pick = "named"
         else:
             agent, pick = starter.pick(decl)
+        check_launch(agent=agent, standing_role=role)
         if page is None:
             page = starter.page(decl, name, text)
         to = starter.start(decl, page, name, agent, explicit=pick == "named")
@@ -166,6 +170,8 @@ class RealStarter:
         return _run(_create_page(role.dock, title, text))
 
     def start(self, role: Role, page: str, title: str, agent: str, *, explicit: bool) -> str:
+        from background_seat_policy import check_launch
+        check_launch(agent=agent, standing_role=role.name)
         import os
         from pathlib import Path
         import subprocess

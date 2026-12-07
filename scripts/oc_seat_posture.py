@@ -241,37 +241,20 @@ class StandingSeat:
     detail: str
 
 
-LIVE_NATIVE_STANDING_REFUSED = frozenset(("inbox_agent", "inbox"))
-
-
-def _host_supports_standing() -> tuple[bool, str]:
-    """Read-only check for Piece C's idle-only send capability (antigravity_send_only_if_idle)."""
-    import oc_agy
-    try:
-        host = oc_agy.connect(wait=False)
-    except Exception as exc:  # noqa: BLE001 — unreachable host skips Neon loudly
-        why = " ".join(str(exc).split())[:160] or type(exc).__name__
-        return False, f"Antigravity host unreachable ({why})"
-    if not oc_agy.supports_only_if_idle(host):
-        return False, "Antigravity host does not advertise antigravity_send_only_if_idle"
-    return True, ""
-
-
 # @beacon[
 #   id=oc-seat-posture@pick_standing,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Pick a standing role's launchable quick file by tier and room, naming skipped rungs. Native quick aliases remain refused loudly on the inbox live role (inbox_agent, inbox) until the Manager's ladder line; on allocator (allocator_agent, allocator) and non-live roles they are accepted behind the host's advertised antigravity_send_only_if_idle capability (skipped loudly when absent or the host is unreachable); unknown families are not guessed and Kimi remains allowed on the allocator ladder.,
+#   comment=Pick a standing role's launchable quick file by tier and room while always excluding Neon aliases and models even in edited or cached ladders. Name skipped rungs; unknown families are not guessed and Kimi and all other non-Neon routes remain allowed.,
 # ]
 def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], families: dict[str, str], *,
                   agents: Path = AGENTS, native_standing=None) -> StandingSeat | None:
-    """Choose a standing holder; gate native aliases on antigravity_send_only_if_idle while refusing the inbox."""
-    from oc_backend import native_quick_worker
+    """Choose a standing holder; Neon is forbidden independently of host capability and posture."""
+    from background_seat_policy import is_neon
     ladder = ladders.get(role)
     if not isinstance(ladder, dict):
         return None
     checked = []
-    native_probe: tuple[bool, str] | None = None
     for tier in TIERS:
         seats = ladder.get(tier) or []
         # The compiler also accepts a single seat as a scalar.
@@ -283,20 +266,13 @@ def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], famili
             if not isinstance(seat, str):
                 raise ValueError(f"the {tier} tier has an unreadable seat name")
             agent = seat if seat.startswith("quick-") else f"quick-{seat}"
-            if native_quick_worker(agent):
-                if role in LIVE_NATIVE_STANDING_REFUSED:
-                    checked.append((seat, agent, None, "unknown",
-                                    "native quick alias refused on live role until the Manager's ladder line"))
-                    continue
-                if native_probe is None:
-                    native_probe = (native_standing or _host_supports_standing)()
-                if not native_probe[0]:
-                    checked.append((seat, agent, None, "unknown", native_probe[1]))
-                    continue
             try:
                 model = model_of_agent(agent, agents) if re.fullmatch(r"quick-[A-Za-z0-9-]+", agent) else None
             except (OSError, UnicodeError):
                 model = None
+            if is_neon(agent=agent, model=model):
+                checked.append((seat, agent, None, "unknown", "Neon forbidden for standing or background work"))
+                continue
             family = family_of(model, families)
             band = bands.get(family)
             if band not in OPEN + SHORT:
@@ -323,7 +299,9 @@ def pick_standing(role: str, ladders: dict, bands: dict[str, str | None], famili
 
 
 def standing_seat(role: str, default: str, *, reading=None, ladder_read=None) -> StandingSeat:
-    """The standing launch decision and its one printable explanation. A read failure keeps the old default."""
+    """The standing choice; an unreadable reading keeps only a non-Neon fallback."""
+    from background_seat_policy import check_launch
+    check_launch(agent=default, model=model_of_agent(default), standing_role=role)
     if disabled():
         return StandingSeat(default, "posture check off")
     try:

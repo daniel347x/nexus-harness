@@ -242,6 +242,13 @@ level 1, and any change to the census line's kind, wait for Dan's answer
 - Claims, compiled `horizon.md`, rulings and `desk-modes.yaml`: `nexus-data/memory/`.
 - Settings: `config/memory.json`, overlaid by `~/.config/opencode-companion/memory.json`.
 
+The Desk, proxy, claim writer and engine daily seat use `memory.seats.start_seat`.
+It refuses Neon before launch even if a user settings overlay names it. Their helpers inherit the same
+background exclusion through the shared quick launcher. Existing non-Neon model and quota rules are unchanged;
+ingest embeddings and sealed note classification remain on their existing hosted and Claude routes.
+The Desk's automatic HTML writer is stamped `MGR_TOOL.desk_report`: it keeps report-writer fallback while
+excluding Neon. Ordinary program HTML reports retain `RESEARCH.explain` and their existing model choices.
+
 Only levels 4 and 5 live under `memory/`; the other four levels are indexed in
 place. Its README describes the levels and who writes each file. Agent-written
 claims and rulings are not Dan's words; their quotations are checked against his turns.

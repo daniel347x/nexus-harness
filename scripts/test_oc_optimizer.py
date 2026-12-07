@@ -331,31 +331,26 @@ def test_seat_by_room_sol_on_a_tie(agents):
     assert pick["agent"] == "quick-opus55-xhigh"
 
 
-def test_neon_native_quick_alias_takes_over_short_frontier_families(agents):
+def test_neon_never_takes_over_short_frontier_families_even_from_a_cached_ladder(agents):
     from oc_seat_posture import call_families
     ladders = {"wallclock_optimizers": {"preferred": ["sol61-xhigh", "opus55-xhigh", "neon-xhigh"]}}
     families = call_families()
-    pick, _ = O.choose_seat(ladders, {"chatgpt": "hot", "claude": "wall", "neon": None}, set(),
+    pick, passed = O.choose_seat(ladders, {"chatgpt": "hot", "claude": "wall", "neon": None}, set(),
                             families, agents=agents)
-    assert pick == {"agent": "quick-neon-xhigh", "seat": "neon-xhigh", "family": "neon",
-                    "band": "unknown", "tier": "preferred"}
+    assert pick["agent"] == "quick-sol61-xhigh"
+    assert any("Neon forbidden" in reason for reason in passed)
     pick, _ = O.choose_seat(ladders, {"chatgpt": "cold", "claude": "hot"}, set(), families, agents=agents)
     assert pick["agent"] == "quick-sol61-xhigh"
     pick, _ = O.choose_seat(ladders, {"chatgpt": "wall", "claude": "wall"}, {"neon"}, families, agents=agents)
     assert pick is None
 
 
-def test_native_launch_id_is_retained_for_the_optimizer_wait(monkeypatch):
-    from types import SimpleNamespace
-    import oc_receipt
-    sid = "agy-12345678-1234-4234-8234-123456789abc"
-    rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
-        "ok", session=sid, socket="[ap:SOCKET]", agent="quick-neon-xhigh", allocation="created", ignited=True))
-    monkeypatch.setattr(O.subprocess, "run", lambda *_a, **_k: SimpleNamespace(
-        returncode=0, stdout=f"⚡ QUICK WORKER {sid} · quick-neon-xhigh\n{rec}\n", stderr=""))
-    got, _, code = O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", None)
-    assert got == sid and code == 0
-    assert f"wait {sid}" in O.wait_line(got)
+def test_explicit_native_optimizer_refuses_before_any_start(monkeypatch):
+    monkeypatch.setattr(O.subprocess, "run", lambda *_a, **_k: pytest.fail("no subprocess may start"))
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        O.start_seat("quick-neon-xhigh", "[ap:SOCKET]", None)
+    for mode in ("clock", "tower"):
+        assert O.cmd_start("[ap:PROG01]", agent="quick-neon-xhigh", mode=mode) == 3
 
 
 def test_native_pass_liveness_reuses_the_host_occupancy_owner(meta, state, monkeypatch):
@@ -536,6 +531,63 @@ def test_a_running_program_is_unchanged(meta):
     facts_ = O.program_facts("[ap:ROOTAA]")
     assert facts_["declared"] == "running" and O.finished_reason(facts_) is None
     assert O.doorbell({}, {**facts_, "first_started": NOW - 3 * HOUR, "last_active": NOW}, NOW)[0] == "ring"
+
+
+@pytest.mark.parametrize("next_due", [None, NOW - HOUR, NOW + HOUR])
+def test_program_core_pause_hides_due_without_changing_the_schedule(next_due, meta, state, monkeypatch, capsys):
+    """Program Core alone owns pause; unpause brings back the same schedule, not a new two-hour clock."""
+    program = "[ap:ROOTAA]"
+    st = {"reminders": {"due": NOW - HOUR, "sent": [], "inbox": None}}
+    if next_due is not None:
+        st.update(last_start={"at": NOW - 4 * HOUR, "session": "ses_pass"},
+                  last_done={"at": NOW - 3 * HOUR, "next": next_due, "hot_list": "[ap:HOTHOT]"})
+    O.save_state(program, st)
+    path = O.state_file(program)
+    before = path.read_bytes()
+    program_view = view(status="paused", records={"quick": {"state": "running"}, "card": None})
+    meta["meta"] = FakeMeta(program_view, {"ses_live": sess("ses_live", "busy", started=NOW - 3 * HOUR)})
+    monkeypatch.setattr(O, "STATE", state)
+    monkeypatch.setattr(O, "halted", lambda: None)
+    monkeypatch.setattr(O.time, "time", lambda: NOW)
+    # Also exercise a pause observed after the sweep selected its running-program inventory.
+    monkeypatch.setattr(O, "running_programs", lambda: ([program], None))
+    sent = {"ring": [], "inbox": [], "fleet": []}
+
+    assert O.program_status(program, NOW)["timing"]["state"] == "paused"
+    assert O.cmd_status(program) == 0
+    out = capsys.readouterr().out
+    assert "paused" in out and "DUE" not in out
+    assert O.cmd_status(program, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["programs"][0]["timing"]["state"] == "paused"
+    result = O.sweep(NOW, no_fleet=True, **stubs(sent))
+    assert result["programs"][0]["action"] == "none"
+    assert not sent["ring"] and not sent["inbox"] and result["fleet"]["active"] == []
+    assert path.read_bytes() == before
+
+    program_view.status = "running"  # the owner's answer changes; no optimizer pause record is written
+    timing = O.program_status(program, NOW)["timing"]
+    assert timing["due_at"] == (next_due if next_due is not None else NOW - HOUR)
+    assert timing["state"] == ("later" if next_due and next_due > NOW else "due")
+    result = O.sweep(NOW, no_fleet=True, **stubs(sent))
+    assert result["programs"][0]["action"] == ("none" if timing["state"] == "later" else "ring")
+    if timing["state"] == "due":
+        assert len(sent["ring"]) == 1 and "🏎️ Wall-clock optimizer due" in sent["ring"][0][1]
+
+
+@pytest.mark.parametrize("records", [
+    {"quick": {"state": "done"}, "card": None},
+    {"quick": None, "card": card("halted")},
+])
+def test_program_core_pause_is_not_overridden_by_an_underlying_finished_record(records, meta, state, capsys):
+    program_view = view(status="paused", records=records)
+    meta["meta"] = FakeMeta(program_view, {"ses_live": sess("ses_live", "idle", started=NOW - 3 * HOUR)})
+    facts_ = O.program_facts("[ap:ROOTAA]")
+    assert facts_["declared"] == "paused"  # preserve Core's answer, not a second pause rule
+    assert O.finished_reason(facts_) is None
+    assert O.pass_timing({}, facts_, NOW)["state"] == "paused"
+    assert O.cmd_status("[ap:ROOTAA]") == 0
+    out = capsys.readouterr().out
+    assert "paused" in out and "finished: no pass due" not in out and "DUE" not in out
 
 
 def test_a_pass_still_busy_reads_running_though_program_core_has_no_stamp_row(meta, state, capsys):
@@ -1178,9 +1230,9 @@ def test_tower_start_skips_digest_preserves_clock_state_and_writes_tower_prompt(
 def test_tower_start_dry_run_agent_override_wall_and_running_clock_pass(start_env, state, monkeypatch, capsys):
     import oc_seat_posture as P
     # Dry run writes nothing and does not build a digest
-    assert O.main(["start", "ROOTAA", "--mode", "tower", "--agent", "neon-xhigh", "--dry-run"]) == 0
+    assert O.main(["start", "ROOTAA", "--mode", "tower", "--agent", "sol61-xhigh", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "quick-neon-xhigh" in out and "THE TOWER" in out and "dry run: nothing written" in out
+    assert "quick-sol61-xhigh" in out and "THE TOWER" in out and "dry run: nothing written" in out
     assert "--row ANALYST.wallclock --no-wait" in out
     assert "digest_since" not in start_env and "content" not in start_env and not (state / "programs").exists()
     # A running clock pass never blocks starting Tower mode

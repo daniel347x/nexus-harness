@@ -66,6 +66,7 @@ ROWS: dict[str, str] = {
     "MGR_TOOL": "Manager tool",
     "MGR_TOOL.boom": "boom (a program summary for the Manager)",
     "MGR_TOOL.finder": "finder",
+    "MGR_TOOL.desk_report": "automatic Desk report writer",
     "MGR_TOOL.watch": "watch",
     "MGR_TOOL.allocator": "allocator agent (Allocator-NNN)",
     "MGR_TOOL.inbox": "inbox agent (Inbox-NNN)",

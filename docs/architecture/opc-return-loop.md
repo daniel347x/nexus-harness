@@ -8,8 +8,8 @@ question-digest queue, scheduled starts and the warmth of armed waits. The fork
 lane behind the lane-3 slot has its own page: [the fork lane](opc-fork-lane.md).
 Operator reference: [conductor-return-loop.md](../conductor-return-loop.md).
 
-As built at companion main `c3e4a95e`.
-These are source facts, not an attestation of the code loaded by resident services.
+These are source facts at the paths below, not an attestation of the code loaded
+by resident services.
 
 ## The adoption rule
 
@@ -53,11 +53,11 @@ sequenceDiagram
         S->>V: arm_returns with _return_arm_request, through oc_switchboard.run_verb
         V->>L: ReturnLanes.arm(request)
         L->>L: parse_then refuses a malformed then before any effect
-        L->>L: one return_route watch per target, owner conductor:[ap:P]: each job, each then.waits entry as wait:KEY, a clock holder when the page starts no worker
+        L->>L: one return_route watch per target, owner conductor:[ap:P]: each job, each then.waits entry as wait:KEY, a clock holder for scheduled work with no other target
         L->>L: each page rule's target page planned once, _plan_page: its operation, input digest and jobs
         L->>L: each target commits only the starts whose after names it, after at rules stored once each as schedule items
         L->>W: reconcile_warmth: one watch:ID claim per open watch
-        L-->>S: receipts naming every target, armed or adopted
+        L-->>S: receipts naming every target or the clock holder, armed or adopted; empty custody when there are no obligations
         S-->>C: Wait owner: Switchboard, waits.watches listed
     else not adopted, or custody not acknowledged for every target
         S-->>C: Wait owner: caller, arming_failure when arming was tried, bounded waits with their re-arm commands

@@ -3692,7 +3692,7 @@ class Host:
     #   id=opc@Host.measure_loop_lag,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Serve-owned one-second ticker records wake-up lateness over the last 60 seconds; reschedule from each observed wake rather than busy-looping missed ticks, with no control, restart or recovery action.,
+    #   comment=Serve-owned one-second ticker records wake-up lateness over the last 60 seconds and writes the memory-only CorePage at every wake so Readers publish the core's age; reschedule from each observed wake rather than busy-looping missed ticks, with no control, restart or recovery action.,
     # ]
     async def measure_loop_lag(self):
         """Observe the loop only; a delayed wake never authorizes an action or a work limit."""
@@ -3700,6 +3700,9 @@ class Host:
         while True:
             await asyncio.sleep(max(0, due - self.monotonic()))
             observed = self.monotonic()
+            page = getattr(self, 'core_page', None)
+            if page is not None:
+                page.write()
             self.loop_lag_samples.append((observed, max(0, observed - due) * 1000))
             while self.loop_lag_samples and self.loop_lag_samples[0][0] < observed - LOOP_LAG_WINDOW_SECONDS:
                 self.loop_lag_samples.popleft()
@@ -6131,10 +6134,12 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Start attached parts and adopted catch-up, bind the listener and release pending lifecycle work only then; own readiness supervision and rows, with tail_tick inline or the Syncer's raw round under group sync; parts stop first, SIGTERM drains admitted work and ordinary cancellation preserves native processes.,
+    #   comment=Create the shared core tick page before serve_parts and adopted catch-up, then bind the listener and release pending lifecycle work; own readiness supervision and rows with unchanged channel tail and Syncer ownership; stop parts before the page, drain admitted work on SIGTERM and preserve native processes on ordinary cancellation.,
     # ]
     async def serve(self):
         from . import close_task
+        self.core_page = reader.CorePage()
+        self.core_page.write()
         for part in self.serve_parts:
             await part.start()  # attached modules (contract rev 1 §10): before the public socket binds ([ap:BQKQDF] 20)
         adoption.start(self)
@@ -6196,6 +6201,7 @@ class Host:
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
             self.loop_lag_task.cancel()
             await asyncio.gather(self.loop_lag_task, return_exceptions=True)
+            self.core_page.close()
             # Alarm observers never keep shutdown alive; their durable episode/Send receipts resume observation.
             alarm_tasks = [task for task in [*self.supervisor.quota_wake.tasks.values(),
                                              *self.supervisor.conductor_notices.tasks.values(),
