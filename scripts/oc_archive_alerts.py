@@ -523,7 +523,7 @@ def newest_receipt(daily_dir, apply=None, limit=30):
 
 # @beacon[
 #   id=oc-archive-alerts@status,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
 #   comment=Is archiving working? Read-only, from systemd and local files: the system timer installed and enabled, its next run, the last service result, whether the newest due 19:00 UTC slot was claimed (slot.json), notices still waiting, and the pile-up held in the newest whole-run receipt (apply or dry run) with its real sizes or 'size not recorded'. One plain line (oc.sh managers' Archive line), the programs that need a fix named beneath it (fixes), details; ok False on any problem.,
 # ]

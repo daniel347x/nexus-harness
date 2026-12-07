@@ -57,9 +57,9 @@ def stamp(value, now):
 
 # @beacon[
 #   id=usage-db@build,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=Load existing telemetry over a gap-complete interval plus all recoverable Neon planner history through the same ledger and shared session classifier; retain partial native coverage diagnostics and commit prices quota samples passive login evidence and derived lines without changing source stores.,
+#   comment=The usage ledger's one writer (oc.sh usage_db build, every 15 minutes from its user timer): loads every source's new calls over a gap-complete interval (OpenCode's database read-only, Claude transcripts, the payload tap, billing, Neon planner history), then prices, quota samples, login evidence and derived lines, in one ledger. It never writes a source store and deletes no ledger row by age.,
 # ]
 def build(db, args, since, until):
     """Build telemetry including recoverable Neon history and publish the existing evidence cutoff in one commit."""
@@ -134,7 +134,7 @@ BACKUP_NAME = re.compile(r"usage-(\d{4}-\d{2})-\d{2}\.sqlite\.gz")
 
 # @beacon[
 #   id=usage-db@backup,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
 #   comment=Daily backup: an online, consistent copy through SQLite's backup API (never a raw copy of the live WAL file), gzip-compressed into the Manager Library's usage-db folder; keeps the newest 14 days plus the first copy of each month. The quota readings exist nowhere else, and old calls cannot be rebuilt once their sessions are trimmed.,
 # ]
@@ -246,7 +246,7 @@ TIMERS = {  # unit: (what it does, oc.sh arguments, [Timer] lines, start timeout
 
 # @beacon[
 #   id=usage-db@timers,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
 #   comment=Installs, removes or shows the three systemd user timers that keep the usage database filling and backed up: a quota reading every 5 minutes, a call load every 15, a backup daily at 04:30 (caught up after a missed day).,
 # ]

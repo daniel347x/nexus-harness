@@ -3719,7 +3719,7 @@
     }
     // @beacon[
     //   id=opc-pane@listOpenCodePrograms,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-programs,
     //   kind=ast,
     //   comment=View-bound OpenCode tree metadata with stored session titles on its independent 15 s cadence, without a conversation-page byte cap or title-enrichment reads. Old-server view 400 retries without it; superseded views cannot publish; a complete answer records its view in state.oc.view. Keep source observedAt and last-known rows on failure; inventory and optional details never gate fast activity.,
     // ]
@@ -5255,7 +5255,7 @@
     }
     // @beacon[
     //   id=opc-pane@listClaudeInventory,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-programs,
     //   kind=ast,
     //   comment=Read the page-local Claude view once, painting the first page at once and the whole list when the walk completes, then follow since every three seconds. Deltas replace executionIds and remove departed rows; every answer renews all held activity observations from rowsAsOf. Full fallback walks never send since; an expired cursor restarts only at the next poll. Native history stays on demand and local cards/family/trimmed keep a separate ten-second cycle.,
     // ]
@@ -7467,7 +7467,7 @@
     }
     // @beacon[
     //   id=opc-pane@pollClaudeHistory,
-    //   slice_labels=opc-pane,opc-host-callers,
+    //   slice_labels=opc-pane,opc-host-callers,opc-programs,
     //   kind=ast,
     //   comment=Schedule visible conversation and list observations independently: host conversation pages every 600 ms with linear failure backoff from 3 to 15 s list deltas every 3 s and Manager family plus local cards every 10 s; hidden documents or frames pause this clock and History reads no live sidebar data.,
     // ]

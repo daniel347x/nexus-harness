@@ -538,7 +538,7 @@ class Closure:
 #   id=oc-seat-posture@closed_families,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Read the program's allocator overlay once: closed families are the union of the allocator's last look and its recorded line in force; retain that line's role seat defaults and multi-seat named routes (for program-named OpenRouter cash) too. Typed closed and seats fields win over last_line; set_aside never counts. The Workflowy read is bounded and an unreadable record is named in the warning; every live read is kept as the line as last read, and with last_known (a helper start) a failed read binds that copy, each source marked as last read at its time, so a slow read never lets a recorded closure lapse. Without last_known, or with no earlier reading, a failed read closes nothing.,
+#   comment=Read a program's allocator overlay once per start: closed families are the union of the deterministic loop's last look (its state.json, written only when oc.sh allocator run or its timer has run) and the allocator line recorded in the program (quick_state.allocator, else the ConductorState allocator block: closed, seats, last_line). Keeps the line's role seat defaults and named routes (program-named OpenRouter cash); typed closed and seats fields win over last_line; set_aside never counts. The Workflowy read is bounded; an unreadable record is named in the warning and each live read is kept under last-read/.,
 # ]
 def closed_families(program: str | None, *, recorded=None, last_known: bool = False) -> Closure:
     """The allocator's look and recorded line in force as one Closure, including role seat defaults and named seats.

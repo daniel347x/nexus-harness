@@ -989,9 +989,9 @@ def _subscription_readings(payload: Any) -> list[dict]:
 
 # @beacon[
 #   id=usage-db@sample,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=Run the existing launcher and persist its normalized windows. Keep annual Claude revision evidence and the ledger source clock distinct from sample time; neither creates a new meter.,
+#   comment=One quota reading (every 5 minutes from the usage timer): runs oc.sh usage --json and stores each subscription window's normalized reading in the ledger, keeping the ledger's source clock apart from the sample time; it never invents a reading.,
 # ]
 def sample(db: Any, source: str = "oc.sh usage --json", *, launcher: Any = None,
            timeout: float = 180.0) -> dict:

@@ -492,7 +492,7 @@ def crop(text: str, n: int = 300) -> str:
 
 # @beacon[
 #   id=oc-tripwire@plan_freeze,
-#   slice_labels=opc-tripwire,
+#   slice_labels=opc-tripwire,opc-pty,
 #   kind=ast,
 #   comment=Which exact PIDs a halt freezes, read from /proc: every descendant of each top-level agent session (claude, opencode serve), parents before children, minus a session's service children (context MCP) and its shell host itself (the opencode-pty daemon runs on, its shells freeze); History's sweep beneath the Manager App; and, outside the trees, a process deleting in the tripped zone (argv rm -r/find -delete/rmtree with a path link) or a user process walking it with open directory handles. Services, the watcher and system processes are never chosen. Never a name-pattern kill.,
 # ]

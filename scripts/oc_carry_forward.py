@@ -938,7 +938,7 @@ async def archive_states(wf):
 
 # @beacon[
 #   id=oc-carry-forward@carry,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
 #   comment=One carry_forward run: preconditions (--to is the current primary's Dock, --from holds only older session Docks under Manager Sessions and no protected node; with --apply the daily's slot window, Seal all, the cut lock and a recent unchanged dry run), one witness export of the block, the plan (Planner) with its red flags (red_flags: large programs moving forward that the daily is not slimming, printed first), then with --apply the moves into one container and the verified archive; one receipt per run.,
 # ]

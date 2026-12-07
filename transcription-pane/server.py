@@ -2840,7 +2840,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._claude_route,
-    #   slice_labels=opc-pane,opc-host-callers,
+    #   slice_labels=opc-pane,opc-host-callers,opc-programs,
     #   kind=ast,
     #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeList snapshots while non-lean event replies separately recheck target state after rendering. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
     # ]
@@ -4206,7 +4206,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._program_seal_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
     #   comment=The /m-guarded seal route: GET the queue; POST queues Seal, Release or Revoke release (single or batch), ⏸ Pause or ▶ Unpause (U03: one program, never a batch), an Unseal/Undo (a still-queued seal of the core cancels out), cancels not-started entries, resumes after the queue's own pause or forgets shown rows. It never runs a script itself: the one SealQueue worker does.,
     # ]
@@ -4270,7 +4270,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._program_cards_route,
-    #   slice_labels=opc-pane,opc-marks,
+    #   slice_labels=opc-pane,opc-marks,opc-programs,
     #   kind=ast,
     #   comment=The guarded local card API joins active stars with universe/seal evidence and Program Core pauses; Clear all never clears a paused program. Deliberate fresh alone heals through Workflowy within two seconds; progress stays local. Lossless Clear/restar and full-entry Undo retain operationId reconciliation and never seal. A departed response client is not a card or pin store failure.,
     # ]
@@ -4533,7 +4533,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._opencode_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
     #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and an additive role=Manager that answers the same payload with only its Manager rows (the Manager pickers' small read), and returns stored session titles without Workflowy reads; each row gains an additive launchRow (LaunchRows: the programs pane's role line). Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1 after the read, and a queued departed events viewer is skipped with no answer. Send/control never waits on an observation. The context route's plain session form (id with optional historyMode/budgetBytes, no witness) answers the same one history loop without a Manager target, for the desktop's OpenCode-mode target; the Manager form (id + witness) keeps its target and whole-text hash as before.,
     # ]

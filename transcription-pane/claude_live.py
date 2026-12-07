@@ -221,7 +221,7 @@ class _ListLookup:
 
 # @beacon[
 #   id=opc-pane@ClaudeList,
-#   slice_labels=opc-pane,opc-manager,opc-host-callers,
+#   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,
 #   kind=ast,
 #   comment=One pane-server list mirror shared by every tab; only its follower reads host changes and builds rows closing membership over program and parent selectors. Immutable snapshots and a ten-minute change log answer warm list requests without host reads or the conversation lock; Manager fill publishes before the week and warm refills preserve the App instance.,
 # ]
@@ -457,6 +457,12 @@ class ClaudeList:
         with self.condition:
             self.condition.notify_all()
 
+    # @beacon[
+    #   id=opc-programs@ClaudeList._fill,
+    #   slice_labels=opc-programs,
+    #   kind=ast,
+    #   comment=The follower's full refill, run when there is no snapshot, the host store or version moved back, or the host reports questions: a version probe, list(role=Manager), the Neon Manager select, then one host list per wanted view (_load_view: week and month windows, all, live). Each answer is held as evidence; rows and membership are rebuilt after it.,
+    # ]
     def _fill(self, touched, views, *, reset=False):
         self._state('filling')
         if self.health.get('questions') == 1:
@@ -533,6 +539,12 @@ class ClaudeList:
         self._hold(self._read('list', summary=True, **params), touched)
         self.loaded.add(view)
 
+    # @beacon[
+    #   id=opc-programs@ClaudeList._membership,
+    #   slice_labels=opc-programs,
+    #   kind=ast,
+    #   comment=Which units each view shows: when pins, the seal ledger, OpenCode's published rows, the window or a touched row's signature changed, re-runs universe() per week and month view over all held evidence and asks the host for every program core and parent id it newly names (list programs=[…] / execution_ids=[…], one Neon select per missing id), until no new edge appears. The cost grows with programs and sessions held, not with browser tabs.,
+    # ]
     def _membership(self, views, touched, force):
         f, now = self.facade, self.clock()
         pins, ledger = f.universe.membership(), f.universe.ledger()
@@ -768,7 +780,7 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-pane@ClaudeList.follow,
-    #   slice_labels=opc-pane,opc-host-callers,
+    #   slice_labels=opc-pane,opc-host-callers,opc-programs,
     #   kind=ast,
     #   comment=The sole list writer drains Claude changes and Neon changes once per follower lap with health every 10 s; an ordinary quiet lap is one changes request per backend not per session. Exact-row lookups are served at checkpoints inside the lap (its start; after the drain or refill; each membership step; before the build) and their rows published at once so a slow lap never holds one for a whole further lap; a reset refill publishes them with its own build. Rebuild admitted dirty rows once resolve new view and exact-row membership and retain the last list and time on failure; a lap over 30 s logs its wall and own CPU time; clock Meta and idle evidence keep their own cadences.,
     # ]
@@ -1013,7 +1025,7 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-pane@ClaudeList.answer,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
 #   comment=Snapshot-only list answers: since tokens directly address the ten-minute log and coalesce each changed id once into rows or removed. Full lists lazily order one version and pin 200-row or 4 MiB pages for 120 seconds; foreign expired or oversized deltas become full lists. No list answer calls the host builds a row or takes history_lock. An exact row missing from the snapshot waits up to 12 s for the follower's next lap checkpoint; a miss logs at most once a minute the follower's lap age and thread count and where it is.,
     # ]
@@ -1216,7 +1228,7 @@ def host_row_fields(record, placed=None) -> dict:
 
 # @beacon[
 #   id=opc-pane@PaneHostClient,
-#   slice_labels=opc-pane,opc-host-callers,
+#   slice_labels=opc-pane,opc-host-callers,opc-programs,
 #   kind=ast,
 #   comment=Send one method and params packet on a fresh local socket with a per-call 12 s observer budget and no logical caller or browser-tab attribution; ReaderUnavailable is a host gap not an empty answer. Required controls keep their own connect wait and observer disconnect never changes native work.,
 # ]
@@ -2302,7 +2314,7 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.sessions,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
     #   comment=Answer Claude and Antigravity host lists from the single follower's immutable snapshot and change log; no host list read row build or history lock occurs here. Exact one-row lookups support both cc- and agy- executions; the explicit native-history continuation retains its independent provenance and history lane.,
     # ]
@@ -2373,7 +2385,7 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._list_row,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
     #   comment=Build one host display row (Claude or Antigravity) for the follower from the existing projection and App memory: stable session target and scope refs, actual backend on Antigravity rows, file epoch, activity, context and successor metadata. No host or transcript read; the follower batches display labels names and launch rows after this build.,
     # ]

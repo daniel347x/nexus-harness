@@ -70,7 +70,7 @@ def unit_keys(rows):
 
 # @beacon[
 #   id=opc-pane@universe,
-#   slice_labels=opc-pane,opc-history,
+#   slice_labels=opc-pane,opc-history,opc-programs,
 #   kind=ast,
 #   comment=The ONE live-universe rule over independent millisecond evidence: whole source units enter by live/waiting, a session/program/subagent star or separate visual pin, slow-scan unsealed activity within idle_unsealed_days (never Managers), or the selected activity window; all applies no rule and no cap.,
 # ]

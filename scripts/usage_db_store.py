@@ -100,7 +100,7 @@ LINES_TABLE_SQL = (
 
 # @beacon[
 #   id=usage-db-store@connect,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
 #   comment=Opens and maintains only the independent ledger. Adds missing columns and tables for calls, launch stamps, turns, session lines, refusal and ChatGPT login observations and rebuilds the query views without touching source databases.,
 # ]

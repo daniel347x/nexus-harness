@@ -109,7 +109,7 @@ def _identity(row):
 
 # @beacon[
 #   id=oc-registry@history_rows,
-#   slice_labels=opc-basic,opc-archive,
+#   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=§9.1's one reading of the archive's parts: every part's rows in chain order as one numeric history, exactly as one archive. Each part must stand at its place and name exactly the parts before it, and every part the open part names must be given; a session copied again into a later part (closed again after its part was closed) takes that later copy, which may differ only in state and report. Anything else is a RegistryError naming the parts, never a shorter registry (A-3).,
 # ]
@@ -285,7 +285,7 @@ def state_node(root, rows):
 
 # @beacon[
 #   id=oc-registry@state_record,
-#   slice_labels=opc-basic,opc-archive,opc-program-core,
+#   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
 #   comment=Read canonical ConductorState through program_interface.state or the one exact titled root child; ambiguous identity or unreadable YAML is an error rather than another state page or a native session verdict.,
 # ]
@@ -340,7 +340,7 @@ def _state_edit(note, handle):
 
 # @beacon[
 #   id=oc-registry@state_pointer,
-#   slice_labels=opc-basic,opc-archive,
+#   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=oc.sh registry state "[ap:PROG]" [--target H] [--apply] (C4, for B1): writes program_interface.state into an existing root through node.edit with exact readback. Refuses unless the target is a direct root child titled ⚙️ ConductorState ·, and when two children carry that title; changes nothing else in the root note (sessions registry, policy and quick_history blocks). Dry run by default.,
 # ]

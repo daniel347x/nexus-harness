@@ -288,7 +288,7 @@ def _stamp_columns(stamp):
 
 # @beacon[
 #   id=usage-db-sources@ingest_opencode,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
 #   comment=Continues the creation-time cursor across gaps and revisits unsettled calls. Tool names and first output come from the inline content and from OpenCode 2.4.2's split parts (session_part); the first build that reads parts re-reads, once, every call since the first part. Excludes fork copies and projects native failure clocks and unscoped execution authorization without assigning a saved login.,
 # ]

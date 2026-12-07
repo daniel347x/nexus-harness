@@ -68,7 +68,7 @@ def report_dir():
 
 # @beacon[
 #   id=oc-archive-daily@plan_holds,
-#   slice_labels=opc-basic,opc-archive,
+#   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=Why an unattended run must not apply a plan: only the plan's own holds (§6.3, A-3), a fact it could not read: a daemon without the freeze verbs, an unreadable or partly malformed register, an unreadable journal, live sessions or a live socket that cannot be read, a failed freeze.verify, a parent cycle. Never a note, a keep list or a title.,
 # ]
@@ -402,7 +402,7 @@ def mib(n):
 
 # @beacon[
 #   id=oc-archive-daily@line_for,
-#   slice_labels=opc-basic,opc-archive,
+#   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=One program's daily line (G7): what moved or would move (ripe frozen roots), a hold with the named fact it could not read, the frozen roots still waiting by reason, and the sweep's summary (what is quiet and not frozen); the owner when held; Dan's pause when it holds the program (⏸ paused since …, no seal offered).,
 # ]
@@ -459,7 +459,7 @@ def export_line(row):
 #   id=oc-archive-daily@daily,
 #   slice_labels=opc-basic,opc-archive,opc-history,
 #   kind=ast,
-#   comment=Run the batch through the existing seal HTTP client so large seal child reads stay complete; share it across the unchanged sweep, cut, quiescence and archive paths, and under --json emit one trailing Contract C receipt carrying report.path.,
+#   comment=The daily archive batch over one Workflowy HTTP client (the seal's, so large subtree reads stay complete): discover the unsealed full programs, run one_program for each (plan and cut, then the freeze sweep), then archive_batch (seal quiet done quick programs, stage sealed roots) with export_pending as its archive step; write daily-‹UTC›.json and print one summary line. Under --json the last line is a receipt carrying the report path.,
 # ]
 async def daily(args):
     """Use the seal's stdlib transport for the whole batch, without the SDK's 16 MiB SSE event cap."""
@@ -496,7 +496,7 @@ async def daily(args):
 
 # @beacon[
 #   id=oc-archive-daily@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
 #   comment=The daily archive command is dry run by default. Apply shares the cut lock and one refresh across pending pieces and staged sealed heads; the post-cut freeze sweep has its own switch, --sweep-apply, which --apply never implies. The sealed-only and limit flags also allow a focused run, and --json emits one trailing Contract C receipt carrying report.path or failure/lock status.,
 # ]

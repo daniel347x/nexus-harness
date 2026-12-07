@@ -824,7 +824,7 @@ def write_rows(db, session_id, facts, source, signature=None):
 
 # @beacon[
 #   id=usage-db-turns@ingest_turns,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
 #   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock, plus part count/update clock for a session with OpenCode 2.4.2's split parts, which are read back into each assistant row's content): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tool-time class (TT_VERSION), what a wait waits on, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
 # ]

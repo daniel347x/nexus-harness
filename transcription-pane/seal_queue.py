@@ -427,7 +427,7 @@ NOTES_EVERY = 3600.0          # the seal-note check (A8, C8, an Unseal that will
 
 # @beacon[
 #   id=opc-pane@SealScan,
-#   slice_labels=opc-pane,opc-history,
+#   slice_labels=opc-pane,opc-history,opc-programs,
 #   kind=ast,
 #   comment=The status scan's pane thread: a minute after start, then every independent SCAN_EVERY (30 minutes, never the shared universe_idle_scan_minutes) one nice-19 child `oc.sh seal --unsealed --json` (with --seal-notes hourly) reads every unsealed program's root by handle, archived roots answered; the kept full-row answer feeds the ⏳/🔓 filters, the 🗄️ marker and the A8/C8 rows and is published before one concise sweep summary (programs, errors, notes confirmation, elapsed, as-of), never a per-program success line. A failed or slow child keeps the last answer and says so; never a Workflowy read in a request thread. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a pane killed mid-scan leaves no orphan.,
 # ]

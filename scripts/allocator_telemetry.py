@@ -1315,12 +1315,6 @@ def _render(report, kind):
     return "\n".join(lines) + "\n"
 
 
-# @beacon[
-#   id=allocator-telemetry@_command,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Opens one explicit read-only SQLite snapshot for rates speed multipliers costs reserve blocks or fresh demand figures and the separate fixed derivation; demand reads only state and the small latest problem.,
-# ]
 def _command(args):
     from oc_usage_db import stamp
     try:
@@ -1355,12 +1349,6 @@ def _command(args):
     return 0
 
 
-# @beacon[
-#   id=allocator-telemetry@add_verb,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Registers allocator telemetry rates speed multipliers costs reserve blocks and fresh demand with a program filter or fixed derivation as additive read-only verbs; existing pools and usage_db rates are unchanged.,
-# ]
 def add_verb(verbs, read_options):
     """The Stage 1 verb hook; no solver dependency or live read at import time."""
     parser = verbs.add_parser("telemetry", help="read-only prices, speed, program costs, daily reserve and demand")

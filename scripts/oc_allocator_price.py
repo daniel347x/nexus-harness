@@ -1307,12 +1307,6 @@ def _work_limits_text(limits):
         f"{row['window']} ({names.get(row['rule'], row['rule'])})" for row in limits)) if limits else ""
 
 
-# @beacon[
-#   id=oc-allocator-price@text,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Renders local times one-decimal figures and the recorded demand price label with zero-spend windows named once per row; unknowns stay inline and JSON retains every detail.,
-# ]
 def _text(tag, *, all_windows=False):
     """Show price assumptions and round display figures, never changing machine data."""
     from oc_allocator_cockpit import _when

@@ -405,6 +405,12 @@ async def stage(wf, core, root, row, *, apply, locks, claimed, seals_dock):
         raise
 
 
+# @beacon[
+#   id=oc-archive-sealed@commit_staged,
+#   slice_labels=opc-archive,
+#   kind=ast,
+#   comment=After the batch's one witness refresh, each staged sealed root leaves Workflowy only if its refreshed subtree still equals the export (count, newest change, records), its seal still reads back, and every frozen root inside answers equal to freeze.verify; then oc_freeze.archive_delete (with the verified export when frozen roots are inside). Anything else holds it live; an account-level write refusal stops the rest of the batch.,
+# ]
 async def commit_staged(wf, staged, refresh):
     refused = None
     for item in staged:
@@ -482,9 +488,9 @@ async def selected_cores(wf, handles):
 
 # @beacon[
 #   id=oc-archive-sealed@archive_batch,
-#   slice_labels=opc-basic,opc-history,
+#   slice_labels=opc-basic,opc-history,opc-archive,
 #   kind=ast,
-#   comment=Use parse_root's one done-quick reading for discovery and admission; broken candidates report the specific record problem before any seal. Self-seal quiet roots without touching stars and distinguish Keep from ordinary age holds and from Dan's pause (quick_evidence's or run_seal's lock recheck: a quiet hold_kind paused row, paused since …: not sealed by age, counted in the summary); carry_forward moves retain quiet_clock. Preserve exact seal refusals and the existing locked verified-export refresh freeze verification and delete path. Dry runs write no Workflowy pages.,
+#   comment=The daily run's whole-program step: for each open quick program, self-seal it when its records say done, it has been quiet two days and it carries no Keep or pause (each a named hold); then stage every sealed program root (a verified export into the Library's workflowy folder) and hand export_pending the post-refresh pass (commit_staged: compare, freeze.verify, archive_delete). Seal refusals stay exact; a dry run writes no Workflowy page.,
 # ]
 async def archive_batch(wf, args, export_pending):
     """Report seals and archives using the shared root reader, with specific record, Keep and quiet-age holds."""

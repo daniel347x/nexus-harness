@@ -1815,7 +1815,7 @@ def check_strand_sources(rep: Report, src: SourceTree) -> None:
 
 # @beacon[
 #   id=opc@upgrade-pty-handoff,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-pty,
 #   kind=ast,
 #   comment=WR-03 SOURCE guard for the PTY handoff restart_oc_server.sh --warm drives to keep running shells. Where the candidate runs local shells in its process daemon it pins the experimental handoff route and ticket, the sidecar opencode service start reads and passes as OPENCODE_PTY_HANDOFF, the new server's claim, the old server leaving handed shells running, the new one reattaching and notifying them, and our script's matching route and sidecar path. Shells outside the daemon pass with a limit line: --warm then takes today's cancel-and-sweep path.,
 # ]

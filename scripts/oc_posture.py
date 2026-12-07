@@ -614,9 +614,9 @@ def neon_logins(reading, now, aim):
 
 # @beacon[
 #   id=oc-posture@family_table,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=Aggregate fresh account pacing without treating missing Neon burn as zero; stale rows add no room and the existing buffer worst-window and wall rules remain unchanged.,
+#   comment=One family's rows of the posture: each fresh account window's line at the 95% aim, its 1 h and 6 h burn, their ratio to the line and the band every start reads (cold, on line, hot, wall). A stale meter adds no room; missing Neon burn stays unknown, not zero.,
 # ]
 def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: float) -> list[dict]:
     """Aggregate only fresh logins, retaining stale rows as evidence; no fresh reading means unknown.
@@ -736,7 +736,7 @@ def _crossing_hours(login, aim) -> float | None:
 
 # @beacon[
 #   id=oc-posture@propose_logins,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
 #   comment=A4 login proposals never count stale meters as room or switch advice; an unknown selected meter stays unknown. Keep the stored sign-in rule only for the stored route: a witnessed annual route survives a monthly lapse, while stale or replaced annual observations cannot move the selector.,
 # ]
@@ -869,9 +869,9 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 
 # @beacon[
 #   id=oc-posture@build_posture,
-#   slice_labels=opc-allocator-agent,opc-neon-usage,
+#   slice_labels=opc-allocator-agent,opc-neon-usage,opc-allocator,
 #   kind=ast,
-#   comment=Assemble normalized Neon evidence with named or explicitly unattributed scope, never another pooled allowance; unknown burn supplies neither a cold ratio nor a runaway comparison and replay imports no live reading.,
+#   comment=oc.sh posture, the allocator's one reading: for every subscription family and window, room used against its size, the reset, the line (the burn that lands the window on the 95% aim after its reserve), the 1 h and 6 h burn and the band (cold, on line, hot, wall), plus login proposals and released holds. Read-only on the usage ledger and meters. Neon evidence keeps its named or explicitly unattributed scope; unknown burn is never counted as zero or cold.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
@@ -1056,7 +1056,7 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
 
 # @beacon[
 #   id=oc-posture@hold_release,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
 #   comment=Report only the hold's named release evidence: a card resume in a later whole second than held_at, the named blocker sealed, or the stated clock reached. Missing legacy dates and unknown forms remain visible with the command that clears them; running alone proves no resume.,
 # ]

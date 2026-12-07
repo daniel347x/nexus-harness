@@ -148,7 +148,7 @@ def _freestanding(metadata):
 
 # @beacon[
 #   id=opc-pane@opencode_row,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
 #   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID), field by field, so a session Meta indexes but cannot place keeps its stamp's place and never drops into the freestanding forest. A Conductor fork (fork_source conductor) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; typed model providerID travels beside display model; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
 # ]
@@ -463,7 +463,7 @@ class OpenCodePrograms:
 
     # @beacon[
     #   id=opc-pane@OpenCodePrograms.programs,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
     #   comment=GET /api/opencode/programs: project the shared whole-unit universe over independent cached inventory plus fresh owned-shell waits; incremental reads stop at unchanged members and uncapped background enumeration catches old members/deletions. Never waits for activity; source busy timestamps stay unchanged.,
     # ]

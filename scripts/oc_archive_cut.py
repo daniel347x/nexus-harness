@@ -812,7 +812,7 @@ def created_id(ack):
 
 # @beacon[
 #   id=oc-archive-cut@apply_cut,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
 #   comment=Moves each ripe frozen root, one governed node.move at a time, after its per-move recheck (read_move_evidence: the §6.2 facts asked again); creates or resumes the scope-kind earlier-record Dock beside the root and its note-kind Working-notes lane with ap_id auto only for a move the recheck allows; no confirmed moves means no cut receipt or pending export. The receipt names every moved frozen root for the archive step's verify.,
 # ]
@@ -1215,7 +1215,7 @@ def run_attestation(args):
 
 # @beacon[
 #   id=oc-archive-cut@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
 #   comment=Previews the cut of ripe frozen roots (§6) from tab-free scry plus the freeze facts, or offline rows (where nothing ripens), and optionally applies rechecked moves, recording each cut in the ledger for archive_daily's export; a held program moves nothing. --attest-snapshot attests an older cut's placements offline from a retained pre-cut inventory snapshot (dry run by default, --attest-apply appends). Raw reads and exact keystones are cleaned by default with explicit keep-scry retention. SIGTERM/SIGHUP interrupt the cut only while it runs: the caller's handlers come back on return.,
 # ]

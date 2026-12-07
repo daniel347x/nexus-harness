@@ -74,9 +74,9 @@ def render_units(user, home):
 
 # @beacon[
 #   id=oc-archive-schedule@install,
-#   slice_labels=opc-basic,opc-history,opc-runtime-code,
+#   slice_labels=opc-basic,opc-history,opc-runtime-code,opc-archive,
 #   kind=ast,
-#   comment=Installs archive system units bound to the canonical stable_entry oc.sh path so each tick dispatches published origin/main; rewrites only changed unit text, preserves slot clock and disables legacy user timer.,
+#   comment=oc.sh archive_schedule --install, the daily archive's on switch: writes the oc-archive-daily system service and timer (19:00 UTC) bound to the canonical stable_entry oc.sh path, so each tick runs published origin/main; rewrites only changed unit text, keeps the slot clock (slot.json), disables a legacy user timer, then enables and starts the timer. Run only on Dan's word.,
 # ]
 def install(folder, unit_dir, now, *, user=None, home=None):
     """Install the system units, run as the installing user; keep the first installation's clock on a repeat."""
@@ -355,9 +355,9 @@ def start_size_check(folder):
 
 # @beacon[
 #   id=oc-archive-schedule@scheduled_run,
-#   slice_labels=opc-basic,opc-history,
+#   slice_labels=opc-basic,opc-history,opc-archive,
 #   kind=ast,
-#   comment=Claim one UTC slot, start the independent local size child and run the unchanged locked archive command with its sweep applying. Size-check failures never change the archive exit code. Retain classified archive notices and the existing one-shot delivery and pending protocol; ordinary clean archive runs stay silent.,
+#   comment=The timer's one run (archive_schedule --apply): claim today's 19:00 UTC slot in slot.json (missed slots are reported, never caught up), start the detached Workflowy size child, then run archive_daily --apply --sweep-apply --json and read its receipt. Classify every held, failed or still-large program into the notice sections and deliver the notice to the Manager; a clean run stays silent. The size child never changes the archive's exit code.,
 # ]
 def scheduled_run(folder, now):
     """Run the current slot only and persist the classified notice; a killed run retains its attempted date."""

@@ -4203,12 +4203,6 @@ def perform_login_switches(record, path, problem, running, state, history, last,
         comparison["latest_action"] = action["id"] if acting else "notice:" + action["id"]
 
 
-# @beacon[
-#   id=oc-allocator-loop@plain_paragraph,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Explains unchanged proposals login outcomes and batched Manager recommendations with local labelled times; cleared updates are not described as nothing sent and frozen mode never claims a switch.,
-# ]
 def plain_paragraph(allocation, actions, state):
     """Keep every proposal and notice fact while projecting human timestamps locally."""
     from oc_allocator_cockpit import _local_times
@@ -4692,7 +4686,7 @@ def unseen_priced_cells(cells, state, now):
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Preserves joins decisions timings exposure and notices with indexed action recovery; delivered audit changes start the shared seat stand and final action annotations commit before the look projection.,
+#   comment=One look of the deterministic allocator loop (oc.sh allocator run, or its 15-minute user timer when installed): join the live reads, decide, journal every decision with its timing and exposure, submit the actions (steers, line counts, recovered starts), annotate them, and write the look's state.json last, which seat starts then read as the look's closures.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.

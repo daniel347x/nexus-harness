@@ -619,7 +619,7 @@ def check_running_managers() -> None:
 
 # @beacon[
 #   id=oc-server@stop_service_warm,
-#   slice_labels=opc-basic,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-pty,
 #   kind=ast,
 #   comment=Stop the exact OpenCode service incarnation with pidfd SIGTERM and an unbounded exit wait; warm replacement and guarded PTY handoff use this instead of native restart escalation. Persistent conversations survive process exit and native boot owns suspended-turn recovery.,
 # ]
@@ -649,9 +649,9 @@ def _is_handoff(value) -> bool:
 
 # @beacon[
 #   id=oc-server@request_pty_handoff,
-#   slice_labels=opc-basic,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-pty,
 #   kind=ast,
-#   comment=Ask the exact registered service for a process-daemon PTY handoff and validate the returned source and ticket lifetime, not a version string. Return a ticket for publication after service settings or a qualified no-handoff reason; shell continuity is separate from session existence.,
+#   comment=Ask the exact registered OpenCode service (its service.json pid and url) for a PTY handoff ticket: POST /api/experimental/persistent-pty/handoff with the registration's Basic auth, then check the ticket's four fields and that it has not expired (it lives about 120 s). Returns the ticket for publication after the stop and the service settings, or the reason there is none (no route, null: no process daemon, refusal, timeout, malformed, expired). Shell continuity is separate from session existence.,
 # ]
 def request_pty_handoff(pid: int, timeout: float = 15) -> tuple[dict | None, str]:
     """→ (record, why). The record is what OpenCode's own client publishes for its next start (client/src/
@@ -689,7 +689,7 @@ def request_pty_handoff(pid: int, timeout: float = 15) -> tuple[dict | None, str
 
 # @beacon[
 #   id=oc-server@publish_pty_handoff,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-pty,
 #   kind=ast,
 #   comment=Write the prepared handoff ticket where the next opencode service start reads it (registration path + .pty-handoff, OpenCode's client format, owner-only, atomic). Called after the stop and the service settings because opencode service set stops the service through a client path that deletes this file. Returns None when published, else why not (an expired ticket, a write error).,
 # ]
@@ -721,6 +721,12 @@ def running_shell_jobs() -> set[str]:
     return {str(j.get('id')) for j in items or [] if isinstance(j, dict) and j.get('status') == 'running' and j.get('id')}
 
 
+# @beacon[
+#   id=oc-server@report_handoff,
+#   slice_labels=opc-pty,
+#   kind=ast,
+#   comment=After the new OpenCode service starts, polls its shell job list for up to 30 s and prints one line: whether every background shell job the old server ran (running_shell_jobs, read before the stop) is listed again, or which were not seen (finished during the restart, or lost; the strand sweep wakes their owners). Foreground shell calls are handed over too but no job list shows them.,
+# ]
 def report_handoff(before: set[str], wait_s: float = 30) -> None:
     """After the start: does the new server list again (taken over) the background shell jobs the old one ran? One
     line; a job it does not list either finished during the restart or was lost, and the strand sweep notifies any
@@ -889,7 +895,7 @@ def sweep_strands(what: str) -> None:
 
 # @beacon[
 #   id=oc-server@replace_service,
-#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-pty,
 #   kind=ast,
 #   comment=Replace the service in proxy-before-handoff exact-stop settings ticket-publication and start order, stripping caller identity. Guarded mode replaces the proxy while warm keeps it; native boot resumes interrupted turns and PTY capability determines whether shells survive, not whether conversations persist.,
 # ]

@@ -266,7 +266,7 @@ def is_working_notes(row, root_id):
 
 # @beacon[
 #   id=oc-freeze@fixture_marks,
-#   slice_labels=opc-basic,opc-archive,
+#   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=The companion's fixture identities: root control records (ConductorState, Ledger, card, Program Seal, the typed Conductor sessions archive, prog-ledger) and SkyViews keep their subtree; Doctrine-pointers and Working-notes placement is connective; standing Briefs at any depth. The base of control_records (§5.2), for the work-day reader and the sweep; the cut reads none of it (A-2).,
 # ]

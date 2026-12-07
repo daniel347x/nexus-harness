@@ -356,6 +356,12 @@ class Keeper:
             said.append(f"recovery look started: pid {proc.pid} (oc.sh standing ensure; its lines: {log})")
         return said
 
+    # @beacon[
+    #   id=engine@Keeper._housekeeping,
+    #   slice_labels=opc-engine,opc-stores,
+    #   kind=ast,
+    #   comment=The engine store's only retention, hourly from the keeper's pass: Seats housekeeping (settled queue items, finished batches, findings, deliveries and recoveries after 7 days), Switchboard watch housekeeping, Meta's index pruning (30 days), then settled once-only records older than 7 days and journal events older than JOURNAL_DAYS. Meta's per-part errors stay on the heartbeat.,
+    # ]
     def _housekeeping(self, now: float) -> dict:
         """Keep Meta's per-part errors on the heartbeat while the other hourly work continues."""
         said = [self.seats.housekeeping(now), self.switchboard.housekeeping(now)]

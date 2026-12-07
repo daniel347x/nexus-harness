@@ -831,7 +831,7 @@ class _ClaudeIngest:
 
 # @beacon[
 #   id=usage-db-claude@ingest_claude,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
 #   comment=Streams native transcripts from byte offsets across timer gaps. Merges response counters and fork claims, recovers monthly and annual attribution from the response's own generation, and joins optional call clocks.,
 # ]

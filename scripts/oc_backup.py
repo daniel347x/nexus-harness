@@ -1658,7 +1658,7 @@ def _bucket_firsts(snaps, key):
 
 # @beacon[
 #   id=backup@plan_thinning,
-#   slice_labels=opc-backup,
+#   slice_labels=opc-backup,opc-stores,
 #   kind=ast,
 #   comment=Guard 4: applies the shared ladder and each own-folder group's retention. K keeps its daily and weekly copies and the last good archive of any repository missed on the newest run, independently on each disk. Preserves dependencies, floors, unknown folders and unreadable receipts, and caps removals per run.,
 # ]
@@ -3360,7 +3360,7 @@ def _age_minutes(text, now):
 #   id=backup@status_report,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=oc.sh backup status: reports the newest copies, the Library, verification and disk use. A first K repository miss is a warning with its last good snapshot; the same repository missing on successive K runs stays red across other tiers until K recovers. Missing or stale backups and existing alarms still turn it red. The Manager App reads its JSON.,
+#   comment=oc.sh backup status: reads the receipts, not the systemd units' results: the newest good run against its stale limit, the newest daily base, the Library's daily, memory, repository and weekly items, a run still marked running past its busy limit, the last Library run's recorded outcome, verification, alarms and disk use. A first K repository miss is a warning with its last good snapshot; the same repository missing on successive K runs stays red until K recovers. The Manager App's backup box reads its JSON; the Windows watchdog reads the same receipt files itself.,
 # ]
 def status_report(cfg, now=None):
     """Report backup health; separate isolated Git misses from persistent repository failures."""

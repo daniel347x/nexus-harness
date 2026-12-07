@@ -337,12 +337,6 @@ def dry_run_start(program) -> dict:
     return result
 
 
-# @beacon[
-#   id=allocator-actuation@_command,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Dispatches the actuate CLI to one reusable operation and prints its evidence as JSON.,
-# ]
 def _command(args) -> int:
     try:
         if args.actuation == "steer":
@@ -361,12 +355,6 @@ def _command(args) -> int:
     return 2 if result.get("error") or result.get("state") == "unknown" else 0
 
 
-# @beacon[
-#   id=allocator-actuation@add_verb,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Registers actuate steer, lines and dry-run start without changing the existing allocator verbs.,
-# ]
 def add_verb(verbs, read_options) -> None:
     """Register the isolated actuate verbs; no usage/rate reads are needed."""
     parser = verbs.add_parser("actuate", help="send one steer, count observed lines or dry-run a start")

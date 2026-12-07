@@ -2884,7 +2884,7 @@ def program_trim_state(wanted, workflowy_factory):
 
 # @beacon[
 #   id=opc-history@trim_plan,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-stores,
 #   kind=ast,
 #   comment=The one R1-R7 trim rule retains its existing Claude and OpenCode eligibility and fresh verification; Antigravity rows are explicitly kept because native full originals and a verified restore round trip are not implemented. This exemption never blocks native archiving, verification or read-only History.,
 # ]
@@ -4014,7 +4014,7 @@ def _moved_since_verified(con, sources, rows, removed):
 
 # @beacon[
 #   id=opc-history@prune,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-stores,
 #   kind=ast,
 #   comment=The ONE trim executor for prune/sweep/sessions: serialize maintenance, not captures. Lock each planned removal closure before fresh R3/R4/R7 through originals/deletion/stamping, reusing the one verification gate again after original creation, then rereading each OpenCode session's time.updated just before its native DELETE (a session that moved is kept; this narrows, never closes, the window: OpenCode deletes unconditionally); changed sources or enlarged closures stay live. Capture defers only locked keys. Reuse relay extraction only for freshly read identical bytes, never verification. Carry automatic hand-restore protection, children-first actions, observed completion and snapshot exports; explicit forget waits, tombstone observations stay fast.,
 # ]

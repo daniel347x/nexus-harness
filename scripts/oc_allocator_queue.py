@@ -169,7 +169,7 @@ def plan(note, key, identity, changes=None, *, remove=False, before=None, after=
 
 # @beacon[
 #   id=oc-allocator-queue@edit,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
 #   comment=Edit only one overlay entry with an exact live search and replace; preserve unknown fields and retry one changed-entry conflict once. Print before and after and warn without failing the caller.,
 # ]
@@ -325,7 +325,7 @@ def cited_session(text):
 
 # @beacon[
 #   id=oc-allocator-queue@check,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
 #   comment=Read every recorded Dan rules steer in each listed program and prompt when its session is newer than the note's newest cited session; page through all matches and never edit.,
 # ]
