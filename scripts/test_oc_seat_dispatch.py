@@ -21,6 +21,15 @@ from oc_backend import SeatError
 from engine.meta.rules import session_socket
 from test_oc_claude import FakeHost, done_receipt, eid_of, live
 
+
+def with_boundary(sid, socket, prompt):
+    """The first message a start sends (P3 [ap:Y1I5DT] E1.3): its prompt, then the attribution request of its result
+    boundary for the input id its first-input record pinned before the send."""
+    import oc_agy
+    import oc_landing
+    rec = json.loads(oc_seat.first_input_path(sid).read_text(encoding="utf-8"))
+    return prompt + "\n\n" + oc_agy.result_instructions(oc_landing.result_boundary(sid, socket, rec["message_id"]))
+
 CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fable51-xhigh", "fable51-max",
                "fable52", "fable52-xhigh", "fable52-max")
 
@@ -75,7 +84,7 @@ def opencode(monkeypatch):
         seen["created"].append(k)
         return 200, {"id": f"ses_fresh{len(seen['created'])}"}
     monkeypatch.setattr(oc_seat, "oc_create_session", create)
-    def send(sid, text, stamp=None):
+    def send(sid, text, stamp=None, **k):
         seen["sent"].append((sid, text))
         seen.setdefault("stamps", []).append(stamp)
     monkeypatch.setattr(oc_seat, "send", send)
@@ -138,8 +147,8 @@ def test_an_opencode_fresh_worker(host, opencode):
                              "lifetime_class": "job"}                       # its class (E7O4O0 §3.1, vocab)
     assert "⚠️" not in out                                               # a normal launch prints nothing new
     assert opencode["validated"] == [({"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}, {})]
-    assert opencode["sent"] == [("ses_fresh1", oc_seat.dispatch_prompt(sid="ses_fresh1", socket="[ap:SOCK]",
-                                                                         program="[ap:PROG]", lead=False))]
+    assert opencode["sent"] == [("ses_fresh1", with_boundary("ses_fresh1", "[ap:SOCK]", oc_seat.dispatch_prompt(
+        sid="ses_fresh1", socket="[ap:SOCK]", program="[ap:PROG]", lead=False)))]
     assert "🚀 WORKER ses_fresh1 · sol61-xhigh (openai/gpt-6.1-sol · thinking xhigh (agent file)) · fresh" in out
     assert "launch" not in host.methods()
 
@@ -216,7 +225,8 @@ def test_a_claude_fresh_worker(host, opencode, monkeypatch):
     assert (labels["conductor_id"], labels["conductor_n"], labels["model_ref"]) == ("cc-cond", 3,
                                                                                     "anthropic/claude-opus-5-5#high")
     assert "quick" not in labels
-    assert host.sent == [oc_seat.dispatch_prompt(sid=sid, socket="[ap:SOCK]", program="[ap:PROG]", lead=False)]
+    assert host.sent == [with_boundary(sid, "[ap:SOCK]", oc_seat.dispatch_prompt(sid=sid, socket="[ap:SOCK]",
+                                                                                 program="[ap:PROG]", lead=False))]
     assert f"🚀 WORKER {sid} · opus55 (anthropic/claude-opus-5-5#high · Claude Code on Max) · fresh" in out
     assert "acknowledged by Claude" in out and "🔋 Max quota" in out
     assert oc_claude.HINT != oc_seat.SEAT_HINT                              # hints restored after the start
@@ -389,8 +399,8 @@ def test_opencode_pre_pass_pins_fast_and_announces_before_send(host, opencode, m
     assert created["metadata"]["pre_pass"] is True and created["metadata"]["fresh"] is True
     assert created["metadata"]["seat_role"] == "lead"
     assert created["model"] == {"providerID": "openai", "id": "gpt-6.1-sol-fast", "variant": "xhigh"}
-    assert opencode["sent"] == [(sid, oc_seat.dispatch_prompt(
-        sid=sid, socket="[ap:BASE]", program="[ap:PROG]", lead=True, pre_pass=True))]
+    assert opencode["sent"] == [(sid, with_boundary(sid, "[ap:BASE]", oc_seat.dispatch_prompt(
+        sid=sid, socket="[ap:BASE]", program="[ap:PROG]", lead=True, pre_pass=True)))]
     assert opencode["sent"][0][1].count(oc_seat.PLAN_THEN_READ) == 1
     with pytest.raises(SystemExit, match="give --lead too"):
         oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:W]", program="[ap:PROG]", pre_pass=True)

@@ -107,44 +107,51 @@ Sources: `scripts/oc_binding.py:row_binding`;
 
 ```mermaid
 flowchart LR
-    K["Keeper: nominal five-second pass"] --> STEP["Meta.step"]
-    OC["1 · OpenCode updated list, active set and bounded backfill; no host call"] --> STEP
-    CL["2 · Claude Catalog changes"] --> STEP
-    AG["3 · Neon stored changes; never state in the feed"] --> STEP
-    J["4 · NEXUS activity journal: file and offset"] --> STEP
-    STEP --> PLAN["_plan: changed sessions, OpenCode first"]
-    PLAN --> INPUTS["inputs: steer.arrived; an assigning input sets the session's assignment"]
-    PLAN --> TURN["turn end: feeds' phase; OpenCode through seat_turn, wait_phase and observe"]
-    PLAN --> PARK["CF-06: idle OpenCode session updated: one inbox read, parked input reads waiting"]
-    PLAN --> CLOSE["closed card: session.closed with _close_fact's proof and decider"]
-    TURN --> GONE["gone outside History: session.forgotten, decider unknown"]
-    STEP --> READ["Change-driven root, registry, child and socket reads"]
+    K["Keeper: nominal five-second pass"] --> A["Meta.step part A: OpenCode updated list, active set and bounded backfill"]
+    A --> PA["_plan of A's sessions: inputs, turn ends through observe, CF-06 inbox reads; all through the OpenCode server"]
+    PA --> TXA["meta tx A: OpenCode rows and events, meta_cursors.opencode.at and the history's records<br/>committed before any host call"]
+    K --> B["Meta.step part B: Claude Catalog changes, Neon stored changes (never state), NEXUS activity journal"]
+    TXA -.->|"A's sessions and events, in memory"| PB
+    B --> PB["_plan of B's sessions: inputs and assignments, turn ends, session.closed with _close_fact's decider"]
+    PB --> GONE["gone outside History: session.forgotten, decider unknown"]
+    B --> READ["Change-driven root, registry, child and socket reads"]
     READ --> KINDS["_read_children: a child is a leg when its stored kind, else this pass's judgment, is socket"]
-    READ --> JUDGE["_read_socket and _judge_landing: marker plus attributed episode and note revision"]
-    PLAN --> REATTR["_reattribute: a newer assignment reopens an earlier episode's landing"]
-    STEP --> TX["Store.write: one meta transaction"]
-    PLAN --> TX
-    KINDS --> TX
-    JUDGE --> TX
-    REATTR --> TX
-    TX --> IDX["Rebuildable meta_sessions with version / programs / tenures / legs / cursors"]
-    TX --> EVENTS["engine_events: observed transitions and session lifecycle facts"]
-    TX --> RK["Durable meta_records and meta_retypes"]
-    IDX --> CHG["index.session_changes: rows past a version, reset on a new identity"]
+    READ --> JUDGE["_read_socket and _judge_landing: marker plus attributed episode, against the episodes A committed"]
+    PB --> REATTR["_rebind and _reattribute: A's and B's sessions in the same pass"]
+    PB --> TXB["meta tx B: Claude and Neon rows and events, legs with attributed landings,<br/>programs (A's touched ones bumped), tenures, kinds, every other cursor"]
+    KINDS --> TXB
+    JUDGE --> TXB
+    REATTR --> TXB
+    TXB --> RK["Durable meta_records and meta_retypes"]
+    TXA --> IDX["Rebuildable meta_sessions with version / programs / tenures / legs / cursors"]
+    TXB --> IDX
+    TXA --> EVENTS["engine_events: observed transitions, session lifecycle facts, hold.* records"]
+    TXB --> EVENTS
+    IDX --> CHG["index.session_changes and data_version: rows past a version, reset on a new identity"]
     IDX --> Q["Meta's read-only questions, Meta.claims included"]
     Q --> COLD["Fresh / unindexed path reads sources but writes no index rows"]
+    K --> H["Meta.admit_holds: tenure and base registration claims against the holds on cards;<br/>releases with decider keeper; inert until the host lists hold"]
+    H -->|"seat_turn.hold and release (seam 5)"| HOST["Claude host and Neon: holds on the card"]
+    H --> EVENTS
     K --> HOUR["Hourly housekeeping"]
     HOUR --> PRUNE["index.prune: quiet session rows"]
     HOUR --> HIST["_history_facts: session.captured and session.forgotten, decider history"]
     HOUR --> RK
 ```
 
-`Meta.step` reads OpenCode first: its observation makes no call to the Claude
-host, so its list and active set never wait behind a host read, and its sessions
-come first in the pass's changed set, so their turn-end and inbox reads precede
-every Claude host read. All four feeds still commit in the pass's one `meta`
-transaction, after the Claude and Neon feeds and `_plan`'s reads: a host that never
-answers delays the commit of every OpenCode row by the pass's host budget.
+`Meta.step` commits in two `meta` transactions (P3 [ap:Y1I5DT] E1.2). Part A reads
+OpenCode, which makes no call to the Claude host, plans its changed sessions (inputs,
+turn ends, inbox reads, all through the OpenCode server) and commits their rows, their
+events, `meta_cursors.opencode` and the history's two records before the Claude feed
+is first read: a host that never answers delays no OpenCode card, and
+`meta_cursors.opencode.at` moves every pass. Part B reads the Claude and Neon feeds
+and the journal. Its planning starts from A's sessions and events in memory, so the
+ownership ladder, `_rebind`, `_reattribute`, the turn-end card reads and a
+Conductor's turn end see them in the same pass, and it bumps the programs A's
+sessions touched. A session's row is written in one transaction, except an A session
+that B's registry rebind moves, whose row B writes again. After the step,
+`Meta.admit_holds` asks the host for tenure and base holds, inert until the host
+lists `hold` (its lists read once a minute while it does not).
 
 `Meta._records` re-reads tracked roots and already indexed leg nodes on journal
 writes. `_read_children` reads the stored record kinds of the listing once
@@ -199,8 +206,8 @@ retention deletion here. Per-program diary and shape files are rebuildable expor
 not decision inputs.
 
 Sources: `scripts/engine/keeper.py:Keeper.run_pass,run,_housekeeping`;
-`scripts/engine/meta/__init__.py:Meta.step,_plan,_parked,_forgotten_outside_history,_history_facts,_records,_read_children,_read_socket,_judge_landing,_reattribute,_rehydrate,_fresh_program,claims,housekeeping,_close_fact,_socket_legs`;
-`scripts/engine/meta/feeds.py:read_journal,WorkflowyRecords,ServerOpenCode`;
+`scripts/engine/meta/__init__.py:Meta.step,_plan,_parked,_forgotten_outside_history,_history_facts,_records,_read_children,_read_socket,_judge_landing,_reattribute,_rebind,_rehydrate,_fresh_program,claims,admit_holds,housekeeping,_close_fact,_socket_legs`;
+`scripts/engine/meta/feeds.py:read_journal,WorkflowyRecords,ServerOpenCode,HostHolds`;
 `scripts/engine/meta/index.py:SCHEMA,session_changes,drop,prune`;
 `scripts/engine/meta/records.py:kinds_of`; `scripts/oc_seat.py:wait_phase`;
 `scripts/engine/store.py:Store.open,write`.
@@ -308,27 +315,30 @@ observes its source, and never closes or deletes a native session itself:
 - **`session.captured`**, from the hourly History read, when a program's capture moved.
 
 `holds.decider` refuses any kind outside `DECIDER_KINDS` (`collector`, `watch_seat`,
-`manager`, `dan`, `history`, `session`, `unknown`) and any ref that is not one short
-scalar, so a decider is never prose. `Meta.claims` reads, for many sessions at once,
-the claims Program Core can see: a standing tenure (Seats' holder of a role), a
-retained base (lifetime class `base`) and an armed watch (open Switchboard watches
-the session owns). An OpenCode waiter and Meta's OpenCode turn end share one
-decision, `opencode.observe`, through `oc_seat.wait_phase`.
+`manager`, `dan`, `history`, `session`, `keeper`, `unknown`) and any ref that is not
+one short scalar, so a decider is never prose; it carries `attested`, true only where
+the host proved the caller. `Meta.claims` reads, for many sessions at once, the
+claims Program Core can see: a standing tenure (Seats' holder of a role), a retained
+base (lifetime class `base`, while the session is registered in the seat-base map)
+and an armed watch (open Switchboard watches the session owns). An OpenCode waiter
+and Meta's OpenCode turn end share one decision, `opencode.observe`, through
+`oc_seat.wait_phase`. Every runtime's start that names a socket stamps
+`oc_landing.result_boundary` on the input it sends, its id chosen before the send:
+fresh starts, dispatches and forks keep it with their first-input record, and an
+OpenCode follow-up stamps its own input; a Result carrying its line is attributed
+`named`.
 
 Not built yet, and so not drawn above as behaviour:
 
-- **No hold on the host.** Every claim reads `admitted: False`; nothing admits a
-  claim as a hold, and nothing raises an item when a hold's holder is gone.
+- **No hold on the host.** The hold step is built but inert: no host lists `hold`
+  yet, so every claim reads `admitted: False`, and nothing raises an item when a
+  hold's holder is gone (E2's intake; until then `hold.orphaned` is a record).
 - **No typed decider from the host.** Neon keeps free-text `close_authority`;
   Claude records `close_reason`. So most `session.closed` facts read `unknown`
   or `collector`.
-- **Result boundaries on Neon only.** `oc_agy.result_boundary` is stamped by
-  `oc_seat`'s Neon starts, forks and resumes. Claude and OpenCode starts stamp
-  none, so their landings are attributed `observed`, from the socket's current
-  episode when Program Core first sees them.
-- **No `card()` / `changes()` caller interface and no card age bound.** Waits and the
-  App still read live state on their own clocks; `index.session_changes` is the
-  engine-side feed such an interface would follow.
+- **No `card()` / `changes()` caller interface.** Waits and the App still read live
+  state on their own clocks; `index.session_changes` is the engine-side feed such an
+  interface would follow, and `meta_cursors.opencode.at` its OpenCode age bound.
 - **No items and no watch queue intake.**
 
 The existing source still does not join exact native completion, a complete socket

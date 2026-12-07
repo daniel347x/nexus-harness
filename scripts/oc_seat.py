@@ -1678,7 +1678,7 @@ def fork_claude_prompt(*, sid: str, base: str, base_socket: str | None, socket: 
 #   id=oc-seat@fork_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --base cc-…`: a native Claude fork of a seat (including a pre-pass): a trimmed base exits 3 (trimmed_refusal); socket guard (never the base's own socket), the base's model/level/role/cwd/agent/program, --variant on the launch line (cache kept), --model warned (re-writes the base's cache), labels kind fork + seat_base + its own launch stamp (oc_seat.fork; --row, else the socket's role), the first message naming its own id, its job socket and that the base's socket is not its own; oc_claude.start(fork_from) runs the quota guard and seat cap → cc-…. Its labels and record fields come from engine.meta.vocab, its line from --line or its socket's title.,
+#   comment=`oc_seat fork --base cc-…`: a native Claude fork of a seat (including a pre-pass): a trimmed base exits 3 (trimmed_refusal); socket guard (never the base's own socket), the base's model/level/role/cwd/agent/program, --variant on the launch line (cache kept), --model warned (re-writes the base's cache), labels kind fork + seat_base + its own launch stamp (oc_seat.fork; --row, else the socket's role), the first message naming its own id, its job socket and that the base's socket is not its own, and asking for its result boundary's attribution line (P3 E1.3: its UUID chosen before the send, the boundary kept with the first-input record, as fork_agy does); oc_claude.start(fork_from) runs the quota guard and seat cap → cc-…. Its labels and record fields come from engine.meta.vocab, its line from --line or its socket's title.,
 # ]
 def fork_claude(a) -> int:
     """Fork a Claude seat natively: a new top-level Claude Code session holding the base's whole conversation (Claude
@@ -1742,13 +1742,18 @@ def fork_claude(a) -> int:
         print(f"🍴 FORK {execution_id} · fork of {base} · {agent or '—'} ({choice['model_ref']} · Claude Code on Max) · "
               f"socket {a.socket}" + (f" · lead {parent}" if parent else ""), flush=True)
 
+    mid = str(uuid.uuid4())                             # the input UUID, chosen before the send (P3 E1.3)
+    boundary, asks = result_stamp(eid, a.socket, mid, None)
+    prompt = fork_claude_prompt(sid=eid, base=base, base_socket=record.get("socket"), socket=a.socket,
+                                program=program) + "\n\n" + asks
     with claude_hints():
+        first = record_first_input(eid, "claude", prompt, send_stamp_for("launch", leg=1, socket=a.socket, line=line),
+                                   socket=a.socket, message_id=mid, result_boundary=boundary)
         res = oc_claude.start(socket_guard=not a.force, model=choice["model"], effort=choice["effort"], system_prompt=None,
-                              prompt=fork_claude_prompt(sid=eid, base=base, base_socket=record.get("socket"),
-                                                        socket=a.socket, program=program),
+                              prompt=first["text"],
                               role=record["role"], cwd=record["cwd"], **provenance, agent=agent,
                               context_target=a.target, labels=labels, execution_id=eid, on_id=announce,
-                              fork_from=base, stamp=send_stamp_for("launch", leg=1, socket=a.socket, line=line))
+                              fork_from=base, stamp=first["stamp"], message_uuid=first["message_id"])
     if rec is not None:
         rec.update(session=eid, socket=a.socket, agent=agent, root=program, allocation="created", ignited=True)
     print(f"   first message {res['message_uuid'][:8]} · "
@@ -2793,7 +2798,7 @@ def result_stamp(session: str, socket: str, input_id: str, attachment: str | Non
 #   id=oc-seat@record_first_input,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Persist the exact first input and preallocated session/message ids before creation. Antigravity also retains its current Result attribution in that same record before host contact; existing backend behavior stays unchanged.,
+#   comment=Persist the exact first input and its session/message ids before the send (fresh quick starts before creation). Every runtime's start that names a socket keeps its result boundary (P3 E1.3) in that same record; Antigravity requires the record before host contact; existing backend behavior stays unchanged.,
 # ]
 def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *, socket: str,
                        message_id: str | None = None, result_boundary: dict | None = None) -> dict:
@@ -2842,6 +2847,8 @@ def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *,
 def finish_first_input(sid: str, *, host=None, out: Callable = print) -> dict:
     """Finish the first message of a session a fresh quick start created (start_quick, start_quick_claude), by the
     record that start wrote before the session existed → {"session", "backend", "message_id", "state", "sent"}.
+    Dispatches and forks write the same record before their first send (P3 E1.3: it keeps their result boundary); an
+    OpenCode fork's copied history already holds inputs, so its record is refused here as not first.
     Already received (OpenCode: the msg_ id pending in the inbox or delivered in the history, prompt_evidence; Claude:
     the host holds a receipt for the UUID): nothing is sent. Not there: it is sent once, the recorded text and stamp
     under the recorded id, so the native owner admits it once even if the original send was admitted and only its
@@ -3071,7 +3078,7 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
 #   role=start_quick_fork,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Copy a verified OpenCode message-boundary snapshot into a quick worker and replace inherited Manager relationships with the new socket's vocab metadata. Existing model admission covers fork optional model switch and first send; allocation is reported before delivery and source history remains intact.,
+#   comment=Copy a verified OpenCode message-boundary snapshot into a quick worker and replace inherited Manager relationships with the new socket's vocab metadata. Existing model admission covers fork optional model switch and first send; allocation is reported before delivery and source history remains intact. The first send goes under a msg_ id minted before it, whose result boundary (P3 E1.3, result_stamp) is kept in the first-input record and whose attribution line the prompt asks for.,
 # ]
 def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
                      title: str | None = None, model: str | None = None, map_handles: list[str] | None = None,
@@ -3124,8 +3131,13 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
             set_model(sid, parse_model_ref(model))
             print(f"⚠️  --model {model}: a model other than the source's rewrites the whole inherited context into its cache "
                   "on the first call")
-        send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handles=map_handles or []),
-             stamp=send_stamp_for("launch", leg=1, socket=socket, line=line))
+        mid = new_message_id(time.time() * 1000)        # the input id, chosen before the send (P3 E1.3)
+        boundary, asks = result_stamp(sid, socket, mid, None)
+        first = record_first_input(sid, "opencode", fork_prompt(sid=sid, socket=socket, program=program,
+                                                                map_handles=map_handles or []) + "\n\n" + asks,
+                                   send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
+                                   message_id=mid, result_boundary=boundary)
+        send(sid, first["text"], stamp=first["stamp"], id=first["message_id"])
     return sid
 
 
@@ -6019,7 +6031,7 @@ def compose_cast_prompt(agent: str) -> dict:
 #   id=oc-seat@start_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Dispatch a fresh top-level worker or lead through its backend owner; OpenCode creates an explicit-model default-location session with program socket line and pre-pass metadata, reports allocation then sends the first prompt under existing admission. A pre-pass reads once for later native forks rather than creating an sb base.,
+#   comment=Dispatch a fresh top-level worker or lead through its backend owner; OpenCode creates an explicit-model default-location session with program socket line and pre-pass metadata, reports allocation, then sends the first prompt under existing admission and under a msg_ id minted before the send, whose result boundary (P3 E1.3, result_stamp) is kept in the first-input record and whose attribution line the prompt asks for. A pre-pass reads once for later native forks rather than creating an sb base.,
 # ]
 def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                    model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -6082,8 +6094,13 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
             allocated(session=sid, socket=socket, agent=agent)
         print(f"🚀 {'LEAD SEAT' if lead else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(explicit, agent)}) · "
               f"fresh, no seat base · socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
-        send(sid, dispatch_prompt(sid=sid, socket=socket, program=program, lead=lead, pre_pass=pre_pass),
-             stamp=send_stamp_for("launch", leg=1, socket=socket, line=line))
+        mid = new_message_id(time.time() * 1000)        # the input id, chosen before the send (P3 E1.3)
+        boundary, asks = result_stamp(sid, socket, mid, None)
+        first = record_first_input(sid, "opencode", dispatch_prompt(sid=sid, socket=socket, program=program, lead=lead,
+                                                                    pre_pass=pre_pass) + "\n\n" + asks,
+                                   send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
+                                   message_id=mid, result_boundary=boundary)
+        send(sid, first["text"], stamp=first["stamp"], id=first["message_id"])
     return sid
 
 
@@ -6091,7 +6108,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
 #   id=oc-seat@start_dispatch_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Starts a fresh Claude Code Max seat with the cast prompt and launch stamp, adding PLAN THEN READ to a pre-pass's first message. The native owner admits and acknowledges the launch, and optional allocated(session, socket, agent) fires at registration before delivery. Labels and record fields through engine.meta.vocab, with the line.,
+#   comment=Starts a fresh Claude Code Max seat with the cast prompt and launch stamp, adding PLAN THEN READ to a pre-pass's first message. Its first input's UUID is chosen before the send and its result boundary (P3 E1.3, result_stamp) kept with the first-input record, the attribution line asked for in the input. The native owner admits and acknowledges the launch, and optional allocated(session, socket, agent) fires at registration before delivery. Labels and record fields through engine.meta.vocab, with the line.,
 # ]
 def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                           model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -6128,12 +6145,18 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
         print(f"🚀 {who} {execution_id} · {agent} ({choice['model_ref']} · Claude Code on Max) · fresh, no seat base · "
               f"socket {socket}" + (" · PRE-PASS" if pre_pass else ""), flush=True)
 
+    mid = str(uuid.uuid4())                             # the input UUID, chosen before the send (P3 E1.3)
+    boundary, asks = result_stamp(eid, socket, mid, None)
     with claude_hints():
+        first = record_first_input(eid, "claude", dispatch_prompt(sid=eid, socket=socket, program=program, lead=lead,
+                                                                  pre_pass=pre_pass) + "\n\n" + asks,
+                                   send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
+                                   message_id=mid, result_boundary=boundary)
         res = oc_claude.start(socket_guard=not force, model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
-                              prompt=dispatch_prompt(sid=eid, socket=socket, program=program, lead=lead, pre_pass=pre_pass),
+                              prompt=first["text"],
                               role="worker", cwd=CAST_CWD, **provenance, agent=agent, context_target=target,
                               labels=labels, execution_id=eid, on_id=announce,
-                              stamp=send_stamp_for("launch", leg=1, socket=socket, line=line))
+                              stamp=first["stamp"], message_uuid=first["message_id"])
     print(f"   first message {res['message_uuid'][:8]} · "
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
@@ -7449,6 +7472,25 @@ def follow_up_prompt(sid: str, socket: str) -> str:
             f"Then read your current socket {socket} and follow it; it may be a new flat leg or the same interrupted piece.")
 
 
+# @beacon[
+#   id=oc-seat@follow_up_text,
+#   slice_labels=opc-seat-lifecycle,opc-program-core,
+#   kind=ast,
+#   comment=P3 E1.3 for follow-ups (TELNDI ruling 1): the text cmd_resume sends, with the result boundary stamped on the follow-up's own input at send time as cmd_resume_agy does. The standard follow-up asks for the attribution line of oc_landing.result_boundary(session, socket, input id chosen before the send) when it names a socket and the seat owes a Result (no result_required false label); a caller's own message (BACK, a relay) is sent unchanged. No first-input record: a follow-up is not a first input.,
+# ]
+def follow_up_text(sid: str, socket: str | None, input_id: str, message: str | None, labels: dict | None) -> str:
+    """A follow-up's text with the result boundary stamped on its own input at send time (P3 [ap:Y1I5DT] E1.3, the
+    Conductor's ruling [ap:TELNDI] 1), exactly as Neon's resume does (cmd_resume_agy): the standard follow-up asks for
+    the boundary's attribution line for ``input_id`` (chosen before the send) when it names a socket and its seat owes
+    a Result (no ``result_required: false`` label); a caller's own ``message`` (BACK, a relay) is sent unchanged."""
+    if message is not None:
+        return message
+    text = follow_up_prompt(sid, socket)
+    if socket and not oc_agy._result_not_required({"labels": labels or {}}):
+        text += "\n\n" + oc_agy.result_instructions(oc_landing.result_boundary(sid, socket, input_id))
+    return text
+
+
 # Typed follow-up capability table owned beside cmd_resume: flipped here when a backend gains follow-up support.
 BACKEND_CAPABILITIES = {
     "opencode": {"resume": True},
@@ -7476,7 +7518,7 @@ def backend_supports_resume(sid: str | None) -> bool:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Send a follow-up to the same native session through its backend owner; OpenCode checks foreground active inventory and context before optional level switch and stamped input, then waits only for new own turns. Pre-pass extension is explicit and a History-trimmed session exits 3 rather than being recreated; existing admission and sender scopes remain intact.,
+#   comment=Send a follow-up to the same native session through its backend owner; OpenCode checks foreground active inventory and context before optional level switch and stamped input, sent under a msg_ id chosen before the send whose result boundary the standard follow-up text asks for (P3 E1.3, follow_up_text, as Neon's resume does), then waits only for new own turns. Pre-pass extension is explicit and a History-trimmed session exits 3 rather than being recreated; existing admission and sender scopes remain intact.,
 # ]
 def cmd_resume(a) -> int:
     """Existing follow-up owner with role-aware context targets; --extend adds background in place and reports the native level,
@@ -7553,9 +7595,10 @@ def cmd_resume(a) -> int:
         if variant != prior:
             set_model(a.sid, {"providerID": provider, "id": model_id, **({"variant": variant} if variant else {})})
         message, sender = getattr(a, "message", None), getattr(a, "sender", None)
-        send(a.sid, follow_up_prompt(a.sid, a.socket) if message is None else message,
+        mid = new_message_id(time.time() * 1000)        # the input id, chosen before the send (P3 E1.3)
+        send(a.sid, follow_up_text(a.sid, a.socket, mid, message, session.get("metadata")),
              stamp=follow_up_stamp(a.sid, a.socket, getattr(a, "row", None), line=getattr(a, "line", None),
-                                   **({"sender": sender} if sender is not None else {})))
+                                   **({"sender": sender} if sender is not None else {})), id=mid)
     rec = getattr(a, "_receipt", None)
     if rec is not None:
         rec.update(session=a.sid, socket=a.socket, agent=agent,

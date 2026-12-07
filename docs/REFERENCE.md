@@ -1692,8 +1692,9 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   follow-up (a send stamp `launch` or `follow-up`, the session's `assignment`) reopens it as `running` until its own
   Result; a question does not. OpenCode's phase is one decision, `engine.meta.opencode.observe` (through
   `oc_seat.wait_phase`): a pending inbox reads `waiting`, an unreadable work read `unknown`, archive is a fact and
-  only a 404 is `gone`; the step reads OpenCode before the Claude host and an idle session's inbox when it is updated
-  (CF-06). Session rows take a store-wide `version` under an index identity (`index.session_changes`). Each start
+  only a 404 is `gone`; the step commits OpenCode's sessions, events and cursor in their own `meta` transaction
+  before the Claude host is first asked (P3 E1.2: a host that never answers delays no OpenCode card; the rest of
+  the pass is planned with them in memory) and reads an idle session's inbox when it is updated (CF-06). Session rows take a store-wide `version` under an index identity (`index.session_changes`). Each start
   stamps `lifetime_class` (`vocab`, a Manager's launch labels `manager`; SessionView reads it, `unknown` unstamped);
   `Meta.claims(ids)` reads standing, base and watch claims (a base claim only while the session is a value in the
   seat-base map `packages/seatbases.json`, P3 [ap:Y1I5DT] E1.4); `engine.meta.holds.decider(kind, ref, attested)` is
@@ -1706,11 +1707,14 @@ records: watches, commitments, the death and hang signals, and the rules in `con
   Claude and Neon sessions as holds on their cards (`seat_turn.hold`; a watch claim never), releases a hold whose claim
   ended with a record (a handover or stand-down; leaving the seat-base map) with decider `keeper`, and records a hold
   whose claim is gone with no record on two passes as `hold.orphaned`. It does nothing until the host lists `hold`
-  (`health.implemented`, `antigravity_operations`); `seat_turn.hold`, `release` and `close` answer `not_advertised`
+  (`health.implemented`, `antigravity_operations`, read once a minute while neither lists it, then once a pass);
+  `seat_turn.hold`, `release` and `close` answer `not_advertised`
   until then, with no fallback, and refuse OpenCode (`no_holds`, `no_process`). `oc.sh seat close ID [--force]
   [--why REF] [--decider dan|manager]` is the by-hand close: the calling session's decider, its private binding passed
   for the host to prove; with no calling session `--decider` is required. Every start that names a socket stamps
-  `oc_landing.result_boundary` (Neon's starts and both quick starts so far) and keeps it with its first-input record.
+  `oc_landing.result_boundary` on the input it sends, its id chosen before the send (P3 E1.3): fresh starts,
+  dispatches and forks keep it with their first-input record, and an OpenCode follow-up (`resume`) stamps
+  its own input.
 - **The files:** each program's diary (`events.jsonl`, its journal events, appended) and shape (`shape.json`) under
   `‹library_dir›/engine/programs/‹program›/`, written by the keeper's Program Core step. They are exports, rebuildable,
   never read to decide anything; backed up as group L ([backup](backup.md)).

@@ -10,8 +10,10 @@ from contextlib import redirect_stdout
 
 import pytest
 
+import oc_agy
 import oc_backend
 import oc_claude
+import oc_landing
 import oc_seat
 from oc_backend import SeatError
 from test_oc_claude import FakeHost, S, ThreadHost, done_receipt, eid_of, live
@@ -96,8 +98,11 @@ def test_a_cc_base_is_forked_natively_with_the_base_choices_and_its_own_first_me
     assert "pre_pass" not in labels                                             # a fork is not a base
     assert labels["title"].startswith("[ap:ROOT]-002 ▸ fork · [ap:FORK1] · PROMPT AUTHOR")
     eid = next(e for e in host.records if e != base)
+    first = json.loads(oc_seat.first_input_path(eid).read_text(encoding="utf-8"))   # P3 [ap:Y1I5DT] E1.3
     assert host.sent[-1] == oc_seat.fork_claude_prompt(sid=eid, base=base, base_socket="[ap:BASE]",
-                                                       socket="[ap:FORK1]", program="[ap:ROOT]")
+                                                       socket="[ap:FORK1]", program="[ap:ROOT]") + "\n\n" + \
+        oc_agy.result_instructions(oc_landing.result_boundary(eid, "[ap:FORK1]", first["message_id"]))
+    assert first["message_id"] in host.receipts                                  # sent under its recorded uuid
     assert host.sent[-1].startswith(f"You are a FORK (session {eid}) of {base} in program [ap:ROOT].")
     assert "The base's socket [ap:BASE] is not yours to write." in host.sent[-1]
     assert host.sent[-1].count(oc_seat.PLAN_THEN_READ) == 1

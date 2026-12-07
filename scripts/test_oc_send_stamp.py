@@ -180,7 +180,7 @@ def test_resume_sends_the_follow_up_stamp_on_opencode(monkeypatch):
     monkeypatch.setattr(oc_seat, "seat_context", lambda *a, **k: (1, 100, 0.65))
     monkeypatch.setattr(oc_seat, "split_session_turns", lambda s, m: ([], []))
     monkeypatch.setattr(oc_seat, "seal_warning", lambda p: None)
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text, stamp=None: sent.append(stamp))
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text, stamp=None, **k: sent.append(stamp))
     monkeypatch.setattr(oc_seat, "follow_up_leg", lambda sid: 2)
     monkeypatch.setattr(oc_seat, "stamp_sender", lambda: ("cc-cond", "conductor"))
     a = SimpleNamespace(sid="ses_w", socket="[ap:LEG002]", model=None, variant=None, window=None, land_by=None,
@@ -219,7 +219,8 @@ def relay_resume_fixture(monkeypatch, backend):
     monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [])
     monkeypatch.setattr(oc_seat, "seat_context", lambda *a, **k: (80 if seen["context"] else 1, 100, .65))
     monkeypatch.setattr(oc_seat, "split_session_turns", lambda *a: ([{}, {}], []))
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **kw: seen["sent"].append((text, kw["stamp"])))
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **kw: seen["sent"].append((text, kw["stamp"]))
+                        or seen.setdefault("ids", []).append(kw.get("id")))
     monkeypatch.setattr(oc_seat, "do_wait",
                         lambda sid, maximum, **kw: seen["waits"].append((sid, maximum, kw)) or 2)
     monkeypatch.setattr(oc_seat, "claude_parent", lambda sid: (sid, {"labels": seen["metadata"]}))
@@ -232,6 +233,7 @@ def relay_resume_fixture(monkeypatch, backend):
             raise SeatError("Context target reached", exit_code=3)
         assert kw["force"] is False
         seen["sent"].append((text, kw["stamp"]))
+        seen.setdefault("ids", []).append(kw.get("message_uuid"))
     monkeypatch.setattr(oc_claude, "follow_up", follow_up)
     monkeypatch.setattr(oc_claude, "wait",
                         lambda sid, **kw: seen["waits"].append((sid, kw["max_s"], {})) or 2)
@@ -246,7 +248,11 @@ def test_relay_resume_inputs_preserve_absent_bytes_and_override_both_fields(monk
             args.message, args.sender = "BACK from the relay\nL2: fix the addendum", ("oc_relay", "script")
         assert oc_seat.cmd_resume(args) == 2
         text, stamp = seen["sent"][-1]
-        assert text == (args.message if custom else oc_seat.follow_up_prompt(args.sid, args.socket))
+        # the standard follow-up asks for its own input's result boundary (P3 [ap:Y1I5DT] E1.3); a relay's text is its own
+        assert text == (args.message if custom else oc_seat.follow_up_text(args.sid, args.socket, seen["ids"][-1], None,
+                                                                            {}) if backend == "opencode"
+                        else oc_seat.follow_up_prompt(args.sid, args.socket))
+        assert seen["ids"][-1] or backend == "claude"                    # its input id, chosen before the send
         assert stamp == {"v": 1, "kind": "follow-up", "sender": "oc_relay" if custom else "cc-conductor",
                          "sender_kind": "script" if custom else "conductor", "leg": 4,
                          "socket": "[ap:SOCKET]", "row": "IMPL.primary"}
