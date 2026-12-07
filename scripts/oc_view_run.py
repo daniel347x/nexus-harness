@@ -75,6 +75,25 @@ def owner_alive(run):
     return bool(start is not None and process_start(run.get("ownerPid")) == str(start))
 
 
+def owner_gone(run, *, root=None) -> bool:
+    """True only for a receipt that is not terminal and has no running owner: its witness (ownerPid, ownerStart) names
+    no live, non-zombie process, read again under the program lock that request() holds while it records a respawned
+    owner. Nothing finishes such a receipt until a look (request) resumes its owner, so a waiter reports it instead of
+    re-arming forever. Unreadable is never proof: False."""
+    from oc_view_cache import Cache, _process_matches
+    if not run or run.get("state") in TERMINAL or not run.get("program") or not run.get("runId") or \
+            _process_matches(run.get("ownerPid"), run.get("ownerStart")):
+        return False
+    try:
+        cache = Cache(run["program"], root=root)
+        with cache.lock():
+            latest = cache.load_run(run["runId"])
+    except OSError:
+        return False
+    return bool(latest) and latest.get("state") not in TERMINAL and \
+        not _process_matches(latest.get("ownerPid"), latest.get("ownerStart"))
+
+
 def _normal(handle):
     value = str(handle).strip()
     return value.upper() if re.fullmatch(r"\[ap:[a-z0-9]+\]", value, re.I) else value.lower()
