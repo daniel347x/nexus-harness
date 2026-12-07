@@ -362,7 +362,7 @@ def test_case_1_a_session_on_the_socket_is_waited_on_by_id(monkeypatch, opencode
     done_receipt(host, rec["execution_id"], text="THE WORKER'S LAST WORD")
     code, out = cli(monkeypatch, "wait", "--socket", SOCK)
     assert code == 0 and f"waiting on {rec['execution_id']}" in out and "THE WORKER'S LAST WORD" in out
-    assert "🔋" in out                                        # the id wait's own done line and quota line
+    assert f"✅ {rec['execution_id']} done" in out and "🔋" not in out
 
     seen = {}
     monkeypatch.setattr(oc_seat, "do_wait", lambda sid, max_s, superseded=None: seen.update(sid=sid, max=max_s) or 2)

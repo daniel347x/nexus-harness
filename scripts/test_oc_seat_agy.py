@@ -462,7 +462,7 @@ def test_required_incomplete_delivery_is_never_success(host, delivery_state, cap
         {"result_id": "result-1", "tool_call_id": "call-1", "source_bytes": 323239,
          "state": delivery_state, "reason": "No consuming invocation proof"}]})
     assert oc_seat.main(["wait", eid, "--max", "0"]) == 4
-    assert oc_seat.main(["info", eid]) == 0
+    assert oc_seat.main(["info", eid, "--diagnostics"]) == 0
     output = capsys.readouterr().out
     assert delivery_state in output and "call-1" in output and "323239" in output
 

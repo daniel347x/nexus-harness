@@ -233,3 +233,56 @@ def test_seat_info_opencode_concise_default_and_tail_opt_in(monkeypatch):
     with redirect_stdout(buf2):
         assert oc_seat.main(["info", "ses_trim1", "--tail", "500"]) == 0
     assert "---\nOpenCode final reply words." in buf2.getvalue()
+
+
+def test_seat_wait_opencode_caps_turns_to_last_three_and_all_shows_every_turn(monkeypatch):
+    turns = [
+        {"type": "assistant", "cost": 0.001,
+         "tokens": {"input": 100, "output": 20, "cache": {"read": 1000 * (i + 1), "write": 0}},
+         "time": {"created": 1000 + i, "completed": 1001 + i},
+         "content": [{"type": "text", "text": f"turn {i} reply"}]}
+        for i in range(10)
+    ]
+    msgs = turns + [{"type": "idle", "outcome": "succeeded"}]
+    session = {"id": "ses_w1", "metadata": {"kind": "seat"}, "time": {"created": 500}}
+    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
+    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
+    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("done", msgs, "", session))
+    monkeypatch.setattr(oc_seat, "oc_request", lambda m, p, *a: (200, session))
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert oc_seat.do_wait("ses_w1", 5) == 0
+    out = buf.getvalue()
+    assert "10 turn(s)" in out
+    assert "turn  7:" in out and "turn  8:" in out and "turn  9:" in out
+    assert "turn  0:" not in out and "turn  6:" not in out
+    assert "+7 more turns · --all" in out
+    assert "---\nturn 9 reply" in out
+
+    buf_all = io.StringIO()
+    with redirect_stdout(buf_all):
+        assert oc_seat.do_wait("ses_w1", 5, all_turns=True) == 0
+    out_all = buf_all.getvalue()
+    assert "turn  0:" in out_all and "turn  9:" in out_all and "+7 more turns" not in out_all
+
+
+def test_seat_wait_neon_dedupes_attention_and_wait_turn_done_omits_settlement():
+    rec = _agy_record(phase="attention")
+    host = FakeAgyHost(rec)
+    out: list[str] = []
+    assert oc_agy.wait(EID_AGY, host=host, out=out.append, max_s=0) == 4
+    text = "\n".join(out)
+    assert "historical delivery retained; a later native checkpoint changed current residency (×2)" in text
+    assert "native checkpoint changed inline result residency (×4)" in text
+    assert "more reasons omitted" not in text
+    assert "native settlement:" not in text
+    assert f"inspect: oc.sh seat info {EID_AGY} --diagnostics" in text
+
+    done_rec = _agy_record(phase="done", reasons=[], complete=True, req_inc=False)
+    host2 = FakeAgyHost(done_rec, reply={"completed": True, "text": "Fork done report."})
+    out2: list[str] = []
+    collected: list[str] = []
+    assert oc_agy.wait_turn(EID_AGY, host=host2, out=out2.append, max_s=0, result_text=collected) == 0
+    assert out2 == [f"· {EID_AGY} turn ended", "Fork done report."]
+    assert collected == ["Fork done report."]

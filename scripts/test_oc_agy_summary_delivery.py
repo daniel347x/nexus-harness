@@ -196,13 +196,14 @@ def test_with_delivery_the_wait_summary_is_complete_from_the_pages():
                        for n in (99, 199, 299, 399))]
 
 
-def test_with_delivery_a_wait_prints_the_complete_summary_and_decides_on_the_scalars():
+def test_with_delivery_a_wait_is_concise_and_decides_on_the_scalars():
     row, results = h1_record(), h1_results()
     host, out = H1Host(row, results), []
     assert oc_agy.wait(EID, host=host, out=out.append, max_s=0) == oc_backend.EXIT_ATTENTION
     text = "\n".join(out)
-    assert "required incomplete count 250" in text and "showing 3 of 450" in text
-    assert [p["operation"] for _, p in host.calls] == ["state"] + ["delivery"] * 5
+    assert "NEEDS ATTENTION" in text and "delivery: incomplete (250/450)" in text
+    assert f"info {EID} --diagnostics" in text and "native settlement:" not in text
+    assert [p["operation"] for _, p in host.calls] == ["state"]
 
 
 def test_with_delivery_info_shows_every_result_and_the_counts():

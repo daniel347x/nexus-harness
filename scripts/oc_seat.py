@@ -297,7 +297,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
+from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_list, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
                        oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid, resolve_session_id,
                        split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,
@@ -6593,10 +6593,10 @@ def _turn_end(sid: str):
 #   role=do_wait,
 #   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=Poll OpenCode TurnEnd and proxy facts after an initial 3 s and then 5 s gaps, with one extra settling lap after waiting. Preserve own-turn accounting and 0/2/4/5/9 outcomes; final-text collection leaves report success to its caller. Proxy facts never interrupt, archive or delete.,
+#   comment=Poll OpenCode TurnEnd and proxy facts after an initial 3 s and then 5 s gaps, with one extra settling lap after waiting. Caps printed turn lines to the last 3 via oc_common.cap_list (--all shows every turn), preserves own-turn accounting and 0/2/4/5/9 outcomes, and never interrupts, archives or deletes.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
-            result_text: list[str] | None = None) -> int:
+            result_text: list[str] | None = None, *, all_turns: bool = False) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
     `after` own turns, so only the follow-up's turns/cost/text are reported. Any cache account remains explicitly
     the original fork's first NEW call, derived before slicing, not a follow-up warmth claim.
@@ -6624,7 +6624,7 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
                 return oc_backend.EXIT_HANDED_OVER
             turn = _turn_end(sid)     # the adapter's turn end: one wait_phase read
             phase, msgs = turn.phase, turn.evidence.get("messages") or []
-            reason = "; ".join(turn.reasons[1:] if turn.error else turn.reasons)   # an error's own line: once, below
+            reason = "; ".join(_dedupe_reasons(turn.reasons[1:] if turn.error else turn.reasons))   # an error's own line: once, below
             if phase == "gone":
                 raise SystemExit(f"❌ {sid}: {reason}")
             if phase == "unknown" and reason != said:
@@ -6679,18 +6679,23 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
         if inherited:
             copied_cost = sum(msg_cost(m) for m in inherited)
             print(f"   excludes ${copied_cost:.4f} copied history ({len(inherited)} turn(s)); charged in the source session(s)")
-        for k, m in enumerate(asst):
+        shown_turns, more_turns = cap_list(
+            list(enumerate(asst)), None if all_turns else 3, tail=True, flag="--all", noun="turns"
+        )
+        for k, m in shown_turns:
             try:
                 print(fmt_turn(k, m))
             except (ValueError, TypeError, AttributeError, OverflowError):
                 print(f"    turn {k:>2}: token details unavailable · ${msg_cost(m):.4f}")
+        if more_turns:
+            print(f"   {more_turns}")
         if account_line:
             print(account_line)
         final = msg_text(asst[-1]).strip() if asst else ""
         if result_text is not None:
             result_text.append(final)
         if final:
-            print("-" * 96)
+            print("---")
             print(final[-tail:])
         manager = meta.get("fork_source") == "manager"
         if manager and not final:
@@ -7382,7 +7387,8 @@ def _wait_target(a, sid, claude, caller, forklift) -> int:
             elif oc_backend.is_agy_handle(sid):
                 code = oc_agy.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None, tail=tail)
             else:
-                code = do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=tail)
+                code = do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=tail,
+                               **({"all_turns": True} if getattr(a, "all", False) else {}))
         if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION) and not oc_backend.is_agy_handle(sid):
             quick_result(sid)
         return rang(sid, code, wait=rearm)
@@ -8359,6 +8365,7 @@ def parser() -> argparse.ArgumentParser:
                    "for its one quick program's stop (a full program still rings at launch)")
     w.add_argument("--tail", type=int, default=None, help="Final-message characters (default 1500; a Manager's "
                     "wait 20000, as a fork bell's); applies to either backend, --fork always uses 20000")
+    w.add_argument("--all", action="store_true", help="show every turn line on OpenCode waits (default: last 3)")
     w.set_defaults(fn=cmd_wait)
     st = sub.add_parser("state", help="deterministic, non-blocking lifecycle state for any seat (cc-…, ses_…, agy-…)")
     st.add_argument("sid", help="session id (exact or unique prefix for cc-/agy-; exact id for OpenCode)")
