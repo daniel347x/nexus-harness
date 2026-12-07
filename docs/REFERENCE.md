@@ -2466,7 +2466,7 @@ OpenRouter start still runs as asked). It warns and never refuses; an unreadable
 `OC_SEAT_POSTURE=off` (the test suite's setting) skips it. Quick Conductors keep Opus first; posture never suggests
 Kimi, but an explicit Kimi choice is allowed. A helper (`--helper` or `--parent-seat`) instead chooses among the four
 DeepSeek subscription pools by room left at start, even without a program: coldest posture band first, with ladder
-order breaking ties. Wall pools and the program's `closed:` families are skipped; its closed set is the allocator's
+order breaking ties. Wall pools and the program's `closed:` families are skipped (and helpers of a background parent or background helper stamp also skip Neon through `background_seat_policy`, while ordinary helpers keep Neon); its closed set is the allocator's
 look unioned with the line its Conductor records in ConductorState `allocator:` or `quick_state.allocator`.
 An agent name alone does not pin a pool: fixed-pool starts, including live proofs and tests, pass `--model`, or the
 program closes the other DeepSeek families. A known closure still binds that model. New helper bases choose at

@@ -488,3 +488,16 @@ def test_ordinary_worker_ladders_keep_neon_in_step_down_and_next_open(agents, la
     pick = sp.next_open(ladder, ladders, {**OPEN, "chatgpt": "hot", "neon": None}, families,
                         short_family="chatgpt", agents=agents)
     assert pick is not None and pick[0] == "neon-xhigh"
+
+
+def test_step_down_forbid_neon_flag_skips_neon_on_helpers_ladder(agents):
+    """Desk-399 follow-up: forbid_neon=True lets a background parent's helper skip Neon on the shared helpers ladder."""
+    families = sp.call_families()
+    ladders = {"helpers": {"preferred": ["ds41go-flash", "neon-xhigh", "sol61-xhigh"]}}
+    rung = sp.step_down("quick-ds41go-flash", {"go"}, ladders, families, agents=agents, forbid_neon=True)
+    assert rung is not None and rung.agent == "quick-sol61-xhigh"
+    assert "neon-xhigh (Neon forbidden for standing or background work)" in rung.passed
+    assert sp.step_down("quick-ds41go-flash", {"go", "chatgpt"}, ladders, families,
+                        agents=agents, forbid_neon=True) is None
+    ordinary = sp.step_down("quick-ds41go-flash", {"go"}, ladders, families, agents=agents)
+    assert ordinary is not None and ordinary.agent == "quick-neon-xhigh"
