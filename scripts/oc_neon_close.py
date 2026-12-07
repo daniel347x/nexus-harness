@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc.sh neon_close — a by-hand stop-gap: close idle Neon (Antigravity) sessions without loading the host.
+"""oc.sh neon_close — a native Neon process census and a by-hand idle-close stop-gap.
 
 Design rev 2.1 [ap:E7O4O0] §9 proposal 2 (with §4.2 and §4.6): until automatic Neon closing exists, an operator
 closes the settled seats of finished work by hand with the existing idle-guarded close (`oc_agy.close`). A close ends
@@ -10,6 +10,7 @@ and it is not the fix: the collector of design §4.2 is.
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh neon_close           # dry run
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh neon_close --apply   # close them
     bash …/oc.sh neon_close --apply --max 20                                                             # a first batch
+    bash …/oc.sh neon_close --open --json                    # live agy processes, with stored names; never closes
 
 Host-light by construction:
   * Candidates come from the host's stored, paged `changes` feed: stored cards, no transcript read, no reconciliation,
@@ -35,7 +36,8 @@ Never a Manager, a standing seat, a parked base, or a session with no lifetime c
 host does not own (legacy pipe transport, uncertain ownership) are listed apart: `oc_agy.close` refuses them by design.
 A plain `oc_seat.sh wait` run in a background shell is stored nowhere; only its process command line can show it.
 
-Every run writes one JSONL log under ~/.local/state/opencode-companion/neon-close/.
+Close dry runs and apply runs write one JSONL log under ~/.local/state/opencode-companion/neon-close/.
+The read-only --open census writes no log and does not enter the close path.
 """
 from __future__ import annotations
 
@@ -192,19 +194,121 @@ def stored_waiters(path=None) -> tuple[dict | None, str | None]:
     return facts, None
 
 
-def process_lines(proc: Path = Path("/proc")) -> list[str]:
-    """Command lines of the companion's scripts now running (a CLI wait, a doorbell, a steer), never this process."""
-    lines, me = [], os.getpid()
+# @beacon[
+#   id=oc-neon-close@process_rows,
+#   slice_labels=opc-neon-host,
+#   kind=ast,
+#   comment=Read the machine's process argv once for both the by-hand close's waiter lines and the login button's exact agy executable count. Ignore vanished processes and empty kernel or zombie command lines; an unreadable process table is an error, never a zero.,
+# ]
+def process_rows(proc: Path = Path("/proc")) -> list[dict]:
+    """One process-table reading; argv[0], not a loose command-line match, identifies a Neon process."""
+    rows = []
     for entry in proc.iterdir():
-        if not entry.name.isdigit() or int(entry.name) == me:
+        if not entry.name.isdigit():
             continue
         try:
-            text = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
-        except OSError:
+            raw = (entry / "cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
             continue
+        argv = [part.decode("utf-8", "replace") for part in raw.rstrip(b"\0").split(b"\0")]
+        if argv[0]:
+            rows.append({"pid": int(entry.name), "argv": argv})
+    return sorted(rows, key=lambda row: row["pid"])
+
+
+def process_lines(proc: Path = Path("/proc")) -> list[str]:
+    """The shared process reading filtered to companion waiter command lines, never this process."""
+    lines = []
+    for row in process_rows(proc):
+        if row["pid"] == os.getpid():
+            continue
+        text = " ".join(row["argv"])
         if ("oc_" in text or "oc.sh" in text) and "oc_neon_close" not in text and "neon_close" not in text:
             lines.append(text)
     return lines
+
+
+def session_name(card: dict, programs) -> tuple[str | None, str]:
+    """A program handle and phrase, else an explicitly known standing role, else quick session."""
+    if core := program_core(card):
+        program = f"[ap:{core}]"
+        try:
+            saved = programs.load(core) if programs is not None else None
+        except (OSError, ValueError):
+            saved = None
+        return program, (saved or {}).get("title") or card.get("program_title") or "program title unavailable"
+    labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
+    roles = {"inbox": "inbox", "desk": "Desk", "allocator": "allocator", "engine": "engine",
+             "wallclock_optimizer": "wall-clock once-over", "wall_clock_optimizer": "wall-clock once-over",
+             "wallclock_once_over": "wall-clock once-over", "optimizer": "optimizer"}
+    for value in (labels.get("standing_role"), labels.get("session_role"), labels.get("seat_role"),
+                  labels.get("memory_role"), labels.get("kind"), card.get("role")):
+        key = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if key in roles:
+            return None, roles[key]
+    # These are the launcher's typed rows, not a guess from a title or socket note.
+    for row, label in (("MGR_TOOL.inbox", "inbox"), ("MGR_TOOL.allocator", "allocator"),
+                       ("ANALYST.wallclock", "wall-clock once-over")):
+        if labels.get("row") == row:
+            return None, label
+    return None, "quick session"
+
+
+# @beacon[
+#   id=oc-neon-close@open_sessions,
+#   slice_labels=opc-neon-host,opc-pane,
+#   kind=ast,
+#   comment=The login button's read-only census counts live process argv[0] exactly agy or a path ending /agy, independently of host records. Only those processes' execution IDs get keyed stored select reads for program or standing-role names; name lookup failures cannot alter a completed count. No history walk, close, native launch, cache or count timeout. An unreadable process table never becomes zero.,
+# ]
+def open_sessions(*, proc: Path = Path("/proc"), connect=None, programs=None, clock=time.time) -> dict:
+    """Count native processes first; host cards enrich their names and never decide the count."""
+    try:
+        live = [row for row in process_rows(proc)
+                if row["argv"][0] == "agy" or row["argv"][0].endswith("/agy")]
+    except OSError as error:
+        return {"schemaVersion": 1, "ok": False, "error": f"Neon process count unavailable ({type(error).__name__})"}
+    result = {"schemaVersion": 1, "ok": True, "count": len(live), "readAt": int(clock() * 1000), "sessions": []}
+    host, host_error, names = None, None, {}
+    for row in live:
+        eid = None
+        try:
+            # Whitelist one public identity. Never return the environment, private binding, or argv.
+            for item in (proc / str(row["pid"]) / "environ").read_bytes().split(b"\0"):
+                if item.startswith(b"AGY_CONTEXT_EXECUTION_ID="):
+                    value = item.split(b"=", 1)[1].decode("ascii", "replace")
+                    if re.fullmatch(r"agy-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+                        eid = value
+                    break
+        except OSError:
+            pass  # The process is counted even when its naming metadata cannot be read.
+        entry = {"pid": row["pid"], "execution_id": eid, "program": None,
+                 "label": "quick session", "onHostList": False if eid is None else None}
+        if eid:
+            if host is None and host_error is None:
+                try:
+                    host = (connect or oc_agy.connect)(wait=False)
+                except Exception as error:  # Naming is optional; a completed process count must survive it.
+                    host_error = f"Host names unavailable ({type(error).__name__})"
+            if host is not None:
+                try:
+                    if eid not in names:
+                        names[eid] = fresh_card(host, eid)
+                    card = names[eid]
+                    entry["onHostList"] = card is not None
+                    if card is not None:
+                        core = program_core(card)
+                        if core:
+                            entry["program"], entry["label"] = f"[ap:{core}]", "program title unavailable"
+                        if programs is None and core:
+                            from program_cards import ProgramCards
+                            programs = ProgramCards()
+                        entry["program"], entry["label"] = session_name(card, programs)
+                except Exception as error:  # The host/store can fail to name a process without hiding it.
+                    entry["namingError"] = f"Session name unavailable ({type(error).__name__})"
+        if host_error and eid:
+            entry["namingError"] = host_error
+        result["sessions"].append(entry)
+    return result
 
 
 def local_facts() -> dict:
@@ -462,11 +566,13 @@ def table(rows: list[dict]) -> list[str]:
 #   id=oc-neon-close@main,
 #   slice_labels=opc-neon-host,
 #   kind=ast,
-#   comment=oc.sh neon_close, the by-hand stop-gap of design §9 proposal 2 until automatic Neon closing exists: dry run by default; --apply closes eligible sessions one at a time by exact id and generation with only_if_idle, 2 s apart. Candidates from the stored paged changes feed and keyed receipt reads only; owner and waiter facts from local stores; host health before, after the census, every ten closes and after, stopping past 2 s loop lag; one run at a time; a JSONL log per run.,
+#   comment=oc.sh neon_close: --open --json is the login button's read-only exact native process count with keyed stored names and no host-history walk. Otherwise the by-hand close remains dry run by default; --apply closes eligible sessions one at a time by exact id and generation with only_if_idle, 2 s apart. Candidates from stored changes and keyed receipts; owner and waiter facts from local stores; host health checks, one close run at a time and a JSONL log per close run stay unchanged.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh neon_close", description=__doc__.split("\n\n")[0])
     parser.add_argument("--apply", action="store_true", help="close the eligible sessions (default: dry run)")
+    parser.add_argument("--open", action="store_true", help="count live agy processes and name them; never close anything")
+    parser.add_argument("--json", action="store_true", help="JSON output for --open")
     parser.add_argument("--max", type=int, default=None, help="close at most N this run")
     parser.add_argument("--grace-minutes", type=float, default=GRACE_MINUTES,
                         help="minutes since the last turn's response (default 15, the design's job grace)")
@@ -474,6 +580,24 @@ def main(argv=None) -> int:
     parser.add_argument("--page-size", type=int, default=PAGE_SIZE, help="stored cards per census page")
     parser.add_argument("--all", action="store_true", help="also list the sessions already closed")
     args = parser.parse_args(argv)
+    if args.open:
+        if args.apply:
+            parser.error("--open never closes sessions; it cannot be combined with --apply")
+        reading = open_sessions()
+        if args.json:
+            print(json.dumps(reading, ensure_ascii=False))
+        elif not reading["ok"]:
+            print(reading["error"])
+        else:
+            count = reading["count"]
+            print(f"{count} Neon sessions open: " + ("safe to sign in" if count == 0 else "not safe to sign in"))
+            for row in reading["sessions"]:
+                name = f"{row['program']} · {row['label']}" if row["program"] else row["label"]
+                suffix = " · not on the host's list" if row["onHostList"] is False else ""
+                print(f"  {name} · PID {row['pid']}{suffix}")
+        return 0 if reading["ok"] else 1
+    if args.json:
+        parser.error("--json requires --open")
     if args.max is not None and args.max < 1 or args.page_size < 1:
         parser.error("--max and --page-size are positive")
 

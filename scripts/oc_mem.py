@@ -190,7 +190,7 @@ def dispatch(module, name, args, cfg):
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Updates all sources and keywords under the ingest lock then applies immediate L1-L2 and hourly L3-L6 vectors across every needed level; records fresh and deferred pages and advances only covered source observations.,
+#   comment=Updates all sources and keywords under ingest.lock, taken non-blocking (a second ingest, such as the Desk's level-5 child while the 15-minute timer runs, prints skipped and exits 0), then applies immediate L1-L2 and hourly L3-L6 vectors across every needed level; records fresh and deferred pages, advances only covered source observations, and appends one line to ingest.log.,
 # ]
 def cmd_ingest(args, cfg):
     """Index every change now; apply vector cadence before recording covered pages."""
@@ -563,7 +563,7 @@ def cmd_selftest(args, cfg):
 #   id=opc-memory@main,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Dispatches memory reads and ingest without implicit conversion; compact runs before opening the configured index so a backup-copy proof cannot write live data or start timers.,
+#   comment=Dispatches memory reads and ingest without implicit conversion; every command but compact first opens the index read-write through store.open_index (search, show and walk included: 'index cannot be opened', exit 1, when its open fails); compact runs before that open so a backup-copy proof cannot write live data or start timers.,
 # ]
 def main(argv=None):
     """Dispatch explicit conversion before ordinary index open; keep timer ingest unchanged."""

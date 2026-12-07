@@ -856,9 +856,9 @@ async def link_human(wf, page: str, line: str, ident: str) -> str:
 
 # @beacon[
 #   id=oc-html@land_report,
-#   slice_labels=opc-html-report,opc-basic,
+#   slice_labels=opc-html-report,opc-basic,opc-export,
 #   kind=ast,
-#   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); writes or removes lead.json and commits under the export lock. Marks the head landed or updated and adds Result unless read_landing already sees a current Result; frozen or archived pages stay untouched. Updates live cards and writable human pages and checks the address; identical repeated landings repeat nothing.,
+#   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); writes or removes lead.json and commits through commit_artifact under the export's writer.lock (oc_export.acquire: a try every 2 s, up to 120 s; Busy warns to land again and the page can still be marked landed with no commit). Marks the head landed or updated and adds Result unless read_landing already sees a current Result; frozen or archived pages stay untouched. Updates live cards and writable human pages and checks the address; identical repeated landings repeat nothing.,
 # ]
 async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, clock=time.time,
                       lock_wait=120.0) -> list[str]:
