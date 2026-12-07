@@ -602,6 +602,18 @@ def mcp_preload_outcome(record):
         return {**result, 'reason': 'Native preload log unavailable: ' + type(error).__name__}
 
 
+class ReconcileView:
+    """What Runtime.reconcile_owned runs over ([ap:NQ6Z23] §5.6): a live session at a native boundary
+    (``Native.view``), or a shadow view the observer builds in its worker. Every effect of the sequence goes through
+    ``store``; ``save`` persists ``record``; ``hook_reference`` names the transcript to observe."""
+    __slots__ = ('sid', 'record', 'store', 'transcript', 'delivery', 'hook_reference', 'save')
+
+    def __init__(self, *, sid, record, store, transcript, delivery, hook_reference, save):
+        self.sid, self.record, self.store = sid, record, store
+        self.transcript, self.delivery = transcript, delivery
+        self.hook_reference, self.save = hook_reference, save
+
+
 # @beacon[
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
@@ -645,6 +657,13 @@ class Native:
         self.store.agy_put('execution', self.sid, self.record)
         self.host.changed.set()
         self.changed.set()
+
+    def view(self, hook_reference=None):
+        """This live session as Runtime.reconcile_owned's view, observing ``hook_reference`` (default: the last
+        hook's)."""
+        return ReconcileView(sid=self.sid, record=self.record, store=self.store, transcript=self.transcript,
+                             delivery=self.delivery, save=self.save,
+                             hook_reference=self.last_hook_reference if hook_reference is None else hook_reference)
 
     def event(self, kind, body=None):
         return self.store.agy_event(self.sid, self.record['generation'], kind, body)
@@ -1202,6 +1221,8 @@ class Native:
             failure['closed'] = (
                 self.record.get('owner') == 'gone' and evidence.get('process_absent') is True
                 and evidence.get('lock_held') is False)
+        if self.last_hook_reference:
+            self.runtime.reconcile_owned(self.view())  # the exit's boundary, before the exit is saved (§5.6)
         self.save()
         for future in list(self.pending.values()):
             if not future.done():
@@ -1535,9 +1556,9 @@ class Native:
                 category = 'interrupted'
             self.record['terminal_error'] = terminal_error(
                 'native prompt ended without a positive final response: ' + canonical(frame), category)
-        if self.last_hook_reference:
-            source = self.transcript.observe(self.last_hook_reference)
-            self.delivery.reconcile(self.transcript.rows(), source)
+        reconciled = bool(self.last_hook_reference)
+        if reconciled:
+            self.runtime.reconcile_owned(self.view())  # after the correlated response is projected (§5.6)
         self.runtime.missing_hooks(self, cursor)
         baseline = self.record.get('prompt_hook_baseline') or {}
         counts = self.record['hook_coverage']['counts']
@@ -1550,7 +1571,10 @@ class Native:
             if 'Stop' in missing:
                 self.record.update(own_turn='unknown',
                     protocol_unknown_reason='native prompt response has no current Stop hook witness')
-        self.reconcile_receipts()
+        if reconciled:
+            self.save()  # reconcile_owned already reconciled the receipts; persist the coverage facts above
+        else:
+            self.reconcile_receipts()
 
     # @beacon[
     #   id=opc-neon-host@Native.close,
@@ -1775,6 +1799,34 @@ class Runtime:
             self.store.agy_put('execution', record['host_uuid'], record)
 
     # @beacon[
+    #   id=opc-neon-host@Runtime.reconcile_owned,
+    #   slice_labels=opc-neon-host,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=observe and reconcile over a view: the live session at a native boundary, a shadow view for the observer; never from a read,
+    # ]
+    def reconcile_owned(self, view):
+        """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2), over ``view`` (a ReconcileView): observe the
+        transcript, reconcile delivery, the missing-hook check, receipts and background tasks, then store the context
+        report with the execution record and, last, mark the source reconciled. Every effect goes through
+        ``view.store``. Called at native boundaries (the hook, the prompt response, the bound ``context``, the exit,
+        a fork's source) and by the observer on a shadow view; never from a read. Answers the observation's
+        continuity."""
+        source = view.transcript.observe(view.hook_reference)
+        view.delivery.reconcile(view.transcript.rows(), source)
+        if any(call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
+               and call.get('native_status') == 'completed' for call in view.store.agy_records('call', view.sid)):
+            self.missing_hooks(view, 0)
+        Native.reconcile_receipts(view)
+        Native.reconcile_background_tasks(view)
+        view.record['context_report'] = context_report(view.store, view.record, view.delivery)
+        view.save()
+        generation = view.record['generation']
+        stored = view.store.agy_get('source', view.sid, generation)
+        if stored is not None and stored.get('reconciled') is not True:
+            view.store.agy_put('source', view.sid, {**stored, 'reconciled': True}, generation)
+        return source
+
+    # @beacon[
     #   id=opc@agy_state,
     #   slice_labels=opc-seat-lifecycle,opc-manager,opc-neon-host,
     #   kind=ast,
@@ -1787,17 +1839,9 @@ class Runtime:
             return None
         session = self.sessions.get(sid)
         if session and session.last_hook_reference:
-            continuity = session.transcript.observe(session.last_hook_reference)
-            session.delivery.reconcile(session.transcript.rows(), continuity)
-            if any(call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
-                   and call.get('native_status') == 'completed'
-                   for call in self.store.agy_records('call', sid)):
-                self.missing_hooks(session, 0)
-            session.reconcile_receipts()
-            if hasattr(session, 'reconcile_background_tasks'):
-                session.reconcile_background_tasks()
-            else:
-                Native.reconcile_background_tasks(session)
+            self.reconcile_owned(ReconcileView(
+                sid=session.sid, record=session.record, store=session.store, transcript=session.transcript,
+                delivery=session.delivery, hook_reference=session.last_hook_reference, save=session.save))
             record = session.record
         delivery = session.delivery if session else Delivery(self.store, record)
         answer = copy.deepcopy(record)
@@ -2064,9 +2108,9 @@ class Runtime:
                 session.last_hook_reference = {name: payload.get(name) for name in
                     ('conversationId', 'transcriptPath', 'artifactDirectoryPath', 'modelName')}
                 session.record['last_hook_reference'] = session.last_hook_reference
-                source = session.transcript.observe(payload)
-                session.delivery.reconcile(session.transcript.rows(), source)
-                session.reconcile_receipts()
+                # The hook's one observation (§5.6), before the handling below that consumes it: PreInvocation's
+                # prepare checks its continuity, Stop reads its last step.
+                source = self.reconcile_owned(session.view(payload))
             else:
                 source = {'ok': False, 'reason': 'session/new identity is not returned yet'}
             try:
@@ -2428,8 +2472,11 @@ class Runtime:
                     'state': self.state(session.record['execution_id'])}
 
     def missing_hooks(self, session, cursor):
+        """Record or verify Workflowy calls that had no PostToolUse hook; every effect goes through the session's (or
+        view's) store, never this runtime's."""
+        store = session.store
         rows = session.transcript.rows()
-        for call in self.store.agy_records('call', session.sid):
+        for call in store.agy_records('call', session.sid):
             native = {'name': call.get('tool_name'), 'args': call.get('tool_args')}
             if not workflowy_call(native) or call.get('post_hook') or call.get('native_verified_without_post_hook'):
                 continue
@@ -2444,12 +2491,12 @@ class Runtime:
                          'error': err_text if isinstance(err_text, str) and err_text else None},
                         'failed Workflowy call had no PostToolUse hook; no result delivery required', cursor)
                     call['missing_hook_recorded'] = True
-                    self.store.agy_put('call', session.sid, call, call['tool_call_id'])
+                    store.agy_put('call', session.sid, call, call['tool_call_id'])
             elif status == 'completed':
                 if rows and session.delivery.verify_without_post_hook(
                         call, rows, cursor, existing_result_id=call.get('missing_hook_result_id')):
                     call['native_verified_without_post_hook'] = True
-                    self.store.agy_put('call', session.sid, call, call['tool_call_id'])
+                    store.agy_put('call', session.sid, call, call['tool_call_id'])
                 elif not call.get('missing_hook_recorded'):
                     failure = session.delivery.failure(
                         {'conversationId': session.record['native_session_id'],
@@ -2457,7 +2504,7 @@ class Runtime:
                         'completed Workflowy call has no PostToolUse hook; whole result delivery is unverified', cursor)
                     call['missing_hook_recorded'] = True
                     call['missing_hook_result_id'] = failure['result_id']
-                    self.store.agy_put('call', session.sid, call, call['tool_call_id'])
+                    store.agy_put('call', session.sid, call, call['tool_call_id'])
 
     def _write_generation_files(self, run: Path, cwd: Path, system_prompt: str) -> list[dict]:
         """Write immutable per-generation prompt/hook/context snapshots and bind workspace hooks to this generation."""
@@ -2503,9 +2550,7 @@ class Runtime:
                 raise ValueError('no such source Antigravity execution')
             source_session = self.sessions.get(source_sid)
             if source_session and source_session.last_hook_reference:
-                continuity = source_session.transcript.observe(source_session.last_hook_reference)
-                source_session.delivery.reconcile(source_session.transcript.rows(), continuity)
-                source_session.reconcile_receipts()
+                self.reconcile_owned(source_session.view())  # the fork's own boundary on its source
                 source_record = source_session.record
             self_call = fork_self_binding is not None
             if self_call:
@@ -2776,10 +2821,12 @@ class Runtime:
                 if record is None or type(generation) is not int or generation != record['generation']:
                     raise ValueError('Antigravity context names no current generation')
             session = self.sessions.get(record['host_uuid'])
+            if 'binding' not in params:
+                # Any caller but the generation's own helper: the stored report, never an observation (§5.6).
+                return copy.deepcopy(record.get('context_report') or {'ok': False, 'reason': 'no boundary yet'})
             if session and session.last_hook_reference:
-                continuity = session.transcript.observe(session.last_hook_reference)
-                session.delivery.reconcile(session.transcript.rows(), continuity)
-                session.reconcile_receipts()
+                self.reconcile_owned(session.view())  # the generation's own helper: a native boundary (§5.6)
+                return copy.deepcopy(session.record['context_report'])
             delivery = session.delivery if session else Delivery(self.store, record)
             return context_report(self.store, session.record if session else record, delivery)
         if operation == '_hook':
