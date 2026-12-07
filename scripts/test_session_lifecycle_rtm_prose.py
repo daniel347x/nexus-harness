@@ -11,7 +11,7 @@ import pytest
 import oc_claude
 import oc_seat
 from claude_headless.agy_context import _read_background_task
-from claude_headless.antigravity import _phase_with_flags
+from claude_headless.antigravity import work_status
 from engine import switchboard
 from test_agy_feed import delivery, execution
 from test_session_lifecycle_phases import CC, MID, OC
@@ -35,7 +35,7 @@ def test_u1_phase_is_unchanged_by_prose_only(monkeypatch, kind, before, after, e
         neon["last_input"] = {"original": prose if kind == "wrapper" else "USER_REQUEST: inspect the fixture"}
         if kind == "error":
             neon["terminal_error"] = {"code": "fixture_failure", "message": prose}
-        native_phase = _phase_with_flags(neon, delivery())[0]
+        native_phase = work_status(neon, delivery())['phase']  # P2 H2.1-wire, seam 1
 
         record = {"execution_id": CC, "generation": 1, "owner": "host", "state": "ready",
                   "last_input_uuid": MID, "native_session_state": "idle", "native_state_required": True,

@@ -784,7 +784,7 @@ def _bounded(report):
 #   id=opc@agy_card,
 #   slice_labels=opc-neon-host,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, today's work_status and bounded delivery report, context at publication, and card1 from neon_card using the current generation's stored source and the same full report; never observes or runs for a read.,
+#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, work_status and card1 from the same current-generation source and full delivery report, bounded delivery and context at publication; never observes or runs for a read.,
 # ]
 def card_body(store_like, record):
     """One execution's card from its stored records (§5.5): today's card without ``version``, ``agy_version``,
@@ -811,7 +811,7 @@ def card_body(store_like, record):
         # A partial observation never reads settled (§5.6): the observer has not finished applying it.
         report.update(observation_pending=True, complete=False,
                       observation_reason=report.get('observation_reason') or 'native observation is not reconciled yet')
-    status = work_status(record, report)
+    status = work_status(record, report, source=source)
     return {**_record_fields(record), **status, 'busy': status['phase'] in ('starting', 'running'),
             'delivery': {**{key: report[key] for key in (
                 'complete', 'required_incomplete', 'observation_pending', 'hook_coverage_known')},
@@ -889,9 +889,12 @@ def _card_context(record, card):
 def _unsettled(record, card, reason):
     """The card a read answers while the stored one is stale or absent (§5.7): phase unknown, delivery.complete null,
     and the record-derived fields from the record. Never a computed card or report."""
-    from .antigravity import work_status
-    status = work_status(record, _NO_REPORT)
-    status.update(phase='unknown', delivery_attention=None, reasons=[reason])
+    from .antigravity import terminal_error
+    # A stale read has no phase to compute. Keep the legacy metadata without building a card on a read (P1 T3).
+    error = terminal_error(record.get('terminal_error'))
+    status = {'phase': 'unknown', 'delivery_attention': None, 'terminal_error': error, 'reasons': [reason],
+              'ready': bool(record.get('setup_complete') and record.get('choices', {}).get('verified') and
+                            record.get('owner') == 'owned' and record.get('durability') == 'verified' and not error)}
     summary = dict((card or {}).get('delivery') or {'required_incomplete': None, 'observation_pending': None,
                                                      'hook_coverage_known': None, 'incomplete_count': None,
                                                      'source': 'stored host delivery report'})

@@ -19,7 +19,7 @@ import pytest
 import oc_agy
 import oc_claude
 import oc_seat
-from claude_headless.antigravity import _phase_with_flags
+from claude_headless.antigravity import work_status
 from engine import switchboard
 from oc_client import OpenCodeError
 from seat_turn import TurnEnd
@@ -91,7 +91,9 @@ def test_u1_native_phase_table(monkeypatch, neon, claude, opencode, expected):
         "process_witness": deepcopy(WITNESS), "run_dir": RUN_DIR,
         "final_response": {"stopReason": "end_turn"}, **deepcopy(neon),
     }
-    phase, attention = _phase_with_flags(record, deepcopy(DELIVERY))
+    # P2 H2.1-wire: the phase now comes from card/1, never the deleted Neon oracle.
+    status = work_status(record, deepcopy(DELIVERY))
+    phase, attention = status['phase'], status['delivery_attention']
     turn = oc_agy._turn_end(AGY, record={**record, "phase": phase, "delivery_attention": attention})
     assert (phase, turn.phase, turn.live) == expected["neon"]
     assert attention is False

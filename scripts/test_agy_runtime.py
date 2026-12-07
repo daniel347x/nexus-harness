@@ -14,7 +14,7 @@ import pytest
 
 from claude_headless.antigravity import (
     HOOK_EVENTS, NATIVE_RUNTIME, OVERRIDES, PREAMBLE, QUICK_SOURCE, Native, Runtime,
-    compose_quick_worker_prompt, phase)
+    compose_quick_worker_prompt)
 from claude_headless.client import Client, HostError
 from claude_headless.host import Host
 from claude_headless.seat_prompt import SEPARATOR
@@ -437,14 +437,18 @@ def test_pending_observation_never_hides_real_failure_or_unknown(
         state = observe_then_read(owner.runtime, owner.session)
         assert state['phase'] == 'running' and state['delivery_attention'] is True
         assert wait() == 2
-        # Once own_turn finishes, the fault immediately surfaces as 'attention' (exit 4), never 'done'.
+        # P2 rev 2.6 row 16 (§3.3 rule 9 before rule 10): while observation is unfinished (pending or false
+        # prefix_ok), idle phase stays 'unknown' (exit 5), never 'done', while delivery_incomplete stays on faults.
         owner.record.update(own_turn='idle', active_response=None, fully_idle=True, wake_pending=False,
                             final_response={'stopReason': 'end_turn'}, tasks={'coverage': 'complete', 'items': []})
         receipt = owner.runtime.store.agy_get('receipt', owner.record['host_uuid'], owner.mid)
         receipt['responded'] = True
         owner.runtime.store.agy_put('receipt', owner.record['host_uuid'], receipt, owner.mid)
         owner.session.save()
-        assert wait() == 4
+        assert wait() == 5
+    elif failure == 'terminal native error':
+        # P2 §3.3 rule 4 (running turn) precedes rule 10 (faults) while own_turn is still running.
+        assert wait() == 2
     else:
         assert wait() == expected
 
@@ -603,7 +607,8 @@ def test_setter_ack_is_not_applied_readback(tmp_path):
             assert not session.record['choices']['verified']
             assert session.record['terminal_error']['category'] == 'runtime'
             assert 'readback' in session.record['terminal_error']['message']
-            assert settled_state(rig.host.antigravity, session.record['execution_id'])['phase'] == 'attention'
+            # P2 rev 2.6 row 12 / §3.3 rule 6: failed setup keeps own_turn='starting' (turn unknown) -> unknown.
+            assert settled_state(rig.host.antigravity, session.record['execution_id'])['phase'] == 'unknown'
         finally:
             await rig.finish()
     asyncio.run(scenario())
@@ -655,7 +660,8 @@ def test_input_receipts_tasks_and_injected_data(tmp_path):
             await until(lambda: rig.host.store.agy_get('receipt', injected.sid, second_mid).get('responded'))
             unacknowledged = rig.host.store.agy_get('receipt', injected.sid, second_mid)
             assert not unacknowledged['consumed'] and not unacknowledged['completed']
-            assert settled_state(rig.host.antigravity, injected.record['execution_id'])['phase'] == 'unknown'
+            # P2 §3.3 rule 8 (U5): accepted unresolved pending input reads waiting, never done.
+            assert settled_state(rig.host.antigravity, injected.record['execution_id'])['phase'] == 'waiting'
         finally:
             await rig.finish()
     asyncio.run(scenario())
@@ -675,7 +681,8 @@ def test_lost_native_reply_is_never_replayed(tmp_path):
             again = await rig.client.acall('antigravity', operation='send', **facts)
             assert not again['completed'] and not again['responded']
             assert Path(session.record['run_dir'], 'stdin.bin').read_bytes() == before
-            assert settled_state(rig.host.antigravity, session.record['execution_id'])['phase'] == 'running'
+            # P2 rev 2.6 row 10 / RECON class 5: idle own_turn + active_response reads waiting (QUIET stalled bound).
+            assert settled_state(rig.host.antigravity, session.record['execution_id'])['phase'] == 'waiting'
         finally:
             await rig.finish()
     asyncio.run(scenario())
@@ -754,7 +761,8 @@ def test_absent_hooks_are_visible_without_a_hook_reporting_its_failure(tmp_path)
                                   generation=1, message_uuid=mid, original='no hooks', submitted='no hooks')
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('responded'))
             state = settled_state(rig.host.antigravity, session.record['execution_id'])
-            assert state['phase'] == 'attention'
+            # P2 §3.7 row 5 & rev 2.6 row 16: absent Stop leaves work coverage unknown (rule 9 before rule 10 faults).
+            assert state['phase'] == 'unknown'
             assert state['hook_coverage']['state'] == 'incomplete'
             assert 'Stop' in state['hook_coverage']['missing']
             assert state['delivery']['required_incomplete']
@@ -949,7 +957,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
     import oc_agy
     import oc_seat
     import seat_turn
-    from claude_headless.antigravity import Native, Runtime, phase as agy_phase, sha
+    from claude_headless.antigravity import Native, Runtime, work_status as agy_status, sha
     from engine.meta import _agy_state
 
     store = Store(tmp_path / 'store')
@@ -1012,7 +1020,9 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
             raw=json.dumps(stop_payload), instance_id='stop-w2',
         ))
         assert any(it.get('id') == task_id for it in record['tasks']['items'])
-        assert agy_phase(record, delivery.report()) == 'waiting'
+        # P2 rev 2.6 row 10: active_response opens episode, never turn.state; idle own_turn with background work waits.
+        assert record.get('active_response')
+        assert agy_status(record, delivery.report())['phase'] == 'waiting'
 
         class OfflineHost:
             health = {'antigravity_interface': 1}
@@ -1063,7 +1073,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
         w3 = observe_then_read(runtime, session)
         assert w3['phase'] == 'waiting' and w3['wake_pending'] is True
         assert not any(it.get('id') == task_id for it in w3['tasks']['items'])
-        # Stored card also returns waiting (reconcile persisted wake_pending)
+        # Stored card also returns waiting (reconcile persisted wake_pending; active_response stays open episode).
         session.save()
         assert stored(runtime, 'select', by='execution_id', value=record['execution_id'])['rows'][0]['phase'] == 'waiting'
 
@@ -1103,7 +1113,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
 
 def test_p22_manage_task_terminal_and_protocol_unknown_precedence(tmp_path):
     """manage_task kill/status/list terminal handling + protocol_unknown_reason/unverified choices precedence."""
-    from claude_headless.antigravity import Native, Runtime, phase as agy_phase
+    from claude_headless.antigravity import Native, Runtime, work_status as agy_status
     store = Store(tmp_path / 'store')
     try:
         record = record_at(tmp_path)
@@ -1154,18 +1164,20 @@ def test_p22_manage_task_terminal_and_protocol_unknown_precedence(tmp_path):
         assert record['tasks']['coverage'] == 'complete'
         assert [it['id'] for it in record['tasks']['items']] == ['t4']
 
-        # protocol_unknown_reason & unverified choices: live running/waiting win, idle surfaces unknown,
-        # abandoned setup (state='starting' + protocol_unknown_reason) still returns unknown.
+        # P2 rev 2.6 (rows 11-14): protocol_unknown_reason is excluded from process.state='starting' and maps to
+        # uncertain_input (attention when idle, unknown when own_turn='starting'); explicit fully_idle=False is never
+        # overridden to idle (waiting); post-setup unverified choices map to choices_unverified (attention).
         clean_delivery = {'results': [], 'complete': True, 'required_incomplete': False, 'observation_pending': False}
         rec_proto = {**record, 'protocol_unknown_reason': 'transient frame', 'tasks': {'coverage': 'complete', 'items': []}}
-        assert agy_phase({**rec_proto, 'own_turn': 'running'}, clean_delivery) == 'running'
-        assert agy_phase({**rec_proto, 'own_turn': 'idle', 'wake_pending': True}, clean_delivery) == 'waiting'
-        assert agy_phase({**rec_proto, 'own_turn': 'idle', 'wake_pending': False}, clean_delivery) == 'unknown'
-        assert agy_phase({**rec_proto, 'state': 'starting', 'own_turn': 'idle'}, clean_delivery) == 'unknown'
+        assert agy_status({**rec_proto, 'own_turn': 'running'}, clean_delivery)['phase'] == 'running'
+        assert agy_status({**rec_proto, 'own_turn': 'idle', 'wake_pending': True}, clean_delivery)['phase'] == 'waiting'
+        assert agy_status({**rec_proto, 'own_turn': 'idle', 'wake_pending': False}, clean_delivery)['phase'] == 'attention'
+        assert agy_status({**rec_proto, 'state': 'starting', 'own_turn': 'idle'}, clean_delivery)['phase'] == 'attention'
+        assert agy_status({**rec_proto, 'state': 'starting', 'own_turn': 'starting'}, clean_delivery)['phase'] == 'unknown'
 
         rec_unv = {**record, 'choices': {'verified': False}, 'tasks': {'coverage': 'complete', 'items': []}}
-        assert agy_phase({**rec_unv, 'own_turn': 'running'}, clean_delivery) == 'running'
-        assert agy_phase({**rec_unv, 'own_turn': 'idle', 'fully_idle': False}, clean_delivery) == 'waiting'
-        assert agy_phase({**rec_unv, 'own_turn': 'idle', 'fully_idle': True}, clean_delivery) == 'unknown'
+        assert agy_status({**rec_unv, 'own_turn': 'running'}, clean_delivery)['phase'] == 'running'
+        assert agy_status({**rec_unv, 'own_turn': 'idle', 'fully_idle': False}, clean_delivery)['phase'] == 'waiting'
+        assert agy_status({**rec_unv, 'own_turn': 'idle', 'fully_idle': True}, clean_delivery)['phase'] == 'attention'
     finally:
         store.db.close()

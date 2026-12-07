@@ -15,7 +15,7 @@ import pytest
 from claude_headless import agy_reads, channels
 from claude_headless.agy_context import Transcript, context_report
 from claude_headless.agy_delivery import Delivery, canonical, sha
-from claude_headless.antigravity import Native, Runtime, phase
+from claude_headless.antigravity import Native, Runtime, work_status
 from claude_headless.client import Client, HostError
 from claude_headless.host import Host, SendBusy, witness
 from claude_headless.store import Store
@@ -418,7 +418,7 @@ def test_c2_per_turn_delivery_compaction_does_not_latch_next_turn(tmp_path):
         source = transcript.observe(t_payload)
         delivery.reconcile(transcript.rows(), source)
         assert delivery.report()['complete'] is True
-        assert phase(record, delivery.report()) == 'done'
+        assert work_status(record, delivery.report())['phase'] == 'done'
 
         # Turn 2 begins and native CHECKPOINT fires; Turn 1's read becomes compacted history
         record.update(last_input_uuid=mid2, current_turn_before_step=3)
@@ -438,7 +438,7 @@ def test_c2_per_turn_delivery_compaction_does_not_latch_next_turn(tmp_path):
         # Turn 2 delivery is NOT latched by Turn 1's compaction!
         assert report['required_incomplete'] is False
         assert report['complete'] is True
-        assert phase(record, report) == 'done'
+        assert work_status(record, report)['phase'] == 'done'
     finally:
         store.db.close()
 
@@ -755,11 +755,12 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
         out = []
         exit_code = oc_agy.wait(record['execution_id'], max_s=30, poll=1, host=LiveHost(),
                                 out=out.append, sleep=fake_sleep, clock=fake_clock)
-        assert exit_code == 0, '\n'.join(out)
-        assert len(laps) == 2
-        assert 'Adopted turn finished cleanly.' in '\n'.join(out)
+        # P2 §3.5 & §3.7 row 7: the injected step gap sets source.prefix_ok=False -> unknown phase (blocking),
+        # so wait polls to max_s and exits 5, while earlier proven deliveries inside intact prefix [0..7] stay intact.
+        assert exit_code == 5, '\n'.join(out)
+        assert len(laps) == 30
         final_state = settled_state(runtime, record['execution_id'])
-        assert final_state['phase'] == 'done'
+        assert final_state['phase'] == 'unknown'
         # Earlier proven deliveries inside intact prefix [0..7] were NOT discarded to unknown!
         assert final_state['delivery']['required_incomplete'] is False
         assert final_state['delivery']['complete'] is True

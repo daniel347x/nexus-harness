@@ -6,7 +6,7 @@ Each row checks four exact answers, including the separate phase projection.
 import copy
 
 import oc_agy
-from claude_headless.antigravity import idle_blocker, note_schedule, phase
+from claude_headless.antigravity import idle_blocker, note_schedule, work_status
 from test_agy_feed import delivery, execution
 
 
@@ -18,7 +18,7 @@ def test_u5_neon_settlement_table():
         ('running own turn', {'own_turn': 'running', 'fully_idle': None}, {},
          'own_turn', 'own_turn', True, 'running', False),
         ('pending input', {'pending_inputs': ['fixture input']}, {},
-         'pending_input', 'pending_input', True, 'unknown', False),
+          'pending_input', 'pending_input', True, 'waiting', False),  # P2 §3.3 rule 8, H2.1-wire
         ('pending wake', {'wake_pending': True}, {},
          'wake_due', 'wake_due', True, 'waiting', False),
         ('background task', {'tasks': {'coverage': 'complete', 'items': [{'id': 'fixture task'}]},
@@ -39,7 +39,7 @@ def test_u5_neon_settlement_table():
         blocker = idle_blocker(record, include_tasks=True)
         send = idle_blocker(record)
         actual = (send[0] if send else None, blocker[0] if blocker else None,
-                  oc_agy.socket_occupied(record), phase(record, report))
+                  oc_agy.socket_occupied(record), work_status(record, report)['phase'])
         assert actual == (send_code, blocker_code, occupied, expected_phase), name
         assert (record, report) == before, name
         votes = (blocker is None, not actual[2], actual[3] == 'done')

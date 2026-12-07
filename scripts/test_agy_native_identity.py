@@ -9,7 +9,7 @@ import oc_landing
 
 import pytest
 
-from claude_headless.antigravity import Native, Runtime, phase
+from claude_headless.antigravity import Native, Runtime, work_status
 from claude_headless.store import Store
 from test_agy_context import record_at
 from test_agy_runtime import Harness, PEER, observation_wait, settled_state, until
@@ -103,7 +103,7 @@ def test_known_foreign_identity_still_latches(owner):
     owner.project(update('a genuinely different native conversation', 12345), 1)
     assert owner.record['protocol_unknown_reason'] == MISMATCH
     assert owner.record['reported_window'] == before
-    assert phase(owner.record, {'results': []}) == 'unknown'
+    assert work_status(owner.record, {'results': []})['phase'] == 'unknown'
     owner.project(update(owner.record['native_session_id']), 2)
     assert owner.record['protocol_unknown_reason'] == MISMATCH
 
@@ -269,7 +269,8 @@ def test_warm_reconstruction_rechecks_headers_without_replay(tmp_path, foreign):
             (tmp_path / 'continue').write_text('Finish the original fixture input.')
             await until(lambda: rig.host.store.agy_get('receipt', first.sid, mid).get('completed'))
             state = settled_state(rig.host.antigravity, first.record['execution_id'])
-            assert state['phase'] == ('unknown' if foreign else 'done')
+            # P2 rev 2.6 row 11: idle complete work with protocol_unknown_reason reads attention.
+            assert state['phase'] == ('attention' if foreign else 'done')
         finally:
             await rig.finish()
     asyncio.run(scenario())
