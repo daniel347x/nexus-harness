@@ -6,7 +6,7 @@ Each row checks four exact answers, including the separate phase projection.
 import copy
 
 import oc_agy
-from claude_headless.antigravity import idle_blocker, phase
+from claude_headless.antigravity import idle_blocker, note_schedule, phase
 from test_agy_feed import delivery, execution
 
 
@@ -28,6 +28,9 @@ def test_u5_neon_settlement_table():
          None, None, False, 'unknown', False),
         ('gone owner without evidence', {'owner': 'gone'}, {},
          None, None, True, 'done', False),
+        # Ticket HN2K34: a native schedule starts turns by itself after fullyIdle, so close alone refuses it.
+        ('retained native schedule', {'native_schedules': [{'tool_call_id': 'fixture schedule'}]}, {},
+         None, 'schedule', False, 'done', False),
     ]
     disagreements, send_close_differences = set(), set()
     for name, facts, report_facts, send_code, blocker_code, occupied, expected_phase, settled in rows:
@@ -46,7 +49,18 @@ def test_u5_neon_settlement_table():
             disagreements.add(name)
         if send != blocker:
             send_close_differences.add(name)
-    # Background work differs on Send versus close; the other two cases differ
-    # between close, occupancy and phase. Rev 1.1 preserves those distinctions.
-    assert disagreements == {'pending delivery observation', 'gone owner without evidence'}
-    assert send_close_differences == {'background task'}
+    # Background work and a retained schedule differ on Send versus close; the delivery and gone cases (and the
+    # schedule) differ between close, occupancy and phase. Rev 1.1 preserves those distinctions.
+    assert disagreements == {'pending delivery observation', 'gone owner without evidence', 'retained native schedule'}
+    assert send_close_differences == {'background task', 'retained native schedule'}
+
+
+def test_a_native_schedule_call_is_retained_once_with_its_timing():
+    record = execution()
+    call = {'id': 'call-1', 'name': 'schedule', 'args': {
+        'CronExpression': '* * * * *', 'IsDaemon': True, 'MaxIterations': 1, 'Prompt': 'not retained'}}
+    note_schedule(record, call, 1, 'cursor-a')
+    note_schedule(record, call, 1, 'cursor-b')  # PreToolUse then PostToolUse of the same call
+    assert record['native_schedules'] == [{'tool_call_id': 'call-1', 'generation': 1, 'hook_cursor': 'cursor-a',
+                                           'CronExpression': '* * * * *', 'IsDaemon': True, 'MaxIterations': 1}]
+    assert idle_blocker(record) is None and idle_blocker(record, include_tasks=True)[0] == 'schedule'

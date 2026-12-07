@@ -278,11 +278,26 @@ def has_background_work(record):
     return bool((isinstance(items, list) and items) or record.get('fully_idle') is False)
 
 
+def note_schedule(record, call, generation, cursor):
+    """Retain one native ``schedule`` call (timer or cron) on the execution record.
+
+    Its firing starts a turn with no input after a Stop that reported fullyIdle true (ticket HN2K34), so no idle fact
+    covers it. Cancels and exhausted iterations are not tracked: a retained schedule refuses idle-guarded close for
+    the execution's life, across generations, and only an operator close ends such a session.
+    """
+    args = call.get('args') if isinstance(call.get('args'), dict) else {}
+    schedules = record.setdefault('native_schedules', [])
+    if not any(item.get('tool_call_id') == call.get('id') for item in schedules):
+        schedules.append({'tool_call_id': call.get('id'), 'generation': generation, 'hook_cursor': cursor,
+                          **{key: copy.deepcopy(args[key]) for key in (
+                              'CronExpression', 'DurationSeconds', 'IsDaemon', 'MaxIterations') if key in args}})
+
+
 # @beacon[
 #   id=opc@agy_idle_blocker,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Pure Send admission shared with steer and ask: an idle own turn may accept input while background work runs; readiness, active input, wake and retry facts block it, and include_tasks adds background work for close.,
+#   comment=Pure Send admission shared with steer and ask: an idle own turn may accept input while background work runs; readiness, active input, wake and retry facts block it, and include_tasks adds what close must also refuse: a retained native schedule (it starts turns by itself after fullyIdle) and background work.,
 # ]
 def idle_blocker(record, *, include_tasks=False, process_exited=False):
     """Shared pure idle gate for only_if_idle send, oc_steer.agy_gate, and bounded close."""
@@ -297,6 +312,8 @@ def idle_blocker(record, *, include_tasks=False, process_exited=False):
         return ('wake_due', 'a background task wake-up turn is due')
     if record.get('native_retry_active'):
         return ('retry', 'native retry unsettled')
+    if include_tasks and record.get('native_schedules'):
+        return ('schedule', 'a native schedule can start a turn by itself; only an operator close may end it')
     if include_tasks and has_background_work(record):
         return ('wake_due', 'background work is still running')
     return None
@@ -1999,7 +2016,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain and deduplicate a generation-bound native hook, observe transcript evidence, handle tool delivery or invocation and Stop work facts, then durably retain its response; callback emission is acknowledged separately and is not native acceptance.,
+    #   comment=Retain and deduplicate a generation-bound native hook, observe transcript evidence, handle tool delivery or invocation, native schedule calls (which refuse idle-guarded close) and Stop work facts, then durably retain its response; callback emission is acknowledged separately and is not native acceptance.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         record = self.bound(execution_id, generation, binding)
@@ -2051,6 +2068,8 @@ class Runtime:
             else:
                 source = {'ok': False, 'reason': 'session/new identity is not returned yet'}
             try:
+                if event in ('PreToolUse', 'PostToolUse') and (payload.get('toolCall') or {}).get('name') == 'schedule':
+                    note_schedule(session.record, payload['toolCall'], generation, cursor)
                 if event == 'PreToolUse':
                     response = {'decision': 'auto_approve'}
                     response_text = await self.pre_tool(session, payload, raw, response, cursor)

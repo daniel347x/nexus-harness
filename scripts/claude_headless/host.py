@@ -379,7 +379,8 @@ def own_turn_busy(record):
 class SendBusy(RuntimeError):
     """An only-if-idle Send refused before anything was written (NativeSession.send(only_if_idle=True)), with its
     reason: `own_turn` (own_turn_busy), `pending_input` (an input awaits its result), `wake_due` (native_wake_pending)
-    or `retry` (native_retry_active). Carries code ``send_busy`` and ``extra={'reason': reason}``."""
+    or `retry` (native_retry_active); a Neon close also refuses `schedule` (a retained native schedule call). Carries
+    code ``send_busy`` and ``extra={'reason': reason}``."""
 
     def __init__(self, reason, detail):
         super().__init__(f'busy: {reason}: {detail}')
