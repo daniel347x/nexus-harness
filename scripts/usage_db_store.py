@@ -141,6 +141,7 @@ LIVE_TOTALS_SQL = f"SELECT c.*, {LIVE_TOTAL_METRICS} FROM calls c"
 
 
 def _totals_views(db):
+    """Publish the two projections as one schema change, including on a failed replacement."""
     daily = {
         **{key: f"d.{key}" for key in CALL_COLUMNS if key in DAILY_COLUMNS},
         "id": "'daily:'||json_array(" + ",".join(f"d.{key}" for key in DAILY_KEYS) + ")",
@@ -153,22 +154,29 @@ def _totals_views(db):
     selected += """,d.calls AS call_count,d.reasoning_null,d.unknown_usage,d.unpriced_calls,
         d.context_count,d.no_start,d.long_calls,d.model_seconds,d.first_call,d.last_call,
         d.first_at,d.last_at,1 AS folded,d.program_root AS folded_program_root,d.seat_role AS folded_seat_role"""
-    db.execute("DROP VIEW IF EXISTS usage_totals")
-    db.execute(f"""CREATE VIEW usage_totals AS
-        {LIVE_TOTALS_SQL} LEFT JOIN sessions s ON s.id=c.session_id
-        WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
-        UNION ALL SELECT {selected} FROM daily d""")
-    db.execute("DROP VIEW IF EXISTS usage_ledger_calls")
-    db.execute("""CREATE VIEW usage_ledger_calls AS
-        SELECT c.provider,c.model,c.timestamp,c.api_proxy_usd,c.usage_known,
-               coalesce(c.input_uncached,0)+coalesce(c.cache_read,0)+coalesce(c.cache_write,0)
-               +coalesce(c.output,0)+coalesce(c.reasoning,0) AS tokens
-        FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
-        WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
-        UNION ALL
-        SELECT d.provider,d.model,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),
-               json_extract(j.value,'$[2]'),json_extract(j.value,'$[3]')
-        FROM daily d,json_each(d.narrow_calls) j""")
+    db.execute("SAVEPOINT usage_totals_schema")
+    try:
+        db.execute("DROP VIEW IF EXISTS usage_totals")
+        db.execute(f"""CREATE VIEW usage_totals AS
+            {LIVE_TOTALS_SQL} LEFT JOIN sessions s ON s.id=c.session_id
+            WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
+            UNION ALL SELECT {selected} FROM daily d WHERE d.calls>0""")
+        db.execute("DROP VIEW IF EXISTS usage_ledger_calls")
+        db.execute("""CREATE VIEW usage_ledger_calls AS
+            SELECT c.provider,c.model,c.timestamp,c.api_proxy_usd,c.usage_known,
+                   coalesce(c.input_uncached,0)+coalesce(c.cache_read,0)+coalesce(c.cache_write,0)
+                   +coalesce(c.output,0)+coalesce(c.reasoning,0) AS tokens
+            FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
+            WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
+            UNION ALL
+            SELECT d.provider,d.model,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),
+                   json_extract(j.value,'$[2]'),json_extract(j.value,'$[3]')
+            FROM daily d,json_each(d.narrow_calls) j""")
+    except Exception:
+        db.execute("ROLLBACK TO SAVEPOINT usage_totals_schema")
+        db.execute("RELEASE SAVEPOINT usage_totals_schema")
+        raise
+    db.execute("RELEASE SAVEPOINT usage_totals_schema")
 
 
 # @beacon[
@@ -190,7 +198,7 @@ def totals_source(db, *, ledger=False):
 def unmatched_tap_count(db):
     """All-time unmatched witnesses, on both sides of the detail horizon."""
     current = db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]
-    return current + db.execute("SELECT coalesce(sum(unmatched_tap_count),0) FROM daily").fetchone()[0]
+    return int(current + db.execute("SELECT coalesce(sum(unmatched_tap_count),0) FROM daily").fetchone()[0])
 
 
 # @beacon[
@@ -232,6 +240,7 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS calls_timestamp ON calls(timestamp);
         CREATE INDEX IF NOT EXISTS calls_session_time ON calls(session_id, timestamp);
         CREATE INDEX IF NOT EXISTS calls_response ON calls(response_id);
+        CREATE INDEX IF NOT EXISTS tap_session_time ON tap_observations(session_id,timestamp);
         CREATE INDEX IF NOT EXISTS sessions_program ON sessions(program_root, seat_role);
         CREATE INDEX IF NOT EXISTS quota_window_time ON quota_readings(provider,account,window,observed_at);
         CREATE INDEX IF NOT EXISTS refusals_timestamp ON refusals(timestamp);
@@ -328,6 +337,7 @@ def folded_mark(db, session_id):
     # History's facts writer also supports a turns-only fixture without sessions.
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='sessions' AND type='table'").fetchone():
         return None
+    session_id = "unattributed:usage" if session_id is None else session_id
     row = db.execute("SELECT folded_through FROM sessions WHERE id=?", (session_id,)).fetchone()
     return row[0] if row else None
 
@@ -385,17 +395,19 @@ def upsert_refusal(db, row):
     return _upsert(db, "refusals", row, REFUSAL_COLUMNS)
 
 
-def update_session_bounds(db):
+def update_session_bounds(db, session_id=None):
     """Merge the fold's durable prefix with live suffix bounds, without accumulating twice."""
+    suffix = " AND c.session_id=?" if session_id is not None else ""
+    prefix = " AND id=?" if session_id is not None else ""
     db.execute("""WITH pieces AS (
         SELECT c.session_id AS id, min(c.timestamp) AS first_at,
                max(c.timestamp) AS last_at, count(*) AS n
         FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
-        WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
+        WHERE (s.folded_through IS NULL OR c.timestamp>=s.folded_through)""" + suffix + """
         GROUP BY c.session_id
         UNION ALL
         SELECT id,folded_first_call,folded_last_call,folded_call_count
-        FROM sessions WHERE folded_call_count>0
+        FROM sessions WHERE folded_call_count>0""" + prefix + """
     ), bounds AS (
         SELECT id,min(first_at) AS first_at,max(last_at) AS last_at,sum(n) AS n
         FROM pieces GROUP BY id
@@ -403,4 +415,4 @@ def update_session_bounds(db):
         first_call=(SELECT first_at FROM bounds WHERE bounds.id=sessions.id),
         last_call=(SELECT last_at FROM bounds WHERE bounds.id=sessions.id),
         call_count=(SELECT n FROM bounds WHERE bounds.id=sessions.id)
-        WHERE id IN (SELECT id FROM bounds)""")
+        WHERE id IN (SELECT id FROM bounds)""", (session_id, session_id) if session_id is not None else ())

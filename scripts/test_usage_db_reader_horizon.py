@@ -122,3 +122,36 @@ def test_stale_meter_token_estimate_is_exact_when_its_reading_precedes_the_horiz
         assert after["estimated_percent"] == 45
     finally:
         db.close()
+
+
+def test_pane_cache_reprojects_when_a_session_fold_mark_moves(tmp_path, monkeypatch):
+    db = fixture(tmp_path)
+    monkeypatch.setattr(oc_view_usage, "point_rates", lambda *a: {})
+    monkeypatch.setattr(oc_view_usage, "program_names", lambda *a: {"[ap:ABC123]": "Fixture"})
+    try:
+        populate(db)
+        request = pane_tokens.plan({"schemaVersion": 1, "from": BASE, "to": BASE + 41 * DAY,
+                                    "programs": ["[ap:ABC123]"]})
+        cache = pane_tokens.Cache()
+        before = pane_tokens.compute(db, request, cache)
+        retire_fixture(db, [(BASE + 10, 2, 1)], mark=BASE + DAY)
+        after = pane_tokens.compute(db, request, cache)
+        assert after["totals"]["tokens"] == before["totals"]["tokens"] == 35
+        assert [r["key"] for r in after["rows"]] == ["[ap:ABC123]"]
+        assert "past 30 days: daily totals" in after["unavailable"]
+    finally:
+        db.close()
+
+
+def test_tool_only_daily_cells_are_not_invented_as_calls(tmp_path):
+    db = fixture(tmp_path)
+    try:
+        populate(db)
+        store.upsert_call(db, {"id": "orphan", "session_id": "aaa", "timestamp": BASE + 70 * DAY,
+                              "provider": "test", "model": "m", "output": 9, "usage_known": 1})
+        before = directory(db).life(db)
+        db.execute("""INSERT INTO daily(day,provider,model,program_root,seat_role,tool_calls)
+                      VALUES (?,'test','m','[ap:ABC123]','helper',5)""", (BASE,))
+        assert directory(db).life(db) == before
+    finally:
+        db.close()
