@@ -191,6 +191,10 @@
       el('claude-session-list').children.length===281&&el('claude-session-list').textContent.includes('owner unknown')&&
       summary.textContent==='Neon session count unavailable'&&!claudeSummary.textContent.includes('safe')&&
       el('pane-layout').getBoundingClientRect().top===paneTopBeforeCounts);
+    check('both counts are visible together above collapsed details even with hundreds of open sessions',
+      claudeSummary.getBoundingClientRect().bottom<=report.getBoundingClientRect().bottom&&
+      summary.getBoundingClientRect().top>=report.getBoundingClientRect().top&&
+      !el('neon-session-list').closest('details').open&&!el('claude-session-list').closest('details').open);
     for(const width of [3440,2560,1440,1400]){
       frame.style.width=width+'px';await sleep(20);
       check(width+' px: both readings stay in one popover without pushing panes down',

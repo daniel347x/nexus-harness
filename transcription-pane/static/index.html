@@ -31,11 +31,11 @@
       <div id="neon-session-report" class="neon-session-report" popover role="region" aria-label="Open agent sessions" aria-live="polite">
         <strong id="neon-session-summary">Check open agent sessions</strong>
         <div id="neon-session-checked" class="dim"></div>
-        <ul id="neon-session-list"></ul>
         <hr>
         <strong id="claude-session-summary">Check open Claude sessions</strong>
         <div id="claude-session-checked" class="dim"></div>
-        <ul id="claude-session-list"></ul>
+        <details><summary>Neon sessions and native processes</summary><ul id="neon-session-list"></ul></details>
+        <details><summary>Claude sessions</summary><ul id="claude-session-list"></ul></details>
       </div>
     </div>
     <!-- Pane toggles (app.js paneToggles; Claude mode): pressed = shown. A hidden pane is hidden, never reloaded, and the panes left take its room.

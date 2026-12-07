@@ -60,6 +60,7 @@ header { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 #neon-session-list, #claude-session-list { padding-left: 20px; }
 #neon-session-list:empty, #claude-session-list:empty { display: none; }
 .neon-session-report hr { margin: 14px 0; border: 0; border-top: 1px solid var(--line); }
+.neon-session-report details { margin-top: 8px; }
 .dim { color: var(--dim); }
 .small { font-size: 12px; }
 .status { margin-left: auto; font-size: 12px; color: var(--dim); text-align: right; }
