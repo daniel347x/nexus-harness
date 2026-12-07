@@ -59,6 +59,7 @@ way. A stalled host costs a pass one bound, never the keeper.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -68,8 +69,9 @@ import time
 from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadline
 
 from .meta import Meta
-from .seats import Seats, health, policy
-from .store import FILE_NAME, STORE_DIR_ENV, Store
+from .seats import KEEP_DAYS, Seats, health, policy
+from .store import (FILE_NAME, RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, STORE_DIR_ENV,
+                    RetentionStep, Store, step_retention_delete)
 from .switchboard import Switchboard, actions, commitments, return_actions, watches
 
 PASS_SECONDS = 5.0        # P3: one pass every five seconds
@@ -112,11 +114,79 @@ def _ready() -> str | None:
     return readiness()
 
 
+@dataclass
+class _RetentionSlot:
+    """One table's stepped retention scan (P3 E3.2): resumes after its last examined ``(age, rowid)`` key until
+    exhausted (never reset by the hourly clock), restarts immediately after a cycle that deleted rows, and waits
+    ``HOUSEKEEPING_EVERY`` after a cycle that deleted nothing."""
+    name: str
+    step_fn: object
+    label: str
+    cursor: tuple[float, int] | None = None
+    cycle_deleted: int = 0
+    next_at: float = 0.0
+    active: bool = False
+
+    def ready(self, now: float) -> bool:
+        return self.active or now >= self.next_at
+
+    def run(self, now: float) -> dict:
+        self.active = True
+        res = self.step_fn(now, self.cursor)
+        self.cycle_deleted += res.deleted
+        if not res.exhausted:
+            self.cursor = res.cursor
+        else:
+            self.cursor = None
+            if self.cycle_deleted > 0:
+                self.cycle_deleted = 0
+                self.active = True
+            else:
+                self.cycle_deleted = 0
+                self.active = False
+                self.next_at = now + HOUSEKEEPING_EVERY
+        did = [f"{res.deleted} {self.label} pruned"] if res.deleted else []
+        return {"did": did, "errors": []}
+
+
+@dataclass
+class _PieceSlot:
+    """One hourly piece (or stepped hourly piece) scheduled in a pass of its own."""
+    name: str
+    run_fn: object
+    next_at: float = 0.0
+    active: bool = False
+
+    def ready(self, now: float) -> bool:
+        return self.active or now >= self.next_at
+
+    def run(self, now: float) -> dict:
+        self.active = True
+        try:
+            got = self.run_fn(now)
+        except Exception as error:  # noqa: BLE001 — one piece's failure never blocks another
+            self.active = False
+            self.next_at = now + HOUSEKEEPING_EVERY
+            return {"did": [], "errors": [f"{self.name}: {type(error).__name__}: {' '.join(str(error).split())[:200]}"]}
+        if isinstance(got, dict):
+            done = bool(got.get("done", True))
+            did = [s for s in (got.get("did") or []) if s]
+            errors = list(got.get("errors") or [])
+        else:
+            done = True
+            did = [got] if got else []
+            errors = []
+        if done:
+            self.active = False
+            self.next_at = now + HOUSEKEEPING_EVERY
+        return {"did": did, "errors": errors}
+
+
 # @beacon[
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties. Held-role recovery looks once a minute after boot readiness, in one detached oc.sh standing ensure child on a disk store (never a second while it lives; the pass names its pid and exit), so a recovery's seat start never holds the pass; Switchboard starts inside the pass are detached too (actions.start_seat). Not detached: the inbox batch's Desk offer runs oc.sh desk run synchronously inside the seats step (batch._desk, up to 120 s), and the hourly housekeeping's whole-range deletes run inside the pass, so either holds every program's pass. Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets, and Claude host calls have their own on the same PassDeadline's host leg (10 s per call, CLAUDE_HOST_CALL, and the same total; a host miss refuses the pass's later host calls, never Workflowy's; `claude host` on the heartbeat, an error for an outage, a step line for a readiness watch cut, a slow resume); other native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context (both legs) without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties. Held-role recovery looks once a minute after boot readiness, in one detached oc.sh standing ensure child on a disk store (never a second while it lives; the pass names its pid and exit), so a recovery's seat start never holds the pass; Switchboard starts inside the pass are detached too (actions.start_seat). Not detached: the inbox batch's Desk offer runs oc.sh desk run synchronously inside the seats step (batch._desk, up to 120 s). Retention and hourly pieces (P3 E3.2) run one step or piece per pass in round-robin: each of the five retention tables deletes at most 500 of 2,000 indexed (age, rowid) entries per transaction, and each other hourly piece runs in a pass of its own (Meta's kinds-and-carriers writes stepped in 500-row batches; its 261 MiB snapshot read still runs in one pass). Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets, and Claude host calls have their own on the same PassDeadline's host leg (10 s per call, CLAUDE_HOST_CALL, and the same total; a host miss refuses the pass's later host calls, never Workflowy's; `claude host` on the heartbeat, an error for an outage, a step line for a readiness watch cut, a slow resume); other native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context (both legs) without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -146,7 +216,9 @@ class Keeper:
         # delivery table's: every pass reads its own before its first beat.
         self.carried = {name: said for name, said in (beat["errors"] if beat else {}).items() if name != health.TABLE}
         self.ready, self.waiting = False, None
-        self.next_ready = self.next_recovery = self.next_housekeeping = 0.0
+        self.next_ready = self.next_recovery = 0.0
+        self._hk_slots = self._build_housekeeping_slots()
+        self._hk_cursor = 0
         self.pass_started_at, self.step_now = None, None   # what a capture of this keeper reads (capture_context)
         self.recovery = self._look_witness()   # a recovery look an earlier keeper left running is read, never doubled
 
@@ -188,8 +260,7 @@ class Keeper:
                                                                 world=self.world.get("seats")))
             if not self.ready and self.waiting:
                 report["steps"].setdefault("recovery", []).append(f"recovery waits: {self.waiting}")
-            if now >= self.next_housekeeping:
-                self.next_housekeeping = now + HOUSEKEEPING_EVERY
+            if self._housekeeping_due(now):
                 self._step(report, "housekeeping", lambda: self._housekeeping(now))
         self.carried = {name: said for name, said in report["errors"].items() if name != health.TABLE}
         for key, first, misses in ((WORKFLOWY, reach.first, reach.misses),
@@ -357,26 +428,81 @@ class Keeper:
             said.append(f"recovery look started: pid {proc.pid} (oc.sh standing ensure; its lines: {log})")
         return said
 
+    def _build_housekeeping_slots(self) -> list:
+        """All stepped retention rules and isolated hourly pieces, scheduled at most one per pass in round-robin."""
+        slots: list = [
+            _RetentionSlot("seats:deliveries", lambda now, after: self._prune_deliveries_step(now, after),
+                           f"settled delivery row(s) older than {KEEP_DAYS:g} days"),
+            _RetentionSlot("seats:recoveries", lambda now, after: self._prune_recoveries_step(now, after),
+                           f"recovery row(s) older than {KEEP_DAYS:g} days"),
+            _RetentionSlot("meta:sessions", lambda now, after: self._prune_sessions_step(now, after),
+                           "old session row(s)"),
+            _RetentionSlot("engine:once", lambda now, after: self._prune_once_step(now, after),
+                           "settled once-only record(s) older than 7 days"),
+            _RetentionSlot("engine:events", lambda now, after: self._prune_events_step(now, after),
+                           f"journal event(s) older than {JOURNAL_DAYS} days"),
+        ]
+        for role in self.seats.queue_roles():
+            slots.append(_PieceSlot(f"seats:queue:{role}", lambda now, r=role: self.seats.prune_queue(r, now)))
+        slots.extend([
+            _PieceSlot("seats:policy", lambda now: self.seats.prune_policy(now)),
+            _PieceSlot("switchboard", lambda now: self.switchboard.housekeeping(now)),
+            _PieceSlot("meta:history", lambda now: self.meta.housekeeping_history(now)),
+            _PieceSlot("meta:kinds", lambda now: self.meta.housekeeping_kinds_step(now)),
+        ])
+        return slots
+
+    def _housekeeping_due(self, now: float) -> bool:
+        return any(slot.ready(now) for slot in self._hk_slots)
+
+    def _prune_deliveries_step(self, now: float, after=None) -> RetentionStep:
+        return self.seats.prune_deliveries_step(now, after=after)
+
+    def _prune_recoveries_step(self, now: float, after=None) -> RetentionStep:
+        return self.seats.prune_recoveries_step(now, after=after)
+
+    def _prune_sessions_step(self, now: float, after=None) -> RetentionStep:
+        return self.meta.prune_sessions_step(now, after=after)
+
+    def _prune_once_step(self, now: float, after=None, *,
+                         delete_limit: int = RETENTION_DELETE_LIMIT,
+                         examine_limit: int = RETENTION_EXAMINE_LIMIT) -> RetentionStep:
+        """One bounded indexed step over ``engine_once`` (P3 E3.2): settled rows older than 7 days."""
+        old = now - 7 * 86400
+        with self.store.write("engine") as tx:
+            return step_retention_delete(
+                tx, table="engine_once", age_expr="outcome_at", cutoff=old, after=after,
+                columns="outcome", predicate=lambda row: row["outcome"] is not None,
+                nullable_age=True, delete_limit=delete_limit, examine_limit=examine_limit,
+            )
+
+    def _prune_events_step(self, now: float, after=None, *,
+                           delete_limit: int = RETENTION_DELETE_LIMIT,
+                           examine_limit: int = RETENTION_EXAMINE_LIMIT) -> RetentionStep:
+        """One bounded indexed step over ``engine_events`` (P3 E3.2): rows older than ``JOURNAL_DAYS``."""
+        old = now - JOURNAL_DAYS * 86400
+        with self.store.write("engine") as tx:
+            return step_retention_delete(
+                tx, table="engine_events", age_expr="at", cutoff=old, after=after,
+                delete_limit=delete_limit, examine_limit=examine_limit,
+            )
+
     # @beacon[
     #   id=engine@Keeper._housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=The engine store's only retention, hourly inside the keeper's pass: Seats housekeeping (settled queue items, finished batches, findings, deliveries and recoveries after 7 days), Switchboard watch housekeeping, Meta's index pruning (30 days), then settled once-only records older than 7 days and journal events older than JOURNAL_DAYS. Each is a whole-range DELETE in one BEGIN IMMEDIATE transaction on the store's one writer, so foreground queue writes wait for each statement and the pass waits for all of them. Meta's per-part errors stay on the heartbeat.,
+    #   comment=Stepped engine retention and isolated hourly pieces (P3 E3.2): runs at most ONE retention step or ONE hourly piece per keeper pass in round-robin. Each of the five retention tables (seats_deliveries, seats_recoveries, Meta's session index, engine_once, engine_events) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries in one BEGIN IMMEDIATE transaction with eligibility checked inside the deleting transaction, resuming past its last examined key, restarting at end of range (never on the clock), and sleeping an hour after a zero-delete cycle. Each role's queue.edit prune, policy.prune, Switchboard.housekeeping, Meta._history_facts and Meta's stepped kinds-and-carriers pass each run in a pass of their own; errors stay on the heartbeat.,
     # ]
     def _housekeeping(self, now: float) -> dict:
-        """Keep Meta's per-part errors on the heartbeat while the other hourly work continues."""
-        said = [self.seats.housekeeping(now), self.switchboard.housekeeping(now)]
-        meta = self.meta.housekeeping(now)
-        said.extend(meta["did"])
-        old = now - 7 * 86400
-        with self.store.write("engine") as tx:
-            done = tx.execute("DELETE FROM engine_once WHERE outcome IS NOT NULL AND outcome_at < ?", (old,)).rowcount
-            dropped = tx.execute("DELETE FROM engine_events WHERE at < ?", (now - JOURNAL_DAYS * 86400,)).rowcount
-        if done:
-            said.append(f"{done} settled once-only record(s) older than 7 days pruned")
-        if dropped:
-            said.append(f"{dropped} journal event(s) older than {JOURNAL_DAYS} days pruned")
-        return {"did": said, "errors": meta["errors"]}
+        """Run the next ready retention step or hourly piece (at most one per pass); errors stay on the heartbeat."""
+        count = len(self._hk_slots)
+        for offset in range(count):
+            idx = (self._hk_cursor + offset) % count
+            slot = self._hk_slots[idx]
+            if slot.ready(now):
+                self._hk_cursor = (idx + 1) % count
+                return slot.run(now)
+        return {"did": [], "errors": []}
 
     # ------------------------------------------------------------------ hidden
 
