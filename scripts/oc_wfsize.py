@@ -90,10 +90,11 @@ def read_json(path):
 #   id=oc-wfsize@measure_records,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Count exact UTF-8 name plus note bytes including completed nodes. Assign each node to its nearest program root without double counting nested programs; retain only sizes and identity metadata, never payloads.,
+#   comment=Count exact UTF-8 name plus note bytes including completed nodes. Assign nearest-program ownership without double counting nested programs and retain pure seal-reader root facts plus Manager Session block sizes for the census. No cards live status requests or note payloads are retained.,
 # ]
 def measure_records(nodes):
-    """One linear ancestry pass; names are semantic input, not JSON record sizes."""
+    """Linear byte accounting and pure root facts; no card reads, runtime probes or retained note bodies."""
+    from oc_seal_status import parse_root
     rows = {row["id"]: row for row in nodes}
     sizes = {}
     programs = {}
@@ -105,7 +106,13 @@ def measure_records(nodes):
             raise ValueError(f"Node {key} has a non-text name or note")
         sizes[key] = len(name.encode("utf-8")) + len(note.encode("utf-8"))
         if PROGRAM.search(plain(name)):
-            programs[key] = {"id": key, "handle": handle(key, name), "title": plain(name), "bytes": 0, "nodes": 0}
+            parsed = parse_root(note)
+            quick = parsed.get("quick_state")
+            facts = {k: parsed.get(k) for k in ("program", "kind", "pointer")}
+            facts.update(quick_state={"state": quick.get("state")} if quick else None,
+                         pause=bool(parsed.get("pause")))
+            programs[key] = {"id": key, "handle": handle(key, name), "title": plain(name), "bytes": 0, "nodes": 0,
+                             "seal_facts": facts}
     owners = {}
     for key in rows:
         chain, active, current = [], set(), key
@@ -136,7 +143,47 @@ def measure_records(nodes):
         if INBOX_LOG.fullmatch(without_ap):
             families[key] = "inbox-log:" + str(row.get("parent_id"))
     return {"nodes": sizes, "programs": programs, "identities": identities, "families": families,
+            "manager_sessions": manager_session_blocks(rows, sizes),
             "text_bytes": sum(sizes.values()), "node_count": len(rows)}
+
+
+# @beacon[
+#   id=oc-wfsize@manager_session_blocks,
+#   slice_labels=opc-workflowy-size,
+#   kind=ast,
+#   comment=Measure each session Dock or containing block directly beneath Manager Sessions from the same UTF-8 node sizes. Reuse carry_forward's session-title reader and report each block's newest session number; the census compares it with the current primary. No program or session is moved or marked.,
+# ]
+def manager_session_blocks(rows, sizes):
+    """A disjoint block inventory, not a second definition of which sessions may be archived."""
+    from oc_common import MANAGER_SESSIONS_DOCK
+    from oc_carry_forward import session_of
+    from oc_archive_inventory import title as archive_title
+    if MANAGER_SESSIONS_DOCK not in rows:
+        return []
+    owners = {MANAGER_SESSIONS_DOCK: None}
+    for key in rows:
+        chain, active, current = [], set(), key
+        while current in rows and current not in owners and current not in active:
+            chain.append(current)
+            active.add(current)
+            current = rows[current].get("parent_id")
+        owner = owners.get(current)
+        for item in reversed(chain):
+            if rows[item].get("parent_id") == MANAGER_SESSIONS_DOCK:
+                owner = item
+            owners[item] = owner
+    blocks = {}
+    for key, row in rows.items():
+        owner = owners.get(key)
+        if owner is None:
+            continue
+        name = plain(title(rows[owner]))
+        block = blocks.setdefault(owner, {"id": owner, "handle": handle(owner, name), "title": name,
+                                          "bytes": 0, "newest_session": None})
+        block["bytes"] += sizes[key]
+        if session := session_of(archive_title(row)):
+            block["newest_session"] = max(block["newest_session"] or 0, int(session[0]))
+    return [block for block in blocks.values() if block["newest_session"] is not None]
 
 
 # @beacon[
@@ -212,6 +259,7 @@ def compare(current, previous, now, *, rebaseline_reason=None):
     report = {**first_report(current), "measured_at": stamp(now), "baseline": baseline, "same_snapshot": same,
               "base": measurement_identity(old or current), "rebaseline": bool(rebaseline_reason),
               "rebaseline_reason": rebaseline_reason,
+              "programs": list(current["programs"].values()),
               "since": old["snapshot_timestamp"] if old else None, "interval_days": None,
               "net_bytes": None, "added_bytes": None, "removed_bytes": None, "alerts": [],
               "program_growth": [], "growth_sources": [], "repeat_nodes": 0, "repeat_bytes": 0}

@@ -411,6 +411,96 @@ def test_locked_table_has_every_explicit_line_and_the_right_lines():
         assert "paths" in line or "source" in line
 
 
+@pytest.fixture
+def workflowy_lines(census):
+    config = census.load_table()
+    selected = [line for line in config["lines"] if line["id"].startswith("workflowy:")]
+    assert {line["id"] for line in selected} == {
+        "workflowy:finished", "workflowy:manager-sessions", "workflowy:held"}
+    return {**config, "roots": [], "lines": selected}
+
+
+def workflowy_sources(*, total=4_000_001, block=30_000_001, held=3 * DAY + 1):
+    programs = [{"handle": f"[ap:{core}]", "id": core, "title": f"Fixture {core}", "bytes": total}
+                for core in ("FULL01", "QUICK1", "SEALED", "REL001")]
+    return {
+        "workflowy_inventory": {"programs": programs, "manager_sessions": [
+            {"id": "old-block", "handle": "old-block", "title": "Earlier Manager Sessions", "bytes": block,
+             "newest_session": 100},
+            {"id": "current", "handle": "current", "title": "Manager-Session-372", "bytes": 100_000_000,
+             "newest_session": 372}]},
+        "workflowy_statuses": {
+            "FULL01": {"kind": "full", "finished": True, "sealed": False},
+            "QUICK1": {"kind": "quick", "finished": True, "sealed": False},
+            "SEALED": {"kind": "full", "finished": True, "sealed": True},
+            "REL001": {"kind": "full", "finished": True, "sealed": False}},
+        "workflowy_releases": {"[ap:FULL01]": False, "[ap:REL001]": True},
+        "workflowy_holds": {"[ap:FULL01]": {"first_held": NOW - held, "why": "A fixture archive hold"}},
+        "primary_manager": "372",
+    }
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_workflowy_three_lines_use_strict_thresholds_and_only_the_qualified_programs(
+        census, workflowy_lines, tmp_path, extra):
+    sources = workflowy_sources(total=4_000_000 + extra, block=30_000_000 + extra, held=3 * DAY + extra)
+    data = census.measure(workflowy_lines, home=tmp_path, now=NOW, sources=sources)
+    report = census.judge(workflowy_lines, data, now=NOW)
+    assert {item["key"][0] for item in report["items"]} == (
+        {"workflowy:finished", "workflowy:manager-sessions", "workflowy:held"} if extra else set())
+    assert all(item["reason"] == "over_line" and item["detail"]["owner"] == "the Manager on duty"
+               for item in report["items"])
+    by_id = {line["id"]: line for line in report["lines"]}
+    assert [p["handle"] for p in by_id["workflowy:finished"]["matches"]] == ["[ap:FULL01]"]
+    assert [p["id"] for p in by_id["workflowy:manager-sessions"]["matches"]] == ["old-block"]
+    assert by_id["workflowy:held"]["matches"][0]["bytes"] == 4_000_000 + extra
+    if extra:
+        assert report["items"][0]["detail"]["matches"], "The Manager receives named programs, not just a total."
+    again = census.judge(workflowy_lines, data, previous=report, now=NOW + 1)
+    assert not again["raised"]
+
+
+def test_workflowy_unknown_sources_preserve_an_open_item_instead_of_claiming_it_cleared(
+        census, workflowy_lines, tmp_path):
+    first = census.judge(workflowy_lines, census.measure(
+        workflowy_lines, home=tmp_path, now=NOW, sources=workflowy_sources()), now=NOW)
+    unknown = census.judge(workflowy_lines, census.measure(
+        workflowy_lines, home=tmp_path, now=NOW + 1, sources={}), previous=first, now=NOW + 1)
+    assert len(unknown["items"]) == 3 and not unknown["cleared"]
+    assert all(line["judgment"] == "unknown" for line in unknown["lines"])
+
+
+def test_workflowy_census_reads_the_existing_inventory_and_archive_files(census, workflowy_lines, tmp_path):
+    state = tmp_path / ".local/state/opencode-companion"
+    folder = state / "workflowy-size"
+    folder.mkdir(parents=True)
+    inventory = workflowy_sources()["workflowy_inventory"]
+    report_path = folder / "reports/2026-12-07.json"
+    report_path.parent.mkdir()
+    report_path.write_text(json.dumps(inventory))
+    (folder / "status.json").write_text(json.dumps({"checked_at": census.stamp(NOW), "report": str(report_path)}))
+    daily = state / "archive/daily"
+    daily.mkdir(parents=True)
+    (daily / "daily-20261207T190000Z.json").write_text(json.dumps({
+        "programs": [{"program": "[ap:FULL01]", "freeze_facts": {"release": None}},
+                     {"program": "[ap:REL001]", "freeze_facts": {"release": {"at": census.stamp(NOW)}}}]}))
+    schedule = daily / "schedule"
+    schedule.mkdir()
+    (schedule / "holds.json").write_text(json.dumps(workflowy_sources()["workflowy_holds"]))
+    # Only status and primary selection are substituted; the sizes, Release and held clocks come from their files.
+    sources = {key: value for key, value in workflowy_sources().items()
+               if key in {"workflowy_statuses", "primary_manager"}}
+    for line in workflowy_lines["lines"]:
+        line["source"]["path"] = str(folder / "status.json")
+    # With explicit fixture sources, local file readers still run through the named loader here.
+    sources["workflowy_inventory"] = census._workflowy_inventory(folder / "status.json")
+    sources["workflowy_releases"] = census._workflowy_releases(daily)
+    sources["workflowy_holds"] = census._json(schedule / "holds.json")
+    data = census.measure(workflowy_lines, home=tmp_path, now=NOW, sources=sources)
+    assert {item["key"][0] for item in census.judge(workflowy_lines, data, now=NOW)["items"]} == {
+        "workflowy:finished", "workflowy:manager-sessions", "workflowy:held"}
+
+
 def test_managers_reads_the_stored_census_only(census, tmp_path, monkeypatch):
     import oc_managers
     census.save_report(census.judge(table(), measured(), now=NOW), tmp_path)

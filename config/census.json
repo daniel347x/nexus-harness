@@ -1,5 +1,5 @@
 {
-  "revision": "P4-2.7-1",
+  "revision": "P4-2.7-2-S6",
   "about": "P4 [ap:4DPUFC] rev 2.6 limits with the rev 2.7 section 4.1 activation clocks: the one limits table. Decimal GB and MB, binary GiB and MiB. Missing activation evidence means measured, pending activation. After the destination keeper declares arrival, set after_arrival to true on the affected lines and bump revision; the producer then carries that literal flag in item detail. It is absent today.",
   "roots": [
     "~/.local/state/opencode-companion",
@@ -242,6 +242,26 @@
       "source": {"type": "workflowy", "path": "~/.local/state/opencode-companion/workflowy-size/status.json"},
       "way": "alarm", "line": 50000000, "stale_seconds": 129600, "judged_from": "now",
       "owner": "the Manager on duty", "basis": "rev 3 section 5.9, S6"
+    },
+    {
+      "id": "workflowy:finished", "kind": "status",
+      "source": {"type": "workflowy_finished", "path": "~/.local/state/opencode-companion/workflowy-size/status.json",
+                 "daily_path": "~/.local/state/opencode-companion/archive/daily"},
+      "way": "alarm", "line": 4000000, "judged_from": "now",
+      "owner": "the Manager on duty", "basis": "P4 section 10, S6: finished full programs never sealed or released"
+    },
+    {
+      "id": "workflowy:manager-sessions", "kind": "status",
+      "source": {"type": "workflowy_manager_sessions", "path": "~/.local/state/opencode-companion/workflowy-size/status.json"},
+      "way": "alarm", "line": 30000000, "judged_from": "now",
+      "owner": "the Manager on duty", "basis": "P4 section 10, S6: an old Manager Session block; carry_forward is due"
+    },
+    {
+      "id": "workflowy:held", "kind": "status",
+      "source": {"type": "workflowy_held", "path": "~/.local/state/opencode-companion/workflowy-size/status.json",
+                 "holds_path": "~/.local/state/opencode-companion/archive/daily/schedule/holds.json"},
+      "way": "alarm", "line": 259200, "judged_from": "now",
+      "owner": "the Manager on duty", "basis": "P4 section 10, S6: a program held from the archive for more than three days"
     },
     {
       "id": "map:behind", "kind": "status",

@@ -119,6 +119,36 @@ def test_nearest_program_counts_nested_roots_once_and_all_completed_nodes():
     assert sum(p["bytes"] for p in actual["programs"].values()) + len("Root") == actual["text_bytes"]
 
 
+def test_measure_keeps_pure_seal_facts_and_every_program_for_the_census(monkeypatch):
+    import oc_seal_status
+    monkeypatch.setattr(oc_seal_status, "parse_root", lambda note: {
+        "program": True, "kind": "full", "quick_state": None, "pointer": None, "pause": None})
+    nodes = records(*(node(n, 100 + n, parent=ROOT, name=f"[ap:P{n:05d}] Program {n} #prog-root")
+                      for n in range(10, 25)))
+    current = measured(nodes)
+    report, _ = size.compare(current, None, NOW)
+    assert len(report["programs"]) == 16 and len(report["largest_programs"]) == 10
+    assert current["programs"][PROG]["seal_facts"] == {
+        "program": True, "kind": "full", "quick_state": None, "pointer": None, "pause": False}
+    assert "note" not in json.dumps(report["programs"])
+
+
+def test_manager_session_block_bytes_use_the_same_measure_and_do_not_double_count():
+    dock = oc_common.MANAGER_SESSIONS_DOCK
+    block, old_session, current_session = key(90), key(91), key(92)
+    nodes = [{"id": dock, "parent_id": None, "name": "Manager Sessions"},
+             {"id": block, "parent_id": dock, "name": "Earlier sessions"},
+             node(91, 100, parent=block, name="Manager-Session-100"),
+             node(93, 500, parent=old_session, completed=True),
+             node(92, 100, parent=dock, name="Manager-Session-372")]
+    reading = size.measure_records(nodes)
+    blocks = {row["id"]: row for row in reading["manager_sessions"]}
+    assert set(blocks) == {block, current_session}
+    assert blocks[block]["bytes"] == len("Earlier sessions") + 100 + 500
+    assert blocks[block]["newest_session"] == 100 and blocks[current_session]["newest_session"] == 372
+    assert sum(row["bytes"] for row in blocks.values()) + len("Manager Sessions") == reading["text_bytes"]
+
+
 def test_baseline_seeds_existing_large_nodes_without_alerting():
     current = measured(records(node(4, 800_000)))
     report, saved = size.compare(current, None, NOW)
