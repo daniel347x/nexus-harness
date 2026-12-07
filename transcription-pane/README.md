@@ -46,10 +46,10 @@ orange on a gradient—growing slightly larger and glowing brighter, and pulsing
 the active Neon account's weekly use is ≥60% and its week-average pace would run out before the deterministic weekly
 reset; safe pace, brief spikes, unknown, stale and erroring readings stay quiet, and the hover text reports room left,
 reset, pace run-out, the 5h window, or why no warning is shown (browser-only; activate with a guarded pane-server restart, then a desktop page reload). The separate
-**N #** and **C #** buttons immediately to its left read open Neon and Claude sessions respectively, updating
-to **N 62** / **C 281**, for example, with the reading time on hover. Neither reads until clicked; each press reads
-again without a cache or timeout, shows **…** while waiting and **?** with **unavailable** on failure, never an
-invented zero. They share one popover, without moving the panes. Neon reuses `oc.sh neon_close --open --json`:
+**#** button immediately to its left reads open Neon and Claude sessions together, with independent results and
+reading times in one popover. Neither reads until clicked; each press reads again without a cache or timeout,
+shows **Checking…** while waiting and **unavailable** on failure, never an invented zero. The button keeps its
+original title-bar slot, without moving the panes. Neon reuses `oc.sh neon_close --open --json`:
 the session figure counts distinct execution ids among exact live `agy` executables; each process with an
 unreadable id counts separately. The raw process count remains secondary detail, with each session's PIDs,
 program phrase or standing role and any **not on the host's list** warning. Host records enrich names but never

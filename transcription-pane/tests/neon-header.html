@@ -113,12 +113,11 @@
         login && login.dataset.copy === 'agy acp --login' && login.textContent.includes('(WSL)') &&
         rect(login).width > 0 && rect(login).left >= rect(title).left && rect(login).right <= rect(title).right &&
         rect(login).bottom <= rect(header).bottom);
-      const count = d.getElementById('neon-open-check'), claudeCount = d.getElementById('claude-open-check');
-      check(width + ' px: the two count buttons fit together before the plain copy command',
-        count && claudeCount && count.nextElementSibling === claudeCount && claudeCount.nextElementSibling === login &&
-        rect(count).width > 0 && rect(count).right <= rect(claudeCount).left && rect(claudeCount).right <= rect(login).left &&
-        rect(count).bottom <= rect(header).bottom && rect(claudeCount).bottom <= rect(header).bottom &&
-        !d.getElementById('account-usage').contains(count) && !d.getElementById('account-usage').contains(claudeCount));
+      const count = d.getElementById('neon-open-check');
+      check(width + ' px: one unchanged count-button slot covers both backends before the plain copy command',
+        count && count.nextElementSibling === login && rect(count).width > 0 &&
+        rect(count).right <= rect(login).left && rect(count).bottom <= rect(header).bottom &&
+        count.title.includes('Neon and Claude') && !d.getElementById('account-usage').contains(count));
       if (width !== 2560) await shot('closed-' + width);
       const before = headerFixture.requests.length;
       await click(chip);

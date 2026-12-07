@@ -71,8 +71,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
                                    each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
   GET  /api/neon/sessions          fresh distinct session and native process counts from `oc.sh neon_close --open --json`;
-  GET  /api/claude/open-sessions   a fresh open Claude session count from `oc.sh unbog show --json`;
                                    stored host cards name only those live processes; no cache, history walk or count timeout
+  GET  /api/claude/open-sessions   a fresh open Claude session count from `oc.sh unbog show --json`;
+                                   pages the host's live inventory; no cache, history walk or count timeout
   GET  /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]  the inbox's history (`oc.sh inbox_agent log --json`),
                                   its events unchanged; read-only, nothing stored; same origin policy as /m
   GET  /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]  ⚖️ the Desk's decisions in View: every ruling of every

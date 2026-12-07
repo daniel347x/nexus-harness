@@ -4544,7 +4544,7 @@ function wireNeonLoginChip() {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The header keeps plain Neon login copy plus its existing cached quota glow; adjacent N and C buttons read fresh session censuses only on click, share one popover, and reject stale replies. Neon groups live execution ids with unidentified processes separate, while its raw process count alone decides sign-in; Claude reads the host's open inventory. Failures show unavailable, never zero. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery uses its retained-id adapter. Only non-Manager OpenCode transfers use the legacy owner; main RA&S and dictation stay unchanged.,
+//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The header keeps plain Neon login copy plus its existing cached quota glow; its unchanged count-button slot reads Neon and Claude concurrently only on click, with independent results in one popover and stale replies rejected. Neon groups live execution ids with unidentified processes separate; raw process count alone decides sign-in. Claude reads the host's open inventory. Failures show unavailable, never zero. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery uses its retained-id adapter. Only non-Manager OpenCode transfers use the legacy owner; main RA&S and dictation stay unchanged.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -4662,17 +4662,13 @@ function wire() {
     wireNeonLoginChip();
   }
   let sessionCountRequest = 0;
-  const latestCount = {};
-  for (const [backend, prefix, url] of [['Neon', 'N', '/api/neon/sessions'], ['Claude', 'C', '/api/claude/open-sessions']]) {
-    const button = $(backend === 'Neon' ? 'neon-open-check' : 'claude-open-check');
-    if (!button) continue;
-    button.onclick = async () => {
-      const request = ++sessionCountRequest, neon = backend === 'Neon';
-      latestCount[backend] = request;
-      const summary = $('neon-session-summary'), list = $('neon-session-list'), checked = $('neon-session-checked');
-      button.textContent = prefix + ' …';
-      button.title = `Checking ${backend} sessions now`;
-      button.setAttribute('aria-label', button.title);
+  if ($('neon-open-check')) $('neon-open-check').onclick = () => {
+    const request = ++sessionCountRequest;
+    return Promise.all([
+      ['Neon', 'neon', '/api/neon/sessions'], ['Claude', 'claude', '/api/claude/open-sessions'],
+    ].map(async ([backend, id, url]) => {
+      const neon = backend === 'Neon';
+      const summary = $(id + '-session-summary'), list = $(id + '-session-list'), checked = $(id + '-session-checked');
       summary.textContent = `Checking ${backend} sessions…`;
       checked.textContent = 'Waiting for a fresh census. Neon login copy stays available.';
       list.replaceChildren();
@@ -4680,7 +4676,7 @@ function wire() {
         // Deliberate reading: no timeout, polling, cached zero, or dependency on the copy button.
         const response = await fetch(url, {cache: 'no-store'});
         const reading = await response.json();
-        if (latestCount[backend] !== request) return;
+        if (request !== sessionCountRequest) return;
         const count = neon ? reading.sessionCount : reading.count;
         if (!response.ok || reading.schemaVersion !== 1 || reading.ok !== true ||
             !Number.isInteger(count) || count < 0 || !Number.isInteger(reading.count) || reading.count < 0 ||
@@ -4697,10 +4693,6 @@ function wire() {
         }
         if (groups.size !== count) throw Error('The census session identities are incomplete');
         const asOf = reading.readAt ? 'Checked ' + new Date(reading.readAt).toLocaleTimeString() : 'Fresh reading';
-        button.textContent = prefix + ' ' + count;
-        button.title = `${count} ${backend} sessions open · ${asOf} · click to read again`;
-        button.setAttribute('aria-label', button.title);
-        if (request !== sessionCountRequest) return; // another backend owns the shared report now
         summary.textContent = `${count} ${backend} sessions open` +
           (neon ? `: ${reading.count === 0 ? 'safe to sign in' : 'not safe to sign in'}` : '');
         checked.textContent = asOf + (neon ? ` · ${reading.count} native agy processes` :
@@ -4716,17 +4708,13 @@ function wire() {
           list.append(item);
         }
       } catch (error) {
-        if (latestCount[backend] !== request) return;
-        button.textContent = prefix + ' ?';
-        button.title = `${backend} session count unavailable · click to try again`;
-        button.setAttribute('aria-label', button.title);
         if (request !== sessionCountRequest) return;
         summary.textContent = `${backend} session count unavailable`;
         checked.textContent = error.message || 'The census did not finish. Click the count button to try again.';
         status(summary.textContent + ': ' + checked.textContent, 'err');
       }
-    };
-  }
+    }));
+  };
   // 📊 Tokens docks under every pane; its bar is the band's top edge, so dragging it up makes the band taller (fromRight).
   columnDivider($('tokens-divider'), document.body, '--tokens-split', K.tokensSplit, 40, 10, 85, true, {axis: 'y', pane: $('tokens-dock')});
   if ($('tokens-open')) { $('tokens-open').onclick = () => tokensDock(true); tokensDock(); }
