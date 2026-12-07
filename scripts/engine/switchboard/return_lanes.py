@@ -3553,8 +3553,8 @@ def _reply_of(value) -> dict:
 def _note_invocation(key: str, step: str) -> str:
     """The record's stable invocation key (contract §6.7): the same note id, the same Workflowy invocation, in any
     process — the daemon recovers or refuses a repeat under it, never a second capture."""
-    import uuid
-    return "nxi1-" + str(uuid.uuid5(uuid.NAMESPACE_URL, f"opencode-companion/u2/{key}/{step}"))
+    from workflowy_invocation import derive_invocation_id
+    return derive_invocation_id("opencode-companion/u2", key, step)
 
 
 async def _with_note_client(work):

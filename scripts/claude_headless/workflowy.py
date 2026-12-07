@@ -2,9 +2,8 @@
 import json
 import urllib.error
 import urllib.request
-import uuid
 
-from workflowy_invocation import forbidden_parameters, tool_error
+from workflowy_invocation import forbidden_parameters, mint_invocation_id, tool_error
 
 from .lexical import parse_record
 
@@ -258,7 +257,7 @@ class WorkflowyInvocations:
         # Keep the pre-existing logical groups in first-binding order, using each group's latest evidence.
         adopt = next((candidates[row['invocation_id']] for row in self.calls.values()
                       if row['invocation_id'] in candidates), None)
-        row = {'invocation_id': adopt['invocation_id'] if adopt else 'nxi1-' + str(uuid.uuid4()),
+        row = {'invocation_id': adopt['invocation_id'] if adopt else mint_invocation_id(),
                'intent': 'recover' if adopt and (adopt['state'] == 'ambiguous' or adopt['intent'] == 'recover') else 'invoke',
                'signature': signature, 'state': 'pending', 'input_raw': input_raw,
                'tool_use_id': tool_id, 'keyed': False}

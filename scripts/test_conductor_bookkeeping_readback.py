@@ -45,6 +45,9 @@ class DaemonReaderWorkflowy(oc_view.Workflowy):
         self.notes = {}
 
     async def call(self, family, verb, params=None, *, invocation_id=None):
+        if invocation_id is not None:
+            from workflowy_invocation import validate_invocation_id
+            validate_invocation_id(invocation_id)
         self.calls += 1
         if (family, verb) == ("node", "read"):
             name, note = self.notes[params["node_handle"]]

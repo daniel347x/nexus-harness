@@ -21,7 +21,6 @@ import shutil
 import sys
 import tarfile
 import tempfile
-import uuid
 from collections import defaultdict
 from contextlib import ExitStack, asynccontextmanager, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timezone
@@ -4279,7 +4278,8 @@ async def keyed_effect(journal, name, *, runtime, family, verb, params, witness=
             return copy.deepcopy(effect)
         if effect is None:
             await _checkpoint(runtime, "before intent", name, journal)
-            key = "nxi1-" + str(uuid.uuid4())
+            from workflowy_invocation import mint_invocation_id
+            key = mint_invocation_id()
             effect = effects[name] = {
                 "family": family, "verb": verb, "params": copy.deepcopy(params),
                 "witness": copy.deepcopy(witness), "invocation_id": key, "status": "in progress",
