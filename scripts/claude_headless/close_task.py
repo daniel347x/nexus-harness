@@ -19,6 +19,22 @@ RELEASE_STUCK_S = 300
 ENTRIES = ('registry', 'tasks', 'readers', 'syncer_watch', 'owner_lock')
 
 
+def served(host):
+    """The listener has bound: release pending lifecycle work, with no pass or store read."""
+    event = getattr(host, '_lifecycle_served', None)
+    if event is not None:
+        event.set()
+
+
+async def _after_serve(owner, session):
+    host = getattr(session, 'host', getattr(owner, 'host', owner))
+    if hasattr(host, 'server') and host.server is None:
+        event = getattr(host, '_lifecycle_served', None)
+        if event is None:
+            event = host._lifecycle_served = asyncio.Event()
+        await event.wait()
+
+
 def _neon(session):
     return 'host_uuid' in session.record
 
@@ -245,6 +261,7 @@ async def _census(owner, session):
 
 async def census_once(owner, session):
     """One census owner, shared by the normal exit path and the close task."""
+    await _after_serve(owner, session)
     task = getattr(session, '_exit_census_task', None)
     if task is None:
         task = session._exit_census_task = asyncio.create_task(_census(owner, session))
@@ -414,10 +431,11 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
 #   id=opc@close_task.run,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The host-owned close for both runtimes: native close act, SIGTERM, SIGKILL, exit, census and release; never reopened or cancelled by a caller; terminate by witness for a process the host does not hold.,
+#   comment=The host-owned close for both runtimes, after serve: native close act, SIGTERM, SIGKILL, exit, census and release; never reopened or cancelled by a caller; terminate by witness for a process the host does not hold.,
 # ]
 async def run(owner, session, first_step='rpc'):
     """Finish one admitted generation; rpc is Neon session/close or Claude's already queued end of input."""
+    await _after_serve(owner, session)
     record = session.record
     changes = {'step': first_step}
     if record.get('close_pending') in ('setup_failed', 'abandoned'):

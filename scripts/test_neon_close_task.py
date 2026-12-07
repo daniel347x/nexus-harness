@@ -487,3 +487,39 @@ def test_a_prior_generation_finishes_release_without_overwriting_the_resume(feed
         assert any(row['reason'] == 'work_cut_by_close' for row in stored['items'])
         assert feed.sessions[resumed.sid] is resumed
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('protection', [True, False], ids=['after serve', 'negative control'])
+def test_an_exited_adopted_frontend_waits_for_serve_before_the_census(feed, monkeypatch, tmp_path, protection):
+    async def scenario():
+        session, _ = native(feed, monkeypatch, tmp_path)
+        session.adopted = True
+        feed.host.server = None
+        session.process.exit()
+        checked = []
+
+        def snapshot(*args, **kwargs):
+            checked.append('census')
+            return {'processes': [], 'defunct_children': [], 'lock_holders': []}
+
+        monkeypatch.setattr(census, 'by_binding', snapshot)
+        if not protection:
+            async def removed(owner, session):
+                return None
+            monkeypatch.setattr(close_task, '_after_serve', removed)
+        task = asyncio.create_task(session.exited())
+        for _ in range(1000):
+            if getattr(feed.host, '_lifecycle_served', None) is not None or checked:
+                break
+            await asyncio.sleep(.001)
+        if protection:
+            assert not checked, 'The census ran before the host bound its listener.'
+            assert not task.done()
+        else:
+            with pytest.raises(AssertionError, match='before the host bound'):
+                assert not checked, 'The census ran before the host bound its listener.'
+        feed.host.server = SimpleNamespace()
+        close_task.served(feed.host)
+        await asyncio.wait_for(asyncio.shield(task), 2)
+        assert checked and session.sid not in feed.sessions
+    asyncio.run(scenario())

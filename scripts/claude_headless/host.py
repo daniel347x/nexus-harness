@@ -6131,9 +6131,10 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Start the attached modules' serve_parts, then adopted catch-up, then own the bound channel (with a front door attached its listener accepts each connection in one pass, [ap:BQKQDF] 133), readiness, supervision and row lifecycle; the channel tail is tail_tick inline and the Syncer's raw round under group sync (line R2); the parts stop first on the way out. SIGTERM drains admitted work; ordinary cancellation gathers host and private notice tasks including sign-in observation without touching native processes.,
+    #   comment=Start attached parts and adopted catch-up, bind the listener and release pending lifecycle work only then; own readiness supervision and rows, with tail_tick inline or the Syncer's raw round under group sync; parts stop first, SIGTERM drains admitted work and ordinary cancellation preserves native processes.,
     # ]
     async def serve(self):
+        from . import close_task
         for part in self.serve_parts:
             await part.start()  # attached modules (contract rev 1 §10): before the public socket binds ([ap:BQKQDF] 20)
         adoption.start(self)
@@ -6153,6 +6154,7 @@ class Host:
             finally:
                 probe.close()
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
+        close_task.served(self)
         getattr(self.frontdoor, 'listen', lambda server: None)(self.server)  # one pass per connection ([ap:BQKQDF] 133)
         self.socket_path.chmod(0o600)
         self.resume_forgets()
