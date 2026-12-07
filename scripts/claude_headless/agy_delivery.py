@@ -813,9 +813,13 @@ class Delivery:
                 if batch is not None:
                     batches.append(batch)
                     seen_batches.add(bid)
+        include_prior = type(continuity.get('attached_from_generation')) is int
+        attach_step = (continuity.get('attached_prior_last_step')
+                       if type(continuity.get('attached_prior_last_step')) is int else None)
         for batch in batches:
             batch_rows = agy_context.native_rows_range(
-                self.store, self.record, start_step=batch['after_step'] + 1)
+                self.store, self.record, start_step=batch['after_step'] + 1,
+                include_prior_generations=include_prior, attach_prior_last_step=attach_step)
             self._reconcile_batch(batch, batch_rows, continuity, pending)
 
         # 4. Inline results: only new/unseen retained, newly-reached steps, awaiting-invocation,
@@ -917,7 +921,9 @@ class Delivery:
             if step > prev_step:
                 step_rows = [row for row in new_rows if row['step_index'] >= step]
             else:
-                step_rows = agy_context.native_rows_range(self.store, self.record, start_step=step)
+                step_rows = agy_context.native_rows_range(
+                    self.store, self.record, start_step=step,
+                    include_prior_generations=include_prior, attach_prior_last_step=attach_step)
             boundary = next((row for row in step_rows if row['step_index'] == step
                              and row['type'] == 'GENERIC' and row['source'] == 'MODEL'), None)
             if boundary and any(text in value for value in boundary['content_texts']):

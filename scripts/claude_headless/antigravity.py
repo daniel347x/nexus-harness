@@ -404,16 +404,20 @@ def _scan_schedule_prefix(path, sid):
             first = (record.get('fork_boundary') or {}).get('source_last_step', -1) + 1
         for generation, source in sorted(sources.items()):
             offset = source.get('offset', 0)
-            if not offset:
-                continue  # No source, or an empty committed source, is not a lost capture.
+            base = source.get('capture_base_offset', 0)
+            if type(base) is not int or base < 0:
+                base = 0
+            if not offset or offset <= base:
+                continue  # No source, or no new bytes captured in this generation, is not a lost capture.
+            expected_len = offset - base
             capture = source.get('capture_path')
             if not capture:
                 capture = str(Path(record['run_dir']).parent / f'generation-{generation}'
                               / f'transcript-{generation}.bin')
             try:
                 with Path(capture).open('rb') as handle:
-                    raw = handle.read(offset)
-                if len(raw) != offset or not raw.endswith(b'\n'):
+                    raw = handle.read(expected_len)
+                if len(raw) != expected_len or not raw.endswith(b'\n'):
                     raise ValueError('retained capture is shorter than its committed prefix')
                 last = first - 1
                 for line in raw.splitlines():
@@ -1507,8 +1511,13 @@ class Native:
         if obs_entries is not None and obs_before == through_step:
             entries = [e for e in obs_entries if e.get('generation') == generation]
         else:
+            src = self.store.agy_get('source', self.sid, generation) or {}
+            attached = type(src.get('attached_from_generation')) is int
+            attach_step = (src.get('attached_prior_last_step')
+                           if type(src.get('attached_prior_last_step')) is int else None)
             entries = agy_context.native_entries_range(
-                self.store, self.record, start_step=through_step + 1)
+                self.store, self.record, start_step=through_step + 1,
+                include_prior_generations=attached, attach_prior_last_step=attach_step)
 
         sources = None
         for entry in entries:
@@ -2188,6 +2197,9 @@ class Runtime:
         # executions skipped (tombstones) or backing off after a failed computation.
         self.order = _OrderBackfill()
         self.warm = {kind: [] for kind in ('adopted', 'ended', 'pipe', 'uncertain')}
+        self._warm_cursor = ''
+        self._warm_done = False
+        self._warm_seen = set()
         self.watches = {}
         self.observer = _Observer()
         self.schedule_tasks = set()
@@ -2218,6 +2230,49 @@ class Runtime:
         task = asyncio.create_task(self.scan_schedule_prefix())
         self.schedule_tasks.add(task)
         task.add_done_callback(self.schedule_tasks.discard)
+        vtask = asyncio.create_task(self.verify_adopted_prefixes())
+        self.schedule_tasks.add(vtask)
+        vtask.add_done_callback(self.schedule_tasks.discard)
+
+    async def verify_adopted_prefixes(self):
+        """Run full-prefix verification off the loop for adopted live sessions past the 64 KiB tail window."""
+        for session in list(self.sessions.values()):
+            if not getattr(session, 'adopted', False) or session.record.get('owner') != 'owned':
+                continue
+            sid, gen = session.sid, session.record.get('generation')
+            source = self.store.agy_get('source', sid, gen) or {}
+            offset = source.get('offset', 0) if type(source.get('offset')) is int else 0
+            tpath = source.get('path')
+            if not tpath or source.get('continuity_lost') or offset <= agy_context.TAIL_WINDOW:
+                continue
+            capture_segments = None
+            if source.get('prefix_sha256') is None:
+                sources = {s['generation']: s for s in self.store.agy_records('source', sid)
+                           if type(s.get('generation')) is int}
+                capture_segments = agy_context.capture_chain_for(
+                    sources, gen, offset, run_dir=session.record.get('run_dir'))
+            result = await asyncio.to_thread(
+                agy_context.verify_full_prefix,
+                tpath, offset,
+                expected_sha256=source.get('prefix_sha256'),
+                expected_tail_sha256=source.get('tail_sha256'),
+                expected_file_id=source.get('file_identity'),
+                capture_segments=capture_segments,
+            )
+            current = self.sessions.get(sid)
+            if current is None or current.record.get('generation') != gen:
+                continue
+            current_source = self.store.agy_get('source', sid, gen)
+            if not isinstance(current_source, dict) or current_source.get('continuity_lost'):
+                continue
+            if not result.get('ok'):
+                current.transcript.unavailable(
+                    'native transcript prefix continuity was lost (full-prefix verification)',
+                    current_source, continuity_lost=True)
+                self.card_mark(sid)
+            elif current_source.get('offset') == offset and current_source.get('prefix_sha256') is None:
+                current_source['prefix_sha256'] = result['prefix_sha256']
+                self.store.agy_put('source', sid, current_source, gen)
 
     # @beacon[
     #   id=opc-session-lifecycle@Runtime.scan_schedule_prefix,
@@ -2701,17 +2756,88 @@ class Runtime:
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
 
+    @staticmethod
+    def _needs_startup_reconstruct(record):
+        """True when a stored Neon execution owes live adoption, recovery, or closing work at host start."""
+        if record.get('owner') != 'gone':
+            return True
+        if record.get('state') in ('closing', 'setup failed'):
+            return True
+        if (record.get('close') or {}).get('state') == 'closing':
+            return True
+        if record.get('close_pending'):
+            return True
+        start_failure = record.get('start_failure')
+        return isinstance(start_failure, dict) and not start_failure.get('closed')
+
+    def reconstruct_startup(self):
+        """Reconstruct only owned, unknown, closing, or setup-failed executions at start; leave gone untouched."""
+        rows = self.store.db.execute(
+            "SELECT body FROM agy_records "
+            "WHERE kind='execution' AND record_key='' "
+            "AND ("
+            "  COALESCE(json_extract(body,'$.owner'),'') != 'gone' "
+            "  OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup failed') "
+            "  OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing' "
+            "  OR COALESCE(json_extract(body,'$.close_pending'),'') != '' "
+            "  OR (json_type(body,'$.start_failure') = 'object' "
+            "      AND COALESCE(json_extract(body,'$.start_failure.closed'),0) = 0)"
+            ") "
+            "ORDER BY host_uuid"
+        ).fetchall()
+        for (body,) in rows:
+            self.reconstruct(json.loads(body), startup=True)
+
+    def _warm_backfill_slice(self, *, budget_s=0.015):
+        """Fill warm['ended'] and warm['pipe'] from stored gone executions in <= 20 ms slices (P2 H3.3)."""
+        if self._warm_done:
+            return 0
+        started = time.monotonic()
+        added = 0
+        while True:
+            rows = self.store.db.execute(
+                "SELECT host_uuid, json_extract(body,'$.owner'), json_extract(body,'$.channels') IS NULL "
+                "FROM agy_records "
+                "WHERE kind='execution' AND record_key='' AND host_uuid>? "
+                "ORDER BY host_uuid LIMIT 64",
+                (self._warm_cursor,),
+            ).fetchall()
+            if not rows:
+                self._warm_done = True
+                break
+            for sid, owner, is_pipe in rows:
+                self._warm_cursor = sid
+                if owner != 'gone':
+                    continue
+                eid = 'agy-' + sid
+                if eid in self._warm_seen:
+                    continue
+                self._warm_seen.add(eid)
+                self.warm['pipe' if is_pipe else 'ended'].append(eid)
+                added += 1
+            if len(rows) < 64:
+                self._warm_done = True
+                break
+            if time.monotonic() - started >= budget_s:
+                break
+        return added
+
     # @beacon[
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Reattach the witnessed generation without replay; preserve a proved unchanged same-boot settled span through unfinished adoption, and observe unless this generation's obligation ended. Admitted closes resume after serve; failed setups stay close_pending for the collector and are never readied.,
+    #   comment=At host start (Host.__init__ or reconstruct_startup), skip already-gone records untouched while backfill_tick fills warm ended/pipe lists in 20 ms slices; reattach owned, unknown, closing or failed-setup generations without replay, preserving proved settled spans and scheduling worker-thread full-prefix checks for adopted sessions.,
     # ]
-    def reconstruct(self, record):
+    def reconstruct(self, record, *, startup=None):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
         sid = record['host_uuid']
         if sid in self.sessions and record.get('channels') is not None:
             return  # Reconstruction cannot install a second writer in this host.
+        if startup is None:
+            host_startup = getattr(self.host, 'startup', None)
+            startup = isinstance(host_startup, dict) and host_startup.get('reconstruct_ms') is None
+        if startup and not self._needs_startup_reconstruct(record):
+            return  # Already-gone execution stays untouched at start; backfill_tick fills warm ended/pipe.
         self.retract_identity_mismatch(record)
         failed_setup = record.get('state') == 'setup failed' or (
             isinstance(record.get('start_failure'), dict) and not record['start_failure'].get('closed'))
@@ -2819,7 +2945,10 @@ class Runtime:
             self.sessions[sid] = Native(self, record, None, None)
             self.sessions[sid].adopted = False
         self.store.agy_put('execution', sid, record)
-        self.warm[category].append(record['execution_id'])
+        eid = record['execution_id']
+        if eid not in self._warm_seen:
+            self._warm_seen.add(eid)
+            self.warm[category].append(eid)
 
     # @beacon[
     #   id=opc@Runtime.retract_identity_mismatch,
@@ -3076,9 +3205,10 @@ class Runtime:
     #   comment=Each lifecycle tick: start publishing at most one persistently marked card (newest write first), and take one bounded step of the kept order: a stray-epoch sweep batch (at start it also finds interrupted builds), or the next step of the one build under way (Store.agy_order_rebuild, at most 500 rows), or a new build for the newest unordered execution. Every card and every order plan or large catch-up is computed in a worker thread over a read-only connection; the loop writes.,
     # ]
     def backfill_tick(self):
-        """One execution at a time (§6 R2, R3): its card, or its kept order, computed in a worker thread and written on
-        the loop, the card only if its version is unchanged, the order in batches of at most ORDER_BATCH rows that
-        catch up at the flip. The loop's part per tick is a few indexed reads and at most one bounded write step."""
+        """One execution at a time (§6 R2, R3) plus a 20 ms warm-list backfill slice (P2 H3.3): its card, or its
+        kept order, computed in a worker thread and written on the loop, the card only if its version is unchanged,
+        the order in batches of at most ORDER_BATCH rows that catch up at the flip."""
+        self._warm_backfill_slice()
         if self.card_pool is None:
             return
         self.order_tick()
@@ -3640,8 +3770,14 @@ class Runtime:
                     store.agy_put('call', session.sid, call, call['tool_call_id'])
             elif status == 'completed':
                 step = call.get('native_step_index')
-                rows = agy_reads.native_rows_range(store, session.record,
-                                                  start_step=step if type(step) is int else 0)
+                src = store.agy_get('source', session.sid, session.record['generation']) or {}
+                attached = type(src.get('attached_from_generation')) is int
+                attach_step = (src.get('attached_prior_last_step')
+                               if type(src.get('attached_prior_last_step')) is int else None)
+                rows = agy_context.native_rows_range(
+                    store, session.record,
+                    start_step=step if type(step) is int else 0,
+                    include_prior_generations=attached, attach_prior_last_step=attach_step)
                 if rows and session.delivery.verify_without_post_hook(
                         call, rows, cursor, existing_result_id=call.get('missing_hook_result_id')):
                     call['native_verified_without_post_hook'] = True
@@ -3786,11 +3922,56 @@ class Runtime:
             self.setup_tasks[host_uuid] = asyncio.create_task(session.setup())
             return await self.answer_state(record['execution_id'])
 
+    async def _ensure_order_ready(self, sid: str):
+        """Build an unordered execution's kept order via worker-thread compute_order before admitting new input."""
+        ordered, epoch, _ = agy_reads.order_state(self.store.db, sid)
+        if ordered == 1 and epoch:
+            return
+        if self.order.host == sid and self.order.task is not None:
+            task, self.order.task = self.order.task, None
+            try:
+                kind, result = await task
+                if not (kind == 'plan' and result is None):
+                    self.store.agy_order_rebuild(sid, **{kind: result})
+            except Exception:
+                self.store.order_builds.pop(sid, None)
+
+        async def compute(kind: str, mark: int):
+            if self.card_pool is not None:
+                return await asyncio.get_running_loop().run_in_executor(
+                    self.card_pool, self.compute_order, sid, kind, mark)
+            return await asyncio.to_thread(self.compute_order, sid, kind, mark)
+
+        if sid in self.store.order_builds:
+            state = self.store.agy_order_rebuild(sid)
+        else:
+            _, plan = await compute('plan', 0)
+            if plan is None:
+                return
+            state = self.store.agy_order_rebuild(sid, plan=plan)
+        while state not in ('flipped', 'idle'):
+            if state == 'building':
+                await asyncio.sleep(0)
+                state = self.store.agy_order_rebuild(sid)
+            elif state == 'delta':
+                build = self.store.order_builds.get(sid)
+                _, delta = await compute('delta', build.mark if build is not None else 0)
+                state = self.store.agy_order_rebuild(sid, delta=delta)
+            elif state == 'refused':
+                _, plan = await compute('plan', 0)
+                if plan is None:
+                    break
+                state = self.store.agy_order_rebuild(sid, plan=plan)
+            else:
+                break
+        if self.order.host == sid:
+            self.order.host = None
+
     # @beacon[
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Resume or load an ended conversation after checked owner absence: retain the prior generation's close and release proof, reconcile history without replaying input, create the new frontend and binding, and scan retained schedule prefixes in a worker thread.,
+    #   comment=Resume or load an ended conversation after checked owner absence: build any owed kept order and verify the prior committed prefix in a worker thread, reconcile history on the increment without replaying native rows, create the new frontend and binding, and scan retained schedule prefixes off the loop.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
         from .host import owner_lock
@@ -3814,6 +3995,29 @@ class Runtime:
                 self.sessions.pop(sid, None)
             prior_gen = record['generation']
             new_gen = prior_gen + 1
+            # P2 H3.3: build any owed kept order and verify the prior prefix off the event loop before attaching.
+            await self._ensure_order_ready(sid)
+            prior_source = self.store.agy_get('source', sid, prior_gen) or {}
+            prior_offset = prior_source.get('offset', 0) if type(prior_source.get('offset')) is int else 0
+            tpath = prior_source.get('path') or (record.get('last_hook_reference') or {}).get('transcriptPath')
+            aroot = prior_source.get('artifact_root') or (record.get('last_hook_reference') or {}).get('artifactDirectoryPath')
+            prefix_verification = None
+            if (not prior_source.get('continuity_lost')
+                    and isinstance(tpath, str) and tpath and isinstance(aroot, str) and aroot):
+                capture_segments = None
+                if prior_offset > 0 and prior_source.get('prefix_sha256') is None:
+                    sources = {s['generation']: s for s in self.store.agy_records('source', sid)
+                               if type(s.get('generation')) is int}
+                    capture_segments = agy_context.capture_chain_for(
+                        sources, prior_gen, prior_offset, run_dir=record.get('run_dir'))
+                prefix_verification = await asyncio.to_thread(
+                    agy_context.verify_full_prefix,
+                    tpath, prior_offset,
+                    expected_sha256=prior_source.get('prefix_sha256'),
+                    expected_tail_sha256=prior_source.get('tail_sha256'),
+                    expected_file_id=prior_source.get('file_identity'),
+                    capture_segments=capture_segments,
+                )
             history = list(record.get('generation_history') or [])
             history.append({
                 'generation': prior_gen,
@@ -3869,7 +4073,10 @@ class Runtime:
                 snapshots=snapshots,
             )
             self.store.agy_put('execution', sid, record)
-            reconciled = reconcile_history_on_attach(self.store, record, prior_gen, new_gen, mode=mode)
+            reconciled = reconcile_history_on_attach(
+                self.store, record, prior_gen, new_gen, mode=mode,
+                prefix_verification=prefix_verification,
+            )
             record['attach_reconciliation'] = {
                 'mode': mode,
                 'prior_generation': prior_gen,

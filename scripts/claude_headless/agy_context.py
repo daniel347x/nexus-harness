@@ -56,6 +56,137 @@ def _continuity(source):
                            'inline_awaiting_invocation')}
 
 
+def capture_chain_for(sources, generation, target_offset, *, run_dir=None):
+    """Return ordered ``[(capture_path, base, end), ...]`` covering ``[0, target_offset)``, or None on a gap."""
+    if not target_offset:
+        return []
+    segments = []
+    need = target_offset
+    gen = generation
+    seen = set()
+    while need > 0:
+        if type(gen) is not int or gen in seen:
+            return None
+        seen.add(gen)
+        src = sources.get(gen)
+        if not isinstance(src, dict):
+            return None
+        base = src.get('capture_base_offset', 0)
+        if type(base) is not int or base < 0:
+            base = 0
+        src_off = src.get('offset', 0)
+        if type(src_off) is not int or src_off < need:
+            return None
+        if need > base:
+            capture = src.get('capture_path')
+            if not capture and run_dir:
+                capture = str(Path(run_dir).parent / f'generation-{gen}' / f'transcript-{gen}.bin')
+            if not capture:
+                return None
+            segments.append((capture, base, need))
+        if base == 0:
+            need = 0
+            break
+        need = base
+        gen = src.get('attached_from_generation')
+    if need != 0:
+        return None
+    segments.reverse()
+    return segments
+
+
+def verify_full_prefix(path, expected_offset, *, expected_sha256=None, expected_tail_sha256=None,
+                       expected_file_id=None, capture_segments=None):
+    """Stream-verify ``[0, expected_offset)`` of ``path`` off the event loop (P2 H3.3, Q2 [ap:3F8T9W]).
+
+    Checks file identity, size >= expected_offset, full SHA-256 (when known), tail SHA-256 (when known),
+    and byte-for-byte equality against ``capture_segments`` whenever ``expected_sha256`` is absent past the
+    64 KiB tail window. Returns freshly computed ``prefix_sha256`` and ``tail_sha256``.
+    """
+    p = Path(path)
+    try:
+        with p.open('rb') as handle:
+            st = os.fstat(handle.fileno())
+            current_id = [st.st_dev, st.st_ino]
+            if expected_file_id is not None and current_id != expected_file_id:
+                return {'ok': False, 'reason': 'replaced', 'continuity_lost': True,
+                        'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+            if expected_offset <= 0:
+                empty = digest(b'')
+                return {'ok': True, 'reason': None, 'continuity_lost': False,
+                        'file_identity': current_id, 'prefix_sha256': empty, 'tail_sha256': empty}
+            if st.st_size < expected_offset:
+                return {'ok': False, 'reason': 'truncated', 'continuity_lost': True,
+                        'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+            verify_captures = expected_sha256 is None
+            if verify_captures and not capture_segments:
+                return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                        'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+            full_hasher = hashlib.sha256()
+            tail_buf = bytearray()
+            pos = 0
+            if verify_captures:
+                for cap_path, base, end in capture_segments:
+                    if base != pos or end <= base:
+                        return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+                    try:
+                        with Path(cap_path).open('rb') as cap_handle:
+                            remaining = end - base
+                            while remaining > 0:
+                                n = min(TAIL_WINDOW, remaining)
+                                live_chunk = handle.read(n)
+                                cap_chunk = cap_handle.read(n)
+                                if len(live_chunk) != n or live_chunk != cap_chunk:
+                                    return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                                            'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+                                full_hasher.update(live_chunk)
+                                tail_buf.extend(live_chunk)
+                                if len(tail_buf) > TAIL_WINDOW:
+                                    del tail_buf[:-TAIL_WINDOW]
+                                remaining -= n
+                                pos += n
+                    except OSError:
+                        return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+                if pos != expected_offset:
+                    return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                            'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+            else:
+                remaining = expected_offset
+                while remaining > 0:
+                    n = min(TAIL_WINDOW, remaining)
+                    live_chunk = handle.read(n)
+                    if len(live_chunk) != n:
+                        return {'ok': False, 'reason': 'truncated', 'continuity_lost': True,
+                                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+                    full_hasher.update(live_chunk)
+                    tail_buf.extend(live_chunk)
+                    if len(tail_buf) > TAIL_WINDOW:
+                        del tail_buf[:-TAIL_WINDOW]
+                    remaining -= n
+                    pos += n
+            after = os.fstat(handle.fileno())
+            if (after.st_dev, after.st_ino) != (st.st_dev, st.st_ino):
+                return {'ok': False, 'reason': 'replaced', 'continuity_lost': True,
+                        'file_identity': [after.st_dev, after.st_ino],
+                        'prefix_sha256': None, 'tail_sha256': None}
+    except OSError as error:
+        return {'ok': False, 'reason': 'oserror:' + type(error).__name__, 'error_type': type(error).__name__,
+                'continuity_lost': bool(expected_offset > 0),
+                'file_identity': None, 'prefix_sha256': None, 'tail_sha256': None}
+    full_sha = full_hasher.hexdigest()
+    tail_sha = digest(bytes(tail_buf))
+    if expected_sha256 is not None and full_sha != expected_sha256:
+        return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+    if expected_tail_sha256 is not None and tail_sha != expected_tail_sha256:
+        return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+    return {'ok': True, 'reason': None, 'continuity_lost': False,
+            'file_identity': current_id, 'prefix_sha256': full_sha, 'tail_sha256': tail_sha}
+
+
 def native_entries_range(store, record, *, start_step=None, end_step=None, include_prior_generations=False,
                          attach_prior_last_step=None):
     """Read stored native entries for ``record``'s step range via ``agy_event_order`` plus ShadowStore overlay.
@@ -474,9 +605,14 @@ class Transcript:
         self.store.agy_put('source', self.sid, current, self.generation)
         return current
 
-    def rows(self):
-        return sorted((entry['normalized'] for entry in self.store.agy_records('native', self.sid)
-                       if entry['generation'] == self.generation), key=lambda row: row['step_index'])
+    def rows(self, *, start_step=None, end_step=None):
+        """Normalized rows of this generation (and attached prior history, if any) via kept order."""
+        source = self.store.agy_get('source', self.sid, self.generation) or {}
+        attached = type(source.get('attached_from_generation')) is int
+        attach_step = source.get('attached_prior_last_step') if type(source.get('attached_prior_last_step')) is int else None
+        return native_rows_range(
+            self.store, self.record, start_step=start_step, end_step=end_step,
+            include_prior_generations=attached, attach_prior_last_step=attach_step)
 
     def background_task(self, row):
         """Recognize only a task-matched native async start for this exact conversation and step."""
