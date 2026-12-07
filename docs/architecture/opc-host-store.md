@@ -213,7 +213,8 @@ flowchart TD
     Remember["History host-rows.sqlite3<br/>host_rows and remembered<br/>droppable inventory token/version cache"]
     Images["Manager Library monthly JSONL gzip images<br/>reduced bodies and optional compact facts"]
     Viewer["HistoryArchive<br/>read-only lists, glance and events<br/>no live runtime authority"]
-    Plan["History trim_plan / verified / prune<br/>native ended evidence, structural holds,<br/>fresh witness and current backup"]
+    Sweep["oc-history-sweep.timer, daily<br/>Keep clock and one-time dated Manager notice<br/>trim-status.json for the census"]
+    Plan["History trim_plan / verified / prune<br/>sealed age from max(seal, Keep activation),<br/>Keep or program star; no birth stars,<br/>native ended evidence, fresh witness and backup"]
     Originals["Library full originals, read back before deletion<br/>Claude transcript, run files and host record<br/>or OpenCode session and all message parts"]
     Forget["Claude Host.forget<br/>proved-gone owner only<br/>archived tombstone and forget_pending"]
     Delete["OpenCode native DELETE<br/>History outer plan orders children first<br/>(oc_history._trim_descendants); native<br/>Session.remove removes parent before children"]
@@ -228,6 +229,7 @@ flowchart TD
     Capture --> History --> Images
     History --> Viewer
     History --> Plan
+    Sweep --> Plan
     Plan -->|"Claude or OpenCode"| Originals
     Originals --> Forget --> Worker --> Done
     Originals --> Delete --> Done
@@ -247,6 +249,20 @@ another display-row database or permanent archive. The App's
 `conversation_rows` semantics and optional `lean_rows.lean_page` outline run
 after source readers; reducing wire bodies does not avoid their upstream
 raw reads or reclaim persistent storage.
+
+The daily system timer runs without the App. Its first Keep sweep writes
+`meta.keep_rule_since`, so already-sealed programs get seven days from that
+clock; an active Keep or a program ★ holds a sealed program. New programs are
+not starred automatically, and old birth stars remain Dan's to clear.
+Session ★s retain their unsealed and freestanding holds. An unreadable or
+lineage-less mark store still holds everything. The actual first plan, including
+eligibility dates, is sent once through `oc_steer.run_manager`
+(`meta.keep_rule_card_at`), not through the standing-item intake.
+The maintenance lock serializes sweeps, while capture has separate admission
+and each trim action releases its per-session publication locks before the next
+conversation. `last_trim_at`, counts by rule and atomic `trim-status.json`
+make a stopped or failed daily rule visible to the census. The shared unit
+installer carries capture, sweep and census; the App's scheduler is removed.
 
 Claude forget retains the session tombstone (stamped via
 `Store.record_forget_tombstone` with the final local `working_store` revision
@@ -366,7 +382,7 @@ yet exist on `main`.
 - `scripts/oc_history.py`: `write_session`, `archive`, `verified`,
   `write_originals`, `trim_plan`, `prune`, `restore`, `export_archive`;
   `transcription-pane/history_archive.py`: `HistoryArchive`;
-  `history_sweep.py`: `HistorySweep`.
+   the daily scheduler is `scripts/systemd/oc-history-sweep.{service,timer}`.
 
 The maintained operating details are in
 [the host manual](../claude-headless-host.md) and

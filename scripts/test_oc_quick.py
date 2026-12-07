@@ -306,8 +306,6 @@ def full_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_quick, "Workflowy", WF)
     monkeypatch.setattr(oc_quick, "wf_call", call)
     monkeypatch.setattr(oc_quick, "write_birth", card)
-    monkeypatch.setattr(oc_quick, "star_new_program",
-                        lambda *a, **k: None if k.get("dry_run") else events.append("star"))
     monkeypatch.setattr(oc_quick, "check", check)
     monkeypatch.setattr(oc_quick, "check_runtimes", runtimes)
     monkeypatch.setattr(oc_quick, "load_config", lambda: {"manager_session": "335"})
@@ -333,7 +331,7 @@ def test_full_launch_writes_records_in_order_and_starts_only_the_init_conductor(
     f = full_launch
     assert f.run(*(["--brief-file", str(f.brief)] if with_brief else []),
                  "--queue-note", "Dan wants it soon.") == 0
-    assert f.events == ["caller", "root", "ap", "star", "card", "job"] + (
+    assert f.events == ["caller", "root", "ap", "card", "job"] + (
         ["brief"] if with_brief else []) + ["queue", "root note", "conductor"]
     assert f.captures[0] == {"parent_handle": "root-uuid", "name": "📋 Job · full test", "content": f.job.read_text(),
                              "ap_id": "auto", "tags": ["prog-spec--expand"], "record_kind": "spec"}
@@ -1291,9 +1289,9 @@ class QuickMcpWait(unittest.TestCase):
 
 @pytest.mark.parametrize('route', oc_quick.ROUTES)
 @pytest.mark.parametrize('mode', ['real', 'dry', 'unwritable'])
-def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
+def test_every_quick_route_leaves_new_programs_unstarred(
         tmp_path, monkeypatch, capsys, isolated_pins, route, mode):
-    """Use the real create_home and star owner; only Workflowy/backend boundaries are fake.
+    """Use the real create_home; only Workflowy/backend boundaries are fake.
 
     Forklifts use this same CLI, not a separate program-creation path.
     """
@@ -1327,7 +1325,7 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
         return {'parent': {'uuid': 'parent-uuid'}, 'board': None, 'maps': []}
 
     def check_star():
-        assert pins.get('program:ROOT01') is not None if mode == 'real' else pins.all() == {}
+        assert pins.all() == {}
 
     async def call(wf, family, verb, params):
         if verb == 'dock.create':
@@ -1338,7 +1336,7 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
             assert pins.all() == {}
             return {'ap_id': '[ap:ROOT01]'}
         assert verb == 'point.capture'
-        check_star()  # Root is starred even before capturing the job can fail.
+        check_star()  # Program creation never writes Dan's star store.
         events.append('job')
         return {'ap_id': '[ap:JOB001]'}
 
@@ -1380,16 +1378,12 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
     assert oc_quick.main() == 0
     out = capsys.readouterr().out
     if mode == 'dry':
-        assert '★ would star [ap:‹ROOT›] (Favorite programs)' in out
+        assert '★ would star' not in out
         assert events == [] and not pins.path.exists() and not pins.path.parent.exists()
     else:
         assert events == ['root', 'ap', 'card', 'job'] + ([] if route == 'scouted' else ['worker']) + ['root_note', 'conductor']
-        if mode == 'real':
-            assert out.count('★ starred [ap:ROOT01]') == 1
-            assert set(pins.all()) == {'program:ROOT01'}  # No job/worker/Conductor/session star.
-        else:
-            assert out.count('⚠️ program [ap:ROOT01] was not starred') == 1 and 'store is read-only' in out
-            assert not pins.path.exists()
+        assert '★ starred' not in out and 'was not starred' not in out
+        assert pins.all() == {} and not pins.path.exists()
 
 
 if __name__ == "__main__":

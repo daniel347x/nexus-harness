@@ -97,7 +97,7 @@ DEFAULT_SERVICE_WORK = [
 # Timers that could rotate a good copy out, delete further, or start new agent work while the halt stands.
 DEFAULT_TIMERS = {
     'system': ['wsl-backup-15m', 'wsl-backup-1h', 'wsl-backup-6h', 'wsl-backup-daily', 'wsl-backup-weekly',
-               'oc-history-capture', 'oc-census', 'oc-archive-daily', 'oc-export', 'oc-engine', 'oc-mem-claims'],
+               'oc-history-capture', 'oc-history-sweep', 'oc-census', 'oc-archive-daily', 'oc-export', 'oc-engine', 'oc-mem-claims'],
     'user': ['usage-db-backup', 'oc-strands', 'oc-base-warm'],
 }
 SYSTEM_PROCS = ('init', 'systemd', 'sd-pam', 'dbus-daemon', 'dbus-broker', 'agetty', 'login', 'cron', 'rsyslogd',

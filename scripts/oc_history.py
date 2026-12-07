@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fcntl
@@ -1904,31 +1904,148 @@ def tripwire_halt() -> str | None:
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Daily child-process sweep under the maintenance lock, independent of capture admission: archive idle sessions and publish snapshot backups, then use the one executor in automatic mode only when trim_enabled and no tripwire halt stands. Per-session publication locks protect trim actions without starving capture; hand-restored conversations stay live. Persist last_sweep counts and duration.,
+#   comment=The daily timer's sweep archives and exports before the one automatic trim executor; its first Keep run starts keep_rule_since and sends one dated plan through the Manager on duty. Maintenance excludes other sweeps but not captures; each conversation's publication locks are released before the next action. Persist last_sweep_at and last_trim_at with counts and publish trim-status.json atomically for the census; remove day-old hidden original temps.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
-    """Archive/publish, then trim automatically; captures run beside maintenance."""
+    """Archive/publish, then trim by Keep on the daily timer, independently of the App.
+
+    The maintenance lock admits only one sweep or real prune. Capture has its
+    own admission and each trim action releases its publication locks before
+    the next conversation, so capture continues throughout a long first trim.
+    """
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
-    with history_lock(settings, 'sweep', wait_seconds=HISTORY_LOCK_WAIT_SECONDS):
-        start = time.perf_counter()
-        result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry, settings=settings)
-        finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
-        halted = tripwire_halt() if settings.trim_enabled else None
-        if halted:
-            result['trim_skipped'] = halted
-        elif settings.trim_enabled:
-            result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
-                                   workflowy_factory=workflowy_factory, print_report=False, automatic=True)
-        result['duration_seconds'] = time.perf_counter() - start
-        con.execute('BEGIN IMMEDIATE')
-        try:
-            meta_set(con, 'last_sweep_at', now_ms())
-            meta_set(con, 'last_sweep', compact({k: result[k] for k in ('archived', 'unchanged', 'failed', 'duration_seconds')}))
-            con.commit()
-        except BaseException:
-            con.rollback()
-            raise
+    result = None
+    try:
+        with history_lock(settings, 'sweep', wait_seconds=HISTORY_LOCK_WAIT_SECONDS):
+            start = time.perf_counter()
+            if settings.trim_enabled and meta_get(con, 'keep_rule_since') is None:
+                meta_set(con, 'keep_rule_since', now_ms())
+            _clean_original_temps(settings)
+            result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry, settings=settings)
+            finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
+            halted = tripwire_halt() if settings.trim_enabled else None
+            if halted:
+                result['trim_skipped'] = halted
+            elif settings.trim_enabled:
+                result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
+                                       workflowy_factory=workflowy_factory, print_report=False, automatic=True)
+                if meta_get(con, 'keep_rule_card_at') is None:
+                    try:
+                        delivered = _send_keep_plan(result['trim']['plan'])
+                        if delivered:
+                            meta_set(con, 'keep_rule_card_at', now_ms())
+                        else:
+                            raise RuntimeError('the first Keep plan has not reached the Manager on duty')
+                    except Exception as error:
+                        result.setdefault('failures', []).append({'source': 'keep plan', 'reason': str(error)})
+                        result['failed'] += 1
+                        history_log('first Keep plan: ' + str(error), settings)
+            result['duration_seconds'] = time.perf_counter() - start
+            con.execute('BEGIN IMMEDIATE')
+            try:
+                at = now_ms()
+                meta_set(con, 'last_sweep_at', at)
+                meta_set(con, 'last_sweep', compact({k: result[k] for k in ('archived', 'unchanged', 'failed', 'duration_seconds')}))
+                if 'trim' in result:
+                    meta_set(con, 'last_trim_at', at)
+                    meta_set(con, 'last_trim', compact(_trim_counts(result['trim'])))
+                con.commit()
+            except BaseException:
+                con.rollback()
+                raise
+            _write_trim_status(con, settings, result)
+    except BaseException as error:
+        _write_trim_status(con, settings, result, error=error)
+        raise
     return result
+
+
+def _clean_original_temps(settings):
+    """Only interrupted original publications, hidden and more than a day old."""
+    cutoff = now_ms() / 1000 - 86400
+    for path in Path(settings.originals_dir).glob('*/.*.tmp'):
+        try:
+            if path.is_file() and not path.is_symlink() and path.stat().st_mtime < cutoff:
+                path.unlink()
+        except FileNotFoundError:
+            pass  # another completed publication already removed it
+
+
+def _trim_counts(trim):
+    return {'trimmed': len(trim.get('deleted', [])),
+            'held': trim.get('plan', {}).get('summary', {}).get('excluded_by_rule', {}),
+            'failed': len(trim.get('failures', []))}
+
+
+def _write_trim_status(con, settings, result=None, *, error=None):
+    """The census's one S1 record, in UTC, by same-folder temporary file and rename."""
+    result = result or {}
+    trim = result.get('trim', {})
+    counts = _trim_counts(trim)
+    failures = [*result.get('failures', []), *result.get('source_failures', []),
+                *result.get('exports', {}).get('failures', []),
+                *result.get('seals', {}).get('failures', []), *trim.get('failures', [])]
+    failed = (result.get('failed', 0) + len(result.get('exports', {}).get('failures', []))
+              + len(result.get('seals', {}).get('failures', [])) + counts['failed'] + int(error is not None))
+
+    def utc(at):
+        return datetime.fromtimestamp(int(at) / 1000, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z') if at else None
+
+    reasons = [str(error)] if error is not None else []
+    reasons += [str(f.get('reason') or f.get('error') or f) for f in failures]
+    if result.get('trim_skipped'):
+        reasons.append(result['trim_skipped'])
+        failed += 1
+    value = {'at': utc(now_ms()), 'ok': not bool(failed or failures),
+             'last_sweep_at': utc(meta_get(con, 'last_sweep_at')),
+             'last_trim_at': utc(meta_get(con, 'last_trim_at')),
+             **counts, 'failed': failed,
+             'error': '; '.join(dict.fromkeys(reasons)) or (f'History sweep reported {failed} failures' if failed else None)}
+    folder = Path(settings.archive_path).parent
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temp = tempfile.mkstemp(prefix='.trim-status-', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as output:
+            output.write(compact(value) + '\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp, folder / 'trim-status.json')
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def _send_keep_plan(plan):
+    """One notice through the archive notice's existing Manager delivery path, never an item."""
+    import oc_archive_schedule
+    import oc_managers
+    import oc_steer
+
+    text = io.StringIO()
+    with redirect_stdout(text):
+        print('History keeps a sealed program live while it has Keep or a program ★; new programs are no longer starred automatically.')
+        print('Please put this first dated plan to Dan. No conversation leaves before its eligibility date.')
+        print_trim_plan(plan)
+    delivered = False
+
+    async def send():
+        nonlocal delivered
+        who = {'kind': 'session', 'label': 'History Keep plan'}
+        state = oc_archive_schedule.local_duty(await oc_managers.manager_state(who=who, env={}))
+        args = oc_steer.build_parser().parse_args(['--manager', '--asks', '--file', '-'])
+        args.live_recipient_only = True
+        args.archive_notice = True
+
+        def admitted(receipt):
+            nonlocal delivered
+            delivered = True
+
+        args.on_delivered = admitted
+        with redirect_stdout(sys.stderr):
+            await oc_steer.run_manager(args, text.getvalue(), args.manager, who=who, state=state)
+
+    asyncio.run(send())
+    return delivered
 
 
 # Projection limits govern diagnostic stdout, never the full result. JSON byte
@@ -2893,7 +3010,7 @@ def program_trim_state(wanted, workflowy_factory):
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The one R1-R7 trim rule retains its existing Claude and OpenCode eligibility and fresh verification; Antigravity rows are explicitly kept because native full originals and a verified restore round trip are not implemented. This exemption never blocks native archiving, verification or read-only History.,
+#   comment=The one R1-R7 trim rule holds sealed programs by Keep or their program star, as Dan ruled, and dates eligibility from the later of their seal and meta.keep_rule_since. New programs are not starred at birth. An unreadable or lineage-less star store still holds everything; session stars retain their unsealed and freestanding holds. Fresh verification remains unchanged; Antigravity stays exempt until its adapter and full original land.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -2908,8 +3025,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     measured against the program's own newest activity (program_newest), never the clock alone. Every
     keep is structural and ignores age: the program's state names it (program_trim_state: the root note,
     quick_state, ConductorState), it is the newest Conductor, a pre-pass or fork base, a relay leg, its
-    socket holds a PARTIAL, a live wait or a session star holds it. A program star does not hold it (every
-    program is starred at birth). Workflowy is read only for programs with a candidate, and
+    socket holds a PARTIAL, a live wait or a session star holds it. A program star does not hold a program
+    that is not sealed. Workflowy is read only for programs with a candidate, and
     ``program_states`` reuses that observation in the executor's recheck.
 
     Cheap excluded programs use the archive/OC census: their Claude members are
@@ -2922,11 +3039,12 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     Automatic sweeps keep restored_at rows; explicit prune ignores that fact.
     relay_cache reuses only extraction of identical relay bytes within one prune;
     every recheck lists, reads and hashes again, propagating unreadable sources.
-    R4 trusts stars only with a fresh ok standing (including lineage); without
-    it every program is held. A program star holds a sealed program whole and
-    nothing in a program not sealed; a session star holds its conversation in a
-    program not sealed or of no program, never a sealed program's. Its place
-    after R2/R3 and the other rules is unchanged.
+    R4 trusts marks only with a fresh ok standing (including lineage); without
+    it every program is held. Keep or a program star holds a sealed program whole.
+    A session star holds its conversation in a program not
+    sealed or of no program, never a sealed program's. The seal's age starts at
+    the later of sealed_at and keep_rule_since, written by the first Keep sweep.
+    R4's place after R2/R3 and the other rules is unchanged.
     """
     from oc_backend import HostConnection, host_socket, seat_busy
     from oc_socket_wait import canonical
@@ -2941,6 +3059,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     if owned:
         con = open_archive(settings.archive_path, readonly=True)
     try:
+        keep_since = int(meta_get(con, 'keep_rule_since') or 0)
         columns = 'key,unit_key,backend,id,native_uuid,program_core,parent_key,kind,role,title,source_json,raw_bytes,pruned_at'
         # Read-only plans also work before the first writer migrates a V1 archive.
         if con and 'restored_at' in {r[1] for r in con.execute('PRAGMA table_info(sessions)')}:
@@ -2977,7 +3096,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         # Conversations of no program are judged in this plan unless it is scoped to programs or rechecks a member.
         loose = programs is None and not target.get('program_core')
         free_days, member_days = settings.trim_freestanding_days, settings.trim_program_idle_days
-        old = sorted(core for core in all_cores if core in ledger and ledger[core]['sealed_at'] <= now - days * 86400000)
+        eligible_at = {core: max(ledger[core]['sealed_at'], keep_since) + days * 86400000
+                       for core in all_cores if core in ledger}
+        old = sorted(core for core, at in eligible_at.items() if at <= now)
         facts = (program_facts if program_facts is not None else _trim_program_notes(old, ledger, workflowy_factory)) if old else {}
         viable = [core for core in old if facts.get(core, {}).get('sealed')]
         # A program with no seal-ledger line is not sealed: its conversations are judged one by one (R2).
@@ -3107,7 +3228,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
 
         def judge_unsealed(core, group, members):
             """R2 for a program that is not sealed: whole-program holds (unreadable sources), then each conversation on
-            its own (pass 1). A program ★ is not a hold here (every program is starred at birth); a session ★ is."""
+            its own (pass 1). A program ★ is not a hold here; a session ★ is."""
             group.update(sealed=False, unsealed=True, newest_activity=None, woke=None)
             mains = [r for r in members if not r.get('delete_with')]
             opencode = any(r['backend'] == 'opencode' and r['evidence'] == 'live' for r in members)
@@ -3184,6 +3305,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
             members = [r for r in rows.values() if r.get('program_core') == core]
             fact, entry = facts.get(core, {}), ledger.get(core)
             group = {'core': core, 'name': fact.get('name', core), 'sealed_at': (entry or {}).get('sealed_at'),
+                     'eligible_at': eligible_at.get(core),
                      'seal': fact.get('seal') or (entry or {}).get('seal'), 'sealed': fact.get('sealed', False),
                      'persisted': fact.get('persisted', False), 'sessions': members, 'exclusion': None}
             groups.append(group)
@@ -3194,7 +3316,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                     group['sessions'] = [r for r in members if r['key'] in selected]
                 continue
             if core not in old:
-                problem = ('R2', f'program was sealed less than {days:g} days ago', None)
+                problem = ('R2', f'program was sealed less than {days:g} days ago' if not entry or entry['sealed_at'] >= keep_since
+                           else f'Keep rule activated less than {days:g} days ago', None)
             elif not fact.get('sealed'):
                 problem = ('R2', 'seal is not in force (state is not sealed)' + (
                     ': ' + fact['seal_error'] if fact.get('seal_error') else ''), None)
@@ -3218,7 +3341,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                     problem = ('R4', reason, 'star-store')
                 else:
                     pin = 'program:' + core
-                    if pin in pinned:
+                    if pinned.get(pin, {}).get('mark') == 'keep':
+                        problem = ('R4', 'program is kept', pin)
+                    elif pin in pinned:
                         problem = ('R4', 'program is starred', pin)
             if problem:
                 group['exclusion'] = dict(zip(('rule', 'reason', 'blocked_by'), problem))
@@ -3394,6 +3519,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         forget = 'forget' in (health.get('implemented') or [])
         originals = sum(not r.get('delete_with') and (r['backend'] == 'opencode' or forget) for r in eligible)
         return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
+                'keep_rule_since': keep_since or None,
                 'trim_freestanding_days': free_days, 'trim_program_idle_days': member_days, 'keeps': keeps,
                 'program_states': states,
                 'stars': {'state': standing['state'], 'path': standing['path']},
@@ -3402,8 +3528,10 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                     'sessions': len(eligible), 'backends': dict(Counter(r['backend'] for r in eligible)), 'bytes': totals,
                     'checks': {'managers': sum(bool(is_manager(r)) for r in eligible),
                                'unsealed_programs': sum(any(r.get('eligible') for r in g['sessions']) and not g['sealed'] for g in groups),
-                               'pinned_units': sum(('program:' + g['core'] in pinned or any('session:' + r['key'] in pinned for r in g['sessions']))
-                                                   and any(r.get('eligible') for r in g['sessions']) for g in groups),
+                               'held_units': sum('program:' + g['core'] in pinned
+                                                 or any('session:' + r['key'] in pinned for r in g['sessions']) for g in groups)
+                                             + len({tree_root(r['key']) for r in freestanding
+                                                    if 'session:' + rows[tree_root(r['key'])]['key'] in pinned}),
                                'unverified_sessions': sum(r.get('verification') != 'ok' for r in eligible)},
                     'excluded_by_rule': dict(reasons)},
                 'host': {'forget': forget, 'state_root': health.get('state_root')},
@@ -3422,7 +3550,7 @@ def print_trim_plan(plan, *, dry_run=True):
     loose = sum(bool(r.get('eligible')) for r in plan['freestanding'])
     print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs"
           + (f" and {loose} of no program" if loose else '') + " would leave the live stores.")
-    print(f"A sealed program's conversations go together once it is still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live or waiting and no program ★ or #oc-persist (session stars do not hold a program). "
+    print(f"A sealed program's conversations go together {plan['trim_sealed_days']:g} days after the later of its seal and Keep-rule activation, with nothing live or waiting and no Keep, program ★ or #oc-persist (session stars do not hold a sealed program). New programs are not starred automatically. "
           f"In a program that is not sealed, a conversation goes once ended and idle {plan.get('trim_program_idle_days', 7):g} days before the program's own newest activity (a program waking after a longer quiet spell is measured as it was before it woke, for its first {plan.get('trim_program_idle_days', 7):g} days), unless the program still needs it: named, or its socket named, by its root note or ConductorState, its newest Conductor, a pre-pass, fork or seat base, a relay series leg, a ## PARTIAL socket, waited on or session-starred (a program ★ does not hold it); anything unreadable holds the program. "
           f"A conversation of no program goes once ended and idle for {plan.get('trim_freestanding_days', 7):g} days, unless starred, waited on, a parked seat base or a current Manager, sub-session or standing agent (oc.sh managers); older Managers go too. Every removed conversation must be archived, unchanged and backed up.")
     print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
@@ -3435,6 +3563,11 @@ def print_trim_plan(plan, *, dry_run=True):
     print(f"Full originals: {originals['files']} compressed files would be written to {originals['dir']}/YYYY-MM/ and read back before their conversations are deleted; a conversation whose original cannot be written stays live.")
     for group in plan['programs']:
         counts = Counter(r['backend'] for r in group['sessions'] if r.get('eligible'))
+        if group.get('eligible_at') is not None:
+            date = datetime.fromtimestamp(group['eligible_at'] / 1000, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+            print(f"  Eligibility date — {group['name']} [ap:{group['core']}]: {date}; "
+                  f"{len(group['sessions'])} known conversations"
+                  + (f"; held: {group['exclusion']['reason']}" if group.get('exclusion') else '') + '.')
         if counts:
             measured = ''
             if group.get('unsealed') and group.get('newest_activity'):
@@ -3474,7 +3607,7 @@ def print_trim_plan(plan, *, dry_run=True):
     for failure in plan['source_failures']:
         print(f"  Source unavailable — {failure['source']}: {failure['reason']}; affected conversations stay.")
     check = summary['checks']
-    print(f"Check: {check['managers']} Managers · {check['unsealed_programs']} unsealed programs · {check['pinned_units']} pinned units · {check['unverified_sessions']} unverified sessions among the eligible.")
+    print(f"Check: {check['managers']} Managers · {check['unsealed_programs']} unsealed programs · {check['held_units']} held units (Keep, program ★ or session ★, informational) · {check['unverified_sessions']} unverified sessions among the eligible.")
 
 
 # @beacon[
@@ -4343,6 +4476,8 @@ def status(settings):
                 'exports': len(files), 'export_bytes': sum(p.stat().st_size for p in files),
                 'originals': len(originals), 'originals_bytes': sum(p.stat().st_size for p in originals),
                 'last_sweep_at': meta_get(con, 'last_sweep_at'), 'last_sweep': meta_get(con, 'last_sweep'),
+                'last_trim_at': meta_get(con, 'last_trim_at'), 'last_trim': meta_get(con, 'last_trim'),
+                'keep_rule_since': meta_get(con, 'keep_rule_since'), 'keep_rule_card_at': meta_get(con, 'keep_rule_card_at'),
                 'last_export_at': meta_get(con, 'last_export_at'),
                 'seals_backfilled_at': meta_get(con, 'seals_backfilled_at')}
     finally:
@@ -4416,7 +4551,7 @@ def parser():
     verbs.add_parser('sweep', help='archive changed idle conversations and publish backups in the background')
     verbs.add_parser('capture', help='copy every conversation changed since its last capture, open ones included '
                                      '(the 15-minute timer; no images, seals or trimming)')
-    install = verbs.add_parser('install-capture', help='install and enable the 15-minute capture system timer')
+    install = verbs.add_parser('install-capture', help='install and enable the capture, daily sweep and census system timers')
     install.add_argument('--dry-run', action='store_true', help='compare unit files without installing or enabling')
     verbs.add_parser('junk', help='remove the Claude host empty-sid row residue; monitor background progress')
     trim = verbs.add_parser('prune', help='trim verified sealed-program history (the Manager acts on Dan\'s word)')
@@ -4433,10 +4568,10 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=History dispatch: install-capture needs no archive; status separates timer and capture health. Capture has independent admission, defers only publication-locked keys, and still skips a running legacy whole-run lock. Sweep/prune serialize maintenance; bounded summaries retain full-result exit truth. Writers seed missing History from backups; receipt owners stay separate.,
+#   comment=History dispatch: install-capture installs the capture, sweep and census pairs without opening History; status separates timer and capture health and shows Keep activation and trim records. Capture has independent admission and defers only publication-locked keys. Sweep/prune serialize maintenance, publish daily trim health and retain full-result exit truth; writers seed missing History from backups.,
 # ]
 def main(argv=None):
-    """Dispatch independent capture and maintenance, retaining legacy-run compatibility."""
+    """Dispatch App-independent capture and daily maintenance, with Keep and trim status."""
     args = parser().parse_args(argv)
     if args.verb == 'install-capture':
         try:
@@ -4497,6 +4632,12 @@ def main(argv=None):
         print('history capture ' + compact(capture_summary(result)), flush=True)
         return int(bool(result['failed']))
     if args.verb == 'sweep' and (halted := tripwire_halt()):
+        con = open_archive(settings.archive_path, readonly=True)
+        try:
+            _write_trim_status(con, settings, error=RuntimeError(halted))
+        finally:
+            if con:
+                con.close()
         print(compact({'skipped': halted, 'next': 'the next scheduled check after `oc.sh tripwire resume`'}), flush=True)
         return 1
     if args.verb in ('sweep', 'seals'):

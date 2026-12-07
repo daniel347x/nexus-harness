@@ -126,6 +126,7 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(h, 'freestanding_keeps', lambda: {'conversations': {}, 'targets': [], 'error': None})
     # Nor the live relay series' state files (their legs are kept inside programs not sealed).
     monkeypatch.setattr(h, 'relay_named', lambda cache=None: set())
+    monkeypatch.setattr(h, '_send_keep_plan', lambda plan: True, raising=False)
 
 
 def record(kind, content=None, **extra):
@@ -1507,6 +1508,7 @@ def test_h1_star_standing_is_fail_closed_at_r4_and_reported_once(trim_env, monke
         assert set(plan['eligible']) == {CC, OC}
         assert plan['stars'] == {'state': 'ok', 'path': str(e.pins.path)}
         e.pins.set('program:ABC123')
+        e.pins.mark('program:ABC123', 'keep')
         assert e.plan()['programs'][0]['exclusion']['blocked_by'] == 'program:ABC123'
     else:
         expected = state if state in ('absent', 'no-lineage') else 'unreadable'
@@ -1585,9 +1587,10 @@ def rebuilt_library_first_sweep(e, monkeypatch, *, stars_present):
 def test_h4_rebuilt_archive_first_sweep_reads_carried_stars_and_ledger(archive_env, monkeypatch):
     result, calls, other, settings = rebuilt_library_first_sweep(archive_env, monkeypatch, stars_present=True)
     plan = result['trim']['plan']
-    assert set(plan['eligible']) == {other} and calls == [other.removeprefix('opencode:')]
+    assert plan['eligible'] == [] and calls == []
     assert plan['stars'] == {'state': 'ok', 'path': settings.mark_path('stars')}
-    assert {item['rule'] for item in trim_rows(plan).values() if item.get('program_core') == 'ABC123'} == {'R4'}
+    assert all(item['rule'] == 'R2' for item in trim_rows(plan).values())
+    assert plan['keep_rule_since'] == MS and all(group['eligible_at'] == MS + 7 * 86400000 for group in plan['programs'])
 
 
 def test_h5_rebuilt_archive_first_sweep_without_star_store_keeps_every_program(archive_env, monkeypatch):
@@ -1595,7 +1598,7 @@ def test_h5_rebuilt_archive_first_sweep_without_star_store_keeps_every_program(a
     plan = result['trim']['plan']
     assert plan['eligible'] == [] and calls == []
     assert plan['stars'] == {'state': 'absent', 'path': settings.mark_path('stars')}
-    assert all(item['rule'] == 'R4' and item['blocked_by'] == 'star-store' for item in trim_rows(plan).values())
+    assert all(item['rule'] == 'R2' for item in trim_rows(plan).values())  # the new activation grace is first
 
 
 @pytest.mark.parametrize('rule', ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7'])
@@ -1610,6 +1613,7 @@ def test_trim_each_rule_is_the_first_exclusion(trim_env, rule):
         e.sources.status[SID] = 'busy'
     elif rule == 'R4':
         e.pins.set('program:ABC123')
+        e.pins.mark('program:ABC123', 'keep')
     elif rule == 'R5':
         e.sources.records[0]['role'] = 'Manager'
         e.keeps['conversations']['cc-' + UUID] = ('R5', 'Manager-Session-333 (primary, current) is current')
@@ -1651,7 +1655,7 @@ def test_trim_plan_eligible_rows_bytes_checks_and_two_workflowy_reads(trim_env):
     e.sources.records[0]['run_dir'] = str(run)
     plan = e.plan()
     assert set(plan['eligible']) == {CC, OC}
-    assert plan['summary']['checks'] == dict.fromkeys(('managers', 'unsealed_programs', 'pinned_units', 'unverified_sessions'), 0)
+    assert plan['summary']['checks'] == dict.fromkeys(('managers', 'unsealed_programs', 'held_units', 'unverified_sessions'), 0)
     assert plan['summary']['bytes'] == {'opencode': e.con.execute('SELECT raw_bytes FROM sessions WHERE key=?', (OC,)).fetchone()[0],
         'claude_transcripts': e.path.stat().st_size, 'claude_subagents': 0, 'claude_runs': 10}
     assert e.wf.calls == [('read_note', '[ap:ABC123]'), ('read_note', '[ap:SEALED]')]
@@ -1660,12 +1664,13 @@ def test_trim_plan_eligible_rows_bytes_checks_and_two_workflowy_reads(trim_env):
     assert plan['host']['forget'] is False
 
 
-def test_trim_program_star_keeps_whole_program(trim_env):
+def test_trim_program_keep_keeps_whole_program(trim_env):
     e = trim_env
     e.pins.set('program:ABC123')
+    e.pins.mark('program:ABC123', 'keep')
     plan = e.plan()
     assert plan['eligible'] == []
-    expected = {'rule': 'R4', 'reason': 'program is starred', 'blocked_by': 'program:ABC123'}
+    expected = {'rule': 'R4', 'reason': 'program is kept', 'blocked_by': 'program:ABC123'}
     assert plan['programs'][0]['exclusion'] == expected
     assert all({key: row[key] for key in expected} == expected for row in trim_rows(plan).values())
 
@@ -1737,12 +1742,13 @@ def test_trim_star_store_standing_holds_every_program_without_session_stars(trim
     assert all({key: row[key] for key in expected} == expected for row in trim_rows(plan).values())
 
 
-def test_trim_report_names_only_program_star_hold(trim_env, capsys):
+def test_trim_report_names_keep_or_a_program_star_as_a_hold(trim_env, capsys):
     e = trim_env
     e.pins.set('session:' + CC)
     h.print_trim_plan(e.plan())
     output = capsys.readouterr().out
-    assert 'no program ★' in output and 'session stars do not hold a program' in output
+    assert 'no Keep, program ★ or #oc-persist' in output
+    assert 'session stars do not hold a sealed program' in output
     assert 'waited on or session-starred (a program ★ does not hold it)' in output   # a program not sealed
     assert 'nothing live, waiting or starred' not in output
 
@@ -1759,7 +1765,7 @@ def test_trim_retained_program_star_does_not_hold_program(trim_env, clear):
     assert json.loads(e.pins.path.read_text())['retained']['program:ABC123']['mark'] == 'keep'
     plan = e.plan()
     assert set(plan['eligible']) == {CC, OC}
-    assert plan['summary']['checks']['pinned_units'] == 0
+    assert plan['summary']['checks']['held_units'] == 0
 
 
 @pytest.mark.parametrize('state', ['live', 'pending', 'not-ended', 'unknown-owner'])
@@ -1834,6 +1840,7 @@ def test_trim_opencode_descendant_keeps_parent_and_grandparent(trim_env, fault):
         e.sources.messages[grandchild].append({'type': 'user', 'text': 'not archived'})
     elif fault == 'program-star':
         e.pins.set('program:ABC123')
+        e.pins.mark('program:ABC123', 'keep')
     else:
         e.con.execute("UPDATE sessions SET role='manager' WHERE key=?", (key,))
         e.keeps['conversations'][grandchild] = ('R5', 'Manager-Session-333 (primary, current) is current')
@@ -1845,7 +1852,7 @@ def test_trim_opencode_descendant_keeps_parent_and_grandparent(trim_env, fault):
         assert rows[OC]['blocked_by'] == rows['opencode:' + child]['blocked_by'] == key
     else:
         assert rows[OC]['rule'] == 'R4' and plan['eligible'] == []
-        assert rows[OC]['blocked_by'] == 'program:ABC123' and rows[OC]['reason'] == 'program is starred'
+        assert rows[OC]['blocked_by'] == 'program:ABC123' and rows[OC]['reason'] == 'program is kept'
 
 
 def test_trim_unarchived_incomplete_subagent_keeps_claude_main(trim_env):
@@ -1891,7 +1898,7 @@ def test_prune_dry_run_prints_for_dan_and_only_writes_plan_json(trim_env, monkey
     result = h.prune(e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins, dry_run=True)
     output = capsys.readouterr().out
     assert 'nothing deleted' in output and 'Fixture program' in output and 'Automatic trimming is OFF' in output
-    assert '0 Managers · 0 unsealed programs · 0 pinned units · 0 unverified sessions' in output
+    assert '0 Managers · 0 unsealed programs · 0 held units (Keep, program ★ or session ★, informational) · 0 unverified sessions' in output
     assert "not measured by the archiver (OpenCode's database is not read; §5 D9)" in output
     assert 'archive raw_bytes' in output and 'run-folder bytes' in output
     assert json.loads(Path(result['plan_path']).read_text()) == result['plan']
@@ -1975,6 +1982,7 @@ def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatc
                 e.sources.messages['ses_new12345678'] = []
             elif change == 'program-star':
                 e.pins.set('program:ABC123')
+                e.pins.mark('program:ABC123', 'keep')
             elif change == 'export':
                 path = h.export_path(h.oc_history_settings.load(), MS)
                 lines = export_lines(path)
@@ -1993,7 +2001,7 @@ def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatc
     assert changed and calls == [] and result['deleted'] == [] and not result['failures']
     assert result['skipped'][0]['key'] == OC
     if change == 'program-star':
-        assert result['skipped'][0]['reason'] == 'program is starred'
+        assert result['skipped'][0]['reason'] == 'program is kept'
         assert result['skipped'][0]['blocked_by'] == 'program:ABC123'
     assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (OC,)).fetchone()[0] is None
     assert len(e.wf.calls) == 2  # no extra Workflowy pass in last-moment checks
@@ -2045,6 +2053,7 @@ def test_prune_honours_mid_run_star_or_live_work(trim_env, monkeypatch, change):
     def after(sid):
         if change == 'star':
             e.pins.set('program:ABC123')
+            e.pins.mark('program:ABC123', 'keep')
         else:
             e.sources.records[0]['pending_recovery'] = {'new': True}
 
@@ -2175,6 +2184,8 @@ def test_sweep_trim_disabled_adds_no_plan_or_host_work(trim_env, monkeypatch):
 def test_sweep_trim_enabled_archives_and_exports_before_same_executor(trim_env, monkeypatch):
     e = trim_env
     h.meta_set(e.con, 'seals_backfilled_at', MS)
+    h.meta_set(e.con, 'keep_rule_since', MS - 8 * 86400000)
+    h.meta_set(e.con, 'keep_rule_card_at', MS - 8 * 86400000)
     fake_oc_delete(e, monkeypatch)
     settings = replace(h.oc_history_settings.load(), trim_enabled=True)
     result = h.sweep(e.con, settings, sources=e.sources, telemetry=e.telemetry,
@@ -2997,9 +3008,9 @@ def test_in_program_anything_unreadable_holds_the_whole_program(trim_env, monkey
     assert held == ({'R6'} if fault == 'persist' else {'R2'})
 
 
-def test_in_program_a_program_star_holds_nothing_but_a_sealed_program_star_holds_it_whole(trim_env, monkeypatch):
-    """Every program is starred at birth, so inside a program not sealed a program ★ is not a hold: its finished, idle
-    sessions go and a session ★ still holds its own. Once the program is sealed, its ★ holds it whole again."""
+def test_in_program_a_program_star_holds_nothing_but_a_sealed_program_keep_holds_it_whole(trim_env, monkeypatch):
+    """Inside a program not sealed, a program ★ is not a hold: its finished, idle
+    sessions go and a session ★ still holds its own. Once sealed, Keep or ★ holds it whole."""
     e = trim_env
     ids = active_program(e, monkeypatch, woke=True, program_star=True)
     plan_at = lambda: h.trim_plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
@@ -3010,7 +3021,7 @@ def test_in_program_a_program_star_holds_nothing_but_a_sealed_program_star_holds
     assert {k for k, r in rows.items() if r['eligible']} == {ids[n] for n in ('old_worker', 'old_conductor', 'author', 'finished')}
     assert (rows[ids['starred']]['rule'], rows[ids['starred']]['reason']) == ('R4', 'conversation is starred')
     assert not any(r['reason'] == 'program is starred' for r in rows.values())
-    # Sealed (a seal-ledger line and its seal note), the same starred program is held whole; unstarred, all of it goes.
+    # Sealed (a seal-ledger line and its seal note), either the program star or Keep holds it whole.
     h.oc_seal_ledger.append('ACTIVE', T0 + 8 * DAY + 2 * 3600000, '[ap:SEALA1]', 'oc_seal')
     name, note = e.wf.notes['ACTIVE']
     e.wf.notes.update({'ACTIVE': (name, note.replace('  seal: null', '  seal: "[ap:SEALA1]"')),
@@ -3018,6 +3029,11 @@ def test_in_program_a_program_star_holds_nothing_but_a_sealed_program_star_holds
     plan = plan_at()
     group = next(g for g in plan['programs'] if g['core'] == 'ACTIVE')
     assert group['exclusion'] == {'rule': 'R4', 'reason': 'program is starred', 'blocked_by': 'program:ACTIVE'}
+    assert not any(r['eligible'] for r in active_rows(plan).values())
+    e.pins.mark('program:ACTIVE', 'keep')
+    plan = plan_at()
+    group = next(g for g in plan['programs'] if g['core'] == 'ACTIVE')
+    assert group['exclusion'] == {'rule': 'R4', 'reason': 'program is kept', 'blocked_by': 'program:ACTIVE'}
     assert not any(r['eligible'] for r in active_rows(plan).values())
     e.pins.set('program:ACTIVE', False)
     assert all(r['eligible'] for r in active_rows(plan_at()).values())

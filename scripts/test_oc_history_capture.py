@@ -276,6 +276,8 @@ def test_sweep_runs_beside_capture_but_still_honors_a_legacy_run_lock(archive_en
 def test_capture_runs_at_a_trim_deletion_without_changing_the_trimmed_copy(trim_env, monkeypatch, capsys, via):
     e = trim_env
     h.meta_set(e.con, 'seals_backfilled_at', MS)
+    h.meta_set(e.con, 'keep_rule_since', MS - 8 * 86400000)
+    h.meta_set(e.con, 'keep_rule_card_at', MS - 8 * 86400000)
     seen = []
 
     def capture_at_the_deletion(sid):   # the timer's capture is another process: here, another thread

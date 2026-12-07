@@ -186,7 +186,6 @@ from codenomad_focus import FocusRequests  # noqa: E402
 from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
 from read_aloud import VOICE_ID, ReadAloudError, ReadAloudSettings, ReadAloudStore  # noqa: E402
 from history_archive import HistoryArchive, encode_answer  # noqa: E402
-from history_sweep import HistorySweep  # noqa: E402  (the pane's daily history sweep; started in main only)
 from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
 from program_cards import ProgramCards, core_of as program_card_core  # noqa: E402
 import pane_program_cards  # noqa: E402
@@ -5916,7 +5915,6 @@ def main(argv: list[str] | None = None) -> int:
     httpd.source_store = store
     httpd.companion_source = companion_source
     httpd.nexus_source = nexus_source
-    HistorySweep().start()  # the daily history sweep: waits sweep_start_delay_minutes, then checks every sweep_check_minutes
     # The sidebar tree asks Meta (spec VXED27 §5 M13): one batch read of its index a read, wired here only, so a test
     # that imports this module never opens the live store.
     import oc_meta

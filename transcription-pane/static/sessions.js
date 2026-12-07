@@ -1583,7 +1583,7 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one program-action control for Programs and the shared Running strip: ⋯ offers Keep / Remove Keep on an active program star through the existing card action, independently of the seal queue. Release sits beside an unsealed program's Seal and Revoke release is the retained queue receipt's Undo, not a fresh release-status claim. U03 ⏸: an unsealed, unpaused program's ⋯ ends with ⏸ Pause (disabled, with the writer's words, while a member is busy or its record has left Workflowy); a paused one (Program Core's pauses from the cards answer) offers ▶ Unpause first, then Keep, its own 🔒 Seal and, for a full program only, Release and Revoke release, never Seal and accept; one press each through the seal queue, no confirmation. Its row line carries ⏸ paused · since … in its own span and its card no seal buttons. The seal marker keeps its exact text with the lock in a dedicated inline span for surface-local placement. Existing seal/card/status owners and actual device labels stay shared. No new store, poll, route or archive-rule change.,
+    //   comment=The one program-action control for Programs and the shared Running strip: ⋯ offers Keep / Remove Keep on an active program star through the existing card action, independently of the seal queue. Release sits beside an unsealed program's Seal and Revoke release is the retained queue receipt's Undo, not a fresh release-status claim. U03 ⏸: an unsealed, unpaused program's ⋯ ends with ⏸ Pause (disabled, with the writer's words, while a member is busy or its record has left Workflowy); a paused one (Program Core's pauses from the cards answer) offers ▶ Unpause first, then Keep, its own 🔒 Seal and, for a full program only, Release and Revoke release, never Seal and accept; one press each through the seal queue, no confirmation. Its row line carries ⏸ paused · since … in its own span and its card no seal buttons. The sealed marker names Keep or a program star as the trim hold and dates eligibility from the later of the seal and Keep activation. Existing seal/card/status owners and actual device labels stay shared; no new store, poll or route.,
     // ]
     function sealControl(core,place,program=state.cards.byCore.get(core),inList=false,via=SEAL_VIA) {
       // Seal and Release need the live list and a running queue; Keep below uses only the existing stars owner.
@@ -1640,12 +1640,12 @@
       // the press on its way and any refusal.
       const line=element('div',undefined,'program-seal-line');line.dataset.core=core;
       if(facts?.sealed || archivedAt) {
-        const at=facts?.sealed?facts.sealed.sealed_at:archivedAt*1000,starred=Object.hasOwn(state.stars,'program:'+core); // the index's ms; a ★ holds trimming
+        const at=facts?.sealed?facts.sealed.sealed_at:archivedAt*1000,held=Object.hasOwn(state.stars,'program:'+core); // the index's ms; a program ★ or Keep holds trimming
         const marker=element('span',undefined,'program-seal-marker');
         marker.append(element('span','🔒','program-seal-lock'),doc.createTextNode(note?.state==='lost'?' seal record lost · Seal again':note?.state==='missing'?' seal record missing · Ask a Manager':
-          [' sealed'+(at?' '+sealDay(at):''),facts?.sealed?.outcome,at && !starred?'trims from '+sealDay(at+SEAL_TRIM_MS):null].filter(Boolean).join(' · ')));
+          [' sealed'+(at?' '+sealDay(at):''),facts?.sealed?.outcome,at && !held?'trim eligible from '+sealDay(at+SEAL_TRIM_MS)+' or 7 days after Keep-rule activation, whichever is later':null].filter(Boolean).join(' · ')));
         line.append(marker);
-        if(note?.note_archived && note.state!=='lost')line.append(element('span','Archived with the program: can’t be unsealed. ★ keeps its conversations.','program-seal-note'));
+        if(note?.note_archived && note.state!=='lost')line.append(element('span','Archived with the program: can’t be unsealed. A program ★ or Keep keeps its conversations live.','program-seal-note'));
       }
       if(pause && !facts?.sealed)line.append(pauseMarker(pause)); // U03: beside where a seal marker sits
       if(facts?.sealed?note?.root_archived:row?.archived)line.append(element('span','🗄️ record archived','program-seal-archived'));

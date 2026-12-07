@@ -26,6 +26,9 @@ def settings():
 
 def maintenance_thread(e, *, sweep=False):
     """Each real concurrent SQLite user owns its connection."""
+    if sweep:
+        h.meta_set(e.con, 'keep_rule_since', MS - 8 * 86400000)
+        h.meta_set(e.con, 'keep_rule_card_at', MS - 8 * 86400000)
     outcome = {}
 
     def run():

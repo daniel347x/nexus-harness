@@ -5836,7 +5836,7 @@ window.opcHelpContent = {
             '05:15                     the daily base: everything whole, then Git, then one set for the Library',
             '09:00                     not ours: the developer\'s own backup tool copies the Library to a second disk',
             '14:00                     the Workflowy archive, when its timer is on (19:00 UTC all year: 15:00 in summer)',
-            'while the App runs        History\'s sweep: the month\'s image, then trimming',
+            'daily system timer        History\'s sweep: the month\'s image, then trimming held by Keep or ★',
             '# once a week',
             'Sunday 05:45              the backup proves that its copies read back',
             '# always',
@@ -5870,7 +5870,7 @@ window.opcHelpContent = {
               ['Copying every conversation into History', '**A timer**', '`oc.sh history capture`, every 15 minutes. {{ab-sessions|Conversations}}'],
               ['Refusing a dangerous delete', '**The delete guard**', 'A check on every agent\'s shell command, before it runs. {{ab-guard|The delete guard}}'],
               ['Freezing everything when a guarded folder starts to go', '**The tripwire**', 'Two watchers, always on. One command undoes it. {{ab-tripwire|The sentinel tripwire}}'],
-              ['Removing a sealed program\'s old conversations', '**The Manager App**', 'Its daily sweep, a week after the seal. {{ab-sessions/ab-s-trim|Trimming}}'],
+              ['Removing a sealed program\'s old conversations', '**History\'s daily system timer**', 'Its sweep, 7 days after the later of the seal and Keep-rule activation; Keep or a program ★ holds it. {{ab-sessions/ab-s-trim|Trimming}}'],
               ['Moving finished records out of Workflowy', '**A timer**', '`oc.sh archive_schedule --apply`, once a day while its timer is on. {{ab-workflowy|Workflowy}}'],
               ['Fixing what stops a program from archiving', '**The Manager**', 'Under your standing ruling. {{ab-messages/ab-m-archive|The archive\'s notice}}'],
               ['Recovering after a trip', '**The Manager**, through a worker', 'Under your standing ruling; or it keeps everything frozen for you. {{ab-messages/ab-m-trip|A sentinel trips}}'],
@@ -5909,7 +5909,7 @@ window.opcHelpContent = {
             rows: [
               ['`E:\\WSL-Backup\\`', 'Dated [[snapshot|snapshots]] of the WSL home, the Workflowy cache and Git. Logins included.', 'Every 15 minutes and slower, by `oc.sh backup`.', '8 of 15 minutes, 12 hourly, 8 six-hourly, 14 daily, 8 weekly, 12 monthly.'],
               ['The Library\'s `system-backup\\`', 'One [[Library set]] a day: the same things, smaller, with the logins left out. Once a week also every transcript and the Claude host\'s database.', 'Daily, after 05:15, by `oc.sh backup`.', 'The first set of each of 14 days and of every month.'],
-              ['The Library\'s `history\\`', '[[History]]\'s monthly images, and the [[full original]] of every trimmed conversation.', 'Daily, by the App\'s sweep; and at each trim.', 'For good.'],
+              ['The Library\'s `history\\`', '[[History]]\'s monthly images, and the [[full original]] of every trimmed conversation.', 'Daily, by History\'s system timer; and at each trim.', 'For good.'],
               ['The Library\'s `workflowy\\`', 'The Workflowy [[archive file|archive files]].', 'Daily at 19:00 UTC, by the daily archive.', 'For good.'],
               ['The Library\'s `usage-db\\`', 'The usage database\'s own copy.', 'Daily at 04:30.', 'The newest 14 days, and the first of each month.'],
               ['The Library\'s `app-marks\\` and `item-favorites\\`', 'Your stars, notes, names and cards, and the list of sealed programs.', 'The moment you set one.', 'For good.'],
@@ -6025,7 +6025,7 @@ window.opcHelpContent = {
             'The backup\'s watchdog, every hour, and the tripwire\'s watcher for the E: drive, from sign-in. Both run only while you are signed in to Windows.',
           ]},
           {cat: 'ab-clock', title: 'One job inside the Manager App', lines: [
-            'History\'s daily sweep has no timer of its own: it writes the month\'s image and trims old conversations. It runs only while the App runs.',
+            'History\'s own daily system timer writes the month\'s image and trims eligible old conversations, with or without the App.',
           ]},
         ],
         items: [
@@ -6043,7 +6043,7 @@ window.opcHelpContent = {
               ['**Every day**, 04:30', '`oc.sh usage_db backup`', 'The usage database\'s own copy, into the Manager Library.', '`usage-db-backup.timer`, a user timer'],
               ['**Every day**, 05:15', '`oc.sh backup run --tier daily --library`', 'The daily base, then Git, then the Library set.', '`wsl-backup-daily.timer`'],
               ['**Every day**, 19:00 UTC', '`oc.sh archive_schedule --apply`', 'The Workflowy archive: cut, sweep, export, delete. It runs `oc.sh archive_daily --apply --sweep-apply`, so the sweep freezes too. It fires only while this timer is enabled.', '`oc-archive-daily.timer`'],
-              ['**Every day**, while the App runs', '`oc.sh history sweep`', 'The month\'s image in the Library, then trimming.', 'None: the Manager App starts it'],
+              ['**Every day**, with or without the App', '`oc.sh history sweep`', 'The month\'s image in the Library, then trimming held by Keep or a program ★.', '`oc-history-sweep.timer`'],
               ['**Every week**, Sunday 05:45', '`oc.sh backup verify`', 'Proves that every kind of copy reads back.', '`wsl-backup-weekly.timer`'],
               ['**Always on**', 'The tripwire\'s watcher', 'Watches the 17 sentinels in the WSL home.', '`oc-tripwire.service`'],
               ['**From sign-in**, always', '`oc_tripwire_watch.ps1 -Run`', 'Watches the 11 sentinels on the E: drive.', 'The Windows task `oc-tripwire-e`'],
@@ -6656,7 +6656,7 @@ window.opcHelpContent = {
               ['**When**', 'Every 15 minutes, at :10 :25 :40 :55.', 'Every 15 minutes. The Claude host\'s database: every 6 hours.', 'Daily, once the seal is 7 days old.'],
               ['**What the copy holds**', 'Prompts, answers, tool names, short input previews. No thinking, no tool outputs.', 'Everything.', 'Everything, as one [[full original]] on E:, written before the delete.'],
               ['**Does the live conversation stay?**', 'Yes.', 'Yes.', '**No.** History\'s copy and the full original stay.'],
-              ['**Who runs it**', 'A system timer: `oc.sh history capture`.', 'A system timer: `oc.sh backup`.', 'The Manager App\'s daily sweep.'],
+              ['**Who runs it**', 'A system timer: `oc.sh history capture`.', 'A system timer: `oc.sh backup`.', 'History\'s daily system timer: `oc.sh history sweep`.'],
             ],
           }},
           {group: 'The two copies', cat: 'ab-copy'},
@@ -6673,7 +6673,7 @@ window.opcHelpContent = {
                 'A second 15-minute job loads the token counts of every model call into the usage database. That one is accounting: which model, how many tokens, what it cost. It holds no conversation.',
               ]},
               {title: 'The monthly image', lines: [
-                'Once a day the App\'s sweep rewrites the current month\'s image in the Manager Library, `session-history-YYYY-MM.jsonl.gz`. History can be rebuilt from those images alone.',
+                'Once a day History\'s system timer rewrites the current month\'s image in the Manager Library, `session-history-YYYY-MM.jsonl.gz`, independently of the App. History can be rebuilt from those images alone.',
               ]},
             ],
             fields: [
@@ -6698,8 +6698,8 @@ window.opcHelpContent = {
           {
             id: 'ab-s-trim', cat: 'ab-archive', name: 'Trimming',
             in: 'The old conversations of a finished program are removed from OpenCode and Claude Code, so that the live stores stay small.',
-            lives: 'Once a program has been sealed for 7 days, the daily sweep writes each of its conversations to E: as a full original, reads it back, and only then deletes the live copy. History keeps its own copy for good, marked *trimmed*.',
-            back: '**Every day**, by the Manager App\'s sweep, and only while the App runs.',
+            lives: 'Once 7 days have passed since the later of a program\'s seal and Keep-rule activation, and it carries no Keep or program ★, the daily sweep writes each eligible conversation to E: as a full original, reads it back, and only then deletes the live copy. New programs are not starred automatically. History keeps its own copy for good, marked *trimmed*.',
+            back: '**Every day**, by History\'s system timer, with or without the App.',
             brief: [
               {title: 'What is never trimmed', lines: [
                 '- A Manager\'s own conversations.',
@@ -7508,7 +7508,7 @@ window.opcHelpContent = {
         {term: 'Guard reviewer', also: ['reviewer'], text: 'The Claude agent that judges each refused delete in the background: ALLOW lets that same command run once within 15 minutes; DENY keeps it refused.'},
         {term: 'History', also: ['📦 History'], text: 'The App\'s own permanent record of every conversation, in compact form: prompts, answers, tool names and short previews. A database in WSL, with a monthly image in the Manager Library. It is what 📦 History in the Programs pane shows.'},
         {term: 'History capture', also: ['capture'], text: 'The copy of every changed conversation into History, every 15 minutes, by a system timer: `oc.sh history capture`. It needs neither the App nor an agent.'},
-        {term: 'History sweep', also: ['daily sweep'], text: 'The Manager App\'s once-a-day job: it rewrites the month\'s image in the Manager Library, then trims the conversations of programs sealed a week ago. It runs only while the App runs.'},
+        {term: 'History sweep', also: ['daily sweep'], text: 'History\'s daily system-timer job: it rewrites the month\'s image in the Manager Library, then trims eligible conversations. A sealed program waits 7 days after the later of its seal and Keep-rule activation, and Keep or a program ★ holds it. It runs with or without the App.'},
         {term: 'Full original', also: ['full originals'], text: 'A whole conversation, thinking and tool outputs included, saved to the Manager Library just before trimming removes its live copy. `oc.sh history restore` brings it back to life from there.'},
         {term: 'Archive cut', also: ['cut', 'the cut', 'cuts'], text: 'Stage one of archiving a running program: its frozen pages that have waited two work days, and that nothing has tried to write, are moved, whole, into an earlier-record Dock beside it. The program stays where it is, and nothing has left Workflowy yet.'},
         {term: 'Daily archive', also: ['daily archive run'], text: 'The run at 19:00 UTC that sweeps every running full program and cuts its ripe frozen pages, seals the quick programs that are done and quiet, then exports and deletes every pending cut and every sealed program. The timer starts `oc.sh archive_schedule --apply`, which runs `oc.sh archive_daily --apply --sweep-apply`, so its sweep freezes as well as lists. It runs only while its timer is on: `oc.sh archive_schedule --status` says whether it is.'},

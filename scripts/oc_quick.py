@@ -43,8 +43,7 @@ Everything is checked before the first write:
 Then, in order:
   1. the program root: a local Anchor Dock under --parent titled `⚡ QUICK PROGRAM · ‹title›`, with an AP-ID and the five
      tags of a Manager-created program root (prog-root · sift-programs--expand · sift-sessions--suppress ·
-     curated--suppress · meta-meta--suppress); starred in Favorite programs as soon as its AP-ID is assigned
-      (SessionPins, no Manager App needed; a failed star warns and never blocks the launch), then its Purpose card
+     curated--suppress · meta-meta--suppress); left unstarred, then its Purpose card
       before the job (a failed card warns with the repair command and never blocks the launch);
   2. the job: `⚡ QUICK · ‹title›` under the root (AP-ID, tag prog-result), its note the job file, verbatim;
   3. fork and fresh routes: the worker starts NOW, before the Conductor, so the work begins as this command returns
@@ -83,7 +82,6 @@ import oc_managers  # noqa: E402 — the caller recorded on a job seed, never su
 import oc_kimi_seats  # noqa: E402 — Kimi Code admission; actual starts share the seat/launch gates
 import gpt62_launch_guard  # noqa: E402 — the same model ruling before a program writes anything
 from oc_client import parse_model_ref  # noqa: E402
-from oc_pins import star_new_program  # noqa: E402
 from oc_card import validate_birth, write_birth  # noqa: E402
 from program_cards import render_note  # noqa: E402
 from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_session_id, oc_messages,  # noqa: E402
@@ -520,10 +518,10 @@ async def check(a, job_text: str) -> dict:
 #   id=oc-quick@create_home,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create and star a program-kind quick or full root, write its first-child card, then capture the verbatim job as socket or spec and the optional shape Brief as brief. Return root and job handles, with the Brief handle on the launch namespace for row 001 and its ignition.,
+#   comment=Create a program-kind quick or full root without an automatic star, write its first-child card, then capture the verbatim job as socket or spec and the optional shape Brief as brief. Return root and job handles, with the Brief handle on the launch namespace for row 001 and its ignition. Stars and Keep remain Dan's choices.,
 # ]
 async def create_home(a, job_text: str) -> tuple[str, str, str]:
-    """Create/star root, card, job and optional full Brief, in order → (root AP-ID, root uuid, job AP-ID).
+    """Create an unstarred root, card, job and optional full Brief → (root AP-ID, root uuid, job AP-ID).
     Pass each record's kind; keep the optional shape Brief's handle as a.brief_handle for launch."""
     full = getattr(a, "full", False)
     async with Workflowy() as wf:
@@ -539,7 +537,6 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
         if not root:
             raise SystemExit(f"❌ assigning the root's AP-ID returned none (root {root_uuid}): {json.dumps(j)[:300]}")
         print(f"✅ root AP-ID: {root}", flush=True)
-        star_new_program(root)
         await write_birth(wf, root, purpose=a.purpose, owed=a.owed, by=a.card_by, kind='full' if full else 'quick')
         j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid,
                       "name": f"{'📋 Job' if full else '⚡ QUICK'} · {a.title}", "content": job_text, "ap_id": "auto",
@@ -572,14 +569,13 @@ async def write_root(root: str, note: str, *, full: bool = False):
 
 # @beacon[
 #   id=oc-quick@main,
-#   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, consume oc_launch's --json receipt rather than parsing printed sid/CREATED lines, carry the same Contract C receipt and root fact through under --json, and preserve root/card/job order and the final wake line.,
+#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker, without starring new programs. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, consume oc_launch's --json receipt rather than parsing printed sid/CREATED lines, carry the same Contract C receipt and root fact through under --json, and preserve root/card/job order and the final wake line.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Launch one quick or job-seeded full program, including a registered native quick worker.
-    Keep its Purpose card and birth star, never a Board row.
+    Keep its Purpose card, never an automatic program star or a Board row.
 
     Help distinguishes explicit GPT speed choices from the existing launcher fallbacks.
     Explicit Kimi choices remain allowed when their shared open-seat admission has room.
@@ -790,7 +786,6 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
     for line in posture_lines(seats, flag="--worker"):
         print(f"  {line}", flush=True)
     if a.dry_run:
-        star_new_program("[ap:‹ROOT›]", dry_run=True)
         print('📇 Card · ' + a.title + '\n' + render_note(card_plan))
         print("-" * 96)
         print(root_note_text(root="[ap:‹ROOT›]", job="[ap:‹JOB›]", parent=parent, route=a.route, map_handles=map_handles,

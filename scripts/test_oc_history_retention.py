@@ -34,6 +34,7 @@ def isolated(tmp_path, monkeypatch, _scratch_history_settings):
     monkeypatch.setattr(socket, 'create_connection', forbidden)
     monkeypatch.setattr(h.oc_client, 'oc_request', forbidden)
     monkeypatch.setattr(h.oc_client, 'oc_raw', forbidden)
+    monkeypatch.setattr(h, '_send_keep_plan', lambda plan: True, raising=False)
 
 
 def settings(*, enabled=True, keep=3):

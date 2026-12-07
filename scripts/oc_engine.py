@@ -384,6 +384,7 @@ JOBS = (
     Job("oc-vitals", "the once-a-minute system vitals log, every minute", MINUTE),   # oc.sh vitals --install
     Job("oc-history-capture", "the compact conversation copy to History, every 15 minutes", 15 * MINUTE),
     Job("oc-census", "the store census and bookkeeping pack, daily at 19:30 UTC", DAY),
+    Job("oc-history-sweep", "the daily History Keep trim and verified originals", DAY),
     Job("oc-mem-ingest", "the Manager memory ingest, every 15 minutes", 15 * MINUTE),
     Job("oc-mem-claims", "the Manager memory claim writer, daily", DAY),
     Job("wsl-backup-15m", "the WSL file and conversation snapshot, every 15 minutes", 15 * MINUTE),
