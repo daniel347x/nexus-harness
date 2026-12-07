@@ -68,6 +68,11 @@ flowchart TD
 
 Every browser tab, the desktop page and the phone frame share this one follower; the
 browser's 3-second list read only reads its snapshot.
+An exact-row lookup (one execution, such as a just-launched Manager's row) is served at
+checkpoints inside the running lap (its start, after the drain or refill, each
+membership step, before the build) and published at once, so a slow lap does not hold
+it to the lap's end. A lap can stretch from about a second to minutes when the App is
+saturated; a lap of 30 s or more logs its wall and CPU time.
 
 ## OpenCode rows, cards and seals
 
