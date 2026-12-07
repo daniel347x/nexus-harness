@@ -61,7 +61,8 @@ oc.sh steer "[ap:PROG]" --note --note-id ID --file NOTE.md
 - `return-status` is read only: the program's return watches with their arms,
   episodes and scheduled items, the return actions, pending once keys, queued
   lines, due items, the observation projection's unpublished values and named
-  gaps, and `switch`.
+  gaps, and `switch`. `--program` filters actions and pending keys as well as
+  watches and queued lines, before their display windows.
 - `return-arm` is what `oc.sh step` calls for an adopted program; the Conductor
   does not author its request. Exit 0 armed (or an identical arming adopted),
   2 malformed or conflicting input with nothing written. Any other exit is not
@@ -284,6 +285,10 @@ is admitted ride it together, each by id.
   `conductor_gone` route. No successor and no fork is started.
 - **A new Conductor between observation and delivery:** the address is resolved
   again at the send; the waits and queued lines belong to the new Conductor.
+
+A held notice rests while no qualified current recipient is indexed, or while
+the program is off. When that condition clears, the same routing action resumes;
+no child is respawned on each empty pass and no replacement notice is created.
 
 ## The queue: quiet notes and the question's digest
 
