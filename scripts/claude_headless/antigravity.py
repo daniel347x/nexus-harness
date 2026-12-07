@@ -3517,7 +3517,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Run every native verb on the host core loop. state, list, changes, select, context without a binding, inputs, events and turn_reply are stored reads, answered by agy_reads.answer on the core (until the Reader routes them): no observation, no write, no card computed, no history sorted (the kept order's range reads). Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
+    #   comment=Dispatch stored reads without observation or clock changes; mutations await the ACP owner and card publication. Hooks and the generation-bound context are actual native boundaries: stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
@@ -3553,8 +3553,12 @@ class Runtime:
             # The generation's own helper (a binding): a native boundary. Any other caller was answered above.
             record = self.bound(params['execution_id'], params['generation'], params['binding'])
             session = self.sessions.get(record['host_uuid'])
-            if session and session.last_hook_reference:
-                self.reconcile_owned(session.view())  # the generation's own helper: a native boundary (§5.6)
+            if session:
+                session.native_boundary()
+                if session.last_hook_reference:
+                    self.reconcile_owned(session.view())  # the generation's own helper: a native boundary (§5.6)
+                else:
+                    session.save()
             delivery = session.delivery if session else Delivery(self.store, record)
             return context_report(self.store, session.record if session else record, delivery)
         if operation == '_hook':

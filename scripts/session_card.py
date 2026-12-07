@@ -577,12 +577,13 @@ def phase_reasons(card):
 #   id=opc@session_card.may_send,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Send admission over card/1; background work admits a Send.,
+#   comment=Send admission over card/1; background work admits a Send, while recorded launch-blocked or launch-failed faults refuse input without refusing an operator close.,
 # ]
 def may_send(card, *, only_if_idle=True):
     """``{ok, code, resume}``: may an input be sent now (§3.3)? ``code`` is ``SendBusy``'s (``not_ready``,
     ``own_turn``, ``pending_input``, ``wake_due``, ``retry``, ``unknown``) or ``closing`` / ``forgotten``; ``resume`` is
-    true when the next input resumes a new generation of a closed session. Background tasks admit a Send."""
+    true when the next input resumes a new generation of a closed session. Background tasks admit a Send.
+    Recorded launch faults refuse Send only; neither close predicate nor the settled clock reads those faults."""
     def no(code):
         return {'ok': False, 'code': code, 'resume': False}
     if isinstance(card, dict) and card.get('forgotten'):
@@ -591,6 +592,8 @@ def may_send(card, *, only_if_idle=True):
         return no('closing')
     if _not_current(card):
         return no('unknown')
+    if any(fault.get('code') in ('launch_blocked', 'launch_failed') for fault in card.get('faults') or ()):
+        return no('not_ready')
     process = _get(card, 'process', 'state')
     if process == 'absent':
         return {'ok': True, 'code': None, 'resume': True}

@@ -222,3 +222,17 @@ def test_unframed_output_reaches_the_byte_boundary(seat, stream):
     asyncio.run(getattr(session, stream)())
     assert session.record['boundary_at']['mono'] == 200
     assert session.record['settled_since']['mono'] == 200
+
+
+def test_bound_context_is_a_native_boundary_but_a_stored_read_is_not(seat):
+    runtime, session, now, _reference = seat
+    now[0] = 200
+    asyncio.run(runtime.dispatch('context', execution_id=session.record['execution_id'],
+                                 generation=1, binding='fixture binding'))
+    assert session.record['boundary_at']['mono'] == 200
+    before = copy.deepcopy(session.record['settled_since'])
+    now[0] = 300
+    from test_agy_runtime import stored
+    stored(runtime, 'state', execution_id=session.record['execution_id'])
+    assert session.record['settled_since'] == before
+    assert session.record['boundary_at']['mono'] == 200

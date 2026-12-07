@@ -168,8 +168,8 @@ NEON_ROWS = [
         'tasks': {'coverage': 'complete', 'items': [
             {'id': 'old task', 'generation': 1, 'state': 'ended', 'end_reason': 'died_with_generation'}]}}, {}, {},
      (None, None, False, 'done', True),
-     {'close': ('wake_due', '§3.7 row 3 and §4.7: an ended generation task is not running work'),
-      'occupied': (True, '§3.7 row 3 and §4.7: ended tasks no longer occupy the socket'),
+      # H2.2 already changed has_background_work: the legacy close now ignores ended tasks too.
+      {'occupied': (True, '§3.7 row 3 and §4.7: ended tasks no longer occupy the socket'),
       'phase': ('waiting', '§3.7 row 3 and §4.7: ended tasks no longer make a session waiting'),
       'settled': (False, '§3.7 row 3 and §4.7: a task that died with its generation is settled')}),
     ('P2 quiet runtime turn recorded unknown', {'own_turn': 'unknown', 'turn_started_by': 'runtime',
@@ -221,7 +221,6 @@ def test_the_named_neon_differences_are_exactly_these():
         ('U1 idle work with closed owner, absence proved', 'close'),
         ('U1 idle work with closed owner, absence proved', 'settled'),
         ('A1 a terminal error, in any words', 'settled'),
-        ('P2 resumed task ended with its generation', 'close'),
         ('P2 resumed task ended with its generation', 'occupied'),
         ('P2 resumed task ended with its generation', 'phase'),
         ('P2 resumed task ended with its generation', 'settled'),
