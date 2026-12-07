@@ -171,7 +171,7 @@ def test_explicit_stay_expiry_still_reopens_during_publication_lag(neon_input, m
 
 def test_current_unknown_work_evidence_still_clears_a_cause_and_admits_a_new_one_once(neon_input):
     meta, put = neon_input
-    put(items=[cause()])
+    put(items=[cause("work_unknown")])
     [opened] = watch.indexed(meta.store, source="card")
     n = opened["n"]
     put(items=[], at=T0 + 10)
