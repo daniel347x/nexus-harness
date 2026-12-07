@@ -12,8 +12,8 @@ One worker thread does every computation, one at a time. Nothing is recomputed w
 answering, the worker probes the program's sessions (OpenCode rows / last seq / last update; a Claude transcript's inode
 and size) and reuses the last answer when no probe moved. When one did, the program is recomputed: its implementer
 candidates are classified again (their parsed messages come from the tool's incremental disk cache, so only new messages
-are ever parsed) and any other session is read again only if its own probe moved. A request waits up to WAIT_SECONDS,
-else it answers "computing" and the page asks again. Whether a session is live ("so far") is decided on every answer.
+are ever parsed) and any other session is read again only if its own probe moved. A request answers its last memo at
+once, or "computing" when it has none; the page asks again. Whether a session is live ("so far") is decided on every answer.
 """
 from __future__ import annotations
 
@@ -21,8 +21,9 @@ import collections
 import threading
 import time
 
+from oc_telemetry import mark_live
+
 SCHEMA = 1
-WAIT_SECONDS = 8.0          # a request waits this long for its computation (under the page's 12 s), then "computing"
 INVENTORY_SECONDS = 5.0     # the local session inventory (who is in a program) is re-read at most this often
 MEMO_KEYS = 256             # programs and sessions whose last answer is kept
 BASIC_MEMO = 20000          # non-implementer sessions whose facts are kept by probe (pane_program's memo)
@@ -38,7 +39,7 @@ class Job:
 #   id=opc-pane@PaneTelemetry,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=GET /api/telemetry: one in-process worker reuses unchanged source probes and decides live on each answer; requests wait up to 8 s then answer computing. The same worker silently collects disposable disk parses while idle on the shared six-hour throttle.,
+#   comment=GET /api/telemetry answers its last memo at once or computing when cold; one in-process worker refreshes changed probes and silently collects disposable disk parses while idle on the shared six-hour throttle. Live is decided on each answer.,
 # ]
 class PaneTelemetry:
     def __init__(self, lib=None, clock=time.time, start=None):
@@ -62,36 +63,43 @@ class PaneTelemetry:
         return self._lib
 
     # ---- requests
+    # @beacon[
+    #   id=opc-pane@PaneTelemetry.program,
+    #   slice_labels=opc-pane,opc-host-callers,
+    #   kind=ast,
+    #   comment=Queue a program refresh and answer the last memo with computedAt immediately; a cold program answers computing without waiting for the worker. Live is projected from the memo and the clock.,
+    # ]
     def program(self, core: str) -> dict:
         prog = f"[ap:{core}]"
-        job = self._submit(("p", prog))
-        done = job.done.wait(WAIT_SECONDS)
+        key = ("p", prog)
+        job = self._submit(key)
+        with self.lock:
+            hit = self.memo.get(key)
+            r = hit[1] if hit else job.result
         base = {"schemaVersion": SCHEMA, "backend": "telemetry", "program": prog, "asOf": self.clock()}
-        if not done:
+        if r is None:
             return {**base, "status": "computing", "sessions": {}, "computing": ["program"]}
-        r = job.result
         if r.get("error"):
             return {**base, "status": "unavailable", "error": r["error"], "sessions": {}}
         now = int(self.clock() * 1000)
         return {**base, "status": "complete", "computedAt": r["computedAt"], "rollup": r.get("rollup"),
                 "problems": r.get("problems", []),
-                "sessions": {sid: self.lib.mark_live(e, now) for sid, e in r["sessions"].items()}}
+                "sessions": {sid: mark_live(e, now) for sid, e in r["sessions"].items()}}
 
     def sessions(self, sids: list[str]) -> dict:
         jobs = [self._submit(("s", sid)) for sid in sids]
-        deadline = time.monotonic() + WAIT_SECONDS
-        for job in jobs:
-            job.done.wait(max(0.0, deadline - time.monotonic()))
         now = int(self.clock() * 1000)
         out, computing, errors = {}, [], []
         for sid, job in zip(sids, jobs):
-            r = job.result if job.done.is_set() else None
+            with self.lock:
+                hit = self.memo.get(("s", sid))
+                r = hit[1] if hit else job.result
             if r is None:
                 computing.append(sid)
             elif r.get("error"):
                 errors.append({"sid": sid, "error": r["error"]})
             elif r.get("entry"):
-                out[sid] = self.lib.mark_live(r["entry"], now)
+                out[sid] = mark_live(r["entry"], now)
         return {"schemaVersion": SCHEMA, "backend": "telemetry", "program": None, "asOf": self.clock(),
                 "status": "complete" if not computing else "computing", "sessions": out, "computing": computing,
                 "problems": errors}
@@ -157,7 +165,8 @@ class PaneTelemetry:
         else:
             answer = {"entry": lib.pane_session(inv, name) if sig else None}
         answer["computedAt"] = self.clock()
-        self.memo[key] = (sig, answer)
-        while len(self.memo) > MEMO_KEYS:
-            self.memo.popitem(last=False)
+        with self.lock:
+            self.memo[key] = (sig, answer)
+            while len(self.memo) > MEMO_KEYS:
+                self.memo.popitem(last=False)
         return answer

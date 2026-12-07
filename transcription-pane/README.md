@@ -970,8 +970,8 @@ busy or waiting, 5 s after `computing`, 30 s after a failure (the last numbers s
 thread, local records only and no Workflowy call; it probes the program's sessions first (OpenCode rows/last
 seq/last update, a Claude transcript's size) and reuses its last answer while none moved, else reclassifies the
 implementer candidates (parsed messages from the tool's incremental disk cache) and re-reads another role's session
-only if its own probe moved. A request waits up to 8 s, else answers `computing`. MCI (338 sessions): about 0.6 s the
-first time, 0.15 s after a change, a few milliseconds unchanged. A telemetry rule change in `oc_telemetry.py`
+only if its own probe moved. A request answers the last memo with its `computedAt` immediately, or `computing`
+when cold; it never waits for the worker. A telemetry rule change in `oc_telemetry.py`
 reaches the pane at its next restart.
 
 The regenerable disk parses in `~/.local/state/opencode-companion/telemetry/` are collected silently on CLI
