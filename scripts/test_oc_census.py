@@ -691,15 +691,18 @@ def test_after_arrival_is_only_an_explicit_true_on_the_limits_line(census, arriv
         assert detail["after_arrival"] is True
 
 
-def test_publisher_uses_the_real_e27_cli_on_a_fixture_watch_queue(census, monkeypatch):
+def test_publisher_uses_the_real_e27_cli_on_a_fixture_watch_queue(census, tmp_path, monkeypatch):
     import io
     from contextlib import redirect_stdout, redirect_stderr
     import oc_standing
     from engine.seats import Seats, queue
-    from engine.store import Store
 
-    seats = Seats(Store.memory())
-    monkeypatch.setattr(Seats, "open", classmethod(lambda cls: seats))
+    # Point HOME and XDG_STATE_HOME at a fixture home under tmp_path; conftest's
+    # _private_engine_store also isolates Seats.open() beneath tmp_path.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / ".local/state"))
+    with Seats.open().store as store:
+        assert store.path is not None and store.path.is_relative_to(tmp_path.resolve())
     calls = []
 
     def run(argv, **kwargs):
@@ -724,7 +727,8 @@ def test_publisher_uses_the_real_e27_cli_on_a_fixture_watch_queue(census, monkey
     assert census.intake_available() is True
     census.publish_items(first, available=True)
     assert first["intake"]["error"] is None and len(first["intake"]["published_keys"]) == 3
-    opened = {r["item"]["key"][0]: r for r in queue.open_items(queue.read(seats.store, "watch"))}
+    with Seats.open().store as store:
+        opened = {r["item"]["key"][0]: r for r in queue.open_items(queue.read(store, "watch"))}
     assert opened["store:normal"]["default"] == {"how": "steer", "target": "[ap:2250HK]"}
     assert opened["store:arrived"]["default"] == {"how": "dan"}
     assert opened["workflowy:held"]["default"] == {"how": "dan"}
@@ -737,7 +741,8 @@ def test_publisher_uses_the_real_e27_cli_on_a_fixture_watch_queue(census, monkey
     cleared = census.judge(config, cleared_inputs, previous=second, now=NOW + 120)
     census.publish_items(cleared, available=True, previous=second)
     assert calls[-1] == ["item", "clear", "--json", "-"]
-    assert len(queue.open_items(queue.read(seats.store, "watch"))) == 2
+    with Seats.open().store as store:
+        assert len(queue.open_items(queue.read(store, "watch"))) == 2
 
 
 @pytest.mark.parametrize("published, present, activated", [
