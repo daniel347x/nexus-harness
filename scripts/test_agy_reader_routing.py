@@ -4,6 +4,8 @@ This first piece: ``card`` and ``resolve`` (§5.3), answered by ``agy_reads.answ
 or a Reader worker's. ``resolve`` reads the ``agy_versions`` primary-key range of its prefix, at most two rows, in at
 most 5 ms at 10,000 executions. The routing, the bounds and the held ``changes`` follow in this file with R4's routing.
 """
+import json
+import os
 import statistics
 import time
 import uuid
@@ -123,3 +125,54 @@ def test_card_answers_the_stored_body_with_its_versions(store):
     assert agy_reads.answer(store.db, 'card', execution_id='agy-' + str(uuid.uuid4())) is None
     with pytest.raises(ValueError):
         agy_reads.answer(store.db, 'card', execution_id='agy-not-a-uuid')
+
+
+# ------------------------------------------------------------------------- §5.9: the Claude card row's currency
+
+FIVE = {'version', 'record_rowid', 'session_rowid', 'resident', 'settled_at'}
+
+
+def test_claude_card_rows_carry_their_currency_flat(tmp_path, monkeypatch):
+    """§5.9 (rev 13): every Claude card row the Catalog answers as a card (``changes``, ``live`` and ``inventory``
+    pages, and ``session``'s stored card) is the stored body with five keys added flat; ``session_rowid`` comes from
+    the paging query's join, never a record read per row; an old client reads the row as the body it always was."""
+    import test_claude_catalog_v1 as base
+    from claude_headless.catalog import v1
+    host, _, _ = base.build(tmp_path, 7, n=60)
+    try:
+        db = host.store.db
+
+        def rowid(sid):
+            return db.execute('SELECT rowid FROM sessions WHERE sid=?', (sid,)).fetchone()[0]
+
+        def body(sid):
+            return json.loads(db.execute('SELECT card FROM cards WHERE sid=?', (sid,)).fetchone()[0])
+
+        reads, real = [], v1.stored_record
+        monkeypatch.setattr(v1, 'stored_record', lambda conn, sid, **kw: reads.append(sid) or real(conn, sid, **kw))
+        pages = {'changes': base.ask(host, 'changes', {'since': 0, 'fields': 'card', 'limit': 500})['rows'],
+                 'live': base.ask(host, 'live', {'fields': 'card'})['rows'],
+                 'inventory': base.ask(host, 'inventory', {'by': 'role', 'value': 'worker'})['rows']}
+        assert reads == []  # the card pages read no record per row
+        for name, rows in pages.items():
+            assert rows, name
+            for row in rows:
+                sid = row['id'][3:]
+                assert FIVE <= set(row) and 'card' not in row, name
+                assert row['session_rowid'] == rowid(sid) == row['record_rowid']  # current: the card is its record's
+                assert {key: value for key, value in row.items() if key not in FIVE} == body(sid)  # the old reading
+                assert not FIVE & set(body(sid))  # added at answer time: the stored body does not change
+        sid = pages['changes'][0]['id'][3:]
+        session = base.ask(host, 'session', {'id': 'cc-' + sid})['row']
+        assert FIVE <= set(session) and session['session_rowid'] == rowid(sid) == session['record_rowid']
+        # The record rewritten after its card (a new rowid the card has not seen): behind its record.
+        db.execute('UPDATE sessions SET rowid=(SELECT MAX(rowid) + 1 FROM sessions) WHERE sid=?', (sid,))
+        db.commit()
+        moved = rowid(sid)
+        for row in (base.ask(host, 'session', {'id': 'cc-' + sid})['row'],
+                    next(r for r in base.ask(host, 'changes', {'since': 0, 'limit': 500})['rows']
+                         if r['id'] == 'cc-' + sid)):
+            assert row['session_rowid'] == moved != row['record_rowid']
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
