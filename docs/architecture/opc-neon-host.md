@@ -181,8 +181,8 @@ only writer of `agy_cards.body`: record identity and writer occupancy, the `work
 projection of the full delivery report (an unreconciled source reads
 `observation_pending`), that report bounded to scalars and id lists of at most 200 ids
 (`delivery_report`), `context`, the context report, and `card1`, the additive `card/1`
-built by `card_writer.neon_card(record, source=source, delivery=report)` ([ap:IDO1IF],
-P2 H2.1-neon). That pure writer reads the current generation's stored source and the
+built by `card_writer.neon_card(record, source=source, delivery=report)` (initial
+implementation `b8e5f15c`, P2 H2.1-neon [ap:IDO1IF]). That pure writer reads the current generation's stored source and the
 same full delivery report: unfinished idle observation reads unknown work; absence
 requires the whole matching witness, generation and run-folder proof. It observes
 nothing and changes no current phase, admission or close. Schedule coverage stays

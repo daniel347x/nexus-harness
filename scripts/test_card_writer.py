@@ -1,4 +1,4 @@
-"""H2.1 of part 2 ([ap:DSXMTG] §3.5, §6): ``card_writer.claude_card``, the Claude writer of ``card/1``.
+"""H2.1 of part 2 ([ap:DSXMTG] §3.5, §6): the host's Claude and Neon writers of ``card/1``.
 
 §3.5's equivalence, asserted over every Claude record fixture and a generated corpus:
 
@@ -19,6 +19,10 @@ every owner, state and native-state shape it reads, singly and in pairs.
   ``initializing`` as ``starting``, which ``may_close`` rule 4 refuses;
 - an open primary turn the native state already reports idle: §3.5 reads ``primary_turn_open`` as an open episode,
   which settlement does not read; card/1 is then neither settled nor closable (the one row in both equivalences).
+
+The Neon half pins the record mapping, unfinished observer facts, no-turn and no-Stop cases, effective schedule
+accounting, stored-card publication and the stale/pending adapter contract. U5 and §3.7's row table runs from actual
+records through this writer in ``test_session_card.py``.
 """
 import ast
 import copy
@@ -432,6 +436,17 @@ def test_neon_effective_schedule_counts_are_recomputed_by_generation():
     record['schedule_denied'].extend([{'tool_call_id': 'later', 'generation': 0},
                                       {'tool_call_id': 'latest', 'generation': 1}])
     assert [call['source'] for call in build_neon(record)['schedule']['calls']] == ['hook', 'hook']
+
+
+def test_neon_delivery_fault_summarizes_the_bad_list_without_copying_proofs():
+    from test_agy_feed import delivery
+    rows = [{'result_id': f'r{n}', 'required': True, 'input_uuid': MID, 'state': state,
+             'reason': 'A retained result is not delivered. ' * 100, 'proof': {'bytes': 'x' * 5000}}
+            for n, state in enumerate(['incomplete', 'unknown', 'compacted'] * 100)]
+    before = copy.deepcopy(rows)
+    built = build_neon(report=delivery(results=rows))
+    assert built['faults'] == [{'code': 'delivery_incomplete', 'detail': {'count': 300}}]
+    assert rows == before and sc.phase(built) == 'attention' and sc.settled(built)
 
 
 @pytest.mark.parametrize('scan,source,complete', [
