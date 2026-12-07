@@ -61,7 +61,7 @@ flowchart TD
     Build["_build: changed rows only (ClaudeFacade._list_row),<br/>labels, publish one immutable snapshot + seq log"]
     Lane["ClaudeList.lookup, on the asking request: an exact row the snapshot lacks;<br/>list(execution_ids=[id]) or antigravity select by execution_id;<br/>one read per id at a time, at most 4 in flight across the App"]
     Table["lookup table (locked): read by exact-row answers;<br/>a row leaves once a published snapshot holds its id at its version"]
-    Client["PaneHostClient.call: one method per fresh Unix socket,<br/>12 s budget, no caller label"]
+    Client["PaneHostClient.call: one method per fresh Unix socket,<br/>12 s budget, caller: app (R0, f8305a07)"]
     Host["Claude host (one core loop)"]
 
     Follower --> Lap
