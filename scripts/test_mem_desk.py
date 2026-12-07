@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import sqlite3
 import threading
 
 import pytest
@@ -1230,3 +1231,245 @@ def test_formats_csafeloader_keeps_iso_timestamps_as_strings():
     parsed = formats.parse_ruling_file(sample)
     assert type(parsed["written"]["at"]) is str and parsed["written"]["at"] == "2026-12-07T12:42:51Z"
     assert type(parsed["written"]["day"]) is str and parsed["written"]["day"] == "2026-12-07"
+
+
+def _inspect_rulings_cache(cache_dir: Path) -> tuple[dict[str, str], dict[str, dict]]:
+    conn = sqlite3.connect(str(cache_dir / "desk-rulings.sqlite3"))
+    try:
+        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        rows = {path: json.loads(raw) for path, raw in conn.execute("SELECT path, record_json FROM rulings")}
+        return meta, rows
+    finally:
+        conn.close()
+
+
+def test_read_rulings_cache_pins_sampled_tree_when_head_advances_mid_read(tmp_path, cfg, draft, monkeypatch):
+    cfg = {**cfg, "cache_dir": str(tmp_path / "cache")}
+    p1 = commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 3600000)
+    t0 = oc_desk.git(cfg["nexus_data"], "rev-parse", "--verify", "HEAD:memory/rulings").strip()
+
+    original_git = oc_desk.git
+    state = {"advanced": False, "p2": None}
+
+    def drift_after_rev_parse(nexus, *argv, **kw):
+        result = original_git(nexus, *argv, **kw)
+        if not state["advanced"] and argv[:3] == ("rev-parse", "--verify", "-q"):
+            state["advanced"] = True
+            # Advance HEAD between rev-parse(T0) and ls-tree: reader must list T0, never HEAD(T1).
+            monkeypatch.setattr(oc_desk, "git", original_git)
+            state["p2"] = commit_ruling(cfg, draft, rid="DR-20261202-002", outcome="to-dan", at_ms=NOW)
+            monkeypatch.setattr(oc_desk, "git", drift_after_rev_parse)
+        return result
+
+    monkeypatch.setattr(oc_desk, "git", drift_after_rev_parse)
+    rows_a = oc_desk.read_rulings(cfg)
+    assert state["advanced"] and state["p2"] is not None
+    assert [p for p, _ in rows_a] == [p1]
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert meta["tree"] == t0
+    assert list(cached) == [p1]
+
+    # Next read at HEAD=T1 incrementally fetches only the new ruling and stamps T1.
+    calls = []
+    monkeypatch.setattr(oc_desk, "git", lambda nexus, *argv, **kw: (calls.append((argv, kw)), original_git(nexus, *argv, **kw))[1])
+    rows_b = oc_desk.read_rulings(cfg)
+    t1 = original_git(cfg["nexus_data"], "rev-parse", "--verify", "HEAD:memory/rulings").strip()
+    assert [p for p, _ in rows_b] == [p1, state["p2"]]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse", "ls-tree", "cat-file"]
+    assert len(calls[2][1]["input_bytes"].splitlines()) == 1
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert meta["tree"] == t1 and sorted(cached) == [p1, state["p2"]]
+
+
+def test_read_rulings_cache_concurrent_generation_interleaving_never_mixes_trees(tmp_path, cfg, draft, capsys, monkeypatch):
+    cfg = {**cfg, "cache_dir": str(tmp_path / "cache")}
+    p1 = commit_ruling(cfg, draft, rid="DR-20261201-001", outcome="to-dan", at_ms=NOW - 86400000)
+    p2 = commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 7200000)
+    # Seed warm cache at generation P.
+    assert [p for p, _ in oc_desk.read_rulings(cfg)] == [p1, p2]
+
+    # Part A: Reader A computes delta from P -> T0 (adding R3 active); before A commits, commit T1 closes R3
+    # and adds R4, and Reader B publishes T1. Without transactional reconciliation, A would overwrite R3 back
+    # to active while leaving B's R4 in place and stamping T0 (a literal T0+T1 mix). Since HEAD is still T1,
+    # A adopts clean T1 instead of mixing T0+T1 or regressing the cache.
+    p3 = commit_ruling(cfg, draft, rid="DR-20261202-002", outcome="to-dan", at_ms=NOW - 3600000)
+    original_batch = oc_desk._batch_blobs
+    interleaved_a = {"ran": False, "p4": None, "t1": None}
+
+    def interleave_adopt_t1(nexus, entries):
+        result = original_batch(nexus, entries)
+        if not interleaved_a["ran"]:
+            interleaved_a["ran"] = True
+            monkeypatch.setattr(oc_desk, "_batch_blobs", original_batch)
+            assert oc_desk.cmd_fate(args("close", "DR-20261202-002", "--note", "Answered."), cfg,
+                                    caller_details=caller()) == 0
+            capsys.readouterr()
+            interleaved_a["p4"] = commit_ruling(cfg, draft, rid="DR-20261202-003", outcome="to-dan", at_ms=NOW - 1800000)
+            interleaved_a["t1"] = oc_desk.git(cfg["nexus_data"], "rev-parse", "--verify", "HEAD:memory/rulings").strip()
+            rows_b = oc_desk.read_rulings(cfg)
+            assert {r["id"]: r["state"] for _, r in rows_b} == {
+                "DR-20261201-001": "active",
+                "DR-20261202-001": "active",
+                "DR-20261202-002": "answered",
+                "DR-20261202-003": "active",
+            }
+        return result
+
+    monkeypatch.setattr(oc_desk, "_batch_blobs", interleave_adopt_t1)
+    rows_a = oc_desk.read_rulings(cfg)
+    assert interleaved_a["ran"]
+    assert {r["id"]: r["state"] for _, r in rows_a} == {
+        "DR-20261201-001": "active",
+        "DR-20261202-001": "active",
+        "DR-20261202-002": "answered",
+        "DR-20261202-003": "active",
+    }
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert meta["tree"] == interleaved_a["t1"]
+    assert {r["id"]: r["state"] for r in cached.values()} == {
+        "DR-20261201-001": "active",
+        "DR-20261202-001": "active",
+        "DR-20261202-002": "answered",
+        "DR-20261202-003": "active",
+    }
+    # Next reader gets a pure warm hit on T1.
+    calls, original_git = [], oc_desk.git
+    monkeypatch.setattr(oc_desk, "git", lambda nexus, *argv, **kw: (calls.append(argv), original_git(nexus, *argv, **kw))[1])
+    assert oc_desk.cmd_cards(args("cards", "--open", "--json"), cfg) == 0
+    assert [r["id"] for r in json.loads(capsys.readouterr().out)] == ["DR-20261201-001", "DR-20261202-001", "DR-20261202-003"]
+    assert [argv[0] for argv in calls] == ["rev-parse"]
+    monkeypatch.setattr(oc_desk, "git", original_git)
+
+    # Part B: Reader A computes delta for T0b (adding R5 active); before A commits, T1b closes R4,
+    # deletes R1, adds R6, Reader B publishes T1b, and HEAD advances again to T2b (adds R7) so A
+    # cannot adopt T1b and must reconcile T0b onto the T1b-populated cache without mixing T0b and T1b.
+    p5 = commit_ruling(cfg, draft, rid="DR-20261202-004", outcome="to-dan", at_ms=NOW - 900000)
+    t0b = oc_desk.git(cfg["nexus_data"], "rev-parse", "--verify", "HEAD:memory/rulings").strip()
+    interleaved_b = {"ran": False, "p6": None, "p7": None}
+
+    def interleave_reconcile_t0b(nexus, entries):
+        result = original_batch(nexus, entries)
+        if not interleaved_b["ran"]:
+            interleaved_b["ran"] = True
+            monkeypatch.setattr(oc_desk, "_batch_blobs", original_batch)
+            # Modify R4 (close), delete R1 from Git, and add R6 -> T1b.
+            assert oc_desk.cmd_fate(args("close", "DR-20261202-003", "--note", "Closed in T1b."), cfg,
+                                    caller_details=caller()) == 0
+            capsys.readouterr()
+            repo = Repo(Path(cfg["nexus_data"]))
+            oc_desk.git(cfg["nexus_data"], "rm", "-f", "--", p1)
+            repo.commit("Remove R1 in T1b.")
+            interleaved_b["p6"] = commit_ruling(cfg, draft, rid="DR-20261202-005", outcome="to-dan", at_ms=NOW - 600000)
+            rows_b = oc_desk.read_rulings(cfg)
+            assert {r["id"]: r["state"] for _, r in rows_b} == {
+                "DR-20261202-001": "active",
+                "DR-20261202-002": "answered",
+                "DR-20261202-003": "answered",
+                "DR-20261202-004": "active",
+                "DR-20261202-005": "active",
+            }
+            # Advance HEAD again to T2b so A's HEAD re-check sees T2b != live_tree(T1b).
+            interleaved_b["p7"] = commit_ruling(cfg, draft, rid="DR-20261202-006", outcome="to-dan", at_ms=NOW - 300000)
+        return result
+
+    monkeypatch.setattr(oc_desk, "_batch_blobs", interleave_reconcile_t0b)
+    rows_a2 = oc_desk.read_rulings(cfg)
+    assert interleaved_b["ran"]
+    expected_t0b = {
+        "DR-20261201-001": "active",
+        "DR-20261202-001": "active",
+        "DR-20261202-002": "answered",
+        "DR-20261202-003": "active",
+        "DR-20261202-004": "active",
+    }
+    assert {r["id"]: r["state"] for _, r in rows_a2} == expected_t0b
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert meta["tree"] == t0b
+    assert {r["id"]: r["state"] for r in cached.values()} == expected_t0b
+    assert sorted(cached) == sorted([p1, p2, p3, interleaved_a["p4"], p5])
+
+    # Next reader at HEAD=T2b syncs cleanly from pure T0b to pure T2b.
+    rows_c = oc_desk.read_rulings(cfg)
+    assert {r["id"]: r["state"] for _, r in rows_c} == {
+        "DR-20261202-001": "active",
+        "DR-20261202-002": "answered",
+        "DR-20261202-003": "answered",
+        "DR-20261202-004": "active",
+        "DR-20261202-005": "active",
+        "DR-20261202-006": "active",
+    }
+
+
+def test_read_rulings_cache_warm_read_snapshot_and_error_generation_isolation(tmp_path, cfg, draft, monkeypatch):
+    cfg = {**cfg, "cache_dir": str(tmp_path / "cache")}
+    p1 = commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 3600000)
+    p2 = commit_ruling(cfg, draft, rid="DR-20261202-002", outcome="to-dan", at_ms=NOW - 1800000)
+    valid_p2 = oc_desk.git(cfg["nexus_data"], "show", "HEAD:" + p2).encode()
+    # Warm cache at T0 = {p1, p2}.
+    assert [p for p, _ in oc_desk.read_rulings(cfg)] == [p1, p2]
+
+    # Part A: Warm reader A checks meta['tree'] == T0; before A's SELECT runs, T1 corrupts p2 and
+    # Reader B deletes p2 and clears meta['tree']. A's WAL read transaction still sees exact T0.
+    original_query = oc_desk._query_cached_rulings
+    warm_state = {"ran": False, "b_errors": []}
+
+    def interleave_during_warm_read(conn, **kw):
+        if not warm_state["ran"]:
+            warm_state["ran"] = True
+            monkeypatch.setattr(oc_desk, "_query_cached_rulings", original_query)
+            MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit({p2: b"# broken p2\n"}, "Break p2 in T1.")
+            rows_b = oc_desk.read_rulings(cfg, errors=warm_state["b_errors"])
+            assert [p for p, _ in rows_b] == [p1]
+            assert [e["path"] for e in warm_state["b_errors"]] == [p2]
+        return original_query(conn, **kw)
+
+    monkeypatch.setattr(oc_desk, "_query_cached_rulings", interleave_during_warm_read)
+    rows_warm = oc_desk.read_rulings(cfg)
+    assert warm_state["ran"]
+    assert [p for p, _ in rows_warm] == [p1, p2]
+
+    # Part B: Reader A observes broken T1 (p2 fails to parse); before A commits, T2 fixes p2 and B
+    # publishes T2. When HEAD stays at T2, A adopts clean T2 with no stale T1 parse error.
+    original_batch = oc_desk._batch_blobs
+    fix_adopt = {"ran": False}
+
+    def interleave_fix_adopt(nexus, entries):
+        result = original_batch(nexus, entries)
+        if not fix_adopt["ran"]:
+            fix_adopt["ran"] = True
+            monkeypatch.setattr(oc_desk, "_batch_blobs", original_batch)
+            MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit({p2: valid_p2}, "Fix p2 in T2.")
+            assert [p for p, _ in oc_desk.read_rulings(cfg)] == [p1, p2]
+        return result
+
+    monkeypatch.setattr(oc_desk, "_batch_blobs", interleave_fix_adopt)
+    errs_adopt = []
+    rows_adopt = oc_desk.read_rulings(cfg, errors=errs_adopt)
+    assert fix_adopt["ran"]
+    assert [p for p, _ in rows_adopt] == [p1, p2]
+    assert errs_adopt == []
+
+    # Part C: When T1b breaks p2, Reader A observes T1b, then T2b fixes p2 and B publishes T2b,
+    # and HEAD advances again to T3b (so A reconciles T1b): A removes T2b's p2 from rulings,
+    # leaves tree unstamped, returns only [p1], and reports p2 in errors (never p2 in both).
+    MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit({p2: b"# broken again\n"}, "Break p2 in T1b.")
+    reconcile_err = {"ran": False}
+
+    def interleave_fix_then_advance(nexus, entries):
+        result = original_batch(nexus, entries)
+        if not reconcile_err["ran"]:
+            reconcile_err["ran"] = True
+            monkeypatch.setattr(oc_desk, "_batch_blobs", original_batch)
+            MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit({p2: valid_p2}, "Fix p2 in T2b.")
+            assert [p for p, _ in oc_desk.read_rulings(cfg)] == [p1, p2]
+            commit_ruling(cfg, draft, rid="DR-20261202-003", outcome="to-dan", at_ms=NOW)
+        return result
+
+    monkeypatch.setattr(oc_desk, "_batch_blobs", interleave_fix_then_advance)
+    errs_reconcile = []
+    rows_reconcile = oc_desk.read_rulings(cfg, errors=errs_reconcile)
+    assert reconcile_err["ran"]
+    assert [p for p, _ in rows_reconcile] == [p1]
+    assert [e["path"] for e in errs_reconcile] == [p2]
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert "tree" not in meta and list(cached) == [p1]

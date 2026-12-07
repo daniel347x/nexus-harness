@@ -198,6 +198,9 @@ class _FakeWorkflowy:
         return self.note_text
 
     async def call(self, family: str, verb: str, params: dict | None = None, *, invocation_id=None) -> str:
+        if invocation_id is not None:
+            from workflowy_invocation import validate_invocation_id
+            validate_invocation_id(invocation_id)
         p = dict(params or {})
         self.calls.append((family, verb, p))
         if (family, verb) == ("beacon", "map.refresh"):
