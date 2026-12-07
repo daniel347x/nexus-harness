@@ -1609,8 +1609,10 @@ over is tried again at the next look. It never restarts, stops or thaws the keep
 table|workflowy|step|recovered` composes that message as of now and routes it the same way as a dry run. The same look
 then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E])
 from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
-for its period and an hour more, a service stays down, or the exporter's bookmark stands still while the journal grows,
-and once more when it runs well again; a timer switched off is quiet. `JOBS` also holds the seven parts with no
+for its period and an hour more, a systemd unit in `JOBS` is not installed (`LoadState=not-found`, lasting five minutes),
+a service stays down, or the exporter's bookmark stands still while the journal grows,
+and once more when it runs well again; an installed unit switched off in place is quiet (deleting a listed unit file via
+`--uninstall` raises `UNINSTALLED` until reinstalled or removed from `JOBS`). `JOBS` also holds the seven parts with no
 systemd unit. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
 OpenCode's `/api/info` with its PID (its CPU between two looks, read from `/proc`, is shown and never alarms); the NEXUS
 daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); the Claude
@@ -1654,7 +1656,10 @@ persistent) is the model's look on top of the minute check, for what a script ge
 one fresh Claude seat (Opus 5.5 xhigh) through the Desk's launcher, `memory.seats.start_seat`, with the doctrine
 `agents/memory/engine-daily.md` as its system prompt, and a first message saying where to look and what to check: the
 system up and documented, the documentation against the scripts, the scripts against their files on disk, the files
-against the databases, every listed sentinel present, the health of the six with no systemd unit through their own status commands, the runs, Git, the archives and the sizes, with the minute
+against the databases, every listed sentinel present, the health of the six with no systemd unit through their own status
+commands, landed-vs-live activation drift (installed unit templates, root-installed pinned copies `oc-tripwire` and
+`oc-memory-cap`, resident daemon commit lag verified by component path diff against `origin/main`, and expired dated
+policy exceptions), the runs, Git, the archives and the sizes, with the minute
 check's word at its last look (never told again). The seat may fix documentation (Workflowy pages in place, `docs/*.md`
 committed and pushed), never a script, a unit, a config file or a database; when something is really wrong it tells
 the inbox once (`oc.sh steer --manager --asks --file ‹file›`, refused over 1,500 characters, so the evidence stays in
@@ -2396,7 +2401,7 @@ populations at census time without changing its close eligibility rules.
   when something is worth acting on.
 - `install [--dry-run]`: writes `scripts/systemd/oc-optimizer.{service,timer}` into `/etc/systemd/system` (sudo -n) and
   enables the timer, as `oc.sh engine install` does. A new standing job: only on the Manager's or the Desk's word. The
-  engine's minute check watches it (`oc_engine.JOBS`), quiet while it is not installed.
+  engine's minute check watches it (`oc_engine.JOBS`) and raises `UNINSTALLED` after five minutes if its unit is absent.
 
 ## The allocator overlay
 
