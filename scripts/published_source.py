@@ -614,6 +614,12 @@ class SourceStore:
         return target.resolve()
 
 
+# @beacon[
+#   id=opc-source@identity_from_file,
+#   slice_labels=opc-runtime-code,
+#   kind=ast,
+#   comment=Walks upward from a file path inside a materialized runtime snapshot and returns its validated .published-source.json identity dict, or None outside a published snapshot.,
+# ]
 def identity_from_file(path: str | Path) -> dict[str, Any] | None:
     """Return the validated published-source dict for a path inside a materialized snapshot, else None."""
     try:

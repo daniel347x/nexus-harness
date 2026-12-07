@@ -6328,7 +6328,7 @@ def cmd_dispatch(a) -> int:
 #   role=cmd_socket,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=List ordinary OpenCode Claude and Antigravity socket sessions newest first with each backend state and an exact doorbell line; native ids remain host ids.,
+#   comment=List ordinary OpenCode Claude and Antigravity socket sessions newest first with each backend state; pure read without doorbell boilerplate.,
 # ]
 def cmd_socket(a) -> int:
     ok, status = oc_status()
@@ -6344,10 +6344,6 @@ def cmd_socket(a) -> int:
         return 0
     for created, sid, state, kind, title in rows:
         print(f"{sid} · {state} · {kind} · created {hms(created)} · {title[:90]}")
-    if any(state in ("BUSY", "?") for _, _, state, _, _ in rows):
-        label = oc_socket_wait.canonical(a.socket)
-        print(oc_doorbell.seat_wake_line(f"the job on {label}", oc_doorbell.ONLY_LOOKS,
-                                         wait=f'--socket "{label}" --max {oc_doorbell.WAKE_MAX}'), flush=True)
     return 0
 
 
@@ -7539,15 +7535,23 @@ def cmd_state(a) -> int:
     return oc_backend.EXIT_UNKNOWN if turn.phase == "unknown" else oc_backend.EXIT_DONE
 
 
+def _dedupe_reasons(reasons) -> list[str]:
+    counts: dict[str, int] = {}
+    for reason in reasons or ():
+        text = str(reason)
+        counts[text] = counts.get(text, 0) + 1
+    return [f"{text} (×{n})" if n > 1 else text for text, n in counts.items()]
+
+
 # @beacon[
 #   id=oc-seat@cmd_info,
 #   role=cmd_info,
 #   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Publish independent OpenCode proxy facts before the single shared lifecycle read, then print canonical state and secondary model accounting error and text diagnostics. Reuse captured session/messages where present; fetching a running session's history adds diagnostics without deciding its phase again.,
+#   comment=Publish independent OpenCode proxy facts before the single shared lifecycle read, then print canonical state, deduplicated reasons and concise backend status (last message only with --tail, raw host/session diagnostics only with --diagnostics). Reuse captured session/messages where present.,
 # ]
 def cmd_info(a) -> int:
-    """Print the canonical lifecycle verdict via seat_turn.read_state, then secondary backend diagnostics.
+    """Print the canonical lifecycle verdict via seat_turn.read_state, then concise backend status.
 
     For OpenCode handles, print independent proxy observation lines before native reads so a blocked server never hides
     proxy relay state (§7.1); reread only if canonical_id differs from a.sid.
@@ -7555,6 +7559,8 @@ def cmd_info(a) -> int:
     import seat_turn
     is_opencode = not oc_backend.is_agy_handle(a.sid) and not oc_backend.is_claude_handle(a.sid)
     full = bool(getattr(a, "relay", False))
+    diag = bool(getattr(a, "diagnostics", False))
+    tail = int(getattr(a, "tail", 0) or 0)
     if is_opencode:
         from oc_relay_marker import info_lines
         rs = proxy_retry_state(a.sid)
@@ -7565,14 +7571,14 @@ def cmd_info(a) -> int:
     except seat_turn.HandleError as e:
         raise SystemExit(e.message) from None
     print(seat_turn.format_state_line(canonical_id, backend, turn), flush=True)
-    for reason in turn.reasons:
+    for reason in _dedupe_reasons(turn.reasons):
         print(f"   - {reason}", flush=True)
     if backend == "antigravity":
-        oc_agy.info(canonical_id, tail=a.tail, turn=turn)
+        oc_agy.info(canonical_id, tail=tail, turn=turn, diagnostics=diag)
         return 0
     if backend == "claude":
         with claude_hints():
-            oc_claude.info(canonical_id, tail=a.tail, turn=turn)
+            oc_claude.info(canonical_id, tail=tail, turn=turn, diagnostics=diag)
         return 0
     if not is_opencode or canonical_id != a.sid:
         from oc_relay_marker import info_lines
@@ -7589,22 +7595,42 @@ def cmd_info(a) -> int:
         except Exception:  # noqa: BLE001 — secondary diagnostics only; verdict already printed
             msgs = []
     md = s.get("metadata") or {}
-    print("--- diagnostics ---", flush=True)
-    print(f"   title={s.get('title') or ''} · kind={md.get('kind') or '?'} · socket={md.get('socket') or '—'} · "
-          f"parent={s.get('parentID') or '—'} · model={model_ref_str(s.get('model'))} · messages={len(msgs)}"
-          + (f" · last outcome {outcome_of(msgs)}" if msgs and msg_type(msgs[-1]) == "idle" else ""), flush=True)
-    if turn.phase in seat_turn.BLOCKING_PHASES:
-        print(oc_doorbell.seat_wake_line(canonical_id, oc_doorbell.ONLY_LOOKS), flush=True)
+    if s.get("title"):
+        print(f"   {s['title']}", flush=True)
+    bits = [f"socket={md.get('socket') or '—'}", f"kind={md.get('kind') or '?'}"]
+    if s.get("parentID"):
+        bits.append(f"parent={s['parentID']}")
+    bits.append(f"model={model_ref_str(s.get('model'))}")
+    bits.append(f"messages={len(msgs)}")
+    done = [m for m in msgs if msg_type(m) == "assistant" and (m.get("time") or {}).get("completed")]
+    if done:
+        t = tok(done[-1])
+        used = t["input"] + t["cache_read"] + t["cache_write"] + t["output"]
+        if used > 0:
+            model_id = ((s.get("model") or {}).get("id") or (s.get("model") or {}).get("modelID")) if isinstance(s.get("model"), dict) else ""
+            win = (context_profile(model_id or "") or {}).get("window")
+            bits.append(f"context={used:,}/{win:,} ({used / win:.0%})" if win else f"context={used:,}")
+    ts = (s.get("time") or {}).get("updated") or (s.get("time") or {}).get("created")
+    if ts:
+        bits.append(f"last {hms(ts)}")
+    if msgs and msg_type(msgs[-1]) == "idle":
+        bits.append(f"outcome {outcome_of(msgs)}")
+    print("   " + " · ".join(bits), flush=True)
     if turn.error:
         print(f"   ❌ last turn ended on {turn.error['text']}", flush=True)
     account_line = format_fork_cache(fork_cache_account(s, msgs))
     if account_line:
         print(account_line, flush=True)
-    last = next((m for m in reversed(msgs) if msg_type(m) == "assistant"), None)
-    text = msg_text(last).strip() if last else ""
-    if text:
-        print("-" * 96, flush=True)
-        print(text[-a.tail:], flush=True)
+    if tail > 0:
+        last = next((m for m in reversed(msgs) if msg_type(m) == "assistant"), None)
+        text = msg_text(last).strip() if last else ""
+        if text:
+            print("---", flush=True)
+            print(text[-tail:], flush=True)
+    if diag:
+        print("--- diagnostics ---", flush=True)
+        print(f"   id={s.get('id')} · directory={s.get('directory') or '—'} · time={json.dumps(s.get('time'), ensure_ascii=False)}", flush=True)
+        print(f"   metadata={json.dumps(md, ensure_ascii=False, sort_keys=True)}", flush=True)
     return 0
 
 
@@ -8338,11 +8364,11 @@ def parser() -> argparse.ArgumentParser:
     st.add_argument("sid", help="session id (exact or unique prefix for cc-/agy-; exact id for OpenCode)")
     st.add_argument("--json", action="store_true", help="emit one compact seat-state/1 JSON object")
     st.set_defaults(fn=cmd_state)
-    i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, relay "
-                       "marker, last words); use instead of raw curl on /api/session/…")
-    i.add_argument("sid"); i.add_argument("--tail", type=int, default=1500)
-    i.add_argument("--relay", action="store_true", help="the exact proxy relay list instead of the one marker: every "
-                   "relay end still awaiting a native turn end, and every observer coverage line")
+    i = sub.add_parser("info", help="concise status for any session (state, socket, model, context, activity, errors)")
+    i.add_argument("sid")
+    i.add_argument("--tail", type=int, default=0, help="include the last N chars of the final message (default 0)")
+    i.add_argument("--diagnostics", action="store_true", help="include raw host/delivery/context diagnostics for debugging")
+    i.add_argument("--relay", action="store_true", help="show the exact proxy relay list instead of the one marker")
     i.set_defaults(fn=cmd_info)
     r = sub.add_parser("resume", help="a follow-up to an idle seat in its own session (context check first)")
     r.add_argument("sid"); r.add_argument("--socket", required=True, help="this run's instruction socket: a further job, a new flat leg, or the same interrupted piece")

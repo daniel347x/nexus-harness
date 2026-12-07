@@ -177,8 +177,11 @@ def test_result_text_and_explicit_tail_keep_the_full_collection_contract(monkeyp
 
 def test_explicit_info_remains_a_detailed_inspection_not_another_compact_store():
     row = record(count=1)
+    concise = []
+    assert oc_agy.info(EID, host=Host(row), out=concise.append) is row
+    assert "range_occurrences" not in "\n".join(concise) and "PRIVATE RANGE" not in "\n".join(concise)
     out = []
-    assert oc_agy.info(EID, host=Host(row), out=out.append) is row
+    assert oc_agy.info(EID, host=Host(row), out=out.append, diagnostics=True) is row
     text = "\n".join(out)
     assert "range_occurrences" in text and "PRIVATE RANGE" in text
     assert f"{RUN}/results/result-0/original.bin" in text

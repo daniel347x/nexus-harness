@@ -981,7 +981,10 @@ def test_status_and_info_views(tmp_path):
     oc_claude.info(eid, host=host, out=lines.append)
     text = "\n".join(lines)
     assert lines[0] == f"✅ {eid} · done · settled · claude (owner=host)" and "context: 1,234 / 1,000,000" in text
-    assert "conductor=cc-cond" in text and "program=[ap:PROG]" in text and "RESULT TEXT" in text
+    assert "conductor=cc-cond" in text and "program=[ap:PROG]" in text and "RESULT TEXT" not in text
+    tailed = []
+    oc_claude.info(eid, host=host, out=tailed.append, tail=1500)
+    assert "RESULT TEXT" in "\n".join(tailed)
 
 
 # ------------------------------------------------------------------------------------ a real host

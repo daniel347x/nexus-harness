@@ -353,7 +353,8 @@ def _frozen_reconcile_background_tasks(store, record):
         if type(step) is not int:
             continue
         origin = _origin_generation(entry.get('origin_generation', entry['generation']), step, sources)
-        if origin == generation and norm.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE'):
+        if (not entry.get('replayed_history') and origin == generation
+                and norm.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE')):
             current_progress = True
         max_entry_step = max(max_entry_step, step)
         if (norm.get('type') == 'PLANNER_RESPONSE' and norm.get('source') == 'MODEL'

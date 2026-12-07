@@ -848,6 +848,19 @@ _IDLE_BLOCKER_DETAIL = {
 }
 
 
+def _origin_generation(generation, step, sources):
+    """Follow attach frontiers to the generation that first committed this step, including repeated resumes."""
+    seen = set()
+    while generation not in seen:
+        seen.add(generation)
+        source = sources.get(generation) or {}
+        prior, through = source.get('attached_from_generation'), source.get('attached_prior_last_step')
+        if type(prior) is not int or type(through) is not int or step > through:
+            break
+        generation = prior
+    return generation
+
+
 # @beacon[
 #   id=opc@agy_idle_blocker,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-session-lifecycle,
@@ -1962,7 +1975,8 @@ class Native:
                 origin = _origin_generation(origin_gen, step, sources)
             else:
                 origin = origin_gen
-            if origin == generation and norm.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE'):
+            if (not entry.get('replayed_history') and origin == generation
+                    and norm.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE')):
                 current_progress = True
             if step > max_entry_step:
                 max_entry_step = step
@@ -2561,7 +2575,7 @@ def _has_current_generation_receipt(store, sid, generation):
 #   comment=The one shared pure predicate proving a Neon generation has neither started a turn nor admitted/queued an input; consumed by neon_card, reconcile_background_tasks, and B's observer birth proof.,
 # ]
 def never_turned_record(record) -> bool:
-    """Shared current-generation never-turned predicate (P2 rev 2.6 §3.5, §6 H2.2, P1 §5.6).
+    """Shared current-generation never-turned predicate (P1 rev 13.2 §5.6, P2 rev 2.6 §3.5 / §6 H2.2).
 
     True only when ``record`` carries no evidence of a started turn or a sent/pending current-generation input:
     ``turned_generation != generation``, ``fully_idle is None``, ``final_response is None``, zero counts across
@@ -2608,7 +2622,7 @@ def never_turned_record(record) -> bool:
 #   comment=Birth-proof rule B record predicate: adds birth-only live readiness (owned, ready, verified choices, idle turn, no close/failure/unavailable, no hook reference) over shared never_turned_record; checked in the observer worker, apply_frame, and _observer_message.,
 # ]
 def birth_proof_record(record) -> bool:
-    """Birth-proof rule B (P2 rev 2.6 §6 H2.3, P1 §5.6): proved ready, owned, no hook reference, and never turned.
+    """Birth-proof rule B (P1 rev 13.2 §5.6, P2 rev 2.6 §6 H2.3): proved ready, owned, no hook reference, and never turned.
 
     Shared by the observer worker's snapshot check, ``Runtime.apply_frame``, and ``Runtime._observer_message``
     (``type='nothing'``) so a concurrent first input or transcript reference always fails closed without extra

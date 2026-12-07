@@ -30,6 +30,12 @@ def overlay(base: dict, extra: dict) -> dict:
     return result
 
 
+# @beacon[
+#   id=memory-config@load,
+#   slice_labels=opc-memory,opc-runtime-code,
+#   kind=ast,
+#   comment=Loads config/memory.json (currently from caller snapshot REPO) overlaid by ~/.config/opencode-companion/memory.json and expands local path settings.,
+# ]
 def load(path: Path | str | None = None, *, user_path: Path | str | None = None) -> Config:
     """Read config/memory.json overlaid by ~/.config/opencode-companion/memory.json.
 

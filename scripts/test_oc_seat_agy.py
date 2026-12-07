@@ -350,7 +350,10 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch):
 
     assert oc_seat.main(["info", eid]) == 0
     info = capsys.readouterr().out
-    assert "native-not-the-host-uuid" in info and "No completed native invocation" in info
+    assert "No completed native invocation" in info and "--- diagnostics ---" not in info
+    assert oc_seat.main(["info", eid, "--diagnostics"]) == 0
+    diag = capsys.readouterr().out
+    assert "native-not-the-host-uuid" in diag and "--- diagnostics ---" in diag
     assert oc_seat.main(["wait", eid, "--max", "0"]) == 2
     assert f"{oc_doorbell.SEAT} wait {eid} --max 3000" in capsys.readouterr().out
     assert oc_seat.main(["socket", SOCKET]) == 0

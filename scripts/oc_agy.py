@@ -956,8 +956,62 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
         sleep(max(0, min(poll, max_s - (clock() - start))))
 
 
-def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print, tail=1500) -> dict | None:
-    """Secondary diagnostic formatter for an Antigravity execution; Line 1 verdict comes from seat_turn.read_state."""
+def _dedupe_reasons(reasons) -> list[str]:
+    counts: dict[str, int] = {}
+    for reason in reasons or ():
+        text = str(reason)
+        counts[text] = counts.get(text, 0) + 1
+    return [f"{text} (×{n})" if n > 1 else text for text, n in counts.items()]
+
+
+def _hhmm(ts) -> str:
+    if isinstance(ts, (int, float)) and ts > 0:
+        return time.strftime("%H:%M", time.localtime(ts))
+    return "—"
+
+
+def _delivery_issue_line(record: dict) -> str | None:
+    report = record.get("delivery")
+    if report is None:
+        return "⚠️ delivery: unavailable · --diagnostics"
+    if not isinstance(report, dict):
+        return "⚠️ delivery: unreadable · --diagnostics"
+    req_inc = report.get("required_incomplete")
+    complete = report.get("complete")
+    pending = report.get("observation_pending")
+    if req_inc is False and complete is True and not pending:
+        return None
+    results = report.get("results") if isinstance(report.get("results"), list) else []
+    total = report.get("total_results") if type(report.get("total_results")) is int else len(results)
+    inc = report.get("incomplete_result_ids_count")
+    if type(inc) is not int:
+        ids = report.get("incomplete_result_ids")
+        if isinstance(ids, list):
+            inc = len(ids)
+        else:
+            inc = sum(1 for r in results if isinstance(r, dict) and r.get("state") != "delivered")
+    states = report.get("states") if isinstance(report.get("states"), dict) else {}
+    if not states and results:
+        states = {}
+        for r in results:
+            if isinstance(r, dict):
+                st = str(r.get("state") or "unknown")
+                states[st] = states.get(st, 0) + 1
+    state_str = ", ".join(f"{k}={v}" for k, v in list(states.items())[:5])
+    if req_inc is True or complete is False:
+        detail = f"{inc}/{total}" + (f": {state_str}" if state_str else "")
+        return f"⚠️ delivery: incomplete ({detail}) · --diagnostics"
+    if pending:
+        return f"⏳ delivery: observation pending ({state_str or f'total={total}'}) · --diagnostics"
+    if req_inc is None or complete is None:
+        reason = report.get("reason") or report.get("observation_reason") or "status unknown"
+        return f"⚠️ delivery: {reason} · --diagnostics"
+    return None
+
+
+def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print,
+         tail: int = 0, diagnostics: bool = False) -> dict | None:
+    """Concise status formatter for an Antigravity execution; raw host diagnostics require diagnostics=True."""
     import seat_turn
     from claude_headless.errors import EXECUTION_NOT_FOUND
     if turn is None:
@@ -966,7 +1020,7 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         except seat_turn.HandleError as e:
             raise SeatError(e.message, code=e.code) from None
         out(seat_turn.format_state_line(eid, backend, turn))
-        for reason in turn.reasons:
+        for reason in _dedupe_reasons(turn.reasons):
             out(f"   - {reason}")
         record = (turn.evidence or {}).get("record")
         if record is None:
@@ -978,34 +1032,102 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         record = (turn.evidence or {}).get("record")
         if record is None:
             return None
-    out("--- diagnostics ---")
-    out(f"native id {record.get('native_session_id') or 'unknown'} · socket {record.get('socket')} · "
-        f"generation {record.get('generation')} · cwd {record.get('cwd')}")
-    for key in ("choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
-        out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
-    report = record.get("delivery")
-    if host is None and isinstance(report, dict) and "results" not in report:
-        # A stored report without its results (H1): ask the host whether it pages them. Today's report holds every
-        # result, so today's info opens no connection for it (R7 deletes this check with the old-host branch).
-        try:
-            host = connect(wait=False)
-        except (SeatError, OSError):
-            host = None
-    for line in delivery_lines(record, host=host):
-        out(line)
+    labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+    if labels.get("title"):
+        out(f"   {labels['title']}")
+    choices = record.get("choices") if isinstance(record.get("choices"), dict) else {}
+    model_name = choices.get("applied_model") or choices.get("requested_model") or choices.get("native_model_id")
+    effort = choices.get("applied_effort") or choices.get("requested_effort")
+    model_str = f"{model_name} · {effort}" if (model_name and effort) else (model_name or None)
+    bits = [f"socket={record.get('socket') or '—'}"]
+    if record.get("program"):
+        bits.append(f"program={record['program']}")
+    if record.get("parent"):
+        bits.append(f"parent={record['parent']}")
+    if model_str:
+        bits.append(f"model={model_str}")
+    if record.get("generation") is not None:
+        bits.append(f"gen {record['generation']}")
+    launched = _hhmm(record.get("first_launched_at"))
+    last_in = _hhmm(record.get("last_input_at"))
+    if launched != "—":
+        bits.append(f"launched {launched}")
+    if last_in != "—":
+        bits.append(f"last input {last_in}")
+    usage = record.get("usage") if isinstance(record.get("usage"), dict) else {}
+    inv = usage.get("invocation") if isinstance(usage.get("invocation"), dict) else {}
+    if type(inv.get("step_index")) is int:
+        bits.append(f"step {inv['step_index']}")
+    if isinstance(usage.get("as_of"), (int, float)):
+        active_hm = _hhmm(usage["as_of"])
+        if active_hm != "—" and active_hm != last_in:
+            bits.append(f"active {active_hm}")
+    out("   " + " · ".join(bits))
     ctx = record.get("context")
-    if ctx is not None:
-        out("context: " + json.dumps(ctx, ensure_ascii=False, sort_keys=True))
-    else:
+    if ctx is None and record.get("generation") is not None:
         try:
             conn = host or connect(wait=False)
-            out("context: " + json.dumps(call(conn, "context", execution_id=eid, generation=record["generation"]),
-                                        ensure_ascii=False, sort_keys=True))
-        except SeatError as error:
-            out(f"context: unknown ({error})")
-    if turn.phase in seat_turn.BLOCKING_PHASES:
-        import oc_doorbell
-        out(oc_doorbell.seat_wake_line(eid, oc_doorbell.ONLY_LOOKS))
+            ctx = call(conn, "context", execution_id=eid, generation=record["generation"])
+        except (SeatError, OSError) as error:
+            ctx = {"ok": False, "reason": str(error)}
+    if ctx is not None:
+        out("   " + context_line(ctx))
+    if fork := fork_cache(record):
+        out("   " + fork["line"])
+    if turn.error:
+        out(f"   ❌ ended on error ({turn.error.get('category', 'unknown')}): {turn.error.get('text', '')}")
+    work = record.get("work") if isinstance(record.get("work"), dict) else {}
+    tasks_obj = work.get("tasks") if isinstance(work.get("tasks"), dict) else (
+        record.get("tasks") if isinstance(record.get("tasks"), dict) else {})
+    task_items = tasks_obj.get("items") if isinstance(tasks_obj.get("items"), list) else []
+    running_tasks = [t for t in task_items if isinstance(t, dict) and t.get("state") in ("running", "pending", "unknown")]
+    pending = record.get("pending_message_uuids")
+    if pending is None:
+        pending = record.get("pending_inputs")
+    pending_n = len(pending) if isinstance(pending, list) else 0
+    if running_tasks or pending_n:
+        wbits = []
+        if running_tasks:
+            wbits.append(f"{len(running_tasks)} running task(s)")
+        if pending_n:
+            wbits.append(f"{pending_n} pending input(s)")
+        out("   work: " + " · ".join(wbits))
+    if dline := _delivery_issue_line(record):
+        out("   " + dline)
+    if tail and tail > 0 and record.get("last_input_uuid"):
+        try:
+            conn = host or connect(wait=False)
+            reply = turn_reply(conn, eid, record.get("last_input_uuid"))
+        except (SeatError, OSError):
+            reply = None
+        if isinstance(reply, dict) and reply.get("completed"):
+            text = str(reply.get("text") or "").strip()
+            if text:
+                out("---")
+                out(text[-tail:])
+        elif isinstance(reply, dict) and reply.get("completed") is False:
+            out("   (current turn in progress; no completed reply yet)")
+    if diagnostics:
+        out("--- diagnostics ---")
+        out(f"native id {record.get('native_session_id') or 'unknown'} · socket {record.get('socket')} · "
+            f"generation {record.get('generation')} · cwd {record.get('cwd')}")
+        for key in ("choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
+            out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
+        report = record.get("delivery")
+        diag_host = host
+        if diag_host is None and isinstance(report, dict) and "results" not in report:
+            # A stored report without its results (H1): ask the host whether it pages them. Today's report holds every
+            # result, so today's info opens no connection for it (R7 deletes this check with the old-host branch).
+            try:
+                diag_host = connect(wait=False)
+            except (SeatError, OSError):
+                diag_host = None
+        for line in delivery_lines(record, host=diag_host):
+            out(line)
+        if ctx is not None and not (ctx.get("ok") is False and record.get("context") is None):
+            out("context: " + json.dumps(ctx, ensure_ascii=False, sort_keys=True))
+        elif record.get("context") is None:
+            out(f"context: unknown ({(ctx or {}).get('reason') or 'unavailable'})")
     return record
 
 
