@@ -42,6 +42,8 @@ SCHEMA = (
      "CREATE TABLE seats_counters(role TEXT NOT NULL, name TEXT NOT NULL, value INTEGER NOT NULL, "
      "PRIMARY KEY(role, name))",
      "CREATE TABLE seats_findings(role TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(role, key))"),
+    # P3 E2.2: an open cause keeps its one queue number, including while the seat's disposition stands.
+    ("CREATE TABLE seats_item_keys(role TEXT NOT NULL, key TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(role, key))",),
 )
 OPEN = ("new", "held", "urgent")   # an item still owed something: a disposition, or an answer from the primary
 OUT = ("composed", "sent", "replied")   # a batch out with the primary: its items ride no other batch until it settles
@@ -164,11 +166,13 @@ def unseen(doc: dict, *, older_than: float, now: float) -> list[dict]:
 
 def prune(doc: dict, old: float) -> int:
     """Settled items, finished batches and findings last touched before ``old`` leave the queue document (the log keeps
-    them): an item still owed something (``OPEN``) or held for a fork's doorbell (``KEEP``) stays, and so does a batch
-    still out. The keeper's housekeeping and ``inbox_agent tick`` both prune through here. → how many left."""
+    them): an item still owed something (``OPEN``), held for a fork's doorbell (``KEEP``), or answering an indexed
+    watch cause stays, and so does a batch still out. A watch disposition is not the end of its cause: its row is
+    needed if its term ends. The keeper's housekeeping and ``inbox_agent tick`` both prune through here."""
     gone = 0
     items = doc.get("items") or {}
     for key in [k for k, i in items.items() if i.get("state") not in OPEN + KEEP
+                and not (isinstance(i.get("item"), dict) and i["item"].get("key") and i.get("cleared_at") is None)
                 and float(i.get("settled_at") or i.get("at") or 0) < old]:
         items.pop(key)
         gone += 1

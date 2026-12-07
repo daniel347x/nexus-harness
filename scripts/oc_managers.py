@@ -600,14 +600,15 @@ def _inbox_entry(agent: dict) -> dict:
 #   id=oc-managers@read_standing,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=Seats' one health reading of every declared standing role (spec D0GOY0 §16), with the engine keeper's heartbeat, the watch's coverage record and the programs Dan is waiting on (the delivery table's mark, policy.waits): what oc.sh managers' Engine, Watch, Allocator, Inbox and Dan-waits-on lines and its JSON read, in place of the host's coverage record (read_coverage, watch_health: deleted). Unreadable: {error}, never covering.,
+#   comment=Seats' one health reading for every standing role, the keeper heartbeat, watch coverage, Dan's waited-on marks and Meta.reaping's queue counts. The Manager directory and its JSON share this snapshot; an unreadable store says why, never covering or an invented empty queue.,
 # ]
 def read_standing(now=None) -> dict:
     """{"roles": {role: {state, reason, title, session, page, facts}}, "keeper": {pass, at, errors} | None,
-    "coverage": the watch's coverage record | None, "waits": [the waited-on marks]}; {"error": why} when the engine's
+    "coverage": the watch's coverage record | None, "waits": [the waited-on marks], "reaping": queue counts}; {"error": why} when the engine's
     store cannot be read."""
     try:
         from engine.seats import Seats, health as seat_health, policy
+        from engine.meta import Meta
         s = Seats.open()
         roles = {}
         for name in s.roles.roles:
@@ -618,7 +619,7 @@ def read_standing(now=None) -> dict:
         beat = seat_health.keeper(s.store)
         keeper = {k: beat.get(k) for k in ("pass", "at", "errors")} if beat else None
         return {"roles": roles, "keeper": keeper, "coverage": seat_health.coverage(s.store),
-                "waits": policy.waits(s.store)}
+                "waits": policy.waits(s.store), "reaping": Meta(s.store).reaping(now)}
     except Exception as e:  # noqa: BLE001
         return {"error": f"the engine's store could not be read ({str(e)[:160]})"}
 
@@ -1003,6 +1004,10 @@ def render(state: dict) -> str:
         lines.extend(f"  needs a fix: {line}" for line in state["archive"].get("fixes") or ())
     if state.get("workflowy_size"):
         lines.append(state["workflowy_size"]["line"])
+    if state.get("stores"):
+        lines.append(state["stores"]["line"])
+    if state.get("reaping"):
+        lines.append(state["reaping"]["line"])
     lines.append(you_line(state))
     if state.get("may_steer"):
         lines.append("You may steer: " + " · ".join(
@@ -1014,7 +1019,8 @@ def render(state: dict) -> str:
 def public(state: dict) -> dict:
     """The JSON form: everything but the full conversation inventory."""
     return {k: state[k] for k in ("current", "sessions", "programs_ask", "watch", "allocator", "inbox_agent", "standing",
-                                  "claude_logins", "caller", "may_steer", "notes", "archive", "workflowy_size") if k in state}
+                                  "claude_logins", "caller", "may_steer", "notes", "archive", "workflowy_size",
+                                  "stores", "reaping") if k in state}
 
 
 def archive_health() -> dict | None:
@@ -1044,10 +1050,53 @@ def workflowy_size_health() -> dict:
 
 
 # @beacon[
+#   id=oc-managers@reaping_health,
+#   slice_labels=opc-program-core,opc-watch-items,
+#   kind=ast,
+#   comment=The reaping line: Meta's stored watch queue count and oldest current age beside resident and past_grace from host health.lifecycle. Reuse the host connection's health; never scan sessions or ask for state, and show unavailable facts as unknown.,
+# ]
+def reaping_health(standing: dict | None, *, health: dict | None = None) -> dict:
+    """P3 §4.8's two owners, shown together without deriving host lifecycle counts in the caller."""
+    if health is None:
+        try:
+            from oc_backend import connect
+            health = connect(require_seats=False, wait=False).health or {}
+        except Exception:
+            health = {}
+    lifecycle = health.get("lifecycle") or {}
+    queue = (standing or {}).get("reaping") or {}
+    resident = lifecycle.get("resident")
+    past = lifecycle.get("past_grace")
+    resident_n = sum(resident.values()) if isinstance(resident, dict) else resident
+    past_n = past.get("count") if isinstance(past, dict) else past
+    oldest = queue.get("oldest_item_s")
+    age = f"{oldest:.0f} s" if oldest is not None else "none" if queue.get("items_open") == 0 else "unknown"
+    return {"resident": resident, "past_grace": past, **queue,
+            "line": f"Reaping: resident {resident_n if resident_n is not None else 'unknown'}"
+                    f" · past grace {past_n if past_n is not None else 'unknown'}"
+                    f" · watch items {queue.get('items_open', 'unknown')} · oldest {age}"}
+
+
+# @beacon[
+#   id=oc-managers@stores_health,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Read only the census's newest stored report for the Stores line; a result older than 36 hours reads stale. Never measure a store or contact the watch intake from the Manager directory.,
+# ]
+def stores_health() -> dict:
+    """The census owns measurement and items; the Manager directory only reads its last report."""
+    try:
+        import oc_census
+        return oc_census.status()
+    except Exception:
+        return {"line": "Stores: unavailable, census report could not be read"}
+
+
+# @beacon[
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged routing: keeper and standing roles, sign-in warnings, archive health and the stored Workflowy text budget line against 50 MB. The size line reads only a small local result, never the nodes cache. JSON includes both health readings. Exit 1 when the current primary is unknown.,
+#   comment=Read-only Manager directory with unchanged routing: keeper and standing roles, sign-in warnings, archive health, the stored Workflowy budget, the stored Stores census line and the reaping line (host lifecycle beside Meta's watch queue). Size readings use their last local reports; neither measures a store. Never scan session state or the nodes cache for these lines; JSON carries all three. Exit 1 when the primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
@@ -1068,6 +1117,8 @@ def main(argv=None) -> int:
     state["claude_logins"] = login_statuses()
     state["archive"] = archive_health()
     state["workflowy_size"] = workflowy_size_health()
+    state["stores"] = stores_health()
+    state["reaping"] = reaping_health(state.get("standing"))
     print(json.dumps(public(state), ensure_ascii=False, indent=2) if a.json else render(state))
     return 0 if state["current"] else 1
 

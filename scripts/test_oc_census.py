@@ -1,0 +1,590 @@
+"""P4 S0: one limits table, header-only measurements, report judgment and the daily units."""
+from __future__ import annotations
+
+import gzip
+import importlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import struct
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+
+NOW = 1_800_000_000.0
+DAY = 86400
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture
+def census():
+    # Import in the fixture so the base run shows each missing acceptance, not a collection error.
+    return importlib.import_module("oc_census")
+
+
+def row(id="store:fixture", way="windowed", line=100, **extra):
+    return dict(id=id, kind="tree", paths=["~/fixture"], way=way, line=line,
+                judged_from="now", owner="[ap:2250HK]", basis="P4 fixture", **extra)
+
+
+def measured(*rows):
+    return {"lines": list(rows), "entries": [], "roots": [], "activations": {}}
+
+
+def readings(census, line, value, **extra):
+    return measured({**line, "value": value, "measured_at": census.stamp(NOW), **extra})
+
+
+def table(*rows, revision=1):
+    return {"revision": revision, "roots": [], "lines": list(rows)}
+
+
+def reasons(report):
+    return {item["reason"] for item in report["items"]}
+
+
+def test_windowed_line_checks_size_and_rule_not_slow_growth(census):
+    line = row()
+    data = readings(census, line, 150, rule={"at": census.stamp(NOW - 37 * 3600), "ok": True,
+                                          "daily": True})
+    old = {"at": census.stamp(NOW - 7 * DAY), "lines": [{**line, "value": 0}]}
+    report = census.judge(table(line), data, history=[old], now=NOW)
+    assert reasons(report) == {"over_line", "rule_stale"}
+    assert all(item["detail"]["owner"] == "[ap:2250HK]" for item in report["items"])
+
+
+def test_slow_line_checks_weekly_growth_and_ninety_day_projection(census):
+    line = row(way="slow", line=90_000_000)
+    old = {"at": census.stamp(NOW - 7 * DAY), "lines": [{**line, "value": 10_000_000}]}
+    report = census.judge(table(line), readings(census, line, 17_000_001), history=[old], now=NOW)
+    assert reasons(report) == {"not_slow", "heading_past"}
+    assert report["items"][0]["detail"]["seven_days_earlier"] == 10_000_000
+    assert report["items"][0]["detail"]["projection"] > 90_000_000
+
+
+def test_before_judged_from_nothing_is_raised(census):
+    line = row(judged_from_override=None)
+    line.pop("judged_from_override")
+    line["judged_from"] = census.stamp(NOW + DAY)
+    report = census.judge(table(line), readings(census, line, 10**12,
+                          rule={"daily": True, "ok": False, "at": census.stamp(NOW - 40 * 3600)}), now=NOW)
+    assert not report["items"]
+    assert report["lines"][0]["judgment"] == "not yet judged"
+
+
+def test_once_per_key_then_a_new_table_revision_raises_afresh(census):
+    line = row()
+    data = readings(census, line, 101)
+    first = census.judge(table(line), data, now=NOW)
+    second = census.judge(table(line), data, previous=first, now=NOW + 60)
+    third = census.judge(table(line, revision=2), data, previous=second, now=NOW + 120)
+    assert len(first["raised"]) == 1 and second["raised"] == []
+    assert second["items"][0]["raised_at"] == NOW
+    assert third["raised"][0]["key"] == [line["id"], 2, "over_line"]
+    assert third["cleared"] == [[line["id"], 1, "over_line"]]
+    cleared = census.judge(table(line, revision=2), readings(census, line, 0), previous=third, now=NOW + 180)
+    assert cleared["items"] == [] and cleared["cleared"] == [[line["id"], 2, "over_line"]]
+    assert census.judge(table(line, revision=2), data, previous=cleared, now=NOW + 240)["raised"]
+
+
+def test_unknown_measurement_does_not_claim_an_open_cause_has_gone(census):
+    line = row()
+    previous = census.judge(table(line), readings(census, line, 101), now=NOW)
+    unknown = census.judge(table(line), readings(census, line, None, missing="source is unavailable"),
+                           previous=previous, now=NOW + 60)
+    assert len(unknown["items"]) == 1 and not unknown["cleared"]
+
+
+def test_file_divergence_is_judged_on_live_bytes(census):
+    line = row(kind_override=None, line=20_000_000_000)
+    line.pop("kind_override")
+    line["kind"] = "sqlite"
+    report = census.judge(table(line), readings(census, line, 1_000_000_000,
+                          file_bytes=4_000_000_001, free_bytes=3_000_000_001), now=NOW)
+    assert reasons(report) == {"file_divergent"}
+    assert report["items"][0]["detail"]["tables_command"] == "oc.sh census --tables store:fixture"
+    assert report["items"][0]["detail"]["file_bytes"] == 4_000_000_001
+
+
+def test_sqlite_live_bytes_use_only_the_first_hundred_bytes(census, tmp_path, monkeypatch):
+    path = tmp_path / "fixture.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE payload(body BLOB)")
+        db.executemany("INSERT INTO payload VALUES (?)", [(b"x" * 5000,)] * 300)
+        db.commit()
+        db.execute("DELETE FROM payload")
+        db.commit()
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        pages = db.execute("PRAGMA page_count").fetchone()[0]
+        free = db.execute("PRAGMA freelist_count").fetchone()[0]
+    assert free > 0
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("census opened a live database"))
+    reading = census.sqlite_header(path)
+    assert reading["live_bytes"] == (pages - free) * page_size
+    assert reading["file_bytes"] == path.stat().st_size and reading["wal_bytes"] == 0
+
+
+def test_header_accepts_sqlites_65536_byte_page_encoding(census, tmp_path):
+    path = tmp_path / "large-page.db"
+    header = bytearray(100)
+    header[:16] = b"SQLite format 3\0"
+    struct.pack_into(">H", header, 16, 1)
+    struct.pack_into(">I", header, 28, 10)
+    struct.pack_into(">I", header, 36, 3)
+    path.write_bytes(header)
+    assert census.sqlite_header(path)["live_bytes"] == 7 * 65536
+
+
+def test_daily_records_use_the_locked_paths_and_fields(census, tmp_path):
+    state = tmp_path / ".local/state/opencode-companion"
+    records = {
+        "history/trim-status.json": {"at": census.stamp(NOW - 37 * 3600), "ok": True,
+                                   "last_trim_at": census.stamp(NOW - 40 * DAY), "last_sweep_at": census.stamp(NOW)},
+        "usage-horizon/status.json": {"at": census.stamp(NOW), "ok": False, "error": "fixture fold failed"},
+        "conductor-bookkeeping/pack-status.json": {"at": census.stamp(NOW), "ok": True,
+                                                 "held_unreadable_seal": 3, "skipped_locked": 2},
+    }
+    for name, data in records.items():
+        path = state / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+    config = census.load_table()
+    selected = {**config, "roots": [], "lines": [r for r in config["lines"]
+                if r["id"] in {"history:trim", "usage:horizon", "bookkeeping:cut"}]}
+    result = census.measure(selected, home=tmp_path, now=NOW, sources={})
+    report = census.judge(selected, result, now=NOW)
+    by_id = {r["id"]: r for r in report["lines"]}
+    assert {i["key"][0]: i["reason"] for i in report["items"]} == {
+        "history:trim": "rule_stale", "usage:horizon": "rule_failed"}
+    assert by_id["bookkeeping:cut"]["record"]["held_unreadable_seal"] == 3
+    assert by_id["bookkeeping:cut"]["record"]["skipped_locked"] == 2
+
+
+def test_absent_activation_sources_are_reported_without_a_fabricated_clock(census, tmp_path):
+    line = row()
+    line["judged_from"] = {"activation": "S4", "after_days": 14}
+    report = census.judge(table(line), readings(census, line, 10**12), now=NOW)
+    assert report["items"] == [] and report["lines"][0]["judgment"] == "awaiting activation"
+
+
+def test_tree_walk_uses_allocated_bytes_excludes_questions_and_does_not_follow_links(census, tmp_path, monkeypatch):
+    root = tmp_path / "cache"
+    questions = root / "v2/questions"
+    questions.mkdir(parents=True)
+    (root / "a").write_bytes(b"x" * 8192)
+    (questions / "q.json").write_bytes(b"y" * 12288)
+    (root / "loop").symlink_to(root, target_is_directory=True)
+    folder_line = row(paths_override=None)
+    folder_line.pop("paths_override")
+    folder_line.update(paths=[str(root)], exclude=[str(questions)])
+    question_line = {**row(id="store:questions", way="archive"), "paths": [str(questions)]}
+    config = {**table(folder_line, question_line), "roots": [str(root)]}
+    real_scan, counts = os.scandir, {}
+
+    def scan(path):
+        path = str(path)
+        counts[path] = counts.get(path, 0) + 1
+        return real_scan(path)
+
+    monkeypatch.setattr(os, "scandir", scan)
+    data = census.measure(config, home=tmp_path, now=NOW, sources={})
+    sizes = {r["id"]: r["value"] for r in data["lines"]}
+    expected = sum(p.lstat().st_blocks * 512 for p in (root, root / "a", root / "v2", root / "loop"))
+    assert sizes[folder_line["id"]] == expected
+    assert sizes["store:questions"] == sum(p.lstat().st_blocks * 512 for p in (questions, questions / "q.json"))
+    assert all(n == 1 for n in counts.values())
+    assert {r["name"] for r in data["entries"]} == {"a", "v2", "loop"}
+
+
+def test_unclassed_entry_uses_the_tables_slow_default(census, tmp_path):
+    root = tmp_path / "state"
+    root.mkdir()
+    (root / "new-store").mkdir()
+    (root / "new-store/payload").write_bytes(b"x" * 8192)
+    config = {**table(), "roots": [str(root)], "entry_default": {
+        "id": "store:unclassed:{path}", "kind": "tree", "way": "slow", "line": None,
+        "judged_from": "now", "owner": "watch", "basis": "P4 section 4.2",
+        "growth_7d": 6_000_000}}
+    data = census.measure(config, home=tmp_path, now=NOW, sources={})
+    entry = data["entries"][0]
+    assert entry["classes"] == [] and data["lines"][0]["unclassed"]
+    old = {"at": census.stamp(NOW - 7 * DAY), "lines": [{**data["lines"][0], "value": -7_000_000}]}
+    assert reasons(census.judge(config, data, history=[old], now=NOW)) == {"unclassed_growth"}
+
+
+def test_process_memory_matches_executable_path_not_a_similar_name(census, tmp_path):
+    proc = tmp_path / "proc"
+    for pid, exe, pages in ((11, "/opt/opencode-pty", 40), (12, "/opt/not-opencode-pty", 99)):
+        folder = proc / str(pid)
+        folder.mkdir(parents=True)
+        (folder / "exe").symlink_to(exe)
+        (folder / "cmdline").write_bytes(exe.encode() + b"\0daemon\0")
+        (folder / "statm").write_text(f"100 {pages} 0 0 0 0 0")
+    line = row(id="pty")
+    line.update(kind="process", source={"executable_paths": ["/opt/opencode-pty"], "args": ["daemon"]})
+    result = census.measure(table(line), home=tmp_path, proc=proc, sources={}, now=NOW)["lines"][0]
+    assert result["value"] == 40 * os.sysconf("SC_PAGE_SIZE") and result["pids"] == [11]
+
+
+def sample(at, *, available=60 * 1024, lag=0, stall=0, busy=0):
+    return {"t": at, "at": "", "interval_s": 60, "mem": {"available_mb": available},
+            "claude_host": {"loop_lag_max_ms": lag, "worst_step_ms": stall, "busy_pct": busy}}
+
+
+def test_memory_requires_consecutive_low_samples_spanning_ten_minutes(census, tmp_path):
+    line = row(id="memory:available")
+    line.update(kind="status", source={"type": "vitals_memory"}, way="alarm", line=50 * (1 << 30))
+    config = table(line)
+    nine = [sample(NOW - n * 60, available=49 * 1024) for n in range(10)]
+    ten = nine + [sample(NOW - 600, available=49 * 1024)]
+    for samples, crossed in ((nine, False), (ten, True),
+                             ([*ten[:5], sample(NOW - 300), *ten[6:]], False),
+                             ([ten[0], ten[-1]], False)):
+        data = census.measure(config, home=tmp_path, now=NOW, sources={"vitals": samples})
+        assert bool(census.judge(config, data, now=NOW)["items"]) == crossed
+
+
+@pytest.mark.parametrize("change", [{"stall": 2000}, {"lag": 501}, {"busy": 20.1}])
+def test_loop_uses_stall_p99_lag_and_hourly_mean(census, tmp_path, change):
+    line = row(id="loop")
+    line.update(kind="status", source={"type": "vitals_loop"}, way="alarm", judged_from="now",
+                line={"stall_ms": 2000, "lag_p99_ms": 500, "hourly_busy_pct": 20})
+    samples = [sample(NOW - n * 60, **change) for n in range(60)]
+    data = census.measure(table(line), home=tmp_path, now=NOW, sources={"vitals": samples})
+    assert reasons(census.judge(table(line), data, now=NOW)) == {"over_line"}
+
+
+def test_map_clock_is_oldest_unrefreshed_first_parent_commit_not_the_mark_age(census, tmp_path, monkeypatch):
+    def run(argv, **kwargs):
+        if "rev-parse" in argv:
+            output = "new\n"
+        elif "rev-list" in argv:
+            output = "first\nnew\n"
+        elif "show" in argv:
+            output = str(int(NOW - 60)) + "\n"
+        else:
+            pytest.fail(str(argv))
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(census.subprocess, "run", run)
+    record = {"at": census.stamp(NOW - 100 * DAY), "ok": True, "refreshed_through": "old"}
+    reading = census.map_reading(record, tmp_path, NOW)
+    assert reading["behind_seconds"] == 60 and reading["oldest_unrefreshed"] == "first"
+    line = row(id="map:behind")
+    line.update(kind="status", source={"type": "map"}, way="alarm", line=DAY)
+    assert not census.judge(table(line), readings(census, line, 60, record=record), now=NOW)["items"]
+    bad = census.judge(table(line), readings(census, line, DAY + 1, record=record), now=NOW)
+    assert reasons(bad) == {"over_line"}
+    assert "rule_stale" not in reasons(bad)
+
+
+def test_backup_results_duration_and_missing_peak(census, tmp_path):
+    line = row(id="backup:{unit}")
+    line.update(kind="status", source={"type": "backup_units"}, way="alarm",
+                line={"daily_seconds": 2700})
+    units = [{"Id": "wsl-backup-daily.service", "Result": "timeout", "started_at": NOW - 4000,
+              "duration_seconds": 2800, "MemoryPeak": "[not set]"}]
+    config = table(line)
+    data = census.measure(config, home=tmp_path, sources={"units": units, "backup_success": {}}, now=NOW)
+    assert reasons(census.judge(config, data, now=NOW)) == {"unit_failed", "run_long"}
+    assert data["lines"][0]["memory_peak"] is None
+    units[0]["duration_seconds"] = 1200
+    data = census.measure(config, home=tmp_path,
+                          sources={"units": units, "backup_success": {"daily": NOW - 1000}}, now=NOW)
+    assert census.judge(config, data, now=NOW)["items"] == []
+
+
+def test_only_the_one_intake_is_called_and_the_first_available_run_sends_pending_items(census, monkeypatch):
+    line = row()
+    report = census.judge(table(line), readings(census, line, 101), now=NOW)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    monkeypatch.setattr(census.subprocess, "run", run)
+    census.publish_items(report, available=False)
+    assert calls == [] and report["intake"]["mode"] == "report only"
+    following = census.judge(table(line), readings(census, line, 101), previous=report, now=NOW + 60)
+    census.publish_items(following, available=True, previous=report)
+    assert len(calls) == 1 and calls[0][0][-5:] == ["standing", "item", "raise", "--json", "-"]
+    assert json.loads(calls[0][1]["input"])[0]["key"] == [line["id"], 1, "over_line"]
+    again = census.judge(table(line), readings(census, line, 101), previous=following, now=NOW + 120)
+    census.publish_items(again, available=True, previous=following)
+    assert len(calls) == 1
+    clear = census.judge(table(line), readings(census, line, 0), previous=again, now=NOW + 180)
+    census.publish_items(clear, available=True, previous=again)
+    assert calls[-1][0][-5:] == ["standing", "item", "clear", "--json", "-"]
+    assert json.loads(calls[-1][1]["input"]) == [[line["id"], 1, "over_line"]]
+
+
+def test_failed_intake_remains_retryable_in_the_same_report_not_a_second_queue(census, monkeypatch):
+    line = row()
+    report = census.judge(table(line), readings(census, line, 101), now=NOW)
+    monkeypatch.setattr(census.subprocess, "run", lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 1, "", "fixture store unavailable"))
+    census.publish_items(report, available=True)
+    assert report["intake"]["published_keys"] == [] and report["intake"]["error"]
+
+
+def test_report_prune_keeps_sixty_days_and_status_goes_stale(census, tmp_path):
+    for days in (0, 59, 60, 70):
+        report = census.judge(table(), measured(), now=NOW - days * DAY)
+        census.save_report(report, tmp_path, prune=False)
+    census.prune_reports(tmp_path, NOW)
+    assert len(list(tmp_path.glob("*.json"))) == 2
+    status = census.status(tmp_path, now=NOW + 36 * 3600 + 1)
+    assert status["line"].startswith("Stores: stale, last census ")
+    fresh = census.status(tmp_path, now=NOW)
+    assert fresh["line"] == "Stores: 0 lines crossed · oldest item none"
+
+
+def test_tables_reads_newest_good_backup_and_removes_the_temporary_copy(census, tmp_path, monkeypatch):
+    live = tmp_path / "live.sqlite"
+    with sqlite3.connect(live) as db:
+        db.execute("CREATE TABLE calls(id INTEGER PRIMARY KEY, body TEXT)")
+        db.execute("CREATE INDEX calls_by_body ON calls(body)")
+        db.executemany("INSERT INTO calls(body) VALUES (?)", [("x" * 1000,)] * 40)
+        db.commit()
+        expected = dict(db.execute("SELECT name, sum(pgsize) FROM dbstat GROUP BY name"))
+    backup_root = tmp_path / "backup"
+    snap = backup_root / "snapshots/20270115T0800Z-6h-usage"
+    snap.mkdir(parents=True)
+    with gzip.open(snap / "E.sqlite3.gz", "wb") as sink:
+        sink.write(live.read_bytes())
+    (snap / "receipt.json").write_text(json.dumps({
+        "started_at": "2027-01-15T08:00:00Z", "groups": {"E": {"status": "ok",
+        "held_in": snap.name, "mode": "packed"}}}))
+    config = {"local_root": str(backup_root), "groups": {"E": {"kind": "sqlite"}}}
+    line = row(id="store:usage")
+    line.update(kind="sqlite", backup_group="E", paths=[str(live)])
+    real_connect, opened = sqlite3.connect, []
+
+    def connect(path, *args, **kwargs):
+        opened.append(str(path))
+        assert str(live) not in str(path)
+        assert "mode=ro" in str(path) and "immutable=1" in str(path)
+        return real_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    cache = tmp_path / "cache"
+    result = census.tables(line, backup_config=config, cache=cache)
+    assert {r["name"]: r["bytes"] for r in result["objects"]} == expected
+    assert next(r for r in result["tables"] if r["name"] == "calls")["index_bytes"] == expected["calls_by_body"]
+    assert len(opened) == 1 and not list(cache.iterdir())
+    assert result["backup"].endswith("E.sqlite3.gz")
+
+
+def test_table_failure_also_removes_its_copy(census, tmp_path):
+    root = tmp_path / "backup/snapshots/20270115T0800Z-6h-usage"
+    root.mkdir(parents=True)
+    (root / "receipt.json").write_text(json.dumps({"groups": {"E": {"status": "ok", "held_in": root.name}}}))
+    (root / "E.sqlite3.gz").write_bytes(b"not gzip")
+    cache = tmp_path / "cache"
+    with pytest.raises((OSError, ValueError, sqlite3.DatabaseError)):
+        census.tables({**row(id="store:usage"), "backup_group": "E"},
+                      backup_config={"local_root": str(root.parent.parent), "groups": {"E": {}}}, cache=cache)
+    assert not list(cache.iterdir())
+
+
+def test_locked_table_has_every_explicit_line_and_the_right_lines():
+    config = json.loads((ROOT / "config/census.json").read_text())
+    lines = {r["id"]: r for r in config["lines"]}
+    assert len(config["roots"]) == 8 and config["revision"]
+    expected = {"store:host", "store:host-wal", "store:host:neon", "store:rows", "store:rows-wal",
+                "store:claude-live", "store:opencode", "store:opencode-side", "store:neon", "store:usage",
+                "store:tap", "store:bookkeeping", "store:memory-index", "store:view-summaries",
+                "store:view-questions", "store:telemetry-cache", "store:memory-cap", "store:engine", "store:history",
+                "history:trim", "usage:horizon", "bookkeeping:cut", "backup:{unit}", "backup:store", "backup:disk",
+                "memory:available", "memory:past-grace", "memory:host", "memory:opencode", "memory:app",
+                "memory:keeper", "memory:proxy", "pty", "loop", "workflowy", "map:behind"}
+    assert expected <= set(lines)
+    assert lines["pty"]["line"] == 4 * (1 << 30)
+    assert lines["store:view-questions"]["line"] == 2_000_000_000
+    assert lines["store:memory-index"]["line"] == 16_000_000_000
+    for line in lines.values():
+        assert {"id", "kind", "way", "line", "judged_from", "owner", "basis"} <= line.keys()
+        assert "paths" in line or "source" in line
+
+
+def test_managers_reads_the_stored_census_only(census, tmp_path, monkeypatch):
+    import oc_managers
+    census.save_report(census.judge(table(), measured(), now=NOW), tmp_path)
+    monkeypatch.setattr(census, "report_dir", lambda: tmp_path)
+    monkeypatch.setattr(census, "measure", lambda *a, **k: pytest.fail("Manager directory ran the census"))
+    value = oc_managers.stores_health()
+    assert value["line"].startswith("Stores: ")
+    state = {"sessions": [], "notes": [], "caller": {}, "workflowy_size": {"line": "Workflowy: fixture"},
+             "stores": value}
+    assert "\nWorkflowy: fixture\n" + value["line"] + "\n" in oc_managers.render(state)
+    assert oc_managers.public(state)["stores"] == value
+
+
+def test_census_units_run_pack_then_census_then_the_separate_sunday_step():
+    service = (ROOT / "scripts/systemd/oc-census.service").read_text()
+    timer = (ROOT / "scripts/systemd/oc-census.timer").read_text()
+    commands = [line for line in service.splitlines() if line.startswith("ExecStart=")]
+    assert commands[0] == 'ExecStart=-/usr/bin/timeout 1800 /bin/bash "@OC_SH@" step --pack'
+    assert commands[1] == 'ExecStart=/bin/bash "@OC_SH@" census'
+    assert len(commands) == 3 and "--tables store:host:neon" in commands[2]
+    assert "%%u" in commands[2] and "7" in commands[2]
+    assert "IOSchedulingClass=idle" in service and "Type=oneshot" in service
+    assert "OnCalendar=*-*-* 19:30:00 UTC\n" in timer and "Persistent=true" in timer
+
+
+def test_census_pair_joins_the_existing_watch_lists():
+    import oc_engine
+    import oc_tripwire
+    assert any(job.unit == "oc-census" and job.every == oc_engine.DAY for job in oc_engine.JOBS)
+    assert "oc-census" in oc_tripwire.DEFAULT_TIMERS["system"]
+
+
+def test_report_only_never_probes_intake_or_writes_reports(census, tmp_path, monkeypatch, capsys):
+    line = row()
+    monkeypatch.setattr(census, "load_table", lambda: table(line))
+    monkeypatch.setattr(census, "report_dir", lambda: tmp_path / "absent-reports")
+    monkeypatch.setattr(census, "idle_io", lambda: "idle")
+    monkeypatch.setattr(census, "measure", lambda *a, **k: readings(census, line, 101))
+    monkeypatch.setattr(census, "intake_available", lambda: pytest.fail("report only probed intake"))
+    monkeypatch.setattr(census, "save_report", lambda *a, **k: pytest.fail("report only wrote a report"))
+    assert census.main(["--report-only", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["lines"][0]["value"] == 101 and report["items"]
+    assert report["intake"]["mode"] == "report only" and not (tmp_path / "absent-reports").exists()
+
+
+def test_main_and_status_share_the_same_saved_values(census, tmp_path, monkeypatch, capsys):
+    line = row()
+    monkeypatch.setattr(census, "load_table", lambda: table(line))
+    monkeypatch.setattr(census, "report_dir", lambda: tmp_path)
+    monkeypatch.setattr(census, "idle_io", lambda: "idle")
+    monkeypatch.setattr(census, "intake_available", lambda: False)
+    monkeypatch.setattr(census, "measure", lambda *a, **k: readings(census, line, 101))
+    assert census.main(["--json"]) == 0
+    measured_report = json.loads(capsys.readouterr().out)
+    monkeypatch.setattr(census, "measure", lambda *a, **k: pytest.fail("status measured stores"))
+    monkeypatch.setattr(census, "idle_io", lambda: pytest.fail("status changed I/O priority"))
+    assert census.main(["--status", "--json"]) == 0
+    stored_report = json.loads(capsys.readouterr().out)
+    assert measured_report["lines"] == stored_report["lines"]
+    assert stored_report["line"].startswith("Stores: 1 lines crossed")
+
+
+def test_activation_and_first_trim_clocks_survive_later_records(census, tmp_path):
+    config = census.load_table()
+    selected = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "history:trim"]}
+    path = tmp_path / ".local/state/opencode-companion/history/trim-status.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"at": census.stamp(NOW - DAY), "ok": True,
+                                "last_trim_at": census.stamp(NOW - 2 * DAY)}))
+    first = census.measure(selected, home=tmp_path, sources={}, now=NOW)
+    path.write_text(json.dumps({"at": census.stamp(NOW), "ok": True, "last_trim_at": census.stamp(NOW)}))
+    second = census.measure(selected, home=tmp_path, sources={}, now=NOW + 60, previous=first)
+    assert second["activations"] == first["activations"]
+    assert second["activations"]["S1:first_trim"] == census.stamp(NOW - 2 * DAY)
+
+
+def test_weekly_table_value_is_carried_without_reopening_a_database(census, tmp_path):
+    line = row(id="store:host:neon")
+    line.update(kind="sqlite", source={"type": "weekly_table", "table": "agy_records"}, backup_group="F")
+    config = table(line)
+    original = census.judge(config, readings(census, line, None), now=NOW)
+    result = {"id": line["id"], "at": census.stamp(NOW + 1200), "backup": "/backup/F.sqlite3.gz",
+              "file_bytes": 1000, "tables": [{"name": "agy_records", "total_bytes": 101}]}
+    updated = census._weekly(original, result, config, NOW + 1200)
+    assert updated["at"] == original["at"]
+    assert updated["weekly"][line["id"]]["value"] == 101
+    next_day = census.measure(config, home=tmp_path, sources={}, previous=updated, now=NOW + DAY)
+    assert next_day["lines"][0]["value"] == 101
+    assert next_day["lines"][0]["measured_at"] == result["at"]
+
+
+def test_sqlite_sidecars_share_the_sqlite_lines_class(census, tmp_path):
+    path = tmp_path / "state/opencode.db"
+    path.parent.mkdir()
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE fixture(x)")
+    (path.parent / "opencode.db-wal").write_bytes(b"wal")
+    (path.parent / "opencode.db-shm").write_bytes(b"shm")
+    line = {**row(id="store:opencode"), "kind": "sqlite", "paths": [str(path)]}
+    data = census.measure({**table(line), "roots": [str(path.parent)]}, home=tmp_path, sources={}, now=NOW)
+    assert all(entry["classes"] == ["store:opencode"] for entry in data["entries"])
+
+
+def test_h1_loop_activation_uses_the_running_hosts_observer_health(census, tmp_path):
+    line = row(id="loop")
+    line.update(kind="status", source={"type": "vitals_loop"}, way="alarm",
+                judged_from={"activation": "H1", "after_days": 0},
+                line={"stall_ms": 2000, "lag_p99_ms": 500, "hourly_busy_pct": 20})
+    sources = {"vitals": [sample(NOW, lag=2000)], "health": {"antigravity": {"observer": {"worker": "running"}}}}
+    data = census.measure(table(line), home=tmp_path, sources=sources, now=NOW)
+    assert data["activations"]["H1"] == census.stamp(NOW)
+    assert reasons(census.judge(table(line), data, now=NOW)) == {"over_line"}
+
+
+def test_quiet_repository_does_not_make_an_old_map_mark_stale(census, tmp_path, monkeypatch):
+    def run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, "same\n" if "rev-parse" in argv else "", "")
+
+    monkeypatch.setattr(census.subprocess, "run", run)
+    record = {"at": census.stamp(NOW - 100 * DAY), "ok": True, "refreshed_through": "same"}
+    reading = census.map_reading(record, tmp_path, NOW)
+    assert reading["value"] == 0 and reading["oldest_unrefreshed"] is None
+
+
+def test_old_host_antigravity_count_is_not_an_h1_activation_record(census, tmp_path):
+    config = census.load_table()
+    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "loop"]}
+    data = census.measure(config, home=tmp_path, now=NOW, sources={"health": {"antigravity": 3}, "vitals": []})
+    assert "H1" not in data["activations"]
+    assert census.judge(config, data, now=NOW)["lines"][0]["judgment"] == "awaiting activation"
+
+
+def test_claude_live_includes_bare_uuid_run_folders_but_not_neon(census, tmp_path):
+    projects = tmp_path / ".claude/projects"
+    projects.mkdir(parents=True)
+    host = tmp_path / ".local/state/opencode-companion/claude-headless"
+    run = host / "000c8e6e-c3df-46a7-b938-0bd4bbd903ce"
+    run.mkdir(parents=True)
+    (run / "stdout.bin").write_bytes(b"x" * 16384)
+    neon = host / "antigravity/execution/generation-1"
+    neon.mkdir(parents=True)
+    (neon / "hooks.bin").write_bytes(b"y" * 32768)
+    config = census.load_table()
+    config = {**config, "roots": [], "lines": [r for r in config["lines"] if r["id"] == "store:claude-live"]}
+    result = census.measure(config, home=tmp_path, sources={}, now=NOW)["lines"][0]
+    assert result["value"] == sum(p.stat().st_blocks * 512 for p in (projects, run, run / "stdout.bin"))
+    assert str(run) in result["paths"] and not any("antigravity" in p for p in result["paths"])
+
+
+def test_absent_folder_below_a_measured_root_is_zero_not_an_unread_source(census, tmp_path):
+    root = tmp_path / "cache"
+    root.mkdir()
+    absent = root / "v2/questions"
+    line = {**row(), "paths": [str(absent)]}
+    for roots in ([], [str(root)]):
+        result = census.measure({**table(line), "roots": roots}, home=tmp_path, sources={}, now=NOW)
+        assert result["lines"][0]["value"] == 0
+
+
+def test_backup_unit_discovery_includes_successful_inactive_units(census, monkeypatch):
+    names = ["wsl-backup-15m.service", "wsl-backup-1h.service", "wsl-backup-6h.service",
+             "wsl-backup-daily.service", "wsl-backup-weekly.service"]
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[:2] == ["systemctl", "list-unit-files"]:
+            return subprocess.CompletedProcess(argv, 0, "\n".join(name + " static -" for name in names), "")
+        assert argv[:2] == ["systemctl", "show"] and all(name in argv for name in names)
+        blocks = [f"Id={name}\nLoadState=loaded\nActiveState=inactive\nResult=success\nMemoryPeak=[not set]\n"
+                  for name in names]
+        return subprocess.CompletedProcess(argv, 0, "\n".join(blocks), "")
+
+    monkeypatch.setattr(census.subprocess, "run", run)
+    assert {r["Id"] for r in census._unit_rows(NOW)} == set(names)
+    assert len(calls) == 2

@@ -167,6 +167,41 @@ async def until(predicate):
             await asyncio.sleep(.01)
 
 
+def publish_cards(runtime):
+    """Publish every owed Neon card now, on this thread, with the production card function and compare-and-set write
+    (what the card publisher and the backfill do off the loop, [ap:NQ6Z23] §5.7)."""
+    from claude_headless import agy_reads
+    db = runtime.store.db
+    for sid in agy_reads.marked(db, 1_000_000):
+        version, _ = agy_reads.version_of(db, sid)
+        record = agy_reads.get(db, 'execution', sid)
+        runtime.store_card(sid, version, None if record is None else
+                           agy_reads.card_body(agy_reads.StoredRecords(db), record))
+
+
+def stored(runtime, operation, **params):
+    """A stored Neon read once publication has caught up: the answer a caller gets after the publisher ran."""
+    from claude_headless import agy_reads
+    publish_cards(runtime)
+    return agy_reads.answer(runtime.store.db, operation, **params)
+
+
+def settled_state(runtime, execution_id):
+    """The stored ``state`` once every owed card is published (Runtime.state no longer exists, N2)."""
+    return stored(runtime, 'state', execution_id=execution_id)
+
+
+def observe_then_read(runtime, session):
+    """What a native boundary or the owner-side observer's job runs (``Runtime.reconcile_owned`` over the session's
+    view), then the stored ``state`` a read answers: a read itself never observes ([ap:NQ6Z23] N1, N2). Stands in
+    for the old observing ``state`` where a fixture appends transcript evidence with no boundary after it."""
+    from claude_headless.antigravity import ReconcileView
+    runtime.reconcile_owned(ReconcileView(
+        sid=session.sid, record=session.record, store=session.store, transcript=session.transcript,
+        delivery=session.delivery, hook_reference=session.last_hook_reference, save=session.save))
+    return settled_state(runtime, session.record['execution_id'])
+
+
 class Harness:
     def __init__(self, tmp_path, *, ack_only=False):
         self.tmp_path, self.ack_only = tmp_path, ack_only
@@ -259,9 +294,9 @@ def observation_owner(tmp_path):
     runtime = Runtime(SimpleNamespace(store=store))
     runtime.sessions[record['host_uuid']] = session
     session.save()
-    before = runtime.state(record['execution_id'])
+    before = observe_then_read(runtime, session)
     assert before['phase'] == 'running'
-    assert before['delivery']['results'][0]['proof']['delivered']
+    assert delivery.results()[0]['proof']['delivered']  # proofs stay in the stored result records (§5.5)
     try:
         yield SimpleNamespace(runtime=runtime, session=session, record=record, prefix=prefix,
                               path=Path(payload['transcriptPath']), mid=mid, boundary=boundary)
@@ -284,7 +319,9 @@ def observation_wait(owner, monkeypatch, tmp_path):
     class OfflineHost:
         def call(self, method, **params):
             assert method == 'antigravity' and params.pop('operation') == 'state'
-            return owner.runtime.state(**params)
+            # Between two polls the owner-side observer completes the evidence; the read answers the stored state.
+            assert params == {'execution_id': owner.record['execution_id']}
+            return observe_then_read(owner.runtime, owner.session)
 
     monkeypatch.setattr(oc_agy, 'connect', lambda **kwargs: OfflineHost())
     note = '## Result\n' + owner.boundary['marker'] + '\nSynthetic current result.\n'
@@ -303,8 +340,8 @@ def test_observation_frontier_keeps_ordinary_wait_and_later_settlement(
         file.write(b'{"step_index":4' if condition == 'partial JSON' else (
             json.dumps(tool) + '\n' + json.dumps(model_row(5, input_tokens=300)) + '\n').encode())
     assert wait() == 2
-    state = owner.runtime.state(owner.record['execution_id'])
-    result = state['delivery']['results'][0]
+    state = observe_then_read(owner.runtime, owner.session)
+    result = owner.session.delivery.results()[0]
     assert state['own_turn'] == 'running' and state['active_response']
     assert state['pending_message_uuids'] == [owner.mid] and not state.get('terminal_error')
     assert result['state'] == 'delivered' and result['proof']['delivered']
@@ -324,10 +361,10 @@ def test_observation_frontier_keeps_ordinary_wait_and_later_settlement(
         stable = owner.path.read_bytes()[:state['context']['source']['offset']]
         owner.path.write_bytes(stable + (json.dumps({**tool, 'status': 'DONE'}) + '\n' +
                                         json.dumps(model_row(5, input_tokens=300)) + '\n').encode())
-    progressed = owner.runtime.state(owner.record['execution_id'])
+    progressed = observe_then_read(owner.runtime, owner.session)
     assert progressed['context']['source']['ok'] and progressed['context']['source']['last_step'] == 5
     assert progressed['usage']['input_tokens'] == 300 and progressed['usage']['qualified']
-    assert progressed['delivery']['results'][0]['delivered_at_invocation'] == historical
+    assert owner.session.delivery.results()[0]['delivered_at_invocation'] == historical
     assert not progressed['delivery']['observation_pending']
     owner.record.update(own_turn='idle', active_response=None, fully_idle=False, wake_pending=True,
                         final_response={'stopReason': 'end_turn'},
@@ -340,7 +377,7 @@ def test_observation_frontier_keeps_ordinary_wait_and_later_settlement(
     owner.record['tasks']['items'] = []
     assert wait() == 2  # The remaining completion wake still matters.
     owner.record.update(wake_pending=False, fully_idle=True)
-    settled = owner.runtime.state(owner.record['execution_id'])
+    settled = observe_then_read(owner.runtime, owner.session)
     assert settled['pending_message_uuids'] == [] and settled['phase'] == 'done'
     assert wait() == 0
     import oc_socket_wait
@@ -356,7 +393,7 @@ def test_pending_observation_never_hides_real_failure_or_unknown(
     wait = observation_wait(owner, monkeypatch, tmp_path)
     with owner.path.open('ab') as file:
         file.write(b'{"step_index":4')
-    assert owner.runtime.state(owner.record['execution_id'])['delivery']['observation_pending']
+    assert observe_then_read(owner.runtime, owner.session)['delivery']['observation_pending']
     expected = 4
     if failure == 'terminal native error':
         owner.record['terminal_error'] = 'synthetic terminal native failure'
@@ -385,7 +422,7 @@ def test_pending_observation_never_hides_real_failure_or_unknown(
     if failure in ('required delivery', 'lost prefix', 'malformed row', 'model ERROR'):
         # P22 live-work precedence: while own_turn is still running, phase stays 'running' (exit 2)
         # with delivery_attention=True rather than masking live work as stopped 'attention'.
-        state = owner.runtime.state(owner.record['execution_id'])
+        state = observe_then_read(owner.runtime, owner.session)
         assert state['phase'] == 'running' and state['delivery_attention'] is True
         assert wait() == 2
         # Once own_turn finishes, the fault immediately surfaces as 'attention' (exit 4), never 'done'.
@@ -431,7 +468,7 @@ def test_background_completion_restores_delivery_context_and_ordinary_wait(
     delivery = owner.session.delivery
     delivery.retain(post(tmp_path, owner.record, b'neutral later required source\n' * 400,
                          call='neutral later call', step=5), 10)
-    progressed = owner.runtime.state(owner.record['execution_id'])
+    progressed = observe_then_read(owner.runtime, owner.session)
     assert progressed['context']['ok'] and progressed['context']['occupancy'] == 120
     assert progressed['context']['source']['last_step'] == 6
     assert not progressed['delivery']['observation_pending']
@@ -447,9 +484,9 @@ def test_background_completion_restores_delivery_context_and_ordinary_wait(
             file.write((json.dumps({'step_index': step, 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
                                     'status': 'DONE', 'content': message['userMessage']}) + '\n').encode())
         file.write((json.dumps(model_row(7 + len(response['injectSteps']), input_tokens=300)) + '\n').encode())
-    delivered = owner.runtime.state(owner.record['execution_id'])
+    delivered = observe_then_read(owner.runtime, owner.session)
     assert delivered['context']['occupancy'] == 320 and delivered['delivery']['complete']
-    assert all(result['state'] == 'delivered' for result in delivered['delivery']['results'])
+    assert all(result['state'] == 'delivered' for result in delivery.results())
     assert owner.session.transcript.rows()[4]['status'] == 'RUNNING'
     # Frontier settlement is not native task, wake, input or turn settlement.
     owner.record.update(own_turn='idle', active_response=None, fully_idle=False, wake_pending=True,
@@ -554,7 +591,7 @@ def test_setter_ack_is_not_applied_readback(tmp_path):
             assert not session.record['choices']['verified']
             assert session.record['terminal_error']['category'] == 'runtime'
             assert 'readback' in session.record['terminal_error']['message']
-            assert rig.host.antigravity.state(session.record['execution_id'])['phase'] == 'attention'
+            assert settled_state(rig.host.antigravity, session.record['execution_id'])['phase'] == 'attention'
         finally:
             await rig.finish()
     asyncio.run(scenario())
@@ -576,7 +613,7 @@ def test_input_receipts_tasks_and_injected_data(tmp_path):
             done = await rig.client.acall('antigravity', operation='receipt', execution_id=execution, message_uuid=mid)
             assert done['written'] and done['consumed'] and done['responded']
             assert session.record['own_turn'] == 'idle'
-            assert rig.host.antigravity.state(execution)['phase'] == 'waiting'
+            assert settled_state(rig.host.antigravity, execution)['phase'] == 'waiting'
             before = Path(session.record['run_dir'], 'stdin.bin').read_bytes()
             duplicate = await rig.client.acall('antigravity', operation='send', **facts)
             assert duplicate == done
@@ -597,7 +634,7 @@ def test_input_receipts_tasks_and_injected_data(tmp_path):
             answer = await rig.client.acall('antigravity', operation='_hook', **bound,
                                            raw=json.dumps(payload), instance_id='completion fixture callback')
             assert json.loads(answer['response_text']) == {}
-            assert rig.host.antigravity.state(execution)['phase'] == 'done'
+            assert settled_state(rig.host.antigravity, execution)['phase'] == 'done'
             # A second fresh worker accepts only SDK data, never an explicit-input witness.
             _, injected = await rig.launch()
             second_mid = str(uuid.uuid4())
@@ -606,7 +643,7 @@ def test_input_receipts_tasks_and_injected_data(tmp_path):
             await until(lambda: rig.host.store.agy_get('receipt', injected.sid, second_mid).get('responded'))
             unacknowledged = rig.host.store.agy_get('receipt', injected.sid, second_mid)
             assert not unacknowledged['consumed'] and not unacknowledged['completed']
-            assert rig.host.antigravity.state(injected.record['execution_id'])['phase'] == 'unknown'
+            assert settled_state(rig.host.antigravity, injected.record['execution_id'])['phase'] == 'unknown'
         finally:
             await rig.finish()
     asyncio.run(scenario())
@@ -626,7 +663,7 @@ def test_lost_native_reply_is_never_replayed(tmp_path):
             again = await rig.client.acall('antigravity', operation='send', **facts)
             assert not again['completed'] and not again['responded']
             assert Path(session.record['run_dir'], 'stdin.bin').read_bytes() == before
-            assert rig.host.antigravity.state(session.record['execution_id'])['phase'] == 'running'
+            assert settled_state(rig.host.antigravity, session.record['execution_id'])['phase'] == 'running'
         finally:
             await rig.finish()
     asyncio.run(scenario())
@@ -639,7 +676,8 @@ def test_existing_host_and_backend_isolation(tmp_path):
         try:
             _, session = await rig.launch()
             health = await rig.client.acall('health')
-            assert health['antigravity'] == 1 and health['seat_interface'] == 1
+            assert health['antigravity']['backfill']['failures'] == 0 and health['seat_interface'] == 1
+            assert health['antigravity']['observer']['worker'] in ('running', 'starting')
             assert health['antigravity_interface'] == 1 and 'antigravity' in health['implemented']
             assert rig.host.store.sessions() == [] and rig.host.store.cached_sessions() == []
             assert list(rig.host.store.records_by_key()) == []
@@ -648,9 +686,11 @@ def test_existing_host_and_backend_isolation(tmp_path):
             assert await rig.client.acall('list', all=True) == []
             rows = await rig.client.acall('antigravity', operation='list', socket='[ap:SOCKET]')
             assert [row['execution_id'] for row in rows] == [session.record['execution_id']]
+            publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
             assert await rig.client.acall('antigravity', operation='state',
                                           execution_id='agy-' + str(uuid.uuid4())) is None
             with pytest.raises(HostError):
+                publish_cards(rig.host.antigravity)  # the card publisher has run (part 1 R2)
                 await rig.client.acall('antigravity', operation='state', execution_id=session.record['native_session_id'])
             # Any accidental shared reconstruct call is backend-routed, never Claude-shaped.
             snapshot = copy.deepcopy(session.record)
@@ -674,7 +714,7 @@ def test_no_extra_operating_policy(tmp_path):
             await rig.client.acall('antigravity', operation='send', execution_id=session.record['execution_id'],
                                   generation=1, message_uuid=mid, original='ordinary work', submitted='ordinary work')
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('completed'))
-            state = rig.host.antigravity.state(session.record['execution_id'])
+            state = settled_state(rig.host.antigravity, session.record['execution_id'])
             assert state['phase'] == 'done'
             assert state['delivery']['required_incomplete'] is False
             assert state['delivery']['incomplete_result_ids'] == []
@@ -700,13 +740,14 @@ def test_absent_hooks_are_visible_without_a_hook_reporting_its_failure(tmp_path)
             await rig.client.acall('antigravity', operation='send', execution_id=session.record['execution_id'],
                                   generation=1, message_uuid=mid, original='no hooks', submitted='no hooks')
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('responded'))
-            state = rig.host.antigravity.state(session.record['execution_id'])
+            state = settled_state(rig.host.antigravity, session.record['execution_id'])
             assert state['phase'] == 'attention'
             assert state['hook_coverage']['state'] == 'incomplete'
             assert 'Stop' in state['hook_coverage']['missing']
             assert state['delivery']['required_incomplete']
-            assert state['delivery']['results'][0]['state'] == 'incomplete'
-            assert state['context']['occupancy'] is None
+            assert rig.host.store.agy_records('result', session.sid)[0]['state'] == 'incomplete'  # proofs stay in the result records
+            # No hook ever arrived, so the card's context report (part 1 R2, §5.5) has no observed transcript: no occupancy.
+            assert state['context'].get('occupancy') is None and not state['context']['ok']
         finally:
             await rig.finish()
     asyncio.run(scenario())
@@ -944,7 +985,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
             .replace('00000000-0000-4000-8000-000000000001/task-17', task_id),
         }
         source_at(tmp_path, record, [*prefix, start_row])
-        w1 = runtime.state(record['execution_id'])
+        w1 = observe_then_read(runtime, session)
         assert w1['phase'] == 'running' and w1['delivery_attention'] is True
 
         # Window 2: PLANNER_RESPONSE at step 3 + Stop(fullyIdle=False); agent NEVER called manage_task(list)
@@ -966,7 +1007,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
                 assert method == 'antigravity'
                 op = params.pop('operation')
                 if op == 'state':
-                    return runtime.state(**params)
+                    return observe_then_read(runtime, session)
                 if op == 'context':
                     return {'ok': False, 'reason': 'fixture'}
                 raise AssertionError(op)
@@ -988,7 +1029,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
         info_out = capsys.readouterr().out
         assert info_out.splitlines()[0].startswith(f"⏳ {record['execution_id']} · waiting · live")
 
-        card_w2 = runtime.card(record, 1, 1000.0)
+        card_w2 = stored(runtime, 'select', by='execution_id', value=record['execution_id'])['rows'][0]
         assert card_w2['phase'] == 'waiting' and card_w2['delivery_attention'] is True
         meta_row_w2 = {
             'id': record['execution_id'], 'backend': 'antigravity', 'busy': int(card_w2['busy']),
@@ -1006,12 +1047,12 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
             .replace('00000000-0000-4000-8000-000000000001/task-17', task_id),
         }
         source_at(tmp_path, record, [*prefix, start_row, planner_row, comp_row])
-        w3 = runtime.state(record['execution_id'])
+        w3 = observe_then_read(runtime, session)
         assert w3['phase'] == 'waiting' and w3['wake_pending'] is True
         assert not any(it.get('id') == task_id for it in w3['tasks']['items'])
         # Stored card also returns waiting (reconcile persisted wake_pending)
         session.save()
-        assert runtime.card(record, 2, 1001.0)['phase'] == 'waiting'
+        assert stored(runtime, 'select', by='execution_id', value=record['execution_id'])['rows'][0]['phase'] == 'waiting'
 
         # Wake-up PreInvocation flips to running
         pre_payload = {**payload, 'hookEventName': 'PreInvocation', 'invocationNum': 2}
@@ -1019,7 +1060,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
             execution_id=record['execution_id'], generation=1, binding='bind-2th7e9',
             raw=json.dumps(pre_payload), instance_id='pre-w3',
         ))
-        assert runtime.state(record['execution_id'])['phase'] == 'running'
+        assert settled_state(runtime, record['execution_id'])['phase'] == 'running'
 
         # Wake-up finishes: Stop(fullyIdle=True) + end_turn -> attention while delivery compacted
         wake_planner = model_row(5, content='final after wake')
@@ -1035,14 +1076,14 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
         rec_rcpt['responded'] = True
         store.agy_put('receipt', record['host_uuid'], rec_rcpt, mid)
         session.save()
-        assert runtime.state(record['execution_id'])['phase'] == 'attention'
+        assert observe_then_read(runtime, session)['phase'] == 'attention'
         assert oc_agy.wait(record['execution_id'], host=OfflineHost(), max_s=0, out=lambda _: None) == 4
 
         # With clean delivery -> done
         res = delivery.results()[0]
         res.update(state='delivered', reason='clean')
         delivery.put(res)
-        assert runtime.state(record['execution_id'])['phase'] == 'done'
+        assert settled_state(runtime, record['execution_id'])['phase'] == 'done'
     finally:
         store.db.close()
 

@@ -18,6 +18,8 @@ from oc_backend import SeatError, EXIT_ERROR, EXIT_RUNNING, EXIT_ATTENTION, EXIT
 from seat_turn import LIVE_PHASES, PHASES, TurnEnd
 
 HINT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh"
+# The host's "stored card not yet published" reasons on a phase unknown ([ap:NQ6Z23] §5.7): not a verdict.
+CARD_NOT_PUBLISHED = frozenset({"card_pending", "card_stale"})
 
 
 def connect(socket_path=None, *, wait: bool = True):
@@ -397,10 +399,13 @@ def fork_cache(record: dict) -> dict | None:
 #   id=oc-agy@wait_ready,
 #   slice_labels=opc-host-callers,
 #   kind=ast,
-#   comment=Launch-local readiness observer reads the same Neon state with 0.25 second sleeps until ready or a typed failure; not a resident idle-session poller, and an unproved failed-start owner is never replaced.,
+#   comment=Launch-local readiness observer reads the same Neon state with 0.25 second sleeps until ready or a typed failure; a phase unknown only because the host's card is not yet published (card_pending or card_stale) keeps polling as starting does; not a resident idle-session poller, and an unproved failed-start owner is never replaced.,
 # ]
 def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.25) -> dict:
-    """Observe the same launch; poll an owned closing failed start until closed, never spinning on an interrupted close."""
+    """Observe the same launch; poll an owned closing failed start until closed, never spinning on an interrupted close.
+    A ``phase: unknown`` whose only reasons are ``card_pending`` / ``card_stale`` is the host saying its stored card
+    has not caught up with the latest write ([ap:NQ6Z23] §5.7): it keeps polling as ``starting`` does, under the same
+    (absent) deadline. A host before part 1's R2 never sends those reasons."""
     while True:
         record = state(host, eid)
         if record is None:
@@ -420,6 +425,10 @@ def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.
         if record.get("ready") is True:
             return record
         phase = record.get("phase") or "unknown"
+        reasons = record.get("reasons")
+        if phase == "unknown" and isinstance(reasons, list) and reasons and set(reasons) <= CARD_NOT_PUBLISHED:
+            sleep(poll)
+            continue
         if phase in ("attention", "unknown", "gone"):
             raise SeatError(f"❓ {eid}: setup {phase}: {record.get('reasons') or 'read the retained host record'}",
                             EXIT_ATTENTION if phase == "attention" else EXIT_UNKNOWN)

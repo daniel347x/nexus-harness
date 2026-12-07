@@ -44,7 +44,7 @@ def systemd(tmp_path, monkeypatch):
                 box.loaded, box.needs_reload = True, False
             elif argv[2:5] == ['systemctl', 'enable', '--now']:
                 assert all((tmp_path / name).exists() for name in argv[5:])
-                if units.TIMER in argv[5:]:
+                if any(timer in argv[5:] for _, timer in units.UNIT_PAIRS):
                     assert box.loaded and (tmp_path / units.SERVICE).exists()
                     box.active = box.enabled = True
             else:
@@ -53,8 +53,9 @@ def systemd(tmp_path, monkeypatch):
             def row(name):
                 exists = box.loaded and (tmp_path / name).exists()
                 load = 'loaded' if exists else 'not-found'
-                active = 'active' if exists and name == units.TIMER and box.active else 'inactive'
-                unit_file = ('enabled' if box.enabled else 'disabled') if name == units.TIMER else 'static'
+                timer = name in {timer for _, timer in units.UNIT_PAIRS}
+                active = 'active' if exists and timer and box.active else 'inactive'
+                unit_file = ('enabled' if box.enabled else 'disabled') if timer else 'static'
                 reload_needed = 'yes' if box.needs_reload else 'no'
                 return (f'Id={name}\nLoadState={load}\nActiveState={active}\n'
                         f'UnitFileState={unit_file if exists else ""}\nNeedDaemonReload={reload_needed}\n')
@@ -67,10 +68,10 @@ def systemd(tmp_path, monkeypatch):
     return box
 
 
-def test_history_installer_previews_then_installs_the_pair_once(systemd, tmp_path, monkeypatch, capsys):
+def test_history_installer_previews_then_installs_the_three_pairs_once(systemd, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(history.oc_history_settings, 'load', lambda: pytest.fail('installer opened History settings'))
     assert history.main(['install-capture', '--dry-run']) == 0
-    assert capsys.readouterr().out.count('would install') == 2
+    assert capsys.readouterr().out.count('would install') == 6
     assert not list(tmp_path.iterdir()) and not systemd.calls
 
     assert history.main(['install-capture']) == 0
@@ -83,10 +84,9 @@ def test_history_installer_previews_then_installs_the_pair_once(systemd, tmp_pat
     assert 'OnCalendar=*:10/15\nPersistent=true\n' in timer
     assert all(stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o644 for name in units.UNITS)
     assert [cmd[:6] + cmd[-1:] if cmd[2] == 'install' else cmd for cmd in systemd.calls] == [
-        ('sudo', '-n', 'install', '-T', '-m', '0644', str(tmp_path / units.SERVICE)),
-        ('sudo', '-n', 'install', '-T', '-m', '0644', str(tmp_path / units.TIMER)),
+        *(('sudo', '-n', 'install', '-T', '-m', '0644', str(tmp_path / name)) for name in units.UNITS),
         ('sudo', '-n', 'systemctl', 'daemon-reload'),
-        ('sudo', '-n', 'systemctl', 'enable', '--now', units.TIMER),
+        *(('sudo', '-n', 'systemctl', 'enable', '--now', timer) for _, timer in units.UNIT_PAIRS),
     ]
     assert 'enabled and started' in capsys.readouterr().out
     systemd.calls.clear()
@@ -108,14 +108,16 @@ def test_updates_only_changed_unit_and_recovers_without_a_rewrite(systemd, tmp_p
     systemd.calls.clear()
     units.install_capture_units()
     assert systemd.enabled
-    assert [cmd[2:] for cmd in systemd.calls if cmd[0] == 'sudo'] == [('systemctl', 'enable', '--now', units.TIMER)]
+    assert [cmd[2:] for cmd in systemd.calls if cmd[0] == 'sudo'] == [
+        ('systemctl', 'enable', '--now', timer) for _, timer in units.UNIT_PAIRS]
 
     systemd.needs_reload = True
     systemd.calls.clear()
     units.install_capture_units()
     assert not systemd.needs_reload
     assert [cmd[2:] for cmd in systemd.calls if cmd[0] == 'sudo'] == [
-        ('systemctl', 'daemon-reload'), ('systemctl', 'enable', '--now', units.TIMER),
+        ('systemctl', 'daemon-reload'),
+        *(('systemctl', 'enable', '--now', timer) for _, timer in units.UNIT_PAIRS),
     ]
 
 

@@ -1185,31 +1185,73 @@
       inventory();void loadProgramCards(true);
     }
     const CARD_GROUP_NAMES={needs_you:'Needs you',running:'Running',paused:'Paused',forgettable:'Finished and forgettable',unjudged:'Not yet judged'};
-    // Every periodic card read is local-only; a fresh Workflowy read exists only in openProgramCards(core).
+    // @beacon[
+    //   id=opc-pane@loadProgramCards,
+    //   slice_labels=opc-programs,opc-host-callers,
+    //   kind=ast,
+    //   comment=The one ten-second local card reader sends its held revision and walks 100-core pages into one same-revision document before painting. An unchanged answer retains the existing cards seals and pauses; a changed revision restarts the walk. Star writes still fence card adoption and the open single card keeps its local refresh.,
+    // ]
     async function loadProgramCards(afterWrite=false) {
       const cards=state.cards;if(cards.available===false)return;
       if(cards.busy){if(afterWrite)cards.again=true;return;}
       cards.busy=true;cards.nextPoll=Date.now()+10000;const revision=state.starRevision;
       try {
-        const data=await json('/api/program-cards',{},Infinity);
-        if(data?.schemaVersion!==1 || !Array.isArray(data.groups))throw Error('invalid cards schema');
-        cards.available=true;sealUpdate(data.seals); // the seal facts and queue ride this same answer; stars don't gate them
-        pauseUpdate(data.pauses); // so do Program Core's pauses (U03): rows, the Running strip and the phone read them
+        let data=null,after=null,held=afterWrite?null:cards.revision;
+        do {
+          const params=new URLSearchParams();
+          if(held)params.set('rev',held);
+          if(after)params.set('after',after);
+          const page=await json('/api/program-cards'+(params.size?'?'+params:''),{},Infinity);
+          if(page?.schemaVersion!==1)throw Error('invalid cards schema');
+          if(page.unchanged) {
+            if(after || !cards.data || page.revision!==cards.revision)throw Error('invalid cards revision');
+            data=null;break;
+          }
+          if(!Array.isArray(page.groups))throw Error('invalid cards schema');
+          // A changed publication answers its first page: discard the incomplete earlier walk.
+          if(!data || page.revision!==data.revision) {
+            data={...page,groups:page.groups.map(group=>({...group,programs:[...group.programs]})),
+              card_cores:[...(page.card_cores || [])],reports:{...(page.reports || {})},pauses:{...(page.pauses || {})},
+              seals:page.seals?{...page.seals,sealed:{...(page.seals.sealed || {})},reopened:[...(page.seals.reopened || [])],
+                queue:page.seals.queue?{...page.seals.queue,entries:[...(page.seals.queue.entries || [])]}:null}:null};
+          } else {
+            for(const group of page.groups) {
+              let target=data.groups.find(value=>value.key===group.key);
+              if(!target){target={key:group.key,programs:[]};data.groups.push(target);}
+              target.programs.push(...group.programs);
+            }
+            data.card_cores.push(...(page.card_cores || []));
+            Object.assign(data.reports,page.reports || {});Object.assign(data.pauses,page.pauses || {});
+            if(page.seals) {
+              Object.assign(data.seals.sealed,page.seals.sealed || {});
+              data.seals.reopened.push(...(page.seals.reopened || []));
+              if(page.seals.queue) {
+                data.seals.queue ??={...page.seals.queue,entries:[]};
+                data.seals.queue.entries.push(...(page.seals.queue.entries || []));
+              }
+            }
+          }
+          held=page.revision;after=page.nextAfter || null;
+        } while(after);
+        cards.available=true;
+        if(data){sealUpdate(data.seals);pauseUpdate(data.pauses);}
         if(revision!==state.starRevision || state.starWrites)return;
-        cards.data=data;cards.cores=new Set(data.card_cores || []);
-        for(const group of data.groups)for(const program of group.programs)cards.byCore.set(program.core,program);
-        // This index rides the already loaded snapshot, including unstarred and History programs.
-        if(data.reports && typeof data.reports==='object' && !Array.isArray(data.reports))cards.reports=new Map(Object.entries(data.reports));
-        else {
-          cards.reports ??=new Map();
-          for(const group of data.groups)for(const program of group.programs)cards.reports.set(program.core,program.reports?.items || null);
+        if(data) {
+          cards.data=data;cards.revision=data.revision;cards.cores=new Set(data.card_cores || []);
+          for(const group of data.groups)for(const program of group.programs)cards.byCore.set(program.core,program);
+          // This index rides the pages, including unstarred and History programs.
+          if(data.reports && typeof data.reports==='object' && !Array.isArray(data.reports))cards.reports=new Map(Object.entries(data.reports));
+          else {
+            cards.reports ??=new Map();
+            for(const group of data.groups)for(const program of group.programs)cards.reports.set(program.core,program.reports?.items || null);
+          }
         }
         // A single open card may not be a favorite, but follows the same ten-second LOCAL cycle.
         if(cards.popup?.core) {
           const core=cards.popup.core,one=await json('/api/program-cards?core='+encodeURIComponent(core),{},Infinity);
           if(revision===state.starRevision && one.program?.core===core){cards.byCore.set(core,one.program);cards.reports.set(core,one.program.reports?.items || null);}
         }
-        paintProgramCards();inventory();
+        if(data || cards.popup?.core){paintProgramCards();inventory();}
       } catch(e) {if(e.code===404)cards.available=false;/* retain every last usable card on failure */}
       finally {cards.busy=false;if(cards.again){cards.again=false;void loadProgramCards();}}
     }
@@ -1541,7 +1583,7 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one program-action control for Programs and the shared Running strip: ⋯ offers Keep / Remove Keep on an active program star through the existing card action, independently of the seal queue. Release sits beside an unsealed program's Seal and Revoke release is the retained queue receipt's Undo, not a fresh release-status claim. U03 ⏸: an unsealed, unpaused program's ⋯ ends with ⏸ Pause (disabled, with the writer's words, while a member is busy or its record has left Workflowy); a paused one (Program Core's pauses from the cards answer) offers ▶ Unpause first, then Keep, its own 🔒 Seal and, for a full program only, Release and Revoke release, never Seal and accept; one press each through the seal queue, no confirmation. Its row line carries ⏸ paused · since … in its own span and its card no seal buttons. The seal marker keeps its exact text with the lock in a dedicated inline span for surface-local placement. Existing seal/card/status owners and actual device labels stay shared. No new store, poll, route or archive-rule change.,
+    //   comment=The one program-action control for Programs and the shared Running strip: ⋯ offers Keep / Remove Keep on an active program star through the existing card action, independently of the seal queue. Release sits beside an unsealed program's Seal and Revoke release is the retained queue receipt's Undo, not a fresh release-status claim. U03 ⏸: an unsealed, unpaused program's ⋯ ends with ⏸ Pause (disabled, with the writer's words, while a member is busy or its record has left Workflowy); a paused one (Program Core's pauses from the cards answer) offers ▶ Unpause first, then Keep, its own 🔒 Seal and, for a full program only, Release and Revoke release, never Seal and accept; one press each through the seal queue, no confirmation. Its row line carries ⏸ paused · since … in its own span and its card no seal buttons. The sealed marker names Keep or a program star as the trim hold and dates eligibility from the later of the seal and Keep activation. Existing seal/card/status owners and actual device labels stay shared; no new store, poll or route.,
     // ]
     function sealControl(core,place,program=state.cards.byCore.get(core),inList=false,via=SEAL_VIA) {
       // Seal and Release need the live list and a running queue; Keep below uses only the existing stars owner.
@@ -1598,12 +1640,12 @@
       // the press on its way and any refusal.
       const line=element('div',undefined,'program-seal-line');line.dataset.core=core;
       if(facts?.sealed || archivedAt) {
-        const at=facts?.sealed?facts.sealed.sealed_at:archivedAt*1000,starred=Object.hasOwn(state.stars,'program:'+core); // the index's ms; a ★ holds trimming
+        const at=facts?.sealed?facts.sealed.sealed_at:archivedAt*1000,held=Object.hasOwn(state.stars,'program:'+core); // the index's ms; a program ★ or Keep holds trimming
         const marker=element('span',undefined,'program-seal-marker');
         marker.append(element('span','🔒','program-seal-lock'),doc.createTextNode(note?.state==='lost'?' seal record lost · Seal again':note?.state==='missing'?' seal record missing · Ask a Manager':
-          [' sealed'+(at?' '+sealDay(at):''),facts?.sealed?.outcome,at && !starred?'trims from '+sealDay(at+SEAL_TRIM_MS):null].filter(Boolean).join(' · ')));
+          [' sealed'+(at?' '+sealDay(at):''),facts?.sealed?.outcome,at && !held?'trim eligible from '+sealDay(at+SEAL_TRIM_MS)+' or 7 days after Keep-rule activation, whichever is later':null].filter(Boolean).join(' · ')));
         line.append(marker);
-        if(note?.note_archived && note.state!=='lost')line.append(element('span','Archived with the program: can’t be unsealed. ★ keeps its conversations.','program-seal-note'));
+        if(note?.note_archived && note.state!=='lost')line.append(element('span','Archived with the program: can’t be unsealed. A program ★ or Keep keeps its conversations live.','program-seal-note'));
       }
       if(pause && !facts?.sealed)line.append(pauseMarker(pause)); // U03: beside where a seal marker sits
       if(facts?.sealed?note?.root_archived:row?.archived)line.append(element('span','🗄️ record archived','program-seal-archived'));

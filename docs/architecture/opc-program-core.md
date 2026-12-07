@@ -133,6 +133,17 @@ flowchart LR
     K --> H["Meta.admit_holds: tenure and base registration claims against the holds on cards;<br/>releases with decider keeper; inert until the host lists hold"]
     H -->|"seat_turn.hold and release (seam 5)"| HOST["Claude host and Neon: holds on the card"]
     H --> EVENTS
+    TXA --> IT["Watch intake: open card items and Program Core causes<br/>seats cursor follows the committed session versions"]
+    TXB --> IT
+    JUDGE -->|"two no-node passes on a live socket"| IT
+    H -->|"hold_orphaned after two passes without a claim or ending record"| IT
+    CEN["Daily census: standing item raise / clear --json"] --> WQ
+    IT --> WQ["watch role: seats_items and seats_item_keys<br/>disposed keys stay indexed until their cause ends"]
+    WQ -->|"items nudge, 30 min undisposed"| WS["Existing watch holder"]
+    WS -->|"close / stay / release, typed watch_seat item:N"| HOST
+    WS -->|"dan disposition"| DAN["Classed watch-item card: inbox batch to Dan"]
+    WQ -->|"new for 24 h: keeper, undisposed:24h"| DAN
+    WQ -->|"stay ends or dan / steer / todo reaches 7 days<br/>cause still indexed"| WQ
     K --> HOUR["Hourly housekeeping"]
     HOUR --> PRUNE["index.prune: quiet session rows"]
     HOUR --> HIST["_history_facts: session.captured and session.forgotten, decider history"]
@@ -152,6 +163,26 @@ sessions touched. A session's row is written in one transaction, except an A ses
 that B's registry rebind moves, whose row B writes again. After the step,
 `Meta.admit_holds` asks the host for tenure and base holds, inert until the host
 lists `hold` (its lists read once a minute while it does not).
+
+The watch intake follows each commit in a short `seats` transaction, using
+`index.session_changes` and a cursor in the role's existing findings. Its cursor,
+queue rows and key index commit together: a stop between the Meta commit and the
+intake replays the rows on the next pass, without a second admission. OpenCode's
+intake follows A before any host call; host cards follow B. Only items whose card
+disposition is null are open. Queue dispositions never change a host's item:
+`clear_item` records the cause ending and removes the key when the producer ends it.
+The intake also raises Program Core's `socket_unresolved`, OpenCode's bounded
+`work_unknown` and `never_started`, and the hold step's `hold_orphaned`.
+
+`engine.seats.watch` owns the queue's dispositions and their terms. A `stay` ends at
+its expiry or when its hold no longer stands; `dan`, `steer` and `todo` last seven
+days. A still-indexed cause then reopens with a fresh nudge and 24-hour age, keeping
+its earlier disposition as history. The existing watch role has one more `nudge`
+duty, not a new seat or duty kind. Its holder alone disposes items through
+`oc.sh standing item watch`; host refusals leave the item new. Both deliberate
+`dan` cards and the keeper's 24-hour cards use the existing classifying
+`oc_inbox_agent.alert` ingress and the `watch-item` batch row in `delivery.toml`
+(Conductor ruling [ap:38FV1L]), with no new Switchboard event.
 
 `Meta._records` re-reads tracked roots and already indexed leg nodes on journal
 writes. `_read_children` reads the stored record kinds of the listing once
@@ -334,15 +365,16 @@ follow-up stamps its own input; a Result carrying its line is attributed `named`
 Not built yet, and so not drawn above as behaviour:
 
 - **No hold on the host.** The hold step is built but inert: no host lists `hold`
-  yet, so every claim reads `admitted: False`, and nothing raises an item when a
-  hold's holder is gone (E2's intake; until then `hold.orphaned` is a record).
+   yet, so every claim reads `admitted: False`. Once advertised, an orphaned hold
+   reaches the watch intake; the existing `hold.orphaned` journal fact remains.
 - **No typed decider from the host.** Neon keeps free-text `close_authority`;
   Claude records `close_reason`. So most `session.closed` facts read `unknown`
   or `collector`.
 - **No `card()` / `changes()` caller interface.** Waits and the App still read live
   state on their own clocks; `index.session_changes` is the engine-side feed such an
   interface would follow, and `meta_cursors.opencode.at` its OpenCode age bound.
-- **No items and no watch queue intake.**
+- **Host items activate with H2.** The watch intake and census verbs are built and
+  additive on older cards with no items.
 - **No `card/1` on host cards until H2's warm restart.** Until then every Claude and
   Neon card reads `UNKNOWN` (pending, behind its record or without `card1`), which is
   why Meta on `card/1` activates with H2.

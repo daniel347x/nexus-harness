@@ -29,7 +29,7 @@ NODE_STEP = 100 * KIB  # Dan's 2026-12-02 ruling: an alert line, never a write l
 DOCUMENT_STEP = 2 * MB
 PROGRAM_STEP = MB
 BUDGET = 50 * MB
-KEEP_NIGHTS = 14
+KEEP_NIGHTS = 30
 UTC = timezone.utc
 HERE = Path(__file__).resolve().parent
 LAUNCHER = HERE / "oc.sh"
@@ -170,6 +170,11 @@ def compact_measurement(current):
     return {k: v for k, v in current.items() if k not in ("identities", "families")}
 
 
+def measurement_identity(current):
+    """The named base and its total, without another copy of its node map."""
+    return {k: current[k] for k in ("snapshot_path", "snapshot_timestamp", "epoch_number", "text_bytes", "node_count")}
+
+
 def first_report(current):
     """Small human-readable dry-run evidence; no full node table or payload."""
     big = sorted(current["identities"].values(), key=lambda row: (-row["bytes"], row["id"]))
@@ -186,11 +191,15 @@ def first_report(current):
 #   id=oc-wfsize@compare,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Compare successive base snapshots using positive additions beside net change and retain named growth sources even below the node threshold. Baseline silently; alert first 100 KiB crossings and later accumulated steps. Known daily inbox logs become a summary unless their size takes another step; gaps never dilute an interval below one-day thresholds.,
+#   comment=Compare each night against one named previous-night snapshot and total; same-day reruns keep that base. Report total additions removals and net on that basis and label a rebaseline explicitly. Retain daily node and program growth alerts and accumulated node steps; known inbox logs remain summaries and gaps never dilute thresholds.,
 # ]
-def compare(current, previous, now):
+def compare(current, previous, now, *, rebaseline_reason=None):
+    """One comparison base per calendar night; a reset starts a labelled, unjoined baseline."""
+    if rebaseline_reason:
+        previous = None
     baseline = previous is None
-    old = previous["measurement"] if previous else None
+    day = now.date().isoformat()
+    old = (previous["base"] if previous.get("day") == day else previous["measurement"]) if previous else None
     same = old is not None and (old["snapshot_path"], old["epoch_number"], old["snapshot_timestamp"]) == (
         current["snapshot_path"], current["epoch_number"], current["snapshot_timestamp"])
     anchors = dict(previous.get("anchors", {})) if previous else {}
@@ -201,6 +210,8 @@ def compare(current, previous, now):
     family_state = {key: value for key, value in family_state.items()
                     if key.removeprefix("inbox-log:") in current["nodes"]}
     report = {**first_report(current), "measured_at": stamp(now), "baseline": baseline, "same_snapshot": same,
+              "base": measurement_identity(old or current), "rebaseline": bool(rebaseline_reason),
+              "rebaseline_reason": rebaseline_reason,
               "since": old["snapshot_timestamp"] if old else None, "interval_days": None,
               "net_bytes": None, "added_bytes": None, "removed_bytes": None, "alerts": [],
               "program_growth": [], "growth_sources": [], "repeat_nodes": 0, "repeat_bytes": 0}
@@ -259,7 +270,8 @@ def compare(current, previous, now):
     for key, size in current["nodes"].items():
         if size >= NODE_STEP:
             anchors.setdefault(key, size)
-    return report, {"measurement": compact_measurement(current), "anchors": anchors, "family_state": family_state}
+    return report, {"day": day, "base": compact_measurement(old or current),
+                    "measurement": compact_measurement(current), "anchors": anchors, "family_state": family_state}
 
 
 def budget_line(report):
@@ -267,12 +279,15 @@ def budget_line(report):
     excess = size - BUDGET
     line = (f"Workflowy: {size / MB:.1f} MB of text against a 50 MB budget ({size / BUDGET:.2f}×; "
             + (f"{excess / MB:.1f} MB over budget)" if excess > 0 else f"{-excess / MB:.1f} MB under budget)"))
-    if report.get("same_snapshot"):
+    if report.get("rebaseline"):
+        line += f" · rebaseline: {report['rebaseline_reason']}; no joined growth comparison"
+    elif report.get("same_snapshot"):
         line += f" · no new snapshot since {report['snapshot_timestamp']}"
     elif report.get("baseline"):
         line += " · baseline, no growth comparison yet"
     elif report.get("net_bytes") is not None:
-        line += (f" · net {report['net_bytes'] / MB:+.2f} MB, additions +{report['added_bytes'] / MB:.2f} MB"
+        line += (f" · net {report['net_bytes'] / MB:+.2f} MB, additions +{report['added_bytes'] / MB:.2f} MB,"
+                 f" removed {report['removed_bytes'] / MB:.2f} MB"
                  f" since {report['since']}")
     line += f" · snapshot {report['snapshot_timestamp']}"
     if report.get("repeat_bytes"):
@@ -285,6 +300,10 @@ def budget_line(report):
 
 def report_text(report, report_path):
     lines = [budget_line(report)]
+    if base := report.get("base"):
+        lines.append(f"Comparison base: {base['snapshot_path']} · epoch {base['epoch_number']} · "
+                     f"snapshot {base['snapshot_timestamp']} · total {base['text_bytes']:,} bytes. "
+                     f"Current total: {report['text_bytes']:,} bytes.")
     if report.get("same_snapshot"):
         lines.append("No growth claim is made from the same snapshot.")
     if report.get("interval_days") is not None:
@@ -350,7 +369,7 @@ def retain_notice(folder, day, text, report_path):
 
 
 def prune(folder, notices, today):
-    """Fourteen calendar nights; undelivered reports and notices wait for a Manager."""
+    """Thirty calendar nights; undelivered reports and notices wait for a Manager."""
     cutoff = (today - timedelta(days=KEEP_NIGHTS - 1)).isoformat()
     for child in ("nights", "reports"):
         for path in (folder / child).glob("*"):
@@ -428,17 +447,33 @@ def failure(folder, notices, now, error, *, extra_lines=()):
 #   id=oc-wfsize@run_nightly,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Measure the text cache before calling the relay's read-only root report, then retain the budget line, maps and fourteen-night history. Root findings join the same Manager notice even on a size failure; size baselines and unchanged pages stay quiet, and relay report failures never stop the archive run.,
+#   comment=Measure the text cache and compare against one named previous-night base, keeping it on same-day reruns. Retain thirty nights and publish the base total additions removals net and explicit rebaseline in reports and status; a missing unreadable or reset state starts a labelled baseline. Relay findings still share the existing notice and no size failure stops the archive run.,
 # ]
 def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
-    """Isolate relay-report errors and keep its findings even if the separate size measurement fails."""
+    """Publish an auditable nightly comparison and isolate relay and size failures from archiving."""
     path = None
     relay_lines = None
     try:
         saved = folder / "state.json.gz"
-        previous = read_json(saved) if saved.exists() else None
+        reason = None
+        try:
+            previous = read_json(saved) if saved.exists() else None
+        except (OSError, ValueError, EOFError) as error:
+            previous = None
+            reason = f"saved comparison state is unreadable ({type(error).__name__})"
+        prior_reports = sorted((folder / "reports").glob("????-??-??.json"))
+        latest = read_json(prior_reports[-1]) if prior_reports else None
+        if previous is None and latest is not None:
+            reason = reason or "saved comparison state is missing"
+        elif previous is not None:
+            if not isinstance(previous, dict) or "day" not in previous or "base" not in previous:
+                reason = "saved state has no named nightly base"
+            elif latest is None or measurement_identity(previous["measurement"]) != measurement_identity(latest):
+                reason = "saved comparison state was reset without a matching nightly report"
+            elif measurement_identity(previous["base"]) != latest.get("base"):
+                reason = "saved comparison base was reset"
         current = measure(runtime)
-        report, state = compare(current, previous, now)
+        report, state = compare(current, previous, now, rebaseline_reason=reason)
         relay_lines = relay_artifact_lines()
         if relay_lines:
             report["relay_artifacts"] = relay_lines
@@ -450,7 +485,9 @@ def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
         write_json(folder / "nights" / f"{day}.json.gz", state["measurement"])
         write_json(saved, state)
         line = budget_line(report)
-        write_json(folder / "status.json", {"line": line, "budget_line": line, "checked_at": stamp(now),
+        comparison = {k: report[k] for k in ("base", "baseline", "rebaseline", "rebaseline_reason", "since",
+                                             "added_bytes", "removed_bytes", "net_bytes")}
+        write_json(folder / "status.json", {**comparison, "line": line, "budget_line": line, "checked_at": stamp(now),
                                           "snapshot_timestamp": report["snapshot_timestamp"],
                                           "epoch_number": report["epoch_number"], "text_bytes": report["text_bytes"],
                                           "node_count": report["node_count"], "report": str(report_path)})
@@ -475,7 +512,7 @@ def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
 #   id=oc-wfsize@status,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Read only the small stored nightly result for oc.sh managers, never the daemon cache. An absent or unreadable result is unknown, and an overdue run is named beside its last observed budget reading.,
+#   comment=Read the small stored nightly result including its named base total additions removals net and rebaseline marker, never the daemon cache. An absent or unreadable result is unknown and an overdue run is named beside its last observed budget reading.,
 # ]
 def status(folder=None, now=None):
     folder, now = folder or state_dir(), now or datetime.now(UTC)

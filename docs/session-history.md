@@ -49,8 +49,8 @@ The old daily copy, `marks/`, is retired: never read and may be deleted.
 The working SQLite stores stay in WSL. Missing archive, export and ledger paths
 are created by their writers; readers treat an absent archive or ledger as empty. A **missing archive
 is never started empty over its backups**: every writing verb (`sweep`, `capture`, `seals`,
-`export`, `archive`, `prune`, and so the seal's detached child and the pane's
-sweep child) first rebuilds it from the images in `export_dir` (`seed_missing`,
+`export`, `archive`, `prune`, and so the seal's detached child and the daily
+sweep) first rebuilds it from the images in `export_dir` (`seed_missing`,
 the same path as `rebuild`); a bad image stops the writer instead. Republishing a
 month never drops a conversation that is in the old image but has no archive row
 at all: it is carried over verbatim (the header's `carried` count). Two archive runs may overlap: SQLite
@@ -101,7 +101,7 @@ bash scripts/oc.sh history archive --session antigravity:agy-UUID
 bash scripts/oc.sh history archive --all --dry-run
 bash scripts/oc.sh history sweep
 bash scripts/oc.sh history capture      # what the 15-minute timer runs
-bash scripts/oc.sh history install-capture [--dry-run]   # install just that timer, or compare unit files
+bash scripts/oc.sh history install-capture [--dry-run]   # capture, daily sweep and census pairs, or compare unit files
 bash scripts/oc.sh history verify --all
 bash scripts/oc.sh history verify --program ABC123
 bash scripts/oc.sh history verify --session opencode:ses_ID
@@ -200,7 +200,9 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    seal-node creation time is not the age. The seal note is the one the index
    line names (for an archived root, in the seals Dock), else the root pointer's;
    both notes are HTML-unescaped before parsing, since some are stored with
-   `&quot;`. Sealed less than `trim_sealed_days` ago, the program stays whole.
+   `&quot;`. The age starts at the later of `sealed_at` and `meta.keep_rule_since`,
+   which the first Keep sweep writes once. Older sealed programs therefore get
+   seven days from activation; the plan prints each sealed program's `eligible_at`.
    **A program that is not sealed** (no ledger line: never sealed, or reopened)
    is trimmed one conversation at a time: **a conversation goes once it has ended
    and its last activity is at least `trim_program_idle_days` (7) before the
@@ -220,8 +222,8 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    series' state file names (`~/.local/state/opencode-companion/relay/`, since a
    BACK resumes that seat); a session whose socket holds a `## PARTIAL`; a live
    wait's target or holder (R3); a current Manager (R5); a session ★ (R4). A
-   program ★ does not hold a program that is not sealed (every program is
-   starred at birth). `#oc-persist` (R6) holds the whole program, and so does
+   program ★ does not hold a program that is not sealed. New programs are no
+   longer starred at birth. `#oc-persist` (R6) holds the whole program, and so does
    anything unreadable: the host listing, OpenCode's status, the relay files,
    `freestanding_keeps`, the root note, its `program_interface` or `quick_state`,
    its ConductorState (by the `program_interface.state` pointer, else the one
@@ -234,8 +236,9 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    existing busy and owner-proved-gone predicates; OpenCode uses its
    active-session API.
 4. **R4:** the ★ store must be present, readable, parseable and carry `lineage`;
-   otherwise every program is held. With that standing, a program ★ holds a
-   sealed program whole, and nothing in a program not sealed. A session ★ means
+    otherwise every program is held. With that standing, a program's **Keep**
+    mark holds a sealed program whole (`program is kept`), and so does its
+    program ★ (`program is starred`), by Dan's ruling. A session ★ means
    "find this again": it does not hold a sealed program's trimming and stays
    set, with the History copy and full original kept; it does keep a
    conversation of no program, or of a program not sealed, live.
@@ -247,8 +250,9 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    OpenCode children and the Claude subagent folder. A kept child keeps its
    ancestors, and an unarchived live member reports `not-archived`.
 
-The report ends with the explicit Managers / unsealed / pinned / unverified
-check. Cheap exclusions name known archive/OpenCode members; the host is read
+The report ends with Managers / unsealed / held units / unverified counts.
+`held_units` (Kept or starred programs and session ★s) is informational, not a trim gate.
+Cheap exclusions name known archive/OpenCode members; the host is read
 once for every record of no program or of a program not sealed, and for a
 sealed program only once it passes the ledger-age and current-seal checks. A
 program not sealed with trims shows the newest activity it was measured from.
@@ -259,7 +263,10 @@ files the run would write.
 
 Trimming has been on in the repository config (`trim_enabled: true`) since
 2026-10-31. An explicit `history prune` uses the same rules. There is no
-confirmation, force flag, batch cap or cooling-off delay. Automatic sweeps keep
+confirmation, force flag or batch cap; the first Keep sweep starts the seven-day
+activation clock and sends its actual grouped plan, including dated holds, once
+through the Manager on duty (`meta.keep_rule_card_at`). It is a notice, not a
+standing item. Automatic sweeps keep
 conversations restored by hand (and any ancestors whose deletion would remove
 them), on both backends. Explicit `history prune` may still trim them. The
 durable `restored_at` fact survives recapture, backup and archive rebuild;
@@ -417,22 +424,23 @@ After a successful seal capture and ledger append attempt, `oc_seal.run` starts
 It never waits for the child, and a start failure does not change the seal's
 return code or undo its capture/pointer.
 
-`server.main()` starts one `HistorySweep` daemon thread, never at module import.
-It does no archive work for `sweep_start_delay_minutes`, then checks every
-`sweep_check_minutes`. An absent archive or a `meta.last_sweep_at` older than
-`sweep_every_hours` is due. The check reads just that one meta row read-only;
-the work is a child process under `nice -n 19` and, when installed, `ionice -c3`.
-Only the sweep thread waits for it. Child failures wait for the next scheduled
-check, not an immediate retry.
+**The daily sweep runs without the App:** `oc-history-sweep.{service,timer}`
+runs `oc.sh history sweep` daily, with `Persistent=true`, idle I/O priority and
+a four-hour service timeout. The App's `HistorySweep` thread and its start are
+removed; no App flag retains a second scheduler. Until an already-running App
+restarts, its loaded thread can still launch a sweep, but the maintenance lock
+prevents two sweeps from running together.
 
 **The 15-minute capture runs without the App:** the system units
 `oc-history-capture.{service,timer}` (in `scripts/systemd/`, installed in
 `/etc/systemd/system`) run `oc.sh history capture` at :10, :25, :40 and :55, five
 minutes before each `wsl-backup-15m` run copies History's database (`docs/backup.md`,
 group D). Standard setup (`oc.sh backup units --install`) installs and enables
-the pair. To install just this pair, run `bash scripts/oc.sh history install-capture`
-from the checkout you want systemd to use, as the user who runs History (it uses
-`sudo -n` itself). It is safe to rerun; `--dry-run` only compares the unit files.
+all three pairs from `history_capture_units.UNIT_PAIRS`: capture, daily sweep
+and census. The same installer is `bash scripts/oc.sh history install-capture`,
+run on the Manager's word as the user who runs History (it uses `sudo -n`
+itself). Every unit uses the canonical stable launcher for published `origin/main`.
+It is safe to rerun; `--dry-run` only compares the unit files.
 Check `oc.sh history status` for `capture_timer` and `capture_state`, or
 `journalctl -u oc-history-capture.service` for individual runs.
 
@@ -446,7 +454,8 @@ already-running legacy sweep excludes capture until natural exit, with no
 marker check or compatibility race. Capture never waits on either admission
 lock; another capture or a legacy exclusive holder causes the existing expected
 skip (exit 0). Maintenance waits up to 15 minutes per lock acquisition, then exits
-1; a sweep that cannot start writes no `last_sweep_at`, so the App checks again.
+1; a sweep that cannot start writes no `last_sweep_at`, so the next timer run
+takes it.
 
 **Publication locks protect only the keys being trimmed**, under
 `lock_dir/history-sessions/`. Every session writer tries its key without waiting;
@@ -470,7 +479,11 @@ publication lock.
 
 A sweep archives changed sessions idle at least `sweep_idle_hours`, refreshes
 unit seal metadata, publishes every missing/stale export, and records its counts
-and completion time. Only when `trim_enabled` is true does it then call
+and completion time. The trim also records `last_trim_at` and `last_trim`
+(`trimmed`, `held` by rule, `failed`) in `meta`, shown by `history status`.
+Each sweep atomically publishes `dirname(archive_path)/trim-status.json` for
+the census's `history:trim` line, with UTC times and explicit failure status.
+Only when `trim_enabled` is true does it then call
 the same trim executor; when false it adds no trim plan or host/Workflowy call.
 Within one trim run, relay state files are listed, reread and hashed at every
 recheck. Only decoding and session-id extraction from identical bytes are reused;
@@ -493,12 +506,11 @@ ships false, with `trim_plans_keep` 3. Errors or overlapping passes can leave
 surplus; the next successful quiescent writer converges, without bounding growing
 plan bytes (later W3-U4/U5 work). No end-of-command rotator or new restart is added.
 
-The CLI and seal trigger activate when these scripts are merged. An existing
-daily thread uses updated scripts for its next child; a running child keeps its
-loaded code until it exits. The thread itself starts at the Manager App's normal
-start or restart; its first production
-backfill waits at least the configured start delay. No service is restarted by
-the archiver. Trimming scripts activate on merge; `forget` activation is the
+The CLI and seal trigger activate on publication. An existing App's daily
+thread uses published scripts for its next child until the App restarts without
+that thread; the new sweep timer starts only when the Manager installs the
+units. A running child keeps its loaded code until it exits. No service is
+restarted by the archiver. Trimming scripts activate on publication; `forget` activation is the
 Manager's host restart, never something this command performs. Conversation
 trimming (`prune`) is separate from the explicit empty-sid `junk` command.
 
@@ -515,8 +527,7 @@ types use their defaults and are listed once by `history status`.
 | `view_window_days` / `view_wide_window_days` | 7 / 30 |
 | `idle_unsealed_days` | 90 |
 | `universe_idle_scan_minutes` | 10 |
-| `sweep_idle_hours` / `sweep_every_hours` | 24 / 24 |
-| `sweep_start_delay_minutes` / `sweep_check_minutes` | 10 / 15 |
+| `sweep_idle_hours` | 24; the scheduler is the daily system timer |
 | `export_grain` | `"month"` (`"year"` is also supported) |
 | `archive_path` / `export_dir` | The paths above |
 | `originals_dir` | `"full-originals"`: relative = a folder under `export_dir` (so it follows the backup folder); an absolute path stands alone |
@@ -792,7 +803,9 @@ drive backup). One gzip tar per conversation, filed by the UTC month of its
 Each file is written to a temp file in its month folder, fsynced, atomically
 replaced, then read back member by member against the SHA-256 of what was
 read; a failed file is removed. Writing again (a retried action) replaces it
-whole. JSON is written with ASCII escapes, so lone UTF-16 code units in cropped
+whole. A later sweep removes only hidden `.*.tmp` files older than a day in the
+originals' month folders, including files left by a killed publication.
+JSON is written with ASCII escapes, so lone UTF-16 code units in cropped
 tool output survive exactly. `history status` counts them (`originals`,
 `originals_bytes`). `rebuild`, `status`'s export count, `export` and the V3 index
 read only top-level `session-history-*` files and never see this subfolder.

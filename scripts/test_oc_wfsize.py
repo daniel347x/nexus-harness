@@ -293,20 +293,69 @@ def test_measurement_failure_is_visible_but_does_not_replace_baseline_or_spam(tm
     assert len(sent) == 1
 
 
-def test_retention_is_fourteen_calendar_nights_and_preserves_an_undelivered_report(tmp_path):
+def test_retention_is_thirty_calendar_nights_and_preserves_an_undelivered_report(tmp_path):
     folder, notices = tmp_path / "state", tmp_path / "schedule"
-    for ago in range(20):
+    for ago in range(40):
         day = (NOW - timedelta(days=ago)).date().isoformat()
         size.write_json(folder / "nights" / f"{day}.json.gz", {"nodes": {}})
         size.write_json(folder / "reports" / f"{day}.json", {})
-    pending_day = (NOW - timedelta(days=18)).date().isoformat()
+    pending_day = (NOW - timedelta(days=38)).date().isoformat()
     path = size.retain_notice(notices, pending_day, "A retained size notice.", folder / "reports" / f"{pending_day}.json")
     size.prune(folder, notices, NOW.date())
-    assert len(list((folder / "nights").glob("*"))) == 15  # 14 current nights and one pending report's measurement
+    assert len(list((folder / "nights").glob("*"))) == 31  # 30 current nights and one pending report's measurement
     assert path.exists()
     path.with_suffix(".seen").touch()
     size.prune(folder, notices, NOW.date())
-    assert len(list((folder / "nights").glob("*"))) == 14 and not path.exists()
+    assert len(list((folder / "nights").glob("*"))) == 30 and not path.exists()
+
+
+def test_each_night_names_one_base_and_same_day_reruns_keep_it():
+    base = measured(records(node(4, 200_000), node(5, 500_000)))
+    _, state = size.compare(base, None, NOW)
+    first = measured(records(node(4, 250_000), node(6, 100_000)), 1)
+    report, state = size.compare(first, state, NOW + timedelta(days=1))
+    identity = {k: base[k] for k in ("snapshot_path", "snapshot_timestamp", "epoch_number", "text_bytes", "node_count")}
+    assert report["base"] == identity
+    assert (report["added_bytes"], report["removed_bytes"], report["net_bytes"]) == (150_000, 500_000, -350_000)
+    rerun = measured(records(node(4, 275_000), node(6, 100_000)), 1)
+    rerun["snapshot_path"] = "/synthetic/later-same-day.json"
+    rerun["snapshot_timestamp"] = size.stamp(NOW + timedelta(days=1, hours=1))
+    report, state = size.compare(rerun, state, NOW + timedelta(days=1, hours=1))
+    assert report["base"] == identity
+    assert (report["added_bytes"], report["removed_bytes"], report["net_bytes"]) == (175_000, 500_000, -325_000)
+    assert report["base"]["text_bytes"] + report["net_bytes"] == report["text_bytes"]
+    assert report["added_bytes"] - report["removed_bytes"] == report["net_bytes"]
+    text = size.report_text(report, Path("/synthetic/report.json"))
+    assert base["snapshot_path"] in text and f"{base['text_bytes']:,} bytes" in text
+    next_night = measured(records(node(4, 280_000), node(6, 100_000)), 2)
+    report, _ = size.compare(next_night, state, NOW + timedelta(days=2))
+    assert report["base"]["snapshot_path"] == rerun["snapshot_path"]
+    assert report["added_bytes"] == 5_000
+
+
+@pytest.mark.parametrize("reset", ["missing state", "unreadable state", "reset base"])
+def test_nightly_rebaseline_is_explicit_and_never_claims_an_unjoined_trend(tmp_path, monkeypatch, reset):
+    folder, notices = tmp_path / "state", tmp_path / "schedule"
+    monkeypatch.setattr(size, "measure", lambda *a: measured(records(node(4, 100_000))))
+    size.run_nightly(folder, notices, NOW)
+    saved = folder / "state.json.gz"
+    if reset == "missing state":
+        saved.unlink()
+    elif reset == "unreadable state":
+        saved.write_bytes(b"not a gzip state")
+    else:
+        changed = measured(records(node(4, 900_000)))
+        _, state = size.compare(changed, None, NOW)
+        size.write_json(saved, state)  # A state reset that did not publish a matching report.
+    monkeypatch.setattr(size, "measure", lambda *a: measured(records(node(4, 950_000)), 1))
+    size.run_nightly(folder, notices, NOW + timedelta(days=1))
+    report = size.read_json(folder / "reports" / "2026-12-04.json")
+    assert report["baseline"] and report["rebaseline"] and report["rebaseline_reason"]
+    assert report["added_bytes"] is report["removed_bytes"] is report["net_bytes"] is None
+    assert report["base"]["text_bytes"] == report["text_bytes"]
+    assert "rebaseline" in size.budget_line(report)
+    reading = size.status(folder, NOW + timedelta(days=1))
+    assert reading["rebaseline"] and reading["base"] == report["base"]
 
 
 def test_notice_overflow_is_explicit_and_keeps_report_pointer():

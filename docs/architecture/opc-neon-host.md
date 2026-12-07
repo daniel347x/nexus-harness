@@ -3,7 +3,7 @@
 Beacon topic: `opc-neon-host`. Related topics reviewed: `opc-seat-lifecycle`
 ([lifecycle diagram](opc-seat-lifecycle.md)) and `opc-neon-usage`
 ([usage diagram](opc-neon-usage.md)). This describes existing behavior, not a target design.
-Source baseline: `4b5f1b6d21d3f65cb1badb906b965fa4d836ad3d`.
+Source baseline: `6a9e1839` with part 1's leg R2-card ([ap:NQ6Z23] §6 R2: the stored card and read path).
 
 ## One host, a separate native owner
 
@@ -13,50 +13,72 @@ not Claude `cc-` identities or OpenCode `ses_` identities.
 
 ```mermaid
 flowchart TD
-    CLI["oc_seat / oc_launch / oc_agy"]
-    App["Manager App: list, conversation, Refine, Send"]
-    Engine["Program Core: HostAntigravity feed and seat_turn"]
-    Host["Host.dispatch: antigravity method"]
-    Runtime["Runtime.dispatch on the core asyncio loop"]
-    Stored["changes / select / inputs / events / turn_reply / receipt"]
-    Live["state / context: observation and reconciliation"]
+    subgraph CALLERS["Callers: every request carries caller and operation labels"]
+        CLI["oc_* scripts: waits, steer, seat, desk"]
+        APP["Manager App"]
+        KEEP["Engine keeper: Meta feed"]
+        HIST["History capture, memory ingest"]
+        HOOK["Neon hooks: per-callback hook.py"]
+        CTX["Neon context MCP: per-generation context_mcp.py"]
+    end
+    DOOR["Host.dispatch: antigravity method, on the core loop"]
+    subgraph CORE["Host core loop"]
+        AR["agy_reads.answer: state, list (filter required), changes, select, unbound context; stored rows only, never writes, never computes a card"]
+        RT["Runtime.dispatch: launch, send, close, fork, resume, load, bound context, _hook, _hook_emitted"]
+        RO["Runtime.reconcile_owned(view): the one observe-and-reconcile sequence: the live session at a native boundary; a shadow view for the observer"]
+        OB["Runtime.observer_tick: one request a tick; Runtime.apply_frame applies a shadow job's frames, each checked against records_version"]
+        SC["Runtime.store_card: compare-and-set on agy_versions.version"]
+        BF["Host.lifecycle_tick: Runtime.backfill_tick, one marked execution a tick"]
+        LEGACY["inputs, events, turn_reply, receipt: stored reads still on Runtime (R3, R4)"]
+    end
+    PUB["Runtime.card_publisher: card_body and its context report in a worker thread, own read-only connection"]
+    SH["agy_observer_worker process: the stat, then reconcile_owned on a shadow view (read-only snapshot, buffered puts); frames of at most 200 puts and 1 MiB; one job at a time; killed and restarted when a job stalls"]
+    subgraph DB["host.sqlite3: one writer, the core"]
+        T1["agy_records, agy_versions: written only on change; a changed write marks agy_backfill.card = 0; triggers move records_version"]
+        T2["agy_cards: one stored card per execution, at its version"]
+        T3["agy_backfill: persistent card marks; agy_meta.derived_version"]
+    end
     Owner["Native: one ACP writer, stdout and stderr drains, exit observer"]
-    DB["Store: agy_records, agy_events, agy_meta, agy_versions"]
-    Sync["Store batch commit to Syncer: inline durability on ordinary commits"]
-    Front["agy acp --process-per-session"]
-    Worker["Native conversation worker: agy acp --worker"]
-    Context["Per-generation context_mcp.py process"]
-    Hook["Per-callback hook.py process"]
-    NativeFiles["Native transcript_full.jsonl and background-task artifacts"]
-    Retained["Generation files: channels, exact transcript bytes, hooks, result artifacts"]
-
-    CLI --> Host
-    App --> Host
-    Engine --> Host
-    Host --> Runtime
-    Runtime --> Stored
-    Runtime --> Live
-    Runtime --> Owner
-    Stored --> DB
-    Live --> NativeFiles
-    Live --> DB
-    Live --> Retained
-    Owner --> DB
-    Owner --> Retained
-    DB --> Sync
+    Front["agy acp --process-per-session, its worker, context MCP and hooks"]
+    CLI --> DOOR
+    APP --> DOOR
+    KEEP --> DOOR
+    HIST --> DOOR
+    HOOK --> DOOR
+    CTX --> DOOR
+    DOOR -->|"stored Neon operations"| AR
+    DOOR -->|"boundaries and mutations"| RT
+    DOOR --> LEGACY
+    AR -->|"read only"| DB
+    RT --> RO
+    RT --> Owner
     Owner <-->|"ACP frames over FIFO and files, or legacy pipes"| Front
-    Front --> Worker
-    Worker --> Context
-    Worker --> Hook
-    Worker --> NativeFiles
-    Context -->|"bound context operation"| Host
-    Hook -->|"_hook, then _hook_emitted"| Host
+    RO -->|"writes mark the card"| T1
+    Owner --> T1
+    T3 -->|"marked, newest write first"| PUB
+    BF --> PUB
+    PUB --> SC --> T2
+    SC -->|"new version; clears the mark"| T3
+    OB -->|"next candidate"| SH
+    SH -->|"frames, records_version read"| OB
+    OB -->|"agy_put_encoded: marks the card as any write does"| T1
 ```
 
-All Antigravity requests reach the core loop, not the Claude Reader processes.
-Synchronous parsing, JSON decoding, projection, file I/O and ordinary commit syncs
-occupy that loop. Async lifecycle operations also run there, but yield while awaiting
-ACP, locks or durability; they are not entirely synchronous calls.
+All Antigravity requests reach the core loop, not the Claude Reader processes; the
+Reader takes the stored reads at R4 ([ap:NQ6Z23] §6). Part 1's R2 makes every Neon read
+a stored lookup (`agy_reads.answer`): it observes nothing, writes nothing and computes no
+card or report (N1). Observation happens only at native boundaries, in
+`Runtime.reconcile_owned`: the hook, `Native.prompt_response`, the bound `context`,
+`Native.exited` and a fork's source session. A changed `Store.agy_put` marks the
+execution's card in its own transaction; the card publisher computes it off the loop and
+stores it by compare-and-set. Until it does, reads answer `phase: unknown` with
+`card_pending` or `card_stale`. Evidence that lands after a session's last boundary is
+completed by the owner-side observer (below): its worker process runs the same
+`reconcile_owned` on a shadow view, and the loop only applies the result in checked frames.
+
+Synchronous parsing, JSON decoding, file I/O and ordinary commit syncs at native
+boundaries still occupy the core loop. Async lifecycle operations also run there, but
+yield while awaiting ACP, locks or durability.
 
 ### Birth, attachment and retained ownership
 
@@ -109,7 +131,7 @@ runtime-level evidence. The phase is their host projection, not a native single 
 API. Current compatibility parsers still match native text wrappers and task markers;
 the design must not describe all present evidence as typed or inference-free.
 
-## Delivery and its read-that-writes path
+## Delivery, the boundary sequence and the stored card
 
 ```mermaid
 flowchart LR
@@ -117,42 +139,98 @@ flowchart LR
     Retain["Delivery.retain: immutable original and optional chunk manifest"]
     Prepare["PreInvocation: Delivery.prepare commits ordered injectSteps"]
     Emit["_hook response, then _hook_emitted"]
+    Boundary["Native boundary: hook, prompt response, bound context, exit, fork source"]
+    Owned["Runtime.reconcile_owned(view)"]
     Observe["Transcript.observe: strict completed prefix and checkpoints"]
     Proof["verify_native_delivery: exact ranges and consuming invocation"]
     Reconcile["Delivery.reconcile: result and batch state"]
-    Put["Delivery.put"]
-    Store["Store.agy_put: on change only: JSON body, version and commit"]
+    Store["Store.agy_put: on change only: JSON body, version, card mark, commit"]
     Sync["Syncer._sync_hook to _inline: raw files and log fsync"]
-    Read["Runtime.state or bound context"]
+    Pub["Runtime.card_publisher: card_body in a worker thread"]
+    Card["Runtime.store_card: agy_cards at a new version"]
+    Read["agy_reads.answer: stored card, record and one receipt"]
     Post --> Retain --> Prepare --> Emit
-    Observe --> Proof --> Reconcile
-    Read --> Observe
-    Read --> Reconcile
-    Reconcile --> Put --> Store --> Sync
+    Boundary --> Owned --> Observe --> Proof --> Reconcile
+    Owned --> Store
+    Reconcile --> Store --> Sync
+    Store -->|"mark"| Pub --> Card
+    Card --> Read
 ```
 
+`Runtime.reconcile_owned` is the one observe-and-reconcile sequence (N2): it observes
+the transcript, reconciles delivery, runs the missing-hook check, receipts and background
+tasks, saves the record and, last, marks the stored source `reconciled: true`. A hook runs
+it where its old observe-and-reconcile pair sat, before the handling that consumes it
+(PreInvocation's `prepare` checks its continuity, Stop reads its last step), so a result
+or batch that hook's own handling writes is rechecked at the next boundary.
 `Delivery.reconcile` rewrites result observation fields even without new native
-progress, scans every batch, rechecks result ranges, and writes batch states.
-Its `reconcile_inline` path also rereads retained originals to verify inline delivery.
-`Delivery.put` is intentionally visible in this slice despite being a thin wrapper:
-it is the consequential boundary from a status read into durable writes.
-`Store.agy_put` writes only on change: it reads the stored body by key first, and a
-body whose JSON text equals it returns with no statement, commit, version bump or sync
-(part 1 R1, [ap:HD87GC]). Each changed write advances the execution's backend change
-version. Ordinary batch commits invoke the shared sync hook; `_inline` may wait on its
-raw lock and fsync on the calling thread.
+progress, scans every batch, rechecks result ranges, and writes batch states; its
+`reconcile_inline` path rereads retained originals. `Store.agy_put` writes only on
+change (part 1 R1, [ap:HD87GC]); a changed write advances the execution's version and
+sets `agy_backfill.card = 0` in the same transaction, then wakes the publisher.
+Ordinary batch commits invoke the shared sync hook; `_inline` may wait on its raw lock
+and fsync on the calling thread.
 
-`Transcript.observe` reads and verifies the native file prefix, retaining exact bytes
-and normalized native records. `context_report` then decodes **all native records for
-this execution**, filters the current generation and chooses its latest completed
-planner invocation. It is not an all-execution native-record scan on every context
-call. The generic unscoped `agy_records(kind)` does scan all executions of that kind.
+**The stored card** (§5.5, §5.7). `agy_reads.card_body` is the one card function and the
+only writer of `agy_cards.body`: record identity and writer occupancy, the `work_status`
+projection of the full delivery report (an unreconciled source reads
+`observation_pending`), that report bounded to scalars and id lists of at most 200 ids
+(`delivery_report`), and `context`, the context report. The publisher runs it, newest write
+first and at most two at once, in a worker thread over its own read-only connection; the
+loop then writes it only if `agy_versions.version` is unchanged, giving the execution a
+new version so a `changes` reader sees publication as a change. Failures keep the mark and
+back off to 60 s; `Runtime.backfill_tick` publishes marks kept across restarts.
+`launch`, `fork`, `resume`, `load` and `close` await their own card off the loop before
+answering the stored `state`.
+
+The context report is computed in `card_body` at publication, not stored with the
+execution record: the Conductor's ruling (DECISION [ap:MBACWL] item 1), a named deviation
+from §5.5/§5.6. It decodes **all native records for this execution**, off the loop, and
+carries the publication's clock and age. The bound `context` (the generation's own
+helper) still runs `reconcile_owned` and computes its report fresh; the unbound `context`
+answers the card's report, or `card_pending` until this generation's card is published.
 
 Context occupancy is one completed invocation's input plus cache read, not cumulative
 traffic, ACP prompt aggregate usage, an account quota or a guaranteed native capacity.
 The planning reference is 498,303 tokens, with advisory preparation at 0.90 and strong
 landing concern at 0.95 unless the launch supplies its own preparation target.
 The separate usage topic owns account observations and the pooled token diagnostic.
+
+## The owner-side observer: evidence after the last boundary
+
+Part 1 §5.6 ([ap:NQ6Z23] rev 12; built by H1 R2-observer, [ap:4T4TPY]). `Runtime.reconcile_owned(view)` is the
+one observe-and-reconcile sequence. A native boundary runs it on the live session, on the loop. Evidence that
+lands after a session's last boundary (a last line completed, a page left `more to observe`, a task finished in
+its artifact) is completed by the observer, which never runs a step of the sequence on the loop.
+
+```mermaid
+flowchart LR
+    Tick["Host.lifecycle_tick → Runtime.observer_tick: one request a tick, next candidate round-robin; no stat, no stored record decoded"]
+    Worker["agy_observer_worker (one process): stat and due check; read-only snapshot; reconcile_owned on agy_shadow.shadow_view"]
+    Shadow["ShadowStore: snapshot overlaid with the job's puts; agy_put, agy_raw_append, agy_file_put only buffer"]
+    Frames["frames: observation unit, effect units, closing unit; ≤ 200 puts and 1 MiB, or one indivisible unit"]
+    Apply["Runtime.apply_frame, one loop step: attempt, generation, records_version and record-key digests checked; files (exclusive create), capture append, agy_put_encoded"]
+    Store["agy_records; triggers move agy_versions.records_version"]
+    Tick -->|"(sid, generation, attempt), reference, baseline, dues"| Worker
+    Worker --> Shadow --> Frames
+    Frames -->|"non-blocking pipe reads"| Apply --> Store
+    Apply -.->|"a write between frames: the rest is void, the session stays due"| Tick
+```
+
+- **Candidates** (in memory, from the last run's facts): `pending`, `prefix_ok` false, `reconciled` false, a running
+  own turn or task, `observation_pending`, or attached at reconstruction and not yet observed. Due on a stat change
+  once the last boundary is 10 s old, a retry (1, 2, 4 … 60 s while a run ends incomplete), `more to observe`,
+  `reconciled: false`, a running task every 30 s, or adoption. A job that brings nothing new applies nothing.
+- **Unfinished reads unfinished:** `Transcript.observe` writes `source.reconciled: false` with new rows or a changed
+  continuity, the first of several frames carries it, and only the closing frame (or a boundary's run) sets `true`.
+- **Pages:** the observer's observation takes at most 199 rows and 512 KiB, cut after a row or a whole parallel
+  batch; a boundary observes everything, as before. A capture tail beyond the committed offset is cut.
+- **Lifetime:** `Runtime.start` starts the worker, `Runtime.stop` voids the attempt and ends it; a job silent for
+  120 s is retired by a pidfd kill and the worker restarted. `health.antigravity.observer` reports `worker`
+  (`running`, `slow`, `stalled` after five retirements in a row; `starting` between a death and its restart), the
+  counts and the frame maxima, and `loop_ms_max` over the last hour.
+- **What stays history-sized:** the sequence at the four boundaries, the hook's duplicate scan, `missing_hooks` at a
+  hook, attach and start-up reconstruction (P2's H3). The worker's own run reads the whole transcript each job.
 
 ## Every Antigravity operation and its cost
 
@@ -163,36 +241,36 @@ retained native history, R its result history, B its batches and U its input rec
 
 | Operation | Reads | Writes | Store sync | Cost class and known callers |
 | --- | --- | --- | --- | --- |
-| `state` | Execution; native transcript; native/result/batch/call/receipt histories; context | Source/native records, reconciliation, receipts and execution saves when attached to an observed owner | Yes, conditional on reconciliation | History scans and proof work, file I/O and reply copying. `oc_agy.wait`, readiness, info, seat lifecycle; App conversation, authority, Refine and reconnect. |
-| `list` | Only its matches: `execution_ids` by key, or `socket` through the `agy_versions_by_socket` index (Catalog-normalized), then `state` for each | Same as each selected `state` | Yes, conditional | At most 200 rows of multiplied live-state work; neither filter is refused `unfiltered_list` before any read, and more than 200 ids or socket matches `limit_too_large` (part 1 R1, [ap:HD87GC]). `oc_agy.records` with a socket or id filter only (it also refuses an unfiltered call client-side): socket lookup. |
-| `changes` | Indexed changed execution page and each card's stored delivery history | None | No | Indexed page plus result-report work per row, not constant-size metadata only. App list follower, Program Core feed and agy- prefix resolution (`oc_agy.resolve_id`, pages of 200). |
-| `select` | Indexed stored role/program/socket/parent/execution selection and card delivery reports | None | No | Selected rows plus their result histories; no implicit cap. App inventory, Program Core feed, and `oc_agy.select` for launches, Conductor forks and `seat forks` (a host without `select` is refused, never listed whole). |
+| `state` | `agy_reads.stored_state`: the execution record, its stored card and one receipt | None | No | O(1) rows, never byte-capped; a stale or absent card answers `phase: unknown` (`card_stale` / `card_pending`), `delivery.complete: null`. `delivery` is the bounded stored report (no per-result proofs: they stay in the `result` records). `oc_agy.wait`, readiness, info, seat lifecycle; App conversation, authority, Refine and reconnect. |
+| `list` | Only its matches: `execution_ids` by key, or `socket` through the `agy_versions_by_socket` index (Catalog-normalized), then `stored_state` for each | None | No | At most 200 stored rows; neither filter is refused `unfiltered_list` before any read, and more than 200 ids or socket matches `limit_too_large` (part 1 R1, [ap:HD87GC]). `oc_agy.records` with a socket or id filter only: socket lookup. |
+| `changes` | Indexed changed execution page and each execution's stored card | None | No | Indexed page of stored cards; no report is built for a read. App list follower, Program Core feed and agy- prefix resolution (`oc_agy.resolve_id`, pages of 200). |
+| `select` | Indexed stored role/program/socket/parent/execution selection and stored cards | None | No | Selected rows of stored cards; no implicit cap (paging is R4's). App inventory, Program Core feed, and `oc_agy.select` for launches, Conductor forks and `seat forks`. |
 | `inputs` | Execution and all U receipts, sorted by acceptance and UUID | None | No | O(U log U) work and O(U) memory even for an interval. Program Core input observation. |
 | `events` | Execution and all N stored native rows across generations | None | No | O(N log N) sorting and O(N) memory before paging; empty call arrays in this baseline. App conversation and Refine; History adapter. |
 | `turn_reply` | Receipt plus receipt/native histories for turn boundaries and planner text | None | No | History decode and sorting, not a point read. `oc_agy.turn_reply` and socketless `wait_turn` / forks. |
 | `receipt` | Exact execution/message receipt | None | No | Point read plus body size. Send reconciliation and App retained Send. |
-| `context` | Bound/current generation; same transcript and delivery path when attached; completed invocation history | Reconciliation and receipts when attached with a hook reference | Yes, conditional | History/proof/file work; compact output still scans history. Per-session context MCP, `oc_agy.context_of` / info. |
+| `context` | Bound: `reconcile_owned`, then a fresh `context_report` (all of this execution's native records). Unbound: the stored card's report | Bound: the boundary sequence's writes. Unbound: none | Bound: yes, conditional. Unbound: no | Bound is a native boundary (per-session context MCP); unbound is O(1) (`oc_agy.context_of` / info). |
 | `fork_call` | Private generation binding, exact call/control evidence | None | No | Binding validation and stored call evidence. Native Manager self-fork proof. |
-| `launch` | Immutable launch facts, source and executable files | Workspace, generation snapshots, registered execution; scheduled ACP setup | Yes | File creation/hashing plus asynchronously awaited native startup; duplicate launch returns `state`. Seat quick and native Manager/Conductor adapters. |
+| `launch` | Immutable launch facts, source and executable files | Workspace, generation snapshots, registered execution; scheduled ACP setup | Yes | File creation/hashing plus asynchronously awaited native startup; answers the stored `state` once its card is published (off the loop, awaited). Seat quick and native Manager/Conductor adapters. |
 | `send` | Exact receipt, current owner/generation, optional idle gate | Durable input receipt and execution, then scheduled prompt/control/raw writes | Yes | Durable admission followed by ACP round trip; duplicate input reads its receipt without replay. `oc_agy.deliver`, steer/ask and App Send. |
-| `_hook` | Bound native hook, transcript, calls and delivery histories | Raw hook, source/native evidence, work state, hook response and result/batch evidence | Yes | Boundary-driven history scans, proof work and durable response; not a timer poll. Copied `agy_hooks.main`. |
+| `_hook` | Bound native hook; `reconcile_owned` (transcript, calls and delivery histories) | Raw hook, source/native evidence, work state, hook response and result/batch evidence; each changed write marks the card | Yes | Boundary-driven history scans, proof work and durable response; not a timer poll. Copied `agy_hooks.main`. |
 | `_hook_emitted` | Bound hook response and exact response hash | Hook state and emitted batch/result state | Yes | Stored batch/result updates; stdout emission is not native acceptance. Copied `agy_hooks.main`. |
 | `close` | Current record, owner, optional idle gate and process evidence | Closing/closed/timeout records; ACP close and exit evidence | Yes | Native round trip, drains and process wait, bounded by default 30 s. Explicit `oc_agy.close`; internal failed-start close uses `Native.close`. |
 | `fork` | Source state, fork admissibility, transcript and delivery provenance | Child execution, unresolved child delivery, workspace and frontend setup | Yes | Source history/proof scan plus new native session; `oc_agy.fork` and seat fork/self-fork. |
 | `resume` | Ended owner evidence and prior native history | New generation, snapshots and attachment reconciliation; same execution/conversation | Yes | History validation and native startup via `_attach`; explicit reconnect/resume. |
 | `load` | Same attachment evidence and stored native history | Same generation machinery; suppresses loaded history as new spend | Yes | History validation and native startup via `_attach`; explicit load adapter. |
 
-`card` is an internal projection, not a separate dispatch verb. It uses
-`Delivery(create=False).report`, `work_status` and `socket_occupied`, with no native
-file read, context calculation, reconciliation or write. It still scans that
-execution's result history and computes its report before projecting compact fields.
+`card` is not yet a dispatch verb (R4 adds it); the card is stored (`agy_cards`), and every
+stored read answers it with `version` and `card_version` (equal means current).
+`close`, `fork`, `resume` and `load` answer the stored `state` the same way as `launch`.
+`health.antigravity.backfill` = `{cards_pending, order_pending, failures, last_error}`.
 
 ### Pollers and boundary triggers
 
 `oc_agy.wait` and `wait_turn` default to one state read per 5 s; startup readiness
 polls every 0.25 s. The App list follower can run every 1 s while recently requested;
 the engine keeper runs a 5 s pass and pages the stored feed. Conversation and Refine
-requests add live state and history reads; Refine can walk the whole conversation.
+requests add stored state and history reads; Refine can walk the whole conversation.
 These are static call structures, not attribution of the observed aggregate rate.
 
 `agy_hooks.py` is copied to each generation's `hook.py`. Native configured hook events
@@ -239,8 +317,8 @@ raw files, immutable result artifacts or native conversation history.
 ## Scaling and neighboring work
 
 The main scaling boundaries are history-sized parsing and proof work on the shared
-loop; full-history card reports
-behind otherwise indexed feeds; state/list reply size; native file and artifact
+loop at native boundaries (part 1 R2 removed it from reads; the card's report runs in the
+publisher's thread); state/list reply size; native file and artifact
 retention; and one process tree plus host descriptors/tasks per frontend with no
 idle reap. Large output limits do not bound these internal costs.
 

@@ -5,10 +5,12 @@ socket, model turn or new fixture framework is started here.
 """
 import copy
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
-from test_agy_runtime import observation_owner  # noqa: F401
+from claude_headless import agy_reads
+from test_agy_runtime import observation_owner, observe_then_read  # noqa: F401
 
 
 def settle(owner):
@@ -21,7 +23,8 @@ def settle(owner):
     receipt['responded'] = True
     store.agy_put('receipt', record['host_uuid'], receipt, owner.mid)
     owner.session.save()
-    state = owner.runtime.state(record['execution_id'])
+    # The boundary that settles it (reconcile_owned), then the published card: reads below measure stored data only.
+    state = observe_then_read(owner.runtime, owner.session)
     assert state['phase'] == 'done' and state['delivery']['complete']
     assert state['pending_message_uuids'] == []
 
@@ -41,17 +44,16 @@ def count_store_writes(store, monkeypatch):
     return writes, syncs, statements
 
 
-@pytest.mark.parametrize('read', ['card', 'changes', 'select', 'inputs', 'events', 'turn_reply'])
+@pytest.mark.parametrize('read', ['state', 'changes', 'select', 'inputs', 'events', 'turn_reply'])
 def test_u2_stored_neon_reads_write_and_commit_nothing(observation_owner, monkeypatch, read):
     owner = observation_owner
     settle(owner)
     runtime, store, record = owner.runtime, owner.runtime.store, owner.record
     eid = record['execution_id']
-    entry, = store.agy_select('execution_id', eid)
-    calls = {
-        'card': lambda: runtime.card(**entry),
-        'changes': runtime.changes,
-        'select': lambda: runtime.select('execution_id', eid),
+    calls = {  # part 1 R2: the card is no longer a read (it is stored); state is now a stored read too
+        'state': lambda: agy_reads.answer(store.db, 'state', execution_id=eid),
+        'changes': lambda: agy_reads.answer(store.db, 'changes'),
+        'select': lambda: agy_reads.answer(store.db, 'select', by='execution_id', value=eid),
         'inputs': lambda: runtime.inputs(eid),
         'events': lambda: runtime.events(eid),
         'turn_reply': lambda: runtime.turn_reply(eid, owner.mid),
@@ -64,8 +66,8 @@ def test_u2_stored_neon_reads_write_and_commit_nothing(observation_owner, monkey
     finally:
         store.db.set_trace_callback(None)
     # Each read reaches populated evidence, not merely a missing-id early return.
-    if read == 'card':
-        assert answer['phase'] == 'done'
+    if read == 'state':
+        assert answer['phase'] == 'done' and answer['card_version'] == answer['version']
     elif read in ('changes', 'select', 'events'):
         assert answer['rows']
     elif read == 'inputs':
@@ -81,31 +83,36 @@ def test_u2_stored_neon_reads_write_and_commit_nothing(observation_owner, monkey
 
 
 def test_u2_settled_state_rewrites_without_native_progress(observation_owner, monkeypatch):
-    """Sections 2.4 and 7.2 propose removing these writes; today they are not zero. Since part 1 R1 (N6) the six puts
-    of an unchanged settled state commit once: only the source record's observed_at stamp changes. R2 removes it."""
+    """Sections 2.4 and 7.2 proposed removing these writes. Part 1 ([ap:NQ6Z23]) R1 made an unchanged put write
+    nothing (one commit was left: the source's observed_at stamp); R2 makes state a stored read (N1, N2): a settled
+    state now writes nothing, commits nothing, syncs nothing and reads no transcript byte."""
     owner = observation_owner
     settle(owner)
     runtime, store = owner.runtime, owner.runtime.store
     transcript_bytes = owner.path.read_bytes()
     native_rows = store.agy_records('native', owner.record['host_uuid'])
+    opened, original_open = [], Path.open
+    monkeypatch.setattr(Path, 'open', lambda path, *args, **kwargs: (
+        opened.append(path) if path == owner.path else None) or original_open(path, *args, **kwargs))
     writes, syncs, statements = count_store_writes(store, monkeypatch)
     try:
         for _ in range(2):
             writes.clear()
             syncs.clear()
             statements.clear()
+            opened.clear()
             version, commits = store.agy_version(), store.commit_seq
-            state = runtime.state(owner.record['execution_id'])
+            state = agy_reads.answer(store.db, 'state', execution_id=owner.record['execution_id'])
             observed = {
                 'writes': dict(Counter(kind for kind, key in writes)),
                 'commits': store.commit_seq - commits,
                 'sql_commits': sum(sql == 'COMMIT' for sql in statements),
                 'syncs': syncs[:],
                 'version_delta': store.agy_version() - version,
+                'transcript_opens': len(opened),
             }
             assert observed == {
-                'writes': {'source': 1, 'execution': 2, 'result': 2, 'batch': 1},
-                'commits': 1, 'sql_commits': 1, 'syncs': [False], 'version_delta': 1,
+                'writes': {}, 'commits': 0, 'sql_commits': 0, 'syncs': [], 'version_delta': 0, 'transcript_opens': 0,
             }, observed
             assert state['phase'] == 'done' and state['delivery']['complete']
             assert owner.path.read_bytes() == transcript_bytes

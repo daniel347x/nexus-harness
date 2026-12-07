@@ -18,8 +18,9 @@ Invariants (part of the interface): one answer per question, from the rules (``m
 sources that disagree become a ``problem`` naming both, never a silent pick; UNKNOWN is a value and every view lists
 its ``coverage`` (a silent backend is never idle, gone or live for ever); state is a ``Reading`` with its time; a
 singular question never guesses (``running`` is a list); cost follows the answer (the index, or ``fresh=True``'s cold
-read of one program's sources); **read-only**: the five questions never write anything, ``step`` writes only Meta's
-``meta_*`` tables and Meta's journal kinds, ``backfill`` only the session rows the index lacks and the history's two
+read of one program's sources); **read-only**: the five questions never write anything. ``step`` writes Meta's
+``meta_*`` tables and journal kinds, then delegates watch intake to Seats after each commit. ``backfill`` writes only
+the session rows the index lacks and the history's two
 cursor rows, and nothing here writes Workflowy or starts, steers or stops a session.
 Errors: ``NoSuchProgram`` · ``NoSuchSession`` · ``NoSuchSocket``, only when no source has the handle; a dead source
 is coverage, never an exception. **A listing is whole only when its coverage says so:** an answer that lists sessions
@@ -74,7 +75,7 @@ from workflowy_invocation import missed_since, pass_mark
 
 from ..store import Store
 from . import feeds as _feeds
-from . import index, kinds, records as record_kinds, rules, vocab
+from . import index, items as watch_items, kinds, records as record_kinds, rules, vocab
 from .holds import decider
 from .views import (INCOMPLETE, UNKNOWN, ChangeEvent, Changes, Overview, ProgramCard, ProgramView, Reading,
                     RunningLeg, SessionView, SocketSession, SocketView, any_silent, as_json, coverage_entry,
@@ -193,18 +194,20 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,
     #   kind=ast,
-    #   comment=Once per keeper pass, in two meta transactions (P3 Y1I5DT E1.2). A: the OpenCode feed and active ids, its changed sessions planned with their card/1 written by Program Core's card writer (E2.1: running with no read, else one fresh observation; inputs and assignments, turn ends told from the card, all through the OpenCode server, no host call), a few rows from before card/1 given theirs (_card_backfill, never announced), their rows and events, meta_cursors opencode and the history's two records, committed before the Claude feed is first read, so a host that never answers delays no OpenCode card. B: Claude cards and Antigravity stored cards (each row's card/1 through part 2's adapters, its turn end told from it with no host call) and the Workflowy journal with bounded paging and independent coverage; its planning starts from A's sessions and events in memory (ownership, _rebind, _reattribute, turn-end card reads, a Conductor's turn end) and commits Claude and Neon rows and events, session.closed and session.forgotten with typed deciders, attributed landings, programs (A's touched ones bumped here), tenures, legs, kind births and every other cursor; an A row is written again only when B's rules moved it. Births replace inference only; caught per-record errors remain findings, and keeper deadline misses retain unread journal work.,
+    #   comment=Once per keeper pass, in two meta transactions (P3 Y1I5DT E1.2). A: the OpenCode feed and active ids, its changed sessions planned with their card/1 written by Program Core's card writer (E2.1: running with no read, else one fresh observation; inputs and assignments, turn ends told from the card, all through the OpenCode server, no host call), a few rows from before card/1 given theirs (_card_backfill, never announced), their rows and events, meta_cursors opencode and the history's two records, committed before the Claude feed is first read, so a host that never answers delays no OpenCode card. B: Claude cards and Antigravity stored cards (each row's card/1 through part 2's adapters, its turn end told from it with no host call) and the Workflowy journal with bounded paging and independent coverage; its planning starts from A's sessions and events in memory (ownership, _rebind, _reattribute, turn-end card reads, a Conductor's turn end) and commits Claude and Neon rows and events, session.closed and session.forgotten with typed deciders, attributed landings, programs (A's touched ones bumped here), tenures, legs, kind births and every other cursor; an A row is written again only when B's rules moved it. Births replace inference only; caught per-record errors remain findings, and keeper deadline misses retain unread journal work. After each meta commit its watch intake follows in a replayable seats transaction (E2.2): A's and B's open card items, expired dispositions reopened, a socket no-node reading one program_core cause after two passes; the watch cursor commits with its key index.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
         events and cursor, committed before any host call; B, everything else, planned with A's sessions in memory.
-        Birth kinds persist before fallback inference in B's transaction.
+        Birth kinds persist before fallback inference in B's transaction. The watch intake follows each commit on
+        its own replayable seats cursor (Store's module transactions never nest across owners).
 
         Birth facts override guesses only, never deliberate retypes or earlier
         births. An unreadable fact leaves inference and every other feed running.
         """
         now = self.clock() if now is None else now
         index.ensure(self.store)
+        self._watch_socket_reads = {}   # this pass's exact socket reads, reused by E2's two-pass item producer
         report: dict = {"did": [], "errors": []}
         cursors = index.cursors(self.store)
         silent: dict[str, str] = {}
@@ -321,6 +324,7 @@ class Meta:
             if "opencode" in silent:
                 index.set_silent(tx, "opencode", silent["opencode"], now=now)
         written = {sid: dict(row) for sid, row in early.sessions.items()}
+        watch_items.sync(self, now, report, terms=False)
 
         # Part B: everything else, as before; its planning sees A's sessions, events and touched programs in memory
         claude = feed("claude", lambda: _feeds.read_claude(self.feeds["claude"], _load((cursors.get("claude") or {})
@@ -328,7 +332,8 @@ class Meta:
         if claude is not None:
             for card in claude.items:
                 if card.get("id"):
-                    changed[card["id"]] = _claude_row(card, store_identity=(claude.cursor or {}).get("store"))
+                    changed[card["id"]] = watch_items.preserve(
+                        _claude_row(card, store_identity=(claude.cursor or {}).get("store")), card)
             moved["claude"] = (json.dumps(claude.cursor), (claude.cursor or {}).get("store"))
             if claude.reset:
                 report["did"].append("claude: the Catalog's store changed: resynced from 0")
@@ -337,7 +342,8 @@ class Meta:
         if agy is not None:
             for card in agy.items:
                 if card.get("id"):
-                    changed[card["id"]] = _antigravity_row(card, store_identity=(agy.cursor or {}).get("store"))
+                    changed[card["id"]] = watch_items.preserve(
+                        _antigravity_row(card, store_identity=(agy.cursor or {}).get("store")), card)
             moved["antigravity"] = (json.dumps(agy.cursor), (agy.cursor or {}).get("store"))
             if agy.reset:
                 report["did"].append("antigravity: the host's store changed: resynced from 0")
@@ -380,6 +386,7 @@ class Meta:
                                         "not reach Workflowy)")
         plan.merge(self._first_seen_programs(plan, now, report, infer=infer_record))
         self._rehydrate(plan, now, report)
+        watch_items.sockets(self, plan, now, report)
         self._rebind(plan, now)
         self._reattribute(plan, now)
         plan.merge(self._turn_end_cards(plan, now))
@@ -421,6 +428,8 @@ class Meta:
             for name, why in silent.items():
                 if name != "opencode":                  # A's cursor row
                     index.set_silent(tx, name, why, now=now)
+        watch_items.sync(self, now, report)
+        self._watch_socket_reads = None
         if plan.events:
             counts: dict[str, int] = {}
             for kind, _, _ in plan.events:
@@ -1166,7 +1175,7 @@ class Meta:
     #   id=engine-meta@_read_socket,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=Read a socket note and project its newest literal report marker, human pointer, node identity, observation clocks and attributed landing (E7O4O0 §3.2 through _judge_landing: the episode the landing belongs to and the note revision) into a leg row; a landing of an earlier episode does not land the current one. Announce status changes only when requested, with the landing's episode on leg.changed; history reads invent no start or landing time.,
+    #   comment=Read a socket note and project its latest marker, human pointer, identity, clocks and attributed landing into a leg row. During Meta.step retain the definitive found/no-node result for the once-per-cause socket_unresolved producer; a read exception proves no absence. Earlier episodes cannot land the current one; history reads invent no times.,
     # ]
     def _read_socket(self, socket: str, out: "_Plan", now: float, *, announce: bool = True) -> bool:
         """One socket re-read (over the row this pass already holds, else the index's): its status, heading and landing
@@ -1178,6 +1187,8 @@ class Meta:
         (False: nothing learned)."""
         leg = out.legs.get(socket) or index.leg(self.store, socket) or {}
         found = self.feeds["records"].socket(socket)
+        if getattr(self, "_watch_socket_reads", None) is not None:
+            self._watch_socket_reads[socket] = found is not None
         if found is None:
             return False
         on = self._on_socket(socket)
@@ -1545,13 +1556,14 @@ class Meta:
     #   id=engine-meta@Meta.admit_holds,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=P3 E1.5's hold step, the keeper's after Meta.step: inert until the host lists hold (health.implemented for cc-, antigravity_operations for agy-; nothing read, nothing asked). Claude and Neon sessions only: claims (tenure; base while registered in the seat-base map, E1.4) against the holds their cards show, through holds.plan; asks the owner (seat_turn.hold, then seat_turn.release with decider keeper naming the record: a handover, a stand-down, a map handle left), each once a pass (a miss retried next pass); records hold.admitted, hold.released, hold.refused, hold.orphaned (before E2's intake) and its cursors in one meta transaction. An unreadable map changes nothing for bases.,
+    #   comment=P3 E1.5's hold step after Meta.step, inert until hold is advertised. Compare tenure and registered-base claims with stored holds; ask seat_turn once per admit/release, with keeper attribution for recorded endings. Record existing hold.* events and the step cursor, then feed remembered two-pass hold_orphaned causes through the watch queue's program_core intake. An unreadable base map changes nothing for bases.,
     # ]
     def admit_holds(self, now: float | None = None) -> dict:
         """The hold step (P3 [ap:Y1I5DT] E1.5) → ``{did, errors}``. Does nothing while no host lists ``hold``. Claims
         come from Seats' holders and the seat-base map; the sessions whose cards show a standing tenure or base hold are
         found through ``index.session_changes`` (its own version cursor) and remembered (``HOLDS``). Each admit and
-        release is asked once a pass, inside the pass's host leg; a refusal or a miss is tried again next pass."""
+        release is asked once a pass, inside the pass's host leg; a refusal or a miss is tried again next pass.
+        Remembered two-pass orphans enter the watch queue after the hold cursor commits."""
         from . import holds as _holds_mod
         now = self.clock() if now is None else now
         report: dict = {"did": [], "errors": []}
@@ -1640,13 +1652,30 @@ class Meta:
                                                     "version": version, "identity": identity}, sort_keys=True), now=now)
             if current is not None:
                 index.set_cursor(tx, SEATBASES, json.dumps({h: s for s, h in current.items()}, sort_keys=True),
-                                 now=now)
+                                  now=now)
+        watch_items.orphans(self, held, plan.seen, rows, now)
         if out:
             counts: dict[str, int] = {}
             for kind, _, _ in out:
                 counts[kind] = counts.get(kind, 0) + 1
             report["did"].append("holds: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())))
         return report
+
+    # @beacon[
+    #   id=engine-meta@Meta.reaping,
+    #   slice_labels=opc-program-core,opc-watch-items,
+    #   kind=ast,
+    #   comment=Read the watch queue's open count and oldest current item age for the reaping line, without a host call. Resident and past_grace remain the host health.lifecycle reading; a reopened item's age starts at reopened_at.,
+    # ]
+    def reaping(self, now: float | None = None) -> dict:
+        """The queue half of P3 §4.8's reaping line, read-only (including before its additive schema is installed)."""
+        from ..seats import watch
+        now = self.clock() if now is None else now
+        rows = self.store.read("SELECT body FROM seats_items WHERE role=? AND state='new'", (watch.ROLE,)) \
+            if self.store.read("SELECT name FROM sqlite_master WHERE type='table' AND name='seats_items'") else []
+        opened = [json.loads(row["body"]) for row in rows]
+        ages = [max(0.0, now - float(entry.get("reopened_at", entry["item"]["raised_at"]))) for entry in opened]
+        return {"items_open": len(opened), "oldest_item_s": max(ages) if ages else None}
 
     def _tenure_ended(self, role: str, sid: str):
         """Seats' record that ``sid``'s tenure of ``role`` ended (``<ending>:<role>#<number>``: a handover or a

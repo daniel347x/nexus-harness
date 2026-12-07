@@ -35,7 +35,7 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 #   id=engine-seats@Seats,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Seats' one Python interface over the store, the Door and the declarations (config/standing_roles.toml): holder(role) (an elected role's derived holder: the watch is the inbox's while no #mgr-watch page holds it) · deliver(address, text, label=, key=) (resolved to the holder at delivery time; pages and sessions of ended tenures redirect) · resolve · hand_over(role) (prepare, commit, tell) · stand_down · done(role, duty, session=) · health(role) · holds(role, session) (§14.3's refusal) · step(now) (the keeper's: recovery, every duty, the coverage notice) · housekeeping(now).,
+#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour Dan cards, every existing duty kind and coverage notices; housekeeping prunes ended work. Watch dispositions use the existing holder refusal and classifying Manager ingress.,
 # ]
 class Seats:
     """The standing seats on one store, as the declarations name them."""
@@ -102,11 +102,11 @@ class Seats:
     #   id=engine-seats@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Seats' step in the keeper's pass (§5 step 3): recovery when the keeper asks (proof only, §14.2), then every declared duty of every role through the duty-kind registry (wake and nudge on the holder now, the inbox's batch one state per pass), then the watch's coverage notice (§16). Each part is caught on its own, so one role's failure never stops another's; → {did, errors}.,
+    #   comment=Seats' step in the keeper's pass (§5 step 3): recovery when asked, the watch queue's 24-hour Dan cards (P3 E2.5), every declared duty through the existing wake/nudge/batch registry, then the watch's coverage notice. Each part is caught independently so one role's failure never stops another's; → {did, errors}.,
     # ]
     def step(self, now: float | None = None, *, boot_at: float | None = None, recover_: bool = False,
              world: dict | None = None) -> dict:
-        """One pass of Seats' work → {"did": [...], "errors": [...]}. ``world`` passes each part its test doubles
+        """One pass of Seats' work, including the watch's 24-hour rule, → {"did": [...], "errors": [...]}. ``world`` passes each part its test doubles
         (``{"recover": {...}, "batch": {...}, "wake": {...}, "nudge": {...}}``)."""
         now = time.time() if now is None else now
         world = dict(world or {})
@@ -125,6 +125,9 @@ class Seats:
 
         if recover_:
             run("recovery", lambda: recover.step(self, now=now, **world.get("recover", {})))
+        if "watch" in self.roles.roles:
+            from . import watch
+            run("watch items", lambda: [f"watch item {n}: 24-hour card for Dan" for n in watch.escalate(self, at=now)])
         for name, decl in self.roles.roles.items():
             for duty in decl.duties:
                 run(f"{name}:{duty.name}", lambda name=name, duty=duty: duties.step(duty.kind)(

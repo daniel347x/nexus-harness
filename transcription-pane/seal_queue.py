@@ -429,15 +429,21 @@ NOTES_EVERY = 3600.0          # the seal-note check (A8, C8, an Unseal that will
 #   id=opc-pane@SealScan,
 #   slice_labels=opc-pane,opc-history,opc-programs,
 #   kind=ast,
-#   comment=The status scan's pane thread: a minute after start, then every independent SCAN_EVERY (30 minutes, never the shared universe_idle_scan_minutes) one nice-19 child `oc.sh seal --unsealed --json` (with --seal-notes hourly) reads every unsealed program's root by handle, archived roots answered; the kept full-row answer feeds the ⏳/🔓 filters, the 🗄️ marker and the A8/C8 rows and is published before one concise sweep summary (programs, errors, notes confirmation, elapsed, as-of), never a per-program success line. A failed or slow child keeps the last answer and says so; never a Workflowy read in a request thread. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a pane killed mid-scan leaves no orphan.,
+#   comment=The status scan's pane thread: a minute after start, then every independent SCAN_EVERY (30 minutes), one nice-19 seal --unsealed child receives --root-cache and the last --changed-since MARK. Only the child owns the root-read file; it rejudges every program and rereads only moved or missing roots. Start and daily scans omit MARK; unreadable Program Core or cache makes the child scan fully. Seal notes ride hourly. Publish the full-row answer before one concise summary; a failed child keeps the last answer and MARK. Existing deadline and PR_SET_PDEATHSIG ownership stay unchanged; no Workflowy read on a request thread.,
 # ]
 class SealScan:
+    FULL_EVERY = 86400.0
+
     def __init__(self, *, runner=None, clock=time.time, every=None, delay=60.0, deadline=SCAN_DEADLINE):
         self.runner = runner or _child
         self.clock, self.delay, self.deadline = clock, delay, deadline
         self.every = every
         self._mutex = threading.Lock()
         self._stop = threading.Event()
+        self._mark = None
+        self._full_at = None
+        self._root_cache = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state') / (
+            'opencode-companion/pane/seal-roots.json')
         self._last = {'as_of': None, 'programs': [], 'seal_notes': [], 'notes_as_of': None, 'error': None,
                       'running': False}
 
@@ -446,18 +452,25 @@ class SealScan:
             return deepcopy(self._last)
 
     def argv(self, notes):
-        return ['nice', '-n', '19', 'bash', str(OC_SH), 'seal', '--unsealed', '--json'] + (
-            ['--seal-notes'] if notes else [])
+        argv = ['nice', '-n', '19', 'bash', str(OC_SH), 'seal', '--root-cache', str(self._root_cache)]
+        if self._mark is not None and self._full_at is not None and self.clock() - self._full_at < self.FULL_EVERY:
+            argv += ['--changed-since', self._mark]
+        return argv + ['--unsealed', '--json'] + (['--seal-notes'] if notes else [])
 
     def run_once(self):
-        """Publish one sweep, then summarize it with honest note confirmation; notes ride along hourly."""
+        """Publish one freshly judged sweep and its MARK; roots stay in the child, notes ride hourly.
+
+        The first successful sweep and one every 24 hours omit MARK. A child that cannot read Program Core returns
+        no MARK, so subsequent sweeps stay full until it can. A failed child advances neither MARK nor the full clock.
+        """
         started = self.clock()
         with self._mutex:
             last_notes = self._last['notes_as_of']
             self._last['running'] = True
         notes = last_notes is None or self.clock() - last_notes >= NOTES_EVERY
         try:
-            code, out, err = self.runner(self.argv(notes), self.deadline)
+            argv = self.argv(notes)
+            code, out, err = self.runner(argv, self.deadline)
             data = None
             for line in reversed((out or '').strip().splitlines()):
                 try:
@@ -472,6 +485,9 @@ class SealScan:
                 as_of = data.get('as_of') or self.clock()
                 notes_ran = bool(notes and isinstance(data.get('seal_notes'), list))
                 self._last.update(as_of=as_of, programs=data['programs'], error=None)
+                self._mark = data.get('changed_since')
+                if '--changed-since' not in argv:
+                    self._full_at = started
                 if notes_ran:
                     self._last.update(seal_notes=data['seal_notes'], notes_as_of=self.clock())
             errors = sum(1 for row in data['programs'] if isinstance(row, dict) and row.get('error'))

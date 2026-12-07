@@ -34,7 +34,8 @@ import time
 from oc_claude_view import queued_message
 from oc_telemetry import FOLLOWUP_RX, HEREDOC_RX, own_steps, result_text, segment_bounds
 from opencode_parts import has_parts, message_parts, parts_signature, with_parts
-from usage_db_store import READ_COLUMNS, TURN_TABLE_SQL, ensure_turn_columns
+from usage_db_store import (READ_COLUMNS, TURN_TABLE_SQL, count_fold_skip, ensure_turn_columns,
+                            folded_mark, fold_skip_counts)
 
 try:  # the shared module Piece A owns; without it every kind falls back to wording
     import oc_stamp
@@ -806,11 +807,28 @@ def ledger_rows(session_id, facts, source):
 rows_from_facts = ledger_rows
 
 
+# @beacon[
+#   id=usage-db-turns@write_rows,
+#   slice_labels=opc-basic,opc-stores,
+#   kind=ast,
+#   comment=Replaces only one session's turns and tool calls at or after its fold mark, on at and started_at respectively. Replayed prefix rows and protected ids stay untouched and are counted; source signatures describe the written suffix.,
+# ]
 def write_rows(db, session_id, facts, source, signature=None):
-    """Replace one session's turns and tool calls (idempotent) and remember which source and bytes made them."""
+    """Replace the mutable suffix; the fold alone owns everything before its session mark."""
     turns, calls = ledger_rows(session_id, facts, source)
-    db.execute("DELETE FROM turns WHERE session_id=?", (session_id,))
-    db.execute("DELETE FROM tool_calls WHERE session_id=?", (session_id,))
+    mark = folded_mark(db, session_id)
+    for table, rows, clock in (("turns", turns, "at"), ("tool_calls", calls, "started_at")):
+        if mark is None:
+            db.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
+            continue
+        protected = {r[0] for r in db.execute(
+            f"SELECT id FROM {table} WHERE session_id=? AND {clock}<?", (session_id, mark))}
+        keep = [r for r in rows if r["id"] not in protected and (r[clock] is None or r[clock] >= mark)]
+        count_fold_skip(db, table, len(rows) - len(keep))
+        rows[:] = keep
+        # An undated tool call stays mutable; it is not before any time mark.
+        db.execute(f"DELETE FROM {table} WHERE session_id=? AND ({clock}>=? OR {clock} IS NULL)",
+                   (session_id, mark))
     db.executemany(f"INSERT OR REPLACE INTO turns({','.join(TURN_COLUMNS)}) VALUES ({','.join('?' * len(TURN_COLUMNS))})",
                    [tuple(r[c] for c in TURN_COLUMNS) for r in turns])
     db.executemany(f"INSERT OR REPLACE INTO tool_calls({','.join(TOOL_COLUMNS)}) VALUES ({','.join('?' * len(TOOL_COLUMNS))})",
@@ -826,7 +844,7 @@ def write_rows(db, session_id, facts, source, signature=None):
 #   id=usage-db-turns@ingest_turns,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=Fills the ledger's turns and tool_calls for every session whose live source changed since its last build (Claude transcript inode/size/mtime; OpenCode message count/seq/update clock, plus part count/update clock for a session with OpenCode 2.4.2's split parts, which are read back into each assistant row's content): kinds from send stamps then host receipts then the runtime then wording, legs as segment_id draws them united with stamped starts, tool calls with whole input, clocks, background run and notice, tool-time class (TT_VERSION), what a wait waits on, edited paths and exit. A never-seen source older than the window waits for the backfill; a bad session is counted, never fatal.,
+#   comment=Fills turns and tool_calls for changed live sources through write_rows, preserving each session's folded prefix and counting skipped replays. Retains stamp and runtime kinds, leg evidence, split OpenCode parts, tool clocks and classes, wait targets and source signatures; a bad session is counted, never fatal.,
 # ]
 def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False, commit_every=None):
     """One incremental pass over live sources; `everything` (the backfill) also takes sessions older than the window.
@@ -834,6 +852,7 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
     long pass never holds the ledger's write lock from the timer's build. Returns counts; warnings summed by name."""
     ensure_tables(db)
     started = time.perf_counter()
+    skipped_before = fold_skip_counts(db)
     receipt, warnings = Counter(), Counter()
     state = {row[0]: row[1] for row in db.execute("SELECT session_id, signature FROM turns_ingest_state")}
     floor = None if everything else since - OLD_FILE_MARGIN
@@ -909,6 +928,9 @@ def ingest_turns(db, source, records, projects, host_db, since, until, *, everyt
                 warnings["session_failures"] += 1
                 receipt["last_failure"] = f"{sid}: {type(error).__name__}"
     receipt = dict(receipt)
+    skipped = fold_skip_counts(db) - skipped_before
+    if skipped:
+        receipt["skipped_folded_rows"] = dict(skipped)
     if warnings:
         receipt["warnings"] = dict(warnings)
     if receipt:

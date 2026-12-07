@@ -934,7 +934,7 @@ class LibraryJournal:
 #   id=engine-meta@WorkflowyRecords,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=Adapt root, full registry, direct-child and socket-note reads through separate lightweight Workflowy clients, with local card and seal files supplying their own cached records. The adapter reads authored records and listings, not kinds from a NEXUS node-kind getter; source failures retain their existing caller coverage and deadline semantics.,
+#   comment=Adapt roots, registries, direct children and socket notes through lightweight Workflowy clients, with local card and seal files supplying cached records. A socket returns no node only for typed not_found; other structured errors remain unread, never socket_unresolved evidence. The adapter reads authored records, not a node-kind getter; existing root coverage and deadline semantics stay unchanged.,
 # ]
 class WorkflowyRecords:
     """A program's records through the Workflowy client (reads only: ``node.read``, the registry reader, a
@@ -965,13 +965,18 @@ class WorkflowyRecords:
                 return await work(wf)
         return asyncio.run(go())
 
-    def root(self, handle: str) -> dict | None:
+    def root(self, handle: str, *, missing_only: bool = False) -> dict | None:
+        """One authored note. Socket intake requests ``missing_only`` so an error is never mistaken for absence."""
         from workflowy_invocation import WorkflowyUnreachable, tool_error
 
         async def work(wf):
             import json
             text = await wf.read_note_text(handle)
-            if tool_error(text):
+            error = tool_error(text)
+            if error:
+                if missing_only and error.get("code") != "not_found":
+                    raise RuntimeError(f"{error.get('code') or 'operation_failed'}: "
+                                       f"{error.get('message') or 'the socket could not be read'}")
                 return None
             first, _, note = text.partition("\n")
             uuid = None
@@ -1002,7 +1007,8 @@ class WorkflowyRecords:
         return self._run(work)
 
     def socket(self, handle: str) -> dict | None:
-        return self.root(handle)
+        """A definitive missing node, a readable note, or an exception for an unreadable source."""
+        return self.root(handle, missing_only=True)
 
 
 # @beacon[

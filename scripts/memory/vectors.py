@@ -19,7 +19,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from memory import embed
+from memory import codec, embed
 from memory.spaces import HOSTED, configured_space
 from memory.store import get_meta
 
@@ -42,21 +42,24 @@ def file_stamp(path):
     return [stat.st_ino, stat.st_mtime_ns, stat.st_size]
 
 
-def load_matrix(paths, generation, identity, *, space=HOSTED):
+def load_matrix(paths, generation, identity, *, space=HOSTED, encoding=codec.ENCODING):
     np = embed.numpy_module()
     matrix_path, ids_path, generation_path = paths
     try:
         metadata = json.loads(generation_path.read_text(encoding="utf-8"))
         if (metadata["generation"] != generation or metadata["index"] != identity
                 or metadata.get("space") != space.name or metadata.get("model") != space.model
-                or metadata.get("dimensions") != space.dimensions):
+                or metadata.get("dimensions") != space.dimensions
+                or metadata.get("encoding", "float16") != encoding):
             return None
         before = [file_stamp(matrix_path), file_stamp(ids_path)]
         if before != metadata["files"]:
             return None
         matrix = np.load(matrix_path, mmap_mode="r", allow_pickle=False)
         ids = np.load(ids_path, mmap_mode="r", allow_pickle=False)
-        if (matrix.shape != (len(ids), space.dimensions) or matrix.dtype != np.dtype("<f2")
+        width = codec.byte_width(space.dimensions) if encoding == codec.ENCODING else space.dimensions
+        dtype = np.dtype("uint8") if encoding == codec.ENCODING else np.dtype("<f2")
+        if (matrix.shape != (len(ids), width) or matrix.dtype != dtype
                 or ids.dtype != np.dtype("<i8") or ids.ndim != 1
                 or before != [file_stamp(matrix_path), file_stamp(ids_path)]
                 or metadata != json.loads(generation_path.read_text(encoding="utf-8"))):
@@ -66,40 +69,53 @@ def load_matrix(paths, generation, identity, *, space=HOSTED):
         return None
 
 
+# @beacon[
+#   id=opc-memory@build_vector_matrix,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Streams one pinned level and named model space into a generation-matched matrix; converted indexes keep packed four-bit coordinates on disk and publish their encoding manifest last.,
+# ]
 def build_matrix(db, paths, generation, identity, level, *, space=HOSTED):
-    """Write this space's model rows, then publish their identity manifest last."""
+    """Stream a pinned result into the index's cache encoding; publish metadata last."""
     np = embed.numpy_module()
     matrix_path, ids_path, generation_path = paths
     matrix_path.parent.mkdir(parents=True, exist_ok=True)
-    # Fetch one pinned read result, rather than mixing counts and rows across an ingest.
-    rows = db.execute("""SELECT v.chunk_id,v.v FROM vec v JOIN chunks c USING(chunk_id)
-        WHERE c.level=? AND c.retrievable=1 AND v.space=? AND v.model=? ORDER BY v.chunk_id""",
-        (level, space.name, space.model)).fetchall()
+    encoding = get_meta(db, "vector_encoding", "float16")
+    packed = encoding == codec.ENCODING
+    sql = """SELECT v.chunk_id,v.v FROM vec v JOIN chunks c USING(chunk_id)
+        WHERE c.level=? AND c.retrievable=1 AND v.space=? AND v.model=? ORDER BY v.chunk_id"""
+    values = (level, space.name, space.model)
     temporary = []
+    db.execute("SAVEPOINT vector_matrix")
     try:
         for path in paths:
             fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
             os.close(fd)
             temporary.append(Path(name))
-        # This is a rebuild only; searches thereafter read the files memory-mapped.
-        matrix = np.empty((len(rows), space.dimensions), dtype="<f2")
-        ids = np.empty(len(rows), dtype="<i8")
-        for pos, row in enumerate(rows):
-            vector = np.frombuffer(row["v"], dtype="<f2")
-            if vector.shape != (space.dimensions,) or not np.isfinite(vector).all():
-                raise embed.EmbeddingError("invalid stored vector")
-            matrix[pos], ids[pos] = vector, row["chunk_id"]
-        for path, array in zip(temporary, (matrix, ids)):
-            with path.open("wb") as out:
-                np.save(out, array, allow_pickle=False)
+        count = db.execute("SELECT count(*) FROM (" + sql + ")", values).fetchone()[0]
+        width = codec.byte_width(space.dimensions) if packed else space.dimensions
+        # No fetchall of a multi-gigabyte vector table, and no second float cache.
+        matrix = np.lib.format.open_memmap(temporary[0], mode="w+",
+            dtype=np.uint8 if packed else "<f2", shape=(count, width))
+        ids = np.lib.format.open_memmap(temporary[1], mode="w+", dtype="<i8", shape=(count,))
+        for pos, row in enumerate(db.execute(sql, values)):
+            if packed:
+                matrix[pos] = np.frombuffer(codec.pack(row["v"], space.dimensions), dtype=np.uint8)
+            else:
+                matrix[pos] = codec.decode(row["v"], space.dimensions)
+            ids[pos] = row["chunk_id"]
+        matrix.flush()
+        ids.flush()
+        del matrix, ids
         os.replace(temporary[0], matrix_path)
         os.replace(temporary[1], ids_path)
         metadata = {"generation": generation, "index": identity, "space": space.name,
-                    "model": space.model, "dimensions": space.dimensions,
-                    "files": [file_stamp(matrix_path), file_stamp(ids_path)], "rows": len(rows)}
+                    "model": space.model, "dimensions": space.dimensions, "encoding": encoding,
+                    "files": [file_stamp(matrix_path), file_stamp(ids_path)], "rows": count}
         temporary[2].write_text(json.dumps(metadata), encoding="utf-8")
         os.replace(temporary[2], generation_path)
     finally:
+        db.execute("RELEASE vector_matrix")
         for path in temporary:
             path.unlink(missing_ok=True)
 
@@ -109,10 +125,11 @@ def level_matrix(db, level, cfg):
     generation = get_meta(db, "vec_generation", "0")
     identity = database_identity(db)
     paths = cache_paths(cfg, level)
-    result = load_matrix(paths, generation, identity, space=space)
+    encoding = get_meta(db, "vector_encoding", "float16")
+    result = load_matrix(paths, generation, identity, space=space, encoding=encoding)
     if result is None:
         build_matrix(db, paths, generation, identity, level, space=space)
-        result = load_matrix(paths, generation, identity, space=space)
+        result = load_matrix(paths, generation, identity, space=space, encoding=encoding)
     if result is None:
         raise embed.EmbeddingError("vector cache changed while loading")
     return result
@@ -122,10 +139,10 @@ def level_matrix(db, level, cfg):
 #   id=opc-memory@maintain_vectors,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Rebuilds all six named-space matrices once on request and retires the legacy 1,024-space rows and cache files with byte receipts; source records and their labels are untouched.,
+#   comment=Explicitly rebuilds all six matrices in the index's storage encoding and retires legacy space rows and caches; converted indexes return freed pages incrementally without a whole-file vacuum.,
 # ]
 def maintain(db, cfg, *, rebuild=False, retire=None):
-    """The embed command's explicit post-fill matrix rebuild and legacy retirement."""
+    """Explicit matrix rebuild and legacy retirement with the index's reclaim mode."""
     space = configured_space(cfg)
     result = {"mode": get_meta(db, "embed_mode", "contextual")}
     if rebuild:
@@ -134,7 +151,8 @@ def maintain(db, cfg, *, rebuild=False, retire=None):
         for level in range(1, 7):
             paths = cache_paths(cfg, level)
             build_matrix(db, paths, generation, identity, level, space=space)
-            matrix, ids = load_matrix(paths, generation, identity, space=space)
+            matrix, ids = load_matrix(paths, generation, identity, space=space,
+                                     encoding=get_meta(db, "vector_encoding", "float16"))
             levels[str(level)] = len(ids)
             del matrix, ids
         result["matrix_rows"] = levels
@@ -155,7 +173,11 @@ def maintain(db, cfg, *, rebuild=False, retire=None):
                 path.unlink()
         db_path = db.execute("PRAGMA database_list").fetchone()[2]
         before = Path(db_path).stat().st_size if db_path else 0
-        db.execute("VACUUM")
+        if db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
+            db.execute("PRAGMA incremental_vacuum").fetchall()
+        else:
+            # Explicit legacy-space retirement already compacted unconverted files.
+            db.execute("VACUUM")
         checkpoint = list(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
         after = Path(db_path).stat().st_size if db_path else 0
         result["retired"] = {"space": retire, "rows": rows, "payload_bytes": payload,
@@ -169,10 +191,10 @@ def maintain(db, cfg, *, rebuild=False, retire=None):
 #   id=opc-memory@vector_source,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Loads generation-matched matrices for the configured named space and checks the query's exact space identity before scoring up to 200 candidates per phrasing; hosted failure keeps keyword search available without a local fallback.,
+#   comment=Loads generation-matched named-space matrices and scores packed coordinates in float blocks without expanding the disk cache; exact query space checks and the existing 200-candidate retrieval remain unchanged.,
 # ]
 def source(store, phrasings: list[str], levels: list[int], *, cfg: dict | None = None) -> dict | None:
-    """Score only the selected model space; failure leaves filters, labels and edges intact."""
+    """Score the named model space in either encoding without another full float cache."""
     result = {"lists": {}, "reason": None, "mode": get_meta(store, "embed_mode", "contextual")}
     try:
         np = embed.numpy_module()
@@ -206,7 +228,14 @@ def source(store, phrasings: list[str], levels: list[int], *, cfg: dict | None =
                 continue
             ranked = []
             for query_vector in queries:
-                scores = matrix @ query_vector.astype(np.float32)
+                if matrix.dtype == np.dtype("uint8"):
+                    scores = np.empty(len(ids), dtype=np.float32)
+                    # A scoring block bounds working memory, never admitted search rows.
+                    for start in range(0, len(ids), 4096):
+                        block = codec.decode_rows(matrix[start:start + 4096], space.dimensions)
+                        scores[start:start + len(block)] = block @ query_vector.astype(np.float32)
+                else:
+                    scores = matrix @ query_vector.astype(np.float32)
                 count = min(200, len(ids))
                 selected = np.argpartition(-scores, count - 1)[:count]
                 selected = selected[np.lexsort((ids[selected], -scores[selected]))]

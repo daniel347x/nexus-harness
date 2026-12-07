@@ -1,0 +1,15 @@
+[Unit]
+Description=History daily Keep trim, verified originals and monthly images (opencode-companion oc.sh history sweep)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" history sweep
+TimeoutStartSec=14400
+Nice=19
+IOSchedulingClass=idle
+ProtectSystem=full

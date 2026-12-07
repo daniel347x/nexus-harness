@@ -174,6 +174,12 @@ Sunday: `status` shows it as *last attempt … skipped* and turns red only once 
 Each unit's `TimeoutStartSec` bounds its whole run, the Library step included (10 minutes for the 15-minute run,
 1 hour for the hourly and daily runs, 90 minutes for the 6-hour run and verify). systemd stops a run past it
 (*timeout*), and a Library set it was writing is left without its `receipt.json`.
+`status` reads each `wsl-backup-*` service's last `Result`, start, duration and `MemoryPeak` beside the receipts.
+A failed or timed-out unit turns it red that day, until receipts show a newer good run of that tier; a manual
+run can clear the older failure without `systemctl reset-failed`. A base published before its own unit failed
+in the Library step does not clear that failure. Missing `MemoryPeak` is unknown, not a failure.
+The census owns the 45-minute daily-run, 500 GB snapshot-set and 1 TiB free-disk lines. Sunday 2026-12-13's
+daily run decides whether the Library needs its own unit; no separate Library unit is installed yet.
 
 - **Shrink alarm:** a tree with over 30 % fewer files, a database over 30 % smaller, or a required source missing
   latches `ALARM.json` and stops all thinning. Check the sources, then `oc.sh backup ack`.

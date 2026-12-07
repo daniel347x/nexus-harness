@@ -873,7 +873,7 @@ def bind_item_capture(fn):
 #   id=opc-marks@ItemFavoritesKind,
 #   slice_labels=opc-marks,opc-pane,
 #   kind=ast,
-#   comment=item-favorites over the one injected ItemStars store: list reads pair entries and revision under both locks, and a malformed index is unavailable rather than empty. POST set carries the existing item grammar (capture, restore-only Star again, unstar, C8 note) and answers the document envelope plus retained notes. The kind never builds a second ItemStars.,
+#   comment=item-favorites over the one injected ItemStars store: unchanged reads keep the existing marks envelope without parsing the index; full reads page at most 200 entries with their retained notes on the store's own revision. A changed or uncached malformed index is unavailable rather than empty. POST keeps the existing capture restore unstar and C8 note grammar and whole document reply. No second ItemStars or document cache.,
 # ]
 class ItemFavoritesKind:
     """`item-favorites`: ☆ on messages and tool calls, over the pane's one ItemStars instance."""
@@ -881,7 +881,7 @@ class ItemFavoritesKind:
     name = 'item-favorites'
     forms = frozenset({'item'})
     body_limit = 128 * 1024
-    query_fields = frozenset({'rev', 'uncached', 'key', 'versions'})
+    query_fields = frozenset({'rev', 'uncached', 'key', 'versions', 'after', 'limit'})
     write_promise = 'per-key'
 
     def __init__(self, store=None):
@@ -892,7 +892,7 @@ class ItemFavoritesKind:
     def shard_of(self, args):
         if isinstance(args, Query):
             if set(args) - self.query_fields:
-                raise MarkError(400, 'schema', 'item-favorites takes an optional rev=, uncached=1, key= or versions=1')
+                raise MarkError(400, 'schema', 'item-favorites takes rev=, after=, limit=, uncached=1, key= or versions=1')
             return args.get('key')
         if not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1:
             raise MarkError(400, 'schema', 'item-favorites takes schemaVersion 1')
@@ -912,14 +912,20 @@ class ItemFavoritesKind:
         return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'entries': entries,
                 'retainedNotes': notes, 'retainedNoted': noted}
 
-    def read(self, shard, rev, *, uncached=False):
+    def read(self, shard, rev, *, uncached=False, after=None, limit=None):
+        """Read one bounded page, or the existing unchanged envelope on the store's revision."""
+        value = '200' if limit is None else str(limit)
+        if not value.isascii() or not value.isdigit() or int(value) < 1:
+            raise MarkError(400, 'schema', 'limit must be a positive integer')
         try:
-            revision, stars, notes, noted = self.store.snapshot(uncached=uncached)
+            revision, stars, notes, noted, next_after = self.store.page(
+                rev=rev if shard is None or after is not None else None,
+                after=after, limit=min(200, int(value)), uncached=uncached)
         except OSError as error:
             raise MarkError(502, 'read-failure', str(error)) from None
-        if not uncached and shard is None and rev is not None and rev == revision:
+        if stars is None:
             return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
-        return self.envelope(revision, stars, notes, noted)
+        return {**self.envelope(revision, stars, notes, noted), 'nextAfter': next_after}
 
     def note_versions(self, key):
         return self.store.note_versions(key)

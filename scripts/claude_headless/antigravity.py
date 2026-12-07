@@ -8,6 +8,9 @@ and warm observer attachment share the same Host, Store and delivery owner.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import copy
 from datetime import datetime, timezone
 import fcntl
@@ -19,13 +22,17 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import sqlite3
 import sys
 import time
+from urllib.parse import quote
 import uuid
 
-from . import channels
-from .agy_context import Transcript, context_report
+from . import agy_reads, channels
+from .agy_context import MORE_TO_OBSERVE, Transcript, context_report
 from .agy_delivery import Delivery, canonical, original_error, retained_reference, sha, workflowy_call
+from .agy_observer_worker import CODE as OBSERVER_CODE, WorkerLink, decode_frame
+from .agy_shadow import value_digest
 from .agy_lifecycle import (
     LifecycleTranscript,
     agy_attach_blockers,
@@ -33,7 +40,6 @@ from .agy_lifecycle import (
     reconcile_history_on_attach,
     snapshot_fork_provenance,
 )
-from .errors import LIMIT_TOO_LARGE, UNFILTERED_LIST, coded
 from .seat_prompt import (
     QUICK_SOURCE,
     QUICK_OVERRIDES,
@@ -51,7 +57,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 HOOK_EVENTS = ('SessionStart', 'PreToolUse', 'PostToolUse', 'PreInvocation', 'PostInvocation', 'Stop')
 CHANNELS_PROTOCOL = 1
 GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
-LIST_LIMIT = 200  # rows one filtered `list` answers ([ap:NQ6Z23] §5.3); more is refused, never cropped
+CARD_WORKERS = 2  # card computations at once, each in a worker thread ([ap:NQ6Z23] §5.7)
 
 PREAMBLE = """# Top-level native Antigravity quick worker
 
@@ -602,6 +608,18 @@ def mcp_preload_outcome(record):
         return {**result, 'reason': 'Native preload log unavailable: ' + type(error).__name__}
 
 
+class ReconcileView:
+    """What Runtime.reconcile_owned runs over ([ap:NQ6Z23] §5.6): a live session at a native boundary
+    (``Native.view``), or a shadow view the observer builds in its worker. Every effect of the sequence goes through
+    ``store``; ``save`` persists ``record``; ``hook_reference`` names the transcript to observe."""
+    __slots__ = ('sid', 'record', 'store', 'transcript', 'delivery', 'hook_reference', 'save')
+
+    def __init__(self, *, sid, record, store, transcript, delivery, hook_reference, save):
+        self.sid, self.record, self.store = sid, record, store
+        self.transcript, self.delivery = transcript, delivery
+        self.hook_reference, self.save = hook_reference, save
+
+
 # @beacon[
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
@@ -645,6 +663,13 @@ class Native:
         self.store.agy_put('execution', self.sid, self.record)
         self.host.changed.set()
         self.changed.set()
+
+    def view(self, hook_reference=None):
+        """This live session as Runtime.reconcile_owned's view, observing ``hook_reference`` (default: the last
+        hook's)."""
+        return ReconcileView(sid=self.sid, record=self.record, store=self.store, transcript=self.transcript,
+                             delivery=self.delivery, save=self.save,
+                             hook_reference=self.last_hook_reference if hook_reference is None else hook_reference)
 
     def event(self, kind, body=None):
         return self.store.agy_event(self.sid, self.record['generation'], kind, body)
@@ -1202,6 +1227,8 @@ class Native:
             failure['closed'] = (
                 self.record.get('owner') == 'gone' and evidence.get('process_absent') is True
                 and evidence.get('lock_held') is False)
+        if self.last_hook_reference:
+            self.runtime.reconcile_owned(self.view())  # the exit's boundary, before the exit is saved (§5.6)
         self.save()
         for future in list(self.pending.values()):
             if not future.done():
@@ -1535,9 +1562,9 @@ class Native:
                 category = 'interrupted'
             self.record['terminal_error'] = terminal_error(
                 'native prompt ended without a positive final response: ' + canonical(frame), category)
-        if self.last_hook_reference:
-            source = self.transcript.observe(self.last_hook_reference)
-            self.delivery.reconcile(self.transcript.rows(), source)
+        reconciled = bool(self.last_hook_reference)
+        if reconciled:
+            self.runtime.reconcile_owned(self.view())  # after the correlated response is projected (§5.6)
         self.runtime.missing_hooks(self, cursor)
         baseline = self.record.get('prompt_hook_baseline') or {}
         counts = self.record['hook_coverage']['counts']
@@ -1550,7 +1577,10 @@ class Native:
             if 'Stop' in missing:
                 self.record.update(own_turn='unknown',
                     protocol_unknown_reason='native prompt response has no current Stop hook witness')
-        self.reconcile_receipts()
+        if reconciled:
+            self.save()  # reconcile_owned already reconciled the receipts; persist the coverage facts above
+        else:
+            self.reconcile_receipts()
 
     # @beacon[
     #   id=opc-neon-host@Native.close,
@@ -1587,6 +1617,62 @@ class Native:
             self.process.close_readers()
 
 
+class _Watch:
+    """The owner-side observer's in-memory view of one held execution ([ap:NQ6Z23] §5.6, its trigger). The loop
+    decodes no stored record for it: these facts come from the last run of the sequence, a boundary's or a job's."""
+
+    def __init__(self, generation=None):
+        self.generation = generation
+        self.baseline = None        # transcript (device, inode, size, mtime) of the last complete observation
+        self.last_boundary = None   # monotonic time of the last boundary run of the sequence
+        self.failures = 0           # consecutive runs that ended incomplete or failed: the backoff
+        self.failing_since = None
+        self.retry_at = None
+        self.unobserved = False     # attached at reconstruction, no run of the sequence since
+        self.void = False           # its last job was voided: due again at its next turn
+        self.facts = {}             # pending, prefix_ok, reconciled, reason, observation_pending, as last left
+        self.next_task_check = 0.0
+        self.gone = False           # observation_unavailable: the obligation has ended
+        self.attempt = None
+
+
+class _Job:
+    def __init__(self, sid, generation, attempt, now):
+        self.sid, self.generation, self.attempt = sid, generation, attempt
+        self.started = self.heard = now
+        self.records_version = None  # the job's read for the first frame; the loop's own read after each frame
+        self.frames = deque()
+
+
+class _Observer:
+    """The observer's loop-side state: its worker link, the one job in flight, and its health counters."""
+
+    def __init__(self):
+        self.link, self.job, self.cursor = None, None, None
+        self.attempts = 0
+        self.next_step_at = 0.0
+        self.restart_at = 0.0
+        self.deaths = 0
+        self.consecutive_retired = 0
+        self.cannot_start = False
+        self.stopping = False
+        self.slow_at = None
+        self.apply_handle = None
+        self.steps = deque()        # (monotonic, ms) of each observer loop step in the last hour
+        self.oversize = deque(maxlen=20)
+        self.tick_error = None      # the last exception Host.lifecycle_tick caught from observer_tick
+        self.outcomes = {}          # how each job ended: idle, nothing, applied, void, error, retired
+        self.last_error = None      # the last job error the worker answered
+        self.counts = {'applied': 0, 'void': 0, 'retired': 0, 'oversize_units': 0, 'frame_puts_max': 0,
+                       'frame_bytes_max': 0, 'record_keys_bytes_max': 0}
+
+
+def _task_running(record):
+    items = (record.get('tasks') or {}).get('items')
+    return isinstance(items, list) and any(isinstance(item, dict) and item.get('state') == 'running'
+                                           for item in items)
+
+
 # @beacon[
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,opc-manager,
@@ -1595,12 +1681,33 @@ class Native:
 # ]
 class Runtime:
     """The shared native execution owner and stored evidence interface, not an App backend."""
+    # The owner-side observer's bounds ([ap:NQ6Z23] §5.6). Tests override them on an instance.
+    OBSERVER_QUIET_S = 10        # a boundary this recent observes for its session: no stat trigger before it
+    OBSERVER_TASK_S = 30         # a running task is due this often (its evidence can land without a transcript change)
+    OBSERVER_DEADLINE_S = 120    # a job silent this long is retired by killing the worker
+    OBSERVER_BACKOFF_MAX_S = 60  # retries and worker restarts back off 1, 2, 4 ... 60 s
+    OBSERVER_STALLED_AFTER = 5   # retirements in a row that read stalled
+    OBSERVER_SLOW_S = 30         # a job that completes this late reads slow
+    observer_worker_argv = None  # the worker's command (default: this interpreter, agy_observer_worker)
+
     def __init__(self, host, builder=None):
         self.host, self.store, self.builder = host, host.store, builder
         self.sessions, self.setup_tasks = {}, {}
+        # The card publisher (§5.7): started and stopped with the Runtime; the marks themselves persist in the store.
+        self.cards_woken, self.card_tasks, self.card_retry = set(), {}, {}
+        self.card_wake = self.card_pool = self.card_task = self.backfill_task = None
+        self.card_failures, self.card_last_error = 0, None
+        self.store.agy_card_hook = self.card_mark
         self.warm = {kind: [] for kind in ('adopted', 'ended', 'pipe', 'uncertain')}
+        self.watches = {}
+        self.observer = _Observer()
 
     async def start(self):
+        self.card_pool = ThreadPoolExecutor(max_workers=CARD_WORKERS, thread_name_prefix='agy-card')
+        self.card_wake = asyncio.Event()
+        if self.cards_woken:
+            self.card_wake.set()
+        self.card_task = asyncio.create_task(self.card_publisher())
         for session in self.sessions.values():
             if session.adopted:
                 await session.start_io()
@@ -1608,22 +1715,37 @@ class Runtime:
                 # before this host binds; ongoing native work is not awaited.
                 await asyncio.gather(*(event.wait() for event in session.catchup.values()))
                 session.ready.set()
+        self.observer.stopping = False
+        await self._observer_spawn()
 
     # @beacon[
     #   id=opc-neon-host@Runtime.stop,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Detach this host observer by cancelling its tasks and closing local descriptors and locks; channel frontends keep their native work for warm attachment, so host departure is not process collection.,
+    #   comment=Detach this host observer by cancelling its tasks and closing local descriptors and locks; voids the owner-side observer's attempt and ends its worker process. Channel frontends keep their native work for warm attachment, so host departure is not process collection.,
     # ]
     async def stop(self):
         # Observer departure is not authority to interrupt useful native work.
-        tasks = [*self.setup_tasks.values()]
+        observer = self.observer
+        observer.stopping = True
+        if observer.job is not None:
+            self._observer_void(observer.job, 'the host is stopping')  # every attempt is void
+        if observer.apply_handle is not None:
+            observer.apply_handle.cancel()
+            observer.apply_handle = None
+        if observer.link is not None:
+            link, observer.link = observer.link, None
+            await link.stop()
+        tasks = [*self.setup_tasks.values(), *self.card_tasks.values(), *(task for task in (self.card_task,) if task)]
         for session in self.sessions.values():
             tasks.extend(session.tasks)
             tasks.extend(session.prompt_tasks.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self.card_pool is not None:
+            self.card_pool.shutdown(wait=False, cancel_futures=True)  # an in-flight card is discarded; its mark stays
+            self.card_pool = None
         for session in self.sessions.values():
             if session.on_channels:
                 # Local observer descriptors only; never native EOF, close RPC or a signal.
@@ -1638,17 +1760,382 @@ class Runtime:
                 os.close(session.lock_fd)
                 session.lock_fd = None
 
+    # The owner-side observer ([ap:NQ6Z23] §5.6): evidence that lands after a session's last boundary is completed
+    # with no traffic, by one worker process; the loop's whole work is one request a tick and one frame a step.
+
+    async def _observer_spawn(self):
+        observer = self.observer
+        if observer.stopping:
+            return
+        link = WorkerLink(self.observer_worker_argv, on_message=self._observer_message,
+                          on_exit=self._observer_exited)
+        try:
+            await link.start()
+        except Exception:
+            observer.cannot_start = True
+            observer.deaths += 1
+            observer.restart_at = time.monotonic() + min(self.OBSERVER_BACKOFF_MAX_S, 2 ** (observer.deaths - 1))
+            return
+        observer.link, observer.cannot_start = link, False
+
+    def _observer_exited(self, link):
+        observer = self.observer
+        if link is not observer.link:
+            return
+        observer.link = None
+        if observer.job is not None:
+            job = observer.job
+            self._observer_void(job, 'the observer worker exited')
+            self._observer_backoff(self.watches.get(job.sid))
+        if not observer.stopping:
+            observer.deaths += 1
+            observer.restart_at = time.monotonic() + min(self.OBSERVER_BACKOFF_MAX_S, 2 ** (observer.deaths - 1))
+
+    def _observer_backoff(self, watch, now=None):
+        """A run that ended incomplete or failed: retry at 1, 2, 4 ... 60 s, for as long as it keeps failing."""
+        if watch is None:
+            return
+        now = time.monotonic() if now is None else now
+        watch.failures += 1
+        if watch.failing_since is None:
+            watch.failing_since = now
+        watch.retry_at = now + min(self.OBSERVER_BACKOFF_MAX_S, 2 ** (watch.failures - 1))
+
+    def _observer_settled(self, watch, stat):
+        """A run whose observation ended complete: its stat is the baseline, and the backoff resets."""
+        watch.baseline = stat
+        watch.failures, watch.failing_since, watch.retry_at = 0, None, None
+
+    def _watch(self, session):
+        watch = self.watches.get(session.sid)
+        if watch is None or watch.generation != session.record.get('generation'):
+            watch = self.watches[session.sid] = _Watch(session.record.get('generation'))
+        return watch
+
+    def observer_note(self, session, continuity):
+        """A boundary's run of the sequence on the loop: the session's baseline when its observation ended complete
+        (nothing pending, prefix_ok true), otherwise the retry backoff, whoever ran it ([ap:NQ6Z23] §5.6). The
+        stat is the one the observation itself took; the loop takes none."""
+        watch = self._watch(session)
+        now = time.monotonic()
+        watch.last_boundary, watch.unobserved, watch.void = now, False, False
+        continuity = continuity or {}
+        watch.facts = {'pending': bool(continuity.get('pending')), 'prefix_ok': continuity.get('prefix_ok'),
+                       'reconciled': True, 'reason': continuity.get('reason'),
+                       'continuity_lost': bool(continuity.get('continuity_lost')),
+                       'observation_pending': bool(continuity.get('pending'))}
+        if continuity.get('prefix_ok') is True and not continuity.get('pending'):
+            self._observer_settled(watch, getattr(session.transcript, 'last_stat', None))
+        else:
+            self._observer_backoff(watch, now)
+
+    def _observer_candidate(self, session, watch):
+        """Stored facts unfinished, as the loop knows them in memory (§5.6, a candidate)."""
+        if watch.gone:
+            return False
+        facts, record = watch.facts, session.record
+        return bool(watch.unobserved or watch.void or facts.get('pending') or facts.get('prefix_ok') is False
+                    or facts.get('reconciled') is False or facts.get('observation_pending')
+                    or record.get('own_turn') == 'running' or _task_running(record))
+
+    def _observer_dues(self, session, watch, now):
+        """The time-based dues that hold now; the stat-based one is the worker's to judge."""
+        dues = []
+        if watch.unobserved:
+            dues.append('adoption')
+        if watch.void:
+            dues.append('void')
+        if watch.facts.get('reconciled') is False:
+            dues.append('unreconciled')
+        if watch.facts.get('pending') and watch.facts.get('reason') == MORE_TO_OBSERVE:
+            dues.append('more')
+        if watch.retry_at is not None and now >= watch.retry_at:
+            dues.append('retry')
+        if _task_running(session.record) and now >= watch.next_task_check:
+            dues.append('task')
+        return dues
+
+    def _observer_pick(self, now):
+        """The next candidate, round-robin, for which a due can hold."""
+        sids = sorted(self.sessions)
+        if not sids:
+            return None
+        start = next((index for index, sid in enumerate(sids) if sid > self.observer.cursor), 0) \
+            if self.observer.cursor is not None else 0
+        for offset in range(len(sids)):
+            sid = sids[(start + offset) % len(sids)]
+            session = self.sessions[sid]
+            watch = self._watch(session)
+            if not self._observer_candidate(session, watch):
+                continue
+            dues = self._observer_dues(session, watch, now)
+            quiet = watch.last_boundary is None or now - watch.last_boundary >= self.OBSERVER_QUIET_S
+            if not dues and not quiet:
+                continue  # its boundaries keep arriving: each one observes for it
+            self.observer.cursor = sid
+            return session, watch, dues, quiet
+        return None
+
+    def _observer_step(self, seconds):
+        """Count one observer loop step (a tick or a frame) and space the next one at four times its length."""
+        observer, now = self.observer, time.monotonic()
+        observer.next_step_at = max(observer.next_step_at, now + 4 * seconds)
+        observer.steps.append((now, seconds * 1000))
+        while observer.steps and now - observer.steps[0][0] > 3600:
+            observer.steps.popleft()
+
+    # @beacon[
+    #   id=opc-neon-host@Runtime.observer_tick,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=The owner-side observer: asks its worker process about one candidate a tick and applies a shadow job's frames, each checked against records_version; never runs a step of the sequence, a stat or a file read on the loop. Retires a job silent past its deadline by killing the worker; restarts a dead worker with backoff.,
+    # ]
+    async def observer_tick(self):
+        """One request a tick, for the next candidate round-robin (§5.6 step 1). No stat, no stored record."""
+        observer = self.observer
+        if observer.stopping:
+            return
+        started = time.perf_counter()
+        try:
+            now = time.monotonic()
+            if observer.link is None or not observer.link.alive:
+                if now >= observer.restart_at:
+                    await self._observer_spawn()
+                return
+            job = observer.job
+            if job is not None:
+                if now - job.heard >= self.OBSERVER_DEADLINE_S:
+                    await self._observer_retire(job)
+                return
+            if now < observer.next_step_at:
+                return
+            picked = self._observer_pick(now)
+            if picked is None:
+                return
+            session, watch, dues, quiet = picked
+            observer.attempts += 1
+            job = observer.job = _Job(session.sid, session.record['generation'], observer.attempts, now)
+            watch.attempt = job.attempt
+            if 'task' in dues:
+                watch.next_task_check = now + self.OBSERVER_TASK_S
+            observer.link.send({
+                'type': 'job', 'sid': session.sid, 'generation': job.generation, 'attempt': job.attempt,
+                'db': str(Path(self.store.root) / 'host.sqlite3'),
+                'reference': session.last_hook_reference or session.record.get('last_hook_reference'),
+                'baseline': watch.baseline, 'dues': dues, 'quiet': quiet})
+        finally:
+            self._observer_step(time.perf_counter() - started)
+
+    async def _observer_retire(self, job):
+        """A job silent past its deadline: kill the worker (its job, read transaction and processor use end
+        together), count a failure for the session, and start a new worker."""
+        observer = self.observer
+        observer.counts['retired'] += 1
+        observer.outcomes['retired'] = observer.outcomes.get('retired', 0) + 1
+        observer.consecutive_retired += 1
+        link, observer.link = observer.link, None
+        self._observer_void(job, 'retired: no frame or answer within the deadline', counted=False)
+        self._observer_backoff(self.watches.get(job.sid))
+        if link is not None:
+            link.kill()
+        await self._observer_spawn()
+
+    def _observer_void(self, job, reason, *, counted=True):
+        """The rest of the job is void: no later frame is written, the worker is told to stop, and the candidate
+        stays due at its next turn. The obligation is kept, never assumed done."""
+        observer = self.observer
+        if job is None or observer.job is not job:
+            return
+        if counted:
+            observer.counts['void'] += 1
+            observer.outcomes['void'] = observer.outcomes.get('void', 0) + 1
+        job.frames.clear()
+        observer.job = None
+        watch = self.watches.get(job.sid)
+        if watch is not None:
+            watch.void = True
+        if observer.link is not None:
+            observer.link.send({'type': 'stop', 'attempt': job.attempt})
+
+    def _observer_message(self, link, header, payload):
+        """A message from the worker (the loop's non-blocking pipe read): frames are queued, one applied a step."""
+        observer = self.observer
+        if header.get('type') == 'hello':
+            if link is observer.link and header.get('code') != OBSERVER_CODE:
+                # The worker loaded other code than this host runs (the checkout changed since the host started):
+                # never mix them. The observer stalls, visibly, until the host restarts onto the new code.
+                observer.cannot_start = True
+                observer.last_error = 'observer worker code differs from the host\'s; restart the host to load it'
+                observer.link = None
+                observer.restart_at = time.monotonic() + self.OBSERVER_BACKOFF_MAX_S
+                link.kill()
+            return
+        job = observer.job
+        if link is not observer.link or job is None or header.get('attempt') != job.attempt:
+            return  # a late answer of a void or retired job is never applied
+        job.heard = time.monotonic()
+        kind = header.get('type')
+        if kind != 'frame':
+            observer.outcomes[kind] = observer.outcomes.get(kind, 0) + 1
+        if kind == 'frame':
+            job.frames.append((header, payload))
+            self._observer_schedule()
+        elif kind == 'idle':
+            observer.job = None
+        elif kind == 'nothing':
+            self._observer_finish(job, header)
+        elif kind == 'error':
+            observer.job = None
+            observer.last_error = header.get('reason')
+            self._observer_backoff(self.watches.get(job.sid))
+
+    def _observer_schedule(self):
+        observer = self.observer
+        if observer.apply_handle is not None or observer.job is None or not observer.job.frames:
+            return
+        loop = asyncio.get_running_loop()
+        observer.apply_handle = loop.call_later(max(0.0, observer.next_step_at - time.monotonic()),
+                                                self._observer_apply_next)
+
+    def _observer_apply_next(self):
+        observer = self.observer
+        observer.apply_handle = None
+        job = observer.job
+        if job is None or not job.frames:
+            return
+        header, payload = job.frames.popleft()
+        self.apply_frame(header, payload)
+        self._observer_schedule()
+
+    def _observer_finish(self, job, header):
+        """The job's last frame, or an answer that applies nothing: the baseline advances and the backoff resets
+        only when its observation ended complete (§5.6 step 4)."""
+        observer, now = self.observer, time.monotonic()
+        observer.job = None
+        observer.consecutive_retired = 0
+        if now - job.started >= self.OBSERVER_SLOW_S:
+            observer.slow_at = now
+        watch = self.watches.get(job.sid)
+        if watch is None:
+            return
+        watch.unobserved = watch.void = False
+        facts = header.get('facts') or {}
+        if facts.get('gone'):
+            watch.gone = True
+            return
+        watch.facts = facts
+        if header.get('complete'):
+            self._observer_settled(watch, header.get('stat'))
+        else:
+            self._observer_backoff(watch, now)
+
+    # @beacon[
+    #   id=opc-neon-host@Runtime.apply_frame,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=Apply one observer frame in one loop step: the attempt, the generation, records_version and each record key's in-memory digest are checked first, else the rest of the job is void; then file creates (exclusive), the capture append, the already-encoded puts in one transaction, and the record keys assigned in memory. Decodes no body; reads no file.,
+    # ]
+    def apply_frame(self, header, payload):
+        """One frame, in one synchronous loop step (§5.6 step 3). Answers True when it was written."""
+        observer = self.observer
+        job = observer.job
+        started = time.perf_counter()
+        try:
+            if job is None or header.get('attempt') != job.attempt:
+                return False
+            sid = header['sid']
+            session = self.sessions.get(sid)
+            expected = job.records_version if job.records_version is not None else header['records_version']
+            if (session is None or self._watch(session).attempt != job.attempt
+                    or session.record.get('generation') != header['generation']
+                    or self.store.agy_records_version(sid) != expected
+                    or any(value_digest(session.record, key) != old for key, old, _ in header['keys'])):
+                self._observer_void(job, 'a write or a boundary came between the job and this frame')
+                return False
+            frame = decode_frame(header, payload)
+            try:
+                for path, data in frame['files']:  # created, never read: their sync is the Syncer's round
+                    self.store.agy_file_put(path, data, exclusive=True, deferred=getattr(self.host, 'syncer', None))
+                if frame['raw'] is not None:
+                    self.store.agy_raw_append(*frame['raw'])
+                self.store.agy_put_encoded(frame['puts'])
+            except (OSError, ValueError, sqlite3.Error):
+                self._observer_void(job, 'the frame could not be written')
+                self._observer_backoff(self.watches.get(sid))
+                return False
+            keys_bytes = 0
+            for key, _, value in frame['keys']:
+                if value is None:
+                    session.record.pop(key, None)
+                else:
+                    keys_bytes += len(value)
+                    session.record[key] = json.loads(value)  # the only decodes the loop makes for a job
+            job.records_version = self.store.agy_records_version(sid)
+            counts = observer.counts
+            size = (sum(len(text) for _, _, _, text, _ in frame['puts']) + sum(len(d) for _, d in frame['files'])
+                    + (len(frame['raw'][2]) if frame['raw'] else 0))
+            counts['frame_puts_max'] = max(counts['frame_puts_max'], len(frame['puts']))
+            counts['frame_bytes_max'] = max(counts['frame_bytes_max'], size)
+            counts['record_keys_bytes_max'] = max(counts['record_keys_bytes_max'], keys_bytes)
+            if header.get('oversize'):
+                counts['oversize_units'] += 1
+                observer.oversize.append({'execution_id': 'agy-' + sid, 'puts': len(frame['puts']),
+                                          'bytes': size, 'at': time.time()})
+            self.host.changed.set()
+            session.changed.set()
+            if header.get('last'):
+                counts['applied'] += 1
+                observer.outcomes['applied'] = observer.outcomes.get('applied', 0) + 1
+                self._observer_finish(job, header)
+            return True
+        finally:
+            self._observer_step(time.perf_counter() - started)
+
+    def observer_health(self):
+        """``health.antigravity.observer`` (§5.6): the worker's state and the observer's bounded counters."""
+        observer, now = self.observer, time.monotonic()
+        if observer.cannot_start or observer.consecutive_retired >= self.OBSERVER_STALLED_AFTER:
+            worker = 'stalled'
+        elif observer.link is None or not observer.link.alive:
+            worker = 'starting'
+        elif observer.slow_at is not None and now - observer.slow_at < 600:
+            worker = 'slow'
+        else:
+            worker = 'running'
+        candidates = due = failing = 0
+        oldest = None
+        for sid, session in self.sessions.items():
+            watch = self.watches.get(sid)
+            if watch is None or watch.generation != session.record.get('generation'):
+                continue
+            if self._observer_candidate(session, watch):
+                candidates += 1
+                due += bool(self._observer_dues(session, watch, now))
+            if watch.failures:
+                failing += 1
+                age = now - watch.failing_since
+                oldest = age if oldest is None else max(oldest, age)
+        steps = [ms for at, ms in observer.steps if now - at <= 3600]
+        return {'worker': worker, 'candidates': candidates, 'due': due,
+                'running': 'agy-' + observer.job.sid if observer.job is not None else None,
+                'failing': failing, 'oldest_failing_s': round(oldest, 1) if oldest is not None else None,
+                **observer.counts, 'oversize': list(observer.oversize), 'tick_error': observer.tick_error,
+                'last_error': observer.last_error,
+                'loop_ms_max': round(max(steps), 3) if steps else 0.0}
+
     # @beacon[
     #   id=opc-manager@Runtime.health,
     #   slice_labels=opc-manager,
     #   kind=ast,
-    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence; capability readiness and actual execution remain separate facts.,
+    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures, and health.antigravity.observer reports the owner-side observer. Capability readiness and actual execution remain separate facts.,
     # ]
     def health(self):
         """Capabilities of the one native owner, including Manager reads and current-call evidence."""
         continuity = {key: [*getattr(self.host, 'warm', {}).get(key, []), *ids]
                       for key, ids in self.warm.items()}
-        return {'antigravity': 1, 'antigravity_interface': 1,
+        backfill = {**agy_reads.pending_counts(self.store.db), 'failures': self.card_failures,
+                    'last_error': self.card_last_error}
+        return {'antigravity': {'backfill': backfill, 'observer': self.observer_health()}, 'antigravity_interface': 1,
                 'antigravity_feed': 1,
                 'antigravity_manager': 1,
                 'antigravity_events': 1,
@@ -1668,7 +2155,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Reattach the same frontend and generation only after matching process, inherited lock, channel identities and committed offsets; retain uncertain inputs without replay and keep legacy pipe ownership distinct from warm attachment.,
+    #   comment=Reattach the same frontend and generation only after matching process, inherited lock, channel identities and committed offsets; retain uncertain inputs without replay and keep legacy pipe ownership distinct from warm attachment. Writes source reconciled false for each adopted session and seeds the observer: every attached session is observed once.,
     # ]
     def reconstruct(self, record):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
@@ -1724,7 +2211,20 @@ class Runtime:
                     if not record.get('setup_complete'):
                         record['protocol_unknown_reason'] = 'observer attached during incomplete native setup; setup is not replayed'
                     session.save()
+                    # The observer's seed ([ap:NQ6Z23] §5.6): an adopted session is unfinished until its first
+                    # observation (reconciled false, stored); every attached one is observed once.
+                    source = self.store.agy_get('source', sid, record['generation']) or {}
+                    if alive and source and source.get('reconciled') is not False:
+                        source['reconciled'] = False
+                        self.store.agy_put('source', sid, source, record['generation'])
                 self.sessions[sid] = session
+                watch = self.watches[sid] = _Watch(record['generation'])
+                watch.unobserved = True
+                watch.gone = bool(record.get('observation_unavailable'))
+                watch.facts = {'pending': bool(source.get('pending')), 'prefix_ok': source.get('prefix_ok'),
+                               'reconciled': source.get('reconciled'), 'reason': source.get('reason'),
+                               'continuity_lost': bool(source.get('continuity_lost')),
+                               'observation_pending': bool(source.get('pending'))}
                 category = 'adopted' if alive else 'ended'
             except Exception as error:
                 if process is not None:
@@ -1775,111 +2275,165 @@ class Runtime:
             self.store.agy_put('execution', record['host_uuid'], record)
 
     # @beacon[
-    #   id=opc@agy_state,
-    #   slice_labels=opc-seat-lifecycle,opc-manager,opc-neon-host,
+    #   id=opc-neon-host@Runtime.reconcile_owned,
+    #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Live state read for wait, info and App callers: observe the transcript, reconcile delivery, receipts and background work, then compute context and phase; history scans and ordinary durable writes run on the host core loop even without new native progress.,
+    #   comment=observe and reconcile over a view: the live session at a native boundary, a shadow view for the observer; never from a read,
     # ]
-    def state(self, execution_id):
+    def reconcile_owned(self, view):
+        """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2), over ``view`` (a ReconcileView): observe the
+        transcript, reconcile delivery, the missing-hook check, receipts and background tasks, save the execution
+        record and, last, mark the source reconciled. Every effect goes through ``view.store``. The context report is
+        not stored here: the card publisher computes it in ``card_body`` (DECISION [ap:MBACWL] item 1). Called at
+        native boundaries (the hook, the prompt response, the bound ``context``, the exit, a fork's source) and by the
+        observer on a shadow view; never from a read. Answers the observation's continuity."""
+        source = view.transcript.observe(view.hook_reference)
+        view.delivery.reconcile(view.transcript.rows(), source)
+        if any(call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
+               and call.get('native_status') == 'completed' for call in view.store.agy_records('call', view.sid)):
+            self.missing_hooks(view, 0)
+        Native.reconcile_receipts(view)
+        Native.reconcile_background_tasks(view)
+        view.save()
+        generation = view.record['generation']
+        stored = view.store.agy_get('source', view.sid, generation)
+        if stored is not None and stored.get('reconciled') is not True:
+            view.store.agy_put('source', view.sid, {**stored, 'reconciled': True}, generation)
+        session = self.sessions.get(view.sid)
+        if session is not None and session.record is view.record:
+            self.observer_note(session, source)  # a boundary's run: the observer's baseline or its backoff
+        return source
+
+    # @beacon[
+    #   id=opc-neon-host@Runtime.store_card,
+    #   slice_labels=opc-neon-host,opc-host-store,
+    #   kind=ast,
+    #   comment=The card publisher's compare-and-set write on the loop: only while agy_versions.version is still the version the card was computed at, one small deferred transaction gives the execution a new version from agy_meta, writes agy_cards at that version and clears the mark, so a changes reader sees publication as a change; plain statements, never agy_put, so it never marks itself.,
+    # ]
+    def store_card(self, host_uuid, version, body):
+        """Publish ``body`` as ``host_uuid``'s card if its records are still at ``version`` (§5.7); True when written.
+        A body of None (no execution record behind the mark) only clears the mark."""
+        store = self.store
+        if version is None or agy_reads.version_of(store.db, host_uuid)[0] != version:
+            return False
+        with store.deferred(), store.batch():
+            if body is not None:
+                store.db.execute("UPDATE agy_meta SET value=CAST(value AS INTEGER)+1 WHERE key='version'")
+                published = store.agy_version()
+                store.db.execute('UPDATE agy_versions SET version=? WHERE host_uuid=?', (published, host_uuid))
+                store.db.execute('INSERT OR REPLACE INTO agy_cards VALUES (?,?,?)',
+                                 (host_uuid, published, json.dumps(body, ensure_ascii=False)))
+                store.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(published),))
+            store.db.execute('UPDATE agy_backfill SET card=1 WHERE host_uuid=?', (host_uuid,))
+        return True
+
+    def compute_card(self, host_uuid):
+        """In a worker thread: ``(version, body)`` read in one read transaction of its own read-only connection, the
+        card computed at the version that connection read; ``(None, None)`` when the mark is already clear."""
+        path = self.store.root / 'host.sqlite3'
+        with contextlib.closing(sqlite3.connect(f'file:{quote(str(path))}?mode=ro', uri=True, timeout=5)) as conn:
+            conn.execute('BEGIN')
+            try:
+                if not agy_reads.card_owed(conn, host_uuid):
+                    return None, None
+                version, _ = agy_reads.version_of(conn, host_uuid)
+                record = agy_reads.get(conn, 'execution', host_uuid)
+                return version, (None if record is None else
+                                 agy_reads.card_body(agy_reads.StoredRecords(conn), record))
+            finally:
+                conn.rollback()
+
+    async def publish_card(self, host_uuid):
+        """Compute one card off the loop, then store it by compare-and-set on the loop. A failure keeps the mark and
+        backs off (1 s, doubling to 60 s); a records write in between keeps it marked for another computation."""
+        try:
+            version, body = await asyncio.get_running_loop().run_in_executor(
+                self.card_pool, self.compute_card, host_uuid)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            delay = min(60.0, self.card_retry.get(host_uuid, (0.0, 0.5))[1] * 2)
+            self.card_retry[host_uuid] = (time.monotonic() + delay, delay)
+            self.card_failures, self.card_last_error = self.card_failures + 1, type(error).__name__
+            self.card_mark(host_uuid)
+            return False
+        self.card_retry.pop(host_uuid, None)
+        if version is None or self.store_card(host_uuid, version, body):
+            return True
+        self.card_mark(host_uuid)  # its records moved while it was computed: computed again
+        return False
+
+    @property
+    def cards_inflight(self):
+        return set(self.card_tasks)
+
+    def publish(self, host_uuid):
+        """The one publication of this execution's card in flight (a task), started if none is: at most one
+        computation per execution, whoever asks (the publisher, the backfill, a mutation's answer)."""
+        task = self.card_tasks.get(host_uuid)
+        if task is None:
+            task = self.card_tasks[host_uuid] = asyncio.create_task(self.publish_card(host_uuid))
+            task.add_done_callback(lambda _task, sid=host_uuid: self.card_tasks.pop(sid, None))
+        return task
+
+    async def answer_state(self, execution_id):
+        """A mutation's answer (launch, fork, resume, load, close): the stored state once its own card is current,
+        the card computed off the loop and awaited, never on it. A session still writing may answer card_stale."""
         sid = host_id(execution_id)
-        record = self.store.agy_get('execution', sid)
-        if record is None:
-            return None
-        session = self.sessions.get(sid)
-        if session and session.last_hook_reference:
-            continuity = session.transcript.observe(session.last_hook_reference)
-            session.delivery.reconcile(session.transcript.rows(), continuity)
-            if any(call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
-                   and call.get('native_status') == 'completed'
-                   for call in self.store.agy_records('call', sid)):
-                self.missing_hooks(session, 0)
-            session.reconcile_receipts()
-            if hasattr(session, 'reconcile_background_tasks'):
-                session.reconcile_background_tasks()
-            else:
-                Native.reconcile_background_tasks(session)
-            record = session.record
-        delivery = session.delivery if session else Delivery(self.store, record)
-        answer = copy.deepcopy(record)
-        answer.pop('system_prompt', None)
-        last_mid = record.get('last_input_uuid')
-        if last_mid:
-            last_receipt = self.store.agy_get('receipt', sid, last_mid)
-            if last_receipt and isinstance(last_receipt.get('result_boundary'), dict):
-                answer['last_input_result_boundary'] = copy.deepcopy(last_receipt['result_boundary'])
-        answer['delivery'] = delivery.report()
-        projected = work_status(record, answer['delivery'])
-        # terminal_error's accepted additive correction is the only new state field shape.
-        answer.update({key: value for key, value in projected.items()
-                       if key != 'terminal_error' or 'terminal_error' in record})
-        answer['pending_message_uuids'] = list(record.get('pending_inputs') or [])
-        answer['context'] = context_report(self.store, record, delivery)
-        answer['work'] = {key: record.get(key) for key in (
-            'own_turn', 'tasks', 'wake_pending', 'fully_idle', 'active_response', 'owner', 'terminal_error')}
-        answer['work']['pending_message_uuids'] = answer['pending_message_uuids']
-        answer['work']['terminal_error'] = projected['terminal_error']
-        answer['usage'] = {key: answer['context'].get(key) for key in (
-            'input_tokens', 'cache_read_tokens', 'output_tokens', 'invocation', 'as_of', 'age_seconds')}
-        answer['usage'].update(scope='one previous completed native invocation; not a sum or bill',
-                               qualified=answer['context']['ok'],
-                               native_prompt_aggregate=record.get('native_prompt_usage'))
-        return answer
+        for _ in range(3):
+            if not agy_reads.card_owed(self.store.db, sid):
+                break
+            await self.publish(sid)
+        return agy_reads.stored_state(self.store.db, execution_id)
+
+    def card_mark(self, host_uuid):
+        """Store.agy_card_hook: a changed agy_put marked this execution's card; wake the publisher."""
+        self.cards_woken.add(host_uuid)
+        if self.card_wake is not None:
+            self.card_wake.set()
 
     # @beacon[
-    #   id=opc@agy_card,
-    #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
+    #   id=opc-neon-host@Runtime.card_publisher,
+    #   slice_labels=opc-neon-host,opc-host-store,
     #   kind=ast,
-    #   comment=Project stored identity, phase, delivery and writer occupancy for feed cards without native file access, context or reconciliation; the delivery report still scans retained results, and busy excludes waiting and attention rather than proving socket release.,
+    #   comment=publish marked cards off the loop, compare-and-set: the executions this host's writes marked, newest write first, at most two computations at once and one per execution, each in a worker thread over its own read-only connection; failures back off to 60 s with the mark kept.,
     # ]
-    def card(self, record, version, updated_at):
-        """Stored host identity and role with native work facts, never state()'s observation path."""
-        from oc_agy import socket_occupied
-        report = Delivery(self.store, record, create=False).report()
-        status = work_status(record, report)
-        tasks = record.get('tasks') or {}
-        items = tasks.get('items')
-        created = record.get('first_launched_at')
-        moments = [value for value in (created, record.get('last_input_at'), updated_at)
-                   if type(value) in (int, float)]
-        keys = ('execution_id', 'host_uuid', 'native_session_id', 'generation', 'role', 'agent', 'model', 'effort',
-                'program', 'socket', 'parent', 'last_input_uuid', 'last_input_at', 'owner', 'durability',
-                'state', 'own_turn', 'fully_idle', 'wake_pending')
-        return {**{key: record.get(key) for key in keys}, **status,
-                'id': record['execution_id'], 'backend': 'antigravity', 'version': version,
-                'agy_version': version, 'updated_at': updated_at, 'created': created,
-                'recency': max(moments) if moments else None,
-                'labels': copy.deepcopy(record.get('labels') or {}), 'archived': False,
-                'occupied': socket_occupied(record), 'busy': status['phase'] in ('starting', 'running'),
-                'tasks': {'coverage': tasks.get('coverage', 'unknown'),
-                          'count': len(items) if isinstance(items, list) else None},
-                'pending_inputs': list(record.get('pending_inputs') or []),
-                'delivery': {**{key: report[key] for key in (
-                    'complete', 'required_incomplete', 'observation_pending', 'hook_coverage_known')},
-                    'incomplete_count': len(report['incomplete_result_ids']),
-                    'source': 'stored host delivery report'}}
+    async def card_publisher(self):
+        """The one publisher task (§5.7), started and stopped with the Runtime."""
+        running = set()
+        while True:
+            now = time.monotonic()
+            waits = [due - now for sid, (due, _) in self.card_retry.items() if sid in self.cards_woken and due > now]
+            try:
+                await asyncio.wait_for(self.card_wake.wait(), timeout=min(waits) if waits else None)
+            except asyncio.TimeoutError:
+                pass
+            self.card_wake.clear()
+            now = time.monotonic()
+            due = [sid for sid in self.cards_woken if sid not in self.cards_inflight and
+                   self.card_retry.get(sid, (0.0, 0.0))[0] <= now]
+            for sid in agy_reads.newest_first(self.store.db, due)[:CARD_WORKERS - len(running)]:
+                self.cards_woken.discard(sid)
+                task = self.publish(sid)
+                running.add(task)
+                task.add_done_callback(running.discard)
+                task.add_done_callback(lambda _task: self.card_wake.set())
 
     # @beacon[
-    #   id=opc@agy_changes,
-    #   slice_labels=opc-claude-seats,opc-neon-host,
+    #   id=opc-neon-host@Runtime.backfill_tick,
+    #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Read an indexed changed-execution page and project stored cards with a complete-through version; card delivery reports add result-history work, but this path never observes native files or mutates lifecycle.,
+    #   comment=Each lifecycle tick, start publishing at most one persistently marked execution (newest write first) that no publication holds: the cards a start owes (marks kept across restarts, or set for what an older writer committed), computed off the loop and stored by compare-and-set.,
     # ]
-    def changes(self, since=0, limit=200):
-        """One indexed changed-card page, complete through its returned version."""
-        answer = self.store.agy_changes(since, limit)
-        answer['rows'] = [self.card(**entry) for entry in answer['rows']]
-        return answer
-
-    # @beacon[
-    #   id=opc@agy_select,
-    #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
-    #   kind=ast,
-    #   comment=Select executions by indexed stored role or launch identity and normalized socket, then compute stored cards; no transcript read, reconciliation, age window or implicit cap, but every selected card reads its result history.,
-    # ]
-    def select(self, by, value):
-        """Every execution selected by stored role or launch identity; no age window or implicit cap."""
-        return {'store': self.store.identity,
-                'rows': [self.card(**entry) for entry in self.store.agy_select(by, value)]}
+    def backfill_tick(self):
+        """One execution at a time (§6 R2): its card computed in a worker thread, written on the loop only if its
+        version is unchanged; the loop's part is one indexed read of the marks and the compare-and-set write."""
+        if self.card_pool is None or (self.backfill_task is not None and not self.backfill_task.done()):
+            return
+        now = time.monotonic()
+        skip = self.cards_inflight | self.cards_woken | {sid for sid, (due, _) in self.card_retry.items() if due > now}
+        for sid in agy_reads.marked(self.store.db, 1, skip):
+            self.backfill_task = self.publish(sid)
 
     # @beacon[
     #   id=opc@agy_inputs,
@@ -1939,7 +2493,7 @@ class Runtime:
             if existing:
                 if existing['launch_sha256'] != launch_hash:
                     raise ValueError('same host UUID has changed launch facts')
-                return self.state(existing['execution_id'])
+                return await self.answer_state(existing['execution_id'])
             root = private_dir(self.host.root / 'antigravity')
             folder = private_dir(root / host_uuid)
             run = private_dir(folder / 'generation-1')
@@ -1977,7 +2531,7 @@ class Runtime:
             session = Native(self, record, binding, lock_fd)
             self.sessions[host_uuid] = session
             self.setup_tasks[host_uuid] = asyncio.create_task(session.setup())
-            return self.state(record['execution_id'])
+            return await self.answer_state(record['execution_id'])
 
     # @beacon[
     #   id=opc-manager@Runtime.bound,
@@ -2064,9 +2618,9 @@ class Runtime:
                 session.last_hook_reference = {name: payload.get(name) for name in
                     ('conversationId', 'transcriptPath', 'artifactDirectoryPath', 'modelName')}
                 session.record['last_hook_reference'] = session.last_hook_reference
-                source = session.transcript.observe(payload)
-                session.delivery.reconcile(session.transcript.rows(), source)
-                session.reconcile_receipts()
+                # The hook's one observation (§5.6), before the handling below that consumes it: PreInvocation's
+                # prepare checks its continuity, Stop reads its last step.
+                source = self.reconcile_owned(session.view(payload))
             else:
                 source = {'ok': False, 'reason': 'session/new identity is not returned yet'}
             try:
@@ -2383,7 +2937,7 @@ class Runtime:
                 return {'execution_id': record['execution_id'], 'generation': record['generation'],
                         'closed': closed, 'timed_out': False, 'already_gone': True,
                         'owner': 'gone', 'owner_evidence': copy.deepcopy(evidence),
-                        'state': self.state(record['execution_id'])}
+                        'state': await self.answer_state(record['execution_id'])}
             raise RuntimeError('native owner is not attached to this host; inspect and settle manually, '
                                'never replace an unknown owner')
         async with session.command_lock:
@@ -2394,7 +2948,7 @@ class Runtime:
                 return {'execution_id': session.record['execution_id'], 'generation': session.record['generation'],
                         'closed': closed, 'timed_out': False, 'already_gone': True,
                         'owner': 'gone', 'owner_evidence': copy.deepcopy(evidence),
-                        'state': self.state(session.record['execution_id'])}
+                        'state': await self.answer_state(session.record['execution_id'])}
             if session.record.get('owner') != 'owned':
                 raise RuntimeError('native ownership is uncertain; cannot close')
             if only_if_idle and not force:
@@ -2413,7 +2967,7 @@ class Runtime:
                         'closed': False, 'timed_out': True, 'already_gone': False,
                         'owner': session.record.get('owner'),
                         'owner_evidence': copy.deepcopy(session.record.get('owner_evidence') or {}),
-                        'state': self.state(session.record['execution_id'])}
+                        'state': await self.answer_state(session.record['execution_id'])}
             evidence = session.record.get('owner_evidence') or {}
             closed = bool(session.record.get('owner') == 'gone' and evidence.get('process_absent') is True
                           and evidence.get('lock_held') is False)
@@ -2425,11 +2979,14 @@ class Runtime:
             return {'execution_id': session.record['execution_id'], 'generation': session.record['generation'],
                     'closed': closed, 'timed_out': False, 'already_gone': False,
                     'owner': session.record.get('owner'), 'owner_evidence': copy.deepcopy(evidence),
-                    'state': self.state(session.record['execution_id'])}
+                    'state': await self.answer_state(session.record['execution_id'])}
 
     def missing_hooks(self, session, cursor):
+        """Record or verify Workflowy calls that had no PostToolUse hook; every effect goes through the session's (or
+        view's) store, never this runtime's."""
+        store = session.store
         rows = session.transcript.rows()
-        for call in self.store.agy_records('call', session.sid):
+        for call in store.agy_records('call', session.sid):
             native = {'name': call.get('tool_name'), 'args': call.get('tool_args')}
             if not workflowy_call(native) or call.get('post_hook') or call.get('native_verified_without_post_hook'):
                 continue
@@ -2444,12 +3001,12 @@ class Runtime:
                          'error': err_text if isinstance(err_text, str) and err_text else None},
                         'failed Workflowy call had no PostToolUse hook; no result delivery required', cursor)
                     call['missing_hook_recorded'] = True
-                    self.store.agy_put('call', session.sid, call, call['tool_call_id'])
+                    store.agy_put('call', session.sid, call, call['tool_call_id'])
             elif status == 'completed':
                 if rows and session.delivery.verify_without_post_hook(
                         call, rows, cursor, existing_result_id=call.get('missing_hook_result_id')):
                     call['native_verified_without_post_hook'] = True
-                    self.store.agy_put('call', session.sid, call, call['tool_call_id'])
+                    store.agy_put('call', session.sid, call, call['tool_call_id'])
                 elif not call.get('missing_hook_recorded'):
                     failure = session.delivery.failure(
                         {'conversationId': session.record['native_session_id'],
@@ -2457,7 +3014,7 @@ class Runtime:
                         'completed Workflowy call has no PostToolUse hook; whole result delivery is unverified', cursor)
                     call['missing_hook_recorded'] = True
                     call['missing_hook_result_id'] = failure['result_id']
-                    self.store.agy_put('call', session.sid, call, call['tool_call_id'])
+                    store.agy_put('call', session.sid, call, call['tool_call_id'])
 
     def _write_generation_files(self, run: Path, cwd: Path, system_prompt: str) -> list[dict]:
         """Write immutable per-generation prompt/hook/context snapshots and bind workspace hooks to this generation."""
@@ -2503,9 +3060,7 @@ class Runtime:
                 raise ValueError('no such source Antigravity execution')
             source_session = self.sessions.get(source_sid)
             if source_session and source_session.last_hook_reference:
-                continuity = source_session.transcript.observe(source_session.last_hook_reference)
-                source_session.delivery.reconcile(source_session.transcript.rows(), continuity)
-                source_session.reconcile_receipts()
+                self.reconcile_owned(source_session.view())  # the fork's own boundary on its source
                 source_record = source_session.record
             self_call = fork_self_binding is not None
             if self_call:
@@ -2539,7 +3094,7 @@ class Runtime:
             if existing:
                 if existing.get('launch_sha256') != launch_hash:
                     raise ValueError('same host UUID has changed fork facts')
-                return self.state(existing['execution_id'])
+                return await self.answer_state(existing['execution_id'])
             provenance, child_unresolved = snapshot_fork_provenance(self.store, source_record, host_uuid)
             root = private_dir(self.host.root / 'antigravity')
             folder = private_dir(root / host_uuid)
@@ -2587,7 +3142,7 @@ class Runtime:
             session = Native(self, record, binding, lock_fd)
             self.sessions[host_uuid] = session
             self.setup_tasks[host_uuid] = asyncio.create_task(session.setup())
-            return self.state(record['execution_id'])
+            return await self.answer_state(record['execution_id'])
 
     # @beacon[
     #   id=opc@agy_attach,
@@ -2690,7 +3245,7 @@ class Runtime:
             session.last_hook_reference = record.get('last_hook_reference')
             self.sessions[sid] = session
             self.setup_tasks[sid] = asyncio.create_task(session.setup())
-            return self.state(record['execution_id'])
+            return await self.answer_state(record['execution_id'])
 
     async def resume(self, *, execution_id, model=None, effort=None):
         """Attach a new frontend generation to an ended Antigravity execution through ACP session/resume."""
@@ -2704,47 +3259,18 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Run every native verb on the host core loop: stored feed and conversation reads stay read-only, state and context may reconcile and sync. list without execution_ids or socket is refused unfiltered_list before any read; a filtered list reads only its matches (ids by key, socket by the agy_versions_by_socket index, Catalog-normalized) and calls state for each, at most 200, else limit_too_large. Lifecycle operations await the existing ACP owner.,
+    #   comment=Run every native verb on the host core loop. state, list, changes, select and context without a binding are stored reads, answered by agy_reads.answer on the core (until the Reader routes them): no observation, no write, no card computed; inputs, events and turn_reply stay stored reads here. Mutations (launch, close, fork, resume, load) await the existing ACP owner and answer the stored state once their card is published; native boundaries (hooks, the bound context) run reconcile_owned, and the bound context answers a fresh context report.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence without another execution or delivery path."""
+        if operation in agy_reads.OPERATIONS and (operation != 'context' or 'binding' not in params):
+            return agy_reads.answer(self.store.db, operation, **params)
         if operation == 'launch':
             return await self.launch(**params)
-        if operation == 'state':
-            return self.state(**params)
-        if operation in ('changes', 'select', 'inputs', 'events', 'turn_reply'):
+        if operation in ('inputs', 'events', 'turn_reply'):
             return getattr(self, operation)(**params)
         if operation == 'close':
             return await self.close(**params)
-        if operation == 'list':
-            # Only by filter, never every execution ([ap:NQ6Z23] N7): ids by key, socket by its index.
-            selected, socket = params.get('execution_ids'), params.get('socket')
-            if selected is None and socket is None:
-                raise coded(ValueError('an unfiltered Antigravity list is refused: name execution_ids or a socket, '
-                                       'or page changes'), UNFILTERED_LIST)
-            if selected is not None:
-                if not isinstance(selected, list):
-                    raise ValueError('execution_ids is a list of exact agy- execution ids')
-                if len(selected) > LIST_LIMIT:
-                    raise coded(ValueError(f'list names at most {LIST_LIMIT} execution_ids'), LIMIT_TOO_LARGE)
-                wanted = set()
-                for execution_id in selected:
-                    try:
-                        wanted.add(host_id(execution_id))
-                    except ValueError:
-                        pass  # not an exact agy- id, so it names no execution
-            if socket is not None:
-                on_socket = {entry['record']['host_uuid'] for entry in self.store.agy_select('socket', socket)}
-                wanted = on_socket if selected is None else wanted & on_socket
-                if len(wanted) > LIST_LIMIT:
-                    raise coded(ValueError(f'socket {socket!r} holds more than {LIST_LIMIT} executions'),
-                                LIMIT_TOO_LARGE)
-            rows = []
-            for sid in sorted(wanted):
-                answer = self.state('agy-' + sid)
-                if answer is not None:
-                    rows.append(answer)
-            return rows
         if operation == 'receipt':
             return self.store.agy_get('receipt', host_id(params['execution_id']), params['message_uuid'])
         if operation == 'fork_call':
@@ -2768,18 +3294,11 @@ class Runtime:
                 raise RuntimeError('native owner is unavailable; no replacement or uncertain input replay')
             return await session.send(**params)
         if operation == 'context':
-            execution_id, generation = params['execution_id'], params['generation']
-            if 'binding' in params:
-                record = self.bound(execution_id, generation, params['binding'])
-            else:
-                record = self.store.agy_get('execution', host_id(execution_id))
-                if record is None or type(generation) is not int or generation != record['generation']:
-                    raise ValueError('Antigravity context names no current generation')
+            # The generation's own helper (a binding): a native boundary. Any other caller was answered above.
+            record = self.bound(params['execution_id'], params['generation'], params['binding'])
             session = self.sessions.get(record['host_uuid'])
             if session and session.last_hook_reference:
-                continuity = session.transcript.observe(session.last_hook_reference)
-                session.delivery.reconcile(session.transcript.rows(), continuity)
-                session.reconcile_receipts()
+                self.reconcile_owned(session.view())  # the generation's own helper: a native boundary (§5.6)
             delivery = session.delivery if session else Delivery(self.store, record)
             return context_report(self.store, session.record if session else record, delivery)
         if operation == '_hook':

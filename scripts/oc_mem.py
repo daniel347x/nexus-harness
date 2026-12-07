@@ -54,9 +54,10 @@ def numbers(value):
 #   id=opc-memory@build_parser,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Declares current-memory search with an explicit event-since lower bound and no upper or as-of mode; show and walk remain current reads.,
+#   comment=Declares current-memory reads and the explicit compact conversion or backup-copy proof; search keeps its event-since lower bound with no upper or as-of mode.,
 # ]
 def build_parser():
+    """Declare memory commands; compact is explicit and never an ingest action."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
     p = sub.add_parser("search", help="search current evidence in labelled level blocks",
@@ -121,6 +122,10 @@ def build_parser():
                    help="rebuild all six derived matrices without embedding")
     p.add_argument("--retire-space", choices=("pplx-ctx-1024",),
                    help="retire legacy vectors and caches and compact the derived index")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("compact", help="explicit compact-index conversion at a Manager-picked quiet moment")
+    p.add_argument("--copy", metavar="INDEX", help="prove conversion on this backup copy, without timer actions")
+    p.add_argument("--output", metavar="INDEX", help="destination for --copy")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("selftest")
     p.add_argument("--l1-day")
@@ -302,6 +307,7 @@ def cmd_verify(args, cfg):
 
 
 def status_data(db, cfg):
+    from memory.codec import index_sizes
     from memory.spaces import configured_space
     space = configured_space(cfg)
     levels = {}
@@ -309,8 +315,8 @@ def status_data(db, cfg):
         docs = db.execute("SELECT count(*),max(event_ts) FROM docs WHERE level=?", (level,)).fetchone()
         chunks = db.execute("""SELECT count(*),sum(c.retrievable),count(v.chunk_id)
             FROM chunks c LEFT JOIN vec v ON v.chunk_id=c.chunk_id AND v.space=?
-              AND v.model=? AND length(v.v)=? WHERE c.level=?""",
-            (space.name, space.model, space.dimensions * 2, level)).fetchone()
+              AND v.model=? AND length(v.v) IN (?,?) WHERE c.level=?""",
+            (space.name, space.model, *index_sizes(db, space.dimensions), level)).fetchone()
         levels[str(level)] = {"documents": docs[0], "chunks": chunks[0], "retrievable": chunks[1] or 0,
                               "vectors": chunks[2], "newest_event_ts": docs[1]}
     state = Path(cfg["state_dir"])
@@ -557,14 +563,25 @@ def cmd_selftest(args, cfg):
 #   id=opc-memory@main,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Parses every oc.sh mem subcommand, runs the local index and L1 ingest, lazily dispatches later pieces through args and cfg without requiring them for keyword search, and records embed handlers' returned token and cost counts.,
+#   comment=Dispatches memory reads and ingest without implicit conversion; compact runs before opening the configured index so a backup-copy proof cannot write live data or start timers.,
 # ]
 def main(argv=None):
+    """Dispatch explicit conversion before ordinary index open; keep timer ingest unchanged."""
     ap = build_parser()
     args = ap.parse_args(argv)
     if args.command == "search" and args.top is not None and args.top < 1:
         ap.error("--top must be positive")
+    if args.command == "compact" and bool(args.copy) != bool(args.output):
+        ap.error("--copy and --output are used together")
     cfg = config.load()
+    if args.command == "compact":
+        from memory.compact import run
+        try:
+            print(json.dumps(run(args, cfg), ensure_ascii=False, indent=2))
+            return 0
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+            print(f"index conversion failed: {error}", file=sys.stderr)
+            return 1
     try:
         db = store.open_index(cfg=cfg)
     except (OSError, sqlite3.Error) as error:

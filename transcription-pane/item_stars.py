@@ -63,7 +63,7 @@ def _label(value):
 
 # @beacon[
 #   id=opc-pane@locate_item,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
 #   comment=Thin delegate: item_reader.locate_item owns the scan. This keeps the Show resolver's one-reader shape (seq, fileEpoch, complete).,
 # ]
@@ -129,7 +129,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The one ☆ Library store under thread and WSL locks: strict fresh mutations preserve damaged indexes and first saved bodies. A list read pairs entries with the revision under both locks and raises on a malformed index instead of reading it as empty. A missing or hash-bad body is restored only from that file's hash-matched .unreadable copy. Active retained and combined-unstar note changes use C8 exact recovery before canonical publication; locked note replies pair text with its revision. Ordinary unstar retains the note and no recovery record authorizes replay.,
+#   comment=The one ☆ Library store under thread and WSL locks: unchanged paged reads compare the index revision before parsing or copying; full reads use that same cache and revision to copy at most 200 entries. A changed or uncached index is read strictly and malformed bytes remain unavailable rather than empty. Strict fresh mutations preserve damaged indexes and first saved bodies. A missing or hash-bad body is restored only from its hash-matched .unreadable copy. Active retained and combined-unstar note changes use C8 exact recovery before canonical publication; ordinary unstar retains the note and no recovery record authorizes replay.,
 # ]
 class ItemStars:
     """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
@@ -144,6 +144,7 @@ class ItemStars:
         self.clock = clock
         self.lock = threading.Lock()
         self._cache, self._stamp = {'stars': {}, 'retained': {}}, None
+        self._page_revision, self._page_keys, self._page_positions = None, (), {}
 
     # ---- reading
     def _read(self):
@@ -199,6 +200,47 @@ class ItemStars:
                 noted = {key: dict(entry) for key, entry in index['retained'].items()
                          if isinstance(entry.get('note'), str) and entry['note']}
                 return revision, stars, notes, noted
+
+    def page(self, *, rev=None, after=None, limit=200, uncached=False):
+        """One revisioned slice of this store's own cache, under both existing locks.
+
+        None for the three entry maps means unchanged. Page keys preserve the existing
+        envelope's star order followed by noted retained entries. A moved revision starts
+        at page one; neither a page nor an unchanged read builds another document cache.
+        """
+        def witness():
+            try:
+                stat = self.index_path.stat()
+            except FileNotFoundError:
+                return '0', None
+            return f'{stat.st_mtime_ns}-{stat.st_size}', (stat.st_mtime_ns, stat.st_size)
+
+        with self.lock:
+            with self._sidecar():
+                revision, stamp = witness()
+                if not uncached and after is None and rev is not None and rev == revision:
+                    return revision, None, None, None, None
+                if uncached or self._page_revision != revision or self._stamp != stamp:
+                    if uncached:
+                        self._stamp = None
+                    index = self._classify_index()
+                    again, again_stamp = witness()
+                    if again != revision:
+                        revision, stamp, index = again, again_stamp, self._classify_index()
+                    self._cache, self._stamp = index, stamp
+                    self._page_revision = revision
+                    self._page_keys = (*index['stars'], *(key for key, entry in index['retained'].items()
+                        if key not in index['stars'] and isinstance(entry.get('note'), str) and entry['note']))
+                    self._page_positions = {key: n for n, key in enumerate(self._page_keys)}
+                start = self._page_positions.get(after, -1) + 1 if after is not None and rev == revision else 0
+                selected = self._page_keys[start:start + min(200, limit)]
+                stars = {key: dict(self._cache['stars'][key]) for key in selected if key in self._cache['stars']}
+                noted = {key: dict(self._cache['retained'][key]) for key in selected
+                         if key in self._cache['retained'] and isinstance(self._cache['retained'][key].get('note'), str)
+                         and self._cache['retained'][key]['note']}
+                notes = {key: entry['note'] for key, entry in noted.items()}
+                next_after = selected[-1] if selected and start + len(selected) < len(self._page_keys) else None
+                return revision, stars, notes, noted, next_after
 
     def _classify_index(self):
         """The filtered index, or OSError. Does not replace the cache."""

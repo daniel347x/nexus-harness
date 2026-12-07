@@ -20,7 +20,7 @@ from engine.meta.rules import label_role as role_of_label
 from engine.meta.rules import ViewEntries
 from opencode_parts import has_parts
 from usage_db_login import record_native_login_failure, record_sampled_login_success, record_unscoped_authorizations
-from usage_db_store import state_get, state_put, upsert_call, upsert_session
+from usage_db_store import (fold_skip_counts, skip_folded, state_get, state_put, upsert_call, upsert_session)
 
 OC_DB = Path.home() / ".local/share/opencode/opencode.db"
 # An assistant row's split parts (OpenCode 2.4.2's session_part), read in SQL like its inline content: the tools in
@@ -35,11 +35,93 @@ PART_COLUMNS = """,
          WHERE message_id=session_message.id AND type IN ('reasoning','tool','text')
          AND session_message.type='assistant' ORDER BY ordinal LIMIT 1) AS part_first"""
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
-TAP = Path.home() / ".local/state/opencode-companion/openai-usage.jsonl"
+TAP = Path.home() / ".local/state/opencode-companion/openai-usage-*.jsonl"
 BILLING = Path.home() / ".local/state/opencode-companion/billing-identity"
 # Credential-dependent routes: the billing-identity plugin records the active credential on each request.
 BILLED_PROVIDERS = ("openai", "xai", "opencode-go", "openrouter")
 NOT_PERSISTED = "Provider credential is not persisted on this source call"
+TAP_DAY = re.compile(r"openai-usage-(\d{4}-\d{2}-\d{2})\.jsonl")
+
+
+# @beacon[
+#   id=usage-db-sources@tap_files,
+#   slice_labels=opc-basic,opc-stores,
+#   kind=ast,
+#   comment=The shared newest-first inventory of UTC day tap files and the single transition file; an explicit file path remains exact.,
+# ]
+def tap_files(path=TAP):
+    """The tap's day files and transition file, newest first; an exact path stays exact."""
+    if path is None:
+        return []
+    path = Path(path)
+    if path.is_dir():
+        path = path / TAP.name
+    if "*" not in path.name:
+        return [path] if path.is_file() else []
+    paths = set(path.parent.glob(path.name))
+    legacy = path.parent / "openai-usage.jsonl"
+    if legacy.is_file():
+        paths.add(legacy)
+    def order(p):
+        match = TAP_DAY.fullmatch(p.name)
+        day = match[1] if match else datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).date().isoformat()
+        return day, p.stat().st_mtime_ns, p.name
+    return sorted((p for p in paths if p.is_file()), key=order, reverse=True)
+
+
+# @beacon[
+#   id=usage-db-sources@retire_tap_files,
+#   slice_labels=opc-basic,opc-stores,
+#   kind=ast,
+#   comment=After committed ingest, removes day files at least seven UTC days old only when the stored offset is at EOF on the same inode and the file has not changed for 24 hours.,
+# ]
+def retire_tap_files(db, path=TAP, *, now=None):
+    """After the build commits: delete only drained day files at least seven UTC days old."""
+    now = time.time() if now is None else now
+    today = datetime.fromtimestamp(now, timezone.utc).date()
+    removed = []
+    for file in tap_files(path):
+        match = TAP_DAY.fullmatch(file.name)
+        if not match:
+            continue  # The single transition file has its explicit activation command.
+        try:
+            day = datetime.strptime(match[1], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if (today - day).days < 7:
+            continue
+        old = state_get(db, "tap:" + str(file), {})
+        try:
+            stat = file.stat()
+            if (old.get("inode") == stat.st_ino and old.get("offset") == stat.st_size
+                    and now - stat.st_mtime >= 86400):
+                file.unlink()
+                removed.append(str(file))
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+# @beacon[
+#   id=usage-db-sources@retire_legacy_tap,
+#   slice_labels=opc-basic,opc-stores,
+#   kind=ast,
+#   comment=The explicit activation command after old proxy writers drain: ingests the single tap to its end, commits its offset and deletes only a fully drained file; a partial tail or late append waits for another run.,
+# ]
+def retire_legacy_tap(db, path=TAP):
+    """Manager activation act after old proxy writers drain: ingest, commit, then check and retire the single file."""
+    file = Path(path).parent / "openai-usage.jsonl"
+    receipt = ingest_tap(db, file, 0, time.time())
+    db.commit()
+    old = state_get(db, "tap:" + str(file), {})
+    try:
+        stat = file.stat()
+    except FileNotFoundError:
+        return {"retired": False, "path": str(file), "reason": "The single tap file is absent", "ingest": receipt}
+    if old.get("inode") != stat.st_ino or old.get("offset") != stat.st_size:
+        return {"retired": False, "path": str(file), "reason": "The single tap file is not fully ingested", "ingest": receipt}
+    file.unlink()
+    return {"retired": True, "path": str(file), "ingest": receipt}
 
 
 def open_source(path):
@@ -290,10 +372,11 @@ def _stamp_columns(stamp):
 #   id=usage-db-sources@ingest_opencode,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=Continues the creation-time cursor across gaps and revisits unsettled calls. Tool names and first output come from the inline content and from OpenCode 2.4.2's split parts (session_part); the first build that reads parts re-reads, once, every call since the first part. Excludes fork copies and projects native failure clocks and unscoped execution authorization without assigning a saved login.,
+#   comment=Continues the creation-time cursor across gaps and revisits unsettled calls, counting replays skipped before each session's fold mark. Reads inline and split parts, excludes fork copies and projects native failure clocks and unscoped authorization without assigning a saved login.,
 # ]
 def ingest_opencode(db, source, since, until):
-    """Continue the source cursor and observe native, unattributed ChatGPT failures."""
+    """Continue the source cursor; preserve retired calls and observe native, unattributed ChatGPT failures."""
+    skipped_before = fold_skip_counts(db)
     path = str(source.execute("PRAGMA database_list").fetchone()[2])
     key = "opencode:" + path
     previous = state_get(db, key, {})
@@ -388,6 +471,9 @@ def ingest_opencode(db, source, since, until):
     if catch_up:
         state_put(db, parts_key, {"since": first_part / 1000 if first_part is not None else None})
         diagnostics["parts_reread_since"] = first_part / 1000 if first_part is not None else None
+    skipped = fold_skip_counts(db) - skipped_before
+    if skipped:
+        diagnostics["skipped_folded_rows"] = skipped["calls"]
     return dict(diagnostics)
 
 
@@ -395,49 +481,23 @@ def ingest_opencode(db, source, since, until):
 #   id=usage-db-sources@ingest_tap,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Streams the OpenAI tap from a persisted byte offset, enriches exact native responses, and counts usage-bearing direct responses absent from native sessions under an explicit unattributed group without duplicating native calls.,
+#   comment=Streams every UTC day tap file and the transition file from its own persisted byte offset, preserving session fold marks and counting skipped replays. Rechecks exact native matches across days; committed offsets authorize the build's seven-day deletion and the explicit single-file retirement.,
 # ]
 def ingest_tap(db, path, since, until):
-    if not path.exists():
+    """Drain each present file, then match scalar witnesses; retired observations and calls stay untouched."""
+    skipped_before = fold_skip_counts(db)
+    paths = tap_files(path)
+    if not paths:
         return {"status": "Usage tap is unavailable"}
-    key = "tap:" + str(path)
-    stat = path.stat()
-    old = state_get(db, key, {})
-    cursor = old.get("offset", 0)
-    if old.get("inode") != stat.st_ino or cursor > stat.st_size or since < old.get("since", since) or old.get("schema") != 3:
-        cursor = 0
     diagnostics = Counter()
-    with path.open("rb") as stream:
-        stream.seek(cursor)
-        while stream.tell() < stat.st_size:
-            begin = stream.tell()
-            line = stream.readline(stat.st_size - begin)
-            if not line.endswith(b"\n"):
-                stream.seek(begin)
-                break
-            try:
-                row = json.loads(line)
-                at = datetime.fromisoformat(row["time"].replace("Z", "+00:00")).timestamp()
-            except (ValueError, KeyError, TypeError):
-                diagnostics["malformed_lines"] += 1
-                continue
-            # Stage later observations too: a historical --until must not move
-            # the byte cursor past observations a future build still needs.
-            if at < since:
-                continue
-            usage = row.get("usage")
-            # Retain scalar accounting only; old body_head/request text never lands.
-            payload = {k: row.get(k) for k in ("session", "model", "response_id", "response_service_tier", "usage", "ms", "status", "call_id", "agent", "kind", "reasoning", "response_model", "event_counts")}
-            rid = row.get("response_id")
-            identity = "response:" + rid if rid else hashlib.sha256(line).hexdigest()
-            db.execute("INSERT INTO tap_observations VALUES (?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,service_tier=excluded.service_tier",
-                       (identity, row.get("session"), at, rid, row.get("response_service_tier"), row.get("model"), json.dumps(payload)))
-            diagnostics["observations"] += 1
-        cursor = stream.tell()
-    state_put(db, key, {"offset": cursor, "inode": stat.st_ino, "since": min(since, old.get("since", since)), "schema": 3})
+    for file in paths:
+        _ingest_tap_file(db, file, since, diagnostics)
+    diagnostics["files"] = len(paths)
     # New native rows may arrive after the tap, so revisit unmatched witnesses.
-    observations = db.execute("SELECT * FROM tap_observations WHERE timestamp>=? AND timestamp<? AND (matched_call IS NULL OR matched_call LIKE 'tap:%')", (since, until)).fetchall()
+    observations = db.execute("SELECT * FROM tap_observations WHERE timestamp<? AND (matched_call IS NULL OR matched_call LIKE 'tap:%')", (until,)).fetchall()
     for row in observations:
+        if skip_folded(db, "tap_observations", dict(row)):
+            continue
         candidates = db.execute("SELECT id FROM calls WHERE response_id=? AND source='opencode'", (row["response_id"],)).fetchall() if row["response_id"] else []
         payload = json.loads(row["payload"])
         usage = payload.get("usage") or {}
@@ -449,6 +509,13 @@ def ingest_tap(db, path, since, until):
                  usage["input_tokens"], usage["cached_tokens"], usage["output_tokens"], usage["reasoning_tokens"])).fetchall()
         if len(candidates) == 1:
             cid = candidates[0][0]
+            native = db.execute("SELECT * FROM calls WHERE id=?", (cid,)).fetchone()
+            if skip_folded(db, "calls", dict(native)):
+                continue
+            previous = (db.execute("SELECT * FROM calls WHERE id=?", (row["matched_call"],)).fetchone()
+                        if row["matched_call"] and row["matched_call"].startswith("tap:") else None)
+            if previous is not None and skip_folded(db, "calls", dict(previous)):
+                continue
             db.execute("UPDATE calls SET response_id=coalesce(response_id,?), service_tier=coalesce(?,service_tier) WHERE id=?",
                        (row["response_id"], row["service_tier"], cid))
             db.execute("UPDATE tap_observations SET matched_call=? WHERE id=?", (cid, row["id"]))
@@ -493,7 +560,46 @@ def ingest_tap(db, path, since, until):
             db.execute("UPDATE tap_observations SET matched_call=? WHERE id=?", (cid, row["id"]))
             diagnostics["supplemental_direct_calls"] += 1
     diagnostics["unmatched"] = db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]
+    skipped = fold_skip_counts(db) - skipped_before
+    if skipped:
+        diagnostics["skipped_folded_rows"] = sum(skipped.values())
     return dict(diagnostics)
+
+
+def _ingest_tap_file(db, path, since, diagnostics):
+    key = "tap:" + str(path)
+    stat = path.stat()
+    old = state_get(db, key, {})
+    cursor = old.get("offset", 0)
+    if old.get("inode") != stat.st_ino or cursor > stat.st_size or since < old.get("since", since) or old.get("schema") != 3:
+        cursor = 0
+    with path.open("rb") as stream:
+        stream.seek(cursor)
+        while stream.tell() < stat.st_size:
+            begin = stream.tell()
+            line = stream.readline(stat.st_size - begin)
+            if not line.endswith(b"\n"):
+                stream.seek(begin)
+                break
+            try:
+                row = json.loads(line)
+                at = datetime.fromisoformat(row["time"].replace("Z", "+00:00")).timestamp()
+            except (ValueError, KeyError, TypeError):
+                diagnostics["malformed_lines"] += 1
+                continue
+            # Stage all unread rows, even beyond a historical --until. Neither
+            # a timer gap nor a midnight tail may move an offset past lost data.
+            payload = {k: row.get(k) for k in ("session", "model", "response_id", "response_service_tier", "usage", "ms", "status", "call_id", "agent", "kind", "reasoning", "response_model", "event_counts")}
+            rid = row.get("response_id")
+            identity = "response:" + rid if rid else hashlib.sha256(line).hexdigest()
+            if skip_folded(db, "tap_observations", {"id": identity, "session_id": row.get("session"),
+                                                   "timestamp": at}):
+                continue
+            db.execute("INSERT INTO tap_observations VALUES (?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,service_tier=excluded.service_tier",
+                       (identity, row.get("session"), at, rid, row.get("response_service_tier"), row.get("model"), json.dumps(payload)))
+            diagnostics["observations"] += 1
+        cursor = stream.tell()
+    state_put(db, key, {"offset": cursor, "inode": stat.st_ino, "since": min(since, old.get("since", since)), "schema": 3})
 
 
 def _billing_records(root, since, until, sessions):

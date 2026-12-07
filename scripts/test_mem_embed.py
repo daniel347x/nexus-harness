@@ -130,7 +130,7 @@ def test_fenced_block_cut_only_on_wire_and_aggregated(db, cfg, monkeypatch):
     sent = client.calls[1][0][0]
     assert all(len(t) <= 4000 for t in sent) and "".join(sent[1:]) == text
     assert db.execute("SELECT text FROM chunks WHERE chunk_id=?", (rows[1]["chunk_id"],)).fetchone()[0] == text
-    assert len(db.execute("SELECT v FROM vec").fetchone()[0]) == 4096
+    assert len(db.execute("SELECT v FROM vec").fetchone()[0]) == 1024
 
 
 def test_probe_switches_to_flat(db):
@@ -595,7 +595,7 @@ def test_named_space_controls_width_and_old_vectors_remain_pending(db, cfg, monk
     assert result["chunks"] == 2 and result["space"] == "pplx-ctx-2048"
     assert result["dimensions"] == 2048 and not result["remaining_selected"]
     assert [tuple(r) for r in db.execute("SELECT DISTINCT space,length(v) FROM vec")] == [
-        ("pplx-ctx-2048", 4096)]
+        ("pplx-ctx-2048", 1024)]
     with pytest.raises(embed.EmbeddingError, match="invalid embedding values"):
         embed.parse_vectors({"data": [{"embedding": [1.0] * 1024}]}, [1])
     monkeypatch.undo()
@@ -617,7 +617,7 @@ def test_equal_width_does_not_make_query_or_cache_spaces_compatible(db, cfg, mon
     paths[2].write_text(json.dumps(metadata))
     assert vectors.load_matrix(paths, store.get_meta(db, "vec_generation"),
                                vectors.database_identity(db)) is None
-    assert vectors.level_matrix(db, 1, cfg)[0].shape == (1, 2048)
+    assert vectors.level_matrix(db, 1, cfg)[0].shape == (1, 1024)
     assert json.loads(paths[2].read_text())["space"] == embed.SPACE
     cfg["embed"]["model"] = "another-model"
     assert not vectors.source(db, ["shadow"], [1], cfg=cfg)["lists"]
@@ -658,6 +658,6 @@ def test_rebuild_and_retirement_commands_preserve_sources_and_active_vectors(db,
     assert not old.exists() and unrelated.read_bytes() == b"keep"
     assert db.execute("SELECT count(*) FROM chunks").fetchone()[0] == 3
     assert db.execute("SELECT count(*) FROM vec WHERE space=?", (embed.SPACE,)).fetchone()[0] == 1
-    assert vectors.level_matrix(db, 1, cfg)[0].shape == (1, 2048)
+    assert vectors.level_matrix(db, 1, cfg)[0].shape == (1, 1024)
     status = oc_mem.status_data(db, cfg)
     assert status["embed_space"] == embed.SPACE and status["levels"]["1"]["vectors"] == 1

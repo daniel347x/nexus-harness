@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
+from pane_program_cards import SnapshotBuilder
 from oc_pins import SessionPins
 from program_cards import ProgramCards, render_note
 from universe import UniverseEvidence
@@ -48,6 +49,15 @@ class CardsRoutes(unittest.TestCase):
         self.httpd.session_universe = self.evidence
         self.calls = []
         self.httpd.glimpse_client_factory = self.client
+        # The route no longer joins the whole store. Publish through its one production builder,
+        # and explicitly advance that fixture writer after each test's direct store edits.
+        observer = object.__new__(server.Handler)
+        observer.server = self.httpd
+        self.builder = SnapshotBuilder(self.cards, self.pins, self.evidence, interval=3600,
+                                       pauses=lambda cores: observer._pauses(self.cards, self.httpd.session_pins, self.evidence),
+                                       seals=observer._seal_block).start()
+        self.httpd.program_card_snapshot = self.builder
+        self.builder.refresh(wait=True)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.close)
@@ -56,12 +66,16 @@ class CardsRoutes(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join()
+        self.builder.close()
         self.temp.cleanup()
 
     def client(self):
         raise AssertionError('a local read contacted Workflowy')
 
     def request(self, route='/api/program-cards', method='GET', data=None, headers=None, raw=None):
+        if route.split('?', 1)[0] in ('/api/program-cards', '/api/program-cards/clear', '/api/program-cards/restore'):
+            self.builder.pins = self.httpd.session_pins
+            self.builder.refresh(wait=True)
         connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=5)
         body = raw if raw is not None else json.dumps(data).encode() if data is not None else None
         fields = {'Content-Type': 'application/json'} if body is not None else {}

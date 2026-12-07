@@ -882,7 +882,14 @@ class ObservationStore:
         elif kind == "attempt_done":
             self.completed_inputs.add(value)
 
+    # @beacon[
+    #   id=opc-stream@write_usage,
+    #   slice_labels=opc-basic,opc-stores,
+    #   kind=ast,
+    #   comment=The sole response tap writer appends scalar accounting to the UTC date of the write, preserving the request's original time inside the row; it never controls a model connection.,
+    # ]
     def _write_usage(self, key):
+        """Append one accounting row to the write day's file, including requests begun before midnight."""
         cell = self.transport[key]
         if not responses_route(cell["route"], cell["path"]):
             return
@@ -898,7 +905,8 @@ class ObservationStore:
                    "relay_phase", "relay_end_at_ms", "upstream_eof", "upstream_bytes", "downstream_bytes", "delivery", "coverage")}}
         try:
             self.usage_dir.mkdir(parents=True, exist_ok=True)
-            with (self.usage_dir / "openai-usage.jsonl").open("a", encoding="utf-8") as f:
+            day = datetime.fromtimestamp(self.clock() / 1000, timezone.utc).date().isoformat()
+            with (self.usage_dir / f"openai-usage-{day}.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             self._health_error("usage_writer_error")

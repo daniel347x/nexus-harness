@@ -5054,7 +5054,7 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,opc-host-core,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One-second core lifecycle pass: channel free-space observation, one bounded 20 ms cooperative Host.maintain_working_store slice (deferred under group sync), independent observer publication (every 10 s for due agenda operations), 60 s orphan recheck (ownership_unknown index) and every-live-process collection (default 180 s cadence). Releases startup selection notes and inventory with one malloc_trim and stamps settled cards once the Catalog serves; keeps only live sessions' last writes in memory; zero space pauses channel durability and positive space restores it automatically.,
+    #   comment=One-second core lifecycle pass: channel free-space observation, one bounded 20 ms cooperative Host.maintain_working_store slice (deferred under group sync), the Neon card backfill slice (Runtime.backfill_tick: at most one marked card a tick, computed off the loop), the Neon owner-side observer's tick (one request a tick to its worker process, Runtime.observer_tick), independent observer publication (every 10 s for due agenda operations), 60 s orphan recheck (ownership_unknown index) and every-live-process collection (default 180 s cadence). Releases startup selection notes and inventory with one malloc_trim and stamps settled cards once the Catalog serves; keeps only live sessions' last writes in memory; zero space pauses channel durability and positive space restores it automatically.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
@@ -5076,6 +5076,13 @@ class Host:
         self.store.keep_live()
         self.channel_storage_tick()
         await self.maintain_working_store()
+        antigravity = getattr(self, 'antigravity', None)
+        if antigravity is not None:
+            antigravity.backfill_tick()  # at most one Neon card a tick, computed off the loop ([ap:NQ6Z23] §6 R2)
+            try:
+                await antigravity.observer_tick()  # one request a tick to its worker process ([ap:NQ6Z23] §5.6)
+            except Exception as error:  # the observer never stops the lifecycle tick; its health names the failure
+                antigravity.observer.tick_error = type(error).__name__ + ': ' + str(error)
         now = self.monotonic()
         if now >= self.next_observer_publish:
             self.next_observer_publish = now + OBSERVER_PUBLISH_CADENCE

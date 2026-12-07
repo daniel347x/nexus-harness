@@ -94,3 +94,8 @@ class = "batch"
 why = "the hourly check-in's findings"
 kinds = ["finding"]
 class = "batch"
+
+[[row]]
+why = "P3 section 4.6's dan disposition card from the watch queue, including the keeper's 24-hour rule"
+kinds = ["watch-item"]
+class = "batch"

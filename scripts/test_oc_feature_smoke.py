@@ -592,6 +592,8 @@ def test_tap_full_input_includes_a_supplied_cache_write_without_inference(tmp_pa
     rows = [{"session": f"ses_{job}", "status": 200, "time": "1970-01-01T00:00:02Z",
              "schema": 2, "exchange_id": f"exchange_{job}", "proxy_attempt": 1, "response_ids": [f"resp_{job}"],
              "usage": {"input_tokens": 1050, "cached_tokens": 900}} for job in smoke.FORK_JOBS]
+    (tmp_path / "state/opencode-companion").mkdir(parents=True)
+    (tmp_path / "state/opencode-companion/openai-usage.jsonl").touch()
     monkeypatch.setattr(engine, "_log_rows", lambda path, ids: rows if path.name == "openai-usage.jsonl" else [])
     engine.corroborate()
     assert all(check(engine, f"{job}.tap_counters")["ok"] for job in smoke.FORK_JOBS)

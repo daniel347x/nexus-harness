@@ -73,7 +73,9 @@ def test_a_pass_runs_in_order_writes_its_heartbeat_and_a_failing_part_never_stop
     s.hand_over("inbox", to=A, now=T0)
     s.hand_over("allocator", to=B, now=T0)
     report = k.run_pass(T0 + 60 * M)
-    assert report["errors"]["seats"] == ["inbox:undisposed: RuntimeError: queue unreadable"]
+    # E2 adds the watch's items nudge through the same registry; a broken nudge reports both affected roles.
+    assert report["errors"]["seats"] == ["inbox:undisposed: RuntimeError: queue unreadable",
+                                        "watch:items: RuntimeError: queue unreadable"]
     assert any("allocator:wake" in line for line in report["steps"]["seats"])   # the other roles ran
     assert Keeper(s.store, s, boot_at=None, world={"meta": {"feeds": memory_feeds()}}).number == 3   # counts on
 

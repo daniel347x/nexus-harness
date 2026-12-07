@@ -33,6 +33,7 @@ flowchart TB
         Working["working_store<br/>per-sid local revisions, retired_through,<br/>counters, continuations and limitations"]
         Meta["meta, sqlite_sequence<br/>identity, modes, epochs, compaction gen,<br/>global revision and non-retreating event_head"]
         NeonDB["agy_records, agy_events,<br/>agy_versions, agy_meta<br/>independent Neon records and change feed<br/>(no logical retirement or forget)"]
+        NeonCards["agy_cards, agy_backfill<br/>stored Neon cards and their persistent marks;<br/>agy_meta.derived_version"]
     end
     Neon["Neon Runtime / Native / Delivery / Transcript<br/>ACP, hooks and native source observation"]
     NFiles["antigravity execution folders<br/>ACP captures, delivery chunks,<br/>native source and transcript evidence"]
@@ -60,6 +61,9 @@ flowchart TB
     Neon --> NFiles
     Neon -->|"agy_put / agy_event, same commit funnel"| Store
     Store --> NeonDB
+    Store -->|"a changed agy_put marks card = 0, same transaction"| NeonCards
+    NeonCards -->|"marked executions, newest write first"| Publisher["Runtime.card_publisher / backfill_tick<br/>card_body in a worker thread,<br/>own read-only connection"]
+    Publisher -->|"Runtime.store_card: compare-and-set,<br/>deferred batch"| Store
     Journal --> Projection
     Effects --> Projection
     Raw --> Projection
@@ -82,7 +86,8 @@ flowchart TB
     Rows --> Reads
     Raw --> Reads
     Reads --> App
-    NeonDB -->|"Neon stored pages or state route"| App
+    NeonDB -->|"Neon stored reads: agy_reads.answer"| App
+    NeonCards -->|"stored cards"| App
     NFiles -->|"Neon observation and hydration"| App
     OC -->|"native API reader"| App
 ```
@@ -162,17 +167,39 @@ and existing `PASSIVE` checkpoint / `_finish_log` tail without inline
 core-thread `fsync` (file-mode maintenance awaits `Syncer.durable()` once per
 pass before mutating `host.sqlite3`).
 
-The important Neon path is still synchronous:
-`Runtime.state` → `Delivery.reconcile` → `Delivery.put` → `Store.agy_put`
-→ non-deferred `Store.batch` → `Syncer._sync_hook` → `_inline`, for each
-record whose JSON text changed: `Store.agy_put` reads the stored body by key
-first and returns, with no statement, commit, version bump or sync, when the
-text is equal (part 1 R1, [ap:HD87GC]). A top-level read that changes records
-can therefore still perform durable commits on the shared core loop.
-`context_report` asks `agy_records('native', host_uuid)` and JSON-decodes
-every matching retained native record for that execution before choosing
-the current generation's latest completed invocation. This is not an
-unqualified scan of every table or every Neon execution.
+Neon reads write nothing (part 1 R2, [ap:NQ6Z23] N1): `state`, `list`, `changes`,
+`select` and the unbound `context` answer stored rows through `agy_reads.answer`,
+in the caller's one read transaction. The synchronous Neon write path runs at native
+boundaries: `Runtime.reconcile_owned` → `Delivery.reconcile` → `Delivery.put` →
+`Store.agy_put` → non-deferred `Store.batch` → `Syncer._sync_hook` → `_inline`, for
+each record whose JSON text changed (`Store.agy_put` returns with no statement,
+commit, version bump or sync when the text is equal, part 1 R1, [ap:HD87GC]). A
+changed `agy_put` also sets `agy_backfill.card = 0` and `agy_meta.derived_version` in
+the same transaction, then wakes the card publisher; it never publishes.
+
+`Runtime.card_publisher` (one task, at most two computations, one per execution) and
+`Runtime.backfill_tick` (from `Host.lifecycle_tick`, one marked execution a tick) run
+`agy_reads.card_body` in a worker thread over a `mode=ro` connection, in one read
+transaction. `Runtime.store_card` then writes on the loop only if
+`agy_versions.version` is unchanged: one **deferred** batch of plain statements (never
+`agy_put`, so it marks nothing) takes a new `agy_meta.version`, sets the execution's
+version and `agy_cards` row to it, advances `derived_version` and clears the mark. The
+card is derived: the mark's clearing and the card commit together, so a crash before the
+group round's sync loses both and leaves the mark set. At open, `Store.mark_underived_agy`
+re-marks (`card = 0, ordered = 0`) every execution written past `derived_version`, so
+cards an older writer left unpublished are backfilled. The card's context report
+decodes every retained native record of that one execution, in the publisher's
+thread, not on the loop.
+
+The owner-side observer (part 1 §5.6, [ap:4T4TPY]) writes through the same funnel, one frame per loop step:
+`Store.agy_put_encoded` executes a frame's already-encoded puts in one transaction with `agy_put`'s
+write-on-change (`_agy_write`, the one statement that writes `agy_records`; a test pins that list).
+`agy_versions.records_version` is moved by three triggers on `agy_records` (insert, update, delete), so every
+writer of an execution's records moves it and a card publication does not; the frame guard compares it.
+`Store.agy_file_put` is the one seam for Delivery's retained originals and manifests (immutable; the observer's
+apply creates exclusively and reads nothing, its sync handed to the Syncer's round under group sync), and
+`Store.agy_raw_append` appends a transcript capture at its committed offset after cutting any uncommitted tail,
+synced inline as today (R5 defers it).
 
 ## Retention and permanent copies
 
@@ -186,7 +213,8 @@ flowchart TD
     Remember["History host-rows.sqlite3<br/>host_rows and remembered<br/>droppable inventory token/version cache"]
     Images["Manager Library monthly JSONL gzip images<br/>reduced bodies and optional compact facts"]
     Viewer["HistoryArchive<br/>read-only lists, glance and events<br/>no live runtime authority"]
-    Plan["History trim_plan / verified / prune<br/>native ended evidence, structural holds,<br/>fresh witness and current backup"]
+    Sweep["oc-history-sweep.timer, daily<br/>Keep clock and one-time dated Manager notice<br/>trim-status.json for the census"]
+    Plan["History trim_plan / verified / prune<br/>sealed age from max(seal, Keep activation),<br/>Keep or program star; no birth stars,<br/>native ended evidence, fresh witness and backup"]
     Originals["Library full originals, read back before deletion<br/>Claude transcript, run files and host record<br/>or OpenCode session and all message parts"]
     Forget["Claude Host.forget<br/>proved-gone owner only<br/>archived tombstone and forget_pending"]
     Delete["OpenCode native DELETE<br/>History outer plan orders children first<br/>(oc_history._trim_descendants); native<br/>Session.remove removes parent before children"]
@@ -201,6 +229,7 @@ flowchart TD
     Capture --> History --> Images
     History --> Viewer
     History --> Plan
+    Sweep --> Plan
     Plan -->|"Claude or OpenCode"| Originals
     Originals --> Forget --> Worker --> Done
     Originals --> Delete --> Done
@@ -220,6 +249,20 @@ another display-row database or permanent archive. The App's
 `conversation_rows` semantics and optional `lean_rows.lean_page` outline run
 after source readers; reducing wire bodies does not avoid their upstream
 raw reads or reclaim persistent storage.
+
+The daily system timer runs without the App. Its first Keep sweep writes
+`meta.keep_rule_since`, so already-sealed programs get seven days from that
+clock; an active Keep or a program ★ holds a sealed program. New programs are
+not starred automatically, and old birth stars remain Dan's to clear.
+Session ★s retain their unsealed and freestanding holds. An unreadable or
+lineage-less mark store still holds everything. The actual first plan, including
+eligibility dates, is sent once through `oc_steer.run_manager`
+(`meta.keep_rule_card_at`), not through the standing-item intake.
+The maintenance lock serializes sweeps, while capture has separate admission
+and each trim action releases its per-session publication locks before the next
+conversation. `last_trim_at`, counts by rule and atomic `trim-status.json`
+make a stopped or failed daily rule visible to the census. The shared unit
+installer carries capture, sweep and census; the App's scheduler is removed.
 
 Claude forget retains the session tombstone (stamped via
 `Store.record_forget_tombstone` with the final local `working_store` revision
@@ -296,7 +339,7 @@ What is now true on `main` after the working-store cleanup:
 
 | Capability | Claude (`cc-`) | Neon (`agy-`) | OpenCode (`ses_`) |
 |---|---|---|---|
-| Primary working store | `host.sqlite3` (`sessions`, `events`, operating tables, `working_store`) + `rows.sqlite3` + raw run folders | Same physical `host.sqlite3` (`agy_records`, `agy_events`, `agy_versions`, `agy_meta`) + `antigravity/` folders | Separate OpenCode service `opencode.db` |
+| Primary working store | `host.sqlite3` (`sessions`, `events`, operating tables, `working_store`) + `rows.sqlite3` + raw run folders | Same physical `host.sqlite3` (`agy_records`, `agy_events`, `agy_versions`, `agy_meta`, derived `agy_cards` and `agy_backfill`) + `antigravity/` folders | Separate OpenCode service `opencode.db` |
 | Shared durability & physical compaction | `Store.batch` / `Syncer`, fresh `auto_vacuum=INCREMENTAL`, `Store.reclaim_pages(64)`, guarded `--compact-store` `VACUUM` | **Shares the same physical `host.sqlite3` file**, `Store.batch` / `Syncer`, fresh `auto_vacuum=INCREMENTAL`, `reclaim_pages(64)` and offline `--compact-store` `VACUUM` (note: `RestartLifecycle.native_absence()` checks Claude owners and `host.lock` only, not live Neon ACP processes) | Separate store; untouched by host reclamation or `--compact-store` |
 | Logical working-store retirement & v2 slimming | Yes: closed-stream delta retirement, thinking-token coalescing, `row_parts` & legacy-set deletion, canonical v2 permissions/incidents (`Store.retire_stream_batch`, `Host.maintain_working_store`) | **No:** zero logical retirement, slimming or `working_store` tracking of `agy_records`, `agy_events`, `agy_versions`, `agy_meta` or `antigravity/` artifacts | **No** (separate store; no host event-row cleanup) |
 | Idle process reaping | Yes: `collection.collect_session` (180 s cadence, 10,800 s settled threshold) | **No:** explicit close only, no idle reaper | Service-owned execution; no idle reaper in host |
@@ -315,8 +358,13 @@ yet exist on `main`.
 - `scripts/claude_headless/store.py`: `Store`, `batch`, `commit`, `put`,
   `append_bytes`, `event`, `event_head`, `replay`, `raw`, `raw_frames`,
   `permission`, `incident`, `incidents`, `request_raw`, `retire_stream_batch`,
-  `working_store_status`, `reclaim_pages`, `agy_put`, `agy_records`,
-  `agy_event`, `record_forget_tombstone`, `forget_batch`.
+  `working_store_status`, `reclaim_pages`, `agy_put`, `agy_put_encoded`,
+  `agy_file_put`, `agy_raw_append`, `agy_records_version_schema`, `agy_records`,
+  `agy_event`, `mark_underived_agy`, `record_forget_tombstone`, `forget_batch`.
+- `scripts/claude_headless/agy_reads.py`: every Neon read statement, `card_body`,
+  `stored_state`, `answer`; `antigravity.py`: `Runtime.card_publisher`,
+  `store_card`, `backfill_tick`; the observer's `Runtime.observer_tick`, `apply_frame`,
+  `agy_shadow.py` and `agy_observer_worker.py`.
 - `scripts/claude_headless/syncer.py`: `attach`, `_Records`, `Syncer`,
   `_sync_hook`, `_inline`, `_log_round`, `durable`, `reader_fence`,
   `wait_fence`, `_checkpoints`, `_fall_back`.
@@ -334,7 +382,7 @@ yet exist on `main`.
 - `scripts/oc_history.py`: `write_session`, `archive`, `verified`,
   `write_originals`, `trim_plan`, `prune`, `restore`, `export_archive`;
   `transcription-pane/history_archive.py`: `HistoryArchive`;
-  `history_sweep.py`: `HistorySweep`.
+   the daily scheduler is `scripts/systemd/oc-history-sweep.{service,timer}`.
 
 The maintained operating details are in
 [the host manual](../claude-headless-host.md) and

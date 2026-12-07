@@ -12,7 +12,8 @@ THE CLI CONTRACT (locked; docs/session-history.md § *The seal script's interfac
                          [--board H] [--clear-star] [--no-archive] [--json] [--dry-run]
     oc.sh seal ‹program› --reopen [--via …] [--authority TEXT | --authority-file FILE] [--session NNN] [--json]
     oc.sh seal ‹program› --root-missing [--authority TEXT | --authority-file FILE] [--outcome …] [--json] (Manager only)
-    oc.sh seal --unsealed [--under ‹handle› …] [--seal-notes] [--json]                      (read-only)
+    oc.sh seal --unsealed [--under ‹handle› …] [--seal-notes] [--json]          (Workflowy read-only)
+                         [--changed-since MARK] [--root-cache PATH]
 
 ‹program› is `[ap:CORE]` or `CORE`. `--authority-file` reads the same text from a UTF-8 file ('-' is stdin): use it,
 or a quoted heredoc, for long prose and for anything holding $, a backtick or a quote.
@@ -34,7 +35,14 @@ or a quoted heredoc, for long prose and for anything holding $, a backtick or a 
   --unsealed   list unsealed programs with their status; `--under` keeps those whose root sits beneath any one of the
                given handles (a union, not a range: every session Dock of a block, or one container holding exactly
                the block), and warns when the seals Dock sits beneath one. `--seal-notes`
-               also checks every sealed program's seal note (the Manager App's hourly check: missing, lost, archived).
+                also checks every sealed program's seal note (the Manager App's hourly check: missing, lost, archived).
+  --changed-since  with --unsealed: reuse only root reads whose Program Core version has not moved since MARK.
+                Every status is recomputed from fresh local inputs. The answer's `changed_since` is the next opaque
+                MARK (URL-safe base64 of JSON {CORE: version}), or null without readable Program Core. A missing or
+                unreadable MARK means a full scan, never an error.
+  --root-cache with --unsealed: the child-owned JSON file {CORE: {version, root, read_at}} of Workflowy root reads;
+                written beside, then renamed into place. No MARK, unreadable Program Core or an unreadable file
+                means a full scan. A program absent from the file or Program Core is always read.
   --json       exactly one JSON object on stdout, whatever happens (an unexpected error is a refusal, never a
                traceback in its place); the human transcript goes to stderr.
   --dry-run    Manager only: print what would be written/removed (a new seal, Finish, Seal again, Unseal, a ★ to clear),
@@ -58,7 +66,9 @@ JSON reply (seal and reopen; schema 1):
           archive_child · board · star · development_artifacts_account.
 JSON reply (--unsealed; schema 1): {"schema": 1, "action": "list", "ok": true, "as_of": epoch s, "programs": [status
     rows, see oc_seal_status.scan], "warnings": [...]}, plus "seal_notes": [rows, see oc_seal_status.seal_notes] with
-    --seal-notes. A listing that fails answers "ok": false, "programs": null and the reason in "warnings", exit 1.
+    --seal-notes. The revision flags add "changed_since": MARK|null; no root notes travel in the answer. Without
+    those flags the envelope is unchanged. A listing that fails answers "ok": false, "programs": null and the
+    reason in "warnings", exit 1.
 
 Refusal classes:
   running     something of the program is running or waiting (Seal only). Nothing written.
@@ -1266,12 +1276,22 @@ async def run_reopen(args, reply: Reply) -> int:
 # ----------------------------------------------------------------------------- the listing
 
 
+# @beacon[
+#   id=oc-seal@run_unsealed,
+#   slice_labels=opc-history,opc-programs,
+#   kind=ast,
+#   comment=The unsealed CLI scan: optional --changed-since and --root-cache let the child retain Workflowy root reads by each program's version while every status and local input is recomputed. Forward only supplied new flags, preserving the legacy listing envelope, text and exit codes without them; seal notes still ride on the same client. A failed scan keeps the existing ok false and programs null answer.,
+# ]
 async def run_unsealed(args, out=None) -> int:
     """The listing. A failure answers ok: false, programs: null and the reason in warnings (exit 1), never a crash:
-    a consumer keeps its last answer rather than reading an empty list."""
+    a consumer keeps its last answer rather than reading an empty list. Revision flags are additive: only their
+    callers receive the next MARK, and the root file is owned here in the child, never transported through the pane."""
     try:
         async with connected() as wf:
-            data = await oc_seal_status.unsealed(wf, args.under or (), seals_dock=oc_history_settings.load().seals_dock)
+            revision = {key: value for key in ('changed_since', 'root_cache')
+                        if (value := getattr(args, key, None)) is not None}
+            data = await oc_seal_status.unsealed(wf, args.under or (),
+                                                 seals_dock=oc_history_settings.load().seals_dock, **revision)
             if args.seal_notes:
                 data["seal_notes"] = await oc_seal_status.seal_notes(oc_seal_ledger.read(), wf)
     except Exception as error:  # noqa: BLE001
@@ -1301,6 +1321,8 @@ async def run_unsealed(args, out=None) -> int:
                 print(f"  {r['root']} · {r['title']}{marks}")
     for w in data["warnings"]:
         print(w)
+    if 'changed_since' in data:
+        print(f"\nChanged since: {data['changed_since'] if data['changed_since'] is not None else 'unavailable (full scan)'}")
     return 0
 
 
@@ -1386,6 +1408,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--keep-hold", action="store_true", help="keep a quick program's allocator hold when reopening")
     ap.add_argument("--root-missing", action="store_true", help="Manager only: the root is in no store")
     ap.add_argument("--unsealed", action="store_true", help="list unsealed programs (read-only)")
+    ap.add_argument("--changed-since", metavar="MARK",
+                    help="with --unsealed: reuse unchanged root reads since the previous answer's opaque MARK")
+    ap.add_argument("--root-cache", metavar="PATH",
+                    help="with --unsealed: the child's root-read file; no MARK or an unreadable file scans fully")
     ap.add_argument("--under", action="append", help="with --unsealed: roots beneath this handle (repeatable)")
     ap.add_argument("--seal-notes", action="store_true", help="with --unsealed: also check every sealed program's seal note")
     ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the transcript on stderr")

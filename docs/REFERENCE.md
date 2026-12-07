@@ -1285,7 +1285,7 @@ covers while its check-in is not late (done within 10 minutes of being due) and 
 - `oc.sh session sub --watch`, run by the sub-session's own conversation, opens the watch's tenure on it
   (`Manager-Session-NNN-x`, its page); `session close NNN-x` ends it, and the inbox holds the watch again. `oc.sh
   managers` reconciles the same election from its reading (a page tagged by hand), as it adopts the primary.
-- **The check-in:** the keeper delivers `Check-in due: run the check, then oc.sh standing done watch check-in.` to the
+- **The check-in:** the keeper delivers `Check-in due: run the check, then oc.sh standing done watch check-in, then dispose the watch queue: oc.sh standing items watch.` to the
   watch's holder at the due time; the holder runs its sweep and ends it with **`oc.sh standing done watch check-in`**
   (`--next 10m` for an earlier one; at most 2 h), which sets the next due time. A holder that has not reported is
   reminded once 10 minutes after its wake, then once a period. If the role changes hands between the wake and `done`,
@@ -1474,6 +1474,29 @@ engine check.
   (at most 2 h). Duties are the role's: the keeper wakes whoever holds the role when one is due, so a handover
   strands nothing, and no agent arms a timer for a role duty.
 - `oc.sh standing ack REV`: the primary acknowledges the watch's coverage notice of revision REV (above).
+- `oc.sh standing items watch [--json]`: open session and census items, each with its
+  default disposition. The same watch holder gets an `items` nudge every 30 minutes
+  while work remains undisposed; a key is raised once until its cause ends.
+- `oc.sh standing item watch N --as close|stay|dan|release|steer|todo|default
+  [--until ISO] [--force] [--why REF]`: only the watch holder disposes. `stay` needs
+  an expiry; `steer` and `todo` record an act the holder already performed and need
+  its handle in `--why`. A departure from the default, and explicit `--force`,
+  needs `--why`. An owner refusal records nothing. A stay whose hold ends, or a
+  `dan`, `steer` or `todo` seven days old, reopens if its cause remains.
+- `oc.sh standing item raise|clear --json FILE|-`: the census's one JSON array of
+  items or keys, with an opaque scalar generation. An unopenable store exits
+  non-zero and writes nothing. Census reasons do not use the session catalogue.
+  The census producer sets `detail.after_arrival: true` once the destination
+  declares arrival: `dan` then replaces the default steer to `detail.owner`;
+  Workflowy lines always default to `dan`. No arrival registry is added.
+- The keeper sends a still-new watch item to Dan after 24 hours and disposes it as
+  `keeper`, reference `undisposed:24h`, unattested. Deliberate `dan` cards and this
+  rule both enter the inbox's existing batch under the delivery-table kind
+  `watch-item`; they do not wake the inbox model.
+- `oc.sh managers` prints `Reaping:`: the host's `health.lifecycle` resident and
+  past-grace counts beside Meta's watch queue count and oldest current item age.
+  Missing readings show `unknown`, never zero. Neon's stall and context watchdog
+  read Meta's stored card boundary and context, with no host call of their own.
 - `oc.sh standing delivery [--json]`: the delivery table in words, class by class, as the inbox's job page carries it;
   a table that does not load says why.
 - `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: the Manager's mark that Dan is waiting on a program

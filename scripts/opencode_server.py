@@ -47,8 +47,10 @@ and a connected Workflowy MCP.
                cancelled and the strand sweep wakes their idle owners. One line says which path ran.
   --check-managers  read-only Manager-turn check used before upgrading the binary.
   --activate   probe, then install the same files; reload only if opencode.json changed. No session check,
-               service changes or proxy restart. Plugins and agents hot-load; existing sessions retain instructions
-               they already read. Binary, service environment and the process-wide MCP fetch wrapper need a restart.
+                service changes or proxy restart. Plugins and agents hot-load; existing sessions retain instructions
+                they already read. Binary, service environment and the process-wide MCP fetch wrapper need a restart.
+  --compact-store  on a planned warm or guarded restart, VACUUM opencode.db while the service is down:
+                   once after History's first Keep trim, then only for the census's file_divergent item.
   (no flag)    the guarded restart described above.
   --help       this text. At most one mode; an unknown or second mode is refused (exit 2) before anything runs.
 """
@@ -66,6 +68,7 @@ import select
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -446,10 +449,10 @@ def move_aside_foreign_plugins(problem: str) -> list[Path]:
 #   id=oc-server@probe_candidate_config,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Probes staged config pointing at the candidate plugins/ directory package and in-memory rendered agents on a throwaway server, verifying /api/agent, zero diagnostics and active opencode-companion.source/status RPC identity without mutating tracked files.,
+#   comment=Probes staged config and agents on the throwaway server, verifying agent inventory diagnostics and plugin source RPC identity. With snapshots disabled, a private Git location and two native capture attempts around a file edit must write no snapshot and leave their session readable. No live service or tracked file is changed.,
 # ]
 def probe_candidate_config() -> str | None:
-    """None if OpenCode accepts the candidate directory plugin package and in-memory rendered agents, else diagnostic."""
+    """Check candidate loading and the disabled snapshot capture path on the existing private server."""
     root = Path(tempfile.mkdtemp(prefix='oc-config-probe-'))
     cfg = root / 'config' / 'opencode'
     cfg.mkdir(parents=True)
@@ -480,6 +483,11 @@ def probe_candidate_config() -> str | None:
                     '(`sudo sysctl fs.inotify.max_user_instances=1024`, persist it in /etc/sysctl.d) or close idle '
                     'Claude processes, then rerun')
         password = secrets.token_urlsafe(24)
+        snapshots_off = json.loads((cfg / 'opencode.json').read_text()).get('snapshots') is False
+        if snapshots_off:
+            initialized = subprocess.run(['git', 'init', '--quiet', str(root)], capture_output=True, text=True, timeout=30)
+            if initialized.returncode:
+                return f'the private snapshot proof repository could not be initialized: {initialized.stderr.strip()}'
         env = dict(os.environ, XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
                    XDG_STATE_HOME=str(root / 'state'), OPENCODE_PASSWORD=password)
         env.pop('OPENCODE_SERVER_PASSWORD', None)
@@ -537,6 +545,9 @@ def probe_candidate_config() -> str | None:
                     )
                 except RuntimeError as exc:
                     problems.append(str(exc))
+            if not problems and snapshots_off:
+                if problem := probe_snapshot_capture(base, password, root):
+                    problems.append(problem)
             return '\n  '.join(problems) if problems else None
         finally:
             try:
@@ -546,6 +557,36 @@ def probe_candidate_config() -> str | None:
                 os.killpg(proc.pid, signal.SIGKILL)
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+# @beacon[
+#   id=oc-server@probe_snapshot_capture,
+#   slice_labels=opc-opencode-sessions,
+#   kind=ast,
+#   comment=On the candidate's private Git location, open a session and edit one file between two revert-stage capture attempts. An absent message returns native HTTP 404 after capture; snapshots disabled must write no snapshot and the same session must remain readable. This capture-level proof makes no model call and is not the removed historical diff proof.,
+# ]
+def probe_snapshot_capture(base: str, password: str, root: Path) -> str | None:
+    """Exercise native capture without a model; a full edited-turn and old-diff proof remains an activation check."""
+    try:
+        session = http_post(base, '/api/session', password, {})
+        sid = session['id']
+        for text in ('Before the fixture edit.\n', 'After the fixture edit.\n'):
+            (root / 'snapshot-proof.txt').write_text(text)
+            try:
+                http_post(base, f'/api/session/{sid}/revert/stage', password,
+                          {'messageID': 'msg_00000000000000000000000000'})
+            except RuntimeError as error:
+                if not isinstance(error.__cause__, urllib.error.HTTPError) or error.__cause__.code != 404:
+                    raise
+            else:
+                return 'the snapshot capture proof unexpectedly found its absent fixture message'
+            if any(path.is_file() for directory in (root / 'data').rglob('snapshot') for path in directory.rglob('*')):
+                return 'snapshots are disabled, but the private capture proof wrote a snapshot'
+        if http_get(base, f'/api/session/{sid}', password).get('id') != sid:
+            return 'the private snapshot capture proof could not read back its open session'
+        return None
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        return f'the private snapshot capture proof failed: {error}'
 
 
 def inotify_instances() -> tuple[int, int]:
@@ -894,15 +935,42 @@ def sweep_strands(what: str) -> None:
 
 
 # @beacon[
+#   id=oc-server@maintain_stopped_store,
+#   slice_labels=opc-opencode-sessions,opc-stores,
+#   kind=ast,
+#   comment=At the restart owner's already stopped interval, remove the old snapshot store when snapshots are disabled and run only a requested offline VACUUM. No session row is deleted and no new scheduler or progress registry is introduced. The Manager requests the first compaction after the Keep trim and later ones only for file_divergent.,
+# ]
+def maintain_stopped_store(cfg: dict, *, compact_store: bool = False) -> None:
+    """The restart owner calls this only after its exact service stop, never on activation or a config-only check."""
+    data = HOME / '.local/share/opencode'
+    snapshots = data / 'snapshot'
+    if cfg.get('snapshots') is False and snapshots.exists():
+        started = time.monotonic()
+        shutil.rmtree(snapshots)
+        print(f'OpenCode snapshot store removed while stopped ({time.monotonic() - started:.2f} s).', flush=True)
+    database = data / 'opencode.db'
+    if compact_store and database.is_file():
+        before, started = database.stat().st_size, time.monotonic()
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute('VACUUM')
+        finally:
+            connection.close()
+        print(f'OpenCode offline VACUUM: {before:,} → {database.stat().st_size:,} bytes '
+              f'({time.monotonic() - started:.2f} s); session rows unchanged.', flush=True)
+
+
+# @beacon[
 #   id=oc-server@replace_service,
 #   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-pty,
 #   kind=ast,
-#   comment=Replace the service in proxy-before-handoff exact-stop settings ticket-publication and start order, stripping caller identity. Guarded mode replaces the proxy while warm keeps it; native boot resumes interrupted turns and PTY capability determines whether shells survive, not whether conversations persist.,
+#   comment=Replace the service in proxy-before-handoff exact-stop settings offline-maintenance ticket-publication and start order, stripping caller identity. Snapshot removal or a requested VACUUM gets a stopped interval even without a handoff; a maintenance failure is reported but never leaves the service down. Warm keeps the proxy and native boot resumes turns.,
 # ]
-def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int, set[str] | None]:
+def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
+                    compact_store: bool = False) -> tuple[int, set[str] | None]:
     """Stop the service (when one runs) and start it again; wait for the new server process. With a PTY handoff the
     old server's process daemon, and every shell it runs, passes to the new server. → (new pid, the background shell
-    jobs handed over, or None when no handoff ran)."""
+    jobs handed over, or None when no handoff ran). Requested offline maintenance stays inside this stopped interval."""
     label = 'Warm' if warm else 'Restart'
     if dropped := clean_env()[1]:
         print(f"Environment: the caller's session identity is not passed to the service or the proxy "
@@ -917,10 +985,16 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict) -> tuple[int,
         handed = running_shell_jobs() if handoff else set()
     # Our SIGTERM-only stop (`service restart` would SIGKILL after ~5 s and clear the ticket): always on warm, and on
     # the guarded restart whenever a ticket is prepared. `service set` can stop the service too: settings come after.
-    stopped = bool(old_pid) and (warm or handoff is not None)
+    maintenance = compact_store or (cfg.get('snapshots') is False and (HOME / '.local/share/opencode/snapshot').exists())
+    stopped = bool(old_pid) and (warm or handoff is not None or maintenance)
     if stopped:
         stop_service_warm(old_pid, label)
     ensure_service_settings()
+    if maintenance:
+        try:
+            maintain_stopped_store(cfg, compact_store=compact_store)
+        except (OSError, sqlite3.Error) as error:
+            print(f'OpenCode offline maintenance failed: {error}. The service will still be started.', flush=True)
     # Published only now: `opencode service set` (above) stops the service through a path that deletes the ticket.
     if handoff and (failed := publish_pty_handoff(handoff)):
         handoff, why = None, failed
@@ -965,7 +1039,7 @@ def _receipt_mod():
 #   id=auto-beacon@main-o7pk,
 #   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Own the candidate probe and published-source activate warm or guarded service path; activation reloads only changed config, warm checks genuine running Managers and guarded checks all active executions. Verify plugin HTTP and MCP readiness separately and run the strand sweep without deleting sessions.,
+#   comment=Own the candidate probe and published-source activate warm or guarded service path, including the snapshot capture proof and an optional planned offline compaction. Activation reloads only changed config and never maintains stores; warm checks running Managers and guarded checks active executions. Keep HTTP MCP and shell continuity readbacks separate.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
@@ -974,7 +1048,9 @@ def main(argv: list[str] | None = None) -> int:
     for flag in ('--check', '--activate', '--warm', '--check-managers'):
         mode.add_argument(flag, action='store_true', help='see above')
     parser.add_argument('--json', action='store_true',
-                        help='emit one compact Contract C JSON receipt as the last line of stdout')
+                         help='emit one compact Contract C JSON receipt as the last line of stdout')
+    parser.add_argument('--compact-store', action='store_true',
+                        help='at a planned restart, run the one offline VACUUM after the first Keep trim')
     args = parser.parse_args(argv)  # --help exits 0; an unknown or conflicting flag exits 2, before anything runs
     check_only, activate, warm, want_json = args.check, args.activate, args.warm, args.json
     if args.check_managers:
@@ -1069,7 +1145,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f'{len(active)} session(s) running: {", ".join(sorted(active))}; finish or interrupt '
                                    'them before restarting. Nothing was installed or restarted.')
     install_files()
-    pid, handed = replace_service(old_pid, warm=warm, cfg=cfg)
+    pid, handed = replace_service(old_pid, warm=warm, cfg=cfg, compact_store=args.compact_store)
     info = oc_info()
     print(f'OpenCode service: UP (pid {pid}, version {info.get("version")}).', flush=True)
     rpc_status = verify_active_plugin_source(

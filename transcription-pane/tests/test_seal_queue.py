@@ -595,15 +595,24 @@ class Route(unittest.TestCase):
         self.httpd.seal_queue = self.queue
         self.httpd.seal_scan = SealScan(runner=lambda argv, deadline: (0, json.dumps(
             {'as_of': 77, 'programs': [{'core': 'ARCH01', 'archived': True}]}), ''))
+        self.httpd.program_card_snapshot = server.pane_program_cards.SnapshotBuilder(
+            self.cards, self.pins, self.httpd.session_universe, interval=3600,
+            pauses=lambda cores: server.pane_program_cards.pauses(
+                self.httpd, self.cards, self.pins, self.httpd.session_universe),
+            seals=lambda: server.pane_program_cards.seal_block(self.httpd)).start()
+        self.httpd.program_card_snapshot.refresh(wait=True)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         assert 'ManagerLibrary' not in load().library_dir
 
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.httpd.program_card_snapshot.close()
         self.temp.cleanup()
 
     def request(self, route, method='GET', data=None, headers=None):
+        if route.split('?', 1)[0] == '/api/program-cards':
+            self.httpd.program_card_snapshot.refresh(wait=True)
         conn = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=5)
         body = None if data is None else json.dumps(data)
         conn.request(method, route, body, {'Content-Type': 'application/json', **(headers or {})})

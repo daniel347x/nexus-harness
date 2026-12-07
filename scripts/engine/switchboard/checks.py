@@ -62,14 +62,19 @@ def _note(ctx: Ctx, handle: str) -> str:
 #   id=engine-sb@context_of,
 #   slice_labels=opc-host-callers,
 #   kind=ast,
-#   comment=Read the context watchdog's fraction and handoff target for one Conductor: Claude uses state and its context report, while the other branch reads OpenCode session and recent messages. The opted-in watchdog calls this every five minutes, even for resting turns. There is no Antigravity branch; native ids currently fall through to OpenCode, and unread evidence cannot satisfy the check.,
+#   comment=Read the context watchdog's measured fraction and handoff target. Neon uses only Meta's stored card context, never a host call or an OpenCode route; Claude retains its context report and OpenCode its session/messages reading. Missing evidence is unread, never a passing check.,
 # ]
-def context_of(session: str) -> tuple[float | None, float]:
+def context_of(session: str, *, card: dict | None = None) -> tuple[float | None, float]:
     """(the window fraction in use, the role's hand-off target) for one session, the measure context_status uses
     (``oc_ask.context_reading``): Claude from the host's context report, OpenCode from its newest assistant message's
-    tokens and its model. A fraction of None is unread (the check then fails: doubt)."""
+    tokens and its model; Neon from the stored card's context report, with no host call. A fraction of None is unread."""
     from oc_ask import RECENT, context_reading
-    if str(session).startswith("cc-"):
+    if str(session).startswith("agy-"):
+        card = stored_card(session) if card is None else card
+        report = card.get("context") if card else None
+        reading = context_reading(report=report, session={"execution_id": session, **(card.get("labels") or {})}) \
+            if isinstance(report, dict) else None
+    elif str(session).startswith("cc-"):
         import oc_claude
         host = oc_claude.connect(require_seats=False, wait=False)
         record = host.call("state", execution_id=session, wait=False) or {}
@@ -82,6 +87,21 @@ def context_of(session: str) -> tuple[float | None, float]:
     if not reading or not reading.get("window"):
         return None, 1.0
     return reading["used"] / reading["window"], float(reading["handoff"])
+
+
+def stored_card(session: str, *, store=None) -> dict:
+    """The card already indexed by Meta, plus its raw stored context. Never perform a fresh host observation."""
+    from ..meta import index
+    from ..store import Store
+    owned = store is None
+    try:
+        store = Store.reader() if owned else store
+        row = index.session(store, session)
+        facts = (row or {}).get("facts") or {}
+        return {**(facts.get("card1") or {}), "context": facts.get("context", (facts.get("card1") or {}).get("context"))}
+    finally:
+        if owned and store is not None:
+            store.close()
 
 
 def ended_normally(ctx: Ctx) -> Check:
@@ -191,7 +211,11 @@ def no_live_conductor(ctx: Ctx) -> Check:
 
 
 def context_past_target(ctx: Ctx) -> Check:
-    fraction, target = (ctx.world.get("context") or context_of)((ctx.event or {}).get("session"))
+    session = (ctx.event or {}).get("session")
+    if "context" not in ctx.world and str(session).startswith("agy-"):
+        fraction, target = context_of(session, card=stored_card(session, store=ctx.store))
+    else:
+        fraction, target = (ctx.world.get("context") or context_of)(session)
     return Check(fraction is not None and fraction >= target, f"at {fraction} of its window (hand-off {target})")
 
 

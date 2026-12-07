@@ -49,7 +49,7 @@ flowchart LR
         ND[("nexus-data Git")]
         OUT[("shell .out files<br/>(OpenCode: 7 days)")]
         TOOL[("OpenCode tool-output/<br/>(OpenCode: 7 days) + snapshot/")]
-        TAP[("openai-usage.jsonl")]
+        TAP[("openai-usage-YYYY-MM-DD.jsonl")]
         CB[("conductor-bookkeeping/")]
         VS[("view-summaries/ + telemetry/<br/>(7-day idle sweeps;<br/>questions/*.json permanent)")]
         BAK[("E:\\WSL-Backup + Library set")]
@@ -77,14 +77,14 @@ flowchart LR
 
 | Store | Writer | Main readers | What deletes from it (owner) | Run by | Backup |
 |---|---|---|---|---|---|
-| `~/.local/share/opencode/opencode.db` | the OpenCode service (outside this repository) | read-only: `oc_search`, `opencode_parts`, `usage_db_sources.ingest_opencode`, `oc_view_now`, `oc_strands` | session `DELETE /api/session/{id}` only, through `oc_history.prune` after `trim_plan` (sealed, freestanding or program-idle 7 days; stars, relay legs, PARTIALs and live sockets keep) and a full original; no VACUUM here | the App's `HistorySweep` thread (`oc.sh history sweep`); none while the App is off | B (15 min, daily; Library daily, logins emptied) |
-| `~/.local/state/opencode-companion/usage.sqlite` | `oc_usage_db.build` (sources, turns, Claude transcripts, lines), `usage_db_quota.sample` | `usage_db_quota.attach_pace`, `oc_usage_ledger`, allocator status and posture, the App's Tokens view | none by age: only corrections (one session's turns replaced on re-ingest); its own daily copy keeps 14 days plus monthly | `usage_db` user timers (5 min, 15 min, 04:30) | E (6 h) + `oc_usage_db.backup` |
+| `~/.local/share/opencode/opencode.db` | the OpenCode service (outside this repository) | read-only: `oc_search`, `opencode_parts`, `usage_db_sources.ingest_opencode`, `oc_view_now`, `oc_strands` | session `DELETE /api/session/{id}` only, through `oc_history.prune` after `trim_plan` (sealed age starts at the later of the seal and Keep activation; Keep or a program ★ holds it, and new programs are not starred at birth; freestanding and program-idle rules stay) and a verified full original | `oc-history-sweep.timer`, daily and independent of the App; its installer also carries capture and census | B (15 min, daily; Library daily, logins emptied) |
+| `~/.local/state/opencode-companion/usage.sqlite` | `oc_usage_db.build` (sources, turns, Claude transcripts, lines), `usage_db_quota.sample` | `usage_db_quota.attach_pace`, `oc_usage_ledger`, allocator status and posture, the App's Tokens view | no age fold active yet: source replays respect each session's `folded_through`, retain its prefix bounds and count skips in the build receipt; the reader seam and fold wait on the S4 contract ruling ([ap:N953FQ]); its own daily copy keeps 14 days plus monthly | `usage_db` user timers (5 min, 15 min, 04:30) | E (6 h) + `oc_usage_db.backup` |
 | `claude-headless/host.sqlite3` + WAL | the Claude host's `Store` | the host's Readers and the App through host calls; the ledger's receipts | `Host.maintain_working_store` (closed-stream and legacy row retirement, 1 s slices), `Host.forget` (whole conversations History has verified), `Store.reclaim_pages`; WAL capped at 64 MiB; `VACUUM` only in a guarded restart's `--compact-store` | the host's own loop | F (6 h; Library weekly) |
 | `agy_*` tables (in `host.sqlite3`) | `Store.agy_put` / `agy_event` | host reads, History capture, the ledger's Neon import | none: no delete path; History keeps Neon trim-exempt | — | F |
 | `claude-headless/rows.sqlite3` | the Projector, from the store | the host's row verbs, the App | per-session forget; rebuilt from the store, never backed up | the host | none (rebuilt) |
 | `~/.claude/projects/` + host run folders | Claude Code natively; the host's launch | History capture, memory, `oc_claude_view` | `Host.remove_forget_files`, after `oc_history.prune` verified the original | as History's trim | C (15 min changed, daily) |
 | Antigravity native store and Neon run-folder files (incl. `generation-‹N›/hooks.bin`) | the Antigravity CLI; the host's channel files (`antigravity.py` appends `hooks.bin`) | the host's `Runtime`, `agy_context.Transcript` | none found | — | run folders in C; the CLI store not backed up |
-| `history/archive.sqlite3` + full originals | `oc_history.capture` → `write_session`; `write_originals` before a trim | the App's History, `oc_search`, the engine feeds, memory L1 | none: permanent (rows are marked pruned, not removed); originals permanent | `oc-history-capture.timer` | D (15 min, daily); Library monthly images |
+| `history/archive.sqlite3` + full originals | `oc_history.capture` → `write_session`; `write_originals` before a trim | the App's History, `oc_search`, the engine feeds, memory L1 | none: permanent (rows are marked pruned, not removed); originals permanent; the sweep removes day-old hidden publication temps only | `oc-history-capture.timer` (15 min); `oc-history-sweep.timer` (daily export and trim; atomic `trim-status.json` for `history:trim`) | D (15 min, daily); Library monthly images |
 | `engine/engine.sqlite3` | the engine keeper's `Store.write` | Meta, Seats, Switchboard, `oc.sh engine` | `Keeper._housekeeping` hourly: settled seats items 7 days, Meta index 30 days, journal 30 days, watches | `oc-engine.service` | A |
 | memory `index.sqlite3` | `oc.sh mem ingest` / `embed` | `oc.sh mem search` | none by age (derived, rebuildable; removed source documents only) | `oc-mem-*` timers | M (daily; Library newest 3) |
 | `memory-cap/events.sqlite3` | `oc_memory_cap.watch` | `oc_memory_cap.status` | `oc_memory_cap.prune`: command rows older than 7 days whose cgroup is gone | `oc-memory-cap-watch.service` | A |
@@ -94,7 +94,7 @@ flowchart LR
 | `~/.local/share/opencode/shell/*/*.out` | the opencode-pty daemon | OpenCode | OpenCode 2.4.5's `shell-output-cleanup` (`core/src/shell.ts:55, 196–245`): files of shells not running, mtime past 7 days; outlive session DELETE until then | the OpenCode service, hourly | not backed up |
 | `~/.local/share/opencode/tool-output/` | the OpenCode service (`ToolOutput`: results too large to send inline) | the model, by path | OpenCode 2.4.5's `ToolOutput.cleanup` (`core/src/tool-output.ts:15, 48–56`): mtime past 7 days | the OpenCode service, at start and hourly while files remain | not backed up |
 | `~/.local/share/opencode/snapshot/` | the OpenCode service (worktree snapshots) | OpenCode | none found in 2.4.5's `core/src/snapshot.ts` | — | not backed up |
-| `~/.local/state/opencode-companion/openai-usage.jsonl` | the payload proxy's tap (`stream_observation`, one line per proxied OpenAI call) | `oc_usage_db.build` | none: no rotation | — | not checked here |
+| `~/.local/state/opencode-companion/openai-usage-YYYY-MM-DD.jsonl` | the proxy's sole tap writer (`stream_observation`, by UTC write date; live at its restart) | `oc_usage_db.build`; diagnostic readers use `usage_db_sources.tap_files()` | the build deletes a day at least 7 days old only after a committed ingest reaches its end and it is unchanged for 24 hours; `oc.sh usage_db retire_tap` drains and retires the old single file at activation after old proxy writers have drained ([ap:N953FQ]) | each usage build, after ingest commits | not checked here |
 | `~/.local/state/opencode-companion/conductor-bookkeeping/‹program›/` | `conductor_bookkeeping.OperationJournal` (one folder per operation) | the bookkeeping runtime | none by age | — | not checked here |
 | `~/.local/state/opencode-companion/view-summaries/v2/` | `oc_view_cache` | `oc.sh view`, the boom's history | `oc_view_cache` drops entries idle 7 days (`IDLE_SECONDS`); `questions/*.json` permanent by contract (the boom's history, never swept) | on use | not checked here |
 | `~/.local/state/opencode-companion/telemetry/` | `oc_telemetry` (parsed-message cache per session) | `oc.sh telemetry`, the App's program views | `oc_telemetry.cache_sweep`: entries idle 7 days, superseded or with removed sources, every six hours | on use | not checked here |
@@ -105,7 +105,7 @@ flowchart LR
 
 - No age or size limit at all: `usage.sqlite`, the `agy_*` tables, the Antigravity
   native store and Neon run folders (`hooks.bin` included), History's archive, the
-  memory index, the Workflowy archive files, `openai-usage.jsonl`,
+  memory index, the Workflowy archive files,
   `conductor-bookkeeping/`, OpenCode's `snapshot/`, and `view-summaries/v2/questions/`
   (permanent by contract).
 - Bounded by age, outside this repository: OpenCode 2.4.5 deletes shell `.out` and

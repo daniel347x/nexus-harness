@@ -66,6 +66,8 @@ class PhoneRemoteTests(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join()
+        if hasattr(self.httpd, 'program_card_snapshot'):
+            self.httpd.program_card_snapshot.close()
         self.temp.cleanup()
 
     def enable(self, origin=ORIGIN, login=LOGIN):
@@ -83,6 +85,8 @@ class PhoneRemoteTests(unittest.TestCase):
 
     def request(self, route, headers, method='GET', data=None):
         # No header dict: duplicate fields must arrive as separate fields on the wire.
+        if route.split('?', 1)[0] == '/api/program-cards' and hasattr(self.httpd, 'program_card_snapshot'):
+            self.httpd.program_card_snapshot.refresh(wait=True)
         raw = json.dumps(data).encode() if data is not None else None
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
         connection.putrequest(method, route, skip_host=True)
@@ -243,6 +247,12 @@ class PhoneRemoteTests(unittest.TestCase):
         self.httpd.program_cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
         self.httpd.session_universe = UniverseEvidence(settings=settings, pins=pins, ledger=lambda: {})
         self.httpd.glimpse_client_factory = lambda: (_ for _ in ()).throw(server.GlimpseError('fixture offline'))
+        self.httpd.program_card_snapshot = server.pane_program_cards.SnapshotBuilder(
+            self.httpd.program_cards, pins, self.httpd.session_universe, interval=3600,
+            pauses=lambda cores: server.pane_program_cards.pauses(
+                self.httpd, self.httpd.program_cards, pins, self.httpd.session_universe),
+            seals=lambda: server.pane_program_cards.seal_block(self.httpd)).start()
+        self.httpd.program_card_snapshot.refresh(wait=True)
         routes = [('/api/program-cards', 'GET', None), ('/api/program-cards?core=CARD01', 'GET', None),
                   ('/api/program-cards/progress?cores=CARD01', 'GET', None),
                   ('/api/program-cards?core=CARD01&fresh=1', 'GET', None),

@@ -216,7 +216,7 @@ def test_a_slow_step_names_its_operation_caller_and_peer_pid(tmp_path, monkeypat
     """Through a real in-process host: Host.connection passes the packet and the peer's pid to begin, and the step a
     stored Neon read holds the loop for is named by operation, caller and pid; a plain step names none."""
     from claude_headless.host import Host
-    from claude_headless import antigravity
+    from claude_headless import agy_reads
 
     async def auth():
         return {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'subscriptionType': 'max'}
@@ -224,11 +224,11 @@ def test_a_slow_step_names_its_operation_caller_and_peer_pid(tmp_path, monkeypat
     def builder(run_dir, **kwargs):
         raise AssertionError('no session is launched here')
 
-    real = antigravity.Runtime.changes
+    real = agy_reads.answer  # the stored-read route on the core since part 1 R2 ([ap:NQ6Z23]; Runtime.changes is gone)
 
-    def slow_changes(self, *args, **kwargs):
+    def slow_answer(*args, **kwargs):
         time.sleep(.06)  # one stored read holding the thread for about 60 ms
-        return real(self, *args, **kwargs)
+        return real(*args, **kwargs)
 
     async def run():
         host = Host(tmp_path / 'state', tmp_path / 'host.sock', launch_builder=builder, auth_check=auth)
@@ -239,7 +239,7 @@ def test_a_slow_step_names_its_operation_caller_and_peer_pid(tmp_path, monkeypat
             monkeypatch.setenv('OC_HOST_CALLER', 'oc_probe')
             client = host_client.Client(host.socket_path)
             await client.acall('health')
-            monkeypatch.setattr(antigravity.Runtime, 'changes', slow_changes)
+            monkeypatch.setattr(agy_reads, 'answer', slow_answer)
             await client.acall('antigravity', operation='changes', since=0, limit=10)
             monkeypatch.delenv('OC_HOST_CALLER')
             monkeypatch.setattr(sys, 'argv', [''])

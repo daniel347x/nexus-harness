@@ -11,12 +11,14 @@ import uuid
 import pytest
 
 import oc_agy
+from claude_headless import agy_reads
 from claude_headless.antigravity import Native, Runtime, owner_evidence, phase, terminal_error
 from claude_headless.agy_context import Transcript
 from claude_headless.agy_delivery import Delivery
 from claude_headless.host import Host
 from claude_headless.store import Store
 from types import SimpleNamespace
+from test_agy_runtime import settled_state, stored
 
 
 def execution(**values):
@@ -124,7 +126,7 @@ def test_reconstruct_stores_absence_and_preserves_the_historical_turn(tmp_path, 
     try:
         runtime = Runtime(SimpleNamespace(store=store))
         runtime.reconstruct(record)
-        state = runtime.state(record['execution_id'])
+        state = settled_state(runtime, record['execution_id'])
         assert state['owner'] == 'gone' and state['own_turn'] == 'running'
         assert state['phase'] == 'attention'
         assert 'native frontend exited without settled completion' in state['reasons']
@@ -144,6 +146,16 @@ def feed(tmp_path):
         store.db.close()
 
 
+def changes(feed, since=0, limit=200):
+    """The stored changes page without publishing: rows carry the records' own versions (publication is itself a
+    version change, [ap:NQ6Z23] §5.7)."""
+    return agy_reads.answer(feed.store.db, 'changes', since=since, limit=limit)
+
+
+def select(feed, by, value):
+    return agy_reads.answer(feed.store.db, 'select', by=by, value=value)
+
+
 def put(feed, record):
     record.setdefault('run_dir', str(feed.store.root / 'native' / record['host_uuid']))
     feed.store.agy_put('execution', record['host_uuid'], record)
@@ -156,7 +168,7 @@ def put(feed, record):
 def test_every_agy_put_kind_atomically_advances_the_owner_version(feed, kind):
     record = execution()
     eid = put(feed, record)
-    store, before = feed.store, feed.changes()
+    store, before = feed.store, changes(feed)
     version = before['version']
     # A changed body: an unchanged one writes nothing and advances no version (part 1 R1, N6).
     body = {**record, 'own_turn': 'running'} if kind == 'execution' else {'stored': 'Native fixture record.'}
@@ -171,7 +183,7 @@ def test_every_agy_put_kind_atomically_advances_the_owner_version(feed, kind):
             assert other.execute('SELECT version FROM agy_versions WHERE host_uuid=?',
                                  (record['host_uuid'],)).fetchone()[0] == version
         assert int(other.execute("SELECT value FROM agy_meta WHERE key='version'").fetchone()[0]) == version + 1
-    answer = feed.changes(version)
+    answer = changes(feed, version)
     assert len(answer['rows']) == 1 and answer['rows'][0]['id'] == eid
     assert answer['rows'][0]['version'] == answer['rows'][0]['agy_version'] == version + 1
     assert answer['rows'][0]['updated_at'] >= before['rows'][0]['updated_at']
@@ -182,7 +194,7 @@ def test_every_agy_put_kind_atomically_advances_the_owner_version(feed, kind):
             raise RuntimeError('Rollback the native record and version together.')
     assert store.agy_version() == version + 1
     assert store.agy_get(kind, record['host_uuid'], key) == committed
-    assert feed.changes(version + 1)['rows'] == []
+    assert changes(feed, version + 1)['rows'] == []
 
 
 def test_versions_do_not_depend_on_events_or_touch_claude(feed):
@@ -217,24 +229,24 @@ def test_changes_paging_is_complete_through_and_has_no_extra_row_cap(feed):
         put(feed, record)
     # An update moves an older row beyond the first page; every current row still arrives.
     feed.store.agy_put('receipt', records[0]['host_uuid'], {'message_uuid': 'changed'}, 'changed')
-    first = feed.changes(since=0, limit=1)
+    first = changes(feed, since=0, limit=1)
     assert first['has_more'] and first['version'] == first['rows'][-1]['version']
     assert first['rows'][0]['id'] == records[1]['execution_id']
-    second = feed.changes(since=first['version'], limit=1)
+    second = changes(feed, since=first['version'], limit=1)
     assert second['has_more'] and second['rows'][0]['id'] == records[2]['execution_id']
     # A version without an execution card still belongs to the store head.
     feed.store.agy_put('native', str(uuid.uuid4()), {'retained': True}, 'native only')
-    last = feed.changes(since=second['version'], limit=1)
+    last = changes(feed, since=second['version'], limit=1)
     assert not last['has_more'] and last['rows'][0]['id'] == records[0]['execution_id']
     assert last['version'] == feed.store.agy_version() > last['rows'][0]['version']
-    assert feed.changes(last['version']) == {
+    assert changes(feed, last['version']) == {
         'store': feed.store.identity, 'version': last['version'], 'has_more': False, 'rows': []}
     assert first['store'] == second['store'] == last['store']
     with feed.store.batch():
         for _ in range(505):
             put(feed, execution())
-    assert len(feed.changes(0, 1000)['rows']) == 508
-    assert len(feed.changes(0, 501)['rows']) == 501
+    assert len(changes(feed, 0, 1000)['rows']) == 508
+    assert len(changes(feed, 0, 501)['rows']) == 501
 
 
 def test_select_uses_exact_launch_facts_and_catalog_socket_normalization(feed):
@@ -243,7 +255,7 @@ def test_select_uses_exact_launch_facts_and_catalog_socket_normalization(feed):
     third = execution(program='PROG', socket='[ap:ELSE]', parent='agy-parent')
     for record in (first, second, third):
         put(feed, record)
-    ids = lambda by, value: {row['id'] for row in feed.select(by, value)['rows']}
+    ids = lambda by, value: {row['id'] for row in select(feed, by, value)['rows']}
     assert ids('program', '[ap:PROG]') == {first['execution_id']}
     assert ids('program', 'PROG') == {third['execution_id']}
     assert ids('program', ' [ap:PROG] ') == set()
@@ -292,6 +304,7 @@ def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, mon
         # Deliberately disagree with memory: only committed host facts belong in this feed.
         feed.sessions[record['host_uuid']] = SimpleNamespace(
             record={**record, 'own_turn': 'running'}, last_hook_reference={'transcriptPath': '/not a transcript'})
+    stored(feed, 'changes')  # the publisher has run: from here a read only reads the stored card
     before = list(feed.store.db.iterdump())
     def forbidden(*args, **kwargs):
         raise AssertionError('A feed must not observe, reconcile, compute context or touch native files.')
@@ -303,14 +316,15 @@ def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, mon
             blocked.setattr(Transcript, 'observe', forbidden)
             blocked.setattr(Transcript, 'rows', forbidden)
             blocked.setattr(Delivery, 'reconcile', forbidden)
+            blocked.setattr(Delivery, 'report', forbidden)  # the card is stored: no read builds a report
             blocked.setattr(Native, 'reconcile_receipts', forbidden)
             blocked.setattr(agy_delivery, 'private_dir', forbidden)
             blocked.setattr(Path, 'stat', forbidden)
             blocked.setattr(Path, 'open', forbidden)
             blocked.setattr(os, 'fsync', forbidden)
             blocked.setattr(os, 'mkdir', forbidden)
-            card, = feed.changes()['rows']
-            assert feed.select('execution_id', eid)['rows'] == [card]
+            card, = changes(feed)['rows']
+            assert select(feed, 'execution_id', eid)['rows'] == [card]
             assert feed.inputs(eid) == {'complete': True, 'inputs': []}
         assert card['phase'] == ('done' if coverage == 'observed' else 'unknown') and not card['busy']
         assert card['occupied'] == oc_agy.socket_occupied(record)
@@ -324,7 +338,9 @@ def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, mon
             'role', 'agent', 'model', 'effort', 'program', 'socket', 'parent', 'labels', 'created', 'recency',
             'last_input_uuid', 'last_input_at', 'owner', 'durability', 'state', 'phase', 'delivery_attention',
             'occupied', 'busy', 'ready', 'archived', 'own_turn', 'fully_idle', 'wake_pending', 'tasks',
-            'pending_inputs', 'delivery', 'terminal_error', 'reasons'}
+            'pending_inputs', 'delivery', 'terminal_error', 'reasons',
+            'card_version', 'delivery_report', 'context'}  # part 1 R2: the stored card's additions (§5.5, §5.7)
+        assert card['card_version'] == card['version']
         assert list(feed.store.db.iterdump()) == before
     finally:
         feed.store.db.execute('PRAGMA query_only=OFF')
@@ -342,11 +358,11 @@ def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, mon
 def test_terminal_error_objects_and_legacy_reader(feed, error, expected):
     record = execution(terminal_error=error)
     eid = put(feed, record)
-    card, = feed.select('execution_id', eid)['rows']
+    card, = stored(feed, 'select', by='execution_id', value=eid)['rows']
     assert terminal_error(error) == card['terminal_error'] == expected
     assert card['phase'] == 'attention' and card['reasons'] == [expected['message']]
     assert not card['busy'] and not card['occupied']
-    state = feed.state(eid)
+    state = settled_state(feed, eid)
     assert state['terminal_error'] == state['work']['terminal_error'] == expected
     assert state['reasons'] == [expected['message']]
 
@@ -388,18 +404,18 @@ def test_pre_feed_records_seed_once_and_keep_unknown_historical_write_time(tmp_p
     store = Store(root)
     try:
         runtime = Runtime(SimpleNamespace(store=store))
-        card, = runtime.changes()['rows']
+        card, = agy_reads.answer(store.db, 'changes')['rows']
         assert card['id'] == record['execution_id'] and card['version'] > 0
         assert card['updated_at'] is None
-        assert runtime.select('socket', 'SOCK')['rows'] == [card]
+        assert agy_reads.answer(store.db, 'select', by='socket', value='SOCK')['rows'] == [card]
         store.db.close()
         store = Store(root)
         runtime = Runtime(SimpleNamespace(store=store))
-        assert runtime.changes()['rows'] == [card]
+        assert agy_reads.answer(store.db, 'changes')['rows'] == [card]
         store.agy_put('execution', record['host_uuid'], record)  # unchanged: writes nothing (part 1 R1, N6)
-        assert runtime.changes(card['version'])['rows'] == []
+        assert agy_reads.answer(store.db, 'changes', since=card['version'])['rows'] == []
         store.agy_put('execution', record['host_uuid'], {**record, 'own_turn': 'running'})
-        changed, = runtime.changes(card['version'])['rows']
+        changed, = agy_reads.answer(store.db, 'changes', since=card['version'])['rows']
         assert changed['version'] > card['version'] and changed['updated_at'] is not None
     finally:
         store.db.close()
@@ -415,13 +431,15 @@ def test_natural_hooks_and_acp_response_store_done_without_a_state_read(tmp_path
             _, session = await rig.launch()
             assert session.record['setup_complete']
             # Launch has already answered its state. From here only the feed may be read.
-            monkeypatch.setattr(rig.host.antigravity, 'state', lambda *a, **k: pytest.fail('No state refresh allowed.'))
+            monkeypatch.setattr(agy_reads, 'stored_state', lambda *a, **k: pytest.fail('No state read allowed.'))
+            # No boundary on the loop computes a context report: the card publisher computes it off the loop, in
+            # agy_reads.card_body (DECISION [ap:MBACWL] item 1); only the bound context computes one fresh.
             monkeypatch.setattr(antigravity, 'context_report', lambda *a, **k: pytest.fail('No context read allowed.'))
             eid, mid = session.record['execution_id'], str(uuid.uuid4())
             await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=1,
                                   message_uuid=mid, original='ordinary work', submitted='ordinary work')
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid).get('completed'))
-            card, = rig.host.antigravity.select('execution_id', eid)['rows']
+            card, = stored(rig.host.antigravity, 'select', by='execution_id', value=eid)['rows']
             assert card['phase'] == 'done' and card['delivery']['complete'] and not card['pending_inputs']
             assert not card['occupied'] and not card['busy']
             inputs = rig.host.antigravity.inputs(eid)
@@ -449,7 +467,7 @@ def test_native_exit_records_positive_absence_without_rewriting_the_turn(feed, t
     asyncio.run(native.exited())
     assert native.lock_fd is None
     assert record['owner'] == 'gone' and record['own_turn'] == 'running'
-    card, = feed.select('execution_id', record['execution_id'])['rows']
+    card, = stored(feed, 'select', by='execution_id', value=record['execution_id'])['rows']
     assert card['phase'] == 'attention' and not card['occupied']
 
 
@@ -464,7 +482,7 @@ def test_native_exit_records_positive_absence_without_rewriting_the_turn(feed, t
 def test_card_phase_and_busy_use_the_one_native_oracle(feed, change, expected):
     record = execution(**change)
     put(feed, record)
-    card, = feed.changes()['rows']
+    card, = stored(feed, 'changes')['rows']
     assert card['phase'] == phase(record, Delivery(feed.store, record).report()) == expected
     assert card['busy'] == (expected in ('starting', 'running'))
     assert card['occupied'] == oc_agy.socket_occupied(record)
@@ -488,10 +506,11 @@ def test_native_prompt_response_writes_structured_terminal_error(feed, result, e
     frame = {'id': rpc, 'error': error} if error else {'id': rpc, 'result': result}
     native.prompt_response(rpc, frame, 1)
     native.save()
-    stored = feed.store.agy_get('execution', record['host_uuid'])
-    assert stored['terminal_error']['category'] == expected
-    assert isinstance(stored['terminal_error']['message'], str)
-    assert feed.select('execution_id', record['execution_id'])['rows'][0]['terminal_error'] == stored['terminal_error']
+    saved = feed.store.agy_get('execution', record['host_uuid'])
+    assert saved['terminal_error']['category'] == expected
+    assert isinstance(saved['terminal_error']['message'], str)
+    assert stored(feed, 'select', by='execution_id', value=record['execution_id'])['rows'][0]['terminal_error'] == \
+        saved['terminal_error']
 
 
 def test_cancelled_stop_hook_writes_interrupted_category(tmp_path):
@@ -522,10 +541,10 @@ def test_narrow_reads_use_selector_indexes_and_cost_their_rows(feed):
     feed.store.db.set_trace_callback(statements.append)
     feed.store.db.set_progress_handler(lambda: steps.append(1) or 0, 1)
     try:
-        assert feed.changes(feed.store.agy_version() - 1, 1)['rows'][0]['id'] == record['execution_id']
+        assert changes(feed, feed.store.agy_version() - 1, 1)['rows'][0]['id'] == record['execution_id']
         for by, value in (('program', '[ap:PROG]'), ('socket', 'SOCK'),
                           ('parent', 'ses_Parent'), ('execution_id', record['execution_id'])):
-            assert len(feed.select(by, value)['rows']) == 1
+            assert len(select(feed, by, value)['rows']) == 1
     finally:
         feed.store.db.set_trace_callback(None)
         feed.store.db.set_progress_handler(None, 0)

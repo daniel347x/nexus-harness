@@ -81,6 +81,23 @@ throwaway service (`--guarded` for the guarded restart, `--fallback` for today's
 agents inspect what happened before repeating work. A resumed step can lack MCP tools until they reconnect. The
 installed agent instructions tell it not to stop: make one short shell wait and look again on the next step.
 
+The master config switches OpenCode's worktree snapshots off (`snapshots: false`, P4 §7,
+[ap:XH67GS], approved by Dan). This takes effect at the next Manager-owned OpenCode restart.
+It removes OpenCode's own file-edit undo in the terminal interface, not Git worktrees or Git history.
+That restart removes the old snapshot store while the service is down, without deleting session rows.
+The candidate probe opens a private session and edits a fixture file between two native capture attempts,
+checking that disabled snapshots write nothing and the same session still reads back, without a model call.
+The full edited-turn and old-diff/undo check across removal remains an activation check on a throwaway
+server: a missing historical snapshot must give the native typed error and a later edit must still work.
+Workers never remove the live store.
+
+At the first planned restart after History's first Keep trim, the Manager adds `--compact-store`
+(for example, `restart_oc_server.sh --warm --compact-store`) for the one offline `VACUUM`.
+Use it again only when the census raises `file_divergent` for OpenCode. It runs after the exact service
+stop and before ticket publication and start; neither `--check` nor `--activate` maintains the live store.
+The measured copy and handoff margin are recorded at [ap:XH67GS]. A maintenance error is reported but
+does not leave the service down. No extra deadline, confirmation or progress registry is added.
+
 The only session refusal is a **running OpenCode Manager conversation**, named with its session ID and how to go
 on: end that Manager turn and rerun. `manager` and `manager-gpt` are the Manager agents; `manager-quick` is a worker
 subagent, not a Manager conversation. Idle Managers, workers and Claude Code Managers do not hold the restart.

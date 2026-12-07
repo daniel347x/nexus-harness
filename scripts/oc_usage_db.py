@@ -11,6 +11,7 @@
     oc.sh usage_db sample
     oc.sh usage_db query 'SELECT * FROM calls LIMIT 5'
     oc.sh usage_db backup                      # one compressed copy into the Manager Library
+    oc.sh usage_db retire_tap                  # activation: retire the single tap after old proxy writers drain
     oc.sh usage_db phases                      # stamp phase and activity on every loaded call
     oc.sh usage_db lines [--program '[ap:X]']  # relabel every session's program shape, line, kind and component
     oc.sh usage_db backfill                  # once: turns and tool calls of past sessions (minutes; run it in the background)
@@ -34,10 +35,10 @@ import sqlite3
 import sys
 import time
 
-from usage_db_store import DEFAULT_DB, connect, state_get, state_put, update_session_bounds
+from usage_db_store import DEFAULT_DB, connect, fold_skip_counts, state_get, state_put, update_session_bounds
 from usage_db_login import BUILD_KEY
 from usage_db_sources import (OC_DB, HOST_DB, TAP, BILLING, NOT_PERSISTED, open_source, classify_sessions,
-                              ingest_opencode, ingest_tap, ingest_billing)
+                              ingest_opencode, ingest_tap, ingest_billing, retire_tap_files, retire_legacy_tap)
 from usage_db_refusals import GUARD_JOURNAL, PROXY_LOG, ingest_refusals
 from usage_db_prices import seed_prices, price_calls
 from usage_db_neon import ingest_neon
@@ -59,10 +60,10 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
-#   comment=The usage ledger's one writer (oc.sh usage_db build, every 15 minutes from its user timer): loads every source's new calls over a gap-complete interval (OpenCode's database read-only, Claude transcripts, the payload tap, billing, Neon planner history), then prices, quota samples, login evidence and derived lines, in one ledger. It never writes a source store and deletes no ledger row by age.,
+#   comment=The usage ledger's one build loads a gap-complete interval, preserves per-session folded prefixes and records skip counts. After committing ingest offsets it deletes drained seven-day tap files; the reader seam and ledger fold are not activated by this prerequisite.,
 # ]
 def build(db, args, since, until):
-    """Build telemetry including recoverable Neon history and publish the existing evidence cutoff in one commit."""
+    """Build telemetry and its writer skip receipt, then publish the existing evidence cutoff in one commit."""
     from claude_headless.call_timing import TIMING_DIR
     from oc_claude_usage import read_host
     from usage_db_claude import ingest_claude
@@ -71,6 +72,7 @@ def build(db, args, since, until):
     from usage_db_quota import import_history, sample
     from usage_db_turns import ingest_turns, reclass
     started = time.time()
+    skipped_before = fold_skip_counts(db)
     requested_since = since
     last = db.execute("SELECT MAX(until) FROM builds WHERE completed_at IS NOT NULL AND until<=?", (until,)).fetchone()[0]
     if last is not None:
@@ -121,11 +123,18 @@ def build(db, args, since, until):
     receipt["quota"] = sample(db)
     receipt["new_calls"] = db.execute("SELECT count(*) FROM calls").fetchone()[0] - before
     receipt["total_calls"] = db.execute("SELECT count(*) FROM calls").fetchone()[0]
+    receipt["skipped_folded_rows"] = dict(fold_skip_counts(db) - skipped_before)
     receipt["seconds"] = time.time() - started
-    db.execute("INSERT INTO builds(started_at,completed_at,since,until,program,receipt) VALUES (?,?,?,?,?,?)",
-               (started, time.time(), since, until, args.program, json.dumps(receipt)))
+    build_id = db.execute("INSERT INTO builds(started_at,completed_at,since,until,program,receipt) VALUES (?,?,?,?,?,?)",
+                          (started, time.time(), since, until, args.program, json.dumps(receipt))).lastrowid
     state_put(db, BUILD_KEY, max(until, state_get(db, BUILD_KEY, 0)))
     db.commit()
+    # Only a committed ingest can authorize deleting its source bytes.
+    removed = retire_tap_files(db, args.tap)
+    if removed:
+        receipt["tap"]["deleted_day_files"] = removed
+        db.execute("UPDATE builds SET receipt=? WHERE id=?", (json.dumps(receipt), build_id))
+        db.commit()
     return receipt
 
 
@@ -291,10 +300,10 @@ EXIT_LOCKED = 75
 #   id=usage-db@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The usage database CLI retains its build sample report and maintenance commands; after each committed call build it runs the nonfatal deduplicated meter coverage alert through the existing Manager route. Pace rates and labels retain their existing data-owned semantics. Exits EXIT_LOCKED (75) on SQLite BUSY/LOCKED errors.,
+#   comment=The usage database CLI retains build sample report and maintenance commands and adds retire_tap for explicit single-file retirement after old proxy writers drain. Committed builds keep the nonfatal meter coverage alert; SQLite BUSY/LOCKED errors retain exit 75.,
 # ]
 def main(argv=None):
-    """Dispatch ledger commands and check meter coverage after committed call builds."""
+    """Dispatch ledger commands, including explicit tap retirement, and check coverage after committed builds."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=Path(os.environ.get("OC_USAGE_DB", DEFAULT_DB)))
     sub = parser.add_subparsers(dest="command", required=True)
@@ -303,7 +312,7 @@ def main(argv=None):
     group.add_argument("--install", action="store_true", help="write and start the three timers (safe to rerun)")
     group.add_argument("--uninstall", action="store_true", help="stop and remove them; the data stays")
     for name in ("build", "report", "rates", "sample", "query", "backup", "phases", "pace", "speed", "backfill",
-                 "reclass", "import_rows", "lines"):
+                 "reclass", "import_rows", "lines", "retire_tap"):
         command = sub.add_parser(name)
         command.add_argument("--db", type=Path, default=argparse.SUPPRESS)
         command.add_argument("--json", action="store_true")
@@ -346,7 +355,9 @@ def main(argv=None):
             command.add_argument("--proxy-log", type=Path, default=PROXY_LOG,
                                  help="the payload proxy's request log (requests.jsonl and its rotation)")
             command.add_argument("--guard-journal", type=Path, default=GUARD_JOURNAL,
-                                 help="oc_seat's Claude quota-guard refusal journal (seat-refusals.jsonl)")
+                                  help="oc_seat's Claude quota-guard refusal journal (seat-refusals.jsonl)")
+        if name == "retire_tap":
+            command.add_argument("--tap", type=Path, default=TAP)
         if name == "report":
             for option in ("role", "model", "level", "account", "provider"):
                 command.add_argument("--" + option)
@@ -373,6 +384,11 @@ def main(argv=None):
     now = time.time()
     try:
         with connect(args.db) as db:
+            if args.command == "retire_tap":
+                result = retire_legacy_tap(db, args.tap)
+                print(json.dumps(result, indent=2) if args.json else
+                      ("Retired the single tap file" if result["retired"] else result["reason"]))
+                return 0
             if args.command == "backup":
                 dest = args.dest
                 if dest is None:

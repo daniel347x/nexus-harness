@@ -1,4 +1,4 @@
-"""Install and inspect the systemd pair for History's compact capture."""
+"""Install the capture, Keep sweep and census systemd pairs through one table."""
 from pathlib import Path
 import grp
 import os
@@ -12,7 +12,12 @@ HERE = Path(__file__).resolve().parent
 UNIT_DIR = Path('/etc/systemd/system')
 SERVICE = 'oc-history-capture.service'
 TIMER = 'oc-history-capture.timer'
-UNITS = (SERVICE, TIMER)
+UNIT_PAIRS = (
+    (SERVICE, TIMER),
+    ('oc-history-sweep.service', 'oc-history-sweep.timer'),
+    ('oc-census.service', 'oc-census.timer'),
+)
+UNITS = tuple(name for pair in UNIT_PAIRS for name in pair)
 
 
 def _quote(text):
@@ -73,10 +78,10 @@ def _sudo(*command):
 #   id=opc-history@install_capture_units,
 #   slice_labels=opc-history,opc-backup,
 #   kind=ast,
-#   comment=The shared History timer installer for oc.sh history install-capture and oc.sh backup units --install: render for the installing user and the canonical checkout, compare the exact bytes, and install through sudo -n without writing through symlinks. A dry run just compares files; a healthy repeat does not reload or start anything.,
+#   comment=The shared installer renders the capture, daily Keep sweep and census unit pairs from one table for the installing user and canonical stable launcher. Compare exact bytes, install through sudo -n without following unit symlinks, reload once and enable each missing or inactive timer; a dry run only compares and a healthy repeat starts nothing.,
 # ]
 def install_capture_units(*, dry_run=False):
-    """Install the compact capture pair without following unit symlinks, or compare it without running systemctl."""
+    """Install all three table rows without following unit symlinks; a dry run only compares."""
     if os.geteuid() == 0:
         raise RuntimeError('run as the user that History runs as, not as root; the installer uses sudo -n')
 
@@ -94,7 +99,7 @@ def install_capture_units(*, dry_run=False):
         for path in changes:
             print(f'would install {path}')
         if not changes:
-            print('History capture unit files unchanged')
+            print('History and census unit files unchanged')
         return 0
 
     for path, text in changes.items():
@@ -111,9 +116,10 @@ def install_capture_units(*, dry_run=False):
                                          for state in (states.get(name, {}) for name in UNITS))
     if reload_needed:
         _sudo('systemctl', 'daemon-reload')
-    if reload_needed or not _enabled_and_active(states.get(TIMER, {})):
-        _sudo('systemctl', 'enable', '--now', TIMER)
-        print(f'enabled and started {TIMER}')
-    else:
-        print(f'{TIMER} unchanged (enabled and active)')
+    for service, timer in UNIT_PAIRS:
+        if reload_needed or not _enabled_and_active(states.get(timer, {})):
+            _sudo('systemctl', 'enable', '--now', timer)
+            print(f'enabled and started {timer}')
+        else:
+            print(f'{timer} unchanged (enabled and active)')
     return 0

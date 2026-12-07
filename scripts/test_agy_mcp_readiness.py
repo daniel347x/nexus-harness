@@ -9,7 +9,7 @@ import uuid
 import pytest
 
 from test_agy_runtime import Harness, PEER, until
-from claude_headless import channels
+from claude_headless import agy_reads, channels
 from claude_headless.antigravity import QUICK_SOURCE, mcp_preload_outcome
 from claude_headless.host import witness
 import oc_agy
@@ -188,6 +188,9 @@ def test_preload_deadline_keeps_closed_false_when_owner_lock_still_held(tmp_path
             assert evidence['lock_held'] is True
             assert session.record['start_failure']['closed'] is False
             assert oc_agy.socket_occupied(session.record) is True
+            # Part 1 R2 ([ap:NQ6Z23] §5.7): until the failed start's card is published a read answers card_stale,
+            # which wait_ready polls through; once it is, the interrupted failed start stops the poll with no sleep.
+            await until(lambda: not agy_reads.card_owed(harness.host.store.db, record['host_uuid']))
             sleeps = []
             with pytest.raises(oc_backend.SeatError) as caught:
                 await asyncio.to_thread(

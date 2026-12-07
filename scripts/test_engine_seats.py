@@ -43,7 +43,7 @@ def test_the_shipped_declarations_name_the_four_roles_and_the_manager_address():
     assert (inbox.template, allocator.template) == ("[ap:MUYUJ9]", "[ap:S9M5VD]")   # placed on the Manager's word
     assert (roles.role("primary").how, roles.role("primary").adopt) == ("adopted", "manager-sessions")
     watch = roles.role("watch")
-    assert (watch.how, watch.elect, [d.name for d in watch.duties]) == ("elected", "mgr-watch", ["check-in"])
+    assert (watch.how, watch.elect, [d.name for d in watch.duties]) == ("elected", "mgr-watch", ["check-in", "items"])
     assert roles.address("manager").rule == "inbox-if-covering-else-primary"
     with pytest.raises(UnknownRole, match="an address, resolved at delivery"):
         roles.role("manager")

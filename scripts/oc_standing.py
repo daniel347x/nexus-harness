@@ -20,7 +20,12 @@
                                                  to the Desk first; the finish's delivery clears it by itself. No
                                                  program: the programs waited on now
     oc.sh standing delivery [--json]             the delivery table (config/delivery.toml), in words: what reaches
-                                                 Dan at once, in the batch (its window) or only in the log
+                                                  Dan at once, in the batch (its window) or only in the log
+    oc.sh standing items watch [--json]          open watch items, with their default dispositions
+    oc.sh standing item watch N --as HOW [--until ISO] [--force] [--why REF]
+                                                  the watch holder's disposition (close, stay, dan, release, steer,
+                                                  todo, default)
+    oc.sh standing item raise|clear --json FILE|-   the census's array of items or keys
 
 Prose: --carry is a file or - for stdin; --title takes a short phrase, and --title-file PATH (or -) takes long text
 or any $, backtick or quote, so Bash never rewrites Dan's words.
@@ -30,6 +35,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -339,7 +345,7 @@ def migrate(args) -> int:
 #   id=oc-standing@main,
 #   slice_labels=opc-allocator-agent,opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing: holder, hand-over, stop, health, done, ack, migrate, ensure, wait-on and delivery over the existing Seats owner. Hand-over titles and predecessor notes use the shared literal file/stdin reader; hand-over --to accepts cc-, ses_ or exact live-and-owned agy- executions (validated via oc_agy.exact_id and read_session), and done/ack resolve caller sessions from CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID or OPENCODE_SESSION_ID. Holder-only completion, retired-holder refusal, role ladders and startup recovery behavior stay unchanged.,
+#   comment=oc.sh standing over Seats: the existing holder, hand-over, health, duty and delivery verbs, plus the watch's open items and holder-only dispositions, and JSON census raise/clear through the one key-indexed queue. The existing caller identity and retired-holder refusal apply; owner failures leave the item undisposed. No new seat, duty kind or confirmation.,
 # ]
 def main(argv=None) -> int:
     from oc_common import prose_flag
@@ -388,7 +394,20 @@ def main(argv=None) -> int:
     waiting.add_argument("--json", action="store_true")
     table = verbs.add_parser("delivery", help="the delivery table in words: at once, in the batch, log only")
     table.add_argument("--json", action="store_true")
+    items = verbs.add_parser("items", help="open items in the watch queue, with their defaults")
+    items.add_argument("role", choices=["watch"])
+    items.add_argument("--json", action="store_true")
+    item = verbs.add_parser("item", help="dispose a watch item, or ingest the census's JSON array")
+    item.add_argument("role", choices=["watch", "raise", "clear"])
+    item.add_argument("number", nargs="?", type=int)
+    item.add_argument("--as", dest="how", choices=["close", "stay", "dan", "release", "steer", "todo", "default"])
+    item.add_argument("--until", help="the stays hold's absolute ISO time (required for stay)")
+    item.add_argument("--force", action="store_true")
+    item.add_argument("--why", help="the cited reason for a departure, or the steer or to-do handle")
+    item.add_argument("--json", dest="json_file", help="one JSON array from this UTF-8 file, or - for stdin")
     args = parser.parse_args(argv)
+    if args.verb in ("items", "item"):
+        return watch_verb(args)
     if args.verb == "migrate":
         return migrate(args)
     if args.verb == "wait-on":
@@ -510,6 +529,68 @@ def main(argv=None) -> int:
         for line_ in said:
             print(line_)
     return 2 if failed else 0
+
+
+# @beacon[
+#   id=oc-standing@watch_verb,
+#   slice_labels=opc-engine,opc-watch-items,
+#   kind=ast,
+#   comment=List and dispose the existing watch role's items, or ingest a census JSON array of raises/clears. The holder is proved by Seats.holds through watch.act; owner refusals return their code and record no disposal. Opaque census generations and arbitrary census reasons pass unchanged; an unopenable store exits non-zero and writes nothing.,
+# ]
+def watch_verb(args) -> int:
+    """P3 §4.6 and E2.7's CLI boundary; the item implementation is the queue's, not another producer."""
+    from engine.seats import Refused, Seats, queue, watch
+    from oc_common import read_text_source
+    try:
+        # Parse the entire census payload before opening the store, then apply the array in one seats transaction.
+        payload = None
+        if args.verb == "item" and args.role in ("raise", "clear"):
+            if not args.json_file:
+                raise ValueError("census intake needs --json FILE|-")
+            payload = json.loads(read_text_source(args.json_file))
+            if not isinstance(payload, list):
+                raise ValueError("census intake takes one JSON array")
+            for value in payload:
+                watch.key_text(value["key"] if isinstance(value, dict) else value)
+        seats = Seats.open()
+        if args.verb == "items":
+            opened = queue.open_items(queue.read(seats.store, "watch"))
+            if args.json:
+                print(json.dumps(opened, ensure_ascii=False, indent=1))
+            else:
+                for entry in opened:
+                    cause, default = entry["item"], entry["default"]
+                    print(f"{entry['n']}: {cause['key'][0]} · {cause['reason']} · raised {_hhmm(cause['raised_at'])}"
+                          f" · default {json.dumps(default, ensure_ascii=False)}")
+                if not opened:
+                    print("watch: no open items")
+            return 0
+        if payload is not None:
+            queue.ensure(seats.store)
+            now, numbers = time.time(), []
+            with seats.store.write("seats"):
+                for value in payload:
+                    numbers.append(watch.raise_item(seats.store, value, source="census") if args.role == "raise" else
+                                   watch.clear_item(seats.store, value["key"] if isinstance(value, dict) else value,
+                                                    at=now))
+            print(json.dumps({"operation": args.role, "items": numbers}, ensure_ascii=False))
+            return 0
+        if args.number is None or args.how is None:
+            raise ValueError("dispose with item watch N --as close|stay|dan|release|steer|todo|default")
+        until = datetime.fromisoformat(args.until.replace("Z", "+00:00")).timestamp() if args.until else None
+        result = watch.act(seats, args.number, session=caller_session() or "", how=args.how, until=until,
+                           force=args.force, why=args.why)
+        print(f"watch item {args.number}: {result['item']['disposed']['how']} · settled")
+        return 0
+    except Refused as error:
+        print(str(error))
+        return 6
+    except watch.ActFailed as error:
+        print(f"oc.sh standing item: {error.code}: {error}", file=sys.stderr)
+        return error.exit_code
+    except (Exception, SystemExit) as error:
+        print(f"oc.sh standing {args.verb}: {one_line(error)}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

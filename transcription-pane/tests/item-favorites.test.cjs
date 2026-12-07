@@ -120,6 +120,7 @@ function load(options={}) {
         return {ok:false, status:502, text:async()=>JSON.stringify({error:'rejected'})};
       }
       if(method==='GET' && u.pathname.startsWith('/api/marks/item-favorites')){
+        if(options.read) return options.read(u);
         if(options.holdFirst && !released) return new Promise(resolve=>held.push(resolve));
         return readReply(mode, u);
       }
@@ -154,6 +155,15 @@ function emptyDoc(){return {schemaVersion:1, kind:'item-favorites', revision:'1-
 function starredDoc(){
   return {schemaVersion:1, kind:'item-favorites', revision:'5-6', entries:{[KEY]:{...ENTRY, starred:true}}, retainedNotes:{}, retainedNoted:{}};
 }
+function favoriteKey(n){return 'item:opencode:ses_abcdefgh@msg_'+String(n).padStart(5,'0');}
+function favoritePage(revision, first, count, nextAfter=null, noted=false){
+  const entries=Object.fromEntries(Array.from({length:count},(_,n)=>[favoriteKey(first+n),
+    {kind:'message',excerpt:'Saved item '+(first+n),pinned_at:first+n,starred:!noted,...(noted?{note:'A retained note'}:{})}]));
+  return {schemaVersion:1,kind:'item-favorites',revision,nextAfter,entries,
+    retainedNotes:noted?Object.fromEntries(Object.keys(entries).map(key=>[key,'A retained note'])):{},
+    retainedNoted:noted?Object.fromEntries(Object.entries(entries).map(([key,{starred,...entry}])=>[key,entry])):{}};
+}
+function wire(data,status=200){return {ok:status===200,status,text:async()=>JSON.stringify(data)};}
 const settle=()=>new Promise(resolve=>setTimeout(resolve, 40));
 function find(root, cls){
   const walk=n=>{if(String(n.className||'').split(/\s+/).includes(cls))return n;for(const c of n.children||[]){const h=walk(c);if(h)return h;}return null;};
@@ -177,6 +187,95 @@ test('U18 star and note use the one marks transport, with no second cadence', as
   assert.equal(posts[0].body.starred, true);
   assert.equal(posts[1].body.key, KEY);
   assert.ok('text' in posts[1].body || 'note' in posts[1].body);
+});
+
+test('W2.4 item favourites assemble every page and retained note before one adoption',async()=>{
+  const loaded=load({read:url=>{
+    const after=url.searchParams.get('after'),rev=url.searchParams.get('rev');
+    if(!after && rev==='favorites.1')return wire({schemaVersion:1,kind:'item-favorites',revision:rev,unchanged:true});
+    if(!after)return wire(favoritePage('favorites.1',0,200,favoriteKey(199)));
+    assert.equal(rev,'favorites.1');
+    return wire(after===favoriteKey(199)?favoritePage('favorites.1',200,200,favoriteKey(399)):
+      favoritePage('favorites.1',400,48,favoriteKey(447)));
+  }});
+  // The last page carries retained notes, not a second index or a different read lane.
+  let last=0;
+  const original=loaded.context.fetch;
+  loaded.context.fetch=async(url,init)=>{
+    const u=new URL(url,'http://pane.test');
+    if(u.searchParams.get('after')===favoriteKey(447)){last++;return wire(favoritePage('favorites.1',448,3,null,true));}
+    return original(url,init);
+  };
+  const kind=loaded.context.opcMarks.kind('item-favorites'),heard=[];
+  kind.subscribe(()=>heard.push(kind.keys().length));
+  await settle();
+  assert.equal(kind.keys().length,451);
+  assert.equal(kind.meta().retainedNotes[favoriteKey(450)],'A retained note');
+  assert.equal(loaded.context.opcItemStars.noteOf(favoriteKey(450)),'A retained note');
+  assert.deepEqual(heard,[451]);
+  assert.equal(last,1);
+  const count=loaded.requests.length;
+  await loaded.context.opcItemStars.refresh();
+  assert.equal(loaded.requests.length,count+1);
+  assert.equal(new URL(loaded.requests.at(-1).url,'http://pane.test').searchParams.get('rev'),'favorites.1');
+  assert.equal(heard.length,1,'unchanged keeps the complete document without another notification');
+  assert.equal(loaded.intervals(),1);
+});
+
+test('W2.4 item favourites restart the assembly when a page names a new revision',async()=>{
+  let reads=0;
+  const loaded=load({read:()=>wire(++reads===1?favoritePage('favorites.1',0,1,favoriteKey(0)):
+    reads===2?favoritePage('favorites.2',10,1,favoriteKey(10)):favoritePage('favorites.2',11,1))});
+  await settle();
+  const kind=loaded.context.opcMarks.kind('item-favorites');
+  assert.deepEqual([...kind.keys()],[favoriteKey(10),favoriteKey(11)]);
+  assert.equal(loaded.requests.length,3);
+});
+
+test('W2.4 item favourites keep the last complete list when page two fails',async()=>{
+  let changed=false;
+  const loaded=load({read:url=>!changed?wire(starredDoc()):
+    url.searchParams.has('after')?wire({error:'The next page is unavailable'},502):wire(favoritePage('favorites.2',0,1,favoriteKey(0)))});
+  await settle();
+  const kind=loaded.context.opcMarks.kind('item-favorites');
+  assert.equal(kind.has(KEY),true);
+  changed=true;await loaded.context.opcItemStars.refresh();
+  assert.equal(kind.has(KEY),true);
+  assert.equal(kind.has(favoriteKey(0)),false);
+  assert.equal(kind.status(),'unavailable');
+});
+
+test('W2.4 item favourites fence out a superseded page walk',async()=>{
+  let release,reads=0;
+  const loaded=load({read:url=>{
+    reads++;
+    if(reads===1)return wire(favoritePage('favorites.1',0,1,favoriteKey(0)));
+    if(url.searchParams.has('after'))return new Promise(resolve=>{release=()=>resolve(wire(favoritePage('favorites.1',1,1)));});
+    return wire(starredDoc());
+  }});
+  await settle();
+  assert.equal(typeof release,'function');
+  await loaded.context.opcItemStars.refresh();
+  const kind=loaded.context.opcMarks.kind('item-favorites');
+  assert.equal(kind.has(KEY),true);
+  release();await settle();
+  assert.deepEqual([...kind.keys()],[KEY]);
+  assert.equal(kind.has(favoriteKey(0)),false);
+});
+
+test('W2.4 item favourites keep a write reply newer than an unfinished page walk',async()=>{
+  let release;
+  const loaded=load({read:url=>url.searchParams.has('after')?
+    new Promise(resolve=>{release=()=>resolve(wire(favoritePage('favorites.1',1,1)));}):
+    wire(favoritePage('favorites.1',0,1,favoriteKey(0)))});
+  await settle();
+  assert.equal(typeof release,'function');
+  await loaded.context.opcItemStars.set({key:KEY,ref:REF},true);
+  release();await settle();
+  const kind=loaded.context.opcMarks.kind('item-favorites');
+  assert.equal(kind.has(KEY),true);
+  assert.equal(kind.has(favoriteKey(0)),false);
+  assert.equal(kind.has(favoriteKey(1)),false);
 });
 
 test('WO-1 held first read paints the star, the note and the mounted list once, and an unchanged read does not rebuild it', async () => {

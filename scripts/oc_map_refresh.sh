@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# oc_map_refresh.sh — ONE blocking Cartographer map refresh at a unit boundary, for the CONDUCTOR ([ap:GIAWVR] · [ap:DOCIEN]).
+# oc_map_refresh.sh — refresh the map from its successful mark to main (P4 [ap:4DPUFC] rev 2.6, C11.1).
 #
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_map_refresh.sh "<REPO_FOLDER_UUID>" \
 #        --mode folder|file [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
@@ -8,12 +8,18 @@
 #   • a Python that has fastmcp (the nexus repo's .venv-wsl, else $OC_PY, else python3)
 #   • the Workflowy client pointed at the Windows-side MCP daemon (dial host parsed from ~/.config/opencode/opencode.json;
 #     bearer token from the Windows broker_token file, or WORKFLOWY_BROKER_TOKEN/_FILE if already set)
-# then hands everything to oc_map_refresh.py: folder mode rewrites the folder's persistent probe `zz_oc_map_refresh_probe.py`
-# (a fresh function name, the sentinel; kept between runs and git-excluded locally, so no ghost FILE node) · launch
-# beacon.map.refresh EXACTLY ONCE · poll system.job.status to terminal · wait for the trailing cache refresh (sentinel
-# symbol resolves, or a 45 s blind grace) · print ONE summary line.
+# then hands everything to oc_map_refresh.py. A repository-root --mode folder call plans from its successful
+# refreshed_through mark to main at launch, using the daemon's disk snapshot for joined Path-to-FILE lookup.
+# Up to three modified mapped files use sequential FILE jobs and one final 45 s blind grace.
+# A first call, a structural change, changed .nexusignore, a missing FILE node or a larger range uses one folder job.
+# A cooldown refusal waits retry_after and re-reads the mark; another call's coverage exits 0, while a later
+# file's cooldown changes the remaining plan to one folder job. No timer, daemon or pending record is added.
+# Actual folder jobs keep their persistent git-excluded probe and sentinel check. Every job keeps its keyed
+# launch and summary-only status polling. Explicit FILE and subfolder calls do not advance the root mark.
+# One final summary line includes mode, folder_refreshes and refreshed_through for the Conductor's record.
 # Exit 0 = the slice and the resolver are current (read the line; a WARNING line is acceptable and is recorded).
-# Non-zero = read the message: 2 usage · 3 refused (cooldown / overlap / barrier — protection, not failure) · 4 job failed ·
+# Non-zero = read the message: 2 usage · 3 refused (overlap / barrier, a cooldown without retry_after, or an explicit
+# targeted call's cooldown) · 4 failed ·
 # 5 timeout (the job is still running detached — poll system.job.status; do NOT launch again).
 # Give the bash tool ~12 minutes so the script's own 10-minute cap fires first.
 set -euo pipefail

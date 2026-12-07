@@ -35,7 +35,7 @@ The four manual steps of fixed shape ([ap:V6ZL27] §6 · [ap:8Z49BK]):
   Prints a LAUNCHED block ready to paste into the Manager's LAUNCHED AP.
   --dry-run prints every one of those (row YAML, note edit, title, ignition, model) and writes NOTHING.
   --seeded accepts only roots oc.sh quick created (seed.kind quick or job); a full program starts with oc.sh quick --full.
-  Both kinds were starred and carded at root creation; this command never creates their birth records.
+  Both kinds were carded at root creation and left unstarred; this command never adds a program star.
 
 A session created without a model runs on the server's default (the config's `model`, else the first text model in
 the catalog): its agent does not supply one. So --model is required, always, and the readback must show it.

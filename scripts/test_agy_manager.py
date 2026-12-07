@@ -28,6 +28,7 @@ from test_agy_context import model_row, record_at, source_at
 from test_agy_feed import execution
 from test_agy_lifecycle import LifecycleHarness
 from test_agy_recurring import MultiTurnHarness
+from claude_headless import agy_reads
 from test_agy_runtime import until
 
 
@@ -90,11 +91,14 @@ def test_durable_manager_send_duplicate_busy_and_stored_events(tmp_path, monkeyp
             next_mid = str(uuid.uuid4())
             await rig.client.acall('antigravity', operation='send', **{**args, 'message_uuid': next_mid})
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, next_mid).get('completed'))
+            from claude_headless import agy_reads
+            # Background publication settles first: a publication is a version change, not the read's.
+            await until(lambda: not agy_reads.marked(rig.host.store.db, 1) and not rig.host.antigravity.card_tasks)
 
             before = rig.host.store.agy_version()
             monkeypatch.setattr(Transcript, 'observe', lambda *a, **k: pytest.fail('events observed native files'))
             runtime = rig.host.antigravity
-            monkeypatch.setattr(runtime, 'state', lambda *a, **k: pytest.fail('events called live state'))
+            monkeypatch.setattr(runtime, 'reconcile_owned', lambda *a, **k: pytest.fail('events observed'))
             page = await rig.client.acall('antigravity', operation='events', execution_id=eid, limit=2)
             tail = await rig.client.acall('antigravity', operation='events', execution_id=eid,
                                          offset=page['next_offset'], limit=2)
@@ -201,9 +205,9 @@ def test_role_index_reopens_existing_records_without_rewriting_them(tmp_path):
     try:
         assert list(reopened.db.execute('SELECT * FROM agy_records ORDER BY host_uuid')) == before
         assert reopened.agy_version() == version
-        assert [row['record']['host_uuid'] for row in reopened.agy_select('role', 'Manager')] == [
+        assert [row['record']['host_uuid'] for row in agy_reads.selected(reopened.db, 'role', 'Manager')] == [
             manager['host_uuid']]
-        assert reopened.agy_select('role', 'conductor') == []
+        assert agy_reads.selected(reopened.db, 'role', 'conductor') == []
     finally:
         reopened.db.close()
 

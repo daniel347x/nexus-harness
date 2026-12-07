@@ -1,0 +1,10 @@
+[Unit]
+Description=History daily sweep, independent of the Manager App
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
