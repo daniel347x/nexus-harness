@@ -71,6 +71,13 @@ BENIGN = ("no previous sample", "first sample", "restarted", "predates", "manual
           "published snapshot")
 KINDS = ("claude", "claude_host", "agy", "opencode", "python", "node", "other")
 COMPONENTS = {"payload_proxy": "oc_payload_proxy.py", "manager_app": "transcription-pane/server.py"}
+# P1 §8 / reader.NEON_READER_OPERATIONS: stored Neon reads that must never appear as core slow steps.
+STORED_NEON_READ_OPS = frozenset(
+    f"antigravity.{op}" for op in (
+        "state", "card", "list", "changes", "select", "inputs", "events",
+        "tool_step", "turn_reply", "receipt", "resolve", "delivery", "export_original",
+    )
+)
 
 
 # ============================================================================= /proc readers (cheap, no sleep)
@@ -581,15 +588,16 @@ def build(state, *, now=None, read_t=None, proc=PROC, probes=None, slot=None, so
 
     # ---- the Claude host's own answer: busy fraction and slow steps over the interval, from its cumulative counters
     host_fields = ("answer_ms", "pid", "loop_lag_max_ms", "busy_pct", "stalls", "stall_s", "worst_step_ms",
-                   "busy_pct_since_start", "uptime_s", "wal_mb", "rows_behind_sets", "reader_queued", "health_kb")
+                   "busy_pct_since_start", "uptime_s", "wal_mb", "rows_behind_sets", "reader_queued", "health_kb",
+                   "slow_steps", "observer", "reader_fenced", "lifecycle")
     predates = "host predates this count (next warm restart)"
     held = running = None
     if host_answer:
         health, size, elapsed = host_answer
-        steps = health.get("slow_steps") or {}
-        verbs = health.get("verbs") or {}
-        load_part = health.get("load") or {}
-        reader = health.get("reader") or {}
+        steps = health.get("slow_steps") if isinstance(health.get("slow_steps"), dict) else {}
+        verbs = health.get("verbs") if isinstance(health.get("verbs"), dict) else {}
+        load_part = health.get("load") if isinstance(health.get("load"), dict) else {}
+        reader = health.get("reader") if isinstance(health.get("reader"), dict) else {}
         incarnation = [health.get("host_pid"), verbs.get("since")]
         counters = {"busy_s": steps.get("busy_s"), "uptime_s": verbs.get("uptime_s"), "stalls": steps.get("stalls"),
                     "stall_s": steps.get("stall_s")}
@@ -607,9 +615,27 @@ def build(state, *, now=None, read_t=None, proc=PROC, probes=None, slot=None, so
         rec.put("claude_host.stalls", counters["stalls"] - old_host["stalls"] if same else None, why)
         rec.put("claude_host.stall_s", _round(counters["stall_s"] - old_host["stall_s"], 2) if same else None, why)
         since = previous_t if interval else now - 60
-        recent = [entry.get("ms") for entry in steps.get("recent") or []
-                  if isinstance(entry, dict) and type(entry.get("at")) in (int, float) and entry["at"] >= since]
-        rec.put("claude_host.worst_step_ms", max(recent) if recent else 0.0)
+        raw_recent = steps.get("recent") if isinstance(steps.get("recent"), list) else []
+        recent_entries = [
+            entry for entry in raw_recent
+            if isinstance(entry, dict) and type(entry.get("at")) in (int, float)
+            and entry["at"] >= since and type(entry.get("ms")) in (int, float)
+        ]
+        worst = max(recent_entries, key=lambda entry: entry["ms"]) if recent_entries else None
+        rec.put("claude_host.worst_step_ms", worst["ms"] if worst else 0.0)
+        recent_rows = [
+            {"at": round(entry["at"], 3), "ms": round(entry["ms"], 3), "step": entry.get("step"),
+             "operation": entry.get("operation"), "caller": entry.get("caller")}
+            for entry in recent_entries
+        ]
+        rec.put("claude_host.slow_steps", {
+            "worst_ms": round(worst["ms"], 3) if worst else 0.0,
+            "worst_step": worst.get("step") if worst else None,
+            "worst_operation": worst.get("operation") if worst else None,
+            "worst_caller": worst.get("caller") if worst else None,
+            "stored_neon_reads": sum(1 for row in recent_rows if row["operation"] in STORED_NEON_READ_OPS),
+            "recent": recent_rows,
+        })
         fraction = steps.get("busy_fraction")
         rec.put("claude_host.busy_pct_since_start", _round(100 * fraction) if type(fraction) in (int, float) else None,
                 "the host keeps no step recorder")
@@ -619,6 +645,54 @@ def build(state, *, now=None, read_t=None, proc=PROC, probes=None, slot=None, so
         rec.put("claude_host.rows_behind_sets", load_part.get("rows_behind_sets"), "not in this host's health")
         rec.put("claude_host.reader_queued", reader.get("queued"), "this host has no Reader")
         rec.put("claude_host.health_kb", round(size / 1024))
+        # P1 §8 / R8 / P2 §8 24 h evidence from the same single read-only health answer (zero extra RPCs or scans).
+        agy_part = health.get("antigravity") if isinstance(health.get("antigravity"), dict) else {}
+        observer = agy_part.get("observer")
+        if isinstance(observer, dict):
+            raw_oversize = observer.get("oversize")
+            oversize = [
+                {key: item.get(key) for key in ("execution_id", "puts", "bytes", "at")}
+                for item in (raw_oversize if isinstance(raw_oversize, list) else [])[-10:]
+                if isinstance(item, dict)
+            ]
+            oldest_failing = observer.get("oldest_failing_s")
+            tick_error = observer.get("tick_error")
+            last_error = observer.get("last_error")
+            rec.put("claude_host.observer", {
+                "worker": observer.get("worker"),
+                "loop_ms_max": observer.get("loop_ms_max"),
+                "frame_bytes_max": observer.get("frame_bytes_max"),
+                "frame_puts_max": observer.get("frame_puts_max"),
+                "oversize_units": observer.get("oversize_units"),
+                "oversize": oversize,
+                "failing": observer.get("failing"),
+                "oldest_failing_s": oldest_failing,
+                "failing_over_1h": (oldest_failing >= 3600) if type(oldest_failing) in (int, float) else False,
+                "tick_error": tick_error[:200] if isinstance(tick_error, str) else tick_error,
+                "last_error": last_error[:200] if isinstance(last_error, str) else last_error,
+            })
+        else:
+            rec.put("claude_host.observer", None, "host predates observer health")
+        fenced = reader.get("fenced")
+        if isinstance(fenced, dict):
+            rec.put("claude_host.reader_fenced", {
+                "count": fenced.get("count"),
+                "peak": fenced.get("peak"),
+                "oldest_age_s": fenced.get("oldest_age_s"),
+            })
+        else:
+            rec.put("claude_host.reader_fenced", None, "host predates reader.fenced")
+        lifecycle = health.get("lifecycle")
+        if isinstance(lifecycle, dict):
+            past_grace = lifecycle.get("past_grace") if isinstance(lifecycle.get("past_grace"), dict) else {}
+            rec.put("claude_host.lifecycle", {
+                "past_grace_count": past_grace.get("count"),
+                "past_grace_without_item": past_grace.get("without_item"),
+                "close_stuck": lifecycle.get("close_stuck"),
+                "closes_in_flight": lifecycle.get("closes_in_flight"),
+            })
+        else:
+            rec.put("claude_host.lifecycle", None, "host predates lifecycle health")
         held, running = load_part.get("sessions_held"), load_part.get("sessions_running")
     else:
         rec.nulls("claude_host", host_fields, host_why)
@@ -746,7 +820,7 @@ def published_commit():
 #   id=oc-vitals@sample,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=The once-a-minute system telemetry sample (oc-vitals.timer): five bounded probes in four parallel threads (host health over its socket, OpenCode info and active, daemon control snapshot then tasklist, one single-attempt MCP node.read), then /proc, deltas against the previous sample's counters, one JSON line appended. Never lists sessions; a slow or failed source becomes null plus its reason; never alarms or acts.,
+#   comment=The once-a-minute system telemetry sample (oc-vitals.timer): five bounded probes in four parallel threads (host health over its socket, OpenCode info and active, daemon control snapshot then tasklist, one single-attempt MCP node.read), then /proc, deltas against the previous sample's counters, and P1/R8/P2 host health sub-records (slow_steps by operation/caller, observer, reader_fenced, lifecycle) from that same health answer, one JSON line appended. Never lists sessions or runs host scans; a slow or failed source becomes null plus its reason; never alarms or acts.,
 # ]
 def sample(folder=None, slot=None, proc=PROC):
     """Take one sample and append it; one sampler at a time (a second exits at once)."""

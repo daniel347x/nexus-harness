@@ -65,10 +65,20 @@ def neon_fixture(root):
         on_socket = [_put(store, socket='[ap:SOCK]', role='worker') for _ in range(3)]
         manager = _put(store, socket='[ap:ELSE]', role='Manager', program='[ap:OTHER]')
         large = _put(store, socket='[ap:BIG]', labels={'kind': 'seat'}, fixture_payload='x' * MB2)
+        sid = on_socket[0]['host_uuid']
+        store.agy_put('result', sid, {
+            'result_id': 'result-000', 'required': True, 'state': 'delivered',
+            'proof': {'accepted': True, 'delivered': True, 'intervening_checkpoint': False},
+            'artifact_path': '/unused/result-000',
+        }, 'result-000')
+        store.agy_put('result', sid, {
+            'result_id': 'result-001', 'required': True, 'state': 'retained',
+            'proof': {'accepted': True, 'delivered': False, 'intervening_checkpoint': False},
+            'artifact_path': '/unused/result-001',
+        }, 'result-001')
         publish_cards(runtime, extra_fields=('fixture_payload',))
         pending = _put(store, socket='[ap:SOCK]', role='worker')  # its card not published yet
         mid, big_mid = str(uuid.uuid4()), str(uuid.uuid4())
-        sid = on_socket[0]['host_uuid']
         store.agy_put('receipt', sid, {'message_uuid': mid, 'generation': 1, 'accepted': True, 'written': True,
                                        'original': 'a stored input', 'submitted': 'a stored input'}, mid)
         store.agy_put('receipt', sid, {'message_uuid': big_mid, 'generation': 1, 'accepted': True, 'written': True,
@@ -118,6 +128,11 @@ def _packets(facts):
         {'operation': 'resolve', 'prefix': 'not hex'},
         {'operation': 'context', 'execution_id': eid, 'generation': 1},
         {'operation': 'context', 'execution_id': eid, 'generation': 7},
+        {'operation': 'delivery', 'execution_id': eid},
+        {'operation': 'delivery', 'execution_id': eid, 'after': 'result-000', 'limit': 1},
+        {'operation': 'delivery', 'execution_id': eid, 'limit': 101},                # limit_too_large
+        {'operation': 'delivery', 'execution_id': unknown},
+        {'operation': 'delivery', 'execution_id': 'agy-not-a-uuid'},
     ]
 
 
@@ -241,7 +256,7 @@ def test_each_stored_operation_reaches_the_reader_and_each_mutation_the_core(tmp
                 health(sock)['reader']), timeout=10)
             assert link['verbs_by_caller']['r4_routing']['count'] >= len(stored)
             by_operation = link['verbs_by_operation']
-            for operation in ('state', 'card', 'list', 'changes', 'select', 'receipt', 'resolve', 'context'):
+            for operation in ('state', 'card', 'list', 'changes', 'select', 'receipt', 'resolve', 'delivery', 'context'):
                 assert by_operation[f'antigravity.{operation}']['count'] >= 1, operation
             assert set(by_operation['antigravity.state']) >= {'count', 'errors', 'p99_ms', 'reply_max_bytes'}
             core_ops = health(sock)['verbs_by_operation']
@@ -548,7 +563,9 @@ def test_limit_too_large(store):
     many = ['agy-' + str(uuid.uuid4()) for _ in range(201)]
     for operation, params in (('changes', {'limit': 201}), ('select', {'by': 'role', 'value': 'x', 'limit': 201}),
                               ('list', {'socket': 'x', 'limit': 201}), ('list', {'execution_ids': many}),
-                              ('changes', {'ids': many}), ('state', {'execution_id': many[0], 'limit': 500})):
+                              ('changes', {'ids': many}), ('state', {'execution_id': many[0], 'limit': 500}),
+                              ('delivery', {'execution_id': many[0], 'limit': 101}),
+                              ('delivery', {'execution_id': many[0], 'limit': 201})):
         assert _code(lambda: agy_reads.answer(store.db, operation, **params)) == 'limit_too_large', operation
     assert agy_reads.answer(store.db, 'list', execution_ids=many[:200])['rows'] == []
     assert agy_reads.answer(store.db, 'changes', limit=200)['rows'] == []
@@ -830,3 +847,220 @@ def test_claude_card_rows_carry_their_currency_flat(tmp_path, monkeypatch):
     finally:
         host.store.db.close()
         os.close(host.host_lock)
+
+
+# ------------------------------------------------------------------ R4 rev 13: delivery & NEON_READER_OPERATIONS pin
+
+def test_every_neon_reader_operation_has_an_agy_reads_answer_branch(tmp_path):
+    """WorkOrder [ap:B3ZNMJ] point 3 pin: every member of ``reader.NEON_READER_OPERATIONS`` has a working branch in
+    ``agy_reads.answer`` (and core dispatch), so no routed operation can raise ``not a stored Antigravity read``."""
+    from test_agy_kept_order import put_native, put_receipt, simple
+    assert reader.NEON_READER_OPERATIONS - {'receipt'} <= set(agy_reads.OPERATIONS)
+    root = tmp_path / 'pin-state'
+    store = Store(root)
+    reads = reader._Reads(root, {'root': str(root)})
+    try:
+        kept = simple(store)
+        kept['run_dir'] = str(root / 'native' / kept['host_uuid'])
+        store.agy_put('execution', kept['host_uuid'], kept)
+        put_native(store, kept, 10, 'step text')
+        mid = put_receipt(store, kept, accepted_at=40.0, consumption_step=6)
+        sid, eid = kept['host_uuid'], kept['execution_id']
+        store.agy_put('result', sid, {'result_id': 'result-001', 'required': True, 'state': 'delivered',
+                                      'proof': {'accepted': True, 'delivered': True}}, 'result-001')
+        runtime = Runtime(SimpleNamespace(store=store))
+        publish_cards(runtime)
+
+        # Even bare calls (empty params) must never fall through to "not a stored Antigravity read".
+        for operation in sorted(reader.NEON_READER_OPERATIONS):
+            try:
+                agy_reads.answer(store.db, operation)
+            except Exception as error:
+                assert str(error) != 'not a stored Antigravity read', operation
+
+        # Valid calls for every single NEON_READER_OPERATIONS member must work on both Reader and core identically.
+        samples = {
+            'state': {'execution_id': eid},
+            'card': {'execution_id': eid},
+            'list': {'execution_ids': [eid]},
+            'changes': {'since': 0},
+            'select': {'by': 'execution_id', 'value': eid},
+            'inputs': {'execution_id': eid},
+            'events': {'execution_id': eid},
+            'tool_step': {'execution_id': eid, 'native_session_id': kept['native_session_id'],
+                          'step_index': 999999, 'block': 0},
+            'turn_reply': {'execution_id': eid, 'message_uuid': mid},
+            'receipt': {'execution_id': eid, 'message_uuid': mid},
+            'resolve': {'prefix': sid[:8]},
+            'delivery': {'execution_id': eid},
+            'export_original': {'execution_id': eid, 'part': 'records'},
+        }
+        assert set(samples) == set(reader.NEON_READER_OPERATIONS)
+        for operation, params in samples.items():
+            full = {'operation': operation, **params}
+            on_core = _core_bytes(runtime, full)
+            on_reader = reader.reply_bytes(reads.answer({'method': 'antigravity', 'params': dict(full)}))
+            assert on_reader == on_core, (operation, on_reader[:300], on_core[:300])
+            decoded = json.loads(on_reader[8:])
+            assert decoded.get('error') != 'ValueError: not a stored Antigravity read', operation
+            if operation != 'tool_step':
+                assert decoded['ok'] is True, (operation, decoded)
+    finally:
+        reads.db.close()
+        store.db.close()
+
+
+def test_delivery_pages_in_result_id_order_and_enforces_bounds(tmp_path, monkeypatch):
+    """P1 §5.8 / §6 R4 rev 13: ``delivery`` pages 250 stored ``result`` records 100 at a time in ``result_id`` order
+    with exact stored ``{result_id, required, state, proof}`` fields, 1 MiB byte bound (at least one row),
+    ``limit > 100`` -> ``limit_too_large``, unknown id -> None, advertised in ``antigravity_operations``,
+    Reader == core, zero ``Delivery.report`` / card computation on read, and ``oc_agy.wait_summary`` shows proofs."""
+    import oc_agy
+    from claude_headless.agy_delivery import Delivery
+
+    root = tmp_path / 'delivery-state'
+    store = Store(root)
+    reads = reader._Reads(root, {'root': str(root)})
+    try:
+        runtime = Runtime(SimpleNamespace(store=store))
+        assert 'delivery' in runtime.health()['antigravity_operations']
+
+        record = _put(store, socket='[ap:DELIV]', role='worker')
+        sid, eid = record['host_uuid'], record['execution_id']
+        empty = _put(store, socket='[ap:EMPTY]', role='worker')
+
+        # Insert 250 results in reverse order to prove primary-key result_id ordering.
+        expected = []
+        for idx in reversed(range(250)):
+            rid = f'result-{idx:03d}'
+            state = 'retained' if idx >= 200 else 'delivered'
+            proof = None if idx == 0 else {
+                'accepted': True,
+                'delivered': state == 'delivered',
+                'intervening_checkpoint': False,
+                'next_invocation': {'cursor': f'native:{idx}', 'step_index': idx, 'model': 'gemini-4-neon'},
+            }
+            item = {
+                'result_id': rid,
+                'required': idx % 5 != 0 or idx >= 200,
+                'state': state,
+                'proof': proof,
+                'artifact_path': f'/retained/{rid}/original.bin',
+                'tool_args': {'secret': 'omitted'},
+            }
+            if idx == 0:
+                item.pop('proof')  # absent proof in stored body reads as None
+            store.agy_put('result', sid, item, rid)
+        for idx in range(250):
+            rid = f'result-{idx:03d}'
+            state = 'retained' if idx >= 200 else 'delivered'
+            expected.append({
+                'result_id': rid,
+                'required': idx % 5 != 0 or idx >= 200,
+                'state': state,
+                'proof': None if idx == 0 else {
+                    'accepted': True,
+                    'delivered': state == 'delivered',
+                    'intervening_checkpoint': False,
+                    'next_invocation': {'cursor': f'native:{idx}', 'step_index': idx, 'model': 'gemini-4-neon'},
+                },
+            })
+        publish_cards(runtime)
+
+        # Verify SQLite uses the primary key range (no table scan or temp B-tree).
+        plan = ' '.join(str(row[-1]) for row in store.db.execute(
+            "EXPLAIN QUERY PLAN SELECT record_key, body FROM agy_records "
+            "WHERE kind='result' AND host_uuid=? AND record_key>? ORDER BY record_key LIMIT ?",
+            (sid, 'result-099', 101)))
+        assert 'SEARCH' in plan and 'SCAN' not in plan and 'TEMP B-TREE' not in plan, plan
+
+        # N1 / §5.7: Delivery.report and card computation must NEVER run on a delivery read.
+        def forbidden_report(self, *args, **kwargs):
+            raise AssertionError('N1 violation: delivery read called Delivery.report')
+        monkeypatch.setattr(Delivery, 'report', forbidden_report)
+        computes_before = agy_reads.READ_COUNTS['card_computes_on_read']
+
+        pages, cursor = [], {}
+        while True:
+            params = {'operation': 'delivery', 'execution_id': eid, **cursor}
+            on_core = _core_bytes(runtime, params)
+            on_reader = reader.reply_bytes(reads.answer({'method': 'antigravity', 'params': dict(params)}))
+            assert on_reader == on_core
+            envelope = json.loads(on_reader[8:])
+            assert envelope['ok'] is True
+            page = envelope['result']
+            pages.append(page)
+            if not page['has_more']:
+                break
+            cursor = {'after': page['next_after']}
+
+        assert [len(p['results']) for p in pages] == [100, 100, 50]
+        assert [p['has_more'] for p in pages] == [True, True, False]
+        assert [p['next_after'] for p in pages] == ['result-099', 'result-199', None]
+        assert all(p['version'] == store.agy_version() for p in pages)
+        flat = [row for p in pages for row in p['results']]
+        assert flat == expected
+        assert all(set(row) == {'result_id', 'required', 'state', 'proof'} for row in flat)
+        assert agy_reads.READ_COUNTS['card_computes_on_read'] == computes_before
+
+        # Unknown id -> None; empty execution -> empty page; limit=100 ok; limit>100 -> limit_too_large.
+        unknown_id = 'agy-' + str(uuid.uuid4())
+        assert agy_reads.answer(store.db, 'delivery', execution_id=unknown_id) is None
+        assert _core_bytes(runtime, {'operation': 'delivery', 'execution_id': unknown_id}) == reader.reply_bytes(
+            reads.answer({'method': 'antigravity', 'params': {'operation': 'delivery', 'execution_id': unknown_id}}))
+        assert agy_reads.answer(store.db, 'delivery', execution_id=empty['execution_id']) == {
+            'results': [], 'has_more': False, 'next_after': None, 'version': store.agy_version()}
+        assert len(agy_reads.answer(store.db, 'delivery', execution_id=eid, limit=100)['results']) == 100
+        for too_large in (101, 200, 201):
+            assert _code(lambda lim=too_large: agy_reads.answer(
+                store.db, 'delivery', execution_id=eid, limit=lim)) == 'limit_too_large'
+            params = {'operation': 'delivery', 'execution_id': eid, 'limit': too_large}
+            assert _core_bytes(runtime, params) == reader.reply_bytes(
+                reads.answer({'method': 'antigravity', 'params': dict(params)}))
+        for bad_limit in (0, -1, True, '10'):
+            with pytest.raises(ValueError) as raised:
+                agy_reads.answer(store.db, 'delivery', execution_id=eid, limit=bad_limit)
+            assert error_code(raised.value) is None
+        with pytest.raises(ValueError):
+            agy_reads.answer(store.db, 'delivery', execution_id=eid, after=123)
+
+        # 1 MiB byte bound (at least one row): three 600 KiB proofs + one 2 MiB proof.
+        big = _put(store, socket='[ap:BIGDELIV]', role='worker')
+        bsid, beid = big['host_uuid'], big['execution_id']
+        for idx, blob_size in enumerate((600 * 1024, 600 * 1024, MB2, 600 * 1024)):
+            rid = f'big-{idx:02d}'
+            store.agy_put('result', bsid, {
+                'result_id': rid, 'required': True, 'state': 'delivered',
+                'proof': {'accepted': True, 'delivered': True, 'blob': 'p' * blob_size},
+            }, rid)
+        big_pages, cursor = [], {}
+        while True:
+            page = agy_reads.answer(store.db, 'delivery', execution_id=beid, **cursor)
+            size = len(json.dumps({'ok': True, 'result': page}, ensure_ascii=False, separators=(',', ':')).encode())
+            assert page['results'] and (size < 1024 * 1024 or len(page['results']) == 1), size
+            big_pages.append(page)
+            if not page['has_more']:
+                break
+            cursor = {'after': page['next_after']}
+        assert [len(p['results']) for p in big_pages] == [1, 1, 1, 1]
+        assert [p['results'][0]['result_id'] for p in big_pages] == ['big-00', 'big-01', 'big-02', 'big-03']
+        assert len(big_pages[2]['results'][0]['proof']['blob']) == MB2
+
+        # End-to-end oc_agy.wait_summary against the real advertised host adapter shows per-result proofs.
+        class Adapter:
+            health = runtime.health()
+
+            def call(self, method, **params):
+                env = reads.answer({'method': method, 'params': params})
+                assert env['ok'], env
+                return env['result']
+
+        state = agy_reads.answer(store.db, 'state', execution_id=eid)
+        summary = '\n'.join(oc_agy.wait_summary(state, socket_collection='checked', host=Adapter()))
+        assert 'delivery result sample: showing 3 of 250' in summary
+        assert 'result_id result-200 · state retained · required true' in summary
+        assert 'proof: accepted true · delivered false · intervening_checkpoint false' in summary
+        assert 'historical consuming invocation: cursor native:200 · step_index 200 · model gemini-4-neon' in summary
+    finally:
+        reads.db.close()
+        store.db.close()

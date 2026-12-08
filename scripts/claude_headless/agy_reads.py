@@ -23,12 +23,13 @@ from .catalog.rules import socket_core
 from .errors import EVENT_NOT_RETAINED, LIMIT_TOO_LARGE, ORDER_PENDING, UNFILTERED_LIST, coded
 
 LIST_LIMIT = 200  # rows one filtered `list` answers (§5.3); more is refused, never cropped
+DELIVERY_LIMIT = 100  # rows one `delivery` page answers (§5.8); more is refused, never cropped
 ID_LIST_CAP = 200  # ids a stored delivery report keeps per list, its full length under <name>_count (§5.5)
 ORDER_BATCH = 500  # kept-order rows one backfill batch writes, catches up or deletes (§6 R3)
 ORDER_RETRY_MS = 1000  # order_pending's retry_after_ms (§5.3)
 CARD_PENDING, CARD_STALE = 'card_pending', 'card_stale'
 CONTEXT_PENDING = {'ok': False, 'reason': 'card_pending: the context report is published with the card'}
-OPERATIONS = ('state', 'list', 'changes', 'select', 'context', 'card', 'resolve', 'export_original',
+OPERATIONS = ('state', 'list', 'changes', 'select', 'context', 'card', 'resolve', 'delivery', 'export_original',
               'inputs', 'events', 'tool_step', 'turn_reply')
 PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND = 'prefix_ambiguous', 'prefix_not_found'  # `resolve`'s codes (§5.3)
 # §5.8's byte rule, in this module only: a multi-row page stops before 1 MiB (its envelope's keys inside it), with at
@@ -1399,6 +1400,47 @@ def stored_card_answer(conn, execution_id):
     return answer
 
 
+# ------------------------------------------------------------------------------------------ the stored delivery
+
+# @beacon[
+#   id=opc-neon-host@agy_reads.delivery_page,
+#   slice_labels=opc-neon-host,
+#   kind=ast,
+#   comment=One execution's stored delivery results by primary-key range in result_id order ({result_id, required, state, proof} as stored), paged at most 100 rows and 1 MiB with at least one row; None for an unknown execution; refuses limit > 100 with limit_too_large; never observes or computes a report.,
+# ]
+def delivery_page(conn, execution_id, after=None, limit=None):
+    """``delivery`` (§5.8, rev 13): one page of one execution's stored ``result`` records in ``result_id``
+    (``record_key``) order, each ``{result_id, required, state, proof}`` as stored. One primary-key range over
+    ``agy_records``; at most ``limit`` (100, else ``limit_too_large``) rows and 1 MiB, at least one row;
+    ``{results, has_more, next_after, version}``; None for an execution the host does not hold. Never runs
+    ``Delivery.report``, computes a card or observes (N1, §5.7)."""
+    from .antigravity import host_id
+    if after is not None and not isinstance(after, str):
+        raise ValueError('after is the next_after result_id of the previous delivery page')
+    if limit is None:
+        limit = DELIVERY_LIMIT
+    elif type(limit) is not int or limit < 1:
+        raise ValueError('limit is a positive integer')
+    elif limit > DELIVERY_LIMIT:
+        raise coded(ValueError(f'delivery limit is at most {DELIVERY_LIMIT}: page with the cursor'), LIMIT_TOO_LARGE)
+    sid = host_id(execution_id)
+    if version_of(conn, sid)[0] is None:
+        return None
+    past, args = ('', ()) if after is None else (' AND record_key>?', (after,))
+    rows = conn.execute(f"SELECT record_key, body FROM agy_records WHERE kind='result' AND host_uuid=?{past} "
+                        'ORDER BY record_key LIMIT ?', (sid, *args, limit + 1)).fetchall()
+
+    def project(row):
+        key, text = row
+        body = json.loads(text)
+        return {'result_id': body.get('result_id', key), 'required': body.get('required'),
+                'state': body.get('state'), 'proof': body.get('proof')}
+
+    page, more = _page(rows, project, limit)
+    return {'results': page, 'has_more': more,
+            'next_after': page[-1]['result_id'] if more else None, 'version': head(conn)}
+
+
 # ------------------------------------------------------------------------------------------ the stored original
 
 # @beacon[
@@ -1584,15 +1626,15 @@ def _context(conn, execution_id, generation, **_):
 #   id=opc-neon-host@agy_reads.answer,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=The one answer for every stored Neon operation (including v2 events and tool_step), on the Reader or the core: never writes, never computes a card, refuses an unfiltered list, bounds pages by rows and bytes (limit and id lists at most 200, else limit_too_large; multi-row pages under 1 MiB after Reader writer decoration with at least one row; one record whole); a stale or absent card answers phase unknown,
+#   comment=The one answer for every stored Neon operation (including v2 events, tool_step and delivery), on the Reader or the core: never writes, never computes a card or delivery report, refuses an unfiltered list, bounds pages by rows and bytes (limit and id lists at most 200, delivery limit at most 100, else limit_too_large; multi-row pages under 1 MiB after Reader writer decoration with at least one row; one record whole); a stale or absent card answers phase unknown,
 # ]
 def answer(conn, operation, **params):
     """The one answer for a stored Neon operation over ``conn`` (the core's connection, or a Reader worker's
     read-only one, in its one read transaction): ``state``, ``card``, ``list``, ``changes``, ``select``,
-    ``receipt``, ``resolve``, ``export_original``, unbound ``context`` and the kept-order reads ``inputs``,
-    ``events``, ``tool_step`` and ``turn_reply``, from stored rows: never a write, an observation, a card or a
-    report computation, or a sort of an execution's history. ``limit`` and the id lists are bounded (§5.3);
-    multi-row pages by rows and bytes (§5.8)."""
+    ``receipt``, ``resolve``, ``delivery``, ``export_original``, unbound ``context`` and the kept-order reads
+    ``inputs``, ``events``, ``tool_step`` and ``turn_reply``, from stored rows: never a write, an observation, a
+    card or a report computation, or a sort of an execution's history. ``limit`` and the id lists are bounded
+    (§5.3, §5.8); multi-row pages by rows and bytes (§5.8)."""
     _reading.depth = getattr(_reading, 'depth', 0) + 1  # card_body counts a card computed under it (§7 T3)
     try:
         _bounds(params)
@@ -1623,6 +1665,8 @@ def answer(conn, operation, **params):
             return stored_card_answer(conn, params['execution_id'])
         if operation == 'resolve':
             return resolve(conn, params['prefix'])
+        if operation == 'delivery':
+            return delivery_page(conn, **params)
         if operation == 'export_original':
             return export_original_page(conn, **params)
         if operation == 'receipt':

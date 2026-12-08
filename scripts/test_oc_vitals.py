@@ -63,12 +63,21 @@ PROCS = [(10, "python3", 1, 500, 50, 1000, 7, HOST_ARGV),
          (80, "bash", 1, 1, 48, 10, 1, [])]
 
 
-def health(busy_s, uptime_s, stalls, stall_s, recent=(), pid=10, since=111.0, **load):
-    return ({"host_pid": pid, "verbs": {"since": since, "uptime_s": uptime_s},
-             "slow_steps": {"busy_s": busy_s, "busy_fraction": busy_s / uptime_s, "stalls": stalls, "stall_s": stall_s,
-                            "recent": list(recent)},
-             "load": {"loop_lag_ms_max_60s": 250.0, "wal_bytes": 3 * v.MB, "rows_behind_sets": 0, **load},
-             "reader": {"queued": 2}}, 150_000, 4.2)
+def health(busy_s, uptime_s, stalls, stall_s, recent=(), pid=10, since=111.0,
+           antigravity=None, fenced=None, lifecycle=None, **load):
+    reader = {"queued": 2}
+    if fenced is not None:
+        reader["fenced"] = fenced
+    payload = {"host_pid": pid, "verbs": {"since": since, "uptime_s": uptime_s},
+               "slow_steps": {"busy_s": busy_s, "busy_fraction": busy_s / uptime_s, "stalls": stalls, "stall_s": stall_s,
+                              "recent": list(recent)},
+               "load": {"loop_lag_ms_max_60s": 250.0, "wal_bytes": 3 * v.MB, "rows_behind_sets": 0, **load},
+               "reader": reader}
+    if antigravity is not None:
+        payload["antigravity"] = antigravity
+    if lifecycle is not None:
+        payload["lifecycle"] = lifecycle
+    return (payload, 150_000, 4.2)
 
 
 def probes(host=None, windows=None):
@@ -110,7 +119,16 @@ def test_first_then_second_sample_deltas(tmp_path):
                      disk=(2058, 20, 30500))
     recent = [{"at": 1001.0, "ms": 75.0}, {"at": 1050.0, "ms": 340.0}, {"at": 990.0, "ms": 999.0}]
     rec, _ = v.build(state, now=1060.0, read_t=1060.0, proc=proc, slot=30,
-                     probes=probes(health(25.0, 160.0, 10, 2.5, recent, sessions_held=5, sessions_running=4),
+                     probes=probes(health(
+                         25.0, 160.0, 10, 2.5, recent,
+                         antigravity={"observer": {"worker": "running", "loop_ms_max": 11.5, "frame_bytes_max": 300_000,
+                                                   "frame_puts_max": 40, "oversize_units": 0, "oversize": [],
+                                                   "failing": 0, "oldest_failing_s": None, "tick_error": None,
+                                                   "last_error": None}},
+                         fenced={"count": 0, "peak": 4, "oldest_age_s": None},
+                         lifecycle={"past_grace": {"count": 0, "without_item": 0},
+                                    "close_stuck": 0, "closes_in_flight": 0},
+                         sessions_held=5, sessions_running=4),
                                    {"pid": 999, "cpu_s": 80, "at": 1060.0, "ws_mb": 2048}))
     second = v.finish(rec)
     assert second["interval_s"] == 60.0
@@ -378,3 +396,137 @@ def test_install_renders_units_and_rewrites_only_changes(tmp_path, monkeypatch):
     assert not any(command[0] == "tee" for command in calls)
     v.uninstall(tmp_path, run=lambda *c, **k: (Path(c[-1]).unlink() if c[0] == "rm" else ""), out=lambda *_: None)
     assert not (tmp_path / "oc-vitals.timer").exists()
+
+
+def test_claude_host_24h_capture_records_slow_steps_observer_fenced_and_lifecycle(tmp_path):
+    """P1 §8 / R8 / P2 §8 minute capture from the single read-only health payload (Audit 1 L1 / CF-09)."""
+    proc = fake_proc(tmp_path / "p", cores=[[100, 0, 0, 900, 0, 0, 0, 0]], total=[100, 0, 0, 900, 0, 0, 0, 0], procs=PROCS)
+    recent = [
+        {"at": 990.0, "ms": 500.0, "step": "Host.connection", "operation": "antigravity.card", "caller": "old"},
+        {"at": 1010.0, "ms": 88.4, "step": "Host.connection", "operation": "antigravity.(other)", "caller": "hook"},
+        {"at": 1045.5, "ms": 212.7, "step": "Host.connection", "operation": "antigravity.state", "caller": "oc_seat"},
+    ]
+    oversize_entry = {"execution_id": "agy-1234", "puts": 1, "bytes": 2_200_000, "at": 1040.0, "extra": "ignored"}
+    full_health = health(
+        20.0, 100.0, 3, 0.5, recent,
+        antigravity={
+            "observer": {
+                "worker": "running",
+                "loop_ms_max": 46.769,
+                "frame_bytes_max": 842_763,
+                "frame_puts_max": 55,
+                "oversize_units": 1,
+                "oversize": [oversize_entry],
+                "failing": 2,
+                "oldest_failing_s": 4120.5,
+                "tick_error": "RuntimeError: transient",
+                "last_error": "malformed line",
+            },
+        },
+        fenced={"count": 2, "peak": 7, "oldest_age_s": 0.142, "oldest_age_ms": 142.0},
+        lifecycle={
+            "past_grace": {"count": 3, "by_class": {"job": 3}, "without_item": 1},
+            "close_stuck": 1,
+            "closes_in_flight": 2,
+        },
+        sessions_held=10,
+        sessions_running=8,
+    )
+    first_health = health(10.0, 40.0, 1, 0.2, [], sessions_held=10, sessions_running=8)
+    _, state = v.build({}, now=1000.0, read_t=1000.0, proc=proc, probes=probes(first_health))
+    rec, _ = v.build(state, now=1060.0, read_t=1060.0, proc=proc,
+                     probes=probes(full_health, {"pid": 999, "cpu_s": 10, "at": 1060.0, "ws_mb": 1024}))
+    out = v.finish(rec)
+    ch = out["claude_host"]
+
+    assert ch["worst_step_ms"] == 212.7
+    assert ch["slow_steps"] == {
+        "worst_ms": 212.7,
+        "worst_step": "Host.connection",
+        "worst_operation": "antigravity.state",
+        "worst_caller": "oc_seat",
+        "stored_neon_reads": 1,
+        "recent": [
+            {"at": 1010.0, "ms": 88.4, "step": "Host.connection", "operation": "antigravity.(other)", "caller": "hook"},
+            {"at": 1045.5, "ms": 212.7, "step": "Host.connection", "operation": "antigravity.state", "caller": "oc_seat"},
+        ],
+    }
+    assert ch["observer"] == {
+        "worker": "running",
+        "loop_ms_max": 46.769,
+        "frame_bytes_max": 842_763,
+        "frame_puts_max": 55,
+        "oversize_units": 1,
+        "oversize": [{"execution_id": "agy-1234", "puts": 1, "bytes": 2_200_000, "at": 1040.0}],
+        "failing": 2,
+        "oldest_failing_s": 4120.5,
+        "failing_over_1h": True,
+        "tick_error": "RuntimeError: transient",
+        "last_error": "malformed line",
+    }
+    assert ch["reader_fenced"] == {"count": 2, "peak": 7, "oldest_age_s": 0.142}
+    assert ch["lifecycle"] == {
+        "past_grace_count": 3,
+        "past_grace_without_item": 1,
+        "close_stuck": 1,
+        "closes_in_flight": 2,
+    }
+    assert not any(key.startswith("claude_host") for key in out["missing"])
+    # Backwards compatibility: existing readers still format the extended record cleanly.
+    assert v.line(out, utc=True).startswith("01-01 ")
+    assert v.summary_lines([out], 0, utc=True)[0].startswith("Vitals · 1 samples")
+    assert v.hourly([out], utc=True)[0]["samples"] == 1
+
+
+def test_claude_host_24h_capture_tolerates_missing_and_partial_subdicts(tmp_path):
+    """Older hosts, partial sub-dicts, and down hosts never crash or raise spurious --slow alerts."""
+    proc = fake_proc(tmp_path / "p", cores=[[1, 0, 0, 1, 0, 0, 0, 0]], total=[1, 0, 0, 1, 0, 0, 0, 0], procs=PROCS)
+
+    # 1. Host unreachable -> all 4 new keys are None under the single claude_host missing entry.
+    rec, _ = v.build({}, now=1000.0, read_t=1000.0, proc=proc, probes=probes())
+    down = v.finish(rec)
+    for key in ("slow_steps", "observer", "reader_fenced", "lifecycle"):
+        assert down["claude_host"][key] is None
+        assert f"claude_host.{key}" not in down["missing"]
+    assert "claude_host" in down["missing"]
+
+    # 2. Older host without observer, reader.fenced, or lifecycle -> None with benign 'predates' reasons.
+    rec, _ = v.build({}, now=1000.0, read_t=1000.0, proc=proc,
+                     probes=probes(health(1.0, 10.0, 0, 0.0), {"pid": 999, "cpu_s": 1, "at": 1000.0, "ws_mb": 512}))
+    older = v.finish(rec)
+    assert older["claude_host"]["slow_steps"] == {
+        "worst_ms": 0.0, "worst_step": None, "worst_operation": None, "worst_caller": None,
+        "stored_neon_reads": 0, "recent": [],
+    }
+    for key in ("observer", "reader_fenced", "lifecycle"):
+        assert older["claude_host"][key] is None
+        assert "predates" in older["missing"][f"claude_host.{key}"]
+    assert v.slow_reasons(older) == []
+
+    # 3. Partial / odd-shaped sub-dicts never crash and keep present values cleanly.
+    partial_health = (
+        {
+            "host_pid": 10,
+            "verbs": {"since": 111.0, "uptime_s": 20.0},
+            "slow_steps": {"busy_s": 1.0, "busy_fraction": 0.05, "stalls": 1, "stall_s": 0.1,
+                           "recent": ["not-a-dict", {"at": 1050.0}, {"at": 1055.0, "ms": 62.5}]},
+            "load": {"loop_lag_ms_max_60s": 10.0, "wal_bytes": v.MB, "rows_behind_sets": 0},
+            "reader": {"queued": 0, "fenced": {"count": 1}},
+            "antigravity": {"observer": {"worker": "starting", "oversize": "bad"}},
+            "lifecycle": {"close_stuck": 2},
+        },
+        10_000,
+        2.0,
+    )
+    rec, _ = v.build({}, now=1060.0, read_t=1060.0, proc=proc,
+                     probes=probes(partial_health, {"pid": 999, "cpu_s": 1, "at": 1060.0, "ws_mb": 512}))
+    partial = v.finish(rec)
+    assert partial["claude_host"]["slow_steps"]["worst_ms"] == 62.5
+    assert partial["claude_host"]["slow_steps"]["stored_neon_reads"] == 0
+    assert partial["claude_host"]["observer"]["worker"] == "starting"
+    assert partial["claude_host"]["observer"]["oversize"] == []
+    assert partial["claude_host"]["observer"]["failing_over_1h"] is False
+    assert partial["claude_host"]["reader_fenced"] == {"count": 1, "peak": None, "oldest_age_s": None}
+    assert partial["claude_host"]["lifecycle"] == {
+        "past_grace_count": None, "past_grace_without_item": None, "close_stuck": 2, "closes_in_flight": None,
+    }
