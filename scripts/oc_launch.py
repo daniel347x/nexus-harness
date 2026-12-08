@@ -472,11 +472,20 @@ def dead_before_input(rec: dict) -> bool:
             and not rec.get("native_wake_pending"))
 
 
+def agy_dead_before_input(rec: dict) -> bool:
+    """An Antigravity start that can never have been a Conductor: the native owner is gone, no input was ever
+    accepted, and the host recorded a terminal error or a start failure. This is the excuse `earlier_conductor`
+    already applies. Claude's `dead_before_input` does not: a Neon no-input death is state closed, not exited.
+    A record missing any of these facts is not excused."""
+    return (str(rec.get("owner") or "") == "gone" and not rec.get("last_input_uuid")
+            and bool(rec.get("terminal_error") or rec.get("start_failure")))
+
+
 # @beacon[
 #   id=oc-launch@earlier_conductor,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude or Antigravity Conductor an earlier attempt started for this reservation (host labels: program core, registry number, conductor identity), and why a re-run must not bind it: role/label contract, program, model, level, an accepted ignition. No problems = run() adopts it (binds, never a second Conductor); otherwise OUT OF SYNC.,
+#   comment=The Claude or Antigravity Conductor an earlier attempt started for this reservation (host labels: program core, registry number, conductor identity), and why a re-run must not bind it: role/label contract, program, model, level, an accepted ignition. A no-input Antigravity death (agy_dead_before_input) is not an earlier Conductor; the clash check uses that same excuse. No problems = run() adopts it (binds, never a second Conductor); otherwise OUT OF SYNC.,
 # ]
 def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: str,
                       variant: str, backend: str = "claude") -> tuple[dict | None, list[str]]:
@@ -495,8 +504,8 @@ def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: s
         # owner closed and proved the prompt was never written, so nothing of the launch exists to bind or reconcile.
         # Without this, one transient MCP preload timeout wedges the row: `earlier_conductor` matches the dead
         # session by its registry_n label and every relaunch refuses as "OUT OF SYNC" until a human edits the note.
-        if (str(rec.get("owner") or "") == "gone" and not rec.get("last_input_uuid")
-                and (rec.get("terminal_error") or rec.get("start_failure"))):
+        # agy_dead_before_input is that excuse; the title-clash check uses it too.
+        if agy_dead_before_input(rec):
             return None, []
         problems = [what for what, ok in (
             (f"its role is {rec.get('role')!r}, not 'worker'", rec.get("role") == "worker"),
@@ -1153,7 +1162,9 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 agy_host, agy_recs, agy_host_problem = agy_records(host, required=False, ids=[], program=program)
         cc_clash = [r for r in (records or {}).values()   # a start dead before any input is no clash (dead_before_input)
                     if conductor_matches_row(r, program=program, n=n, claude=True) and not dead_before_input(r)]
-        agy_clash = [r for r in (agy_recs or {}).values() if conductor_matches_row(r, program=program, n=n, antigravity=True)]
+        agy_clash = [r for r in (agy_recs or {}).values()   # a start dead before any input is no clash (agy_dead_before_input)
+                     if conductor_matches_row(r, program=program, n=n, antigravity=True)
+                     and not agy_dead_before_input(r)]
         # An earlier attempt created and ignited this reservation's Conductor but never bound it: bind it (ADOPT),
         # never a second one. One the re-run cannot bind (another model or level, never ignited …) is OUT OF SYNC.
         adopting: dict | None = None

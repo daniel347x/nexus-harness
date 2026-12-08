@@ -749,3 +749,106 @@ def test_earlier_conductor_still_flags_a_live_unignited_antigravity_row():
         model_id="gemini-4-neon", variant="xhigh", backend="antigravity")
     assert rec is not None
     assert any("no ignition was ever accepted" in p for p in problems), problems
+
+
+AGY_DEAD = "agy-33333333-3333-4333-8333-333333333333"
+AGY_FRESH = "agy-44444444-4444-4444-8444-444444444444"
+
+
+def _dead_preinput_labels(n: int = 2) -> dict:
+    return {
+        "program": PROG, "program_core": "PROG01", "registry_n": n,
+        "standing_role": "conductor", "result_required": "false",
+        "title": f"{PROG}-{n:03d} · Neon test", "launched_by": AGY_1,
+    }
+
+
+def _add_dead_preinput(host, eid: str = AGY_DEAD, n: int = 2) -> dict:
+    """The live TE5SN4 -010 shape: state closed, owner gone, preload failure, no input."""
+    return host.add_record(
+        eid, owner="gone", state="closed", phase="attention",
+        last_input_uuid=None, last_input_at=None,
+        terminal_error={"category": "runtime", "message": "Native MCP preload failed before first input"},
+        start_failure={"code": "mcp_preload_failed", "never_written": True, "closed": True},
+        labels=_dead_preinput_labels(n),
+    )
+
+
+def test_agy_dead_before_input_excuses_a_closed_neon_start_the_claude_rule_does_not():
+    """Claude's dead_before_input requires state exited. A Neon no-input death is state closed."""
+    dead = {
+        "state": "closed", "owner": "gone", "last_input_uuid": None,
+        "terminal_error": {"category": "runtime", "message": "preload"},
+        "start_failure": {"code": "mcp_preload_failed", "never_written": True},
+    }
+    assert oc_launch.agy_dead_before_input(dead)
+    assert not oc_launch.dead_before_input(dead)
+
+
+def _self_resume_with_labelled_successor(agy_env, monkeypatch, *, fresh=AGY_FRESH):
+    agy_env.wf.note = root_note(agy_row(1, AGY_1, state="running"))
+    agy_env.host.add_record(
+        AGY_1, phase="running", own_turn="running", fully_idle=False, context_target=0.82,
+    )
+    monkeypatch.setattr(oc_agy, "new_execution_id", lambda: fresh)
+
+    async def meta_without_agy(_program):
+        return SimpleNamespace(conductor=None, tenures=[], coverage={"records": "ok"})
+
+    monkeypatch.setattr(oc_meta, "program_now", meta_without_agy)
+    return make_args(self_resume=True, resume=True, authority=None, model=None, variant=None, target=None)
+
+
+def test_self_resume_does_not_clash_on_a_dead_preinput_agy_start(agy_env, monkeypatch):
+    """The clash check must share earlier_conductor's excuse, or a dead Neon start wedges every re-run,
+    including a backend switch (TE5SN4 -010, 2026-12-08). The dead record is left untouched."""
+    args = _self_resume_with_labelled_successor(agy_env, monkeypatch)
+    _add_dead_preinput(agy_env.host)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = asyncio.run(oc_launch.run(args))
+    out = buf.getvalue()
+    assert code == 0, out
+    assert "OUT OF SYNC" not in out
+    assert f"sid: {AGY_FRESH}" in out
+    assert agy_env.host.records[AGY_DEAD]["owner"] == "gone"
+    assert not agy_env.host.records[AGY_DEAD].get("last_input_uuid")
+
+
+def test_self_resume_still_refuses_a_live_unignited_agy_label(agy_env, monkeypatch):
+    """The exclusion is narrow: an owned never-ignited label is still a clash a human must settle."""
+    args = _self_resume_with_labelled_successor(agy_env, monkeypatch)
+    agy_env.host.add_record(
+        AGY_DEAD, owner="owned", state="ready", phase="done",
+        last_input_uuid=None, last_input_at=None, terminal_error=None, start_failure=None,
+        labels=_dead_preinput_labels(2),
+    )
+    buf = io.StringIO()
+    with redirect_stdout(buf), pytest.raises(SystemExit, match="OUT OF SYNC"):
+        asyncio.run(oc_launch.run(args))
+    assert "already carries" in buf.getvalue()
+    assert not any(op == "launch" for op, _ in agy_env.host.calls)
+
+
+def test_reconcile_handoff_replaces_an_agy_start_dead_before_input(tmp_path, monkeypatch):
+    """Inventory and stored-target paths both excuse a row-stamped Neon no-input death. It is replaceable,
+    not a doubtful successor and not an unverified candidate, even though launched_by names the predecessor."""
+    host = FakeAgyHost(tmp_path)
+    _add_dead_preinput(host)
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
+    wf = FakeWorkflowy(root_note(agy_row(1, AGY_1, state="running") + RESERVED_ROW))
+    rt = cb.BookkeepingRuntime(wf=wf)
+    journal = SimpleNamespace(
+        program=PROG,
+        plan={"session": {"number": 1, "execution": {"backend": "antigravity", "id": AGY_1}},
+              "input": {"session_number": 1}},
+    )
+    inventory = {"number": 2, "argv": ["launch", PROG, "--self-resume"], "output": "", "child_finished": True}
+    res = asyncio.run(rt.reconcile_handoff(journal=journal, receipt=inventory))
+    assert res["status"] == "dead" and res["lifecycle"] == "replaceable"
+    assert res["dead_before_input"] == [AGY_DEAD] and not res.get("absence_proven")
+
+    stored = {**inventory, "target": AGY_DEAD}
+    res2 = asyncio.run(rt.reconcile_handoff(journal=journal, receipt=stored))
+    assert res2["status"] == "dead" and res2["dead_before_input"] == [AGY_DEAD]
+    assert "Antigravity record" in res2["evidence"]["basis"]

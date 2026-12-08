@@ -6187,10 +6187,11 @@ async def _handoff_seat(journal, *, runtime):
             receipt.update(await _await(runtime.launch_handoff(journal=journal, facts=journal.data["startup_facts"])))
             journal.save()
         elif receipt.get("status") == "dead" and receipt.get("dead_before_input"):
-            # The stored successor is a Claude start the launch owner's own rule proves dead before any input:
-            # nothing of it exists to adopt or preserve, so seat a fresh one exactly as the un-sent intent case
-            # does. The dead ids stay on the receipt as the evidence they are; a start the rule cannot excuse
-            # never reaches this branch and keeps today's doubt (no replacement, no absence).
+            # The stored successor is a start the launch owner's own rule proves dead before any input
+            # (Claude: dead_before_input; Antigravity: agy_dead_before_input). Nothing of it exists to adopt
+            # or preserve, so seat a fresh one exactly as the un-sent intent case does. The dead ids stay on
+            # the receipt as the evidence they are; a start the rule cannot excuse never reaches this branch
+            # and keeps today's doubt (no replacement, no absence).
             receipt["replaced_dead"] = {"ids": list(dict.fromkeys([
                 *(receipt.get("replaced_dead") or {}).get("ids", []), *receipt["dead_before_input"]])),
                                         "basis": receipt.get("evidence", {}).get("basis")}
@@ -7182,7 +7183,7 @@ class BookkeepingRuntime:
     #   id=conductor-bookkeeping@BookkeepingRuntime.reconcile_handoff,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Observe self-resume through registry identity and accepted ignition evidence; adopt a bound successor or retain its existing recovery instructions. Reuse the launch owner's row identity and dead_before_input rule for inventoried, stored or bound Claude candidates: a proved no-input death is replaceable, not UNKNOWN or creation absence. The seat step retains the dead ids and uses the same operation without a new retry budget.,
+    #   comment=Observe self-resume through registry identity and accepted ignition evidence; adopt a bound successor or retain its existing recovery instructions. Reuse the launch owner's row identity and no-input death rule for inventoried, stored or bound candidates: Claude uses dead_before_input, Antigravity uses agy_dead_before_input (a Neon no-input death is state closed, not exited). A proved no-input death is replaceable, not UNKNOWN or creation absence. The seat step retains the dead ids and uses the same operation without a new retry budget.,
     # ]
     async def reconcile_handoff(self, *, journal, receipt):
         """Read evidence only: an unresolved native create or send never becomes a new launch, and a successor the
@@ -7260,10 +7261,18 @@ class BookkeepingRuntime:
                         oc_launch.agy_records, None, required=True, program=journal.program)
                     _require(records is not None and not why, why or "The Antigravity inventory is unavailable.",
                              step="seat the successor", outcome="unknown")
-                    candidates = [r["execution_id"] for r in records.values() if
-                                  oc_launch.conductor_matches_row(r, program=journal.program, n=number, antigravity=True)]
+                    labelled = [r for r in records.values() if
+                                oc_launch.conductor_matches_row(r, program=journal.program, n=number, antigravity=True)]
+                    # The Antigravity half of the Claude rule above. agy_dead_before_input is the excuse
+                    # earlier_conductor and the clash check already share; Claude's dead_before_input does not
+                    # apply (a Neon no-input death is state closed, not exited). A row-stamped death is
+                    # replaceable, never an unverified candidate. Every other record, and every row-stamped
+                    # start the rule cannot excuse, keeps today's doubt.
+                    dead = [r["execution_id"] for r in labelled if oc_launch.agy_dead_before_input(r)]
+                    labelled_ids = {r["execution_id"] for r in labelled}
+                    candidates = [eid for eid in labelled_ids if eid not in set(dead)]
                     unverified = [r["execution_id"] for r in records.values()
-                                  if r["execution_id"] not in existing_sids and r["execution_id"] not in candidates
+                                  if r["execution_id"] not in existing_sids and r["execution_id"] not in labelled_ids
                                   and oc_launch.conductor_like((r.get("labels") or {}).get("kind"), r.get("role"),
                                                                (r.get("labels") or {}).get("standing_role"))
                                   and ((r.get("labels") or {}).get("launched_by") == predecessor
@@ -7326,17 +7335,26 @@ class BookkeepingRuntime:
                      await self._handoff_native_evidence(target, number=number, program=journal.program))
             result["native_evidence"] = proof
             result["phase"] = "ignited" if proof.get("first_send") else "created"
-            # The stored successor is a Claude start the launch owner's own rule proves dead before any input: no
-            # input was ever accepted and nothing is pending, so this is no successor to preserve and no creation
-            # absence to report. oc_launch.dead_before_input is the one classification (ff14711c); reuse it.
-            if (target.startswith("cc-") and isinstance(proof.get("record"), dict)
-                    and oc_launch.conductor_matches_row(proof["record"], program=journal.program, n=number, claude=True)
-                    and oc_launch.dead_before_input(proof["record"])):
+            # The stored successor is a start the launch owner's own rule proves dead before any input: no
+            # input was ever accepted, so this is no successor to preserve and no creation absence to report.
+            # Claude uses dead_before_input (ff14711c); Antigravity uses agy_dead_before_input, the same excuse
+            # earlier_conductor already applies. A Neon no-input death is state closed, not exited.
+            record = proof.get("record") if isinstance(proof.get("record"), dict) else None
+            excused = ""
+            if (record and target.startswith("cc-")
+                    and oc_launch.conductor_matches_row(record, program=journal.program, n=number, claude=True)
+                    and oc_launch.dead_before_input(record)):
+                excused = ("The stored successor's Claude record proves it died before any input "
+                           "was accepted; the launch owner's own rule excuses that start.")
+            elif (record and target.startswith("agy-")
+                    and oc_launch.conductor_matches_row(record, program=journal.program, n=number, antigravity=True)
+                    and oc_launch.agy_dead_before_input(record)):
+                excused = ("The stored successor's Antigravity record proves it died before any input "
+                           "was accepted; the launch owner's own rule excuses that start.")
+            if excused:
                 return {**result, "status": "dead", "phase": "dead before input",
                         "dead_before_input": [target], "lifecycle": "replaceable",
-                        "evidence": {"registry_row": row, "native_candidates": [],
-                                     "basis": "The stored successor's Claude record proves it died before any input "
-                                              "was accepted; the launch owner's own rule excuses that start."}}
+                        "evidence": {"registry_row": row, "native_candidates": [], "basis": excused}}
             if not (proof.get("identity_verified") and proof.get("first_send") and bound):
                 return {**result, "error": "The existing successor is not yet proved ignited and bound; follow the stored launch owner's recovery instructions.",
                         "binding": row}
