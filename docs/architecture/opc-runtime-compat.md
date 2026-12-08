@@ -110,8 +110,10 @@ kept and passed on.
 the rest. `scripts/test_service_env.py` fails when a Claude parent name or a `CC_CONTEXT_*` name is
 missing from the service list; nothing ties either list to what a runtime actually sets. Neither
 names an `ANTIGRAVITY_*` or `AGY_*` name, so a restart run from a Neon session's shell passes that
-session's context, its `AGY_CONTEXT_*` binding included, through both. `sanitize_environment` then
-keeps that binding in every Claude child; only `antigravity.build_launch` removes it.
+session's context, its `AGY_CONTEXT_*` binding included, through both. Of the two production
+session launches, `sanitize_environment` keeps that binding in every Claude child and
+`antigravity.build_launch` removes it. `Runtime.quota_read` and the census child also remove it,
+for their own one-shot children.
 
 ### 1.3 What a native child is given
 
@@ -155,7 +157,7 @@ flowchart LR
 
     subgraph CL["Claude Code: no wrapper around the install"]
         CLI["claude install VERSION by hand,<br/>or the interactive UI's own updater"] --> CLL["~/.local/bin/claude repointed:<br/>every new launch runs it, the host's included"]
-        CLL --> CLP["the host's next launch sees a new binary identity and<br/>re-proves two capabilities (stdio channels, fork notice); it warns, never refuses"]
+        CLL --> CLP["the host's next launch sees a new binary identity and<br/>re-proves the stdio channels (a fork also re-proves its fork notice);<br/>neither proof refuses a launch"]
         CLP --> CLS["a smoke by hand, then<br/>claude_version.sh mark-good, or rollback (freeze, repoint)"]
     end
 
@@ -172,9 +174,9 @@ flowchart LR
 |---|---|---|---|
 | Wrapper | `oc_upgrade.sh` with `oc_upgrade_checks.py` | `claude_version.sh` → `claude_version.py`: `status`, `mark-good`, `unmark`, `rollback`, `freeze`, `unfreeze`. It has no `update` and no `check`: the install is a bare `claude install VERSION`. | None. |
 | Checked before it is installed | The contract rows (`UP-…`, `WR-…`), every one read from the target's source and its OpenAPI file as text. Nothing runs the candidate. | Nothing | Nothing: it has already replaced itself |
-| First run, and what is checked before it carries production work | After the install, before the service is replaced: `probe_candidate_config` starts the new binary on a throwaway server. A config or plugin it rejects refuses the restart; the old server keeps running while the new binary is already on disk. | Under the launch lock, before the first generation on a changed binary identity, `Host.prove_stdio` runs the new binary in a credential-free probe (`Host.prove_fork_notice` before a fork). Whatever the verdict, that generation then starts on the new binary. | Nothing: its first run is a production frontend or the host's `agy usage` |
+| First run, and what is checked before it carries production work | After the install, before the service is replaced: `probe_candidate_config` starts the new binary on a throwaway server. A config or plugin it rejects refuses the restart; the old server keeps running while the new binary is already on disk. | Under the launch lock, before each new generation whose binary identity differs from the one last proved, `Host.prove_stdio` runs the new binary in a credential-free probe. `Host.prove_fork_notice` is reached only for a fork or a resumed fork. Whatever either verdict, that generation then starts on the new binary. | Nothing: its first run is a production frontend or the host's `agy usage` |
 | Checked once it is in production | The smoke; by hand `oc.sh cache_check`, `mcp_silence_test`, `prose_probe` | Each generation proves itself: the launch preflight, the `initialize` and effective-settings readback that `rules.collection_refusal` requires, and `NativeSession.root_search_witness` (was the hook called for a `Bash`, `Grep` or `Glob` call). By hand: a quick seat, a fork, a steer, the root-search and delete guards. | Each launch requires the `systemPrompt.append` capability. After the first `initialize` reply of a version this host run has not checked, `antigravity.check_login_structure` (also `oc.sh neon_switch check`): the login file's key names, the enrolled account, the binary's program name |
-| A red check | Refuses the upgrade unless `--force`; a red smoke warns | A failed proof falls back to pipes and raises one warning incident (`Host.warn_stdio`); it refuses nothing | Shown in `health.lifecycle.neon.login_check`, which nothing reads. Separately, the start gate refuses a launch whose login account it cannot identify. |
+| A red check | Refuses the upgrade unless `--force`; a red smoke warns | A failed stdio proof selects pipes for that generation and raises one warning incident (`Host.warn_stdio`). A failed fork-notice proof leaves that fork's notice off: its source-alive name is not set. Neither refuses a launch. | Shown in `health.lifecycle.neon.login_check`, which nothing reads. Separately, the start gate refuses a launch whose login account it cannot identify. |
 | Rollback | `oc_upgrade.sh --rollback` (within a major, or `--binary` with a kept copy) | `claude_version.sh rollback`: freezes updates, repoints the launcher to a version marked good | None |
 | Updates by itself | No, as deployed: it moves only when `oc_upgrade.sh` runs | Only from the interactive UI, which the headless host never runs | Yes |
 | The running version, as the harness sees it | `GET /api/info`, printed at each restart and compared only in the upgrade's smoke | `claude_code_version` in each `initialize` reply, kept as `native_cli_version` on the session record; `claude --version` in `host.subscription_preflight` | `agentInfo.version` at `initialize`, kept as `binary_version`; the binary's path and SHA-256 in each launch record, compared with nothing |
@@ -218,7 +220,7 @@ flowchart TB
     U4["An unknown Antigravity sessionUpdate kind;<br/>an inherited ANTIGRAVITY_* or AGY_* name;<br/>any inherited name outside the four namespaces"]
     U5["A new runtime version"]
 
-    U1 --> I1["Collector: one host-wide item per name, envelope_unreviewed:‹name›<br/>(meta lifecycle.envelope_unreviewed_raised). Collection goes on."]
+    U1 --> I1["Collector: each name is claimed once host-wide (meta lifecycle.envelope_unreviewed_raised)<br/>and gets one item, envelope_unreviewed:‹name›, on the session record being judged then.<br/>Collection goes on."]
     U2 --> I2["Collector: a collection_refused:‹code› item on every affected session.<br/>That generation is never collected automatically."]
     U3 --> E3["An event and protocol_attention on that session's record"]
     U4 --> N4["Nothing"]
@@ -243,7 +245,11 @@ flowchart TB
 - **The launch envelope and collection** are drawn in `opc-claude-host-sessions.md` (*Collection*).
   `rules.collection_refusal` no longer refuses for an unreviewed name: `collector_envelope` still
   marks the launch, `rules.unreviewed_envelope_names` re-judges the stored envelope against
-  today's lists on every pass, and the collector raises the host-wide item once per name.
+  today's lists each time the collector judges that record (it returns before this step for an
+  absent or closing process), and a name still unreviewed is claimed once host-wide in `meta` and
+  given one item, on the session record being judged then. The claim and the item are two
+  records: a forget removes that session's tables, not `meta`, and a claimed name is not raised
+  again. What the watch queue still shows after that is not traced here.
 - **The watch queue** gives `envelope_unreviewed` the default `todo`, with no term
   (`watch.DEFAULTS`, `watch.NO_TERM`), so it is never reopened or escalated.
 - **The minute check** is drawn in `opc-engine-check.md`. It runs from a systemd timer outside the
@@ -274,9 +280,13 @@ flowchart TB
   escalates. An unknown that refuses collection is one item per session, and reaches the Manager
   at once only as the minute check's leak count, after those sessions have outstayed their grace
   and number `CLAUDE_PROCESS_EXCESS`. Several unknowns leave no trace at all.
-- **A recorded unknown subtype is not re-judged.** An unreviewed name in a stored envelope is
-  judged again against today's lists on every pass; a subtype once written to a session's
-  `unknown_system_subtypes` refuses that session whatever the reader has learned since.
+- **Two markers are not re-judged on the generation that carries them.** An unreviewed name in a
+  stored envelope is judged again against today's lists whenever its record is judged. A subtype
+  written to a generation's `unknown_system_subtypes`, and `protocol_attention`, stay on that
+  living generation whatever the reader has learned since: teaching a list does not lift them.
+  A proved exit and a new generation replace them, because the next generation's record is built
+  anew. `protocol_attention` holds automatic settlement only; a deliberate operator close treats
+  it as advisory.
 - **Two runtimes are updated with no check of their names or vocabulary.** After a Claude Code
   update the host re-proves two capabilities and nothing else; the rest is real work. Antigravity
   updates itself and only its login file's shape is looked at, in a result nothing reads.
