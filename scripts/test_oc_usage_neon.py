@@ -829,3 +829,91 @@ def test_h4_2_n11_read_calls_delegates_every_source_row_to_classify_source(sourc
     calls, _ = neon.read_calls(neon.HOST_DB, {})
     assert len(calls) == 1
     assert sorted(seen) == [(1, NATIVE, "observed"), (2, NATIVE, "awaiting_hook")]
+
+
+# --- CF-27 ([ap:NK72WF]): the native transcript names a planner invocation by model and thinking level ---
+
+# The levels the Manager App offers a Neon Manager (claude_launch.AGY_EFFORTS) and the native thought_level
+# menu advertises. `gemini-4-neon-high` is what live Manager executions emit at effort high.
+ACTIVE_EFFORTS = ("low", "medium", "high", "xhigh")
+
+
+def at_level(level, **changes):
+    """A completed planner invocation whose native model names the given thinking level."""
+    return row(**changes) | {"model": f"gemini-4-neon-{level}"}
+
+
+def _retain(db, invocation, key):
+    """One retained host invocation row that corroborates a transcript row."""
+    put(db, "native", key, {
+        "native_session_id": NATIVE, "normalized": {k: invocation[k] for k in
+                                                    ("type", "source", "step_index", "model")},
+        **{k: invocation[k] for k in ("status", "created_at", "input_tokens",
+                                      "cache_read_tokens", "output_tokens")}})
+
+
+@pytest.mark.parametrize("status", ["DONE", "ERROR"])
+@pytest.mark.parametrize("level", ACTIVE_EFFORTS)
+def test_every_active_neon_effort_level_is_a_known_model_priced_like_the_rest(level, status):
+    call = neon._call(at_level(level) | {"status": status}, NATIVE)
+    assert call["model"] == f"gemini-4-neon-{level}" and call["tokens"] == [1_000_000, 2_000_000, 100_000]
+    parsed = neon.parse_neon([call], NOW)
+    assert parsed["provider_data"]["totals"]["5h"]["api_value_usd"] == pytest.approx(4.8)
+    assert parsed["provider_data"]["errored_calls"] == (status == "ERROR")
+
+
+@pytest.mark.parametrize("model", [
+    "gemini-4-neon-max", "gemini-4-neon-ultracode", "gemini-4-neon-", "gemini-4-neonhigh",
+    "gemini-4-neon-HIGH", "gemini-4-neon-xhigh-xhigh", "gemini-4-carbon-xhigh", "some-other-model", None,
+])
+def test_any_model_outside_the_neon_effort_levels_stays_unknown(model):
+    invocation = row() | {"model": model}
+    with pytest.raises(neon.api.ProviderError, match="unknown completion or model"):
+        neon._call(invocation, NATIVE)
+    with pytest.raises(neon.api.ProviderError, match="unknown completion or model"):
+        neon._call(invocation | {"status": "ERROR"}, NATIVE)
+
+
+def test_high_effort_manager_invocations_are_priced_by_the_strict_pooled_meter(source):
+    """Live Managers run gemini-4-neon at effort high; the pooled meter must not call their calls unknown."""
+    db, transcript, _ = source
+    invocations = [at_level("high", at=NOW - 600),
+                   at_level("high", step=2, at=NOW - 300, fresh=2_000, cached=30_000, output=1_500)]
+    transcript.write_text("".join(json.dumps(invocation) + "\n" for invocation in invocations))
+    db.execute("DELETE FROM agy_records WHERE kind='native'")
+    for index, invocation in enumerate(invocations):
+        _retain(db, invocation, f"1:{index}:100:hash")
+    reading = read(source)
+    assert reading["ok"] and reading["estimated"], reading.get("error")
+    data = reading["provider_data"]
+    assert data["native_invocations"] == data["host_invocations"] == 2
+    second = (2_000 * 3 + 30_000 * .15 + 1_500 * 15) / 1_000_000
+    assert data["totals"]["5h"]["api_value_usd"] == pytest.approx(4.8 + second)
+    assert data["totals"]["weekly"]["tokens"] == [1_002_000, 2_030_000, 101_500]
+    assert not reading.get("error")
+
+
+def test_one_pooled_history_prices_a_high_effort_manager_beside_an_xhigh_worker(source, tmp_path):
+    db, _, _ = source
+    transcript = tmp_path / "manager-high.jsonl"
+    transcript.write_text(json.dumps(at_level("high", step=1, at=NOW - 1200)) + "\n")
+    put(db, "execution", "", {"native_session_id": "native-manager", "native_tier": {"name": "Google AI Ultra"},
+                              "model": "gemini-4-neon", "effort": "high", "agent": "manager"}, host="manager-high")
+    put(db, "receipt", "input", {"write_intent": True, "status": "responded"}, host="manager-high")
+    put(db, "source", "1", {"generation": 1, "native_session_id": "native-manager", "path": str(transcript)},
+        host="manager-high")
+    reading = read(source)
+    assert reading["ok"], reading.get("error")
+    assert reading["provider_data"]["totals"]["weekly"]["calls"] == 2
+    assert reading["provider_data"]["totals"]["weekly"]["api_value_usd"] == pytest.approx(9.6)
+    neon.import_manual_reading(manual_reading(), cache_dir=source[2])
+    calibrated = read(source)
+    assert calibrated["ok"] and calibrated["windows"][1]["percent_used"] == pytest.approx(2)
+
+
+def test_manual_calibration_counts_every_active_effort_level():
+    calls = [neon._call(at_level(level, step=index + 1), NATIVE) for index, level in enumerate(ACTIVE_EFFORTS)]
+    fitted = neon.calibrate_reading(manual_reading(), calls)
+    for window in ("5h", "weekly"):
+        assert fitted["windows"][window]["calls"] == len(ACTIVE_EFFORTS)
+        assert fitted["windows"][window]["api_value_usd"] == pytest.approx(4.8 * len(ACTIVE_EFFORTS))

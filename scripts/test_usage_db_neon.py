@@ -218,3 +218,26 @@ def test_token_bearing_error_message_is_rejected_by_ledger_and_meter(sources):
     assert receipt["status"] == "partial" and receipt["source_errors"]
     with pytest.raises(neon.api.ProviderError, match="token-bearing error message"):
         neon.read_history(path=sources[0], cache_dir=sources[6])
+
+
+def test_high_effort_manager_calls_backfill_into_the_ledger_at_the_neon_price(sources):
+    """CF-27 ([ap:NK72WF]): a Neon Manager at effort high is a known model, not a partial source."""
+    host_path, host, native_path, record, ledger, _, cache = sources
+    record.update(effort="high", agent="manager")
+    put(host, "execution", "host", "", record)
+    first = model_call(model="gemini-4-neon-high")
+    native_path.write_text(json.dumps(first) + "\n" + json.dumps(model_call(2, NOW - 10, model="gemini-4-neon-high")) + "\n")
+    put(host, "native", "host", "1:0:100:hash", {
+        "native_session_id": "native", "normalized": {k: first[k] for k in ("type", "source", "step_index", "model")},
+        **{k: first[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")}})
+    receipt = load(sources)
+    assert receipt["status"] == "ok" and receipt["calls"] == 2 and receipt["source_errors"] == []
+    rows = [dict(row) for row in ledger.execute("SELECT * FROM calls ORDER BY timestamp")]
+    assert {row["model"] for row in rows} == {"gemini-4-neon"}
+    assert {row["thinking_level"] for row in rows} == {"high"}
+    seed_prices(ledger, catalog={})
+    price_calls(ledger)
+    assert ledger.execute("SELECT sum(api_proxy_usd) FROM calls").fetchone()[0] == pytest.approx(
+        2 * (100 * 3 + 900 * .15 + 20 * 15) / 1_000_000)
+    meter = neon._read_neon(path=host_path, cache_dir=cache, now=NOW)
+    assert meter["ok"] and meter["provider_data"]["totals"]["weekly"]["calls"] == 2

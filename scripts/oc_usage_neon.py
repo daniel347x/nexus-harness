@@ -43,7 +43,11 @@ NOTES = [
     "count; an in-flight call, an unfinished trailing line, or a call stamped slightly after the clock is pending.",
     "Native compaction records are not planner invocations and are excluded; their quota debit is not calibrated.",
 ]
-MODELS = {"gemini-4-neon", "gemini-4-neon-xhigh"}
+# The native transcript names each planner invocation by its applied model and thinking level, so Neon is one
+# model under several strings. The levels are those the Manager App offers a Neon Manager
+# (transcription-pane AGY_EFFORTS) and the native thought_level menu advertises; every level prices the same.
+MODELS = {"gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high",
+          "gemini-4-neon-xhigh"}
 
 
 ERROR_INFO_TYPES = frozenset({"type.googleapis.com/google.rpc.ErrorInfo", "google.rpc.ErrorInfo"})
