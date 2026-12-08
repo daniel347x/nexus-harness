@@ -822,6 +822,39 @@ class Store:
             self._rows_counters = RowSetCounters(self)
         return self._rows_counters
 
+    def meta_get(self, key, default=None):
+        """Read one JSON-encoded host lifecycle key from the existing ``meta(key, value)`` table (§5.3)."""
+        row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+        if row is None or row[0] is None:
+            return default
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return default
+
+    def meta_set(self, key, value, *, defer_sync=False):
+        """Write one JSON-encoded host lifecycle key into the existing ``meta(key, value)`` table (§5.3)."""
+        raw = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+        with self.batch(defer_sync=defer_sync):
+            self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (key, raw))
+        return value
+
+    def meta_put(self, key, value):
+        """Durably write one JSON-encoded host lifecycle value to the existing ``meta`` table (§5.3)."""
+        return self.meta_set(key, value, defer_sync=False)
+
+    def claim_envelope_unreviewed(self, names, *, defer_sync=False):
+        """Remember unreviewed envelope names once host-wide in ``meta``; return only names not yet raised."""
+        candidates = [name for name in names if isinstance(name, str) and name]
+        if not candidates:
+            return []
+        stored = self.meta_get('lifecycle.envelope_unreviewed_raised', [])
+        raised = set(stored) if isinstance(stored, list) else set()
+        fresh = sorted(set(candidates) - raised)
+        if fresh:
+            self.meta_set('lifecycle.envelope_unreviewed_raised', sorted(raised | set(fresh)), defer_sync=defer_sync)
+        return fresh
+
     # @beacon[
     #   id=opc@Store.migrate,
     #   slice_labels=opc-basic,
@@ -1416,6 +1449,22 @@ class Store:
             self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(version),))
         if self.agy_card_hook is not None:
             self.agy_card_hook(host_uuid)  # wake the publisher; it reads the committed mark
+
+    def agy_retire(self, host_uuid, rows):
+        """Delete ``rows`` (``(kind, record_key)``) of one execution: P4 rev 2.8 §6.1 N1.1's closure point. Only the
+        four retired kinds (never an execution, receipt, native, source, result or call row, never an ``agy_events``
+        row), and only inside the caller's batch, the one that carries the record's ``retired`` coverage, so a delete
+        never commits without it. ``records_version`` moves by the delete trigger; no card is marked (no card reads
+        these kinds)."""
+        if not self.depth:
+            raise RuntimeError('the closure point deletes inside the batch that carries its coverage')
+        deleted = 0
+        for kind, key in rows:
+            if kind not in agy_reads.CLOSURE_KINDS:
+                raise ValueError('the closure point retires hook, hook_sha, batch and control rows only')
+            deleted += self.db.execute('DELETE FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
+                                       (kind, host_uuid, str(key))).rowcount
+        return deleted
 
     def _agy_order_put(self, host_uuid, key, facts):
         """Inside a native write's own transaction ([ap:NQ6Z23] §6 R3): the row's place in the current kept order,

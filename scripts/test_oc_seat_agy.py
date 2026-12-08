@@ -20,7 +20,8 @@ import oc_seat
 import oc_socket_wait
 import seat_turn
 from engine.meta import vocab
-from claude_headless.antigravity import phase as native_phase
+from claude_headless import antigravity as _antigravity_mod
+from claude_headless.antigravity import work_status as native_status
 
 ALIAS, SOCKET, PROGRAM = "quick-neon-xhigh", "[ap:JOB001]", "[ap:ROOT01]"
 
@@ -132,14 +133,12 @@ def forbidden(*a, **k):
 def host(monkeypatch):
     fake = RecordingHost()
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: fake)
-    # This is the agreed P1 integration seam, deliberately explicit until that lane lands.
-    composer = types.ModuleType("claude_headless.antigravity")
-    composer.compose_quick_worker_prompt = lambda agent, **kw: {
+    # Stub only prompt composition on the real module so card_writer's lazy antigravity imports keep working.
+    monkeypatch.setattr(_antigravity_mod, "compose_quick_worker_prompt", lambda agent, **kw: {
         "text": "Complete doctrine fixture\nNative overlay fixture\n",
         "kind": "antigravity-quick-worker", "prompt_sha256": "1" * 64,
         "sources": [{"path": str(kw["source"]), "sha256": "2" * 64}],
-        "warnings": [], "drift": []}
-    monkeypatch.setitem(sys.modules, "claude_headless.antigravity", composer)
+        "warnings": [], "drift": []})
     for name, value in {
         "SocketRunNumber": lambda socket: None, "armed_commitment": lambda socket: None,
         "oc_status": lambda: (True, {}), "oc_sessions": lambda: [],
@@ -640,7 +639,7 @@ def settle(record):
                   tasks={"coverage": "complete", "items": []}, wake_pending=False, fully_idle=True,
                   pending_inputs=[], pending_message_uuids=[], final_response={"stopReason": "end_turn"})
     record["delivery"].setdefault("complete", not record["delivery"]["required_incomplete"])
-    record["phase"] = native_phase(record, record["delivery"])
+    record["phase"] = native_status(record, record["delivery"])["phase"]
 
 
 def attention_record(**changes):
@@ -650,20 +649,20 @@ def attention_record(**changes):
                   {"result_id": "r1", "required": True, "state": "incomplete", "reason": "Required source missing"}]}}
     settle(record)
     record.update(changes)
-    record["phase"] = native_phase(record, record["delivery"])
+    record["phase"] = native_status(record, record["delivery"])["phase"]
     return record
 
 
 @pytest.mark.parametrize("work, expected_phase", [
     ({"own_turn": "running", "active_response": "A native response is active"}, "running"),
-    ({"active_response": "A native response is active"}, "running"),
+    ({"active_response": "A native response is active"}, "waiting"),  # P2 rev 2.6 row 10 / RECON class 5
     ({"tasks": {"coverage": "complete", "items": [{"id": "task-1", "state": "running"}]}}, "waiting"),
     ({"wake_pending": True}, "waiting"),
     ({"fully_idle": False}, "waiting"),
-    ({"pending_inputs": ["input-1"]}, "attention"),
-    ({"pending_message_uuids": ["input-1"]}, "attention"),
+    ({"pending_inputs": ["input-1"]}, "waiting"),  # P2 §3.3 rule 8 precedes rule 10 faults
+    ({"pending_message_uuids": ["input-1"]}, "waiting"),
     ({"owner": "unknown"}, "unknown"),
-    ({"tasks": {"coverage": "unknown", "items": []}}, "attention"),
+    ({"tasks": {"coverage": "unknown", "items": []}}, "unknown"),  # P2 §3.3 rule 9 precedes rule 10 faults
 ], ids=["own turn", "response", "task", "wake", "not fully idle", "input", "input alias",
         "unknown owner", "unknown task coverage"])
 def test_attention_keeps_independent_live_or_uncertain_socket_occupancy(host, monkeypatch, work, expected_phase):

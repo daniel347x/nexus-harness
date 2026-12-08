@@ -200,7 +200,8 @@ def test_forget_per_sid_tables_files_cache_and_every_list_mode(tmp_path, monkeyp
             assert result['accepted'] == [eid] and result['skipped'] == [] and result['job']
             tombstone = host.store.get('sessions', sid)
             assert tombstone['state'] == 'exited' and tombstone['owner'] == 'gone'
-            assert tombstone['archived'] == {'at': tombstone['archived']['at'], 'key': 'claude:' + eid, 'by': 'forget'}
+            assert tombstone['archived'] == {'at': tombstone['archived']['at'], 'key': 'claude:' + eid, 'by': 'forget',
+                                             'decider': {'kind': 'unknown', 'ref': None, 'attested': False}}
             assert tombstone['forget_pending'] is True
             assert tombstone['last_activity_at'] == 2  # no invented conversation activity to put it in default list
             assert next(r for s, r, _ in host.store.cached_sessions() if s == sid) == tombstone

@@ -1,23 +1,21 @@
 /* Only /m loads this owner. Source wrappers stay in place so renewal and backup keep their
    original mounts, live regions and buttons; the shared list alone owns their presentation. */
-.phone-warning-stack { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
-.phone-warning-list { flex: 1 1 auto; min-width: 0; display: grid; gap: 6px; }
+.phone-warning-stack { min-width: 0; }
+.phone-warning-stack[hidden] { display: none; }
+.phone-warning-list {
+  position: fixed; z-index: 35; box-sizing: border-box; min-width: 0; display: none; gap: 6px;
+  padding: 6px; border: 1px solid #b3813d; border-radius: 8px; background: var(--bg, #151922);
+  box-shadow: 0 8px 28px #0009; overflow-y: auto; overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.phone-warning-stack[data-expanded="true"] .phone-warning-list { display: grid; }
 .phone-warning-list .claude-login-header,
 .phone-warning-list .claude-login-warnings { display: contents; }
+.phone-warning-list .claude-login-header[hidden] { display: none; }
+.phone-warning-list .claude-renewal-panel { order: -2147483647; margin: 0; }
 #m-top .phone-warning-list .claude-login-warning { min-width: 0; margin: 0; }
-.phone-warning-stack .phone-warning-covered { display: none !important; }
-.phone-warning-toggle { flex: none; min-height: 36px; padding: 5px 7px; font-size: 14px; line-height: 22px;
-  border-color: #b3813d; background: #352713; color: #fff0cf; white-space: nowrap; }
-.phone-warning-stack[data-expanded="true"] .phone-warning-list {
-  max-height: 45vh; max-height: min(45svh, 360px); overflow-y: auto; overscroll-behavior-y: contain;
+.phone-warning-toggle {
+  display: block; width: 100%; min-width: 0; height: 36px; min-height: 36px; padding: 5px 8px;
+  font-size: 14px; line-height: 22px; text-align: left; border-color: #b3813d; background: #352713;
+  color: #fff0cf; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-/* With several warnings folded, only the newest headline occupies a line. The bell reveals
-   the unchanged details and actions of every warning; a single warning retains today's full box. */
-.phone-warning-stack[data-multiple="true"][data-expanded="false"] .claude-login-warning {
-  display: block; padding: 6px 8px; font-size: 14px; line-height: 20px;
-}
-.phone-warning-stack[data-multiple="true"][data-expanded="false"] .claude-login-warning > div:first-child { min-width: 0; }
-.phone-warning-stack[data-multiple="true"][data-expanded="false"] .claude-login-warning strong {
-  display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.phone-warning-stack[data-multiple="true"][data-expanded="false"] :is(.claude-login-dates, .claude-login-actions) { display: none; }

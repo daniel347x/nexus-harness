@@ -512,24 +512,136 @@ _ORIGINAL_PROVENANCE = ('retained original tool result; SHA-256 and size verifie
                         'model receipt is not asserted')
 
 
+_TOOL_HOOKS = ('PreToolUse', 'PostToolUse')
+
+
+class _HookEvidence(dict):
+    """``_step_evidence``'s tool hooks by ``(native, step, generation)``, with ``unretained``: ``{generation: reason}``
+    for a generation whose hook rows are retired and whose ``hooks.bin`` could not be read whole (P4 N1.1)."""
+    unretained = {}
+
+
+def _hooks_bin(path):
+    """Every hook payload in one generation's ``hooks.bin``, in write order (``Runtime.hook`` appends each raw payload
+    and a newline): ``(payloads, complete)``; ``(None, False)`` when the file cannot be read. Reading stops at the first
+    bytes that are not a whole JSON object (a torn tail)."""
+    try:
+        text = path.read_bytes().decode('utf-8', errors='replace')
+    except OSError:
+        return None, False
+    decoder, payloads, at, end = json.JSONDecoder(), [], 0, len(text)
+    while True:
+        while at < end and text[at] in ' \t\r\n':
+            at += 1
+        if at >= end:
+            return payloads, True
+        try:
+            value, at = decoder.raw_decode(text, at)
+        except (ValueError, RecursionError):
+            return payloads, False
+        if not isinstance(value, dict):
+            return payloads, False
+        payloads.append(value)
+
+
+def _hook_at(conn, sid, generation, cursor, path):
+    """The PostToolUse payload a ``native hook`` event (by its cursor) points at in ``path``: ``('ok', payload)``,
+    ``('none', None)`` when the cursor names no PostToolUse hook of this generation (no link, as with rows), or
+    ``('unreadable', None)`` when it does and its bytes cannot be read."""
+    row = conn.execute('SELECT generation, kind, body FROM agy_events WHERE seq=? AND host_uuid=?',
+                       (cursor, sid)).fetchone()
+    if row is None or row[0] != generation or row[1] != 'native hook':
+        return 'none', None
+    try:
+        pointer = json.loads(row[2])
+        offset, size = pointer['offset'], pointer['bytes']
+        if pointer.get('event') != 'PostToolUse':
+            return 'none', None
+        if type(offset) is not int or type(size) is not int or offset < 0 or size <= 0:
+            raise ValueError('invalid native hook pointer')
+        with path.open('rb') as stream:
+            stream.seek(offset)
+            raw = stream.read(size)
+        payload = json.loads(raw) if len(raw) == size else None
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return 'unreadable', None
+    if not isinstance(payload, dict) or payload.get('hookEventName') != 'PostToolUse':
+        return 'unreadable', None
+    return 'ok', payload
+
+
 def _step_evidence(conn, sid):
-    """Map retained tool hooks and results once per operation, never mutable execution observations."""
-    hooks_by_step, results_by_step = {}, {}
+    """Map retained tool hooks and results once per operation, never mutable execution observations.
+
+    A generation the closure point retired (P4 rev 2.8 §6.1 N1.1: ``retired`` lists it, its ``hook`` rows go), and an
+    ended generation with no tool hook row left, read their tool hooks from their own ``hooks.bin`` (kept until the
+    forget; the file telemetry reads): the same payloads, and the PostToolUse each typed result names by its completion
+    cursor, read at that ``native hook`` event's offset, so a page and a snapshot read the same evidence after the
+    closure as before it. A retired generation whose file cannot be read whole is named in ``unretained``: its tool
+    steps then say ``event_not_retained``, never silently ``unknown tool``."""
+    hooks_by_step, results_by_step = _HookEvidence(), {}
+    hooks_by_step.unretained = {}
+    row_generations = set()
     for row in conn.execute(
             "SELECT body FROM agy_records WHERE kind='hook' AND host_uuid=? "
             "AND json_extract(body,'$.event') IN ('PreToolUse','PostToolUse') ORDER BY rowid", (sid,)):
         hook = json.loads(row[0])
         payload = hook.get('payload')
-        if hook.get('event') not in ('PreToolUse', 'PostToolUse') or not isinstance(payload, dict):
+        if hook.get('event') not in _TOOL_HOOKS or not isinstance(payload, dict):
             continue
         native, step, generation = payload.get('conversationId'), payload.get('stepIdx'), hook.get('generation')
         if isinstance(native, str) and type(step) is int and type(generation) is int:
             hooks_by_step.setdefault((native, step, generation), []).append(hook)
+            row_generations.add(generation)
     for result in records(conn, 'result', sid):
         native, step, generation = (
             result.get('native_session_id'), result.get('native_step_index'), result.get('generation'))
         if isinstance(native, str) and type(step) is int and type(generation) is int:
             results_by_step.setdefault((native, step, generation), []).append(result)
+    fields = conn.execute("SELECT json_extract(body,'$.run_dir'), json_extract(body,'$.retired'), "
+                          "json_extract(body,'$.generation') FROM agy_records "
+                          "WHERE kind='execution' AND host_uuid=? AND record_key=''", (sid,)).fetchone()
+    run_dir, retired, current = fields if fields else (None, None, None)
+    try:
+        retired = json.loads(retired) if isinstance(retired, str) else None
+    except ValueError:
+        retired = None
+    listed = set()
+    if isinstance(retired, dict) and 'hook' in (retired.get('kinds') or ()):
+        listed = {g for g in retired.get('generations') or () if type(g) is int}
+    ended = set(range(1, current)) if type(current) is int else set()
+    root = Path(run_dir).parent if isinstance(run_dir, str) and run_dir else None
+    for generation in sorted(listed | (ended - row_generations)):
+        path = root / f'generation-{generation}' / 'hooks.bin' if root is not None else None
+        if generation not in listed and (path is None or not path.exists()):
+            continue  # an ended generation that never had a tool hook: nothing to read, as before
+        for key in [key for key in hooks_by_step if key[2] == generation]:
+            del hooks_by_step[key]  # the file is the whole evidence of a retired generation
+        payloads, complete = _hooks_bin(path) if path is not None else (None, False)
+        if not complete:
+            hooks_by_step.unretained[generation] = (
+                'its hook rows are retired and its hooks.bin is missing or unreadable' if payloads is None else
+                'its hook rows are retired and its hooks.bin is readable only in part')
+        for payload in payloads or ():
+            event = payload.get('hookEventName')
+            native, step = payload.get('conversationId'), payload.get('stepIdx')
+            if event in _TOOL_HOOKS and isinstance(native, str) and type(step) is int:
+                hooks_by_step.setdefault((native, step, generation), []).append(
+                    {'event': event, 'payload': payload, 'generation': generation})
+        for (native, step, result_generation), results in results_by_step.items():
+            if result_generation != generation or path is None:
+                continue
+            for result in results:
+                cursor = result.get('completion_cursor')
+                if result.get('route') != 'injected' or type(cursor) is not int:
+                    continue
+                state, payload = _hook_at(conn, sid, generation, cursor, path)
+                if state == 'unreadable':
+                    hooks_by_step.unretained.setdefault(
+                        generation, 'its hook rows are retired and a result\'s PostToolUse bytes are unreadable')
+                elif state == 'ok' and payload.get('conversationId') == native and payload.get('stepIdx') == step:
+                    hooks_by_step.setdefault((native, step, generation), []).append(
+                        {'event': 'PostToolUse', 'payload': payload, 'generation': generation, 'cursor': cursor})
     return hooks_by_step, results_by_step
 
 
@@ -540,6 +652,8 @@ def _step_call(entry, hooks_by_step, results_by_step, *, bodies=False):
     a name and canonical original PreToolUse arguments; typed PostToolUse cursor links may select
     an original without asserting receipt. Only a selected snapshot opens and verifies its
     artifact. No observation, persistent cache, planner correspondence or mutable delivery fact is read.
+    A step of a generation ``_step_evidence`` names unretained carries ``hookEvidence`` with
+    ``code: event_not_retained`` (P4 N1.1), so a missing name is typed, never silent.
     """
     from .agy_delivery import canonical, sha
     row = entry['normalized']
@@ -586,6 +700,9 @@ def _step_call(entry, hooks_by_step, results_by_step, *, bodies=False):
     original = candidates[0] if len(candidates) == 1 else None
     if original is not None:
         call.update(outputBytes=original['source_bytes'], outputSource='retained-original')
+    unretained = (getattr(hooks_by_step, 'unretained', None) or {}).get(entry['generation'])
+    if unretained is not None:
+        call['hookEvidence'] = {'code': EVENT_NOT_RETAINED, 'generation': entry['generation'], 'reason': unretained}
     if not bodies:
         return call
     output, provenance, failure = committed, 'committed native tool step', None
@@ -652,7 +769,9 @@ def _event_row(sid, seq, entry, hooks=None, results=None):
         'native_type': row['type'], 'native_source': row['source'],
         'native_status': entry['status'], 'model': row.get('model'),
         'isMeta': kind == 'meta', 'partial': False,
-        'calls': [_step_call(entry, hooks or {}, results or {})] if tool_step else [],
+        # Not ``hooks or {}``: an empty evidence map can still name an unretained generation.
+        'calls': [_step_call(entry, {} if hooks is None else hooks, {} if results is None else results)]
+        if tool_step else [],
     }
 
 
@@ -713,7 +832,7 @@ def native_rows_range(store, record, *, start_step=0):
 #   id=opc-manager@Runtime.events,
 #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=A conversation page by agy_event_order range under schema_version 2 and epoch agy-rows/2: explicit user and planner prose stay unchanged; each GENERIC/MODEL tool step is an empty-text assistant carrier with one agy-step-N call enriched from first-source-generation retained hooks and typed retained originals; other rows keep metadata text. order_pending until the first build; never observes, sorts history, reads mutable observations or writes.,
+#   comment=A conversation page by agy_event_order range under schema_version 2 and epoch agy-rows/2: explicit user and planner prose stay unchanged; each GENERIC/MODEL tool step is an empty-text assistant carrier with one agy-step-N call enriched from first-source-generation retained hooks (a generation N1.1 retired: its hooks.bin, else hookEvidence event_not_retained) and typed retained originals; other rows keep metadata text. order_pending until the first build; never observes, sorts history, reads mutable observations or writes.,
 # ]
 def events_page(conn, execution_id, offset=0, limit=100):
     """One stored conversation page by range (§5.8, §6 R3; schema_version 2): read through the kept order
@@ -752,7 +871,7 @@ def events_page(conn, execution_id, offset=0, limit=100):
 #   id=opc-manager@agy_reads.tool_step_read,
 #   slice_labels=opc-manager,opc-rows,opc-neon-host,
 #   kind=ast,
-#   comment=Read one committed tool step by agy_event_order identity index with its stored identity and bodies for the App snapshot seam: canonical original PreToolUse arguments when proved and committed step output or its typed SHA-256-verified retained original without asserting model receipt. Combined 8 MiB body limit; synchronous stored evidence only on core or Reader.,
+#   comment=Read one committed tool step by agy_event_order identity index with its stored identity and bodies for the App snapshot seam: canonical original PreToolUse arguments when proved (a generation N1.1 retired reads them from its hooks.bin, else carries hookEvidence event_not_retained) and committed step output or its typed SHA-256-verified retained original without asserting model receipt. Combined 8 MiB body limit; synchronous stored evidence only on core or Reader.,
 # ]
 def tool_step_read(conn, execution_id, native_session_id, step_index, block):
     """Read one stored step's identity and bodies through the page's shared derivation, using the kept order's
@@ -961,7 +1080,7 @@ def _bounded(report):
 #   id=opc@agy_card,
 #   slice_labels=opc-neon-host,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, today's work_status and bounded delivery report, context at publication, and card1 from neon_card using the current generation's stored source and the same full report; never observes or runs for a read.,
+#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, work_status and card1 from the same current-generation source and full delivery report, bounded delivery and context at publication; never observes or runs for a read.,
 # ]
 def card_body(store_like, record):
     """One execution's card from its stored records (§5.5): today's card without ``version``, ``agy_version``,
@@ -988,7 +1107,7 @@ def card_body(store_like, record):
         # A partial observation never reads settled (§5.6): the observer has not finished applying it.
         report.update(observation_pending=True, complete=False,
                       observation_reason=report.get('observation_reason') or 'native observation is not reconciled yet')
-    status = work_status(record, report)
+    status = work_status(record, report, source=source)
     return {**_record_fields(record), **status, 'busy': status['phase'] in ('starting', 'running'),
             'delivery': {**{key: report[key] for key in (
                 'complete', 'required_incomplete', 'observation_pending', 'hook_coverage_known')},
@@ -1027,31 +1146,132 @@ def tombstone_card(record):
             'card1': neon_card(record, source={}, delivery=None)}
 
 
-def closed_with_proof(conn, host_uuid):
-    """Seam 7 [binding] (P4 rev 2.7 §6.1): the execution's current ``card/1`` (not ``writer.behind`` or stalled) names
-    its current generation, ``process.state == 'absent'`` with ``absence_proved``, and ``close.state`` is not
-    ``closing``. Read from the stored card only, as History's ``_neon_closed_with_proof`` reads it."""
+def _current_card1(conn, host_uuid):
+    """``(card/1, record)`` when the execution's stored card is current (published, not ``writer.behind`` or stalled)
+    and names the record's generation; else None. Read from the stored card only."""
     from session_card import from_neon_body
     answer = stored_card_answer(conn, 'agy-' + host_uuid)
     record = get(conn, 'execution', host_uuid)
     if answer is None or record is None or not isinstance(answer.get('card'), dict) or answer.get('card_pending'):
-        return False  # no card published yet: nothing reads closed
+        return None  # no card published yet: nothing reads closed
     try:
         c1 = from_neon_body(answer['card'], version=answer['version'], card_version=answer['card_version'],
                             card_pending=False, store_identity=answer['store'])
     except ValueError:
-        return False  # a card body card/1 cannot read is not proof
+        return None  # a card body card/1 cannot read is not proof
     if not isinstance(c1, dict) or c1.get('format') != 'card/1':
-        return False
+        return None
     writer = c1.get('writer') if isinstance(c1.get('writer'), dict) else {}
     if writer.get('behind') is True or writer.get('stalled') is True:
-        return False
+        return None
     if type(c1.get('generation')) is not int or c1['generation'] != record.get('generation'):
-        return False
+        return None
+    return c1, record
+
+
+def _absence_proved(c1):
     process = c1.get('process') if isinstance(c1.get('process'), dict) else {}
     close = c1.get('close') if isinstance(c1.get('close'), dict) else {}
     return (process.get('state') == 'absent' and process.get('absence_proved') is True
             and close.get('state') != 'closing')
+
+
+def closed_with_proof(conn, host_uuid):
+    """Seam 7 [binding] (P4 rev 2.7 §6.1): the execution's current ``card/1`` (not ``writer.behind`` or stalled) names
+    its current generation, ``process.state == 'absent'`` with ``absence_proved``, and ``close.state`` is not
+    ``closing``. Read from the stored card only, as History's ``_neon_closed_with_proof`` reads it."""
+    current = _current_card1(conn, host_uuid)
+    return current is not None and _absence_proved(current[0])
+
+
+# ------------------------------------------------------------------- the closure point's read SQL (P4 §6.1 N1.1)
+
+CLOSURE_KINDS = ('hook', 'hook_sha', 'batch', 'control')  # the kinds a generation closed with proof gives up
+SETTLED_BATCH = ('delivered',)  # a batch Delivery.reconcile has nothing left to settle; every other state stays
+SETTLED_CONTROL = ('responded',)  # an answered ACP request; a request with no response stays until the forget
+
+
+# @beacon[
+#   id=opc-neon-host@agy_reads.closure_bound,
+#   slice_labels=opc-neon-host,opc-rows,opc-stores,
+#   kind=ast,
+#   comment=N1.1's closure point from the stored card only: a current card (published, not owed, not writer.behind or stalled) of the record's generation G gives G when closed_with_proof reads it and G-1 otherwise (a resume or load starts only after checked owner absence); a tombstone or a card not current gives None. Monotone: generations only grow and a closed one stays closed.,
+# ]
+def closure_bound(conn, host_uuid):
+    """The closure point of one execution (P4 rev 2.8 §6.1 N1.1; seam 7 [binding]): ``(bound, record)``, where every
+    generation at or below ``bound`` is closed with proof, or None. Read from the stored card only, and only while it
+    is current and not owed: an owed card is never proof. The card's generation G is closed with proof when
+    ``closed_with_proof`` reads it; a generation below G is closed with proof too. A tombstone answers None (its forget
+    owns its rows)."""
+    if card_owed(conn, host_uuid):
+        return None
+    current = _current_card1(conn, host_uuid)
+    if current is None:
+        return None
+    c1, record = current
+    if record.get('forgotten'):
+        return None
+    return (c1['generation'] if _absence_proved(c1) else c1['generation'] - 1), record
+
+
+def closure_owner_after(conn, after):
+    """The next execution (host_uuid above ``after``) holding a row of a kind the closure point retires, or None past
+    the last: one primary-key seek per kind (``agy_records``' key is ``(kind, host_uuid, record_key)``)."""
+    row = conn.execute('SELECT MIN(h) FROM (' + ' UNION ALL '.join(
+        ['SELECT (SELECT host_uuid FROM agy_records WHERE kind=? AND host_uuid>? ORDER BY host_uuid LIMIT 1) AS h']
+        * len(CLOSURE_KINDS)) + ')', [value for kind in CLOSURE_KINDS for value in (kind, after)]).fetchone()
+    return row[0] if row else None
+
+
+def closure_facts(conn, host_uuid):
+    """What a quiet closure visit of one execution read: its record and records versions, its card's version and its
+    owed mark. Equal facts, equal answer: none of them moves, no row of it became eligible."""
+    row = conn.execute('SELECT v.version, v.records_version, c.version, b.card FROM agy_versions AS v '
+                       'LEFT JOIN agy_cards AS c ON c.host_uuid=v.host_uuid '
+                       'LEFT JOIN agy_backfill AS b ON b.host_uuid=v.host_uuid WHERE v.host_uuid=?',
+                       (host_uuid,)).fetchone()
+    return tuple(row) if row else None
+
+
+def closure_head(conn):
+    """``(head, owed cards)``: a record write moves the head and a card publication the owed count, so a whole quiet
+    walk stays quiet while both hold."""
+    return head(conn), conn.execute('SELECT COUNT(*) FROM agy_backfill WHERE card=0').fetchone()[0]
+
+
+def closure_window(conn, kind, host_uuid, after, limit):
+    """One bounded window of an execution's rows of one retired kind, in key order after ``after``: ``(record_key,
+    generation, settled, callback_id)``, at most ``limit`` rows examined. The generation is the body's, a
+    ``hook_sha`` row's from its key ``‹generation›:‹sha256›``; None when it has none (a permission control row).
+    ``settled``: a batch in a settled state, a control row answered; hooks and their index rows always."""
+    if kind not in CLOSURE_KINDS:
+        raise ValueError('the closure point retires hook, hook_sha, batch and control rows only')
+    if kind == 'hook_sha':
+        columns = ("CASE WHEN instr(record_key, ':') > 1 THEN substr(record_key, 1, instr(record_key, ':') - 1) END, "
+                   "1, json_extract(body,'$.callback_id')")
+        args = ()
+    elif kind == 'hook':
+        columns, args = "json_extract(body,'$.generation'), 1, NULL", ()
+    else:
+        field, settled = ('$.state', SETTLED_BATCH) if kind == 'batch' else ('$.status', SETTLED_CONTROL)
+        columns = (f"json_extract(body,'$.generation'), json_extract(body,'{field}') IN "
+                   f"({','.join('?' * len(settled))}), NULL")
+        args = settled
+    rows = conn.execute(f'SELECT record_key, {columns} FROM agy_records WHERE kind=? AND host_uuid=? '
+                        'AND record_key>? ORDER BY record_key LIMIT ?', (*args, kind, host_uuid, after, limit))
+    window = []
+    for key, generation, settled, callback_id in rows:
+        if isinstance(generation, str):
+            generation = int(generation) if generation.isdigit() else None
+        window.append((key, generation if type(generation) is int else None, bool(settled), callback_id))
+    return window
+
+
+def record_generation(conn, kind, host_uuid, key):
+    """One stored row's ``generation`` by its key, or None (absent, or no integer generation)."""
+    row = conn.execute("SELECT json_extract(body,'$.generation') FROM agy_records WHERE kind=? AND host_uuid=? "
+                       'AND record_key=?', (kind, host_uuid, str(key))).fetchone()
+    return row[0] if row and type(row[0]) is int else None
 
 
 def _card_context(record, card):
@@ -1066,9 +1286,12 @@ def _card_context(record, card):
 def _unsettled(record, card, reason):
     """The card a read answers while the stored one is stale or absent (§5.7): phase unknown, delivery.complete null,
     and the record-derived fields from the record. Never a computed card or report."""
-    from .antigravity import work_status
-    status = work_status(record, _NO_REPORT)
-    status.update(phase='unknown', delivery_attention=None, reasons=[reason])
+    from .antigravity import terminal_error
+    # A stale read has no phase to compute. Keep the legacy metadata without building a card on a read (P1 T3).
+    error = terminal_error(record.get('terminal_error'))
+    status = {'phase': 'unknown', 'delivery_attention': None, 'terminal_error': error, 'reasons': [reason],
+              'ready': bool(record.get('setup_complete') and record.get('choices', {}).get('verified') and
+                            record.get('owner') == 'owned' and record.get('durability') == 'verified' and not error)}
     summary = dict((card or {}).get('delivery') or {'required_incomplete': None, 'observation_pending': None,
                                                      'hook_coverage_known': None, 'incomplete_count': None,
                                                      'source': 'stored host delivery report'})

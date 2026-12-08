@@ -28,13 +28,16 @@ LIFETIME_CLASSES = ('job', 'conductor', 'manager', 'standing', 'base')
 CLASSES = LIFETIME_CLASSES + ('unknown',)
 PHASES = ('starting', 'running', 'waiting', 'recovering', 'done', 'attention', 'gone', 'unknown')
 
-GRACE = {'job': 900, 'conductor': 10800, 'manager': 10800, 'standing': 10800, 'base': 900}   # 'unknown': never timed
-QUIET = 900            # self_started_turn, work_unknown, never_started bounds (seconds)
+GRACE = {'job': 900, 'conductor': 10800, 'manager': 10800, 'standing': 10800, 'base': 900, 'unknown': 10800}
+QUIET = 900            # self_started_turn, work_unknown, never_started and most stalled bounds (seconds)
+STALL_BUSY = 10800     # stalled:own_turn while a turn is in progress or background work is active, wake_due, retry
+PAST_GRACE_SLACK = 300
+FINAL_S = 172800       # the collector's final bound, with no native boundary, no hold and not a Manager
 WRITER_STALL_MS = {'host_claude': 10000, 'host_neon': 10000, 'engine': 30000}  # by store.kind: an older tick reads unknown
 
 DECIDER_KINDS = ('collector', 'keeper', 'watch_seat', 'manager', 'dan', 'history', 'session', 'unknown')
 HOLD_CLASSES = ('tenure', 'base', 'stays')
-CLOSE_MODES = ('automatic', 'operator', 'forced')
+CLOSE_MODES = ('automatic', 'operator', 'forced', 'final')
 STORE_KINDS = ('host_claude', 'host_neon', 'engine')
 
 PROCESS_STATES = ('starting', 'alive', 'draining', 'absent', 'unknown', 'none')
@@ -51,11 +54,13 @@ SCHEDULE_KINDS = ('cron', 'timer', 'unknown')
 SCHEDULE_SOURCES = ('hook', 'transcript')
 CLOSE_STATES = ('none', 'closing', 'closed')
 CLOSE_STEPS = (None, 'rpc', 'terminate', 'kill', 'exit', 'release')
-FINISHED_BY = (None, 'reply', 'rpc_bound', 'sigterm', 'sigkill', 'natural_exit', 'reconstruct')
+FINISHED_BY = (None, 'reply', 'rpc_bound', 'sigterm', 'sigkill', 'natural_exit', 'reconstruct',
+               'no_process', 'abandoned')
 
 STATE_GROUPS = ('process', 'turn', 'episode', 'work', 'schedule')
 IDENTITY_KEYS = ('program', 'socket', 'parent', 'role', 'agent')
-SEND_CODES = ('forgotten', 'closing', 'unknown', 'not_ready', 'own_turn', 'pending_input', 'wake_due', 'retry')
+SEND_CODES = ('forgotten', 'closing', 'unknown', 'account_unknown', 'not_ready', 'own_turn', 'pending_input',
+              'wake_due', 'retry')
 CLOSE_CODES = ('card_behind', 'gone', 'closing', 'owner_uncertain', 'not_ready', 'own_turn', 'pending_input',
                'wake_due', 'retry', 'work_unknown', 'schedule', 'schedule_unknown', 'advisory', 'class_unknown',
                'never_started', 'held', 'not_settled', 'grace')
@@ -209,7 +214,7 @@ def hold(hold_class, ref, *, admitted_at, admitted_by, expiry=None, released=Non
 
 def lifetime_class(labels, role=None):
     """Rule C: ``labels.lifetime_class`` when it is one of the five; else derived from typed launch facts only, never
-    a title. A session whose class cannot be read is ``unknown``: never timed, never closed automatically."""
+    a title. An unreadable class is ``unknown`` and has the longest grace (P2 rev 2.4)."""
     labels = labels if isinstance(labels, dict) else {}
     if labels.get('lifetime_class') in LIFETIME_CLASSES:
         return labels['lifetime_class']
@@ -228,6 +233,18 @@ def lifetime_class(labels, role=None):
 
 
 # ---------------------------------------------------------------------------------------------- the format (§3.2)
+
+def _account(given):
+    """A ``{identity, label}`` Neon account stamp (rev 2.5 §3.2, §4.8.2 (b)), or None."""
+    if given is None:
+        return None
+    if not isinstance(given, dict):
+        raise ValueError("a card/1's account is None or {identity, label}")
+    identity, label = given.get('identity'), given.get('label')
+    if not isinstance(identity, str) or not identity or not isinstance(label, str) or not label:
+        raise ValueError("a card/1's account needs nonempty string identity and label")
+    return {'identity': identity, 'label': label}
+
 
 def _process(given):
     given = given if isinstance(given, dict) else {}
@@ -371,8 +388,9 @@ def _shed(card):
 
 
 def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknown', identity=None, labels=None,
-         process=None, turn=None, episode=None, work=None, schedule=None, settled_since=None, close=None, holds=(),
-         items=(), faults=(), forgotten=None, unknown=(), store=None, version=0, updated_at=None):
+         account=None, process=None, turn=None, episode=None, work=None, schedule=None, settled_since=None,
+         close=None, holds=(), items=(), faults=(), forgotten=None, unknown=(), store=None, version=0,
+         updated_at=None):
     """Build one ``card/1`` from a writer's facts, every key present. A fact the writer does not pass reads
     ``unknown`` (the state groups, the coverages and the wake) or empty (lists), never settled; ``unknown`` lists each
     state group that reads unknown beside the writer's own codes. Lists are capped (``CAPS``) with their full length
@@ -389,7 +407,7 @@ def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknow
     built = {
         'format': FORMAT, 'id': id, 'runtime': runtime, 'native_id': _text(native_id), 'generation': generation,
         'class': lifetime_class, 'identity': {key: _text(identity.get(key)) for key in IDENTITY_KEYS},
-        'labels': copy.deepcopy(labels) if isinstance(labels, dict) else {},
+        'labels': copy.deepcopy(labels) if isinstance(labels, dict) else {}, 'account': _account(account),
         'process': _process(process), 'turn': _turn(turn), 'episode': _episode(episode), 'work': _work(work),
         'schedule': _schedule(schedule), 'settled_since': _stamp(settled_since), 'close': _close(close, generation)}
     holds = [_hold_row(row) for row in holds or ()]
@@ -476,19 +494,25 @@ def _phase(card):
     process, turn = _get(card, 'process', 'state'), _get(card, 'turn', 'state')
     if process == 'starting':
         return 'starting', 3
-    if turn == 'in_progress':
+    if turn == 'in_progress' and process not in ('absent', 'unknown'):
         return 'running', 4
     if _get(card, 'work', 'recovery'):
         return 'recovering', 5
-    if process == 'unknown' or turn == 'unknown':
+    if process == 'unknown' or (turn == 'unknown' and process != 'absent'):
         return 'unknown', 6
     episode, pending = _get(card, 'episode', 'state'), _count(_get(card, 'work', 'pending_inputs'))
-    if process == 'absent' and (episode == 'open' or pending > 0):
+    running = _count(_get(card, 'work', 'running'))
+    wake, native_idle = _get(card, 'work', 'wake'), _get(card, 'work', 'native_idle')
+    coverage = _get(card, 'work', 'coverage')
+    unknown = card.get('unknown') if isinstance(card.get('unknown'), (list, tuple, set)) else ()
+    if process == 'absent' and (
+            episode != 'closed' or pending > 0 or turn != 'idle'
+            or running > 0 or wake == 'pending' or native_idle is False
+            or ((coverage == 'unknown' or wake == 'unknown') and 'observation_pending' not in unknown)):
         return 'attention', 7
-    if (_count(_get(card, 'work', 'running')) > 0 or _get(card, 'work', 'wake') == 'pending'
-            or _get(card, 'work', 'native_idle') is False or pending > 0 or episode == 'open'):
+    if running > 0 or wake == 'pending' or native_idle is False or pending > 0 or episode == 'open':
         return 'waiting', 8
-    if _get(card, 'work', 'coverage') == 'unknown' or _get(card, 'work', 'wake') == 'unknown':
+    if coverage == 'unknown' or wake == 'unknown':
         return 'unknown', 9
     if _get(card, 'episode', 'outcome') in ('failed', 'interrupted') or card.get('faults'):
         return 'attention', 10
@@ -499,7 +523,7 @@ def _phase(card):
 #   id=opc@session_card.phase,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one phase function of card/1 for all three runtimes; a table, first match wins.,
+#   comment=The one phase function of card/1 for all three runtimes; first match wins; unknown owners never read running, and absent processes with incomplete episodes, unfinished work, or permanent unknown coverage read attention while pending observation reads unknown.,
 # ]
 def phase(card):
     """One of ``PHASES``: the first rule of §3.3's table that matches. ``done`` says nothing about the process (a
@@ -539,11 +563,23 @@ def phase_reasons(card):
         if _get(card, 'turn', 'state') == 'unknown':
             reasons.append('the turn state is unknown')
     elif rule == 7:
-        if _get(card, 'episode', 'state') == 'open':
+        if _get(card, 'turn', 'state') != 'idle':
+            reasons.append('the process closed with its turn never settled')
+        episode = _get(card, 'episode', 'state')
+        if episode == 'open':
             reasons.append('the process closed with its input never settled')
+        elif episode != 'closed':
+            reasons.append('the process closed without completing an episode')
         pending = _count(_get(card, 'work', 'pending_inputs'))
         if pending:
             reasons.append(f"the process closed with {_plural(pending, 'input')} never settled")
+        wake = _get(card, 'work', 'wake')
+        if (_count(_get(card, 'work', 'running')) > 0 or wake == 'pending'
+                or _get(card, 'work', 'native_idle') is False):
+            reasons.append('the process closed with background work or a wake unfinished')
+        unknown = card.get('unknown') if isinstance(card.get('unknown'), (list, tuple, set)) else ()
+        if (_get(card, 'work', 'coverage') == 'unknown' or wake == 'unknown') and 'observation_pending' not in unknown:
+            reasons.append('the process closed with unproved work coverage')
     elif rule == 8:
         running = _count(_get(card, 'work', 'running'))
         if running:
@@ -577,13 +613,15 @@ def phase_reasons(card):
 #   id=opc@session_card.may_send,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Send admission over card/1; background work admits a Send, while recorded launch-blocked or launch-failed faults refuse input without refusing an operator close.,
+#   comment=Send admission over card/1; background work admits a Send; a closed Neon session with no stamped account is never resumed, while recorded launch-blocked or launch-failed faults refuse input without refusing an operator close.,
 # ]
 def may_send(card, *, only_if_idle=True):
     """``{ok, code, resume}``: may an input be sent now (§3.3)? ``code`` is ``SendBusy``'s (``not_ready``,
-    ``own_turn``, ``pending_input``, ``wake_due``, ``retry``, ``unknown``) or ``closing`` / ``forgotten``; ``resume`` is
-    true when the next input resumes a new generation of a closed session. Background tasks admit a Send.
-    Recorded launch faults refuse Send only; neither close predicate nor the settled clock reads those faults."""
+    ``own_turn``, ``pending_input``, ``wake_due``, ``retry``, ``unknown``) or ``closing`` / ``forgotten`` /
+    ``account_unknown``; ``resume`` is true when the next input resumes a new generation of a closed session. A closed
+    Neon session with no stamped account answers ``account_unknown`` and is never resumed (rev 2.5 §3.3 rule 3).
+    Background tasks admit a Send. Recorded launch faults refuse Send only; neither close predicate nor the settled
+    clock reads those faults."""
     def no(code):
         return {'ok': False, 'code': code, 'resume': False}
     if isinstance(card, dict) and card.get('forgotten'):
@@ -596,6 +634,11 @@ def may_send(card, *, only_if_idle=True):
         return no('not_ready')
     process = _get(card, 'process', 'state')
     if process == 'absent':
+        if card.get('runtime') == 'neon':
+            acct = card.get('account')
+            if not (isinstance(acct, dict) and isinstance(acct.get('identity'), str) and acct['identity']
+                    and isinstance(acct.get('label'), str) and acct['label']):
+                return no('account_unknown')
         return {'ok': True, 'code': None, 'resume': True}
     if process in ('starting', 'draining', 'unknown') or _get(card, 'process', 'ready') is not True:
         return no('not_ready')
@@ -642,11 +685,12 @@ def socket_occupied(card):
 #   id=opc@session_card.may_close,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=The one close gate: the collector's eligibility and the act's in-lock recheck, by mode.,
+#   comment=The one close gate by mode: the collector's eligibility and the act's in-lock recheck; forced and final admit witnessed not-ready and unknown owners but never an absent process.,
 # ]
 def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
     """``{ok, code, eligible_at}``: may this session be closed now (§3.3), ``mode`` one of ``automatic`` (the
-    collector), ``operator`` (an idle-guarded operator close) or ``forced``. Rules 1 to 13 are the operator's gate,
+    collector), ``operator`` (an idle-guarded operator close), ``forced`` or the collector's ``final`` act.
+    Rules 1 to 13 are the operator's gate,
     14 to 20 the collector's; a ``grace`` answer carries ``eligible_at``, the host monotonic time at which the grace
     ends. ``not_before`` is the collector's epoch: no grace counts from before it. The automatic mode needs
     ``now_mono`` and ``boot_id`` (``ValueError`` without them): every time is a parameter."""
@@ -665,11 +709,12 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
         return no('gone')
     if _get(card, 'close', 'state') != 'none':                                                   # 2
         return no('closing')
+    terminal = mode in ('forced', 'final')
     if process == 'unknown':                                                                     # 3
-        return no('owner_uncertain')
+        return ok if terminal else no('owner_uncertain')
     if process in ('starting', 'draining') or _get(card, 'process', 'ready') is not True:        # 4
-        return no('not_ready')
-    if mode == 'forced':                                                                         # 5
+        return ok if terminal and _get(card, 'process', 'witness') else no('not_ready')
+    if terminal:                                                                                # 5
         return ok
     if _get(card, 'turn', 'state') != 'idle' or _get(card, 'episode', 'state') == 'open':        # 6
         return no('own_turn')
@@ -691,8 +736,7 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
     if _get(card, 'work', 'advisories'):                                                         # 14
         return no('advisory')
     lifetime = card.get('class')
-    if lifetime not in GRACE:                                                                    # 15
-        return no('class_unknown')
+    # 15: unknown has the longest grace; its class_unknown item is a launcher to-do (rev 2.4).
     if lifetime == 'job' and _get(card, 'episode', 'state') == 'none':                           # 15a
         return no('never_started')
     if _open_hold(card):                                                                         # 16
@@ -706,6 +750,32 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
     if now_mono < eligible_at:                                                                   # 19
         return no('grace', eligible_at)
     return ok                                                                                    # 20
+
+
+# @beacon[
+#   id=opc@session_card.stalled_bound,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=How long a refusal may stand with no native boundary before it is the item stalled:code; own_turn uses STALL_BUSY while the turn is running or background work is active, and QUIET otherwise.,
+# ]
+def stalled_bound(card, code):
+    """The stalled deadline's span, never an age read (§3.3, rev 2.4/2.6); codes with their own item return None."""
+    if code == 'own_turn':
+        if any(row.get('reason') == 'self_started_turn' and row.get('disposed') is None
+               for row in card.get('items') or ()):
+            return None
+        busy = (_get(card, 'turn', 'state') == 'in_progress'
+                or _count(_get(card, 'work', 'running')) > 0
+                or _get(card, 'work', 'wake') == 'pending'
+                or _get(card, 'work', 'native_idle') is False)
+        return STALL_BUSY if busy else QUIET
+    if code in ('wake_due', 'retry'):
+        return STALL_BUSY
+    if code in ('pending_input', 'not_ready'):
+        return QUIET
+    if code == 'advisory':
+        return GRACE[card.get('class', 'unknown')]
+    return None
 
 
 # ------------------------------------------------------------------------------------ the stored forms' adapters (§3.5)
@@ -736,6 +806,7 @@ def _answer_writer(built, writer):
 
 def _from_stored(stored, *, version, store, overlay=None, writer=None):
     built = copy.deepcopy(stored)
+    built.setdefault('account', None)
     built['version'] = version
     built['store'] = store
     if overlay:

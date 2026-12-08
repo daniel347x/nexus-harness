@@ -15,7 +15,7 @@ import pytest
 from claude_headless import agy_reads, channels
 from claude_headless.agy_context import Transcript, context_report
 from claude_headless.agy_delivery import Delivery, canonical, sha
-from claude_headless.antigravity import Native, Runtime, phase
+from claude_headless.antigravity import Native, Runtime, work_status
 from claude_headless.client import Client, HostError
 from claude_headless.host import Host, SendBusy, witness
 from claude_headless.store import Store
@@ -99,6 +99,7 @@ class MultiTurnHarness(Harness):
         await until(lambda: self.host.server is not None and self.host.server.is_serving())
 
     async def finish(self):
+        from claude_headless import close_task
         self.turn_gate.touch()
         for session in list(self.host.antigravity.sessions.values()):
             if session.process is not None and session.process.returncode is None:
@@ -118,8 +119,11 @@ class MultiTurnHarness(Harness):
                     if session.on_channels:
                         session.process.close_readers()
                         session.process.stdin.close()
+                elif session.record.get('native_session_id'):
+                    await close_task.start(self.host.antigravity, session)
                 else:
-                    await session.close()
+                    session.process.stdin.close()
+                    await session.process.wait()
         self.serving.cancel()
         await asyncio.gather(self.serving, return_exceptions=True)
         self.host.store.db.close()
@@ -200,10 +204,10 @@ def test_c1_only_if_idle_send_busy_reasons_and_duplicate_idempotency(tmp_path):
             assert done1['completed'] is True and done1['consumed'] is True and done1['status'] == 'completed'
             assert oc_agy.receipt_state(done1) == 'completed'
 
-            # Test every other SendBusy reason: not_ready, pending_input, wake_due, retry
+            # Test every other SendBusy reason: not_ready, pending_inputs (open episode -> own_turn per P2 §3.3/§3.5 N1), wake_due, retry
             cases = [
                 ('not_ready', {'state': 'starting', 'setup_complete': False}),
-                ('pending_input', {'pending_inputs': [str(uuid.uuid4())]}),
+                ('own_turn', {'pending_inputs': [str(uuid.uuid4())]}),
                 ('wake_due', {'wake_pending': True}),
                 ('retry', {'native_retry_active': True}),
             ]
@@ -418,7 +422,7 @@ def test_c2_per_turn_delivery_compaction_does_not_latch_next_turn(tmp_path):
         source = transcript.observe(t_payload)
         delivery.reconcile(transcript.rows(), source)
         assert delivery.report()['complete'] is True
-        assert phase(record, delivery.report()) == 'done'
+        assert work_status(record, delivery.report())['phase'] == 'done'
 
         # Turn 2 begins and native CHECKPOINT fires; Turn 1's delivered read becomes summary-only history.
         record.update(last_input_uuid=mid2, current_turn_before_step=3)
@@ -439,7 +443,7 @@ def test_c2_per_turn_delivery_compaction_does_not_latch_next_turn(tmp_path):
         # Turn 2 delivery is NOT latched by Turn 1's compaction!
         assert report['required_incomplete'] is False
         assert report['complete'] is True
-        assert phase(record, report) == 'done'
+        assert work_status(record, report)['phase'] == 'done'
     finally:
         store.db.close()
 
@@ -533,8 +537,8 @@ def test_c5_bounded_close_guards_and_clean_exit(tmp_path, transport):
             assert session.process.returncode is None
             assert session.record['owner'] == 'owned'
 
-            # only_if_idle=False without operator authority is refused
-            with pytest.raises(HostError, match='operator authority'):
+            # only_if_idle=False without an operator decider is refused
+            with pytest.raises(HostError, match='operator decider'):
                 await rig.client.acall('antigravity', operation='close', execution_id=eid, only_if_idle=False)
             assert session.process.returncode is None
 
@@ -544,18 +548,20 @@ def test_c5_bounded_close_guards_and_clean_exit(tmp_path, transport):
 
             # Bounded close now succeeds cleanly and leaves no ghost!
             res = await rig.client.acall('antigravity', operation='close', execution_id=eid, timeout=10.0)
-            assert res['closed'] is True and res['timed_out'] is False and res['already_gone'] is False
-            assert res['owner'] == 'gone'
-            assert res['owner_evidence']['process_absent'] is True
-            assert res['owner_evidence']['lock_held'] is False
-            assert res['state']['phase'] == 'done'
-            assert oc_agy.socket_occupied(res['state']) is False
+            assert res['closed'] is True and res['timed_out'] is False
+            assert res['card']['process']['state'] == 'absent'
+            assert res['card']['process']['absence_proved'] is True
+            assert res['close']['state'] == 'closed'
+            assert res['close']['decider'] == {'kind': 'unknown', 'ref': None, 'attested': False}
+            from session_card import phase as card_phase, socket_occupied as card_occupied
+            assert card_phase(res['card']) == 'done'
+            assert card_occupied(res['card']) is False
             assert session.sid not in rig.host.antigravity.sessions
             assert witness(session.record['pid']) != session.record['process_witness']
 
-            # Idempotent second close reports already_gone=True, closed=True
+            # Idempotent second close reports closed=True with no second admission
             again = await rig.client.acall('antigravity', operation='close', execution_id=eid)
-            assert again['already_gone'] is True and again['closed'] is True
+            assert again['closed'] is True and again['close']['state'] == 'closed'
         finally:
             await rig.finish()
     asyncio.run(scenario())
@@ -574,13 +580,15 @@ def test_c5_close_force_with_authority_timeout_and_unknown_owner(tmp_path):
                                    message_uuid=mid, original='hold turn', submitted='hold turn')
             await until(lambda: (tmp_path / 'turn-gate.holding').exists())
 
-            # Force close with explicit authority works cleanly on channels
+            # Force close with explicit operator decider works cleanly on channels
             rig.turn_gate.touch()
-            res = await rig.client.acall('antigravity', operation='close', execution_id=eid,
-                                         force=True, authority='operator test close', timeout=10.0)
-            assert res['closed'] is True and res['owner'] == 'gone'
+            res = await rig.client.acall(
+                'antigravity', operation='close', execution_id=eid, force=True,
+                decider={'kind': 'dan', 'ref': 'operator test close', 'attested': False}, timeout=10.0)
+            assert res['closed'] is True and res['card']['process']['state'] == 'absent'
+            assert res['close']['decider'] == {'kind': 'dan', 'ref': 'operator test close', 'attested': False}
 
-            # Unknown owner (no observer) is refused, never called gone!
+            # Unknown owner (no observer) is refused without force, never called gone!
             ghost_sid = str(uuid.uuid4())
             ghost_eid = 'agy-' + ghost_sid
             rig.host.store.agy_put('execution', ghost_sid, {
@@ -588,7 +596,7 @@ def test_c5_close_force_with_authority_timeout_and_unknown_owner(tmp_path):
                 'owner': 'unknown', 'durability': 'verified', 'state': 'observer gap',
                 'run_dir': str(tmp_path / 'ghost'),
             })
-            with pytest.raises(HostError, match='never replace an unknown owner'):
+            with pytest.raises(HostError, match='owner_uncertain'):
                 await rig.client.acall('antigravity', operation='close', execution_id=ghost_eid)
             assert rig.host.store.agy_get('execution', ghost_sid)['owner'] == 'unknown'
         finally:
@@ -603,9 +611,12 @@ def test_c5_close_force_with_authority_timeout_and_unknown_owner(tmp_path):
         try:
             _, session = await rig.launch()
             eid = session.record['execution_id']
-            res = await rig.client.acall('antigravity', operation='close', execution_id=eid, timeout=0.3)
+            res = await rig.client.acall(
+                'antigravity', operation='close', execution_id=eid, force=True,
+                decider={'kind': 'dan', 'ref': 'timeout test', 'attested': False}, timeout=0.3)
             assert res['closed'] is False and res['timed_out'] is True
-            assert res['owner'] == 'owned'
+            assert res['close']['state'] == 'closing'
+            assert res['close']['timed_out'] is True
         finally:
             await rig.finish()
     asyncio.run(scenario_timeout())
@@ -749,11 +760,12 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
         out = []
         exit_code = oc_agy.wait(record['execution_id'], max_s=30, poll=1, host=LiveHost(),
                                 out=out.append, sleep=fake_sleep, clock=fake_clock)
-        assert exit_code == 0, '\n'.join(out)
-        assert len(laps) == 2
-        assert 'Adopted turn finished cleanly.' in '\n'.join(out)
+        # P2 §3.5 & §3.7 row 7: the injected step gap sets source.prefix_ok=False -> unknown phase (blocking),
+        # so wait polls to max_s and exits 5, while earlier proven deliveries inside intact prefix [0..7] stay intact.
+        assert exit_code == 5, '\n'.join(out)
+        assert len(laps) == 30
         final_state = settled_state(runtime, record['execution_id'])
-        assert final_state['phase'] == 'done'
+        assert final_state['phase'] == 'unknown'
         # Earlier proven deliveries inside intact prefix [0..7] were NOT discarded to unknown!
         assert final_state['delivery']['required_incomplete'] is False
         assert final_state['delivery']['complete'] is True

@@ -2777,8 +2777,9 @@ in the title bar to the right of the pane toggles—taking no vertical space and
 down—when `oc.sh backup status` has been red, or History's 15-minute capture failed or stale, for five
 minutes without a break; clicking it expands the full amber **WSL backup needs attention** details
 (the problem lines, "and N more", and `oc.sh backup status`) in a fixed overlay over the panes, and
-clicking again, clicking away or pressing Escape closes it. On the phone (`/m`), the same amber box stays
-under the header (joining the phone warning stack's bell when other warnings are present). Either way it
+clicking again, clicking away or pressing Escape closes it. On the phone (`/m`), it joins the one-line
+**⚠️ N warnings ▾** strip under the header, even when it is the only warning. Tap for the original
+cards in a scrollable overlay over the panes; tap again, tap outside or press Escape to close. Either way it
 reports no good run since a time, an alarm latched (check the sources, then `oc.sh backup ack`), a verify
 that failed or is overdue, or a Library copy missing, names the one command `oc.sh backup status`, and
 goes at the first good reading. A failed or late reading shows nothing; the Windows watchdog covers WSL
@@ -5704,6 +5705,13 @@ conversation's title, and the line under it says *Live · idle*, *Working* or *S
 conversation filling the middle, and the text box with its five buttons at the bottom, under every view
 (*The text box under every view* below). One scroll below, **Refine setup** and **Last original** share one
 row of toggles; each opens its panel below the row.
+
+**Header warnings** take just one amber **⚠️ N warnings ▾** strip, including a single warning.
+Tap it for the full original cards, newest arrival first, in a viewport-bounded scrollable overlay
+over the panes; opening it never changes the header height or pushes the panes down. Tap again,
+tap outside or press Escape to close. Claude renewal actions open their same private form in that
+overlay; folding it preserves the form, and a renewal remains reachable even if all warnings clear.
+Warning conditions, grace periods, text and actions are unchanged. No warnings or renewal: no strip.
 
 The Chat status under the Manager chips reserves one line, even when empty, in ordinary and
 maximized Chat. If a notice runs past the available width, tap the row (▾) for the full text;

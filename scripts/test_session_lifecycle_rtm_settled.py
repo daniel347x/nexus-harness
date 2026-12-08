@@ -12,7 +12,7 @@ import oc_agy
 import oc_claude
 import oc_seat
 from claude_headless import collection
-from claude_headless.antigravity import idle_blocker, phase
+from claude_headless.antigravity import idle_blocker, work_status
 from engine import switchboard
 from test_agy_feed import delivery, execution
 from test_session_lifecycle_phases import CC, MID, OC
@@ -47,7 +47,10 @@ ROWS = [
 def test_three_runtime_settled_table(monkeypatch, neon_facts, claude_facts, shells, inbox, settled, phases):
     monkeypatch.setattr(oc_claude, "_owned_watches", lambda _: 0)
     monkeypatch.setattr(switchboard, "owned_watches", lambda _: 0)
-    neon = execution(**deepcopy(neon_facts))
+    neon = execution(
+        schedule_scan={'requests': {}, 'prefix_through': -1, 'live_from': 0},
+        schedule_denied=[],
+        **deepcopy(neon_facts))
     report = delivery()
     record = {
         "execution_id": CC, "generation": 1, "owner": "host", "state": "ready",
@@ -74,7 +77,7 @@ def test_three_runtime_settled_table(monkeypatch, neon_facts, claude_facts, shel
     close = idle_blocker(neon, include_tasks=True)
     assert (close is None) is settled
     assert (not oc_agy.socket_occupied(neon)) is settled
-    neon_phase = phase(neon, report)
+    neon_phase = work_status(neon, report)['phase']  # P2 H2.1-wire: the one card/1 phase function
     assert (neon_phase == "done") is settled
     # T3's honest distinction: a registered background task admits Send but
     # refuses close. A pending wake blocks both; settled work admits both.

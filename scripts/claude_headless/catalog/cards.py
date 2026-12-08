@@ -202,7 +202,13 @@ class Cards:
             schema.meta_set(self.db, 'version', 0)
         if schema.meta_get(self.db, 'reader') is None:
             schema.meta_set(self.db, 'reader', 'off')
-        schema.meta_set(self.db, 'collection_threshold', json.dumps(host.collection_threshold))
+        collector = getattr(host, 'collector', None)
+        if collector is not None:
+            from session_card import CLASSES
+            thresholds = {cls: collector.grace_for(cls) for cls in CLASSES}
+        else:
+            thresholds = getattr(host, 'collection_threshold', 10800)
+        schema.meta_set(self.db, 'collection_threshold', json.dumps(thresholds))
         epoch = self.db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
         epoch = '0' if epoch is None or epoch[0] is None else str(epoch[0])
         if (schema.meta_get(self.db, 'store_epoch') or '0') != epoch:

@@ -1,0 +1,555 @@
+"""The host owns a close after admission. A caller owns only its shielded wait.
+
+One terminal path for Neon and Claude: the runtime's own close act, bounded
+escalation, witnessed exit, census, then an idempotent generation release.
+"""
+import asyncio
+import contextlib
+import copy
+import os
+import signal
+import time
+
+from session_card import add_item, decider, end_item, item
+from . import census
+
+RPC_S = 30
+TERM_S = 10
+KILL_S = 10
+RELEASE_STUCK_S = 300
+ENTRIES = ('registry', 'tasks', 'readers', 'syncer_watch', 'owner_lock')
+
+
+def served(host):
+    """The listener has bound: release pending lifecycle work, with no pass or store read."""
+    event = getattr(host, '_lifecycle_served', None)
+    if event is not None:
+        event.set()
+
+
+async def _after_serve(owner, session):
+    host = getattr(session, 'host', getattr(owner, 'host', owner))
+    if ((getattr(session, 'adopted', False) or session.record.get('close_pending'))
+            and hasattr(host, 'server') and host.server is None):
+        event = getattr(host, '_lifecycle_served', None)
+        if event is None:
+            event = host._lifecycle_served = asyncio.Event()
+        await event.wait()
+
+
+def _neon(session):
+    return 'host_uuid' in session.record
+
+
+def _merge_items(current, record):
+    """A late release changes its own items without losing a later hook or collector item."""
+    rows = copy.deepcopy(current.get('items') or [])
+    index = {(tuple(row['key']), row['raised_at']): row for row in rows}
+    for row in record.get('items') or ():
+        key = (tuple(row['key']), row['raised_at'])
+        if key not in index:
+            rows.append(copy.deepcopy(row))
+        elif row.get('disposed') is not None:
+            index[key]['disposed'] = copy.deepcopy(row['disposed'])
+    current['items'] = rows
+
+
+def _store_of(session):
+    store = getattr(session, 'store', None)
+    if store is not None:
+        return store
+    owner = getattr(session, 'host', None) or getattr(session, 'runtime', None)
+    return getattr(owner, 'store', None) if owner is not None else None
+
+
+@contextlib.contextmanager
+def _deferred(store):
+    if store is not None and hasattr(store, 'deferred'):
+        with store.deferred():
+            yield
+    else:
+        yield
+
+
+@contextlib.contextmanager
+def _batch(store):
+    if store is not None and hasattr(store, 'batch'):
+        with _deferred(store), store.batch(defer_sync=True):
+            yield
+    else:
+        with _deferred(store):
+            yield
+
+
+def _save(session):
+    record = session.record
+    store = _store_of(session)
+    with _deferred(store):
+        if store is not None:
+            current = (store.agy_get('execution', session.sid) if _neon(session)
+                       else store.get('sessions', session.sid))
+            if current and current.get('generation') != record['generation']:
+                # A resumed generation owns the record now. Its predecessor may finish releasing,
+                # but must never overwrite the new process, binding, inputs or close.
+                owner = getattr(session, 'runtime', None) if _neon(session) else getattr(session, 'host', None)
+                active = getattr(owner, 'sessions', {}).get(session.sid)
+                if active is not None and active.record.get('generation') == current['generation']:
+                    current = active.record
+                release = current.get('release') or {}
+                previous = [row for row in release.get('previous') or () if row.get('outstanding')
+                            and row['generation'] != record['generation']]
+                if release.get('generation') != current['generation']:
+                    if release.get('outstanding') and release.get('generation') != record['generation']:
+                        previous.append({key: copy.deepcopy(value) for key, value in release.items() if key != 'previous'})
+                    release = current['release'] = {'generation': current['generation'],
+                        'outstanding': [], 'released_at': None}
+                if (record.get('release') or {}).get('outstanding'):
+                    previous.append({key: copy.deepcopy(value) for key, value in record['release'].items()
+                                     if key != 'previous'})
+                release['previous'] = previous
+                _merge_items(current, record)
+                for generation in current.get('generation_history') or ():
+                    if generation.get('generation') == record['generation']:
+                        generation['close'] = copy.deepcopy(record.get('close'))
+                        generation['release'] = copy.deepcopy(record.get('release'))
+                if _neon(session):
+                    store.agy_put('execution', session.sid, current)
+                else:
+                    store.put('sessions', session.sid, current)
+                return
+            if current and getattr(session, '_release_detached', False):
+                # The registry was released; later owner reconciliation owns state/owner.
+                # Finishing local descriptors must not roll that newer evidence back.
+                current.update(close=copy.deepcopy(record.get('close')), release=copy.deepcopy(record.get('release')))
+                if (current.get('state'), current.get('owner')) == getattr(session, '_release_saved_state', None):
+                    current.update(state=record.get('state'), owner=record.get('owner'))
+                    session._release_saved_state = (current.get('state'), current.get('owner'))
+                if record.get('start_failure'):
+                    current['start_failure'] = copy.deepcopy(record['start_failure'])
+                _merge_items(current, record)
+                if _neon(session):
+                    store.agy_put('execution', session.sid, current)
+                else:
+                    store.put('sessions', session.sid, current)
+                return
+        if _neon(session):
+            session.save()
+        else:
+            session.update()
+
+
+def _state(owner):
+    for name in ('close_tasks', 'release_tasks', 'releasing'):
+        if not hasattr(owner, name):
+            setattr(owner, name, {})
+
+
+def _close(session, **changes):
+    record = session.record
+    value = {'state': 'closing', 'step': 'rpc', 'generation': record['generation'],
+             'timed_out': False, 'finished_by': None, 'decider': decider('unknown'),
+             'requested_at': time.time(), 'closed_at': None, **(record.get('close') or {})}
+    if value['state'] == 'none':
+        value.update(state='closing', step='rpc', requested_at=time.time())
+    if value.get('decider') is None:
+        value['decider'] = decider('unknown')
+    value.update(changes)
+    record['close'] = value
+    _save(session)
+    return value
+
+
+def raise_item(session, reason, detail):
+    record = session.record
+    record['items'] = add_item(record.get('items'), item(
+        record['execution_id'], record['generation'], reason, raised_at=time.time(), detail=detail))
+    _save(session)
+
+
+def _end_items(session, reasons):
+    session.record['items'] = [
+        end_item(entry, at=time.time()) if entry.get('disposed') is None and entry.get('reason') in reasons else entry
+        for entry in session.record.get('items') or ()]
+
+
+def _alive(record):
+    return census.frontend_alive(record)
+
+
+def _signal(proof, sig):
+    """Confirm pid, start ticks and boot at the signal's instant; never signal a reused pid."""
+    from .host import witness
+    if not proof or witness(proof['pid']) != proof:
+        return False
+    try:
+        os.kill(proof['pid'], sig)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _witness_targets_alive(session):
+    if _alive(session.record):
+        return True
+    binding_hash, env_name = census.binding_of(session.record)
+    return any(census._remaining([row]) and census._bound(row['pid'], binding_hash, env_name)
+               for row in getattr(session, '_close_bound_targets', ()))
+
+
+async def _wait_exit(owner, session, seconds):
+    """A process wait is shielded too: a step bound never cancels the exit observer."""
+    process = session.process
+    if process is not None:
+        if process.returncode is not None:
+            return True
+        task = asyncio.create_task(process.wait())
+        try:
+            await asyncio.wait_for(asyncio.shield(task), seconds)
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            if not task.done():
+                # Only our wrapper is retired, never process.wait's underlying pidfd/exit observer.
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    until = time.monotonic() + seconds
+    while await asyncio.to_thread(_witness_targets_alive, session):
+        if time.monotonic() >= until:
+            return False
+        await asyncio.sleep(min(.05, max(0, until - time.monotonic())))
+    return True
+
+
+# @beacon[
+#   id=opc@close_task.start,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Create and retain the one host-owned close task per session; a duplicate returns the existing task for a shielded wait and starts no second act.,
+# ]
+def start(owner, session, *, first_step='rpc'):
+    """Admission's task constructor; H2.4 awaits this returned task with shield, never cancels it."""
+    _state(owner)
+    existing = owner.close_tasks.get(session.sid)
+    if existing is not None and not existing.done():
+        return existing
+    task = asyncio.create_task(run(owner, session, first_step=first_step),
+                               name=f"close {session.record['execution_id']} generation {session.record['generation']}")
+    owner.close_tasks[session.sid] = task
+
+    def finished(done):
+        if owner.close_tasks.get(session.sid) is done:
+            owner.close_tasks.pop(session.sid, None)
+        if not done.cancelled() and done.exception() is not None:
+            with _deferred(_store_of(session)):
+                session.event('close_task_failed', {'error': type(done.exception()).__name__})
+    task.add_done_callback(finished)
+    return task
+
+
+async def _census(owner, session):
+    record = copy.deepcopy(session.record)
+    if not _neon(session) and getattr(owner, 'root', None):
+        record['owner_lock_path'] = str(owner.root / session.sid / 'owner.lock')
+    found = await asyncio.to_thread(census.snapshot, record)
+    bound_pids = {row['pid'] for row in found['processes']} | {record.get('pid')}
+    own_defunct = [row for row in found['defunct_children'] if row['pid'] in bound_pids]
+    if found['processes'] or own_defunct:
+        with _batch(_store_of(session)):
+            if found['processes']:
+                raise_item(session, 'orphan_descendant', {'processes': found['processes'][:8],
+                                                        'count': len(found['processes'])})
+            if own_defunct:
+                raise_item(session, 'defunct_child', {'processes': own_defunct[:8], 'count': len(own_defunct)})
+    outcomes = await asyncio.to_thread(census.end_orphans, record)
+    if outcomes:
+        with _batch(_store_of(session)):
+            session.event('orphans_ended', {'processes': outcomes,
+                'decider': decider('collector', 'census:orphans', attested=True)})
+            stuck = [row for row in outcomes if row['outcome'] == 'close_stuck']
+            if stuck:
+                raise_item(session, 'close_stuck', {'processes': stuck[:20], 'step': 'kill'})
+    host = getattr(session, 'host', owner)
+    live_sessions = [*getattr(host, 'sessions', {}).values(),
+                     *getattr(getattr(host, 'antigravity', None), 'sessions', {}).values()]
+    live_sessions += list(owner.sessions.values())
+    all_live = [getattr(s.process, 'pid', None) for s in live_sessions
+                if s.process is not None and getattr(s.process, 'returncode', None) is None]
+    reaped = await asyncio.to_thread(census.reap_defunct, found['defunct_children'], live_pids=all_live)
+    found = await asyncio.to_thread(census.snapshot, record)
+    owner.defunct_children = [row for row in found['defunct_children'] if row['pid'] not in reaped]
+    if not found['processes']:
+        _end_items(session, {'orphan_descendant'})
+    if not found['defunct_children']:
+        _end_items(session, {'defunct_child'})
+    if _neon(session):
+        from .antigravity import owner_evidence
+        evidence = await asyncio.to_thread(owner_evidence, session.record)
+        evidence.update(census_checked=True, binding_processes=len(found['processes']),
+            frontend='absent' if evidence.get('process_absent') else 'alive',
+            lock_holders=[{'pid': row['pid'], 'binding': row['binding']} for row in found['lock_holders']])
+        session.record['owner_evidence'] = evidence
+    _save(session)
+    return found
+
+
+async def census_once(owner, session):
+    """One census owner, shared by the normal exit path and the close task."""
+    await _after_serve(owner, session)
+    task = getattr(session, '_exit_census_task', None)
+    if task is None:
+        task = session._exit_census_task = asyncio.create_task(_census(owner, session))
+    return await asyncio.shield(task)
+
+
+def begin_release(owner, session):
+    """The exit witness starts its checklist before any drain can wait on an inherited pipe."""
+    _state(owner)
+    key = (session.sid, session.record['generation'])
+    if key not in owner.releasing:
+        prior = session.record.get('release') or {}
+        previous = [copy.deepcopy(row) for row in prior.get('previous') or () if row.get('outstanding')]
+        if prior.get('generation') != session.record['generation'] and prior.get('outstanding'):
+            previous.append({key: copy.deepcopy(value) for key, value in prior.items() if key != 'previous'})
+        session.record['release'] = {'generation': session.record['generation'],
+                                    'outstanding': list(ENTRIES), 'released_at': None, 'previous': previous}
+        if _neon(session):
+            session.record['state'] = 'closing'  # reconstruct must finish an interrupted natural-exit release too
+        session._release_drained = False
+        owner.releasing[key] = session
+        _close(session, state='closing', step='release')
+
+
+# @beacon[
+#   id=opc@close_task.release_tick,
+#   slice_labels=opc-session-lifecycle,opc-host-core,
+#   kind=ast,
+#   comment=Drive outstanding generation release entries without native traffic; preserve newer generations and late items, batch each session's checklist advance and Catalog touch into one deferred Syncer commit, mark released when empty and raise one release_stuck after five minutes.,
+# ]
+def release_tick(owner):
+    """One synchronous checklist pass; Host.lifecycle_tick calls it each second without native traffic."""
+    _state(owner)
+    for key, session in list(owner.releasing.items()):
+        record = session.record
+        release = record['release']
+        outstanding = list(release['outstanding'])
+        before = list(outstanding)
+        current = asyncio.current_task()
+        store = _store_of(session)
+        if not getattr(session, '_release_drained', True):
+            if time.time() - record.get('exited_at', time.time()) >= RELEASE_STUCK_S:
+                with _batch(store):
+                    raise_item(session, 'release_stuck', {'outstanding': outstanding})
+            continue
+        detached_now = False
+        if 'registry' in outstanding:
+            if owner.sessions.get(session.sid) is session:
+                owner.sessions.pop(session.sid)
+                detached_now = True
+            session._release_saved_state = (record.get('state'), record.get('owner'))
+            session._release_detached = True
+            outstanding.remove('registry')
+        if 'tasks' in outstanding:
+            tasks = [task for task in getattr(session, 'tasks', ()) if task is not None and task is not current]
+            tasks += list(getattr(session, 'prompt_tasks', {}).values())
+            tasks += list(getattr(session, 'control_tasks', ()))
+            exit_task = getattr(session, '_exit_task', None)
+            tasks = [task for task in tasks if task is not exit_task and task is not current]
+            for task in tasks:
+                if not task.done() and (_neon(session) or task not in getattr(session, 'tasks', ())):
+                    task.cancel()
+            setup = getattr(owner, 'setup_tasks', {}).get(session.sid)
+            if setup is not None and setup.done():
+                owner.setup_tasks.pop(session.sid, None)
+            if all(task.done() for task in tasks):
+                outstanding.remove('tasks')
+        if 'readers' in outstanding:
+            try:
+                if session.process is not None and hasattr(session.process, 'close_readers'):
+                    session.process.close_readers()
+                outstanding.remove('readers')
+            except OSError:
+                pass  # named as outstanding; a later tick retries the descriptor release, not the close
+        if 'owner_lock' in outstanding:
+            try:
+                if getattr(session, 'lock_fd', None) is not None:
+                    os.close(session.lock_fd)
+                    session.lock_fd = None
+                outstanding.remove('owner_lock')
+            except OSError:
+                pass
+        if 'syncer_watch' in outstanding:
+            syncer = getattr(getattr(session, 'host', owner), 'syncer', None)
+            if syncer is None:
+                outstanding.remove('syncer_watch')
+            elif hasattr(syncer, 'entries'):
+                readers = {id(getattr(session.process, name, None)) for name in ('stdout', 'stderr')}
+                # Syncer._tick owns retiring a watch and any last unsynced bytes. Never steal its fd.
+                if not readers.intersection(syncer.entries):
+                    outstanding.remove('syncer_watch')
+        stuck = bool(outstanding) and time.time() - record.get('exited_at', time.time()) >= RELEASE_STUCK_S
+        if detached_now or outstanding != before or not outstanding or stuck:
+            with _batch(store):
+                if detached_now and getattr(owner, 'catalog', None) is not None:
+                    owner.catalog.touch(session.sid)
+                if outstanding != before:
+                    release['outstanding'] = outstanding
+                if not outstanding:
+                    release['released_at'] = time.time()
+                    _end_items(session, {'release_stuck'})
+                    record['state'] = 'closed' if _neon(session) else 'exited'
+                    if isinstance(record.get('start_failure'), dict):
+                        record['start_failure']['closed'] = True
+                    record.pop('close_pending', None)
+                    _close(session, state='closed', step=None, closed_at=time.time())
+                    owner.releasing.pop(key, None)
+                else:
+                    if outstanding != before:
+                        _save(session)
+                    if stuck:
+                        raise_item(session, 'release_stuck', {'outstanding': outstanding})
+
+
+# @beacon[
+#   id=opc@close_task.terminal,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=The shared terminal owner for an exit observer and its close task: one binding census, settled drains, checked owner evidence and an idempotent per-generation release checklist batched into single deferred Syncer commits.,
+# ]
+async def terminal(owner, session, *, finished_by='natural_exit'):
+    """The exit observer and close task share this one census-and-release owner per generation."""
+    _state(owner)
+    released = session.record.get('release') or {}
+    if released.get('generation') == session.record['generation'] and released.get('released_at') is not None:
+        return
+    key = (session.sid, session.record['generation'])
+    existing = owner.release_tasks.get(key)
+    if existing is None:
+        async def finish():
+            record = session.record
+            store = _store_of(session)
+            with _batch(store):
+                record.setdefault('exited_at', time.time())
+                begin_release(owner, session)
+                _close(session, step='release', finished_by=finished_by)
+            found = await census_once(owner, session)  # ends binding orphans before they can hold an output pipe forever
+            drains = [task for task in getattr(session, 'tasks', ())[1:3] if task is not None]
+            if drains:
+                await asyncio.gather(*drains, return_exceptions=True)
+            session._release_drained = True
+            if getattr(session, 'lock_fd', None) is not None:
+                os.close(session.lock_fd)
+                session.lock_fd = None
+            if _neon(session):
+                from .antigravity import owner_evidence
+                previous = record.get('owner_evidence') or {}
+                fresh = await asyncio.to_thread(owner_evidence, record)
+                fresh.update(census_checked=previous.get('census_checked', False),
+                    binding_processes=previous.get('binding_processes'),
+                    frontend='absent' if fresh.get('process_absent') else 'alive',
+                    lock_holders=[])
+                if fresh.get('lock_held') is True:
+                    found = await asyncio.to_thread(census.snapshot, record)
+                    fresh['lock_holders'] = [{'pid': row['pid'], 'binding': row['binding']}
+                                             for row in found['lock_holders']]
+                record['owner_evidence'] = fresh
+            with _batch(store):
+                record['owner'] = 'gone'
+                evidence = record.get('owner_evidence') or {}
+                if not evidence.get('binding_processes'):
+                    _end_items(session, {'close_stuck'})
+                if _neon(session) and evidence.get('lock_held') is True:
+                    record['owner'] = 'unknown'
+                    raise_item(session, 'owner_uncertain', {'frontend': evidence.get('frontend', 'absent'),
+                        'lock_holders': evidence.get('lock_holders', [])[:8]})
+                elif not _neon(session) and session.process is None and any(
+                        row['pid'] != os.getpid() for row in ((found or {}).get('lock_holders') or ())):
+                    record['owner'] = 'unknown'
+                    raise_item(session, 'owner_uncertain', {'frontend': 'absent',
+                        'lock_holders': [{'pid': row['pid'], 'binding': row['binding']}
+                                         for row in found['lock_holders'][:8]]})
+                else:
+                    _end_items(session, {'owner_uncertain'})
+                _save(session)
+                release_tick(owner)
+            while key in owner.releasing:
+                await asyncio.sleep(1)
+                release_tick(owner)
+        existing = owner.release_tasks[key] = asyncio.create_task(finish())
+        existing.add_done_callback(lambda done: owner.release_tasks.pop(key, None))
+    await asyncio.shield(existing)
+
+
+# @beacon[
+#   id=opc@close_task.run,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=The host-owned close for both runtimes, after serve: native close act, SIGTERM, SIGKILL, exit, census and release; never reopened or cancelled by a caller; terminate by witness for a process the host does not hold.,
+# ]
+async def run(owner, session, first_step='rpc'):
+    """Finish one admitted generation; rpc is Neon session/close or Claude's already queued end of input."""
+    await _after_serve(owner, session)
+    record = session.record
+    changes = {'step': first_step}
+    if record.get('close_pending') in ('setup_failed', 'abandoned'):
+        changes['decider'] = decider('collector', record['close_pending'], attested=True)
+    _close(session, **changes)
+    if hasattr(session, 'durable'):
+        await session.durable()
+    process = session.process
+    alive = (process.returncode is None if process is not None else await asyncio.to_thread(_alive, record))
+    finished_by = 'natural_exit'
+    if alive:
+        if first_step == 'rpc' and _neon(session):
+            try:
+                await asyncio.wait_for(session.rpc('session/close', {'sessionId': record.get('native_session_id')}),
+                                       RPC_S)
+                finished_by = 'reply'
+            except Exception:
+                finished_by = 'rpc_bound'
+        elif first_step == 'rpc':
+            await session.input_ended.wait()  # writer's stdin_closed, never the admission or a queued end_session
+            if await _wait_exit(owner, session, RPC_S):
+                alive = False
+        if process is not None and process.returncode is not None:
+            alive, finished_by = False, 'natural_exit'
+        if alive:
+            _close(session, step='terminate')
+            if process is not None and getattr(process, 'stdin', None) is not None:
+                process.stdin.close()
+            bound_targets = []
+            if process is None:
+                snap_record = copy.deepcopy(record)
+                if not _neon(session) and getattr(owner, 'root', None):
+                    snap_record['owner_lock_path'] = str(owner.root / session.sid / 'owner.lock')
+                found = await asyncio.to_thread(census.snapshot, snap_record)
+                bound_targets = [row for row in found['processes']
+                                 if row['pid'] != record.get('pid') and row['state'] != 'Z']
+                session._close_bound_targets = bound_targets
+            binding_hash, env_name = census.binding_of(record)
+            for step, sig, bound, by in (('terminate', signal.SIGTERM, TERM_S, 'sigterm'),
+                                         ('kill', signal.SIGKILL, KILL_S, 'sigkill')):
+                _close(session, step=step)
+                sent = False
+                sent = await asyncio.to_thread(_signal, record.get('process_witness'), sig)
+                for row in bound_targets:
+                    sent = await asyncio.to_thread(census._signal_bound, row, binding_hash, env_name, sig) or sent
+                if sent:
+                    finished_by = by
+                if await _wait_exit(owner, session, bound):
+                    break
+            else:
+                raise_item(session, 'close_stuck', {'pid': record.get('pid'),
+                    'start_ticks': (record.get('process_witness') or {}).get('start_ticks'), 'step': 'kill'})
+                while not await _wait_exit(owner, session, 3600):
+                    await asyncio.sleep(0)  # no further signal; only the kernel can end this process
+    elif not record.get('process_witness'):
+        finished_by = 'abandoned' if record.get('close_pending') == 'abandoned' else 'no_process'
+    if first_step == 'release':
+        finished_by = 'reconstruct'
+    _close(session, step='exit', finished_by=finished_by)
+    record.setdefault('exited_at', time.time())
+    if _neon(session) and process is not None and len(session.tasks) >= 4:
+        await asyncio.shield(session.tasks[3])  # the ordinary exit path owns its final projection and receipts
+    await terminal(owner, session, finished_by=finished_by)
+    _close(session, finished_by=finished_by)

@@ -10,7 +10,8 @@
     throw new Error(name + ' did not settle');
   }
   const MIN = 60000, T0 = Date.UTC(2026, 11, 1, 12);
-  for (const [kind, width] of [['phone', 390], ['phone', 375], ['desktop', 1200]]) {
+  for (const [kind, width, height] of [['phone', 390, 844], ['phone', 375, 667],
+    ['phone', 320, 568], ['phone', 667, 375], ['desktop', 1200, 844]]) {
     const check = (name, ok) => {
       checks.push({name: kind + ' ' + width + ' px: ' + name, passed: !!ok});
       if (!ok) throw new Error(name);
@@ -54,6 +55,7 @@
         sessionStorage.clear();
       <\/script>`;
       frame.style.width = width + 'px';
+      frame.style.height = height + 'px';
       const loaded = new Promise(resolve => { frame.onload = resolve; });
       frame.srcdoc = source.replace('<head>', '<head><base href="' + base.href + '">')
         .replace(/href="\/(?!\/)/g, 'href="' + base.href)
@@ -65,7 +67,9 @@
       const bell = d.querySelector('[data-phone-warning-toggle]');
       const controller = w.OCAccounts.get(d.querySelector('[data-oc-accounts]'));
       const rows = () => [...d.querySelectorAll('.claude-login-warning')];
-      const shown = () => rows().filter(row => w.getComputedStyle(row).display !== 'none');
+      const shown = () => rows().filter(row => row.getClientRects().length > 0);
+      const rect = node => node.getBoundingClientRect();
+      const header = d.getElementById('m-top'), panes = d.getElementById('m-chat-view');
       const refresh = async () => { fx.now += 1000; await controller.refresh(false); await Promise.all(fx.polls.map(fn => fn())); await pause(20); };
       await until(() => controller.state.status && fx.polls.length, 'warning readers');
       check('unknown account health and backup keep their existing five-minute grace', rows().length === 0);
@@ -75,26 +79,35 @@
         rows().filter(row => row.textContent.includes('sign-in health unknown')).length === 2 &&
         rows().some(row => row.textContent.includes('WSL backup needs attention')));
       if (kind === 'desktop') {
-        check('desktop keeps three full boxes with no stack owner or bell', !root && !bell && shown().length === 3 &&
-          rows().every(row => w.getComputedStyle(row.querySelector('.claude-login-actions')).display !== 'none'));
+        check('desktop keeps its full Claude boxes and compact backup item, with no phone stack',
+          !root && !bell && shown().length === 2 &&
+          d.querySelector('[data-backup-warning-toggle]').getAttribute('aria-expanded') === 'false' &&
+          d.querySelector('[data-backup-warning-panel]').hidden);
         check('desktop warning reads remain inert and error-free', fx.errors.length === 0);
         continue;
       }
-      check('collapsed by default: one newest headline and a bell count of three',
-        !root.hidden && root.dataset.expanded === 'false' && shown().length === 1 &&
-        shown()[0].textContent.includes('WSL backup needs attention') && !bell.hidden &&
-        bell.textContent.includes('3') && bell.getAttribute('aria-expanded') === 'false');
+      check('collapsed by default: one amber count strip and no visible warning cards',
+        !root.hidden && root.dataset.expanded === 'false' && shown().length === 0 && !bell.hidden &&
+        bell.textContent === '⚠️ 3 warnings ▾' && bell.getAttribute('aria-expanded') === 'false' &&
+        w.getComputedStyle(bell).backgroundColor === 'rgb(53, 39, 19)');
       check('the collapsed stack costs one line and stays inside the phone width',
         root.getBoundingClientRect().height <= 40 && d.documentElement.scrollWidth <= width + 1);
       const originals = rows().map(row => ({row, text: row.textContent, action: row.querySelector('.claude-login-actions')}));
+      const headerHeight = rect(header).height, paneTop = rect(panes).top;
       bell.click();
       check('one tap expands every warning and exposes its unchanged text and actions',
         bell.getAttribute('aria-expanded') === 'true' && shown().length === 3 &&
         originals.every(({row, text, action}) => row.isConnected && row.textContent === text &&
           row.querySelector('.claude-login-actions') === action && w.getComputedStyle(action).display !== 'none'));
-      check('expanded warnings scroll within the bounded height, with the bell outside the scroller',
-        list.scrollHeight > list.clientHeight && list.clientHeight <= Math.min(0.45 * w.innerHeight, 360) + 1 &&
-        w.getComputedStyle(list).overflowY === 'auto' && !list.contains(bell));
+      check('expanded warnings scroll in a contained overlay without moving the header or panes',
+        list.scrollHeight > list.clientHeight && list.clientHeight <= 0.6 * w.innerHeight + 1 &&
+        w.getComputedStyle(list).overflowY === 'auto' && w.getComputedStyle(list).position === 'fixed' &&
+        rect(list).top >= rect(bell).bottom && rect(list).bottom <= w.innerHeight &&
+        rect(list).left >= 0 && rect(list).right <= width + 1 && !list.contains(bell) &&
+        rect(header).height === headerHeight && rect(panes).top === paneTop);
+      const backup = rows().find(row => row.textContent.includes('WSL backup needs attention'));
+      const arrivalOrder = row => Number(row.style.order);
+      check('newest warning leads the opened list', arrivalOrder(backup) < Math.min(...rows().filter(row => row !== backup).map(arrivalOrder)));
       list.scrollTop = list.scrollHeight;
       await pause(20);
       check('the expanded list can scroll to the backup command', list.scrollTop > 0 &&
@@ -109,11 +122,24 @@
         panel.querySelector('input').type === 'password' &&
         fx.requests.some(request => request.action === 'start' && request.account === 'work'));
       bell.click();
-      check('the second tap collapses to one again without hiding an open private form',
-        shown().length === 1 && root.dataset.expanded === 'false' && !panel.hidden &&
-        w.getComputedStyle(panel).display !== 'none');
+      check('the second tap collapses to one strip while preserving the private form',
+        shown().length === 0 && root.dataset.expanded === 'false' && !panel.hidden &&
+        panel.getClientRects().length === 0 && rect(header).height === headerHeight);
+      bell.click();
+      check('reopening restores the same private form and its named authorization link',
+        panel.getClientRects().length > 0 && panel.querySelector('input').type === 'password' &&
+        panel.textContent.includes('work@example.test'));
       panel.querySelector('.claude-renewal-top button').click();
       check('Close still clears the private form, not the warning', panel.hidden && rows().length === 3);
+      panes.dispatchEvent(new w.PointerEvent('pointerdown', {bubbles: true}));
+      check('an outside tap closes the overlay without moving panes',
+        root.dataset.expanded === 'false' && rect(panes).top === paneTop);
+      bell.click();
+      list.querySelector('code').click();
+      check('a tap inside the list leaves it open', root.dataset.expanded === 'true');
+      d.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+      check('Escape closes the overlay and returns focus to its strip',
+        root.dataset.expanded === 'false' && d.activeElement === bell);
 
       // A new standard row needs no stack-specific registration. It leaves without changing any source owner.
       const future = d.createElement('div');
@@ -121,11 +147,16 @@
       future.innerHTML = '<div><strong>A future header warning</strong><div class="claude-login-dates">Its own details</div></div><div class="claude-login-actions"><button type="button">Its own action</button></div>';
       d.querySelector('[data-claude-login-header]').after(future);
       await until(() => bell.textContent.includes('4'), 'new warning count');
-      check('a newly mounted warning joins for free and becomes the folded headline', shown().length === 1 && shown()[0] === future);
+      check('a newly mounted warning joins without enlarging the strip or opening the overlay',
+        shown().length === 0 && root.dataset.expanded === 'false' && rect(header).height === headerHeight);
+      bell.click();
+      check('a newly mounted warning leads the opened list without registration',
+        arrivalOrder(future) < Math.min(...rows().filter(row => row !== future).map(arrivalOrder)));
       future.remove();
       await until(() => bell.textContent.includes('3'), 'removed warning count');
-      check('a removed warning leaves the count and restores the newest surviving headline',
-        shown().length === 1 && shown()[0].textContent.includes('WSL backup needs attention'));
+      check('a removed warning leaves the count without closing the opened list',
+        shown().length === 3 && root.dataset.expanded === 'true');
+      bell.click();
 
       // The annual palette is not amber, but it belongs to this same persistent header stack.
       fx.annual = {phase: 'expired', revision: 'a'.repeat(32),
@@ -135,13 +166,16 @@
       await until(() => rows().length === 4 && bell.textContent.includes('4'), 'annual warning count');
       const annual = d.querySelector('[data-login-mode="annual"]');
       check('a newly due annual warning joins with its own violet palette and action',
-        shown().length === 1 && shown()[0] === annual &&
+        shown().length === 0 && root.dataset.expanded === 'false' &&
         annual.querySelector('button').textContent === 'Renew annual token');
       // Monthly DOM rows were repainted with the annual arrival; existing backup and credential arrivals persist.
       bell.click();
       check('annual and monthly warning palettes remain distinct after expansion',
         w.getComputedStyle(annual).backgroundColor !==
           w.getComputedStyle(d.querySelector('[data-login-label="work"][data-login-mode="monthly"]')).backgroundColor);
+      check('credential repaints retain earlier arrivals rather than making monthly warnings newest',
+        arrivalOrder(annual) < arrivalOrder(backup) &&
+        arrivalOrder(backup) < arrivalOrder(d.querySelector('[data-login-label="work"][data-login-mode="monthly"]')));
       fx.annual = {phase: 'stored', revision: 'b'.repeat(32),
         minted_at: new Date(T0).toISOString(), deadline: new Date(T0 + 365 * 86400000).toISOString(),
         warn_at: new Date(T0 + 351 * 86400000).toISOString()};
@@ -150,15 +184,46 @@
       await refresh();
       await until(() => rows().length === 1, 'cleared warnings');
       const lone = rows()[0];
-      check('cleared warnings leave immediately; one warning has no bell and keeps its full box',
-        bell.hidden && root.dataset.expanded === 'false' && !root.hidden && shown().length === 1 &&
-        lone.textContent.includes('Claude personal') &&
-        w.getComputedStyle(lone.querySelector('.claude-login-dates')).display !== 'none' &&
-        w.getComputedStyle(lone.querySelector('.claude-login-actions')).display !== 'none');
+      check('cleared warnings leave immediately without collapsing an opened list at one warning',
+        !bell.hidden && root.dataset.expanded === 'true' && shown().length === 1 && lone.textContent.includes('Claude personal'));
+      bell.click();
+      check('a single Claude warning also collapses to exactly one strip',
+        bell.textContent === '⚠️ 1 warning ▾' && shown().length === 0 && rect(root).height <= 40);
+      bell.click();
+      lone.querySelector('button').click();
+      await until(() => panel.textContent.includes('personal@example.test') && !panel.querySelector('.claude-renewal-authorize').hidden, 'personal renewal');
       fx.healthy.add('personal');
       await refresh();
+      check('a private renewal stays reachable after the last warning clears',
+        rows().length === 0 && !root.hidden && !panel.hidden && panel.getClientRects().length > 0);
+      bell.click();
+      check('renewal-only state still folds to one line without cancelling the flow',
+        bell.textContent === 'Claude renewal ▾' && rect(root).height <= 40 && !panel.hidden);
+      bell.click();
+      panel.querySelector('.claude-renewal-top button').click();
       await until(() => root.hidden, 'empty stack');
       check('an empty stack disappears completely', rows().length === 0 && root.hidden);
+      // Context's own renewal controls must still reveal their form with no active warnings.
+      d.querySelector('[data-account-renewal-controls] button').click();
+      await until(() => !panel.hidden && root.dataset.expanded === 'true', 'Context renewal');
+      check('Context renewal opens the same overlay without needing an active warning',
+        rows().length === 0 && panel.getClientRects().length > 0);
+      panel.querySelector('.claude-renewal-top button').click();
+      await until(() => root.hidden, 'closed Context renewal');
+      // Dan's single backup warning is the original incident, not just the multi-warning path.
+      fx.green = false;
+      for (let minute = 0; minute <= 5; minute++) { fx.now += MIN; await refresh(); }
+      await until(() => rows().length === 1 && !root.hidden, 'single backup warning');
+      check('a lone backup warning starts as one strip, never the full card',
+        bell.textContent === '⚠️ 1 warning ▾' && shown().length === 0 && rect(root).height <= 40);
+      bell.click();
+      check('one tap exposes the lone backup card and its command over stationary panes',
+        shown().length === 1 && list.querySelector('code').textContent === 'oc.sh backup status' &&
+        rect(header).height === headerHeight && rect(panes).top === paneTop);
+      fx.green = true;
+      await refresh();
+      await until(() => root.hidden, 'cleared backup');
+      check('clearing the last warning closes its overlay and removes the strip', root.dataset.expanded === 'false' && shown().length === 0);
       check('only the existing warning reads and explicit private action were requested, with no errors',
         fx.errors.length === 0 && fx.requests.every(request =>
           ['/api/claude/accounts', '/api/usage', '/api/backup/status', '/api/claude/account-renewal'].includes(request.path)));

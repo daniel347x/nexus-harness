@@ -2320,8 +2320,8 @@ Source means contents, not glob/ls/find filenames, directory listings or empty/f
 searches, dynamic Python paths/conditions or unsupported output transforms get `b1_uncertain` without guessing B1.
 A follow-up job in the same session shows `carried` context, never start-up. ⚑ counts review flags (a boundary
 resting on shell parsing, or report writes before the last edit); `--full` shows each boundary's message index
-(`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, largest items (KB), helpers and every
-flag. `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
+(`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, top 5 largest items (KB), helpers and every
+flag (bounded to the newest 10 job segments by default; `--all` uncaps). `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
 Only implementers' job-context phases are classified in this default view. **The pane** shows it on every
 program-tree row (desktop sidebar and phone Programs) through `pane_program` / `pane_session`, the library entry it
 calls in-process: these same fields for implementer jobs, and for every other role only its context at each job
@@ -2353,8 +2353,9 @@ bash scripts/oc.sh telemetry --sid ses_e9fc0d8a1ffecW6yOdcvyh2Po9 --phases \
 ```
 
 `--since`/`--until` are ISO timestamps (explicit offset recommended; otherwise local time). They select **whole
-steps by request start**, inclusive/exclusive, not clipped intervals. `--full` adds each step with its stable
-`peek --index` message pin; `--json` includes those details, counts and fractional wall/active shares (`oc-telemetry-phases/2`).
+steps by request start**, inclusive/exclusive, not clipped intervals. `--full` adds step pins with their stable
+`peek --index` message pin (bounded to the newest 25 steps on one session, or newest 10 steps across the newest 10
+sessions on a program; `--all` uncaps); `--json` includes full step details, counts and fractional wall/active shares (`oc-telemetry-phases/2`).
 `peek --index` also shows stored created→completed duration in seconds, or a dash when unavailable/live.
 
 Timing uses OpenCode's stored event clocks, not token-rate estimates: wait = step created→first item created;
@@ -2683,7 +2684,7 @@ record a minute to `~/.local/state/opencode-companion/vitals/YYYY-MM-DD.jsonl`: 
 busiest), load, pressure, memory, disk, process counts, RSS and CPU by kind, the Claude host's answer time, loop lag
 and busy share over the minute, OpenCode's answer time, the Workflowy daemon's control and read times and its Windows
 CPU and memory, and session counts. It never lists sessions through the host, and it raises no alarm. Read it with
-`oc.sh vitals [--since 6h] [--slow] [--hourly] [--json]`. Every field, its unit and source, and the cost:
+`oc.sh vitals [--since 6h] [--all] [--slow] [--hourly] [--json]`. Every field, its unit and source, and the cost:
 [System vitals](vitals.md).
 
 ## What does NOT live here

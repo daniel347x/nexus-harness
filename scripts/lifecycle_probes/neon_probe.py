@@ -608,7 +608,7 @@ class AssertionRun:
         answer = self.call(
             "antigravity", operation="close", execution_id=self.eid,
             only_if_idle=not cleanup, force=cleanup, timeout=30.0,
-            **({"authority": "This lifecycle probe owns this exact execution and is closing its failed run."}
+            **({"decider": {"kind": "dan", "ref": "lifecycle_probe:neon_probe", "attested": False}}
                if cleanup else {}))
         closed_at = time.monotonic()
         after = self.census(label + " after close")

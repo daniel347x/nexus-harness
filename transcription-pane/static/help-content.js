@@ -74,7 +74,8 @@
 // Keep every line true of today's code: when a way of handing an agent work, asking it or telling it something changes,
 // change it here with the other documentation (❓ IN-APP HELP [ap:41RJSJ] in the Manager App's Dock [ap:3FAH7A]).
 window.opcHelpContent = {
-  checked: '2026-12-04 · Desk routing icons, Sent to you, the explanation/report slot, Generate report, the attention ring and three-line titles against `desk-history.js`, `desk-history.css`, `message-markdown.js`, `desk_history.py` and `server.py`; 2026-12-03 · compact Desk conversation messages and direct ruling links against `desk_records.py`, `message-markdown.js`, `handle-links.js`, `desk-history.js` and `glimpse.js`; shared ElevenLabs dictation against `dictation-flow.js`, `dictation.js`, `boom-question.js`, `note-editor.js` and `reply.js`; the boom question window’s model and thinking-level pickers against `boom_bridge.py`, `boom.js`, `boom-question.js` and `oc_view_research.py`/`oc_view_answer.py`/`gpt62_launch_guard.py`; '
+  checked: '2026-12-08 · one-line phone warning strip and scrollable overlay against `phone-warning-stack.js`, `phone-warning-stack.css` and `backup-warning.js`; '
+    + '2026-12-04 · Desk routing icons, Sent to you, the explanation/report slot, Generate report, the attention ring and three-line titles against `desk-history.js`, `desk-history.css`, `message-markdown.js`, `desk_history.py` and `server.py`; 2026-12-03 · compact Desk conversation messages and direct ruling links against `desk_records.py`, `message-markdown.js`, `handle-links.js`, `desk-history.js` and `glimpse.js`; shared ElevenLabs dictation against `dictation-flow.js`, `dictation.js`, `boom-question.js`, `note-editor.js` and `reply.js`; the boom question window’s model and thinking-level pickers against `boom_bridge.py`, `boom.js`, `boom-question.js` and `oc_view_research.py`/`oc_view_answer.py`/`gpt62_launch_guard.py`; '
     + '2026-12-02 · against `scripts/oc_seat.py`, `oc_quick.py`, `oc_ask.py`, `oc_steer.py`, `oc_socket_wait.py`, `oc_view*.py`, '
     + '`scripts/claude_headless/quick_agent.py`, the Manager\'s instructions and the Program Conductor Toolkit; 2026-11-15 · `ask` against the rebuilt `oc_ask.py`, '
     + 'and the boom against the built `oc.sh view --help`: every question in tool mode, its times and costs as measured live; '
@@ -6605,8 +6606,8 @@ window.opcHelpContent = {
           {group: 'Straight to you', cat: 'ab-tell'},
           {
             id: 'ab-m-box', cat: 'ab-tell', name: 'The amber 💾 box', tag: 'in the Manager App',
-            in: 'A compact expandable amber item in the desktop title bar (right of the pane toggles, opening an overlay so it never pushes the panes down), and an amber box under the phone header, when the backup or History\'s copy has needed attention for five minutes.',
-            lives: '*WSL backup needs attention*. On desktop, click it to expand the problem lines and the one command, `oc.sh backup status`, in an overlay (click again, click away or press Escape to close). It appears only after five unbroken minutes of trouble, and goes at the first good reading.',
+            in: 'A compact expandable amber item in the desktop title bar (right of the pane toggles), or part of the one-line phone warning strip, when the backup or History\'s copy has needed attention for five minutes.',
+            lives: '*WSL backup needs attention*. Click the desktop item or tap the phone\'s **⚠️ N warnings ▾** strip for the original problem lines and the one command, `oc.sh backup status`, in a scrollable overlay over the panes. A single phone warning takes the same one line as several; tap again, tap outside or press Escape to close. It appears only after five unbroken minutes of trouble, and goes at the first good reading.',
             back: '**Once a minute**, the Manager App looks. It never acts.',
             fields: [
               ['Why five minutes', 'So that one slow or failed reading, during a restart for instance, shows nothing.'],
