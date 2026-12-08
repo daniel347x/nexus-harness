@@ -761,7 +761,7 @@ def _event_row(sid, seq, entry, hooks=None, results=None):
                 unwrapped.append(text)
             texts = unwrapped
     text = '' if tool_step else '\n'.join(texts)
-    return {
+    out = {
         'seq': seq, 'uuid': str(uuid.uuid5(uuid.UUID(sid), canonical([native, step]))),
         'kind': kind, 'scope': 'main', 'status': 'ok', 'text': text,
         'textBytes': len(text.encode('utf-8')), 'time': _entry_stamp(entry),
@@ -773,6 +773,15 @@ def _event_row(sid, seq, entry, hooks=None, results=None):
         'calls': [_step_call(entry, {} if hooks is None else hooks, {} if results is None else results)]
         if tool_step else [],
     }
+    if (row['type'], row['source']) == ('PLANNER_RESPONSE', 'MODEL') and entry.get('status') == 'DONE':
+        inp, cache_read = entry.get('input_tokens'), entry.get('cache_read_tokens')
+        if type(inp) is int and inp >= 0 and type(cache_read) is int and cache_read >= 0:
+            out_tok = entry.get('output_tokens')
+            out['usage'] = {
+                'input_tokens': inp, 'cache_read_tokens': cache_read,
+                'output_tokens': out_tok if type(out_tok) is int and out_tok >= 0 else None,
+            }
+    return out
 
 
 def _kept_rows(conn, sql, args):
@@ -832,7 +841,7 @@ def native_rows_range(store, record, *, start_step=0):
 #   id=opc-manager@Runtime.events,
 #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=A conversation page by agy_event_order range under schema_version 2 and epoch agy-rows/2: explicit user and planner prose stay unchanged; each GENERIC/MODEL tool step is an empty-text assistant carrier with one agy-step-N call enriched from first-source-generation retained hooks (a generation N1.1 retired: its hooks.bin, else hookEvidence event_not_retained) and typed retained originals; other rows keep metadata text. order_pending until the first build; never observes, sorts history, reads mutable observations or writes.,
+#   comment=A conversation page by agy_event_order range under schema_version 2 and epoch agy-rows/2: explicit user and planner prose stay unchanged, with optional stored usage ({input_tokens, cache_read_tokens, output_tokens}) attached on committed DONE PLANNER_RESPONSE/MODEL rows when integer counts exist; each GENERIC/MODEL tool step is an empty-text assistant carrier with one agy-step-N call enriched from first-source-generation retained hooks (a generation N1.1 retired: its hooks.bin, else hookEvidence event_not_retained) and typed retained originals; other rows keep metadata text. order_pending until the first build; never observes, sorts history, reads mutable observations or writes.,
 # ]
 def events_page(conn, execution_id, offset=0, limit=100):
     """One stored conversation page by range (§5.8, §6 R3; schema_version 2): read through the kept order

@@ -136,7 +136,113 @@ def session_info(session):
     return {'title': session.get('title') or '', 'agent': session.get('agent') or '',
             'parent': session.get('parentID') or md.get('parent_seat') or md.get('conductor_sid'),
             'created': (session.get('time') or {}).get('created'),
-            'claude': session['id'].startswith('cc-'), 'history': session.get('history')}
+            'claude': session['id'].startswith('cc-'),
+            'antigravity': session['id'].startswith('agy-'),
+            'history': session.get('history')}
+
+
+def agy_sessions(args: argparse.Namespace, *, _live_ids=None) -> dict[str, dict]:
+    """Bounded live Antigravity/Neon sessions admitted by the same metadata filters, never calling unfiltered `list`.
+
+    `--sid agy-…` (exact or ≥8-hex prefix) uses `resolve_id` + `select('execution_id', eid)` (falling back to paged
+    `changes` only on `prefix_ambiguous` or shorter prefixes). `--program` uses Meta `program_filter` + indexed
+    `select('program', core)` / `select('execution_id', ...)`. Global search pages `changes(since=0, limit=200)` and
+    filters via `admits()` before any body read. An offline or pre-capability host prints one honest note.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import oc_agy
+    from claude_headless.agy_reads import PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND
+    from oc_backend import SeatError
+    from oc_view_now import _agy_session_from_card
+
+    try:
+        conn = oc_agy.connect(wait=False)
+    except (SeatError, OSError) as e:
+        first = str(e).splitlines()[0][:160]
+        print(f"(note: Antigravity host unavailable ({first}): live Neon sessions were NOT searched.)")
+        return {}
+    health = getattr(conn, "health", None) or {}
+    has_changes = oc_agy.supports_operation(conn, "changes") or health.get("antigravity_feed") == 1
+    has_select = oc_agy.supports_operation(conn, "select")
+    if not has_changes and not has_select:
+        print("(note: Antigravity host unavailable (changes/select not offered): live Neon sessions were NOT searched.)")
+        return {}
+
+    def _page_changes() -> dict[str, dict]:
+        cards_by_id: dict[str, dict] = {}
+        since_v = 0
+        while True:
+            page = oc_agy.call(conn, "changes", since=since_v, limit=200)
+            if not isinstance(page, dict) or not isinstance(page.get("rows"), list):
+                raise SeatError("malformed Antigravity changes page")
+            for card in page["rows"]:
+                if isinstance(card, dict):
+                    cid = card.get("id") or card.get("execution_id")
+                    if isinstance(cid, str) and cid.startswith("agy-"):
+                        cards_by_id[cid] = card
+            if not page.get("has_more"):
+                break
+            next_v = page.get("version")
+            if type(next_v) is not int or next_v <= since_v:
+                raise SeatError("Antigravity changes cursor did not advance")
+            since_v = next_v
+        return cards_by_id
+
+    cards_by_id: dict[str, dict] = {}
+    sid_arg = (args.sid or "").split(":", 1)[-1]
+    try:
+        if sid_arg.startswith("agy-"):
+            flat = sid_arg[4:].replace("-", "").lower()
+            if has_select and len(flat) >= 8 and re.fullmatch(r"[0-9a-f]+", flat):
+                try:
+                    eid = oc_agy.resolve_id(sid_arg, conn)
+                    for card in oc_agy.select(conn, "execution_id", eid):
+                        cid = card.get("id") or card.get("execution_id")
+                        if isinstance(cid, str) and cid.startswith("agy-"):
+                            cards_by_id[cid] = card
+                except SeatError as e:
+                    if e.code == PREFIX_NOT_FOUND:
+                        pass
+                    elif e.code == PREFIX_AMBIGUOUS and has_changes:
+                        cards_by_id = _page_changes()
+                    else:
+                        raise
+            elif has_changes:
+                cards_by_id = _page_changes()
+            else:
+                print("(note: Antigravity host unavailable (changes not offered for short prefix): live Neon sessions were NOT searched.)")
+                return {}
+        elif args.program and has_select:
+            members, core = program_filter(args)
+            if core:
+                for card in oc_agy.select(conn, "program", core):
+                    cid = card.get("id") or card.get("execution_id")
+                    if isinstance(cid, str) and cid.startswith("agy-"):
+                        cards_by_id[cid] = card
+            for mid in sorted(m for m in members if isinstance(m, str) and m.startswith("agy-") and m not in cards_by_id):
+                for card in oc_agy.select(conn, "execution_id", mid):
+                    cid = card.get("id") or card.get("execution_id")
+                    if isinstance(cid, str) and cid.startswith("agy-"):
+                        cards_by_id[cid] = card
+        elif has_changes:
+            cards_by_id = _page_changes()
+        else:
+            print("(note: Antigravity host unavailable (changes not offered): live Neon sessions were NOT searched.)")
+            return {}
+    except (SeatError, OSError) as e:
+        first = str(e).splitlines()[0][:160]
+        print(f"(note: Antigravity host unavailable ({first}): live Neon sessions were NOT searched.)")
+        return {}
+
+    since = since_ms(args.since) if args.since else None
+    admitted: dict[str, dict] = {}
+    for card in cards_by_id.values():
+        s = _agy_session_from_card(card)
+        if _live_ids is not None:
+            _live_ids.add(s['id'])
+        if admits(s, args, since):
+            admitted[s['id']] = session_info(s)
+    return admitted
 
 
 def claude_sessions(args: argparse.Namespace, *, _live_ids=None) -> dict[str, dict]:
@@ -310,7 +416,8 @@ def _history_batch(reads):
 
 
 def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *, admitted=None, original=False,
-             _history=_UNSET, accounting=None, _decoded=False):
+             _history=_UNSET, accounting=None, _decoded=False, include_tool_bodies: bool = True,
+             tool_name_filter: str | None = None):
     """(session, position, type, created, data) for the admitted sessions, oldest first within each session.
     Live assistant rows regain split parts through opencode_parts before literal prefiltering, without
     changing positions; rows with no parts keep their original JSON bytes.
@@ -378,7 +485,7 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
                 read = read.result()
                 rows = [(m['type'], (m.get('time') or {}).get('created') or 0, m) for m in read['messages']]
         except (CopyUnavailable, OSError, sqlite3.Error) as error:
-            key = ('claude:' if sid.startswith('cc-') else 'opencode:') + sid
+            key = ('claude:' if sid.startswith('cc-') else 'antigravity:' if sid.startswith('agy-') else 'opencode:') + sid
             accounting['failed'].append(f'{key}: {error}')
             return
         session['copy'] = read['copy']
@@ -403,6 +510,11 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
             try:
                 if sid.startswith('cc-'):
                     read, rows = claude_rows(sid, original=original, _history=archive, _settings=settings,
+                                             _prefilter=prefilter, _decoded=_decoded,
+                                             _submit=submit if parallel else None)
+                elif sid.startswith('agy-') and not session.get('history'):
+                    read, rows = claude_rows(sid, original=original, include_tool_bodies=include_tool_bodies,
+                                             tool_name_filter=tool_name_filter, _history=archive, _settings=settings,
                                              _prefilter=prefilter, _decoded=_decoded,
                                              _submit=submit if parallel else None)
                 elif session.get('history'):
@@ -457,7 +569,8 @@ def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool
     counts, where, agents = collections.Counter(), collections.defaultdict(set), collections.defaultdict(collections.Counter)
     accounting = accounting if accounting is not None else _accounting()
     for sid, _, mtype, _, data in messages(con, list(admitted), None, admitted=admitted, original=original,
-                                          _history=_history, accounting=accounting, _decoded=True):
+                                          _history=_history, accounting=accounting, _decoded=True,
+                                          include_tool_bodies=False):
         if mtype != 'assistant':
             continue
         decoded = data if isinstance(data, dict) else json.loads(data)
@@ -507,7 +620,8 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
     omitted_max = 0
     accounting = accounting if accounting is not None else _accounting()
     for sid, pos, mtype, created, raw in messages(con, order, prefilter, admitted=admitted,
-            original=getattr(args, 'original', False), _history=_history, accounting=accounting, _decoded=True):
+            original=getattr(args, 'original', False), _history=_history, accounting=accounting, _decoded=True,
+            include_tool_bodies=True, tool_name_filter=tool):
         data = raw if isinstance(raw, dict) else json.loads(raw)
         for label, text in fields(mtype, data):
             if tool and not label.startswith(f"tool:{tool} "):
@@ -566,11 +680,11 @@ def footer(sid: str, hits: int, per_session: int | None) -> None:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Search live and History-only main conversations with id-prefix metadata narrowing and one read snapshot per SQLite store. Large literal History workloads batch bounded transport to transient workers through the shared router and decoder; smaller workloads avoid process startup without skipping reads. SQLite stays on the reader and outputs/failures stay ordered. Every body is fully validated and --original stays synchronous. No restore or persistent store index or cache.,
+#   comment=Search live and History-only main conversations across OpenCode, Claude and Antigravity/Neon with bounded Neon discovery (select by execution_id/program or paged changes, never unfiltered list), id-prefix metadata narrowing and one read snapshot per SQLite store; Neon tool_step bodies hydrate only for --grep/--tool (zero tool_step calls on --tools). Large literal History workloads batch bounded transport to transient workers through the shared router and decoder; smaller workloads avoid process startup without skipping reads. SQLite stays on the reader and outputs/failures stay ordered. Every body is fully validated and --original stays synchronous. No restore or persistent store index or cache.,
 # ]
 def main() -> int:
     """Search admitted sessions in one read snapshot per SQLite store, with complete copy accounting."""
-    ap = argparse.ArgumentParser(description="Search every session at once, OpenCode (its database) and Claude Code (the host's transcripts); read-only.")
+    ap = argparse.ArgumentParser(description="Search every session at once, OpenCode (its database), Claude Code (the host's transcripts), and Neon/Antigravity (stored host reads); read-only.")
     ap.add_argument("--grep", help="text to find in messages: text, reasoning, tool inputs and outputs, user/system")
     ap.add_argument("--regex", action="store_true", help="treat --grep as a regular expression")
     ap.add_argument("--case", action="store_true", help="case-sensitive")
@@ -582,7 +696,7 @@ def main() -> int:
     ap.add_argument("--title", help="sessions whose title contains this text")
     ap.add_argument("--agent", help="sessions run as this agent (conductor = a conductor since Manager-Session-149, build before it; manager = a Manager Session)")
     ap.add_argument("--since", help="sessions active in the last 30m / 6h / 7d")
-    ap.add_argument("--sid", help="session id/prefix (ses_… or cc-…), or History key opencode:ses_… / claude:cc-…")
+    ap.add_argument("--sid", help="session id/prefix (ses_…, cc-…, or agy-…), or History key opencode:… / claude:… / antigravity:…")
     ap.add_argument('--original', action='store_true', help='live first, otherwise one verified full original read per admitted conversation before History (about 0.1–0.25 s each)')
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--claude-only", action="store_true", help="search only Claude Code sessions (cc-…)")
@@ -601,19 +715,25 @@ def main() -> int:
         return rerun_in_wsl()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if args.sid and args.sid.startswith(('claude:', 'opencode:')):
+    if args.sid and args.sid.startswith(('claude:', 'opencode:', 'antigravity:')):
         args.sid = args.sid.split(':', 1)[1]
+    sid_arg = args.sid or ''
+    agy_sid = sid_arg.startswith('agy-')
+    claude_sid = sid_arg.startswith('cc-')
+    oc_sid = sid_arg.startswith('ses_')
     con = None
     archive = None
     accounting = _accounting()
     try:
-        if not args.claude_only:
+        if not args.claude_only and not claude_sid and not agy_sid:
             con = connect()
             con.execute('BEGIN')  # One snapshot avoids per-session lock/pager reopening as well as admission/body drift.
         live_ids = {r[0] for r in con.execute('SELECT id FROM session_v2')} if con else set()
-        admitted = {} if args.claude_only or (args.sid or '').startswith('cc-') else sessions(con, args)
-        if not args.opencode_only and not (args.sid or '').startswith('ses_'):
+        admitted = {} if (args.claude_only or claude_sid or agy_sid) else sessions(con, args)
+        if not args.opencode_only and not oc_sid and not agy_sid:
             admitted.update(claude_sessions(args, _live_ids=live_ids))
+        if not args.opencode_only and not args.claude_only and not oc_sid and not claude_sid:
+            admitted.update(agy_sessions(args, _live_ids=live_ids))
         import oc_history as history
         import oc_history_settings
         from oc_claude_view import archived_sessions
@@ -627,9 +747,11 @@ def main() -> int:
             for session in archived_sessions(live_ids, _history=archive, _settings=settings,
                                              _sid=args.sid or None, _prefix=True):
                 sid = session['id']
-                if (args.claude_only or (args.sid or '').startswith('cc-')) and not sid.startswith('cc-'):
+                if (args.claude_only or claude_sid) and not sid.startswith('cc-'):
                     continue
-                if (args.opencode_only or (args.sid or '').startswith('ses_')) and sid.startswith('cc-'):
+                if (args.opencode_only or oc_sid) and sid.startswith(('cc-', 'agy-')):
+                    continue
+                if agy_sid and not sid.startswith('agy-'):
                     continue
                 if admits(session, args, since):
                     admitted[sid] = session_info(session)

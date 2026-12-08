@@ -1744,12 +1744,15 @@ async def _tool_ceiling(cache, run, current, build, handoff, *, ceiling, trim, w
 def _members_now(members):
     """The program's sessions as the request's row holds them (other_sources' Part B), each given its liveness read
     now, at build time, since the row is minutes old: OpenCode's from /api/session/active (absent is idle), Claude's
-    from the host's answer for those sessions (inventory by ids; absent is idle). A backend that does not answer leaves its sessions without a status
-    (the index then says live, or reads a Claude session's phase)."""
+    from inventory by ids, and Antigravity/Neon's from oc_agy.select('execution_id', ...) + oc_view_now._agy_card_status
+    (absent is idle). A backend that does not answer leaves its sessions without a status (never fabricated idle)."""
+    from engine.meta.rules import backend_of
     members = [dict(member) for member in members or [] if isinstance(member, dict)]
-    claude = [member for member in members if str(member.get("id") or "").startswith("cc-")]
-    states = {}
-    if len(claude) < len(members):
+    opencode = [member for member in members if backend_of(str(member.get("id") or "")) == "opencode"]
+    claude = [member for member in members if backend_of(str(member.get("id") or "")) == "claude"]
+    agy = [member for member in members if backend_of(str(member.get("id") or "")) == "antigravity"]
+    states: dict[str, dict | None] = {}
+    if opencode:
         try:
             from oc_client import oc_status
             ok, busy = oc_status()
@@ -1763,8 +1766,23 @@ def _members_now(members):
             states["claude"] = dict(listed.get("status") or {}) if listed.get("ok") else None
         except Exception:  # noqa: BLE001
             states["claude"] = None
+    if agy:
+        try:
+            import oc_agy
+            from oc_view_now import _agy_card_status
+            conn = oc_agy.connect(wait=False)
+            agy_map: dict[str, str] = {}
+            for member in agy:
+                sid = str(member.get("id"))
+                for card in oc_agy.select(conn, "execution_id", sid):
+                    tok = _agy_card_status(card)
+                    if tok:
+                        agy_map[sid] = tok
+            states["antigravity"] = agy_map
+        except Exception:  # noqa: BLE001
+            states["antigravity"] = None
     for member in members:
-        known = states.get("claude" if str(member.get("id") or "").startswith("cc-") else "opencode")
+        known = states.get(backend_of(str(member.get("id") or "")))
         if known is not None:
             member["status"] = known.get(member.get("id")) or "idle"
     return members

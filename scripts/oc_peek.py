@@ -41,12 +41,15 @@ import sys
 import time
 from datetime import datetime, timedelta
 
-from oc_backend import EXIT_RUNNING, is_claude_handle
+from oc_backend import EXIT_RUNNING, is_agy_handle, is_claude_handle
 from oc_claude_view import inventory as claude_inventory
 from oc_claude_view import (
+    AgySessionNotFound,
     ClaudeSessionNotFound,
+    is_agy_id,
     is_claude_id,
     phase_note,
+    resolve_agy_session,
     resolve_claude_session,
 )
 from oc_claude_view import archived_sessions, conversation, CopyUnavailable
@@ -83,10 +86,10 @@ THIN = "-" * 96
 DEFAULT_INDEX_LIMIT = 40
 WS = re.compile(r"\s+")
 STEER_HEADER = re.compile(r"(?m)^\*Sent by oc_steer\.py · steer to the Conductor · session "
-                          r"`(?P<sid>(?:ses_|cc-)[\w-]+)` · status at send: \*\*[^\n]*?\*\* · (?P<delivery>[^\n]+)\*$")
+                          r"`(?P<sid>(?:ses_|cc-|agy-)[\w-]+)` · status at send: \*\*[^\n]*?\*\* · (?P<delivery>[^\n]+)\*$")
 STEER_ID = re.compile(r"\b(?:msg_[A-Za-z0-9]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
                       re.I)
-RELAY_FROM = re.compile(r"(?m)^Relay from: +((?:ses_|cc-)[A-Za-z0-9_-]+)[ \t]*$")
+RELAY_FROM = re.compile(r"(?m)^Relay from: +((?:ses_|cc-|agy-)[A-Za-z0-9_-]+)[ \t]*$")
 DECISION_NAME = re.compile(r"^(?:\[name: [^]]+\]\s*)?(?:\[ap:[A-Za-z0-9]+\]\s*)?[^\w]*DECISION\b"
                            r"|(?<!\S)#prog-decision(?:--[\w-]+)?(?=\s|$)")
 
@@ -128,6 +131,22 @@ def _steer_input(note: str) -> tuple[str, str, str, str | None]:
 
 
 def _after_steer(sid: str, mid: str) -> list[dict] | None:
+    if is_agy_handle(sid):
+        import oc_agy
+        from oc_claude_view import agy_events_to_messages
+        conn = oc_agy.connect(wait=False)
+        receipt = oc_agy.call(conn, "receipt", execution_id=sid, message_uuid=mid)
+        if not isinstance(receipt, dict) or not receipt.get("consumed") or type(receipt.get("consumption_step")) is not int:
+            return None
+        gen = receipt.get("generation")
+        cstep = receipt["consumption_step"]
+        page = oc_agy.events_all(conn, sid)
+        rows = page["rows"]
+        found = next((i for i, r in enumerate(rows)
+                      if r.get("generation") == gen and r.get("step_index") == cstep), None)
+        if found is None:
+            return None
+        return agy_events_to_messages(rows[found + 1:], host=conn, eid=sid, include_tool_bodies=True)
     if not is_claude_handle(sid):
         from oc_ask import opencode_after
         return opencode_after(sid, mid)[0]
@@ -228,7 +247,7 @@ async def _steer_disposition(wf, program: str, steer: str, mid: str, relay: str 
 #   id=oc-peek@wait_steer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Foreground wait on one recorded Conductor steer until its original UTC cutoff. Follow the native input ID, return the matching chat reply and live DECISION or quick state record, and report any partial evidence at cutoff without resending or choosing a launcher.,
+#   comment=Foreground wait on one recorded Conductor steer across OpenCode, Claude and Antigravity/Neon until its original UTC cutoff. Follow the native input ID (via host receipt consumption_step + stored events for agy-), return the matching chat reply and live DECISION or quick state record, and report any partial evidence at cutoff without resending or choosing a launcher.,
 # ]
 def wait_steer(program: str, steer: str, deadline: datetime, *, clock=time.monotonic, wall=time.time,
                sleep=time.sleep, out=print) -> int:
@@ -299,8 +318,32 @@ def wait_steer(program: str, steer: str, deadline: datetime, *, clock=time.monot
 # ----------------------------------------------------------------------------- session selection
 
 
+def _pick_workers_for_conductor(parent_sid: str, sessions: list[dict], which: str, status: dict[str, str]) -> list[dict]:
+    """Select workers beneath parent_sid; handles Neon Conductors whose workers link via metadata.parent_seat."""
+    if is_agy_id(parent_sid):
+        def linked(s: dict) -> bool:
+            md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+            return parent_sid in (s.get("parentID"), md.get("parent_seat"), md.get("conductor_sid"), md.get("conductor"))
+        kids = sorted([s for s in sessions if s.get("id") != parent_sid and linked(s)],
+                      key=lambda s: (s.get("time") or {}).get("updated", 0), reverse=True)
+        if not kids:
+            return []
+        if which == "all":
+            return kids
+        if which == "current":
+            live = [k for k in kids if status.get(k["id"], "idle") != "idle"]
+            return [live[0] if live else kids[0]]
+        try:
+            n = int(which)
+        except ValueError:
+            raise SystemExit(f"--worker/--workers expects current | all | N, got '{which}'")
+        return kids[: max(0, n)]
+    return pick_workers(parent_sid, sessions, which, status)
+
+
 async def select_sessions(args: argparse.Namespace, sessions: list[dict], status: dict[str, str]) -> list[dict]:
     """Keep live resolution first; an exact History id hydrates one row before the full resolver fallback."""
+    agy_error = getattr(args, "_agy_error", "")
     def history_only():
         try:
             live_ids = {s['id'] for s in sessions}
@@ -314,8 +357,18 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
             return []
 
     if args.sid:
-        if args.sid.startswith(('claude:', 'opencode:')):
+        if args.sid.startswith(('claude:', 'opencode:', 'antigravity:')):
             args.sid = args.sid.split(':', 1)[1]
+        if is_agy_handle(args.sid):
+            try:
+                return [resolve_agy_session(args.sid, sessions)]
+            except AgySessionNotFound:
+                try:
+                    return [resolve_agy_session(args.sid, history_only())]
+                except AgySessionNotFound as err:
+                    if agy_error:
+                        raise SystemExit(f"{err}\n  (live Antigravity host error: {agy_error})") from None
+                    raise
         if is_claude_handle(args.sid):
             try:
                 return [resolve_claude_session(args.sid, sessions)]
@@ -355,7 +408,7 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
     conductor = by_id.get(sid) or history_by_id.get(sid) or {'id': sid}
     if not args.worker:
         return [conductor]
-    workers = pick_workers(conductor["id"], sessions + historical, args.worker, status)
+    workers = _pick_workers_for_conductor(conductor["id"], sessions + historical, args.worker, status)
     if not workers:
         raise SystemExit(f"{conductor.get('title')}: no worker (child) sessions")
     return workers
@@ -610,7 +663,7 @@ def window_tools(msgs: list[dict], indices: list[int]) -> list[dict]:
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; --index caps to the newest DEFAULT_INDEX_LIMIT messages unless --all is passed. Exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. A ses_ id skips the Claude host's whole-inventory walk (a cc- id already skips OpenCode's); an exact cc- id asks the host for that one session, a cc- prefix for its candidates and a program for its sessions with their helpers. Unavailable OpenCode and unreadable selections do not hide readable copies; under --json emit one trailing Contract C receipt with tools[].state for window modes.,
+#   comment=Peek selected live or archived conversations across OpenCode, Claude and Antigravity/Neon through conversation with every copy and limit named; --index caps to the newest DEFAULT_INDEX_LIMIT messages unless --all is passed, and Neon tool_step bodies hydrate only for --grep or --tools io windows. Exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. An agy- id skips OpenCode and Claude walks via oc_agy.resolve_id + select('execution_id'); a ses_ id skips Claude/Neon walks and a cc- id skips OpenCode/Neon walks; program peeks include bounded Neon sessions via oc_view_now.agy_inventory. Unavailable backends and unreadable selections do not hide readable copies; under --json emit one trailing Contract C receipt with tools[].state for window modes.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
@@ -621,34 +674,75 @@ async def run(args: argparse.Namespace) -> int:
     tools = args.tools or ("io" if args.at is not None else "names")
     crop_n = None if args.full else args.crop
     is_window_mode = args.at is not None or args.turns is not None or args.since is not None
+    need_tool_bodies = args.grep is not None or (is_window_mode and tools == "io")
     observed_tools: list[dict] | None = None
 
-    if args.sid and args.sid.startswith(('claude:', 'opencode:')):
+    if args.sid and args.sid.startswith(('claude:', 'opencode:', 'antigravity:')):
         args.sid = args.sid.split(':', 1)[1]
+    agy_only = bool(args.sid) and is_agy_handle(args.sid)
     claude_only = bool(args.sid) and is_claude_handle(args.sid)
-    # A ses_ id can only name an OpenCode session: never walk the Claude host's whole inventory for it.
+    # A ses_ id can only name an OpenCode session: never walk the Claude or Antigravity host for it.
     opencode_only = bool(args.sid) and args.sid.startswith('ses_')
     try:
-        sessions = [] if claude_only else oc_sessions()
+        sessions = [] if (claude_only or agy_only) else oc_sessions()
     except Exception as e:  # noqa: BLE001
         print(f"  (note: OpenCode unavailable: {e})")
         sessions = []
-    status_ok, status = (True, {}) if claude_only else oc_status()
+    status_ok, status = (True, {}) if (claude_only or agy_only) else oc_status()
     # Asked, never every record: an exact id (cc-<uuid> or a bare UUID) that one session; a cc- prefix its candidates
     # (the resolver then applies the whole prefix and names an ambiguity); a program its sessions at any age with every
     # helper beneath them (its registry's Conductors and the workers pick_workers reads). Another handle keeps the
     # whole read (the resolver's fallback over every listed session).
     from oc_claude_view import claude_handle
     exact, prefix = claude_handle(args.sid) if args.sid else (None, None)
-    claude = ({"sessions": [], "status": {}, "note": ""} if opencode_only
+    claude = ({"ok": True, "sessions": [], "status": {}, "note": ""} if (opencode_only or agy_only)
               else claude_inventory(ids=[exact]) if exact
               else claude_inventory(prefixes=[prefix]) if prefix
               else claude_inventory(programs=[args.program], families=True) if args.program and not args.sid
               else claude_inventory())
     if claude["note"]:
         print(f"  (note: {claude['note']})")
-    sessions = sessions + claude["sessions"]
-    status = {**status, **claude["status"]}
+    agy_sessions: list[dict] = []
+    agy_status: dict[str, str] = {}
+    agy_status_ok = True
+    agy_error = ""
+    if agy_only:
+        import oc_agy
+        from claude_headless.agy_reads import PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND
+        from oc_backend import SeatError
+        from oc_view_now import _agy_card_status, _agy_session_from_card
+        try:
+            conn = oc_agy.connect(wait=False)
+            eid = oc_agy.resolve_id(args.sid, conn)
+            for card in oc_agy.select(conn, "execution_id", eid):
+                s = _agy_session_from_card(card)
+                agy_sessions.append(s)
+                tok = _agy_card_status(card)
+                if tok:
+                    agy_status[s["id"]] = tok
+        except SeatError as e:
+            if e.code in (PREFIX_AMBIGUOUS, "invalid_handle"):
+                raise SystemExit(str(e)) from None
+            if e.code != PREFIX_NOT_FOUND:
+                agy_error = str(e).splitlines()[0][:180]
+                agy_status_ok = False
+                print(f"  (note: Antigravity host unavailable: {agy_error})")
+        except OSError as e:
+            agy_error = str(e).splitlines()[0][:180]
+            agy_status_ok = False
+            print(f"  (note: Antigravity host unavailable: {agy_error})")
+    elif args.program and not args.sid:
+        from oc_view_now import agy_inventory
+        agy = agy_inventory(programs=[args.program])
+        if agy.get("note"):
+            print(f"  (note: {agy['note']})")
+        agy_sessions = agy["sessions"]
+        agy_status = agy["status_map"]
+        if agy.get("status") == "unavailable":
+            agy_status_ok = False
+    sessions = sessions + claude["sessions"] + agy_sessions
+    status = {**status, **claude["status"], **agy_status}
+    args._agy_error = agy_error
     targets = await select_sessions(args, sessions, status)
 
     failed = False
@@ -657,18 +751,25 @@ async def run(args: argparse.Namespace) -> int:
             print()
         sid = s["id"]
         try:
-            read = conversation(sid, original=getattr(args, 'original', False))
+            if is_agy_id(sid):
+                read = conversation(sid, original=getattr(args, 'original', False),
+                                    include_tool_bodies=need_tool_bodies)
+            else:
+                read = conversation(sid, original=getattr(args, 'original', False))
         except CopyUnavailable as error:
             print(f"▶ {s.get('title') or '(untitled)'}\n  sid={sid}\n  copy: none readable · {error}")
             failed = True
             continue
         msgs = read['messages']
-        st = status.get(sid, "idle") if status_ok else "unknown"
+        backend_ok = (agy_status_ok if is_agy_id(sid)
+                      else claude.get("ok", True) if is_claude_id(sid)
+                      else status_ok)
+        st = status.get(sid, "idle") if backend_ok else "unknown"
         if read['copy'] != 'live':
             st = 'trimmed' if read['row']['pruned_at'] else 'not live'
         parent = f"  parent={s['parentID'][:12]}…" if s.get("parentID") else ""
         md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
-        if is_claude_id(sid):
+        if is_claude_id(sid) or is_agy_id(sid):
             link = md.get("parent_seat") or md.get("conductor_sid")
             parent = f"  parent={link}" if link else ""
         print(f"▶ {s.get('title') or '(untitled)'}")
@@ -735,10 +836,10 @@ async def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="grep → pin → window over a session's history (OpenCode ses_… or Claude Code cc-…)")
+    ap = argparse.ArgumentParser(description="grep → pin → window over a session's history (OpenCode ses_…, Claude Code cc-…, or Neon agy-…)")
     ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:Y3DWY2] — its live Conductor by default")
     ap.add_argument("--worker", help="instead of the Conductor: current | all | N of its worker (child) sessions")
-    ap.add_argument("--sid", help="session id or unique prefix (ses_… or cc-…), or History key opencode:ses_… / claude:cc-…")
+    ap.add_argument("--sid", help="session id or unique prefix (ses_…, cc-…, or agy-…), or History key opencode:… / claude:… / antigravity:…")
     ap.add_argument("--original", action="store_true", help="when no live copy is readable, try its verified full original before History")
     ap.add_argument("--index", action="store_true",
                     help=f"one line per message, newest {DEFAULT_INDEX_LIMIT} by default (--all for whole history; default mode)")

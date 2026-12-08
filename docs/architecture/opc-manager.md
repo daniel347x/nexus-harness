@@ -163,9 +163,9 @@ flowchart TD
     Mutable["Mutable observations: call records, result state, residency and proof"]
     Evidence["agy_reads._step_evidence: operation-local maps by conversation, step and generation"]
     StepCall["agy_reads._step_call: one call per GENERIC/MODEL tool step; id agy-step-N fixed; name and canonical PreToolUse input from agreeing first-source-generation hooks; output committed or typed SHA-256-verified original"]
-    Events["agy_reads.events_page v2: kept-order range read; user, planner prose, tool-step carriers with one call, meta with text; epoch agy-rows/2"]
+    Events["agy_reads.events_page v2: kept-order range read; user, planner prose (+ optional DONE usage), tool-step carriers with one call, meta with text; epoch agy-rows/2"]
     ToolStep["agy_reads.tool_step_read: O(1) kept-order identity read of one tool step's call and bodies (8 MiB limit)"]
-    Answer["agy_reads.answer: Reader query worker or Host core dispatch; stored-only, admitted while stopping"]
+    Answer["agy_reads.answer: Reader query worker or Host core dispatch; stored-only, admitted while stopping (+ Runtime.health antigravity_events_usage)"]
     State["ClaudeFacade._state / _authority_state -> agy_reads.stored_state: stored state, never wake"]
     AppPage["ClaudeFacade._agy_events: exact Host seq, tail-open walks 1 MiB Host cuts, eventUpdates empty"]
     Frame["agy_delivery_evidence.result_frame: exact whole codec frame predicate"]
@@ -176,6 +176,13 @@ flowchart TD
     Phone["Phone /m Conversation, collapsible tool bars and /api/claude/tool-record (backend antigravity)"]
     AgyCall["ClaudeFacade._agy_call -> witness / snapshot: shared seam for Inspect, /m tool bars, stars and notes"]
     Reduce["oc_history.reduce_antigravity + memory.l1_history: unchanged; prose turns only"]
+    CliAgy["oc_agy.events_all / events_tail_until / tool_step: finite epoch-anchored forward/backward host transport (1 retry on epoch flip; A2/A3)"]
+    CliProj["oc_claude_view.agy_events_to_messages + agy_messages + conversation: folds result_frame; lazy tool_step (A4 invariant); antigravity: History fallback"]
+    CliPeek["oc_peek (run, select_sessions, wait_steer): agy- fast path, lazy tool_step on --grep/--tools io, receipt consumption_step steers"]
+    CliSearch["oc_search (agy_sessions, messages): bounded select/changes discovery, zero tool_step on --tools, antigravity: failure keying"]
+    CliBoom["Boom readers (oc_view_now.newest_messages/program_detail, oc_view_story, oc_view, oc_view_reports, oc_view_answer, oc_view_run): 3-backend reads & honest errors (A3/A4)"]
+    CliTel["oc_telemetry.agy_steps + agy_hook_steps + probe: hooks.bin clocks + exact 4-tuple outputBytes & interval-paired usage (A1) + capability/epoch cache invalidation (A5)"]
+    CliInfo["oc_agy.info --tail: turn_reply + events_tail_until wake-up/fallback + honest unavailable (A3)"]
 
     NativeLog --> Observe --> Normalized
     Normalized --> Events --> Answer
@@ -196,6 +203,14 @@ flowchart TD
     AgyCall --> Answer
     AgyCall -. "liveState only" .-> State
     Answer --> Reduce
+    Answer --> CliAgy
+    Frame --> CliProj
+    CliAgy --> CliProj
+    CliProj --> CliPeek
+    CliProj --> CliSearch
+    CliProj --> CliBoom
+    CliAgy -->|"events_all (no tool_step)"| CliTel
+    CliAgy -->|"turn_reply + events_tail_until"| CliInfo
     Mutable -. "Never selects or supplies a call field" .-> StepCall
 ```
 
@@ -228,3 +243,11 @@ flowchart TD
   only prose sources for History (`reduce_antigravity`), L1 memory, Refine context
   and rounds (`seen-latest.js`). Epoch `agy-rows/2:<store>:<host UUID>:<order epoch>`
   invalidates old live handles, not permanent keys.
+- **CLI readers (U06-L5, `[ap:XARG93]`):** `oc_agy.events_all` / `events_tail_until` /
+  `tool_step` and `oc_claude_view.agy_events_to_messages` / `conversation` project the
+  same stored `events` v2 rows (plus optional `DONE` `PLANNER_RESPONSE` `usage`
+  advertised by `Runtime.health` `antigravity_events_usage: 1`) for `oc.sh peek`,
+  `oc.sh search`, the boom readers, `oc.sh telemetry` (exact 4-tuple `outputBytes`,
+  hook-bounded interval pairing for `occ`, and capability/epoch cache invalidation),
+  and `oc_seat.sh info --tail`, with honest `unavailable` / History fallback and zero
+  second native reader or store.

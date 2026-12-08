@@ -1251,8 +1251,20 @@ def test_neon_agent_window_uses_native_planning_reference():
 def test_antigravity_conversation_and_provenance_never_hit_opencode(monkeypatch):
     monkeypatch.setattr(answering.common, "oc_messages", lambda sid: pytest.fail("agy- must not hit OpenCode messages"))
     monkeypatch.setattr(answering.common, "oc_session", lambda sid: pytest.fail("agy- must not hit OpenCode session"))
-    with pytest.raises(answering.AnswerError, match=r"^unavailable$"):
+    # Offline host raises honest AnswerError("unavailable: <reason>")
+    with pytest.raises(answering.AnswerError, match=r"^unavailable: "):
         answering.read_conversation("agy-11111111-1111-4111-8111-111111111111")
+    # Live host routes through oc_claude_view.agy_messages (include_tool_bodies=False)
+    import oc_claude_view as cv
+    expected = [{"id": "u1", "type": "assistant", "time": {"created": 1000},
+                 "content": [{"type": "text", "text": "Neon answer"}]}]
+    seen_kw = {}
+    def fake_agy_messages(sid, **kw):
+        seen_kw.update(kw)
+        return expected
+    monkeypatch.setattr(cv, "agy_messages", fake_agy_messages)
+    assert answering.read_conversation("agy-11111111-1111-4111-8111-111111111111") == expected
+    assert seen_kw.get("include_tool_bodies") is False
     import oc_agy
     monkeypatch.setattr(oc_agy, "connect", lambda wait=False: object())
     monkeypatch.setattr(oc_agy, "state", lambda host, sid: {"context": {"reported_window": 1_048_576}})

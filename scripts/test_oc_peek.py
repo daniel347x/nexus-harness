@@ -303,3 +303,94 @@ def test_peek_index_cli_defaults_to_40_and_all_shows_every_message(monkeypatch, 
     out_all = capsys.readouterr().out
     assert "--all" not in out_all and "#0 " in out_all and "#44 " in out_all
 
+
+def test_peek_agy_sid_skips_opencode_claude_hydrates_lazily_and_supports_wait_steer(monkeypatch, capsys):
+    """U06-L5 Surface 1: --sid agy-… / antigravity:agy-… skips OpenCode & Claude walks, calls zero tool_step on
+    --index, hydrates tool_step on --grep and --at (tools=io), and parses/follows agy- steers in --wait-steer."""
+    import oc_agy
+    from oc_backend import SeatError
+
+    AGY_SID = "agy-9369d651-1111-4111-8111-111111111111"
+    tool_step_calls = []
+    rows = [
+        {"seq": 0, "uuid": "u0", "time": "2026-12-08T01:00:00Z", "generation": 1, "native_session_id": "n1",
+         "step_index": 0, "native_type": "USER_INPUT", "native_source": "USER_EXPLICIT", "native_status": "DONE",
+         "text": "Run check", "calls": []},
+        {"seq": 1, "uuid": "u1", "time": "2026-12-08T01:00:05Z", "generation": 1, "native_session_id": "n1",
+         "step_index": 1, "native_type": "GENERIC", "native_source": "MODEL", "native_status": "DONE",
+         "text": "", "calls": [{"block": 0, "id": "agy-step-1", "name": "mcp_workflowy_node", "nativeCallId": "c1",
+                                "inputBytes": 20, "previewData": {"verb": "read"}, "status": "stored",
+                                "outputBytes": 50, "outputSource": "committed-step"}]},
+        {"seq": 2, "uuid": "u2", "time": "2026-12-08T01:00:10Z", "generation": 1, "native_session_id": "n1",
+         "step_index": 2, "native_type": "PLANNER_RESPONSE", "native_source": "MODEL", "native_status": "DONE",
+         "text": "All clear.", "model": "gemini-4-neon", "calls": []},
+    ]
+    card = {"execution_id": AGY_SID, "id": AGY_SID, "agent": "quick-neon-xhigh", "model": "gemini-4-neon",
+            "labels": {"title": "Neon Peek Target"}, "created": 1796700000, "recency": 1796700010,
+            "owner": "gone", "phase": "done"}
+
+    class FakeAgyHost:
+        health = {"antigravity_interface": 1, "antigravity_events": 1,
+                  "antigravity_operations": ["select", "resolve", "events", "tool_step", "receipt"]}
+        def call(self, method, **p):
+            op = p["operation"]
+            if op == "resolve":
+                return {"execution_id": AGY_SID}
+            if op == "select":
+                return {"rows": [card], "has_more": False}
+            if op == "events":
+                return {"execution_id": AGY_SID, "epoch": "ep1", "store": "s", "generation": 1,
+                        "offset": 0, "total": len(rows), "has_more": False, "next_offset": None, "rows": rows}
+            if op == "tool_step":
+                tool_step_calls.append(p["step_index"])
+                return {"call": rows[1]["calls"][0], "bodyLimit": False,
+                        "input": '{"verb":"read","params":{"node_handle":"[ap:ABCDEF]"}}',
+                        "output": "HYDRATED_NEEDLE_XYZ", "outputFailure": None}
+            if op == "receipt":
+                return {"consumed": True, "generation": 1, "consumption_step": 0}
+            raise AssertionError(op)
+
+    monkeypatch.setattr(oc_peek, "oc_sessions", lambda: pytest.fail("agy- peek must skip oc_sessions"))
+    monkeypatch.setattr(oc_peek, "oc_status", lambda: pytest.fail("agy- peek must skip oc_status"))
+    monkeypatch.setattr(oc_peek, "claude_inventory", lambda **kw: pytest.fail("agy- peek must skip claude_inventory"))
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: FakeAgyHost())
+
+    # --index with antigravity: prefix -> zero tool_step RPCs
+    with pytest.raises(SystemExit) as ok:
+        oc_peek.main(["--sid", "antigravity:" + AGY_SID[:12], "--index"])
+    assert ok.value.code == 0 and tool_step_calls == []
+    out = capsys.readouterr().out
+    assert "Neon Peek Target" in out and "wf.node" in out and "All clear." in out
+
+    # --grep hydrates tool_step and finds hydrated output
+    with pytest.raises(SystemExit) as ok_g:
+        oc_peek.main(["--sid", AGY_SID, "--grep", "HYDRATED_NEEDLE_XYZ"])
+    assert ok_g.value.code == 0 and tool_step_calls == [1]
+    assert "HYDRATED_NEEDLE_XYZ" in capsys.readouterr().out
+
+    # --at 1 (default tools=io) hydrates tool_step
+    tool_step_calls.clear()
+    with pytest.raises(SystemExit) as ok_a:
+        oc_peek.main(["--sid", AGY_SID, "--at", "1", "--before", "0", "--after", "0"])
+    assert ok_a.value.code == 0 and tool_step_calls == [1]
+    assert "HYDRATED_NEEDLE_XYZ" in capsys.readouterr().out
+
+    # --wait-steer header & _after_steer accept agy-
+    steer_note = (
+        "# Steer\n\n"
+        f"*Sent by oc_steer.py · steer to the Conductor · session `{AGY_SID}` · "
+        "status at send: **idle** · accepted 11111111-1111-4111-8111-111111111111*\n\n"
+        f"Relay from: {AGY_SID}\nPlease check."
+    )
+    sid, mid, _deliv, relay = oc_peek._steer_input(steer_note)
+    assert sid == AGY_SID and mid == "11111111-1111-4111-8111-111111111111" and relay == AGY_SID
+    after = oc_peek._after_steer(AGY_SID, mid)
+    assert after is not None and [m["id"] for m in after] == ["u1", "u2"]
+
+    # Host offline + unarchived -> non-zero exit naming live host error
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: (_ for _ in ()).throw(SeatError("host offline")))
+    monkeypatch.setattr(oc_peek, "archived_sessions", lambda *a, **kw: [])
+    with pytest.raises(SystemExit) as err:
+        oc_peek.main(["--sid", AGY_SID, "--index"])
+    assert "host offline" in str(err.value)
+

@@ -548,3 +548,38 @@ def test_reads_never_observe_or_mutate(tool_rig, monkeypatch, tmp_path):
     with pytest.raises(Exception) as exc:
         agy_reads.tool_step_read(rig.store.db, rig.eid, rig.native, 2, 0)
     assert getattr(exc.value, 'code', None) == 'event_not_retained'
+
+
+def test_event_row_exposes_optional_done_planner_usage_and_health_capability(tool_rig):
+    """U06-L5 A5: _event_row attaches usage only on committed DONE PLANNER_RESPONSE/MODEL rows with nonnegative int
+    input_tokens and cache_read_tokens (never bool/missing/non-DONE), and Runtime.health advertises the capability."""
+    import oc_agy
+    from claude_headless import agy_reads
+
+    sid = '11111111-1111-4111-8111-111111111111'
+    base = {
+        'generation': 1, 'native_session_id': 'nat-1', 'status': 'DONE',
+        'created_at': '2026-12-08T01:00:00Z', 'arrival_at': 1.0,
+        'normalized': {'step_index': 3, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+                       'status': 'DONE', 'content_texts': ['Done.'], 'model': 'gemini-4-neon'},
+    }
+    row_ok = agy_reads._event_row(sid, 0, {**base, 'input_tokens': 1200, 'cache_read_tokens': 48000, 'output_tokens': 350})
+    assert row_ok['usage'] == {'input_tokens': 1200, 'cache_read_tokens': 48000, 'output_tokens': 350}
+
+    row_no_out = agy_reads._event_row(sid, 0, {**base, 'input_tokens': 1200, 'cache_read_tokens': 0, 'output_tokens': True})
+    assert row_no_out['usage'] == {'input_tokens': 1200, 'cache_read_tokens': 0, 'output_tokens': None}
+
+    for bad in (
+        {'status': 'RUNNING', 'input_tokens': 1200, 'cache_read_tokens': 100, 'output_tokens': 10},
+        {'input_tokens': None, 'cache_read_tokens': 100},
+        {'input_tokens': True, 'cache_read_tokens': 100},
+        {'input_tokens': -1, 'cache_read_tokens': 100},
+        {'input_tokens': 100, 'cache_read_tokens': '50'},
+    ):
+        assert 'usage' not in agy_reads._event_row(sid, 0, {**base, **bad})
+
+    health = tool_rig.runtime.health()
+    assert health['antigravity_events_usage'] == 1
+    assert oc_agy.supports_events_usage(SimpleNamespace(health=health)) is True
+    assert oc_agy.supports_events_usage(SimpleNamespace(health={'antigravity_events': 1})) is False
+    assert oc_agy.supports_events_usage(SimpleNamespace()) is False

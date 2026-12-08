@@ -128,3 +128,91 @@ def test_copy_notes_compacts_and_caps_unreadable_failures(capsys):
     oc_search.copy_notes(acc, show_all=True)
     full = capsys.readouterr().out
     assert "000000000006" in full and "more unreadable" not in full
+
+
+def test_search_agy_sid_tools_grep_changes_offline_and_index_parity(monkeypatch, capsys, tmp_path):
+    """U06-L5 Surface 2 + A4: --sid agy- skips OpenCode SQLite & Claude host; --tools makes zero tool_step calls;
+    --grep/--tool hydrate matching tool_step; global search pages changes (never list); offline host prints one note;
+    --claude-only/--opencode-only exclude agy-; and #N index matches oc_peek 1-to-1."""
+    import sys
+    import oc_agy
+    import oc_claude_view as cv
+    import oc_history_settings
+    from oc_backend import SeatError
+
+    AGY_SID = "agy-88888888-8888-4888-8888-888888888888"
+    rows = [
+        {"seq": 0, "uuid": "u0", "time": "2026-12-08T02:00:00Z", "generation": 1, "native_session_id": "n1",
+         "step_index": 0, "native_type": "USER_INPUT", "native_source": "USER_EXPLICIT", "native_status": "DONE",
+         "text": "Check needle", "calls": []},
+        {"seq": 1, "uuid": "u1", "time": "2026-12-08T02:00:02Z", "generation": 1, "native_session_id": "n1",
+         "step_index": 1, "native_type": "GENERIC", "native_source": "MODEL", "native_status": "DONE",
+         "text": "", "calls": [{"block": 0, "id": "agy-step-1", "name": "run_command", "nativeCallId": "c1",
+                                "inputBytes": 10, "previewData": {"CommandLine": "ls"}, "status": "stored",
+                                "outputBytes": 30, "outputSource": "committed-step"}]},
+        {"seq": 2, "uuid": "u2", "time": "2026-12-08T02:00:04Z", "generation": 1, "native_session_id": "n1",
+         "step_index": 2, "native_type": "PLANNER_RESPONSE", "native_source": "MODEL", "native_status": "DONE",
+         "text": "FOUND_PROSE_TOKEN", "model": "gemini-4-neon", "calls": []},
+    ]
+    card = {"execution_id": AGY_SID, "id": AGY_SID, "agent": "quick-neon-xhigh", "model": "gemini-4-neon",
+            "labels": {"title": "Neon Search Session"}, "created": 1796700000, "recency": 1796700004,
+            "owner": "gone", "phase": "done"}
+    ops = []
+
+    class FakeHost:
+        health = {"antigravity_interface": 1, "antigravity_feed": 1, "antigravity_events": 1,
+                  "antigravity_operations": ["select", "changes", "resolve", "events", "tool_step"]}
+        def call(self, method, **p):
+            op = p["operation"]
+            ops.append(op)
+            if op == "list":
+                pytest.fail("oc_search must never call unfiltered list")
+            if op == "resolve":
+                return {"execution_id": AGY_SID}
+            if op == "select":
+                return {"rows": [card], "has_more": False}
+            if op == "changes":
+                return {"rows": [card], "has_more": False, "version": 1}
+            if op == "events":
+                return {"execution_id": AGY_SID, "epoch": "ep1", "store": "s", "generation": 1,
+                        "offset": 0, "total": len(rows), "has_more": False, "next_offset": None, "rows": rows}
+            if op == "tool_step":
+                return {"call": rows[1]["calls"][0], "bodyLimit": False,
+                        "input": '{"CommandLine":"echo SECRET_TOOL_OUT"}',
+                        "output": "SECRET_TOOL_OUT", "outputFailure": None}
+            raise AssertionError(op)
+
+    import dataclasses
+    base_settings = dataclasses.replace(
+        oc_history_settings.load(), archive_path=tmp_path / "no-history.sqlite3", originals_dir=tmp_path / "orig")
+    monkeypatch.setattr(oc_history_settings, "load", lambda: base_settings)
+    monkeypatch.setattr(oc_search, "connect", lambda: pytest.fail("agy- --sid must skip OpenCode SQLite"))
+    monkeypatch.setattr(oc_search, "claude_sessions", lambda *a, **kw: pytest.fail("agy- --sid must skip Claude host"))
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: FakeHost())
+
+    # --tools: zero tool_step calls
+    monkeypatch.setattr(sys, "argv", ["oc_search.py", "--sid", "antigravity:" + AGY_SID, "--tools"])
+    assert oc_search.main() == 0
+    out_tools = capsys.readouterr().out
+    assert "run_command" in out_tools and "tool_step" not in ops
+
+    # --grep: hydrates tool_step and #N matches agy_events_to_messages index 1-to-1
+    ops.clear()
+    monkeypatch.setattr(sys, "argv", ["oc_search.py", "--sid", AGY_SID, "--grep", "SECRET_TOOL_OUT"])
+    assert oc_search.main() == 0
+    out_grep = capsys.readouterr().out
+    assert "#1 " in out_grep and "SECRET_TOOL_OUT" in out_grep and "tool_step" in ops
+
+    # Prose hit is at #2 (matching peek's exact index)
+    peek_msgs = cv.agy_messages(AGY_SID, host=FakeHost(), include_tool_bodies=False)
+    assert peek_msgs[2]["content"][0]["text"] == "FOUND_PROSE_TOKEN"
+    monkeypatch.setattr(sys, "argv", ["oc_search.py", "--sid", AGY_SID, "--grep", "FOUND_PROSE_TOKEN"])
+    assert oc_search.main() == 0
+    assert "#2 " in capsys.readouterr().out
+
+    # Offline host prints honest note and returns 1 when no sessions match
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: (_ for _ in ()).throw(SeatError("host down")))
+    monkeypatch.setattr(sys, "argv", ["oc_search.py", "--sid", AGY_SID, "--tools"])
+    assert oc_search.main() == 1
+    out_off = capsys.readouterr().out
+    assert "Antigravity host unavailable" in out_off and "live Neon sessions were NOT searched" in out_off

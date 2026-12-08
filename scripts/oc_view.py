@@ -240,7 +240,7 @@ from oc_client import (  # noqa: E402  — the one OpenCode client
     who,
 )
 from oc_binding import row_session_id  # noqa: E402  — a registry row's binding, OpenCode or Claude (D4)
-from oc_claude_view import is_claude_id, phase_note  # noqa: E402  — Claude Code sessions in OpenCode's shapes
+from oc_claude_view import agy_messages, is_agy_id, is_claude_id, phase_note  # noqa: E402  — Claude/Neon sessions in OpenCode's shapes
 from oc_claude_view import messages as claude_messages  # noqa: E402
 from oc_ledger import counts as ledger_counts, has_ledger_tag  # noqa: E402  — the one Ledger reader, shared with `session ledgers`
 from workflowy_invocation import (  # noqa: E402
@@ -267,8 +267,10 @@ RECENT_DEFAULT = 15
 
 
 def history(sid: str) -> list[dict]:
-    """One session's whole history, oldest first, on either backend: OpenCode's API for ses_…, the native Claude Code
-    transcript for cc-… (oc_claude_view, in OpenCode's message shapes)."""
+    """One session's whole history, oldest first, across all three backends: OpenCode's API for ses_…,
+    native Claude Code transcript for cc-…, and stored Antigravity events v2 for agy-…."""
+    if is_agy_id(sid):
+        return agy_messages(sid, include_tool_bodies=False)
     return claude_messages(sid) if is_claude_id(sid) else oc_messages(sid)
 
 
@@ -1540,7 +1542,7 @@ def classic_claude_selection(args, program_infos) -> dict:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One inventory and selector pass, the Claude half asked for what it shows (classic_claude_selection). Named programs show active + last 3 registry rows (cap line --all) and reports without server totals, telemetry or 96-char bars; lean recent rows (default 15, cap line --recent N) retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
+#   comment=One 3-backend inventory and selector pass (OpenCode, Claude via classic_claude_selection, and bounded Antigravity/Neon via oc_view_now.agy_inventory / oc_agy.resolve_id + select; explicit --sid agy- skips OpenCode/Claude walks and exits non-zero on unresolved or unavailable handles). Named programs show active + last 3 registry rows (cap line --all, with Antigravity host UNKNOWN when Neon is unreadable) and reports without server totals, telemetry or 96-char bars; lean recent rows (default 15, cap line --recent N) retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
@@ -1578,17 +1580,99 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         except Exception as e:  # noqa: BLE001
             workflowy_err = f"Workflowy unavailable: {str(e)[:200]}"
 
-    # ---- OpenCode side, then the Claude host's sessions in the same shapes (status: busy · bg-wait · …)
-    try:
-        sessions = oc_sessions()
-    except Exception as e:  # noqa: BLE001
-        print(f"OpenCode unavailable at {OPENCODE_BASE}: {e}")
-        return 2
-    status_ok, status = oc_status()
-    from oc_claude_view import inventory as claude_inventory
-    claude = claude_inventory(**classic_claude_selection(args, program_infos))
-    sessions = sessions + claude["sessions"]
-    status = {**status, **claude["status"]}
+    # ---- OpenCode side, then the Claude and Antigravity/Neon hosts in the same shapes (status: busy · bg-wait · …)
+    from oc_backend import SeatError, is_agy_handle, is_claude_handle
+    raw_sids = list(getattr(args, "sid", None) or [])
+    norm_sids = [s.split(":", 1)[1] if isinstance(s, str) and s.startswith(("claude:", "opencode:", "antigravity:")) else s
+                 for s in raw_sids]
+    agy_only = (bool(norm_sids) and not programs and not getattr(args, "title", None)
+                and not getattr(args, "recent", None) and all(is_agy_handle(s) for s in norm_sids))
+    if agy_only:
+        sessions = []
+        status_ok, status = True, {}
+        claude = {"ok": True, "sessions": [], "status": {}, "note": ""}
+    else:
+        try:
+            sessions = oc_sessions()
+        except Exception as e:  # noqa: BLE001
+            print(f"OpenCode unavailable at {OPENCODE_BASE}: {e}")
+            return 2
+        status_ok, status = oc_status()
+        from oc_claude_view import inventory as claude_inventory
+        claude = claude_inventory(**classic_claude_selection(args, program_infos))
+
+    agy_state = {"ok": True, "sessions": [], "status": {}, "note": ""}
+    agy_by_id: dict[str, dict] = {}
+    agy_sid_errors: dict[str, tuple[int, str]] = {}
+    need_agy_broad = bool(getattr(args, "title", None) or getattr(args, "recent", None))
+    reg_agy_ids = [row_session_id(r) for info in program_infos for r in info.get("registry") or []
+                   if isinstance(r, dict) and is_agy_id(row_session_id(r))]
+    explicit_agy_handles = [(raw, norm) for raw, norm in zip(raw_sids, norm_sids) if is_agy_handle(norm)]
+    if need_agy_broad or programs:
+        from oc_view_now import agy_inventory
+        agy = agy_inventory() if need_agy_broad else agy_inventory(programs=programs)
+        for s in agy.get("sessions") or ():
+            agy_by_id[s["id"]] = s
+        agy_state["status"].update(agy.get("status_map") or {})
+        if agy.get("status") == "unavailable":
+            agy_state["ok"] = False
+            agy_state["note"] = agy.get("note") or "Antigravity host unavailable; Neon sessions UNKNOWN"
+    missing_agy_ids = [rid for rid in dict.fromkeys(reg_agy_ids) if rid not in agy_by_id]
+    if explicit_agy_handles or missing_agy_ids:
+        import oc_agy
+        from claude_headless.agy_reads import PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND
+        from oc_view_now import _agy_card_status, _agy_session_from_card
+        try:
+            conn = oc_agy.connect(wait=False)
+        except (SeatError, OSError) as error:
+            msg = str(error).splitlines()[0][:180]
+            agy_state["ok"] = False
+            if not agy_state["note"]:
+                agy_state["note"] = f"Antigravity host unavailable ({msg}); Neon sessions UNKNOWN"
+            for raw, _norm in explicit_agy_handles:
+                agy_sid_errors[raw] = (2, f"Antigravity host unavailable ({msg})")
+        else:
+            for raw, norm in explicit_agy_handles:
+                try:
+                    eid = oc_agy.resolve_id(norm, conn)
+                    cards = oc_agy.select(conn, "execution_id", eid)
+                    if not cards:
+                        agy_sid_errors[raw] = (1, f"❌ no Antigravity session on the host matches {raw!r}")
+                    for card in cards:
+                        s = _agy_session_from_card(card)
+                        agy_by_id[s["id"]] = s
+                        tok = _agy_card_status(card)
+                        if tok:
+                            agy_state["status"][s["id"]] = tok
+                except SeatError as error:
+                    first = str(error).splitlines()[0][:180]
+                    if error.code in (PREFIX_NOT_FOUND, PREFIX_AMBIGUOUS, "invalid_handle"):
+                        agy_sid_errors[raw] = (1, first)
+                    else:
+                        agy_state["ok"] = False
+                        agy_sid_errors[raw] = (2, first)
+                except OSError as error:
+                    first = str(error).splitlines()[0][:180]
+                    agy_state["ok"] = False
+                    agy_sid_errors[raw] = (2, f"Antigravity host unavailable ({first})")
+            for rid in missing_agy_ids:
+                if rid in agy_by_id:
+                    continue
+                try:
+                    for card in oc_agy.select(conn, "execution_id", rid):
+                        s = _agy_session_from_card(card)
+                        agy_by_id[s["id"]] = s
+                        tok = _agy_card_status(card)
+                        if tok:
+                            agy_state["status"][s["id"]] = tok
+                except (SeatError, OSError) as error:
+                    agy_state["ok"] = False
+                    if not agy_state["note"]:
+                        agy_state["note"] = f"Antigravity host unavailable ({str(error).splitlines()[0][:180]}); Neon sessions UNKNOWN"
+                    break
+    agy_state["sessions"] = list(agy_by_id.values())
+    sessions = sessions + claude["sessions"] + agy_state["sessions"]
+    status = {**status, **claude["status"], **agy_state["status"]}
 
     from oc_running import Owner, brief, metadata, program_handle, verify_running_roots
     from engine.meta.rules import ViewEntries, activity, links
@@ -1623,6 +1707,10 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     sessions = list(inventory.by_id.values())
 
     def st_of(sid: str, t: dict) -> str:
+        if is_agy_id(sid):
+            return status.get(sid, "idle") if agy_state["ok"] else "UNKNOWN"
+        if is_claude_id(sid):
+            return status.get(sid, "idle") if claude.get("ok", True) else "UNKNOWN"
         if status_ok:
             return status.get(sid, "idle")
         return "UNKNOWN"
@@ -1738,7 +1826,12 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         for row in shown:
             sid = row_session_id(row)
             claude_unknown = (sid or "").startswith("cc-") and not claude["ok"]
-            live = "live" if sid in by_id else ("Claude host UNKNOWN" if claude_unknown else "deleted/absent" if sid else "unbound")
+            agy_unknown = (sid or "").startswith("agy-") and not agy_state["ok"]
+            live = ("live" if sid in by_id
+                    else "Claude host UNKNOWN" if claude_unknown
+                    else "Antigravity host UNKNOWN" if agy_unknown
+                    else "deleted/absent" if sid
+                    else "unbound")
             human = " human" if row.get("human_present") else ""
             report = f" report={row['report']}" if row.get("report") else ""
             print(f"  -{int(row.get('number', 0)):03d} {row.get('entry_action', '?'):7} state={row.get('state', '?')}{human} "
@@ -1759,17 +1852,31 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                    if not s.get("parentID") or s in e.leads):
                 selected.setdefault(e.key, f"title contains '{sub}'")
     explicit_sids = []
-    for sid in args.sid or []:
-        # an explicit --sid selects ANY session, a worker (child) included; resolved by the shared, typo-tolerant
-        # resolver (exact · unique prefix · a near miss corrected; Manager-Session-110)
-        from oc_backend import is_claude_handle
-        from oc_claude_view import resolve_claude_session
+    sid_failure_rc = 0
+    for raw_sid, sid in zip(raw_sids, norm_sids):
+        # an explicit --sid selects ANY session, a worker (child) included; resolved per backend without silent fall-through
+        from oc_claude_view import resolve_agy_session, resolve_claude_session
         from oc_common import resolve_session_id
+        if is_agy_handle(sid):
+            if raw_sid in agy_sid_errors:
+                err_rc, err_msg = agy_sid_errors[raw_sid]
+                print(f"  (note: --sid {raw_sid}: {err_msg})")
+                sid_failure_rc = max(sid_failure_rc, err_rc)
+                continue
+            try:
+                explicit_sids.append(resolve_agy_session(sid, sessions)["id"])
+            except SystemExit as e:
+                print(f"  (note: --sid {raw_sid}: {str(e).strip()})")
+                sid_failure_rc = max(sid_failure_rc, 2 if not agy_state["ok"] else 1)
+            continue
         try:
             resolve = resolve_claude_session if is_claude_handle(sid) else resolve_session_id
             explicit_sids.append(resolve(sid, sessions)["id"])
         except SystemExit as e:
-            print(f"  (note: --sid {sid}: {str(e).strip()})")
+            print(f"  (note: --sid {raw_sid}: {str(e).strip()})")
+            backend_down = ((is_claude_handle(sid) and not claude.get("ok", True))
+                            or (not is_claude_handle(sid) and not status_ok))
+            sid_failure_rc = max(sid_failure_rc, 2 if backend_down else 1)
     if args.recent:
         for e in inventory.job_recent[:args.recent]:
             selected.setdefault(e.key, "recent activity")
@@ -1788,6 +1895,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             print(f"Recent: {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries")
     if claude.get("note"):
         print(claude["note"])
+    if agy_state.get("note"):
+        print(agy_state["note"])
     for note in verification_notes:
         print(f"note: {note}")
     for note in record_notes:
@@ -1908,9 +2017,11 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         for line in relay_footer(lean_lines, proxy):
             print(line)
     if not selected and not explicit_sids:
+        if sid_failure_rc:
+            return sid_failure_rc
         print("No sessions selected. Give a program handle, or --title / --sid / --recent.")
         return 0 if status_ok else 2
-    return 0 if status_ok else 2
+    return 0 if (status_ok and (not agy_only or agy_state["ok"])) else 2
 
 
 FIND_FLAGS = {"--find", "--find-file", "--find-agent", "--since", "--wait", "--wait-on", "--refresh", "--no-chinese"}

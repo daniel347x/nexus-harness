@@ -493,3 +493,103 @@ def test_start_quick_and_dispatch_warn_only_on_unacknowledged_delivery(monkeypat
         assert oc_seat.start_quick_agy(agent="quick-neon-xhigh", socket="[ap:S1]", program="[ap:P1]") == EID_AGY
     lines_unc = buf_unc.getvalue().splitlines()
     assert len(lines_unc) == 2 and "⚠️ first message " in lines_unc[1] and "uncertain" in lines_unc[1]
+
+
+def test_u06_l5_seat_info_agy_tail_a3_wake_fallback_and_unavailable(monkeypatch):
+    """U06-L5 Surface 5 + A3: info --tail handles wake-up prose after end_step (never duplicating end_step and
+    stopping at intervening USER_EXPLICIT), backward-paged fallback across >50 GENERIC rows when end_step is None /
+    mid-turn / last_input_uuid is None, and honest (tail unavailable: ...) instead of silent swallow."""
+    from oc_backend import SeatError
+
+    def _row(seq, step, ntype, nsrc, text="", *, status="DONE", gen=1):
+        return {"seq": seq, "uuid": f"u{seq}", "generation": gen, "native_session_id": "n1",
+                "step_index": step, "native_type": ntype, "native_source": nsrc,
+                "native_status": status, "text": text, "calls": []}
+
+    class TailHost(FakeAgyHost):
+        def __init__(self, record, reply, rows, *, fail_error=None):
+            super().__init__(record, reply=reply)
+            self.rows = rows
+            self.fail_error = fail_error
+
+        def call(self, method: str, **params):
+            op = params["operation"]
+            if op in ("turn_reply", "events") and self.fail_error is not None:
+                raise self.fail_error
+            if op == "events":
+                off, lim = params["offset"], params["limit"]
+                part = self.rows[off:off + min(lim, 20)]
+                more = off + len(part) < len(self.rows)
+                return {"execution_id": EID_AGY, "epoch": "ep1", "store": "s", "generation": 1,
+                        "offset": off, "total": len(self.rows), "has_more": more,
+                        "next_offset": off + len(part) if more else None, "rows": part}
+            return super().call(method, **params)
+
+    # 1. Completed turn_reply + background-task wake-up prose after end_step
+    rec = _agy_record()
+    rows_wake = [
+        _row(0, 1, "USER_INPUT", "USER_EXPLICIT", "Go"),
+        _row(1, 2, "PLANNER_RESPONSE", "MODEL", "Main turn done."),
+        _row(2, 3, "SYSTEM_MESSAGE", "SYSTEM", "Task finished"),
+        _row(3, 4, "PLANNER_RESPONSE", "MODEL", "Wake-up final word."),
+    ]
+    host1 = TailHost(rec, {"completed": True, "generation": 1, "end_step": 2, "text": "Main turn done."}, rows_wake)
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: host1)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: host1)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert oc_seat.main(["info", EID_AGY, "--tail", "300"]) == 0
+    out1 = buf.getvalue()
+    assert "Main turn done." in out1
+    assert "after a background-task wake-up (its last word):" in out1
+    assert "Wake-up final word." in out1
+    assert out1.count("Main turn done.") == 1
+
+    # 2. Tool-only completed turn (end_step is None, text == '') behind 60 GENERIC rows -> walks back to prose
+    rows_burst = [_row(0, 0, "USER_INPUT", "USER_EXPLICIT", "Go"),
+                  _row(1, 1, "PLANNER_RESPONSE", "MODEL", "Earlier committed reply before 60 tools.")] + [
+        _row(2 + i, 2 + i, "GENERIC", "MODEL", "") for i in range(60)
+    ]
+    host2 = TailHost(rec, {"completed": True, "generation": 1, "end_step": None, "text": ""}, rows_burst)
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: host2)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: host2)
+    buf2 = io.StringIO()
+    with redirect_stdout(buf2):
+        assert oc_seat.main(["info", EID_AGY, "--tail", "300"]) == 0
+    out2 = buf2.getvalue()
+    assert "last turn had no prose reply; previous committed reply:" in out2
+    assert "Earlier committed reply before 60 tools." in out2
+
+    # 3. Mid-turn (completed=False) falls back to latest committed prose
+    host3 = TailHost(rec, {"completed": False, "generation": 1, "end_step": None, "text": None}, rows_burst)
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: host3)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: host3)
+    buf3 = io.StringIO()
+    with redirect_stdout(buf3):
+        assert oc_seat.main(["info", EID_AGY, "--tail", "300"]) == 0
+    out3 = buf3.getvalue()
+    assert "current turn in progress; latest committed reply:" in out3
+    assert "Earlier committed reply before 60 tools." in out3
+
+    # 4. No last_input_uuid & zero prose rows -> reaches lo == 0 and reports honestly
+    rec_no_mid = {**_agy_record(), "last_input_uuid": None}
+    host4 = TailHost(rec_no_mid, None, [_row(0, 0, "GENERIC", "MODEL", "")])
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: host4)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: host4)
+    buf4 = io.StringIO()
+    with redirect_stdout(buf4):
+        assert oc_seat.main(["info", EID_AGY, "--tail", "300"]) == 0
+    assert "no committed prose reply in session" in buf4.getvalue()
+
+    # 5. Forgotten / order_pending -> honest (tail unavailable: ...) instead of silent swallow
+    for err, expected in (
+        (SeatError("forgotten", code="event_not_retained"), "(tail unavailable: conversation was forgotten)"),
+        (SeatError("building", code="order_pending"), "(tail unavailable: order_pending)"),
+    ):
+        host_err = TailHost(rec, None, [], fail_error=err)
+        monkeypatch.setattr(oc_agy, "connect", lambda **kw: host_err)
+        monkeypatch.setattr(seat_turn, "_host_client", lambda: host_err)
+        buf_e = io.StringIO()
+        with redirect_stdout(buf_e):
+            assert oc_seat.main(["info", EID_AGY, "--tail", "300"]) == 0
+        assert expected in buf_e.getvalue()

@@ -1135,7 +1135,8 @@ def _db_messages(sid: str, types, limit: int) -> list[dict] | None:
 
 
 def newest_messages(sid: str, *, types=("assistant",), limit=SCAN) -> list[dict]:
-    """Newest-first messages across backends: Claude transcript, OpenCode SQLite/API, or [] for Antigravity."""
+    """Newest-first messages across all three backends: Claude transcript, Antigravity stored events v2
+    (backward-paged via oc_agy.events_tail_until), or OpenCode SQLite/API."""
     from engine.meta.rules import backend_of
     backend = backend_of(sid)
     if backend == "claude":
@@ -1143,7 +1144,18 @@ def newest_messages(sid: str, *, types=("assistant",), limit=SCAN) -> list[dict]
         msgs = [m for m in claude_messages(sid) if not types or msg_type(m) in types]
         return list(reversed(msgs))[:limit]
     if backend == "antigravity":
-        return []
+        from oc_claude_view import agy_messages
+        msgs = agy_messages(sid, tail=limit, types=types, need_user_boundary=(types is None))
+        filtered = [m for m in msgs if not types or msg_type(m) in types]
+        if types is None:
+            last_prose = next((i for i in range(len(filtered) - 1, -1, -1)
+                               if msg_type(filtered[i]) == "assistant" and msg_text(filtered[i]).strip()), None)
+            if last_prose is not None:
+                opener = next((i for i in range(last_prose - 1, -1, -1) if msg_type(filtered[i]) == "user"), None)
+                if opener is not None:
+                    keep = max(limit, len(filtered) - opener)
+                    return list(reversed(filtered))[:keep]
+        return list(reversed(filtered))[:limit]
     found = _db_messages(sid, types, limit)
     if found is not None:
         return found
@@ -1359,14 +1371,16 @@ def program_detail(row: Row, window: Window, *, records=None, summary=None) -> P
                     key=lambda s: -((s.get("time") or {}).get("updated") or 0))
     busy = []
     for s in others[:WORKER_LINES]:
+        latest_error = None
         try:
             newest = next((msg_text(m) for m in newest_messages(s["id"], limit=60) if msg_text(m).strip()), "")
-        except Exception:  # noqa: BLE001 — the existing busy-row fallback is no latest text
-            newest = ""
+        except Exception as error:  # noqa: BLE001 — record failure explicitly instead of hiding it
+            newest, latest_error = "", brief(error, 160) or type(error).__name__
         busy.append({"sid": s["id"], "title": s.get("title") or "", "agent": s.get("agent"),
                      "role": metadata(s).get("kind") or "worker", "status": session_status(window, s["id"]),
                      "updatedAt": wire_time((s.get("time") or {}).get("updated")),
-                     "latestText": first_line(newest, 120) if newest else None})
+                     "latestText": first_line(newest, 120) if newest else None,
+                     "latestError": latest_error})
     return ProgramDetail((records or {}).get(row.handle) or None, items, busy,
                          max(0, len(others) - WORKER_LINES), summary)
 
@@ -1440,14 +1454,18 @@ def program_block(row: Row, window: Window, *, records=None, summary=None, now_m
             omitted_busy = total_busy - len(shown_busy)
             lines.append(f"Busy ({total_busy}):")
             for s in shown_busy:
+                tail = (f" · “{brief(s['latestText'], 80)}”" if s["latestText"]
+                        else " · messages unavailable" if s.get("latestError") else "")
                 lines.append(f"   {s['sid'][:12]} · {s['status'] or 'UNKNOWN'} · {s['agent'] or s['role'] or '?'}"
-                             f" · {brief(s['title'], 65)}" + (f" · “{brief(s['latestText'], 80)}”" if s["latestText"] else ""))
+                             f" · {brief(s['title'], 65)}" + tail)
         else:
             omitted_busy = detail.omitted_busy
             lines.append(f"Busy sessions ({total_busy}):")
             for s in detail.busy:
+                tail = (f" · “{s['latestText']}”" if s["latestText"]
+                        else f" · messages unavailable: {brief(s['latestError'], 120)}" if s.get("latestError") else "")
                 lines.append(f"   {s['sid'][:14]} · {s['status'] or 'UNKNOWN'} · {s['role']}/{s['agent'] or '?'}"
-                             f" · {brief(s['title'], 90)}" + (f" · “{s['latestText']}”" if s["latestText"] else ""))
+                             f" · {brief(s['title'], 90)}" + tail)
         if omitted_busy:
             lines.append("   " + cap_line(omitted_busy, flag="--all", noun="busy"))
     return lines

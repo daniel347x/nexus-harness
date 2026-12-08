@@ -50,6 +50,10 @@ def is_claude_id(sid) -> bool:
     return isinstance(sid, str) and sid.startswith("cc-")
 
 
+def is_agy_id(sid) -> bool:
+    return isinstance(sid, str) and sid.startswith("agy-")
+
+
 def _ms(epoch) -> int:
     return int(epoch * 1000) if isinstance(epoch, (int, float)) and not isinstance(epoch, bool) and epoch > 0 else 0
 
@@ -333,6 +337,38 @@ class ClaudeSessionNotFound(SystemExit):
     """No Claude session matched the given handle."""
 
 
+class AgySessionAmbiguous(SystemExit):
+    """An Antigravity session handle prefix matched more than one session."""
+
+
+class AgySessionNotFound(SystemExit):
+    """No Antigravity session matched the given handle."""
+
+
+def resolve_agy_session(handle: str, sessions: list[dict]) -> dict:
+    """`agy-<uuid>`, or `agy-` + a unique ≥8-hex prefix among the listed Antigravity sessions → the session dict.
+    Never fuzzy; raises AgySessionAmbiguous or AgySessionNotFound (both SystemExit subclasses)."""
+    h = (handle or "").strip().strip("`'\"")
+    if h.startswith("antigravity:"):
+        h = h.split(":", 1)[1]
+    body = h[4:].lower() if h.startswith("agy-") else ""
+    agy = {s["id"]: s for s in sessions if is_agy_id(s.get("id"))}
+    if _CANONICAL.fullmatch(body) and "agy-" + body in agy:
+        return agy["agy-" + body]
+    flat = body.replace("-", "")
+    if h.startswith("agy-") and len(flat) >= 8 and re.fullmatch(r"[0-9a-f]+", flat):
+        hits = [s for sid, s in agy.items() if sid[4:].replace("-", "").startswith(flat)]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise AgySessionAmbiguous(
+                f"❌ {handle!r} is ambiguous ({len(hits)} Antigravity sessions start with it); give more "
+                "characters:\n" + "\n".join(f"  {s['id']}  {(s.get('title') or '')[:70]}" for s in hits[:8]))
+    raise AgySessionNotFound(
+        f"❌ no Antigravity session matches {handle!r} (exact agy-… id or agy- plus at least 8 hex characters). "
+        "Copy the id from the tool output rather than retyping it.")
+
+
 def resolve_claude_session(handle: str, sessions: list[dict]) -> dict:
     """`cc-<uuid>`, a bare canonical UUID, or `cc-` + a unique ≥8-hex prefix among the listed Claude sessions → the
     session dict. Never fuzzy (oc_backend's cc- rule); raises ClaudeSessionAmbiguous or ClaudeSessionNotFound
@@ -570,6 +606,213 @@ def messages(execution_id: str) -> list[dict]:
     return _live_claude(execution_id)[0]
 
 
+_AGY_TOOL_STATUS = {"stored": "completed", "error": "error"}
+
+
+def _agy_msg_has_text(m: dict) -> bool:
+    return any(isinstance(c, dict) and c.get("type") == "text" and bool((c.get("text") or "").strip())
+               for c in (m.get("content") or ()))
+
+
+# @beacon[
+#   id=oc-claude-view@agy_events_to_messages,
+#   slice_labels=opc-basic,opc-claude-seats,opc-manager,
+#   kind=ast,
+#   comment=Shared CLI row projector from host stored events v2 rows to OpenCode-shaped message dicts: folds verified SYSTEM_SDK BEGIN TOOL RESULT DATA frames via agy_delivery_evidence.result_frame, maps USER_EXPLICIT to user, other SYSTEM_SDK and SYSTEM_MESSAGE to synthetic, non-empty PLANNER_RESPONSE (with optional stored usage) to assistant, and GENERIC tool-step carriers to assistant tool parts with optional lazy tool_step hydration (bodyLimit and outputFailure explicit, event_not_retained re-raised) without ever adding, omitting, merging or reordering messages.,
+# ]
+def agy_events_to_messages(rows, *, host=None, eid: str | None = None, include_tool_bodies: bool = False,
+                           tool_name_filter: str | None = None, agent: str | None = None) -> list[dict]:
+    """Project host `events` v2 rows into OpenCode-shaped message dicts shared by peek, search and boom readers.
+
+    Hydration (`include_tool_bodies` / `tool_name_filter`) only populates `state.input`/`state.content` inside
+    existing `GENERIC/MODEL` tool parts and never adds, drops, merges or reorders any message (A4).
+    """
+    from claude_headless.agy_delivery_evidence import result_frame
+    from claude_headless.errors import EVENT_NOT_RETAINED
+    import oc_agy
+    from oc_backend import SeatError
+
+    out: list[dict] = []
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        ntype = row.get("native_type")
+        nsrc = row.get("native_source")
+        nstatus = row.get("native_status")
+        at = _stamp_ms(row.get("time"))
+        meta_agy = {"generation": row.get("generation"), "step_index": row.get("step_index"),
+                    "native_session_id": row.get("native_session_id")}
+        if (ntype, nsrc) == ("USER_INPUT", "USER_EXPLICIT"):
+            text = row.get("text") if isinstance(row.get("text"), str) else ""
+            out.append({"id": row.get("uuid"), "type": "user", "time": {"created": at},
+                        "text": text, "_agy": meta_agy})
+            continue
+        if (ntype, nsrc) == ("USER_INPUT", "SYSTEM_SDK"):
+            text = row.get("text") if isinstance(row.get("text"), str) else ""
+            if result_frame(text, row.get("native_session_id")) is not None:
+                continue
+            out.append({"id": row.get("uuid"), "type": "synthetic", "time": {"created": at},
+                        "text": text, "_agy": meta_agy})
+            continue
+        if (ntype, nsrc) == ("SYSTEM_MESSAGE", "SYSTEM"):
+            text = row.get("text") if isinstance(row.get("text"), str) else ""
+            out.append({"id": row.get("uuid"), "type": "synthetic", "time": {"created": at},
+                        "text": text, "_agy": meta_agy})
+            continue
+        if (ntype, nsrc) == ("PLANNER_RESPONSE", "MODEL"):
+            text = row.get("text") if isinstance(row.get("text"), str) else ""
+            calls = row.get("calls") or []
+            if not text.strip() and not calls:
+                continue
+            m: dict = {"id": row.get("uuid"), "type": "assistant", "time": {"created": at},
+                       "content": [{"type": "text", "text": text}] if text else [], "_agy": meta_agy}
+            if agent:
+                m["agent"] = agent
+            if row.get("model"):
+                m["model"] = {"providerID": "antigravity", "id": row["model"]}
+            if nstatus == "DONE":
+                m["finish"] = "stop"
+            usage = row.get("usage")
+            if (isinstance(usage, dict)
+                    and type(usage.get("input_tokens")) is int and usage["input_tokens"] >= 0
+                    and type(usage.get("cache_read_tokens")) is int and usage["cache_read_tokens"] >= 0):
+                out_tok = usage.get("output_tokens")
+                m["tokens"] = {
+                    "input": usage["input_tokens"],
+                    "output": out_tok if type(out_tok) is int and out_tok >= 0 else None,
+                    "reasoning": 0,
+                    "cache": {"read": usage["cache_read_tokens"], "write": 0},
+                }
+            out.append(m)
+            continue
+        if (ntype, nsrc) == ("GENERIC", "MODEL"):
+            calls = row.get("calls") or []
+            parts: list[dict] = []
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                name = call.get("name") or "?"
+                status = _AGY_TOOL_STATUS.get(call.get("status"), "pending-or-missing")
+                state: dict = {
+                    "status": status,
+                    "outputBytes": call.get("outputBytes"),
+                    "outputSource": call.get("outputSource"),
+                }
+                if call.get("previewData") is not None:
+                    state["input"] = call["previewData"]
+                if call.get("hookEvidence") is not None:
+                    state["hookEvidence"] = call["hookEvidence"]
+                if (include_tool_bodies and host is not None and eid
+                        and (tool_name_filter is None or name == tool_name_filter)):
+                    try:
+                        step_data = oc_agy.tool_step(
+                            host, eid, row.get("native_session_id"),
+                            row.get("step_index"), block=call.get("block", 0),
+                        )
+                    except SeatError as error:
+                        if error.code == EVENT_NOT_RETAINED:
+                            raise
+                        state["content"] = [{"type": "text", "text": f"[tool_step unavailable: {error}]"}]
+                    except (OSError, ValueError) as error:
+                        state["content"] = [{"type": "text", "text": f"[tool_step unavailable: {error}]"}]
+                    else:
+                        if not isinstance(step_data, dict):
+                            state["content"] = [{"type": "text", "text": "[tool_step unavailable: step not found]"}]
+                        else:
+                            step_call = step_data.get("call") if isinstance(step_data.get("call"), dict) else {}
+                            if "outputBytes" in step_call:
+                                state["outputBytes"] = step_call["outputBytes"]
+                            if "outputSource" in step_call:
+                                state["outputSource"] = step_call["outputSource"]
+                            if step_data.get("bodyLimit"):
+                                marker = "[body omitted by host 8 MiB tool_step limit]"
+                                if step_data.get("outputFailure"):
+                                    marker += f" ({step_data['outputFailure']})"
+                                state["content"] = [{"type": "text", "text": marker}]
+                            else:
+                                raw_in = step_data.get("input")
+                                if isinstance(raw_in, str):
+                                    try:
+                                        parsed_in = json.loads(raw_in)
+                                    except ValueError:
+                                        parsed_in = raw_in
+                                    state["input"] = parsed_in
+                                elif raw_in is not None:
+                                    state["input"] = raw_in
+                                raw_out = step_data.get("output")
+                                text_out = raw_out if isinstance(raw_out, str) else ("" if raw_out is None else str(raw_out))
+                                if step_data.get("outputFailure"):
+                                    note = f"[outputFailure: {step_data['outputFailure']}]"
+                                    text_out = f"{text_out}\n{note}" if text_out else note
+                                state["content"] = [{"type": "text", "text": text_out}]
+                                if status == "error" and text_out:
+                                    state["error"] = text_out[:2000]
+                parts.append({
+                    "type": "tool",
+                    "id": call.get("nativeCallId") or call.get("id"),
+                    "callID": call.get("id"),
+                    "name": name,
+                    "state": state,
+                })
+            m = {"id": row.get("uuid"), "type": "assistant", "time": {"created": at},
+                 "content": parts, "_agy": meta_agy}
+            if agent:
+                m["agent"] = agent
+            if row.get("model"):
+                m["model"] = {"providerID": "antigravity", "id": row["model"]}
+            out.append(m)
+    return out
+
+
+def agy_messages(sid: str, *, host=None, tail: int | None = None, types=None,
+                 need_user_boundary: bool = False, include_tool_bodies: bool = False,
+                 tool_name_filter: str | None = None, agent: str | None = None) -> list[dict]:
+    """One live Antigravity conversation from stored host `events` v2, oldest first.
+
+    When `tail` is None, reads the finite whole snapshot via `oc_agy.events_all`. When `tail` is an int,
+    walks backward via `oc_agy.events_tail_until` until at least `tail` matching projected messages
+    (plus a preceding `user` round boundary when `need_user_boundary` is True) are collected or lo == 0 (A3).
+    Never fabricates `[]` on error: host, order_pending, forgotten and malformed-page errors propagate.
+    """
+    import oc_agy
+    conn = host if host is not None else oc_agy.connect(wait=False)
+    if tail is None:
+        page = oc_agy.events_all(conn, sid)
+        return agy_events_to_messages(
+            page["rows"], host=conn, eid=sid,
+            include_tool_bodies=include_tool_bodies,
+            tool_name_filter=tool_name_filter, agent=agent,
+        )
+    type_set = set(types) if types else None
+    last_projected: list = [None, []]
+
+    def _stop(rows: list[dict]) -> bool:
+        msgs = agy_events_to_messages(rows, include_tool_bodies=False, agent=agent)
+        last_projected[0] = len(rows)
+        last_projected[1] = msgs
+        matching = [m for m in msgs if type_set is None or (m.get("type") or "?") in type_set]
+        if len(matching) < tail:
+            return False
+        if not need_user_boundary:
+            return True
+        last_prose = next((i for i in range(len(msgs) - 1, -1, -1)
+                           if msgs[i].get("type") == "assistant" and _agy_msg_has_text(msgs[i])), None)
+        if last_prose is None:
+            return False
+        return any(msgs[i].get("type") == "user" for i in range(last_prose))
+
+    page = oc_agy.events_tail_until(conn, sid, _stop)
+    rows = page["rows"]
+    if include_tool_bodies:
+        return agy_events_to_messages(
+            rows, host=conn, eid=sid,
+            include_tool_bodies=True, tool_name_filter=tool_name_filter, agent=agent,
+        )
+    if last_projected[0] == len(rows):
+        return last_projected[1]
+    return agy_events_to_messages(rows, include_tool_bodies=False, agent=agent)
+
+
 def history_messages(turns):
     """Exactly one OpenCode-shaped message per validated History turn; #N remains its seq."""
     out = []
@@ -622,21 +865,23 @@ _UNSET = object()
 #   id=oc-claude-view@conversation,
 #   slice_labels=opc-basic,opc-claude-seats,opc-history,
 #   kind=ast,
-#   comment=The one read-only copy router: live first then verified History or --original's verified in-memory original. Literal search hands snapshot-acquired bytes and needed columns to the same History continuation in bounded transient workers, retaining the complete row on the reader for the returned result. All validation and ordered accounting remain; proven misses skip only unrendered mapping and label stats. No persistent store index or cache.,
+#   comment=The one read-only copy router across all three backends (opencode:, claude:, antigravity:): live first (including stored Neon events v2 via agy_messages with optional lazy tool_step hydration) then verified History or --original's verified in-memory original. Literal search hands snapshot-acquired bytes and needed columns to the same History continuation in bounded transient workers, retaining the complete row on the reader for the returned result. All validation and ordered accounting remain; proven misses skip only unrendered mapping and label stats. No persistent store index or cache.,
 # ]
-def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=True, _prefilter=None, _submit=None):
+def conversation(sid, *, original=False, include_tool_bodies=False, tool_name_filter=None,
+                 _history=_UNSET, _settings=None, _live=True, _prefilter=None, _submit=None):
     """Read {sid, key, copy, messages, label, notes, row} without restoring, extracting or writing.
 
     Search supplies its one read-only History connection and skips OpenCode's API for SQL-live sessions.
-    Ordinary callers use only sid and original. A failed partial live read is discarded, never merged.
+    Ordinary callers use only sid, original, and optional Neon tool-body flags. A failed partial live read
+    is discarded, never merged.
     Its private literal-miss path returns no matches, but only after full body validation; no block can
     use that path's unrendered label. Regex, case-sensitive, original and ordinary reads keep the full path.
     A private submitter can finish a literal search read off-reader, after this reader acquires its row/body
     from the same snapshot. Only validation/label columns cross the worker boundary; the submitter restores
     the complete acquired row on its result. Ordinary callers still receive the complete synchronous result.
     """
-    sid = sid.split(':', 1)[1] if sid.startswith(('claude:', 'opencode:')) else sid
-    key = ('claude:' if is_claude_id(sid) else 'opencode:') + sid
+    sid = sid.split(':', 1)[1] if sid.startswith(('claude:', 'opencode:', 'antigravity:')) else sid
+    key = ('claude:' if is_claude_id(sid) else 'antigravity:' if is_agy_id(sid) else 'opencode:') + sid
     if '/agent-' in sid:
         raise CopyUnavailable(f'{key}: Claude subagent transcripts are not read by these tools')
     notes = []
@@ -644,6 +889,9 @@ def conversation(sid, *, original=False, _history=_UNSET, _settings=None, _live=
         try:
             if is_claude_id(sid):
                 msgs, unreadable = _live_claude(sid)
+            elif is_agy_id(sid):
+                msgs, unreadable = agy_messages(sid, include_tool_bodies=include_tool_bodies,
+                                                tool_name_filter=tool_name_filter), 0
             else:
                 from oc_client import oc_messages
                 msgs, unreadable = oc_messages(sid), 0
@@ -734,6 +982,8 @@ def _history_copy(sid, key, row, settings, notes, *, original=False, _prefilter=
                     unreadable = 0
                     if row['backend'] == 'opencode':
                         msgs = full['messages']
+                    elif row['backend'] == 'antigravity':
+                        raise history.OriginalUnusable('Antigravity native originals are not implemented')
                     else:
                         member = next(n for n in full['transcripts'] if n.endswith('/' + sid[3:] + '.jsonl'))
                         records, unreadable = _parse_transcript(full['members'][member].splitlines())
@@ -788,8 +1038,10 @@ def archived_sessions(live_ids, *, _history=_UNSET, _settings=None, _sid=None, _
         raise CopyUnavailable(_history_missing(settings))
     try:
         out = []
-        if _sid is not None and not _prefix and is_claude_id(_sid) and not _CANONICAL.fullmatch(_sid[3:]):
-            return out  # Noncanonical Claude handles still need the ordinary prefix/ambiguity resolver.
+        if _sid is not None and not _prefix and (
+                (is_claude_id(_sid) and not _CANONICAL.fullmatch(_sid[3:]))
+                or (is_agy_id(_sid) and not _CANONICAL.fullmatch(_sid[4:]))):
+            return out  # Noncanonical Claude/Antigravity handles still need the ordinary prefix/ambiguity resolver.
         for row in history.conversation_rows(con, sid=_sid, prefix=_prefix):
             if row['id'] in live_ids:
                 continue
@@ -798,6 +1050,11 @@ def archived_sessions(live_ids, *, _history=_UNSET, _settings=None, _sid=None, _
                 session = dict(source)
                 if row['parent_key']:
                     session['parentID'] = row['parent_key'].split(':', 1)[-1]
+            elif row['backend'] == 'antigravity' and (source.get('execution_id') or source.get('id')):
+                norm = {**source, 'id': source.get('id') or source.get('execution_id'),
+                        'created': source.get('created') or source.get('first_launched_at'),
+                        'recency': source.get('recency') or source.get('last_input_at') or source.get('updated_at')}
+                session = meta_rules.agy_session(norm)
             elif source.get('execution_id'):
                 session = meta_rules.session_of(source)
             else:

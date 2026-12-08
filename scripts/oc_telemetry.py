@@ -1044,7 +1044,7 @@ def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str
 # writing) has no separate clock and stays `other`.
 
 AGY_PREFIX = "agy-"
-AGY_STEPS_VERSION = 3                        # every generation's hooks.bin, counted coverage and file-aware identity
+AGY_STEPS_VERSION = 4                        # hooks.bin + events v2 usage/outputBytes enrichment, capability and source identity
 AGY_TOOLS ={"run_command": "bash", "read_file": "read", "view_file": "read", "write_file": "write",
              "edit_file": "edit", "list_dir": "list", "grep_search": "grep", "find_by_name": "glob"}
 AGY_RESULT_DATA = "BEGIN TOOL RESULT DATA"   # a large tool result delivered in parts as user-role data, not a human turn
@@ -1052,6 +1052,11 @@ AGY_EXIT_RX = re.compile(r"Command exited with code (-?\d+)")
 AGY_PHASE_FLAGS = {
     "agy_model_unsplit": "Antigravity hook clocks bound the model invocation, not its wait, thinking or writing: the model's own time stays in other",
     "agy_hooks_partial": "the hooks.bin timeline is partial: missing, short or mismatched hook bytes are counted; the retained steps are only the readable evidence",
+    "agy_events_unavailable": "stored Antigravity events were unavailable during enrichment: hook timings remain, context growth and retained output sizes are unknown",
+    "agy_usage_not_offered": "the running host does not offer antigravity_events_usage yet: context growth stays unknown until the host warm-restarts",
+    "agy_usage_unavailable": "stored Antigravity planner rows lacked integer token usage: context growth stays unknown",
+    "agy_usage_partial": "some Antigravity invocations had ambiguous or missing planner usage: those steps keep unknown occupancy",
+    "agy_usage_unmatched": "no Antigravity invocation could be unambiguously paired to stored planner usage: context growth stays unknown",
 }
 AGY_PHASE_NOTE = ("Antigravity: a step is one native model invocation, bounded by the host's PreInvocation/PostInvocation "
                   "hook clocks; tools run PreToolUse→PostToolUse. The model's own time (wait, thinking, writing) has no "
@@ -1085,9 +1090,19 @@ def agy_call(tool_call: dict) -> tuple[str, dict]:
     return name, args
 
 
+def _probe_agy_usage_state(host=None) -> str:
+    """Probe the running host's `antigravity_events_usage` capability once: 'usage' | 'no_usage' | 'offline' (A5)."""
+    try:
+        import oc_agy
+        conn = host if host is not None else oc_agy.connect(wait=False)
+        return "usage" if oc_agy.supports_events_usage(conn) else "no_usage"
+    except Exception:  # noqa: BLE001 — offline or older host without Antigravity interface
+        return "offline"
+
+
 # The execution record names only the latest run_dir. Every event generation
 # below it has its own file; both the reader and its probe use this inventory.
-def _agy_hook_inventory(con, s, path):
+def _agy_hook_inventory(con, s, path, *, usage_state: str | None = None):
     host = (s.get("record") or {}).get("host_uuid") or s["sid"].removeprefix(AGY_PREFIX)
     row = con.execute("select body from agy_records where kind='execution' and host_uuid=? and record_key=''",
                       (host,)).fetchone()
@@ -1110,31 +1125,184 @@ def _agy_hook_inventory(con, s, path):
             st = None
         signature.append([generation, str(file) if file is not None else None,
                           *([st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] if st else [None] * 4)])
+    try:
+        b_row = con.execute("select order_epoch from agy_backfill where host_uuid=?", (host,)).fetchone()
+        order_epoch = b_row[0] if b_row else None
+    except sqlite3.OperationalError:
+        order_epoch = None
+    try:
+        v_row = con.execute("select version from agy_versions where host_uuid=?", (host,)).fetchone()
+        records_version = v_row[0] if v_row else None
+    except sqlite3.OperationalError:
+        records_version = None
     record_signature = json.dumps({key: record.get(key) for key in ("run_dir", "forgotten")}, sort_keys=True)
     return {"host": host, "record": record, "head": head, "files": files, "file_signature": signature,
-            "record_signature": record_signature,
-            "identity": [AGY_STEPS_VERSION, str(path), path.stat().st_ino, *head, record_signature, signature]}
+            "record_signature": record_signature, "order_epoch": order_epoch, "records_version": records_version,
+            "usage_state": usage_state,
+            "identity": [AGY_STEPS_VERSION, str(path), path.stat().st_ino, *head, record_signature, signature,
+                         usage_state, order_epoch, records_version]}
+
+
+def _enrich_agy_steps(steps: list[dict], rows: list[dict], *, usage_offered: bool) -> None:
+    """Enrich hooks.bin steps with stored `events` v2 outputBytes and planner usage by exact identity (A1).
+
+    Tool output sizes (`out_len`) upgrade ONLY on exact 4-tuple (generation, native_session_id, stepIdx, toolCall.id).
+    Planner occupancy (`occ = input_tokens + cache_read_tokens`) pairs ONLY when exact count == 1 unclaimed committed
+    DONE PLANNER_RESPONSE/MODEL row lies in the hook-bounded native interval with zero CHECKPOINT or non-DONE
+    PLANNER_RESPONSE collisions and (for tool-calling invocations) zero PLANNER_RESPONSE rows in (S_min, S_max].
+    Never guesses from equal counts and never fabricates 0.
+    """
+    generic_by_key: dict[tuple[int, str, int, str], dict] = {}
+    rows_by_conv: dict[tuple[int, str], list[dict]] = {}
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        gen = row.get("generation")
+        conv = row.get("native_session_id")
+        sidx = row.get("step_index")
+        if type(gen) is not int or not isinstance(conv, str) or not conv or type(sidx) is not int:
+            continue
+        rows_by_conv.setdefault((gen, conv), []).append(row)
+        if (row.get("native_type"), row.get("native_source")) == ("GENERIC", "MODEL"):
+            for gcall in row.get("calls") or ():
+                if isinstance(gcall, dict) and isinstance(gcall.get("nativeCallId"), str) and gcall["nativeCallId"]:
+                    generic_by_key[(gen, conv, sidx, gcall["nativeCallId"])] = gcall
+    for conv_rows in rows_by_conv.values():
+        conv_rows.sort(key=lambda r: (r["step_index"], r.get("seq", 0)))
+
+    assistant_steps = [st for st in steps if st.get("k") == "assistant"]
+    by_conv: dict[tuple[int, str], list[tuple[dict, dict, list[int]]]] = {}
+    for st in assistant_steps:
+        meta = st.get("_agy_hook")
+        if not isinstance(meta, dict):
+            continue
+        gen = meta.get("generation")
+        matched_generic_steps: list[int] = []
+        for cm in meta.get("calls") or ():
+            conv = cm.get("native_session_id") or meta.get("native_session_id")
+            sidx = cm.get("step_idx")
+            cid = cm.get("call_id")
+            if type(gen) is int and isinstance(conv, str) and conv and type(sidx) is int and isinstance(cid, str) and cid:
+                gcall = generic_by_key.get((gen, conv, sidx, cid))
+                if gcall is not None:
+                    matched_generic_steps.append(sidx)
+                    out_bytes = gcall.get("outputBytes")
+                    out_source = gcall.get("outputSource")
+                    if type(out_bytes) is int and out_bytes >= 0:
+                        if out_source == "retained-original" or out_bytes > (cm["call"].get("out_len") or 0):
+                            cm["call"]["out_len"] = out_bytes
+        conv = meta.get("native_session_id")
+        if type(gen) is int and isinstance(conv, str) and conv:
+            by_conv.setdefault((gen, conv), []).append((st, meta, matched_generic_steps))
+
+    missing_usage_seen = False
+    for conv_key, entries in by_conv.items():
+        conv_rows = rows_by_conv.get(conv_key, [])
+        planners = [r for r in conv_rows if (r.get("native_type"), r.get("native_source")) == ("PLANNER_RESPONSE", "MODEL")]
+        checkpoints = {r["step_index"] for r in conv_rows if r.get("native_type") == "CHECKPOINT"}
+        claimed: set[int] = set()
+        prev_bound = -1
+
+        def _unique_done_planner(lo: int, hi: int | None):
+            if any(cp >= lo and (hi is None or cp < hi) for cp in checkpoints):
+                return "ambiguous", None, None
+            in_window = [p for p in planners
+                         if p["step_index"] >= lo and (hi is None or p["step_index"] < hi)
+                         and p["step_index"] not in claimed]
+            if len(in_window) != 1:
+                return "ambiguous", None, None
+            p = in_window[0]
+            if p.get("native_status") != "DONE":
+                return "ambiguous", None, None
+            claimed.add(p["step_index"])
+            usage = p.get("usage")
+            if (isinstance(usage, dict)
+                    and type(usage.get("input_tokens")) is int and usage["input_tokens"] >= 0
+                    and type(usage.get("cache_read_tokens")) is int and usage["cache_read_tokens"] >= 0):
+                return "ok", p, usage["input_tokens"] + usage["cache_read_tokens"]
+            return "no_usage", p, None
+
+        n_entries = len(entries)
+        for idx, (st, meta, matched_steps) in enumerate(entries):
+            init_steps = meta.get("initial_num_steps")
+            has_calls = bool(meta.get("calls"))
+            s_min = min(matched_steps) if matched_steps else None
+            s_max = max(matched_steps) if matched_steps else None
+            if type(init_steps) is not int or init_steps < 0:
+                if s_max is not None:
+                    prev_bound = max(prev_bound, s_max)
+                continue
+            low = max(init_steps, prev_bound + 1)
+            if has_calls:
+                if s_min is None or s_max is None:
+                    continue
+                if any(s_min < p["step_index"] <= s_max for p in planners):
+                    prev_bound = max(prev_bound, s_max)
+                    continue
+                status, _p, occ = _unique_done_planner(low, s_min)
+                if status == "ok" and occ is not None:
+                    st["occ"] = occ
+                elif status == "no_usage":
+                    missing_usage_seen = True
+                prev_bound = max(prev_bound, s_max)
+            else:
+                high_cands = []
+                if idx + 1 < n_entries:
+                    _nst, nmeta, nmatched = entries[idx + 1]
+                    ninit = nmeta.get("initial_num_steps")
+                    if type(ninit) is int and ninit >= 0:
+                        high_cands.append(ninit)
+                    if nmatched:
+                        high_cands.append(min(nmatched))
+                high = min(high_cands) if high_cands else None
+                status, p, occ = _unique_done_planner(low, high)
+                if status == "ok" and occ is not None:
+                    st["occ"] = occ
+                    prev_bound = max(prev_bound, p["step_index"])
+                elif status == "no_usage" and p is not None:
+                    missing_usage_seen = True
+                    prev_bound = max(prev_bound, p["step_index"])
+
+    if assistant_steps:
+        paired_occ = sum(1 for st in assistant_steps if st.get("occ") is not None)
+        if paired_occ < len(assistant_steps):
+            if not usage_offered:
+                flag = "agy_usage_not_offered"
+            elif paired_occ == 0 and missing_usage_seen:
+                flag = "agy_usage_unavailable"
+            elif paired_occ == 0:
+                flag = "agy_usage_unmatched"
+            else:
+                flag = "agy_usage_partial"
+            for st in assistant_steps:
+                if st.get("occ") is None:
+                    flags = st["clock"].setdefault("flags", [])
+                    if flag not in flags:
+                        flags.append(flag)
 
 
 # @beacon[
 #   id=oc-telemetry@agy_steps,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read every Neon generation's hook payloads from its own hooks.bin by the retained native-hook event's offset and bytes; event and callback identity come from that row and generation from its column. Never read the redundant working hook rows. The shared file inventory makes cache and probe notice file damage and tombstones; missing, short and mismatched bytes are counted, readable steps carry explicit partial coverage, and an unreadable or trimmed timeline is unavailable rather than empty. agy_hook_steps keeps its existing invocation, tool and background-task arithmetic.,
+#   comment=Read every Neon generation's hook payloads from its own hooks.bin by the retained native-hook event's offset and bytes and enrich them from ONE paged oc_agy.events_all stored-host read: exact 4-tuple GENERIC outputBytes upgrades retained-original sizes, and A1 hook-bounded interval pairing attaches committed DONE PLANNER_RESPONSE occupancy (occ) without equal-count guessing. Cache identity includes AGY_STEPS_VERSION, host antigravity_events_usage capability, order_epoch and records_version (A5); transient offline/order_pending degradations keep hooks.bin timings with agy_events_unavailable and never poison disk cache.,
 # ]
-def agy_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
-    """One hooks.bin path for open and closed generations; keep useful partial timelines.
+def agy_steps(s: dict, use_cache: bool = True, *, events_reader=None, usage_state: str | None = None) -> tuple[list[dict], str | None]:
+    """One hooks.bin path for open and closed generations, enriched from stored host `events` v2 (A1, A5).
 
-    The stored execution record supplies the execution root, not live state or
-    a native transcript. Retiring working hook rows changes no input here.
+    The stored execution record supplies the execution root; stored host `events` v2 supplies exact retained-original
+    `outputBytes` and optional committed `DONE` planner `usage`. Transiently degraded reads (`offline`, `order_pending`,
+    `epoch_changed`) keep hooks.bin timings with `agy_events_unavailable` and are never persisted to disk cache.
     """
     path = Path(s["host_db"]) if s.get("host_db") else HOST_DB
     if not path.exists():
         return [], "no host database"
+    if usage_state is None:
+        usage_state = "injected" if events_reader is not None else _probe_agy_usage_state()
     coverage = dict.fromkeys(("expected", "read", "missing", "short", "mismatch"), 0)
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)) as con:
         con.execute("begin")
-        inventory = _agy_hook_inventory(con, s, path)
+        inventory = _agy_hook_inventory(con, s, path, usage_state=usage_state)
         if inventory["record"].get("forgotten"):
             return [], "conversation was trimmed; read its History copy"
         cache_key = s["sid"] + "-agy-steps"
@@ -1192,7 +1360,7 @@ def agy_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
                 if stream is not None:
                     stream.close()
     hooks.sort(key=lambda h: (h[0], h[1]))
-    steps = agy_hook_steps(hooks)
+    steps = agy_hook_steps(hooks, keep_meta=True)
     coverage["state"] = "complete" if coverage["read"] == coverage["expected"] else "partial"
     for step in steps:
         if step["k"] == "assistant":
@@ -1200,23 +1368,64 @@ def agy_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str | None]:
             if coverage["state"] == "partial":
                 step["clock"].setdefault("flags", []).append("agy_hooks_partial")
     reason = None
+    transient_degraded = False
     if not any(st["k"] == "assistant" for st in steps):
         reason = ("no native hook records for this session" if not coverage["expected"] else
                   f"hooks.bin timeline unavailable: {coverage['read']} of {coverage['expected']} hooks read "
                   f"({coverage['missing']} missing, {coverage['short']} short, {coverage['mismatch']} mismatched); "
                   "no readable model invocation")
-    if use_cache:
+    else:
+        from claude_headless.errors import EVENT_NOT_RETAINED, EXECUTION_NOT_FOUND, ORDER_PENDING
+        import oc_agy
+        from oc_backend import EXIT_NO_HOST, SeatError
+        events_rows = None
+        usage_offered = usage_state != "no_usage"
+        try:
+            if events_reader is not None:
+                page = events_reader(s["sid"])
+                events_rows = page["rows"] if isinstance(page, dict) and isinstance(page.get("rows"), list) else page
+            elif usage_state == "offline":
+                transient_degraded = True
+            else:
+                conn = oc_agy.connect(wait=False)
+                usage_offered = oc_agy.supports_events_usage(conn)
+                page = oc_agy.events_all(conn, s["sid"])
+                events_rows = page["rows"]
+        except SeatError as error:
+            if error.code == EVENT_NOT_RETAINED:
+                for st in steps:
+                    st.pop("_agy_hook", None)
+                return [], "conversation was trimmed; read its History copy"
+            if error.code in (ORDER_PENDING, "epoch_changed", "incomplete_prefix", "malformed_page") or error.exit_code == EXIT_NO_HOST:
+                transient_degraded = True
+            elif error.code != EXECUTION_NOT_FOUND:
+                transient_degraded = True
+        except OSError:
+            transient_degraded = True
+        if isinstance(events_rows, list):
+            _enrich_agy_steps(steps, events_rows, usage_offered=usage_offered)
+        else:
+            for st in steps:
+                if st.get("k") == "assistant":
+                    flags = st["clock"].setdefault("flags", [])
+                    if "agy_events_unavailable" not in flags:
+                        flags.append("agy_events_unavailable")
+    for st in steps:
+        st.pop("_agy_hook", None)
+    if use_cache and not transient_degraded:
         cache_put(cache_key, {"backend": "antigravity", "host_ident": inventory["identity"],
                               "steps": steps, "reason": reason, "hook_coverage": coverage})
     return steps, reason
 
 
-def agy_hook_steps(hooks: list[tuple[int, int, dict]]) -> list[dict]:
+def agy_hook_steps(hooks: list[tuple[int, int, dict]], *, keep_meta: bool = False) -> list[dict]:
     """Ordered (ms, n, hook record) → compact steps (pure; agy_steps reads the records). A tool hook outside an open
     invocation opens one at its own clock; a Pre without its Post stays incomplete (no duration guessed). A non-daemon
     run_command that outlives its launching invocation (PostInvocation before PostToolUse) is a native background task:
     its part carries background_job (plus background_test/background_refresh when applicable) with completed=None, and
-    its later PostToolUse emits a synthetic wake at the host completion clock for background_work."""
+    its later PostToolUse emits a synthetic wake at the host completion clock for background_work.
+    With keep_meta=True, retains in-memory per-invocation (conversationId, initialNumSteps) and per-call
+    (stepIdx, toolCall.id) under `_agy_hook` for deterministic A1 enrichment (stripped before returning/caching)."""
     steps: list[dict] = []
     open_step, by_call, last_input = None, {}, None
     for at, _n, hook in hooks:
@@ -1230,6 +1439,11 @@ def agy_hook_steps(hooks: list[tuple[int, int, dict]]) -> list[dict]:
             open_step = {"i": len(steps), "id": hook.get("callback_id"), "k": "assistant", "t": at, "calls": [],
                          "clock": {"backend": "antigravity", "generation": hook.get("generation"), "created": at,
                                    "completed": None, "invocation": payload.get("invocationNum"), "parts": []}}
+            if keep_meta:
+                conv_id = payload.get("conversationId") if isinstance(payload.get("conversationId"), str) and payload.get("conversationId") else None
+                init_steps = payload.get("initialNumSteps") if type(payload.get("initialNumSteps")) is int and payload.get("initialNumSteps") >= 0 else None
+                open_step["_agy_hook"] = {"generation": hook.get("generation"), "native_session_id": conv_id,
+                                          "initial_num_steps": init_steps, "calls": []}
             steps.append(open_step)
         if event == "PreToolUse":
             tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -1240,14 +1454,29 @@ def agy_hook_steps(hooks: list[tuple[int, int, dict]]) -> list[dict]:
             open_step["clock"]["parts"].append(part)
             args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
             tid = tool_call.get("id")
+            call_meta = None
+            if keep_meta and "_agy_hook" in open_step:
+                c_conv = payload.get("conversationId") if isinstance(payload.get("conversationId"), str) and payload.get("conversationId") else None
+                sidx = payload.get("stepIdx") if type(payload.get("stepIdx")) is int and payload.get("stepIdx") >= 0 else None
+                call_meta = {"call": call, "step_idx": sidx,
+                             "call_id": tid if isinstance(tid, str) and tid else None,
+                             "native_session_id": c_conv}
+                open_step["_agy_hook"]["calls"].append(call_meta)
+                if open_step["_agy_hook"]["native_session_id"] is None and c_conv:
+                    open_step["_agy_hook"]["native_session_id"] = c_conv
             if tid is not None:
-                by_call[tid] = (call, part, open_step, bool(args.get("IsDaemon")))
+                by_call[tid] = (call, part, open_step, bool(args.get("IsDaemon")), call_meta)
         elif event == "PostToolUse":
             tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
             tid = tool_call.get("id")
-            call, part, launch_step, is_daemon = by_call.pop(tid, (None, None, None, False))
+            call, part, launch_step, is_daemon, call_meta = by_call.pop(tid, (None, None, None, False, None))
             if call is None:
                 continue
+            if call_meta is not None:
+                if call_meta["step_idx"] is None and type(payload.get("stepIdx")) is int and payload.get("stepIdx") >= 0:
+                    call_meta["step_idx"] = payload["stepIdx"]
+                if call_meta["native_session_id"] is None and isinstance(payload.get("conversationId"), str) and payload.get("conversationId"):
+                    call_meta["native_session_id"] = payload["conversationId"]
             out = payload.get("result") if isinstance(payload.get("result"), str) else ""
             exit_code = AGY_EXIT_RX.search(out[:2000]) if call["tool"] in SHELL else None
             exit_num = int(exit_code.group(1)) if exit_code else None
@@ -1274,7 +1503,7 @@ def agy_hook_steps(hooks: list[tuple[int, int, dict]]) -> list[dict]:
         elif event == "PostInvocation" and open_step is not None:
             open_step["clock"]["completed"] = at
             open_step = None
-    for tid, (call, _part, launch_step, is_daemon) in by_call.items():
+    for tid, (call, _part, launch_step, is_daemon, _call_meta) in by_call.items():
         launch_clock = (launch_step.get("clock") or {}) if launch_step else {}
         if (call["tool"] in SHELL and tid and launch_clock.get("completed") is not None and not is_daemon
                 and (call.get("test_work") or call.get("refresh_work"))):
@@ -1544,6 +1773,13 @@ class Inventory:
             except (OSError, sqlite3.Error, ValueError):
                 self.host = {}
         self._agy_reader = None       # Program Core's own Antigravity reader (Meta.feeds['antigravity']), on first use
+        self._agy_usage_state: str | None = None
+
+    def agy_events_usage_state(self) -> str:
+        """Probe host health ONCE per Inventory: 'usage' | 'no_usage' | 'offline' (A5, zero per-session IPC)."""
+        if self._agy_usage_state is None:
+            self._agy_usage_state = _probe_agy_usage_state()
+        return self._agy_usage_state
 
     def _oc_columns(self) -> set[str]:
         if self.con is None:
@@ -1728,8 +1964,8 @@ class Inventory:
 
 def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[dict], str]:
     """A session's compact steps, from the cache plus whatever is new; (steps, how) where how says what was read."""
-    if s["backend"] == "antigravity":   # the host's hook records, with their own cache identity (agy_steps)
-        steps, reason = agy_steps(s, use_cache)
+    if s["backend"] == "antigravity":   # the host's hook records + stored events v2 enrichment (agy_steps)
+        steps, reason = agy_steps(s, use_cache, usage_state=inv.agy_events_usage_state())
         if reason:
             raise RuntimeError(f"{s['sid']}: {reason}")
         return steps, "read"
@@ -2444,7 +2680,14 @@ def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str, chec
     seg["tokens_start"] = occs[0]["occ"] if occs else None
     seg["tokens_end"] = occs[-1]["occ"] if occs else None
     calls, weights = [], {}
+    seen_agy_flags: set[str] = set()
     for s in steps[a:b]:
+        if s["k"] == "assistant":
+            for agy_flag in (s.get("clock") or {}).get("flags") or ():
+                if agy_flag in ("agy_events_unavailable", "agy_usage_not_offered", "agy_usage_unavailable",
+                                "agy_usage_partial", "agy_usage_unmatched") and agy_flag not in seen_agy_flags:
+                    seen_agy_flags.add(agy_flag)
+                    seg["flags"].append((NOTE, agy_flag, AGY_PHASE_FLAGS[agy_flag]))
         if s["k"] == "user" and s is not steps[a]:
             seg["flags"].append((NOTE, "steer", f"user message inside the job at #{s['i']} (a steer, not a new job)"))
         for c in s.get("calls", []):
@@ -2868,24 +3111,27 @@ def unsupported_lines(items: list[dict]) -> list[str]:
 #   id=oc-telemetry@probe,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Probe source changes without reading message bodies: OpenCode row and split-part clocks, Claude transcript and retained event head, and Neon native-hook head plus the shared per-generation hooks.bin file signature and stored tombstone. A file becoming short or missing invalidates the same cache as a new native event; no working hook-row fallback.,
+#   comment=Probe source changes without reading message bodies: OpenCode row and split-part clocks, Claude transcript and retained event head, and Neon native-hook head plus per-generation hooks.bin signature, stored tombstone, AGY_STEPS_VERSION, host antigravity_events_usage capability, order_epoch and records_version (A5). A host warm restart enabling usage or file damage invalidates both pane_batch and disk caches.,
 # ]
 def probe(inv: Inventory, s: dict) -> tuple | None:
     """A session's change signature without reading a message: OpenCode (rows, last seq, last update, then parts and
     last part update when it has OpenCode 2.4.2's split parts), Claude (transcript inode/size AND retained host event
     head); native partial streams invalidate the pane before a final transcript block is appended; Antigravity (its
-    native-hook event head, each generation's hooks.bin identity and stored tombstone).
+    native-hook event head, each generation's hooks.bin identity, stored tombstone, AGY_STEPS_VERSION, host
+    antigravity_events_usage capability, order_epoch and records_version).
     None when both sources are missing."""
     try:
         if s["backend"] == "antigravity":
             host = Path(s["host_db"]) if s.get("host_db") else None
             if host is None or not host.exists():
                 return None
+            usage_state = inv.agy_events_usage_state()
             with closing(sqlite3.connect(f"file:{host}?mode=ro", uri=True)) as con:
                 con.execute("begin")
-                inventory = _agy_hook_inventory(con, s, host)
+                inventory = _agy_hook_inventory(con, s, host, usage_state=usage_state)
             return (str(host), *inventory["head"], inventory["record_signature"],
-                    tuple(tuple(file) for file in inventory["file_signature"])) if (
+                    tuple(tuple(file) for file in inventory["file_signature"]),
+                    AGY_STEPS_VERSION, usage_state, inventory["order_epoch"], inventory["records_version"]) if (
                         inventory["head"][1] or inventory["record"].get("forgotten")) else None
         if s["backend"] == "opencode":
             if inv.con is None:
@@ -4138,7 +4384,7 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
                 except (RuntimeError, OSError, sqlite3.Error):
                     loaded = own  # phase clocks remain usable when the separate native transcript is absent
             elif s["backend"] == "antigravity":
-                own, reason = agy_steps(s, use_cache)   # the host's hook records carry both the clocks and the calls
+                own, reason = agy_steps(s, use_cache, usage_state=inv.agy_events_usage_state())   # hooks + stored events v2
                 if reason:
                     unsupported.append({"sid": s["sid"], "reason": reason})
                     continue

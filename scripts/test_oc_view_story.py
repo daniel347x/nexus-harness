@@ -1658,3 +1658,35 @@ def test_earlier_records_accepts_typed_program_interface_list_without_title_word
     result, _ = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old]), earlier_records=True)
     assert [(r["handle"], r["source"]) for r in result["earlierRecords"]] == [("[ap:DOCK09]", "program_interface")]
     assert uid(961) in result["cut"]["nodes"]
+
+
+def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
+    """U06-L5 Surface 3: _native_messages routes agy- through oc_claude_view.agy_messages (preserving full rounds
+    when since is given), and recent_messages guards _round_lead_in strictly to opencode."""
+    import oc_claude_view as cv
+    import oc_view_story as S
+
+    EID = "agy-66666666-6666-4666-8666-666666666666"
+    t0 = 1_796_700_000
+    fake_msgs = [
+        {"id": "u0", "type": "user", "time": {"created": (t0 - 7200) * 1000}, "text": "Old round"},
+        {"id": "a0", "type": "assistant", "finish": "stop", "time": {"created": (t0 - 7100) * 1000},
+         "content": [{"type": "text", "text": "Old reply"}]},
+        {"id": "u1", "type": "user", "time": {"created": (t0 - 4000) * 1000}, "text": "Spanning round"},
+        {"id": "a1", "type": "assistant", "time": {"created": (t0 - 3800) * 1000},
+         "content": [{"type": "text", "text": "Earlier in spanning round"}, {"type": "tool", "name": "read", "state": {"status": "completed"}}]},
+        {"id": "a2", "type": "assistant", "finish": "stop", "time": {"created": (t0 - 100) * 1000},
+         "content": [{"type": "text", "text": "Final in hour"}]},
+    ]
+    monkeypatch.setattr(cv, "agy_messages", lambda sid, **kw: list(fake_msgs))
+    monkeypatch.setattr(S, "_round_lead_in", lambda *a, **kw: pytest.fail("_round_lead_in must not run for agy-"))
+
+    # _native_messages with since drops wholly older rounds but preserves the full spanning round
+    sliced = S._native_messages(EID, since=t0 - 3600)
+    assert [m["id"] for m in sliced] == ["u1", "a1", "a2"]
+
+    row = {"sessions": [{"id": EID, "time": {"created": (t0 - 8000) * 1000, "updated": t0 * 1000}}],
+           "lead": {"id": EID, "time": {"created": (t0 - 8000) * 1000, "updated": t0 * 1000}}, "number": 1}
+    rec = S.recent_messages(row, now=t0)
+    assert rec["errors"] == []
+    assert [m["id"] for m in rec["messages"]] == ["a1", "a2"]

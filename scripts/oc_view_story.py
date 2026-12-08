@@ -2074,10 +2074,23 @@ def _message(message, sid, number=None):
 
 
 def _native_messages(sid, *, since=None):
-    """Native hour or complete history, restoring split assistant parts through opencode_parts; no newest-N scan."""
+    """Native hour or complete history across all three backends (Claude transcripts, stored Antigravity events v2,
+    and OpenCode SQLite/API with split assistant parts restored); no newest-N scan."""
     if sid.startswith("cc-"):
         from oc_claude_view import messages
         return messages(sid)
+    if sid.startswith("agy-"):
+        from oc_claude_view import agy_messages
+        msgs = agy_messages(sid, include_tool_bodies=False)
+        if since is None or not msgs:
+            return msgs
+        from oc_view_reports import rounds
+        first = next((i for i, m in enumerate(msgs)
+                      if (_seconds((m.get("time") or {}).get("created"), native=True) or -math.inf) >= since), None)
+        if first is None:
+            return []
+        start = next((g["positions"][0] for g in rounds(msgs) if first in g["positions"]), first)
+        return msgs[start:]
     from oc_view_now import _connect
     try:
         with _connect() as connection:
@@ -2241,7 +2254,7 @@ def _session_birth(row, sid, window=None):
 #   id=oc-view-story@current_material,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Collects the current registry Conductor and quick primary worker in whole rounds (oc_view_reports.rounds), without a generation byte cap: every assistant text of its newest round with text and of each round with a text in the native hour, oldest first, each marked written along the way or its round's final reply, so an answer written beside a tool call is never lost to a one-line final; excludes known copied fork history and retains source clocks identities and failures independently of the fast display.,
+#   comment=Collects the current registry Conductor and quick primary worker across OpenCode, Claude and Antigravity/Neon in whole rounds (oc_view_reports.rounds), without a generation byte cap: every assistant text of its newest round with text and of each round with a text in the native hour, oldest first, each marked written along the way or its round's final reply, so an answer written beside a tool call is never lost to a one-line final; excludes known copied fork history and retains source clocks identities and failures independently of the fast display.,
 # ]
 def current_material(row, window=None):
     """Uncropped generation context, not the response-time 64 KiB appendix.
@@ -2302,17 +2315,18 @@ def _crop_message(text, budget):
 #   id=oc-view-story@recent_messages,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads registry Conductor and quick primary worker native hour sets without AP reads or copied fork history, completing each round the hour touches (a round that began before the hour from its opening, at most LEAD_ROWS native rows back), each message marked written along the way or its round's final reply; deduplicates chronological messages and fits total UTF-8 framing with newest suffix head-tail crops exact omissions and named source gaps.,
+#   comment=Reads registry Conductor and quick primary worker native hour sets across OpenCode, Claude and Antigravity/Neon without AP reads or copied fork history, completing each round the hour touches (OpenCode SQLite lead-in guarded strictly to backend_of == opencode; Neon and Claude preserve full rounds directly), each message marked written along the way or its round's final reply; deduplicates chronological messages and fits total UTF-8 framing with newest suffix head-tail crops exact omissions and named source gaps.,
 # ]
 def recent_messages(row, *, registry=None, now=None, since_account=None, read_messages=None, budget=RECENT_BYTES):
     """Fresh deterministic appendix only; never store it as a model conclusion. A round with a text in the hour is
     shown whole: its texts before the hour (positionally before its first one in the hour) come with it."""
+    from engine.meta.rules import backend_of
     now = time.time() if now is None else float(now)
     since, all_messages, errors, seen, earlier = now - 3600, [], [], set(), 0
     for sid, number in _session_targets(row, registry):
         try:
             native = list(_read_messages(read_messages, sid, since))
-            if read_messages is None and not sid.startswith("cc-") and _starts_mid_round(native, since):
+            if read_messages is None and backend_of(sid) == "opencode" and _starts_mid_round(native, since):
                 try:
                     lead, complete = _round_lead_in(sid, since)
                     native = lead + native

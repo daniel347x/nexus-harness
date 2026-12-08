@@ -536,3 +536,122 @@ def test_handoff_turn_distinguishes_typed_error_from_assistant_text_starting_wit
     assert turn.error is None and turn.final == "UNKNOWN: this is literal assistant prose"
     turn_err = R.handoff_turn([], NOW)
     assert turn_err.error == "UNKNOWN: no turn evidence at successor creation" and turn_err.final is None
+
+
+def test_u06_l5_boom_agy_newest_messages_a3_busy_latest_error_a4_and_view_readers(monkeypatch, capsys):
+    """U06-L5 Surface 3 + A3 + A4: newest_messages walks backward past >50 GENERIC calls & SYSTEM_SDK frames for
+    balloon; program_detail propagates host errors on conductors and busy rows (latestError -> messages unavailable);
+    oc_view.run_selected resolves --sid agy- and returns rc=1/2 on failed explicit --sid; oc_view_reports and
+    oc_view_run._members_now route agy- cleanly without touching OpenCode."""
+    import asyncio
+    import hashlib
+    from types import SimpleNamespace
+    import oc_agy
+    import oc_view
+    import oc_view_reports as R
+    import oc_view_run as VR
+    from oc_backend import SeatError
+
+    EID = "agy-77777777-7777-4777-8777-777777777777"
+    nat = "nat-boom-1"
+    from claude_headless.agy_delivery_evidence import SOURCE_AUTHORITY
+    body = "chunk"
+    sha = hashlib.sha256(body.encode()).hexdigest()
+    frame = (f"BEGIN TOOL RESULT DATA\nnative_session_id: {nat}\ntool_call_id: c0\nresult_id: r0\n"
+             f"tool_name: read_file\noriginal_error: {{\"state\":\"unknown\",\"native_error\":\"\"}}\n"
+             f"chunk: 0 of 1\nUTF-8 byte range: [0, {len(body)})\nsource bytes: {len(body)}; source SHA-256: {sha}\n"
+             f"chunk SHA-256: {sha}\n{SOURCE_AUTHORITY}\n{body}\n"
+             f"END TOOL RESULT DATA · r0 · 0")
+    rows = [
+        {"seq": 0, "uuid": "u0", "time": "2026-12-08T03:00:00Z", "generation": 1, "native_session_id": nat,
+         "step_index": 0, "native_type": "USER_INPUT", "native_source": "USER_EXPLICIT", "native_status": "DONE",
+         "text": "Investigate issue", "calls": []},
+        {"seq": 1, "uuid": "u1", "time": "2026-12-08T03:00:05Z", "generation": 1, "native_session_id": nat,
+         "step_index": 1, "native_type": "PLANNER_RESPONSE", "native_source": "MODEL", "native_status": "DONE",
+         "text": "Found the root cause before tool burst.", "model": "gemini-4-neon", "calls": []},
+    ]
+    for i in range(60):
+        rows.append({"seq": 2 + 2 * i, "uuid": f"g{i}", "time": "2026-12-08T03:00:10Z", "generation": 1,
+                     "native_session_id": nat, "step_index": 2 + 2 * i, "native_type": "GENERIC",
+                     "native_source": "MODEL", "native_status": "DONE", "text": "",
+                     "calls": [{"block": 0, "id": f"agy-step-{2 + 2 * i}", "name": "read_file",
+                                "status": "stored", "outputBytes": 10, "outputSource": "committed-step"}]})
+        rows.append({"seq": 3 + 2 * i, "uuid": f"f{i}", "time": "2026-12-08T03:00:11Z", "generation": 1,
+                     "native_session_id": nat, "step_index": 3 + 2 * i, "native_type": "USER_INPUT",
+                     "native_source": "SYSTEM_SDK", "native_status": "DONE", "text": frame, "calls": []})
+
+    import session_card
+    card1 = session_card.card(
+        id=EID, runtime="neon", native_id=nat, generation=1,
+        process={"state": "alive"}, turn={"state": "in_progress"},
+        store={"kind": "host_neon", "identity": "s"}, version=1)
+    card = {"execution_id": EID, "id": EID, "agent": "quick-neon-xhigh", "model": "gemini-4-neon",
+            "labels": {"title": "Neon Worker"}, "created": 1796700000, "recency": 1796700100,
+            "owner": "owned", "phase": "running", "own_turn": "running", "fully_idle": False,
+            "version": 1, "card_version": 1, "card_pending": False, "card1": card1}
+
+    class FakeHost:
+        health = {"antigravity_interface": 1, "antigravity_events": 1,
+                  "antigravity_operations": ["select", "resolve", "events"]}
+        def call(self, method, **p):
+            op = p["operation"]
+            if op == "resolve":
+                return {"execution_id": EID}
+            if op == "select":
+                return {"rows": [card], "has_more": False}
+            if op == "events":
+                off, lim = p["offset"], p["limit"]
+                part = rows[off:off + min(lim, 40)]
+                more = off + len(part) < len(rows)
+                return {"execution_id": EID, "epoch": "ep1", "store": "s", "generation": 1,
+                        "offset": off, "total": len(rows), "has_more": more,
+                        "next_offset": off + len(part) if more else None, "rows": part}
+            raise AssertionError(op)
+
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: FakeHost())
+    texts, latest_tool = N.balloon(EID)
+    assert any("Found the root cause" in N.msg_text(m) for m in texts)
+    assert latest_tool is not None and latest_tool[0]["name"] == "read_file"
+    assert len(R.report_messages(EID)) == 62
+
+    # _members_now routes agy- cleanly without hitting OpenCode oc_status
+    monkeypatch.setattr("oc_client.oc_status", lambda: pytest.fail("agy- member must not hit oc_status"))
+    live_members = VR._members_now([{"id": EID}])
+    assert live_members[0]["status"] == "busy"
+
+    # A4: busy worker history error surfaces as latestError and prints '· messages unavailable'
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: (_ for _ in ()).throw(SeatError("host offline")))
+    assert "status" not in VR._members_now([{"id": EID}])[0]
+    w_sess = {"id": EID, "title": "Busy Neon Worker", "agent": "quick-neon-xhigh",
+              "time": {"created": NOW - 1000, "updated": NOW}, "metadata": {"kind": "worker"}}
+    row_with_other = N.Row(key=("program", "[ap:AAAAAA]"), kind="program", handle="[ap:AAAAAA]", title="Alpha",
+                           group="running", reason="working", updated=NOW, busy=[w_sess],
+                           lead={"id": "ses_lead", "title": "Lead", "time": {"created": NOW - 2000, "updated": NOW}},
+                           number=1, entry=SimpleNamespace(conductors=[], numbers={}, members=[w_sess]))
+    win = N.Window(sessions=[w_sess], status={EID: "busy"}, status_ok=True, claude=[], agy=[w_sess],
+                   source_status={"opencode": "ok", "claude": "ok", "antigravity": "ok"})
+    monkeypatch.setattr(N, "balloon", lambda sid: ([], None))
+    detail = N.program_detail(row_with_other, win)
+    assert detail.busy[0]["latestError"] and "host offline" in detail.busy[0]["latestError"]
+    block = "\n".join(N.program_block(row_with_other, win, now_ms=NOW, detail=detail, compact=True))
+    assert "· messages unavailable" in block
+
+    # A4: oc_view.run_selected explicit --sid agy- fails with rc=2 when host down (not rc=0 No sessions selected)
+    view_args = SimpleNamespace(program=[], title=[], sid=[EID], recent=None, full=False, detail=False,
+                                no_modal=True, no_workflowy=True, tags=None, tab=None, modal="navigator",
+                                workers=None, lines=5, bytes=4000, show_tools=False, all=False,
+                                conductors=3, finished=5, records=False)
+    rc_down = asyncio.run(oc_view.run_selected(view_args))
+    out_down = capsys.readouterr().out
+    assert rc_down == 2 and "Antigravity host unavailable" in out_down and "No sessions selected" not in out_down
+
+    # Explicit --sid agy- not found -> rc=1
+    class MissingHost(FakeHost):
+        def call(self, method, **p):
+            if p["operation"] == "select":
+                return {"rows": [], "has_more": False}
+            return super().call(method, **p)
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: MissingHost())
+    rc_missing = asyncio.run(oc_view.run_selected(view_args))
+    out_missing = capsys.readouterr().out
+    assert rc_missing == 1 and "No sessions selected" not in out_missing

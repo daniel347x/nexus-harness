@@ -13,7 +13,7 @@ from oc_client import msg_created, msg_text, msg_tools, msg_type, oc_list
 from oc_running import brief, metadata, short_ids
 from engine.meta.rules import activity, links, session_socket
 from oc_binding import row_session_id
-from oc_claude_view import is_claude_id, phase_note
+from oc_claude_view import agy_messages, is_agy_id, is_claude_id, phase_note
 from oc_claude_view import messages as claude_messages
 from workflowy_read import split_node_read
 
@@ -305,8 +305,10 @@ async def fetch_accounts(requests):
 
 
 def report_messages(sid):
-    """A complete history or an honest failure, bounded over all cursor pages; a Claude session's is its native
-    transcript (oc_claude_view), one local file read."""
+    """A complete history or an honest failure across all three backends: OpenCode's API (bounded over all cursor
+    pages), Claude's native transcript, or Antigravity's stored host events v2."""
+    if is_agy_id(sid):
+        return agy_messages(sid, include_tool_bodies=False)
     if is_claude_id(sid):
         return claude_messages(sid)
     return oc_list(f"/api/session/{sid}/message", {"order": "asc"}, timeout=4,
@@ -317,7 +319,7 @@ def report_messages(sid):
 #   id=oc-view@program_reports,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Last registry conductors with handoff-turn closing text before the next incoming message and collapsed wake-ups plus program-wide worker/human accounts, omitting internal Workflowy account-budget diagnostics.,
+#   comment=Last registry conductors across OpenCode, Claude and Antigravity/Neon with handoff-turn closing text before the next incoming message and collapsed wake-ups plus program-wide worker/human accounts, omitting internal Workflowy account-budget diagnostics.,
 # ]
 async def program_reports(inventory, entry, info, args, status_ok, status, messages, ago, wf=None):
     rows = sorted((r for r in (info or {}).get("registry", []) if isinstance(r, dict)),

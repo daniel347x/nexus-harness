@@ -144,6 +144,10 @@ flowchart LR
 | 6 sibling 2-backend splits (`oc_managers._inbox_entry`, `oc_optimizer.ring_conductor`, `observer_recovery._route`/`ConductorNotices`, `allocator_actuation._steer_receipt`, `oc_registry.register`, `meta.calling_session`/`oc_switchboard._caller`) | `rules.backend_of` 3-backend dispatch + `AGY_CONTEXT_EXECUTION_ID` |
 | Snapshot-pinned `HERE`/`__file__`/`REPO` paths in 15 prompt/command writers + hardcoded checkout literals | `published_source.stable_entry(..., origin=__file__)` + static guard test |
 | **Proposed `oc_seat` dispatch `{handle, revision}` check (CUT under deletion test)** | **Not built.** Scraping free-form prose `{handle, revision}` + Workflowy reads on every seat start adds fragile parsing and launch latency over live `node.read`, "that text wins", and Docket's typed revisions. |
+| `oc_view_now.newest_messages` `return []` Antigravity stub & `program_detail` busy-worker bare `except: newest = ""` (U06-L5) | `oc_claude_view.agy_messages` (backward-paged `oc_agy.events_tail_until`) + explicit `latestError` / `· messages unavailable` |
+| `oc_view_answer.read_conversation` hard `AnswerError("unavailable")` Antigravity stub & `oc_view_run._members_now` 2-backend split (U06-L5) | `oc_claude_view.agy_messages` (wrapping real errors) & 3-backend `oc_agy.select` + `_agy_card_status` |
+| 2-backend (`cc-` else OpenCode) message routing in `oc_claude_view.conversation`, `oc_view_story._native_messages` / `_round_lead_in`, `oc_view.history` / `run_selected` (`rc=0` on failed `--sid`), `oc_view_reports.report_messages`, `oc_peek._after_steer`, and `oc_search.messages` (U06-L5) | Shared `oc_agy` + `oc_claude_view` stored `events` v2 adapter (`antigravity:` History keying, lazy `tool_step`, honest non-zero `--sid` errors); `oc_common.resolve_session_id` refusal kept for OpenCode-only callers |
+| `oc_agy.info` silent `(SeatError, OSError)` swallow on `--tail > 0` (U06-L5) | `turn_reply` + backward-paged `events_tail_until` wake-up/fallback with explicit `(tail unavailable: <reason>)` |
 
 ---
 

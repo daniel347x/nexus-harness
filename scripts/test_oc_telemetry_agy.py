@@ -263,9 +263,10 @@ def test_a_neon_session_with_no_hooks_is_unavailable_never_empty(inv):
 
 def test_steps_are_cached_by_the_event_head(inv):
     s = inv.get(SID)
-    first, _ = T.agy_steps(s)
+    first, _ = T.agy_steps(s, events_reader=lambda _sid: {"rows": []}, usage_state="usage")
     assert T.cache_get(SID + "-agy-steps")["steps"] == first
-    assert T.agy_steps(s)[0] == first and T.probe(inv, s)[1:3] == (len(HOOKS) * 2 - 1, len(HOOKS))
+    assert T.agy_steps(s, events_reader=lambda _sid: {"rows": []}, usage_state="usage")[0] == first
+    assert T.probe(inv, s)[1:3] == (len(HOOKS) * 2 - 1, len(HOOKS))
 
 
 def test_the_digest_counts_the_neon_leg_as_a_primary(inv):
@@ -442,3 +443,151 @@ def test_telemetry_reports_a_trimmed_tombstone_and_reads_again_after_reinstate(i
         record.pop('forgotten')
         con.execute("UPDATE agy_records SET body=? WHERE kind='execution' AND host_uuid=?", (json.dumps(record), HOST))
     assert T.agy_steps(s) == (before, None)
+
+
+def test_u06_l5_a1_exact_pairing_and_retained_output_bytes(tmp_path, monkeypatch):
+    """U06-L5 A1: exact 4-tuple GENERIC outputBytes upgrades retained-original (276 KB) in largest items &
+    growth_by_activity; interval-based planner pairing handles parallel tools, pure-text, and refuses ambiguous
+    retries, checkpoints, non-DONE planner rows, or missing usage (occ stays None, never 0)."""
+    nat = "nat-a1-conv"
+    path = tmp_path / "a1.sqlite3"
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE agy_records(kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
+          body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
+        CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
+          generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);
+        CREATE TABLE agy_backfill(host_uuid TEXT PRIMARY KEY, order_epoch INTEGER NOT NULL);
+        CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL);
+    """)
+    root = tmp_path / "antigravity"
+    rec = {**execution(HOST), "run_dir": str(root / HOST / "generation-1")}
+    con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)", (HOST, json.dumps(rec)))
+    con.execute("INSERT INTO agy_backfill VALUES (?, 1)", (HOST,))
+    con.execute("INSERT INTO agy_versions VALUES (?, 10)", (HOST,))
+
+    # 4 invocations:
+    #   inv0 (initialNumSteps=1): 2 parallel tools at stepIdx 3 & 4 (call_1 = 276_500 retained-original; call_2 mismatched id)
+    #   inv1 (initialNumSteps=5): pure-text invocation -> planner at step 6
+    #   inv2 (initialNumSteps=7): ambiguous retry (2 planners at 8 & 9 before tool at 10) -> occ=None
+    #   inv3 (initialNumSteps=11): CHECKPOINT collision at 12 before planner at 13 -> occ=None
+    seq_hooks = [
+        (0.0, "SessionStart", {"conversationId": nat, "lastUserInput": LAUNCH}),
+        (1.0, "PreInvocation", {"conversationId": nat, "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": LAUNCH}),
+        (2.0, "PreToolUse", {"conversationId": nat, "stepIdx": 3, "toolCall": tool("mcp_workflowy_node", {"verb": "read", "params": {"node_handle": "[ap:SOCKAA]"}}, "call_1")}),
+        (3.0, "PostToolUse", {"conversationId": nat, "stepIdx": 3, "toolCall": tool("mcp_workflowy_node", {"verb": "read"}, "call_1"), "result": SOCKET_HEAD, "error": ""}),
+        (3.5, "PreToolUse", {"conversationId": nat, "stepIdx": 4, "toolCall": tool("read_file", {"Path": "/repo/a.py"}, "call_2_wrong")}),
+        (4.0, "PostToolUse", {"conversationId": nat, "stepIdx": 4, "toolCall": tool("read_file", {"Path": "/repo/a.py"}, "call_2_wrong"), "result": "tiny", "error": ""}),
+        (5.0, "PostInvocation", {"conversationId": nat, "invocationNum": 0}),
+        (6.0, "PreInvocation", {"conversationId": nat, "invocationNum": 1, "initialNumSteps": 5}),
+        (8.0, "PostInvocation", {"conversationId": nat, "invocationNum": 1}),
+        (9.0, "PreInvocation", {"conversationId": nat, "invocationNum": 2, "initialNumSteps": 7}),
+        (10.0, "PreToolUse", {"conversationId": nat, "stepIdx": 10, "toolCall": tool("edit_file", {"Path": "/repo/a.py"}, "call_3")}),
+        (11.0, "PostToolUse", {"conversationId": nat, "stepIdx": 10, "toolCall": tool("edit_file", {"Path": "/repo/a.py"}, "call_3"), "result": "ok", "error": ""}),
+        (12.0, "PostInvocation", {"conversationId": nat, "invocationNum": 2}),
+        (13.0, "PreInvocation", {"conversationId": nat, "invocationNum": 3, "initialNumSteps": 11}),
+        (15.0, "PostInvocation", {"conversationId": nat, "invocationNum": 3}),
+    ]
+    for n, (at, ev, pl) in enumerate(seq_hooks):
+        append_hook(con, root, HOST, 1, at, ev, pl, f"a1cb{n:02d}")
+    con.commit()
+    con.close()
+
+    ev_rows = [
+        {"seq": 0, "generation": 1, "native_session_id": nat, "step_index": 2, "native_type": "PLANNER_RESPONSE",
+         "native_source": "MODEL", "native_status": "DONE", "text": "", "calls": [],
+         "usage": {"input_tokens": 20_000, "cache_read_tokens": 10_000, "output_tokens": 200}},
+        {"seq": 1, "generation": 1, "native_session_id": nat, "step_index": 3, "native_type": "GENERIC",
+         "native_source": "MODEL", "native_status": "DONE", "text": "",
+         "calls": [{"nativeCallId": "call_1", "outputBytes": 276_500, "outputSource": "retained-original"}]},
+        {"seq": 2, "generation": 1, "native_session_id": nat, "step_index": 4, "native_type": "GENERIC",
+         "native_source": "MODEL", "native_status": "DONE", "text": "",
+         "calls": [{"nativeCallId": "call_2_real", "outputBytes": 99_999, "outputSource": "retained-original"}]},
+        {"seq": 3, "generation": 1, "native_session_id": nat, "step_index": 6, "native_type": "PLANNER_RESPONSE",
+         "native_source": "MODEL", "native_status": "DONE", "text": "Pure text.", "calls": [],
+         "usage": {"input_tokens": 5_000, "cache_read_tokens": 105_000, "output_tokens": 100}},
+        # inv2: 2 competing planners in [7, 10) -> must stay None
+        {"seq": 4, "generation": 1, "native_session_id": nat, "step_index": 8, "native_type": "PLANNER_RESPONSE",
+         "native_source": "MODEL", "native_status": "DONE", "text": "", "calls": [],
+         "usage": {"input_tokens": 1000, "cache_read_tokens": 120_000, "output_tokens": 50}},
+        {"seq": 5, "generation": 1, "native_session_id": nat, "step_index": 9, "native_type": "PLANNER_RESPONSE",
+         "native_source": "MODEL", "native_status": "DONE", "text": "", "calls": [],
+         "usage": {"input_tokens": 1000, "cache_read_tokens": 121_000, "output_tokens": 50}},
+        {"seq": 6, "generation": 1, "native_session_id": nat, "step_index": 10, "native_type": "GENERIC",
+         "native_source": "MODEL", "native_status": "DONE", "text": "",
+         "calls": [{"nativeCallId": "call_3", "outputBytes": 42, "outputSource": "committed-step"}]},
+        # inv3: CHECKPOINT collision at 12 -> must stay None
+        {"seq": 7, "generation": 1, "native_session_id": nat, "step_index": 12, "native_type": "CHECKPOINT",
+         "native_source": "SYSTEM", "native_status": "DONE", "text": "", "calls": []},
+        {"seq": 8, "generation": 1, "native_session_id": nat, "step_index": 13, "native_type": "PLANNER_RESPONSE",
+         "native_source": "MODEL", "native_status": "DONE", "text": "After checkpoint", "calls": [],
+         "usage": {"input_tokens": 500, "cache_read_tokens": 130_000, "output_tokens": 20}},
+    ]
+
+    monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
+    s = {"sid": SID, "backend": "antigravity", "host_db": str(path), "socket": "[ap:SOCKAA]", "cwd": "/repo"}
+    steps, reason = T.agy_steps(s, use_cache=False, events_reader=lambda _sid: {"rows": ev_rows}, usage_state="usage")
+    assert reason is None
+    assts = [st for st in steps if st["k"] == "assistant"]
+    assert len(assts) == 4
+    # inv0 & inv1 paired cleanly; inv2 & inv3 stay None with agy_usage_partial flag
+    assert assts[0]["occ"] == 30_000
+    assert assts[1]["occ"] == 110_000
+    assert assts[2].get("occ") is None and "agy_usage_partial" in assts[2]["clock"]["flags"]
+    assert assts[3].get("occ") is None and "agy_usage_partial" in assts[3]["clock"]["flags"]
+    # Exact 4-tuple upgraded call_1 to 276_500; mismatched call_2_wrong stayed at hook length len("tiny")==4
+    assert assts[0]["calls"][0]["out_len"] == 276_500
+    assert assts[0]["calls"][1]["out_len"] == len("tiny")
+    # analyze_segment produces real context growth (30K -> 110K) and 276.5 KB largest item
+    analysis = T.analyze_session(s, steps)
+    seg = analysis["segments"][0]
+    assert seg["tokens_start"] == 30_000 and seg["tokens_end"] == 110_000
+    assert seg["largest"][0]["bytes"] == 276_500
+    assert sum(seg["growth"].values()) > 0
+
+
+def test_u06_l5_a5_dual_cache_invalidation_and_transient_no_poison(inv, monkeypatch):
+    """U06-L5 A5: probe() / pane_batch signature flips on no_usage -> usage with unchanged hooks.bin & agy_events;
+    disk cache invalidates on capability flip and never persists transiently degraded (offline / order_pending) reads."""
+    import oc_agy
+    from oc_backend import SeatError
+
+    s = inv.get(SID)
+    # 1. probe() signature flips when host capability moves no_usage -> usage
+    inv._agy_usage_state = "no_usage"
+    sig_before = T.probe(inv, s)
+    inv._agy_usage_state = "usage"
+    sig_after = T.probe(inv, s)
+    assert sig_before is not None and sig_after is not None and sig_before != sig_after
+
+    # 2. Disk cache caches under no_usage, then refreshes cleanly when capability flips to usage
+    calls = []
+    def reader(sid):
+        calls.append(sid)
+        return {"rows": []}
+    steps_no, _ = T.agy_steps(s, use_cache=True, events_reader=reader, usage_state="no_usage")
+    assert len(calls) == 1 and T.cache_get(SID + "-agy-steps") is not None
+    assert any("agy_usage_not_offered" in st["clock"].get("flags", []) for st in steps_no if st["k"] == "assistant")
+    # Same usage_state hits cache
+    T.agy_steps(s, use_cache=True, events_reader=reader, usage_state="no_usage")
+    assert len(calls) == 1
+    # Capability flip to usage invalidates disk cache immediately
+    T.agy_steps(s, use_cache=True, events_reader=reader, usage_state="usage")
+    assert len(calls) == 2
+
+    # 3. Transiently degraded reads (offline or order_pending) NEVER overwrite disk cache
+    before_cache = T.cache_get(SID + "-agy-steps")
+    def fail_pending(_sid):
+        raise SeatError("order still building", code="order_pending")
+    degraded, reason = T.agy_steps(s, use_cache=True, events_reader=fail_pending, usage_state="usage")
+    # Cache still holds prior entry untouched; clearing cache and hitting order_pending leaves cache empty
+    assert T.cache_get(SID + "-agy-steps") == before_cache
+    T.cache_path(SID + "-agy-steps").unlink()
+    degraded2, reason2 = T.agy_steps(s, use_cache=True, events_reader=fail_pending, usage_state="usage")
+    assert reason2 is None and T.cache_get(SID + "-agy-steps") is None
+    assert any("agy_events_unavailable" in st["clock"].get("flags", []) for st in degraded2 if st["k"] == "assistant")
+    # Offline host probe also does not persist cache
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: (_ for _ in ()).throw(SeatError("offline")))
+    degraded3, _ = T.agy_steps(s, use_cache=True)
+    assert T.cache_get(SID + "-agy-steps") is None
+    assert any("agy_events_unavailable" in st["clock"].get("flags", []) for st in degraded3 if st["k"] == "assistant")

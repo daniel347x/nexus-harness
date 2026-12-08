@@ -489,11 +489,14 @@ def _seconds(messages, mid, fallback: float) -> float:
 
 
 def read_conversation(sid: str) -> list[dict]:
-    """The seat's whole conversation, oldest first: a Claude transcript (oc_claude_view.messages: one reply per
-    provider message id, tool results inside their calls, task notifications synthetic) or an OpenCode history.
-    Antigravity executions have no OpenCode/Claude message log; raise a short typed unavailable error."""
+    """The seat's whole conversation, oldest first: OpenCode history, Claude native transcript
+    (oc_claude_view.messages), or Antigravity stored host events v2 (oc_claude_view.agy_messages)."""
     if oc_backend.is_agy_handle(sid):
-        raise AnswerError("unavailable")
+        import oc_claude_view
+        try:
+            return oc_claude_view.agy_messages(sid, include_tool_bodies=False)
+        except Exception as error:
+            raise AnswerError(f"unavailable: {error}") from None
     if oc_backend.is_claude_handle(sid):
         import oc_claude_view
         return oc_claude_view.messages(sid)

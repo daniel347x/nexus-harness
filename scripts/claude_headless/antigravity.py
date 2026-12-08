@@ -4047,7 +4047,7 @@ class Runtime:
     #   id=opc-manager@Runtime.health,
     #   slice_labels=opc-manager,
     #   kind=ast,
-    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures, health.antigravity.observer reports the owner-side observer, and health.antigravity.card_computes_on_read counts card computations made under a read on the core and its Reader workers (§7 T3: always 0). Capability readiness and actual execution remain separate facts.,
+    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events (and antigravity_events_usage for optional DONE planner token counts) and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures, health.antigravity.observer reports the owner-side observer, and health.antigravity.card_computes_on_read counts card computations made under a read on the core and its Reader workers (§7 T3: always 0). Capability readiness and actual execution remain separate facts.,
     # ]
     def health(self):
         """Capabilities of the one native owner, including Manager reads and current-call evidence."""
@@ -4066,6 +4066,7 @@ class Runtime:
                 'antigravity_feed': 1,
                 'antigravity_manager': 1,
                 'antigravity_events': 1,
+                'antigravity_events_usage': 1,
                 'antigravity_manager_fork_call': 1,
                 'antigravity_send_only_if_idle': 1,
                 'antigravity_native_fork': 1,
