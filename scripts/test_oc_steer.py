@@ -144,7 +144,9 @@ def test_u06_desk408_claude_queue_reresolves_per_lap_and_switches_on_handover(mo
 
 
 def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monkeypatch):
-    """Desk-408: agy_queue re-resolves logical target per lap; switches live on handover, refuses on retired."""
+    """Desk-408: agy_queue re-resolves logical target per hold/lap; switches live on handover, refuses on retired."""
+    from test_turn_end_on_card import phase_card
+
     base = {
         "backend": "antigravity", "role": "worker", "owner": "owned", "occupied": True,
         "durability": "verified", "state": "ready", "ready": True, "setup_complete": True,
@@ -159,11 +161,36 @@ def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monke
     idle_rec = {**base, "execution_id": AGY2, "own_turn": "idle", "active_response": None,
                 "fully_idle": True, "phase": "done", "busy": False}
     records = {AGY1: busy_rec, AGY2: idle_rec}
-    host = NS(health={"antigravity_operations": ["send_only_if_idle"]})
     now = [0.0]
-    monkeypatch.setattr(oc_agy, "state", lambda h, eid: records.get(eid))
-    monkeypatch.setattr(oc_agy, "wait", lambda eid, **kw: (now.__setitem__(0, now[0] + float(kw.get("max_s") or 1.0)), 0)[1])
 
+    class FakeAgyHost:
+        health = {"antigravity_operations": ["send_only_if_idle", "card", "changes", "select", "receipt"]}
+
+        def _stored(self, eid):
+            rec = records[eid]
+            c = phase_card(rec["phase"], "neon", eid)
+            c.update(generation=rec["generation"], version=1)
+            return {**rec, "card1": c, "version": 1, "card_version": 1}
+
+        def call(self, method, **params):
+            assert method == "antigravity"
+            op = params["operation"]
+            if op == "card":
+                eid = params["execution_id"]
+                return {"card": self._stored(eid), "store": "fixture", "version": 1,
+                        "card_version": 1, "writer": {"tick_age_ms": 1}}
+            if op == "changes":
+                now[0] += 1.0
+                return {"rows": [], "store": "fixture", "version": 1,
+                        "has_more": False, "writer": {"tick_age_ms": 1}}
+            if op == "select":
+                eid = params["value"]
+                return {"rows": [records[eid]] if eid in records else [], "has_more": False}
+            if op == "receipt":
+                return None
+            raise AssertionError(f"unexpected call {method} {params}")
+
+    host = FakeAgyHost()
     laps = {"n": 0}
 
     def reresolve():
@@ -178,8 +205,7 @@ def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monke
     lines = []
     got = oc_steer.agy_queue(
         host, AGY1, deadline=60.0, out=lines.append, poll=1.0,
-        sleep=lambda s: now.__setitem__(0, now[0] + max(1.0, s)), clock=lambda: now[0],
-        reresolve=reresolve,
+        clock=lambda: now[0], reresolve=reresolve,
     )
     assert got is not None
     verdict, _reason, rec = got
@@ -190,7 +216,7 @@ def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monke
     with pytest.raises(SystemExit, match="REFUSED"):
         oc_steer.agy_queue(
             host, AGY1, deadline=60.0, out=lines.append, poll=1.0,
-            sleep=lambda s: now.__setitem__(0, now[0] + 1.0), clock=lambda: now[0],
+            clock=lambda: now[0],
             reresolve=lambda: addr_mod.Resolved(f"program:{PROG}", "program", target=PROG,
                                                 status=ResolveStatus.SEALED, reason="program sealed"),
         )

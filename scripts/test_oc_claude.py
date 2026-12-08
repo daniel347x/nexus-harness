@@ -53,7 +53,7 @@ def live(n=1, **kw):
 
 
 class FakeHost:
-    """A scripted host: `sequence[eid]` patches the record once per `state` call; everything else is plain state."""
+    """A scripted host; stored card reads advance the same fixture sequence as native state reads."""
 
     def __init__(self, tmp_path, *records):
         self.socket_path = tmp_path / "fake-host.sock"
@@ -62,6 +62,7 @@ class FakeHost:
         self.sequence, self.receipts, self.recs, self.incs = {}, {}, {}, {}
         self.calls, self.fail, self.auto_ack, self.context, self.sent = [], {}, True, None, []
         self.steered, self.deliver_steers = [], True
+        self.card_version = 1
 
     def call(self, method, *, wait=None, **p):
         if method in ("session", "live", "inventory", "changes", "quota", "seat_facts") and not hasattr(self, "m_" + method):
@@ -88,6 +89,30 @@ class FakeHost:
         if seq:
             self.records[execution_id].update(seq.pop(0))
         return dict(self.records[execution_id])
+
+    def m_session(self, id, fields="card", include=()):
+        if fields == "card" and "state" in self.fail:
+            raise self.fail.pop("state")
+        if id not in self.records:
+            return {"row": None, "store": "fixture", "version": self.card_version,
+                    "writer": {"tick_age_ms": 1}}
+        record = self.m_state(id) if fields == "card" else dict(self.records[id])
+        mid = record.get("last_input_uuid")
+        receipt = self.receipts.get(mid)
+        recovery = next((r for r in self.recs.get(id, []) if r.get("recovery_id") == record.get("pending_recovery")), None)
+        if fields == "card":
+            row = fixture_claude_row(record, receipt=receipt, recovery=recovery, version=self.card_version)
+        else:
+            row = record
+        return {"row": row, "store": "fixture", "version": self.card_version, "writer": {"tick_age_ms": 1},
+                "last_receipt": self.m_receipt(id, mid) if mid and "last_receipt" in include else None,
+                "recovery": recovery, "synthetic": record.get("last_synthetic_result")}
+
+    def m_changes(self, since, fields="card", limit=500, ids=None):
+        self.card_version += 1
+        rows = [self.m_session(eid)["row"] for eid in ids or self.records]
+        return {"rows": rows, "store": "fixture", "version": self.card_version,
+                "has_more": False, "writer": {"tick_age_ms": 1}}
 
     def m_launch(self, native_uuid, **p):
         eid = "cc-" + native_uuid
@@ -165,6 +190,44 @@ def done_receipt(host, eid, text="RESULT TEXT", **result):
                                       {"origin": None, "result": text, "terminal_error": False, **result}]}
     host.records[eid]["last_input_uuid"] = mid
     return mid
+
+
+def fixture_claude_row(record, *, receipt=None, recovery=None, version=1):
+    """The old case table supplies fixture facts, not a production reader or a flat-row adapter fallback.
+    Emit the real flat Catalog card row shape (five currency keys beside the body)."""
+    from test_turn_end_on_card import phase_card
+    phase, _, kinds = oc_claude._seat_phase_typed(record, receipt=receipt, recovery=recovery)
+    if phase == "running" and kinds and set(kinds) <= oc_claude.BACKGROUND_BUSY_KINDS:
+        phase = "done" if set(kinds) == {"watches"} else "waiting"
+    result = oc_claude._wake_result(record) or oc_claude._last_result(receipt)
+    error = oc_claude._turn_error(result)
+    if error and phase in ("done", "attention"):
+        phase = "attention"
+    if record.get("archived"):
+        phase = "gone"
+    card = phase_card(phase, "claude", record["execution_id"])
+    if phase == "unknown":
+        card["process"]["state"] = "unknown"
+    elif record.get("owner") == "gone" and phase != "gone":
+        card["process"]["state"] = "absent"
+    card["episode"]["input"] = record.get("last_input_uuid")
+    card["native_id"] = record.get("native_uuid")
+    card["generation"] = record.get("generation")
+    card["work"]["pending_inputs"] = len(record.get("pending_message_uuids") or ())
+    if phase == "attention":
+        if error:
+            cat = error[0].get("category")
+            card["episode"]["outcome"] = "interrupted" if cat == "interrupted" else "failed"
+            card["faults"] = [{"code": "terminal_error", "detail": error[0]}]
+            if record.get("pending_escalations"):
+                card["faults"].append({"code": "escalations_pending", "detail": None})
+        else:
+            card["episode"]["outcome"] = "succeeded"
+            code = "escalations_pending" if record.get("pending_escalations") else "attention"
+            card["faults"] = [{"code": code, "detail": None}]
+    return {**record, "id": record["execution_id"], "card1": card, "version": version,
+            "record_rowid": 1, "session_rowid": 1, "resident": record.get("owner") in ("host", "draining"),
+            "settled_at": None}
 
 
 # ------------------------------------------------------------------------------------ the phase
@@ -324,7 +387,8 @@ def test_wait_blocked_recovery_and_scheduled_quota_recovery(tmp_path):
     host.records[eid]["last_rate_limit_info"] = {"rateLimitType": "seven_day", "resetsAt": NOW}
     lines = []
     assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 2
-    assert "Max quota exhausted (seven_day)" in lines[0] and lines[1].startswith("   🔋")
+    assert lines[0].startswith(f"⏸️  {eid} recovering:") and "scheduled recovery" in lines[0]
+    assert lines[1].startswith("   🔋")
 
 
 def test_wait_unknown_ownership_and_lost_host_are_never_done(tmp_path):
@@ -334,10 +398,12 @@ def test_wait_unknown_ownership_and_lost_host_are_never_done(tmp_path):
     assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 5
     assert "UNKNOWN" in lines[-1] and "Never treat it as done" in lines[-1]
     host = FakeHost(tmp_path, live())
-    host.fail["state"] = SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
+    def offline(**p):
+        raise SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
+    host.m_session = offline
     lines = []
     assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 5
-    assert "unreachable" in lines[0]                         # then reconnects to the (absent) private socket
+    assert "unknown" in lines[0] and "UNKNOWN" in lines[-1]  # lost host stays unknown until deadline
 
 
 def test_wait_resolves_prefixes_and_refuses_unknown_ids(tmp_path):
@@ -1071,7 +1137,16 @@ def test_real_host_start_wait_follow_up_cancel_resume(tmp_path, monkeypatch, cap
 def test_read_turn_uses_typed_busy_kinds_for_waiting_phase(tmp_path, monkeypatch):
     rec = live(native_session_state="idle", pending_message_uuids=[], last_input_uuid="m-0")
     host = FakeHost(tmp_path, rec)
-    monkeypatch.setattr(oc_claude, "_owned_watches", lambda eid: 1)
+    import seat_turn
+    import session_card
+    from engine.meta import rules
+    monkeypatch.setattr(seat_turn, "_watched", lambda eid: 1)
+    if not hasattr(rules, "reading"):
+        # E2.1 seam (branch engine/u05-e2-card1, merges with H2's warm restart): real rule runs when E2.1 is present.
+        monkeypatch.setattr(
+            rules, "reading",
+            lambda card, *, stalled=False, watched=0: "waiting" if session_card.phase(card) == "done" and watched > 0 else "idle",
+            raising=False)
     monkeypatch.setattr(oc_claude, "WATCHES", "completely reworded watch display")
     turn = oc_claude._read_turn(rec["execution_id"], host=host)
     assert turn.phase == "waiting"

@@ -121,7 +121,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     tune:null, controls:new Map(), controlBusy:new Set(), interruptSending:false,
     // First-class OpenCode Managers: their measured Context reads, the shared journal's last read error, and the
     // slower state cadence (the fast activity read carries busy).
-    ocContexts:new Map(), ocContextNext:new Map(), ocContextBusy:new Set(), ocJournalError:null, ocNextState:0, ocControlNext:new Map()};
+    ocContexts:new Map(), ocContextNext:new Map(), ocContextBusy:new Set(), ocJournalError:null, ocNextState:0, ocControlNext:new Map(),
+    // Held /api/cards watch (P3 §5 W2.3): one parked request per phone page for the selected Manager and viewed chat.
+    cardsActive:false, cardsVersion:null, cardsById:new Map(), cardsAbort:null, cardsTimer:null, cardsIdsKey:'', cardsLoopGen:0};
   // Following (state.follow) is the shown model's own: on while its run reaches the newest row, off while Dan reads above it.
   Object.defineProperty(state,'follow',{enumerable:true,configurable:true,
     get:()=>shown()?.model ? shown().model.snapshot().follow.on : true,
@@ -456,7 +458,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function writable(t) { return registered(t) && t.capabilities?.nativeInput === true && (backendOf(t) === 'antigravity' || t.capabilities?.controls === true); }
   function hasControls(t) { return writable(t) && t.capabilities?.controls === true; }
-  function reconnectable(t) { return registered(t) && ['sleeping','ended'].includes(t.lifecycle) && t.capabilities?.reconnect === true; }
+  function reconnectable(t) { return registered(t) && t.gone !== true && ['sleeping','ended'].includes(t.lifecycle) && t.capabilities?.reconnect === true; }
   function identity(t) { return {schemaVersion:1,backend:backendOf(t),targetRef:t.targetRef,executionId:t.executionId,generation:t.generation}; }
   function query(t, extra={}) {
     const {schemaVersion,backend,...fields} = identity(t);
@@ -840,7 +842,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const life=opencode ? 'opencode' : row.lifecycle || row.status || 'observing', name=row.title || mid(row);
     const halt=opencode ? '' : haltLine(row.executionId === state.target?.executionId ? state.target : row,true);
     const open=!opencode && openManager(row), context=chipContext(row), percent=context?.percent ?? null;
-    const words=(open ? 'live' : 'closed')+(percent === null ? (context ? ' · '+tokenCount(context.tokens)+' context' : '') :
+    const statusWord=open ? 'live' : row.gone === true ? 'gone' : row.closedResumable === true ? 'closed · resumable' : 'closed';
+    const words=statusWord+(percent === null ? (context ? ' · '+tokenCount(context.tokens)+' context' : '') :
       (open ? ' · ' : ' · last ')+Math.round(percent)+'%'+(open ? ' context' : ''));
     const gauge=button.firstChild;
     gauge.dataset.life=life; gauge.dataset.open=String(open); gauge.dataset.known=String(percent !== null);
@@ -877,7 +880,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const working=viewerActivity().busy;
     $('title').textContent=v.title; $('state').dataset.busy=String(working === true);
     // The chip is narrow on a phone; the state line carries the whole name.
-    $('state').textContent='Read-only · '+v.label+': '+v.title+(v.backend === 'history' ? ' · 📦 archived' : working === true ? ' · Working' : working === false ? ' · idle' : ' · activity unknown');
+    $('state').textContent='Read-only · '+v.label+': '+v.title+(v.backend === 'history' ? ' · 📦 archived' : v.gone === true ? ' · gone' : v.closedResumable === true ? ' · closed · resumable' : working === true ? ' · Working' : working === false ? ' · idle' : ' · activity unknown');
     renderHalt(haltLine(v,v.label === 'Manager'));
   }
   // A session halted for a usage-limit lockout: the one line quota-halt.js words from its live state (this generation's
@@ -906,11 +909,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const live=data?.liveState || t?.liveState;
     const working=opencode ? openCodeLive().busy === true : !!t && t.lifecycle !== 'sleeping' && busy(live);
     $('state').dataset.busy=String(working);
+    const isGone=t?.gone === true || data?.gone === true;
+    const isClosedResumable=!isGone && (t?.closedResumable === true || data?.closedResumable === true);
     $('state').textContent=!t ? (state.selected ? '' : 'Tap a Manager to read it') : opencode ?
       'OpenCode Manager · '+(working ? 'Working' : openCodeLive().busy === false ? 'idle' : 'activity unknown')+
         (t.model ? ' · '+ocName(t.model) : '') :
       (agy ? 'Neon · ' : '')+
-      (t.lifecycle === 'sleeping' ? 'Sleeping · Send reconnects this Manager' : working ? 'Working' :
+      (isGone ? 'gone · cannot be resumed' : isClosedResumable ? 'closed · resumable · Send reconnects this Manager' :
+        t.lifecycle === 'sleeping' ? 'Sleeping · Send reconnects this Manager' : working ? 'Working' :
         t.lifecycle === 'live' ? (live ? (agy ? 'Live · idle (idle Send only)' : 'Live · idle') : 'Live') : t.lifecycle === 'pending' ? 'Getting ready · Send waits for it' : t.lifecycle || 'Observing')+
       (live?.settings_unverified && !live?.settings_mismatch ? ' · settings unverified (Send still goes through)' : '')+
       (live?.settings_mismatch ? ' · '+(live.settings_gate?.disclosure || live.settings_disclosure || 'settings differ; Re-check settings reads the applied values') : '');
@@ -945,6 +951,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       // A viewed session owns the panel: the Manager's fresh chat waits underneath, read when it comes back.
       if (!state.viewing) clearConversation();
     }
+    syncCards();
     renderState();
   }
   // An OpenCode Manager's conversation is the same READERS.opencode conversation the viewer already renders; a
@@ -962,6 +969,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         sessionRef:sessionId,scopeRef:'main',executionId:null,generation:null,paging:false},state.target);
       if (!state.viewing) clearConversation();
     }
+    syncCards();
     renderState();
   }
   function mainScope(row) { return (row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef; }
@@ -1503,6 +1511,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,key:v.key ?? null,paging:false},v);
     state.viewerChat=v.chat;
     clearConversation();
+    syncCards();
   }
   // ✕ on the viewed chip (or the Manager underneath tapped): that Manager comes back as it was left —
   // the same selection, draft and Send state, its conversation read fresh. Nothing is selected anew.
@@ -1512,6 +1521,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     dropViewerModel();
     if (state.target) { if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true); else bindManager(state.target,true); }
     else { clearConversation(); notice('',false,'read-status'); }
+    syncCards();
     renderList(); renderState();
     await phoneReadChat();
   }
@@ -2918,10 +2928,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (s.renewal) return m.resync('poll');
     if (!s.binding) return m.open({binding:chat.binding,viewId:chat.viewId});
     if (s.loading) return;
-    if (state.follow && s.next && !s.indexingContinuation) return m.latest(undefined,{automatic:true,active});
-    if (!state.follow && chat.renewedTail && s.next && !s.delta && !s.indexingContinuation) return m.pageLater({active});
-    if (!s.indexingContinuation && s.delta && !s.next) return m.readPage(s.delta,'delta');
     if (s.indexingContinuation) return m.pageLater({drain:true,indexing:true,active});
+    if (isCardGatedChat(chat)) {
+      const due=chat.cardEventsDue === true;
+      if (!chatTurnInProgress(chat) && !due) return;
+      if (due) chat.cardEventsDue=false;
+    }
+    if (state.follow && s.next) return m.latest(undefined,{automatic:true,active});
+    if (!state.follow && chat.renewedTail && s.next && !s.delta) return m.pageLater({active});
+    if (s.delta && !s.next) return m.readPage(s.delta,'delta');
   }
 
   // ---- First-class OpenCode Managers: the shared device journal (static/opencode-manager.js) owns the durable
@@ -4981,10 +4996,124 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       (old || failed ? 'STALE · do not trust this as current · reading is '+ago(age).replace(/ ago$/,'')+' old' : 'Updated '+ago(age))+(u.refreshing ? ' · updating…' : '')+
       (wait !== null ? ' · waiting out the Claude rate limit · next read in '+span(wait) : '')+(failed ? ' · last refresh failed: '+failed : ''));
   }
-  // Outside Chat the composer still talks to the selected Manager: its state is read every few seconds there, so Interrupt
-  // and the target chip stay honest (Chat reads it on every poll). Send re-reads it before it posts anyway.
+  // Held /api/cards watch (P3 §5 W2.3): one parked request per phone page replaces the selected-state poll clock
+  // and gates conversation delta reads so idle host chats do zero events reads until their card version moves.
+  const CARDS_HOLD_SECONDS=25, CARDS_TIMEOUT_MS=35000;
+  function chatCardId(chat) {
+    if (!chat || chat.reader === READERS.history) return null;
+    if (chat.reader === READERS.opencode) return typeof chat.sessionRef === 'string' && OC_SID.test(chat.sessionRef) ? chat.sessionRef : null;
+    return typeof chat.executionId === 'string' && chat.executionId ? chat.executionId : null;
+  }
+  function wantedCardIds() {
+    const ids=[];
+    const add=v=>{ if (typeof v === 'string' && v && !ids.includes(v)) ids.push(v); };
+    const targetId=mid(state.target);
+    if (targetId && (isHost(state.target) || OC_SID.test(targetId))) add(targetId);
+    add(chatCardId(shown()));
+    return ids;
+  }
+  function isCardGatedChat(chat) {
+    const cid=chatCardId(chat);
+    if (!cid || !state.cardsActive) return false;
+    if (chat.reader === READERS.manager || chat.reader === READERS.agyManager || (chat.reader === READERS.claude && chat.executionId)) return true;
+    return state.cardsById.has(cid);
+  }
+  function chatTurnInProgress(chat) {
+    const cid=chatCardId(chat), entry=cid ? state.cardsById.get(cid) : null;
+    if (!entry) return false;
+    return entry.state?.turnInProgress === true || entry.card?.turn?.state === 'in_progress';
+  }
+  function applyCardsPayload(data, initialForIds) {
+    if (!data || typeof data !== 'object') return;
+    if (typeof data.version === 'string' && data.version) state.cardsVersion=data.version;
+    const cards=data.cards && typeof data.cards === 'object' ? data.cards : {};
+    const states=data.states && typeof data.states === 'object' ? data.states : {};
+    const activeChat=shown(), activeChatId=chatCardId(activeChat);
+    for (const [sid,card] of Object.entries(cards)) {
+      const cardState=states[sid] || null;
+      state.cardsById.set(sid,{id:sid,card,state:cardState});
+      if (state.target && isHost(state.target) && mid(state.target) === sid && cardState) {
+        const t=state.target;
+        state.target={...t,
+          phase:cardState.phase ?? t.phase,
+          reasons:Array.isArray(cardState.reasons) ? cardState.reasons : (t.reasons || []),
+          closedResumable:cardState.closedResumable === true,
+          gone:cardState.gone === true,
+          ...(cardState.capabilities ? {capabilities:cardState.capabilities} : {}),
+          ...(cardState.lifecycle ? {lifecycle:cardState.lifecycle} : {}),
+          ...(cardState.liveState ? {liveState:cardState.liveState,liveStateAt:Date.now()} : {})};
+        renderState({lifecycle:cardState.lifecycle,liveState:cardState.liveState,capabilities:cardState.capabilities,
+          openIncidents:cardState.openIncidents || [],phase:cardState.phase,
+          closedResumable:cardState.closedResumable === true,gone:cardState.gone === true});
+      }
+      if (activeChat && activeChatId === sid && (!initialForIds.has(sid) || data.reset === true)) {
+        activeChat.cardEventsDue=true;
+      }
+    }
+  }
+  async function cardsLoop(loopGen, ids) {
+    let backoff=1000;
+    while (state.cardsActive && state.cardsLoopGen === loopGen) {
+      if (document.hidden) {
+        await new Promise(resolve=>{ state.cardsTimer=setTimeout(resolve,1000); });
+        continue;
+      }
+      const unseen=ids.filter(v=>!state.cardsById.has(v));
+      const useSince=typeof state.cardsVersion === 'string' && state.cardsVersion && unseen.length === 0;
+      const initialForIds=new Set(useSince ? [] : unseen);
+      const params=new URLSearchParams({ids:ids.join(',')});
+      if (useSince) { params.set('since',state.cardsVersion); params.set('hold',String(CARDS_HOLD_SECONDS)); }
+      const ctrl=new AbortController();
+      state.cardsAbort=ctrl;
+      const timer=setTimeout(()=>ctrl.abort(),CARDS_TIMEOUT_MS);
+      try {
+        const response=await fetch('/api/cards?'+params,{signal:ctrl.signal,cache:'no-store',headers:{'X-Pane-Tab':state.page}});
+        const raw=await response.text();
+        if (state.cardsLoopGen !== loopGen || !state.cardsActive) return;
+        if (response.ok) {
+          backoff=1000;
+          applyCardsPayload(JSON.parse(raw),initialForIds);
+          continue;
+        }
+        await new Promise(resolve=>{ state.cardsTimer=setTimeout(resolve,backoff); });
+        backoff=Math.min(backoff*2,5000);
+      } catch (e) {
+        if (state.cardsLoopGen !== loopGen || !state.cardsActive) return;
+        if (e?.name === 'AbortError' && ctrl.signal.aborted && state.cardsAbort !== ctrl) return;
+        await new Promise(resolve=>{ state.cardsTimer=setTimeout(resolve,backoff); });
+        backoff=Math.min(backoff*2,5000);
+      } finally {
+        clearTimeout(timer);
+        if (state.cardsAbort === ctrl) state.cardsAbort=null;
+      }
+    }
+  }
+  function syncCards(force=false) {
+    const ids=wantedCardIds(), key=ids.join(',');
+    if (!state.cardsActive) { state.cardsIdsKey=key; return; }
+    if (!force && key === state.cardsIdsKey && (state.cardsAbort || state.cardsTimer || !ids.length)) return;
+    state.cardsIdsKey=key;
+    state.cardsLoopGen++;
+    clearTimeout(state.cardsTimer); state.cardsTimer=null;
+    const prev=state.cardsAbort; state.cardsAbort=null; prev?.abort();
+    if (ids.length) void cardsLoop(state.cardsLoopGen,ids);
+  }
+  function startCards() {
+    if (state.cardsActive) { syncCards(); return; }
+    state.cardsActive=true;
+    syncCards(true);
+  }
+  function stopCards() {
+    state.cardsActive=false;
+    state.cardsLoopGen++;
+    clearTimeout(state.cardsTimer); state.cardsTimer=null;
+    const prev=state.cardsAbort; state.cardsAbort=null; prev?.abort();
+  }
+  // Outside Chat the composer still talks to the selected Manager: OpenCode keeps its own modest witness read;
+  // Claude and Neon Managers ride the page's held /api/cards watch (never polling /api/claude/state).
   const OBSERVE_AWAY_MS=3000;
   function observeAway() {
+    if (state.cardsActive && state.target && isHost(state.target)) return;
     if (Date.now() < state.observeNext) return;
     state.observeNext=Date.now()+OBSERVE_AWAY_MS; void observeState();
   }
@@ -4992,7 +5121,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-host-callers@phoneManager.poll,
   //   slice_labels=opc-host-callers,
   //   kind=ast,
-  //   comment=On the visible one-second phone clock read Chat and selected Manager state together; outside Chat observe selected state every 3 s while Manager list controls quota and Context fan-out keep their separate cadences.,
+  //   comment=On the visible one-second phone clock drive Chat from the page's held /api/cards watch: host Manager state never polls /api/claude/state and conversation events read on the 1 s clock only while card.turn is in progress, otherwise once when the card's version moves and then stop. Manager list, controls, quota, OpenCode witness and Context fan-out keep their separate cadences.,
   // ]
   async function poll() {
     if (state.pollBusy) return;
@@ -5006,8 +5135,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (state.view === 'context') { void phoneReadContexts(); void phoneReadUsage(); renderContext(); observeAway(); return; }
       // The chips' quota shading: one cached usage read per STRIP_USAGE_MS (poll runs only while the page is visible).
       if (Date.now() >= state.stripUsageNext) { state.stripUsageNext=Date.now()+STRIP_USAGE_MS; void phoneReadUsage(); }
-      // A viewed session's page carries its own state; the selected Manager is observed too, since the box talks to it.
-      await Promise.all([phoneReadChat(),observeState()]);
+      // A viewed session's page carries its own state; host Managers receive selected state via held /api/cards.
+      const reads=[phoneReadChat()];
+      if (state.target && (backendOf(state.target) === 'opencode' || !state.cardsActive)) reads.push(observeState());
+      await Promise.all(reads);
     } finally { state.pollBusy=false; }
   }
   const PHONE_VIEWS=['chat','programs','running','starred','context','glimpse'];
@@ -6105,7 +6236,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (event.source !== $('programs-frame').contentWindow || event.origin !== window.origin) return;
       phoneOpenSession(event.data);
     });
-    document.addEventListener('visibilitychange',()=>{phoneRunningPane?.tick();if (!document.hidden) { state.nextList=0; poll(); }});
+    document.addEventListener('visibilitychange',()=>{phoneRunningPane?.tick();if (!document.hidden) { state.nextList=0; if (state.cardsActive) syncCards(); poll(); }});
+    window.addEventListener?.('pagehide',()=>stopCards());
+    window.addEventListener?.('pageshow',()=>startCards());
+    startCards();
     // The clock: the visible tool rows' elapsed times tick once a second in place, then the ordinary
     // poll (its own cadence is unchanged).
     setInterval(()=>{if (!document.hidden) { refreshToolRunning(); void phoneOpenCodeActivity(); poll(); renderOlder(); }},1000);
@@ -6114,6 +6248,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   registerPhoneComposers();
   composer.subscribe(()=>composerProblem(null,mainPill(),'paint'));
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,bindManager,readChat:phoneReadChat,observeState,
+    startCards,stopCards,syncCards,
     paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',()=>phoneSend()),refineSend:paneActivity('send',phoneRefineAndSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchNewBox),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
