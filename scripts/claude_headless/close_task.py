@@ -252,6 +252,61 @@ def start(owner, session, *, first_step='rpc'):
 _CENSUS_ERRORS = (subprocess.SubprocessError, OSError, ValueError)
 
 
+def _pid_of(value):
+    """A positive integer pid from a link, a process or a bare number; ``None`` for anything else."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value > 0 else None
+    return None
+
+
+def _process_pid(process):
+    """A still-running asyncio/subprocess handle's pid; a finished process contributes nothing."""
+    if process is None or getattr(process, 'returncode', 0) is not None:
+        return None
+    return _pid_of(getattr(process, 'pid', None))
+
+
+# @beacon[
+#   id=opc@close_task._host_infra_pids,
+#   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,opc-neon-host,
+#   kind=ast,
+#   comment=The pids a close census must never collect: this host process and every live pid of its own service children (Reader fork parent, front, query and bulk workers, door, Projector, Neon observer worker), each read through getattr so a host that has none of them costs nothing.,
+# ]
+def _host_infra_pids(host):
+    """This process plus its own service children; never a session's native process or another user of the binding.
+
+    The host itself may legitimately carry the generation's binding (it was started from the same shell), and so do
+    all of its service children. A census that matched the binding alone would end the host that is running it.
+    """
+    pids = {os.getpid()}
+    reader = getattr(host, 'reader', None)
+    if reader is not None:
+        fork = getattr(reader, 'fork', None)
+        pids.add(_pid_of(getattr(fork, 'pid', None)))
+        pids.add(_pid_of(getattr(reader, 'pid', None)))
+        for worker in getattr(reader, 'workers', ()) or ():
+            pids.add(_pid_of(getattr(worker, 'pid', None)))
+        door = getattr(reader, 'door', None)
+        if door is not None:
+            pids.add(_pid_of(getattr(door, 'pid', None)))
+            pids.add(_process_pid(getattr(door, 'proc', None)))
+    projector = getattr(host, 'projector', None)
+    if projector is not None:
+        try:
+            pids.add(_pid_of(projector.pid))
+        except Exception:
+            pass
+        pids.add(_process_pid(getattr(projector, 'proc', None)))
+    antigravity = getattr(host, 'antigravity', None)
+    observer = getattr(antigravity, 'observer', None) if antigravity is not None else None
+    link = getattr(observer, 'link', None) if observer is not None else None
+    if link is not None:
+        pids.add(_process_pid(getattr(link, 'process', None)))
+        pids.add(_pid_of(getattr(link, 'pid', None)))
+    pids.discard(None)
+    return pids
+
+
 def _census_error(step, exc):
     """Structured public failure record for a census child timeout, non-zero exit, OSError or bad JSON."""
     detail = {'step': step, 'error': type(exc).__name__, 'message': str(exc)[:300]}
@@ -263,6 +318,14 @@ def _census_error(step, exc):
         if stderr:
             detail['stderr'] = stderr[:300]
     return detail
+
+
+def _infra_host(session, owner):
+    """The Host carrying this start's service children, from a Native session, a Runtime or the Host itself."""
+    for candidate in (getattr(session, 'host', None), getattr(owner, 'host', None), owner):
+        if candidate is not None and any(hasattr(candidate, name) for name in ('reader', 'projector', 'antigravity')):
+            return candidate
+    return None
 
 
 def _record_census_failure(session, detail):
@@ -302,7 +365,10 @@ async def _census(owner, session):
             session.record['owner_evidence'] = evidence
         _save(session)
         return found
-    bound_pids = {row['pid'] for row in found['processes']} | {record.get('pid')}
+    raw_processes = list(found['processes'])
+    infra_pids = _host_infra_pids(_infra_host(session, owner))
+    found['processes'] = [row for row in raw_processes if row['pid'] not in infra_pids]
+    bound_pids = {row['pid'] for row in raw_processes} | {record.get('pid')}
     own_defunct = [row for row in found['defunct_children'] if row['pid'] in bound_pids]
     if found['processes'] or own_defunct:
         with _batch(_store_of(session)):
@@ -315,7 +381,7 @@ async def _census(owner, session):
     outcomes = []
     if found['processes'] or other_lock_holders:
         try:
-            outcomes = await asyncio.to_thread(census.end_orphans, record)
+            outcomes = await asyncio.to_thread(census.end_orphans, record, exclude_pids=infra_pids)
         except _CENSUS_ERRORS as exc:
             census_error = _census_error('end_orphans', exc)
             _record_census_failure(session, census_error)
@@ -336,6 +402,7 @@ async def _census(owner, session):
     if census_error is None and (found['processes'] or other_lock_holders or outcomes or reaped):
         try:
             found = await asyncio.to_thread(census.snapshot, record)
+            found['processes'] = [row for row in found['processes'] if row['pid'] not in infra_pids]
         except _CENSUS_ERRORS as exc:
             census_error = _census_error('resnapshot', exc)
             _record_census_failure(session, census_error)
@@ -484,7 +551,7 @@ def release_tick(owner):
 #   id=opc@close_task.terminal,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The shared terminal owner for an exit observer and its close task: one binding census (recording child failures without fabricating a clean census or stranding release), settled drains, checked owner evidence and an idempotent per-generation release checklist batched into single deferred Syncer commits.,
+#   comment=The shared terminal owner for an exit observer and its close task: one binding census that never collects this host or its own service children (recording child failures without fabricating a clean census or stranding release), settled drains, checked owner evidence and an idempotent per-generation release checklist batched into single deferred Syncer commits.,
 # ]
 async def terminal(owner, session, *, finished_by='natural_exit'):
     """The exit observer and close task share this one census-and-release owner per generation."""
@@ -607,8 +674,10 @@ async def run(owner, session, first_step='rpc'):
                     snap_record['owner_lock_path'] = str(owner.root / session.sid / 'owner.lock')
                 try:
                     found = await asyncio.to_thread(census.snapshot, snap_record)
+                    infra_pids = _host_infra_pids(_infra_host(session, owner))
                     bound_targets = [row for row in found['processes']
-                                     if row['pid'] != record.get('pid') and row['state'] != 'Z']
+                                     if row['pid'] != record.get('pid') and row['state'] != 'Z'
+                                     and row['pid'] not in infra_pids]
                 except _CENSUS_ERRORS as exc:
                     _record_census_failure(session, _census_error('terminate_snapshot', exc))
                     bound_targets = []

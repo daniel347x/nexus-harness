@@ -392,7 +392,7 @@ def poll_until(predicate, *, timeout, clock, sleep, interval, error, message):
 #   id=opc@start_host_fresh,
 #   slice_labels=opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Starts the explicitly bound commit snapshot's claude_host.py with the current Python and retained root, socket and operation token; parses start_requested rather than readiness. The start inherits the restart engine's environment unchanged.,
+#   comment=Starts the explicitly bound commit snapshot's claude_host.py with the current Python and retained root, socket and operation token; parses start_requested rather than readiness. A real start is spawned with clean_host_env (the caller's environment minus its session identity and any execution binding); a test fake's runner keeps its own signature and passes none.,
 # ]
 def start_host_fresh(socket_path=None, state_root=None, *, operation_id=None, start_token=None,
                      python=None, host_script=None,
@@ -412,7 +412,11 @@ def start_host_fresh(socket_path=None, state_root=None, *, operation_id=None, st
     if operation_id:
         argv += ['--operation-id', operation_id, '--start-token', start_token]
     argv.append("start")
-    completed = runner(argv, capture_output=True, text=True, timeout=timeout)
+    options = {'capture_output': True, 'text': True, 'timeout': timeout}
+    if runner is subprocess.run:  # a test fake's runner keeps its own signature; a real spawn strips the binding
+        from .host_start import clean_host_env
+        options['env'] = clean_host_env()
+    completed = runner(argv, **options)
     lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
     if completed.returncode != 0 or not lines:
         detail = (completed.stderr or "").strip()

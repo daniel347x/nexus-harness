@@ -202,20 +202,27 @@ def _remaining(rows):
 #   id=opc@census.end_orphans,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=End only an absent frontend's binding orphans, confirming pid start ticks and binding at each SIGTERM or SIGKILL; return public outcomes for the host's orphans_ended journal and close_stuck item.,
+#   comment=End only an absent frontend's binding orphans, confirming pid start ticks and binding at each SIGTERM or SIGKILL, and never signal this process or a caller-named infrastructure pid; return public outcomes for the host's orphans_ended journal and close_stuck item.,
 # ]
-def end_orphans(record):
+def end_orphans(record, *, exclude_pids=()):
     """End an absent frontend's binding orphans, confirmed again at each signal; return only public outcomes.
 
     The loop's caller journals ``orphans_ended`` with collector / census:orphans.
     A live frontend, or one without a checkable absence, grants no act here.
+    ``os.getpid()`` and every ``exclude_pids`` entry are never signalled: a host started from
+    a polluted shell carries the same binding itself, and its own service children inherit it.
     """
     from .host import witness
     proof, pid = record.get('process_witness'), record.get('pid')
     if frontend_alive(record) or (not proof and pid and witness(pid) is not None):
         return []
+    excluded = {os.getpid()}
+    for candidate in exclude_pids:
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            excluded.add(candidate)
     binding_hash, env_name = binding_of(record)
-    rows = [row for row in snapshot(record)['processes'] if row['state'] != 'Z']
+    rows = [row for row in snapshot(record)['processes']
+            if row['state'] != 'Z' and row['pid'] not in excluded]
     signalled = []
     for sig, bound in ((signal.SIGTERM, TERM_S), (signal.SIGKILL, KILL_S)):
         for row in _remaining(rows):

@@ -12,7 +12,7 @@ from claude_headless import reader
 from claude_headless.client import Client, required_call
 from claude_headless.host import Host, SOCKET_PATH, STATE_ROOT, owner_lock, witness
 from claude_headless.store import private_dir
-from claude_headless.host_start import start_admission
+from claude_headless.host_start import clean_host_env, start_admission
 from memory_cap_host import host_argv
 
 # `call` is the operator's explicit request. These verbs only read host state, so they keep the one fast attempt
@@ -32,7 +32,7 @@ STATUS_METHODS = frozenset({
 #   id=opc@claude_host_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn. Serve forks the Reader parent before Host so children retain that bound commit's modules; failure receipts record startup source. Start passes no environment of its own: the detached host inherits its starter's whole environment and holds it until the next restart.,
+#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn. Serve forks the Reader parent before Host so children retain that bound commit's modules; failure receipts record startup source. Start strips the caller's session identity and any execution binding through clean_host_env, so a host started from a worker is never a descendant of that worker's binding.,
 # ]
 def main(*, fork_parent=False):
     """``fork_parent``: only the program's own entry (``python claude_host.py serve``) forks the Reader's fork parent;
@@ -88,7 +88,8 @@ def main(*, fork_parent=False):
                         *(['--_reader', args._reader] if args._reader else []),
                         *(['--operation-id', args.operation_id] if args.operation_id else []),
                         *(['--start-token', args.start_token] if args.start_token else []), 'serve']),
-                        pass_fds=(lock_fd,), stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                        pass_fds=(lock_fd,), stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                        env=clean_host_env())
             finally:
                 # Close, NOT LOCK_UN: the child's inherited open-file description keeps
                 # this same lock for its lifetime, even if the launcher dies before reply.

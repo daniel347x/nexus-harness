@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_restart import popup  # noqa: E402
+from claude_headless.host_start import clean_host_env  # noqa: E402
 from claude_headless.restart import RestartControl, CANCELLED_EXIT  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -218,7 +219,7 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
 #   id=opc@queued_claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Dispatches queued Claude restarts from the bound published snapshot refreshed at entry; validates warm grammar, allocates the operation ID and detaches the pinned worker while keeping status and operations foreground reads. The detached worker is given a copy of the caller's whole environment, and the restarted host keeps it.,
+#   comment=Dispatches queued Claude restarts from the bound published snapshot refreshed at entry; validates warm grammar, allocates the operation ID and detaches the pinned worker while keeping status and operations foreground reads. The detached worker is spawned with clean_host_env, so the restarted host never inherits the caller's session identity or execution binding.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -244,7 +245,7 @@ def main() -> int:
                           "--interval", str(a.interval), "--_script", a._script,
                           *(['--_control', str(a._control)] if a._control else []), *passthrough],
                          stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                         start_new_session=True, env=os.environ.copy())
+                         start_new_session=True, env=clean_host_env())
     from claude_headless.restart_state import commands
     print(json.dumps({'schema': 'claude-restart-queue/1', 'status': 'QUEUED', 'operation_id': operation_id,
         'commands': commands(operation_id, request if request.get('mode') == 'warm' else {}),
