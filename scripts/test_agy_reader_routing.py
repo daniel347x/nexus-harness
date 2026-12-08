@@ -234,7 +234,10 @@ def test_each_stored_operation_reaches_the_reader_and_each_mutation_the_core(tmp
                         break
                 else:
                     raise AssertionError('the door never passed a mutation to the core')
-            link = until(lambda: (lambda r: r if (r.get('verbs_by_caller') or {}).get('r4_routing') else None)(
+            # The Reader stages its counters out about once a second: wait for the stage holding every stored read,
+            # not merely the first one naming this caller.
+            link = until(lambda: (lambda r: r if (((r.get('verbs_by_caller') or {}).get('r4_routing') or {})
+                                                  .get('count', 0) >= len(stored)) else None)(
                 health(sock)['reader']), timeout=10)
             assert link['verbs_by_caller']['r4_routing']['count'] >= len(stored)
             by_operation = link['verbs_by_operation']
