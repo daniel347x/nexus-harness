@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_list, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
+from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_line, cap_list, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
                        oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid, resolve_session_id,
                        split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,
@@ -7861,19 +7861,35 @@ def cmd_list(a) -> int:
         print(f"no seat bases ({MAP} is empty or absent)")
         return 0
     today = datetime.now().date()
+    show_all = getattr(a, "all", False)
+    live_rows: list[tuple[str, str, dict]] = []
+    gone_rows: list[tuple[str, str]] = []
     for bid, sid in sorted(m.items()):
         s = session_of(sid)
         if not s:
-            print(f"{bid} · GONE (parked session {sid} no longer exists)")
+            gone_rows.append((bid, sid))
             continue
         md = s.get("metadata") or {}
         if a.program and ap_core(str(md.get("program") or "")) != ap_core(a.program):
             continue
+        live_rows.append((bid, sid, s))
+    for bid, sid, s in live_rows:
+        md = s.get("metadata") or {}
         day = parked_day(s)
         stale = " · STALE: parked on an earlier day, its first fork misses" if day and day.date() != today else ""
         print(f"{bid} · {md.get('role') or '?'} · {md.get('agent')}|{md.get('model')} · {md.get('program')} · "
               f"parked {day:%Y-%m-%d %H:%M} · session {sid}{stale}" if day else f"{bid} · session {sid}")
         print(f"      map: {md.get('maps') or '—'} · SkyView: {md.get('skyview') or '—'}")
+    if show_all:
+        for bid, sid in gone_rows:
+            print(f"{bid} · GONE (parked session {sid} no longer exists)")
+        if not live_rows and not gone_rows:
+            print(f"no live seat bases for {a.program}" if a.program else "no live seat bases")
+    else:
+        if not live_rows:
+            print(f"no live seat bases for {a.program}" if a.program else "no live seat bases")
+        if gone_rows:
+            print(cap_line(len(gone_rows), flag="--all", noun="gone"))
     return 0
 
 
@@ -8081,10 +8097,11 @@ def parser() -> argparse.ArgumentParser:
     prose_flag(r, "--line", help="send-stamp " + LINE_HELP)
     r.add_argument("--json", action="store_true", help="emit trailing Contract C JSON receipt")
     r.set_defaults(fn=cmd_resume)
-    ls = sub.add_parser("list", help="list known OpenCode seat bases (sb-…)",
-                        description="List known OpenCode seat-base handles (alive, gone, or stale earlier-day).",
+    ls = sub.add_parser("list", help="list live OpenCode seat bases (sb-…)",
+                        description="List live OpenCode seat-base handles (gone bases behind --all).",
                         epilog="Docs: docs/REFERENCE.md (Seat bases, follow-ups and live model preflight).")
     ls.add_argument("--program", help="filter by program root handle")
+    ls.add_argument("--all", action="store_true", help="also list gone seat bases")
     ls.set_defaults(fn=cmd_list)
     ca = sub.add_parser("cancel", help="cancel Claude recovery or abort OpenCode",
                         description="Claude (cc-…): cancel scheduled recovery and close input; OpenCode (ses_…): abort active turn.",

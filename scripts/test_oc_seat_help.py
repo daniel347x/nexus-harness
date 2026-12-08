@@ -52,7 +52,7 @@ EXPECTED_FLAGS: dict[str, set[str]] = {
     "info": {"--tail", "--diagnostics", "--relay"},
     "resume": {"--socket", "--check-only", "--no-wait", "--timeout", "--window", "--land-by", "--force", "--variant",
                "--model", "--extend", "--row", "--line", "--line-file", "--json"},
-    "list": {"--program"},
+    "list": {"--program", "--all"},
     "cancel": {"--note", "--note-file"},
     "close": {"--force", "--why", "--decider"},
     "resolve": {"--note", "--note-file", "--incident", "--recovery", "--all-escalations", "--release-input",

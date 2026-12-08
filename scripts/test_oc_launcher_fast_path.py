@@ -141,6 +141,7 @@ def test_mem_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], e
         ("seat", ["state", "cc-11111111"], False),
         ("seat", ["socket", "[ap:WBSFG9]"], False),
         ("seat", ["list"], False),
+        ("seat", ["list", "--all"], False),
         ("seat", ["list", "--program", "[ap:WIOHDG]"], False),
         ("seat", ["forks", "[ap:WIOHDG]"], False),
         ("seat", ["forks", "[ap:WIOHDG]", "--live"], False),
