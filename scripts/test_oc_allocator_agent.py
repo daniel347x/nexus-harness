@@ -172,7 +172,7 @@ def test_ar03_the_job_pages_handoff_command_walks_through_the_cli(tmp_path, monk
     assert agent.main(["beat", "--session", ONE, "--page", "[ap:Z2LHDI]", "--next", "50m"]) == 0
     assert agent.main(["start", "--page", "[ap:NEW]", "--successor-of", ONE]) == 0
     assert calls == [("[ap:NEW]", "Allocator-002", "quick-opus55-max")]
-    assert "starting · Allocator-002 " + TWO + " · page [ap:NEW]" in capsys.readouterr().out
+    assert "starting · Allocator-002 (role:allocator) · " + TWO + " · page [ap:NEW]" in capsys.readouterr().out
     assert agent.main(["stop", "--session", ONE]) == 2   # the handover already retired it: nothing to stop
 
 

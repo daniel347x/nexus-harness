@@ -47,7 +47,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from published_source import stable_entry  # noqa: E402 — after the path line above
+from published_source import latest_published_root, stable_entry  # noqa: E402 — after the path line above
 
 STATE = Path(os.environ.get("OC_OPTIMIZER_DIR") or Path.home() / ".local/state/opencode-companion/optimizer")
 LAUNCHER = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
@@ -1645,6 +1645,7 @@ def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=N
 
 FLEET_KIND = "fleet-optimizer"       # its doctrine, agents/memory/fleet-optimizer.md, opens the socket's prompt
 FLEET_DOCTRINE = HERE.parent / "agents" / "memory" / f"{FLEET_KIND}.md"
+_DEFAULT_FLEET_DOCTRINE = FLEET_DOCTRINE
 FLEET_EVERY_S = 6 * 3600
 
 
@@ -1734,7 +1735,12 @@ def fleet_home() -> str | None:
 
 def fleet_prompt(brief: str) -> str:
     """The once-over seat's socket note: its doctrine (agents/memory/fleet-optimizer.md), then its brief."""
-    return ("session_role: WALLCLOCK_OPTIMIZER\n\n" + FLEET_DOCTRINE.read_text(encoding="utf-8").rstrip()
+    doctrine_path = (
+        FLEET_DOCTRINE
+        if FLEET_DOCTRINE != _DEFAULT_FLEET_DOCTRINE
+        else latest_published_root(__file__) / "agents" / "memory" / f"{FLEET_KIND}.md"
+    )
+    return ("session_role: WALLCLOCK_OPTIMIZER\n\n" + doctrine_path.read_text(encoding="utf-8").rstrip()
             + "\n\n---\n\n" + brief.rstrip() + "\n")
 
 

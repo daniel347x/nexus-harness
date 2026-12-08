@@ -29,6 +29,7 @@ from claude_headless.store import Store, private_dir
 from test_agy_context import model_row, record_at, source_at
 from test_agy_delivery import post
 from test_agy_runtime import publish_cards
+from test_neon_settled_clock import mask_clock_times
 
 RECHECK = ('observation_pending', 'observation_reason', 'proof', 'residency')
 
@@ -79,6 +80,7 @@ def legacy_state(runtime, execution_id):
 def normalized(state):
     """What both answers must agree on (see the module note)."""
     state = copy.deepcopy(state)
+    mask_clock_times(state)  # P2 H2.2: independent observations sample different times, not different facts.
     for key in ('version', 'card_version', 'card_pending'):
         state.pop(key, None)
     if 'results' in state['delivery']:

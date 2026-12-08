@@ -73,7 +73,8 @@ BACKFILL_MARK = ".backfill"
 RECORD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 ANSWER_TITLE = "🧾 Answer ·"
 ANSWER_TITLE_WORDS = 60
-ASKED_LIMIT = 30
+ASKED_LIMIT = 10
+ASKED_PREVIEW = 100
 OLDER_QUESTIONS = 40
 # A question asked again ([ap:NO3P6I] §1.8): within the hour of its stored answer (or of the last check that found its
 # records unchanged) the stored answer; later, a delta on it when the records changed, else the stored answer with
@@ -360,21 +361,21 @@ def answer_size(characters) -> str:
 
 
 def asker_text(asker, *, short=False) -> str:
-    """`‹kind›[ own][ ‹session›]`, the session cut to 12 characters when `short` (the `--asked` row)."""
+    """`‹kind›[ own][ ‹session›]`; `short=True` omits the session id for compact `--asked` rows."""
     asker = asker or {}
-    session = str(asker.get("session") or "")
+    session = "" if short else str(asker.get("session") or "")
     return ((asker.get("kind") or "unknown") + (" own" if asker.get("own") else "")
-            + (" " + (session[:12] if short else session) if session else ""))
+            + (" " + session if session else ""))
 
 
 def asked_row(record) -> str:
-    """One `--asked` row ([ap:NO3P6I] §1.2): run id · answered · asker · the question's first 160 characters · the
-    answer's size · its first node or `no node`."""
+    """One `--asked` row ([ap:NO3P6I] §1.2): run id · answered · asker · the question's first ASKED_PREVIEW chars ·
+    the answer's size · its first node or `no node`."""
     question = " ".join(str(record.get("question") or "").split())
     nodes = [row["ap"] for row in record.get("nodes") or [] if isinstance(row, dict) and row.get("ap")]
     size = record.get("size") if isinstance(record.get("size"), int) else len(record.get("answer") or "")
     return " · ".join([str(record.get("runId")), utc_minute(record.get("answeredAt")), asker_text(record.get("asker"), short=True),
-                       '"' + question[:160] + ("…" if len(question) > 160 else "") + '"', answer_size(size),
+                       '"' + question[:ASKED_PREVIEW] + ("…" if len(question) > ASKED_PREVIEW else "") + '"', answer_size(size),
                        nodes[0] if nodes else "no node"])
 
 

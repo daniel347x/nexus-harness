@@ -9,13 +9,14 @@ in-memory adapter (tests and the budgets).
 - **OpenCode** (``OpenCodeFeed``): the session list newest-updated first, page by page until ``time.updated`` reaches
   the cursor, and the active set once; the older pages a long list left, a few a pass (``read_backfill``); on a
   change only: the newest user messages and its turn end.
-- **A turn end** (``HostClaude.phase``, ``ServerOpenCode.phase``): the one answer, ``seat_turn.turn_end`` (R10
-  [ap:AFOLBN]; Claude through this pass's host connection), in Meta's words (``_ended``): a turn its backend ended on
-  an error is ``failed`` ([ap:Q6S2S2]), an authorized interrupt ``attention``; a backend that cannot be read decides
-  nothing (UNKNOWN: read again next pass).
+- **A session's state** is its ``card/1`` (P3 [ap:Y1I5DT] E2.1), never a phase read of its own: Claude's and Neon's
+  ride on the rows their feeds already read (the Catalog's card, the host's stored card), projected by part 2's
+  adapters (``session_card.from_claude_row``, ``from_neon_body``) in Meta's row builders; OpenCode's is written by
+  Program Core's card writer, one fresh observation (``ServerOpenCode.card``: ``engine.meta.opencode.observe``).
+  Meta reads every one through ``rules.reading`` and ``rules.turn_ended``.
 - **Antigravity** (``HostAntigravity``, Neon Piece 1 [ap:IA22MR] §3.3, contract [ap:BSHD66]): the host's stored native
   cards (``changes``), the Claude catalog's cursor rule in Antigravity's own key space (``read_antigravity``); on a
-  change only, the stored input receipts and the card's phase. Stored facts only, never the host's ``state``; a host
+  change only, the stored input receipts. Stored facts only, never the host's ``state``; a host
   that does not advertise ``antigravity_feed`` raises ``FeedUnsupported``: the feed is not offered, and decides nothing.
 - **Workflowy** (``JournalFeed``): the daemon's write journal (``oc_export.Journal``), whole lines from a
   ``file:offset`` cursor, across the month's file boundary.
@@ -30,6 +31,7 @@ that raises is the caller's to mark ``silent`` (it decides nothing). Nothing her
 """
 from __future__ import annotations
 
+import copy
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,6 +42,7 @@ OPENCODE_PAGES = 3          # session-list pages per pass at most (200 each)
 OPENCODE_BACKFILL_PAGES = 2  # older pages a pass reads at most while a backfill drains (§6: a cold start reads every
                              # session, over passes; each pass stays within its 1 s budget)
 INPUT_WALK = (5, 20, 100)   # newest user messages read to find the last one seen, widening (OpenCode)
+RECENT_MESSAGES = 10        # newest messages the card writer reads (OpenCode): the closing marker and the newest turn
 # Claude's inputs between two passes (§30.2): the host's replay of one session's events, every stream frame included
 # (about 20 a second while a turn streams), so a walk starts as late as is safe and stops at the newest input.
 REPLAY_LIMIT = 500          # events per replay page: the host's own cap
@@ -166,7 +169,9 @@ def _after(message: dict, after: float | None) -> bool:
 # ------------------------------------------------------------------ in-memory adapters (tests, budgets)
 
 class MemoryClaude:
-    """Cards with versions in one Catalog ``store``; ``put`` writes a card at the next version."""
+    """Cards with versions in one Catalog ``store``; ``put`` writes a card at the next version, with its Catalog row
+    (its ``card1`` included) written then, as the host's card writer writes a card when its record changes: a read
+    answers the row as written, never builds it (``_answer``)."""
 
     def __init__(self, cards=(), *, store: str = "store-1"):
         self.store, self.version, self.cards = store, 0, {}
@@ -174,16 +179,32 @@ class MemoryClaude:
         self.records: dict[str, dict] = {}
         self.inputs_seen: dict[str, list[str]] = {}
         self.unreadable: set = set()          # sessions whose earlier inputs cannot be read one by one
+        self._written: dict[str, tuple] = {}  # each card's Catalog row as written: (its version, its record then, row)
         for card in cards:
             self.put(card)
 
     def put(self, card: dict) -> dict:
         self.version += 1
-        self.cards[card["id"]] = {**card, "_v": self.version}
+        stored = self.cards[card["id"]] = {**card, "_v": self.version}
         uuid_ = card.get("last_input_uuid")
         if uuid_ and uuid_ not in self.inputs_seen.setdefault(card["id"], []):
             self.inputs_seen[card["id"]].append(uuid_)
-        return self.cards[card["id"]]
+        try:
+            self._answer(stored)          # its row is written with the card, as the host's writer writes it
+        except Exception:  # noqa: BLE001 — a row its writer cannot build is built at its read, and fails there
+            self._written.pop(card["id"], None)
+        return stored
+
+    def _answer(self, card: dict) -> dict:
+        """``card``'s Catalog row as written (``_row``): written again only when the card's version or its scripted
+        turn end in ``records`` (the test's script of the host's record) moved since. Each read gets its own top-level
+        dicts; the ``card1`` is the one written, as a stored card's is."""
+        record = self.records.get(card["id"])
+        written = self._written.get(card["id"])
+        if written is None or written[0] != card["_v"] or written[1] != record:
+            written = self._written[card["id"]] = (card["_v"], copy.deepcopy(record), self._row(card))
+        row = written[2]
+        return {**row, "card": dict(row["card"])} if isinstance(row.get("card"), dict) else dict(row)
 
     def take_input(self, sid: str, uuid_: str, stamp: dict | None, **card) -> None:
         """One input reaches ``sid``: its receipt is kept, and the card moves only when ``card`` fields are given."""
@@ -192,13 +213,30 @@ class MemoryClaude:
         if card:
             self.put({**self.cards[sid], "last_input_uuid": uuid_, **card})
 
+    def _row(self, card: dict) -> dict:
+        """One card as the Catalog answers it once H2.1 is live (DECISION [ap:4X79SU] items 4, 5), built when it is
+        written (``_answer``): its body with ``card1`` (the double of the host's writer, from the test's fields: a
+        scripted turn end in ``records`` first, else archived, waiting, busy) and the five columns
+        ``session_card.from_claude_row`` reads (version, record_rowid, session_rowid, resident, settled_at), flat in the
+        body and current. The body also rides under ``card``, the form today's constructor reads, until its flat form
+        (H2.1-wire) lands."""
+        body = {k: v for k, v in card.items() if k != "_v"}
+        record = self.records.get(card["id"]) or {}
+        phase = record.get("phase") or ("gone" if card.get("archived") else "waiting" if card.get("waiting") else
+                                         "running" if card.get("busy") else "done")
+        body["card1"] = double_card(card["id"], "claude", phase, owner=card.get("owner"), labels=card.get("labels"),
+                                    identity=body, holds=card.get("holds"), close=card.get("close"),
+                                    decider=card.get("decider"), items=card.get("items"),
+                                    generation=card.get("generation"))
+        return {**body, "card": dict(body), "version": card["_v"], "record_rowid": card["_v"], "session_rowid": card["_v"],
+                "resident": 0 if card.get("owner") == "gone" else 1, "settled_at": None}
+
     def changes(self, since: int, limit: int) -> dict:
         rows = sorted((c for c in self.cards.values() if c["_v"] > since), key=lambda c: c["_v"])
         more = len(rows) > limit
         rows = rows[:limit]
         version = rows[-1]["_v"] if more else self.version
-        return {"rows": [{k: v for k, v in r.items() if k != "_v"} for r in rows], "has_more": more,
-                "version": version, "store": self.store}
+        return {"rows": [self._answer(r) for r in rows], "has_more": more, "version": version, "store": self.store}
 
     def inputs(self, sid: str, seen: str | None, newest: str | None, *, after=None) -> tuple[list[dict], bool]:
         order = self.inputs_seen.get(sid, [])
@@ -210,23 +248,12 @@ class MemoryClaude:
         return [{"id": u, "stamp": (self.receipts.get((sid, u)) or {}).get("stamp"), "read": (sid, u) in self.receipts}
                 for u in taken], True
 
-    def phase(self, sid: str) -> tuple[str, list[str]]:
-        record = self.records.get(sid)
-        if record is None:
-            card = self.cards.get(sid) or {}
-            if not card:
-                return "gone", ["unknown to the host"]
-            if card.get("waiting"):
-                return "waiting", []
-            return ("running", []) if card.get("busy") else ("done", [])
-        return record.get("phase", "done"), list(record.get("reasons") or [])
-
     def session(self, sid: str) -> dict | None:
         card = self.cards.get(sid)
-        return {k: v for k, v in card.items() if k != "_v"} if card else None
+        return self._answer(card) if card else None
 
     def select(self, by: str, value: str) -> list[dict]:
-        return [{k: v for k, v in c.items() if k != "_v"} for c in self.cards.values() if _matches(c, by, value)]
+        return [self._answer(c) for c in self.cards.values() if _matches(c, by, value)]
 
 
 def _matches(card: dict, by: str, value: str) -> bool:
@@ -246,6 +273,7 @@ class MemoryOpenCode:
         self.phases: dict[str, tuple[str, str | None]] = {}
         self.inboxes: dict[str, list[dict]] = {}     # inputs accepted that no execution owns yet (a queued send)
         self.inbox_reads: list[str] = []
+        self.card_reads: list[str] = []              # the sessions the card writer observed (card)
         self.page_size = page_size
         self.pages_read = 0
 
@@ -281,13 +309,39 @@ class MemoryOpenCode:
         end = ids.index(newest) + 1 if newest in ids else len(ids)
         return [{"id": m["id"], "stamp": m, "read": True} for m in order[start:end]], seen is None or seen in ids
 
-    def phase(self, sid: str) -> tuple[str, list[str]]:
+    def card(self, sid: str, *, session: dict | None = None, active=None, shells: dict | None = None,
+             failed=(), watched=None, now: float | None = None) -> dict | None:
+        """``ServerOpenCode.card`` in memory: the card writer's card for the session's scripted state (``phases``
+        first, else running while busy, waiting on its inbox, its shells or a watch it owns, else done; gone when the
+        server no longer has it), built by ``opencode.card_of`` from the observation that state is."""
+        from .opencode import Observation, card_of
+        self.card_reads.append(sid)
         if sid not in self.sessions:
-            return "gone", ["its OpenCode session is gone"]
-        default_phase = ("running" if sid in self.busy else
-                         "waiting" if self.running_shells.get(sid) or self.inboxes.get(sid) else "done")
-        phase, reason = self.phases.get(sid, (default_phase, None))
-        return phase, [reason] if reason else []
+            return card_of(Observation("gone"), None, sid=sid, now=now or 0.0)
+        session = self.sessions[sid]
+        busy = sid in (self.busy if active is None else set(active))
+        mine = list((shells if shells is not None else self.running_shells).get(sid) or [])
+        held = watched() if watched is not None else 0
+        default = ("running" if busy else "waiting" if mine or self.inboxes.get(sid) or held > 0 else "done")
+        phase, reason = self.phases.get(sid, (default, None))
+        marker = {"id": "msg_idle", "type": "idle", "outcome": "succeeded"}
+        closed = dict(messages=[marker], witness=marker, shells=[], pending=[])
+        seen = {"running": Observation("running", execution=True),
+                "starting": Observation("starting", messages=[], pending=[]),
+                "unknown": Observation("unknown", reason or "", pending=[]),
+                "gone": Observation("gone"),
+                "attention": Observation("done", **{**closed, "messages": [
+                    {"id": "msg_a", "type": "assistant", "error": {"type": "scripted"}},
+                    {**marker, "outcome": "interrupted"}]}),
+                "failed": Observation("done", **{**closed, "messages": [
+                    {"id": "msg_a", "type": "assistant", "error": {"type": "scripted"}},
+                    {**marker, "outcome": "failed"}]}),
+                }.get(phase)
+        if seen is None and phase == "waiting":
+            pending = list(self.inboxes.get(sid) or [])
+            seen = (Observation("waiting", pending=pending) if pending else
+                    Observation("waiting", **{**closed, "shells": mine}))
+        return card_of(seen or Observation("done", **closed), session, sid=sid, now=now or 0.0)
 
     def session(self, sid: str) -> dict | None:
         return self.sessions.get(sid)
@@ -348,6 +402,22 @@ class MemoryAntigravity:
         self.calls.append(op)
         return getattr(self, "_" + op)(**params)
 
+    def _row(self, card: dict) -> dict:
+        """One stored card as part 1's reads answer it (§5.7): its ``card1`` published at its version (the double of
+        the host's writer, from the test's fields: archived or gone, the host's phase, its owner and proved absence, a
+        terminal error's category), ``card_version`` equal to ``version``, not pending."""
+        row = dict(card)
+        error = card.get("terminal_error") if isinstance(card.get("terminal_error"), dict) else None
+        phase = "gone" if card.get("archived") else card.get("phase") or "unknown"
+        if phase == "attention" and error:
+            phase = "attention" if error.get("category") == "interrupted" else "failed"
+        row["card1"] = double_card(card["id"], "neon", phase, owner=card.get("owner"),
+                                   absence_proved=card.get("occupied") is False, labels=card.get("labels"),
+                                   identity=card, holds=card.get("holds"), close=card.get("close"),
+                                   decider=card.get("decider"), items=card.get("items"),
+                                   error=(error or {}).get("message"), generation=card.get("generation"))
+        return {**row, "card_version": card["version"], "card_pending": False}
+
     def _changes(self, since=0, limit=200) -> dict:
         if type(since) is not int or since < 0 or type(limit) is not int or limit < 1:
             raise ValueError("since is a nonnegative version and limit a positive integer")
@@ -355,14 +425,14 @@ class MemoryAntigravity:
         more = len(rows) > limit
         rows = rows[:limit]
         return {"store": self.store, "version": rows[-1]["version"] if more else self.head, "has_more": more,
-                "rows": [dict(c) for c in rows]}
+                "rows": [self._row(c) for c in rows]}
 
     def _select(self, by, value) -> dict:
         if by not in ("program", "socket", "parent", "execution_id") or not isinstance(value, str):
             raise ValueError("select is by program, socket, parent or execution_id, with a text value")
         key = "execution_id" if by == "execution_id" else by
         same = (lambda c: _core(c.get("socket")) == _core(value)) if by == "socket" else (lambda c: c.get(key) == value)
-        return {"store": self.store, "rows": [dict(c) for _, c in sorted(self.cards.items()) if same(c)]}
+        return {"store": self.store, "rows": [self._row(c) for _, c in sorted(self.cards.items()) if same(c)]}
 
     def _inputs(self, execution_id, seen=None, newest=None) -> dict:
         if execution_id not in self.cards:
@@ -378,6 +448,42 @@ class MemoryAntigravity:
             {"id": r["message_uuid"], "generation": r["generation"], "accepted_at": r["accepted_at"],
              "status": r["status"], "consumed": r["consumed"], "completed": r["completed"], "stamp": r["stamp"],
              "read": r["consumed"]} for r in rows[start:end]]}
+
+
+_DOUBLE_IDLE = {"coverage": "complete", "running": 0, "wake": "none", "pending_inputs": 0, "native_idle": True}
+
+
+def double_card(sid: str, runtime: str, phase: str, *, owner=None, absence_proved=False, labels=None, identity=None,
+                holds=None, close=None, decider=None, items=None, error=None, generation=None) -> dict:
+    """The in-memory doubles' host writer (tests and budgets, never a production reading): one ``card/1`` whose
+    ``session_card.phase`` is ``phase`` (``failed``: an attention card whose episode failed; ``attention``: one
+    interrupted), its owner (``gone`` absent, ``unknown`` unknown), holds, close (the test's decider on it, when it
+    types) and items as the test gave them."""
+    import session_card
+    process = ({"state": "absent", "absence_proved": bool(absence_proved)} if owner == "gone" else
+               {"state": "unknown"} if owner == "unknown" else
+               {"state": "starting"} if phase == "starting" else {"state": "alive", "ready": True})
+    turn = {"state": {"running": "in_progress", "unknown": "unknown"}.get(phase, "idle"), "started_by": "input"}
+    episode = ({"state": "open"} if phase == "running" else
+               {"state": "closed", "outcome": {"attention": "interrupted", "failed": "failed"}.get(phase, "succeeded")})
+    work = {**_DOUBLE_IDLE, **({"running": 1, "native_idle": False} if phase == "waiting" else {}),
+            **({"recovery": True} if phase == "recovering" else {})}
+    identity = identity if isinstance(identity, dict) else {}
+    built = dict(id=sid, runtime=runtime, generation=generation if type(generation) is int else None,
+                 lifetime_class=session_card.lifetime_class(labels, identity.get("role")),
+                 identity={key: identity.get(key) for key in session_card.IDENTITY_KEYS},
+                 labels=labels if isinstance(labels, dict) else {}, process=process, turn=turn, episode=episode,
+                 work=work, schedule={"coverage": "complete"}, holds=holds or (), items=items or (),
+                 faults=[{"code": "terminal_error", "detail": error}] if error else (),
+                 forgotten={"at": None, "decider": session_card.decider("unknown")} if phase == "gone" else None,
+                 store={"kind": "host_claude" if runtime == "claude" else "host_neon", "identity": None})
+    closing = dict(close) if isinstance(close, dict) else {}
+    if decider is not None:
+        closing["decider"] = decider
+    try:
+        return session_card.card(close=closing, **built)
+    except ValueError:                                  # a test's decider that does not type: no decider on the card
+        return session_card.card(close={k: v for k, v in closing.items() if k != "decider"}, **built)
 
 
 def _agy_card(eid: str) -> dict:
@@ -474,25 +580,10 @@ class MemoryHistory:
 # ------------------------------------------------------------------ production adapters (read-only, lazy imports)
 
 # @beacon[
-#   id=engine-meta@_ended,
-#   slice_labels=opc-seat-lifecycle,
-#   kind=ast,
-#   comment=Translate TurnEnd into Meta event phases: recorded non-interruption errors become failed, deliberate interruptions retain their attention phase, and other lifecycle phases and reasons pass through. This is vocabulary translation, not another backend observation.,
-# ]
-def _ended(turn) -> tuple[str, list[str]]:
-    """A ``seat_turn.TurnEnd`` in Meta's words, for ``seat.ended``: its phase, except that a turn its backend ended on
-    an error is ``failed`` ([ap:Q6S2S2]: the watches ring it ``seat.failed``) unless that backend recorded a deliberate
-    interrupt (the error's category ``interrupted``: the host's classifier, OpenCode's idle outcome), which stays
-    ``attention``; the reasons as they are. The category is the backend's own structured flag, never its words."""
-    failed = turn.error is not None and turn.error.get("category") != "interrupted"
-    return ("failed" if failed else turn.phase), list(turn.reasons)
-
-
-# @beacon[
 #   id=engine-meta@HostClaude,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Read Claude catalog cards through one lazy host connection wrapper per Meta lifetime. Changes and keyed inventory are stored-card questions; input recovery walks receipts and replay pages, while phase delegates to the shared lifecycle reader and can observe native state. Each IPC request opens its own socket; no polling loop lives in this adapter.,
+#   comment=Read Claude catalog cards through one lazy host connection wrapper per Meta lifetime. Changes, a session by id and keyed inventory are stored-card questions (each card's card/1 is projected in Meta's row builder, P3 Y1I5DT E2.1); input recovery walks receipts and replay pages. No phase read and no native state observation here. Each IPC request opens its own socket; no polling loop lives in this adapter.,
 # ]
 class HostClaude:
     """The live Claude host: one connection per pass, a view's single fast attempt (``wait=False``)."""
@@ -545,22 +636,6 @@ class HostClaude:
                 receipt = None
             out.append({"id": uid, "stamp": (receipt or {}).get("stamp"), "read": receipt is not None})
         return out + [last], True
-
-    def call(self, method: str, **params):
-        """This pass's host connection as the Claude adapter reads through it (seat_turn.turn_end's ``host``): one
-        fast attempt each."""
-        return self._host()(method, **params)
-
-    # @beacon[
-    #   id=engine-meta@HostClaude.phase,
-    #   slice_labels=opc-engine,
-    #   kind=ast,
-    #   comment=Claude's turn end as Meta reads it (spec VXED27 §6): the one answer, seat_turn.turn_end(sid, host=this pass's connection) (R10 AFOLBN), in Meta's words (_ended: an error the host recorded is failed, an authorized interrupt attention, Q6S2S2). Nothing composed here; a host or receipt that cannot be read is unknown (read again next pass).,
-    # ]
-    def phase(self, sid: str) -> tuple[str, list[str]]:
-        """A turn end's phase and reasons: ``seat_turn.turn_end`` through this pass's host connection, in Meta's words."""
-        from seat_turn import turn_end
-        return _ended(turn_end(sid, host=self))
 
     def session(self, sid: str) -> dict | None:
         from claude_headless.client import ask_session
@@ -685,7 +760,7 @@ def _walk_start(call, sid: str, identity: str, top: int, floor: int | None, afte
 #   id=engine-meta@ServerOpenCode,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Program Core's one OpenCode reader (E7O4O0 §2.5): session pages and the active set for Meta, an idle listed session's inbox (pending, CF-06), and each loaded location's shell registry on its own (shells_by_location: a failed location is named, the others stand). Keyed selection filters a full session listing; per-session phase delegates to the common lifecycle reader, whose decision is the card writer's (engine.meta.opencode.observe). Input discovery walks recent user messages for changed tracked sessions; callers own the polling cadence.,
+#   comment=Program Core's one OpenCode reader (E7O4O0 §2.5): session pages and the active set for Meta, an idle listed session's inbox (pending, CF-06), and each loaded location's shell registry on its own (shells_by_location: a failed location is named, the others stand). Keyed selection filters a full session listing; a session's card/1 is the card writer's one fresh observation (card: engine.meta.opencode.observe, P3 Y1I5DT E2.1). Input discovery walks recent user messages for changed tracked sessions; callers own the polling cadence.,
 # ]
 class ServerOpenCode:
     """The live OpenCode server: the session list page by page (newest updated first), the active set."""
@@ -751,15 +826,35 @@ class ServerOpenCode:
         return [{"id": m.get("id"), "stamp": m, "read": True} for m in tail], False
 
     # @beacon[
-    #   id=engine-meta@ServerOpenCode.phase,
-    #   slice_labels=opc-engine,
+    #   id=engine-meta@ServerOpenCode.card,
+    #   slice_labels=opc-engine,opc-program-core,opc-opencode-sessions,
     #   kind=ast,
-    #   comment=OpenCode's turn end as Meta reads it (spec VXED27 §6): the one answer, seat_turn.turn_end(sid) (R10 AFOLBN: one wait_phase read; the error on the assistant message or the idle marker's own), in Meta's words (_ended: an error the server recorded is failed, a turn OpenCode interrupted attention, Q6S2S2). Nothing composed here.,
+    #   comment=The OpenCode card writer's one fresh observation (P3 Y1I5DT E2.1, E7O4O0 §2.5): engine.meta.opencode.observe over the server's reads (its record as listed or read now, a 404 gone; the active set; its inbox; its newest messages, never the whole history; its own location's shells, or the pass's shared location reads, a failed location unknown; the Switchboard watches it owns) → its card/1, which the step stores as the row's facts.card1 and a fresh read answers. Reads are made lazily, in observe's order.,
     # ]
-    def phase(self, sid: str) -> tuple[str, list[str]]:
-        """A turn end's phase and reasons: ``seat_turn.turn_end``, in Meta's words."""
-        from seat_turn import turn_end
-        return _ended(turn_end(sid))
+    def card(self, sid: str, *, session: dict | None = None, active=None, shells: dict | None = None,
+             failed=(), watched=None, now: float | None = None) -> dict | None:
+        """One fresh observation of ``sid`` → its ``card/1`` (``opencode.observe``'s). ``session``: its record as
+        listed (None: read now; a 404 is gone); ``active``: the active set read this pass (None: read now);
+        ``shells``/``failed``: the pass's shared location reads (``shells_by_location``; None: its own location read
+        now); ``watched``: a callable counting the Switchboard watches it owns."""
+        from oc_client import OpenCodeError, oc_get, oc_inbox, oc_recent_messages, oc_running_shells
+        from .opencode import observe
+        if session is None:
+            session = self.session(sid)
+        if active is None:
+            active = self.active()
+
+        def own_shells():
+            location = (session or {}).get("location")
+            directory = location.get("directory") if isinstance(location, dict) else None
+            if shells is not None:
+                if directory in set(failed or ()):
+                    raise OpenCodeError(503, "location", "its location's shell registry could not be read")
+                return list(shells.get(sid) or [])
+            return oc_running_shells(directories=[directory], timeout=10, get=oc_get).get(sid, []) if directory else []
+        return observe(session, active=sid in set(active or ()), inbox=lambda: oc_inbox(sid),
+                       messages=lambda: list(reversed(oc_recent_messages(sid, RECENT_MESSAGES) or [])),
+                       shells=own_shells, watched=watched, now=now, sid=sid).card
 
     def session(self, sid: str) -> dict | None:
         from oc_client import OpenCodeError, oc_session
@@ -779,7 +874,7 @@ class ServerOpenCode:
 #   id=engine-meta@HostAntigravity,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Read stored Antigravity cards and input boundaries through one lazy connection wrapper per Meta lifetime: changes is paged by the feed reader, select answers keyed membership, and inputs reads stored receipts; select and inputs follow the host's pages through oc_agy.pages (one request against a host that answers whole). Session is an exact-id select; phase selects a card and uses the shared lifecycle projection without observing state. Missing feed capability is rechecked through health and reported as not offered; each IPC request still opens its own socket.,
+#   comment=Read stored Antigravity cards and input boundaries through one lazy connection wrapper per Meta lifetime: changes is paged by the feed reader, select answers keyed membership, and inputs reads stored receipts; select and inputs follow the host's pages through oc_agy.pages (one request against a host that answers whole). Session is an exact-id select; each row's card/1 is projected in Meta's row builder (from_neon_body, P3 Y1I5DT E2.1), never observed. Missing feed capability is rechecked through health and reported as not offered; each IPC request still opens its own socket.,
 # ]
 class HostAntigravity:
     """The live host's stored Antigravity cards (one connection per Meta, as ``HostClaude``); ``host``: a connection
@@ -822,15 +917,6 @@ class HostAntigravity:
             listed.extend(page)
         return [{"id": i.get("id"), "stamp": i.get("stamp"), "read": True, "consumed": i.get("consumed")}
                 for i in listed if isinstance(i, dict)], True
-
-    def phase(self, sid: str) -> tuple[str, list[str]]:
-        """Its stored card's phase and reasons through ``seat_turn.turn_end`` (the card held: nothing read twice); an id
-        the host does not hold is gone (Meta's notion, never a host phase)."""
-        from seat_turn import turn_end
-        card = self.session(sid)
-        if card is None:
-            return "gone", ["No such Antigravity host record."]
-        return _ended(turn_end(sid, record=card))
 
     def session(self, sid: str) -> dict | None:
         rows = self.select("execution_id", sid)

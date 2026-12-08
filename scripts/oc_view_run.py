@@ -2451,12 +2451,13 @@ ANSWER_GUARD_LINES, ANSWER_HEAD_LINES, ANSWER_TAIL_LINES = 400, 250, 100
 #   id=oc-view-run@show_asked,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=oc.sh view "[ap:PROG]" --asked [--since T] [--limit N] [--json]: every stored question about one program from its slim records (Cache.questions), newest first, one cropped row each (asked_row: run id · answered · asker · the question's first 160 characters · the answer's size · its node), 30 by default, a last line counting the rest; --json the records without their answers. Free: no build, no model, no Workflowy write.,
+#   comment=oc.sh view "[ap:PROG]" --asked [--since T] [--limit N | --all] [--json]: stored questions about one program from slim records (Cache.questions), newest first, one cropped row each (asked_row: run id · answered · asker · first 100 chars · size · node), 10 by default with oc_common.cap_line (+N more older · --all); --json returns the records without their answers untouched. Free: no build, no model, no Workflowy write.,
 # ]
 def show_asked(handle, *, since=None, limit=None, json_mode=False, root=None) -> int:
     """`--asked` → exit code: 0, or 1 when the program cannot be identified (one line). `since` is epoch seconds;
     `limit` None is ASKED_LIMIT, 0 every question."""
     import sys
+    from oc_common import cap_line
     from oc_view_cache import ASKED_LIMIT, Cache, ROOT, asked_row
     root = Path(root or ROOT)
     try:
@@ -2479,7 +2480,7 @@ def show_asked(handle, *, since=None, limit=None, json_mode=False, root=None) ->
     for row in shown:
         print(asked_row(row))
     if len(shown) < len(rows):
-        print(f"… {len(rows) - len(shown)} older: --limit 0 lists every one; oc.sh view --answer RUN reads one.")
+        print(cap_line(len(rows) - len(shown), flag="--all", noun="older"))
     return 0
 
 

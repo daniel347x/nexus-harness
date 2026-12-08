@@ -105,8 +105,8 @@ from oc_common import (Workflowy, WorkflowyHTTP, confirm_prompt, context_profile
                        profile_target, read_text_source, run_bounded, today)
 from published_source import stable_entry  # noqa: E402
 
-OC_ASK = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ask"
 OC_SH = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
+OC_ASK = f"{OC_SH} ask"
 SPILL_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/ask")
 SPILL_BYTES = 40_000   # inside both callers' limits: a Claude Code Bash call 128,000 characters, OpenCode's guard 51,200 bytes
 SPILL_HEAD = 4_000     # how much of a spilled answer is printed
@@ -308,35 +308,95 @@ def take_digest(attachment: dict | None, state: str, key: str) -> dict | None:
             **({} if ok else {"receipt_gap": f"exit {code}: {' '.join(str(got).split())[:200]}"})}
 
 
+class _TargetMoved(Exception):
+    """Raised during --when-idle wait when pre-admission revalidation moves the target onto another backend."""
+
+    def __init__(self, resolved):
+        super().__init__(resolved.session or "")
+        self.resolved = resolved
+
+
+def _open_resolver():
+    """Open (Seats, Meta, close_fn) for unified address resolution (read-only engine store, closed by caller)."""
+    import oc_meta
+    from engine.seats import Seats
+    meta = oc_meta.open_meta()
+    seats = getattr(meta, "seats", None) or Seats(meta.store)
+
+    def close():
+        try:
+            meta.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return seats, meta, close
+
+
+def _resolve_full(handle: str):
+    """Resolve any ask target through the single unified Seats.resolve(..., meta=meta, fresh=True) entry point.
+    Raises SeatError(EXIT_UNKNOWN) on UNKNOWN, or Refused on terminal non-live / unheld / sealed / conflict."""
+    from engine.seats import ResolveStatus
+    h = (handle or "").strip().strip("`'\"")
+    if not h:
+        raise Refused("give a target handle or session id")
+    seats, meta, close = _open_resolver()
+    try:
+        resolved = seats.resolve(h, meta=meta, fresh=True)
+    finally:
+        close()
+    if resolved.status == ResolveStatus.LIVE and resolved.session:
+        return resolved
+    if resolved.status == ResolveStatus.UNKNOWN:
+        raise SeatError(f"❓ UNKNOWN: {h}: {resolved.reason or 'target could not be resolved'}", EXIT_UNKNOWN)
+    raw = h[len("session:"):].strip() if h.lower().startswith("session:") else h
+    if raw.startswith(("cc-", "agy-", "ses_")):
+        gone = gone_refusal(raw)
+        if gone:
+            raise Refused(gone)
+    why = resolved.reason or resolved.status.value
+    raise Refused(f"{h}: {why}")
+
+
+def _how_for_resolved(res) -> str:
+    if res.redirect:
+        return res.redirect
+    if res.kind == "role":
+        return f"the {res.role} ({res.holder.title})" if res.holder else f"the {res.role}"
+    if res.kind == "socket":
+        return f"the current live session on {res.socket}"
+    if res.kind == "program":
+        return f"the current Conductor of {res.program}"
+    return ""
+
+
 # @beacon[
 #   id=oc_ask@resolve,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Resolves oc.sh ask targets today: returns any raw cc-/ses_/agy- session id verbatim without consulting Seats.resolve or Meta (Case 1: can wake a retired standing holder or ended Conductor), accepts no role names or manager, and checks oc_seat.socket_rows before oc_common.current_conductor (so a retired standing page or ended worker socket hits the old instance instead of redirecting or falling back).,
+#   comment=Resolves oc.sh ask targets through the single unified Seats.resolve(..., meta=meta, fresh=True) engine resolver across roles, manager, programs, sockets, and session/page records; redirects retired standing holders and superseded workers visibly and refuses terminal non-live or UNKNOWN targets.,
 # ]
 def resolve(handle: str) -> tuple[str, str, str | None, str | None]:
-    """→ (session id, how it was found, the socket named, the program root named). An id as given; a socket → its
-    newest session; a program root → its current Conductor (the newest live registry row)."""
-    h = (handle or "").strip().strip("`'\"")
-    if h.startswith(("cc-", "ses_", "agy-")):
-        return h, "", None, None
-    import oc_seat   # the socket lookup, by import only (oc_seat.py belongs to the daemon-fixes program)
-    try:
-        ok, status = oc_status()
-        sessions = oc_sessions() if ok else []
-    except Exception:  # noqa: BLE001 - OpenCode down: the socket's Claude sessions still count
-        ok, status, sessions = False, {}, []
-    rows = oc_seat.socket_rows(h, sessions, ok, status)
-    if rows:
-        return rows[0][1], f"the newest of {len(rows)} session(s) on {h}", h, None
-    try:
-        found = asyncio.run(current_conductor(h))
-    except Exception as e:  # noqa: BLE001
-        raise Refused(f"{h}: no session was started on it, and it could not be read as a program root "
-                      f"({str(e)[:160]})") from None
-    if not found:
-        raise Refused(f"{h}: no session was started on it as a socket, and it names no program with a live Conductor")
-    return found[0], f"the current Conductor of {h} (registry row -{found[1]:03d})", None, h
+    """→ (session id, how it was found, the socket named, the program root named), via unified Seats.resolve."""
+    res = _resolve_full(handle)
+    return res.session, _how_for_resolved(res), res.socket, res.program
+
+
+_DEFAULT_RESOLVE = resolve
+
+
+def _resolve_target(handle: str):
+    """Resolve an ask target via unified _resolve_full, preserving test monkeypatches on oc_ask.resolve."""
+    if resolve is _DEFAULT_RESOLVE:
+        return _resolve_full(handle)
+    sid, how, sock, prog = resolve(handle)
+    from engine.seats import ResolveStatus, address as addr_mod
+    return addr_mod.Resolved(
+        handle, "program" if prog else "socket" if sock else "session",
+        target=prog or sock or sid, status=ResolveStatus.LIVE, session=sid,
+        canonical=f"program:{prog}" if prog else f"socket:{sock}" if sock else f"session:{sid}",
+        program=prog, socket=sock,
+        redirect_note=how if any(tok in (how or "") for tok in ("→", "routed", "held by")) else None,
+    )
 
 
 # ----------------------------------------------------------------------------- Claude Code
@@ -358,7 +418,8 @@ def waited(state: str, seconds: float, laps: int) -> str:
 
 
 def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: float = 0.0, clock=time.monotonic,
-                sleep=time.sleep, stamp: dict | None = None, check_context=None, attach=None):
+                sleep=time.sleep, stamp: dict | None = None, check_context=None, attach=None,
+                revalidate=None, on_retarget=None):
     """Send the question ONCE, never into a turn in progress → (receipt uuid, state at send, record, notes).
     The steer path's gate (oc_steer.claude_gate) decides: `open` (idle, or its own turn closed while background tasks
     run) or `resume` (its process ended) sends; anything else (its own turn open, an input pending, starting, closing,
@@ -369,13 +430,36 @@ def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: flo
     is refused with nothing delivered, and counts as busy. `check_context(record)` (the context guard) runs once,
     before the first send. `attach` (QuestionDigest.prepare) gives the message actually sent, immediately before the
     send, for a Conductor record its program's digest inside it. `stamp` rides on whichever send it takes when the host
-    takes it. Raises Refused, Busy or SeatError; a delivered message is never sent twice."""
+    takes it. `revalidate` re-resolves logical targets across `--when-idle` laps and right before admission so a
+    handover/retirement never receives a send on the superseded instance. Raises Refused, Busy or SeatError; a
+    delivered message is never sent twice."""
     notes: list[str] = []
     only = oc_claude.host_sends_only_if_idle(host)
     t0 = clock()
     until = min(deadline, t0 + max(0.0, when_idle))
     record = host.call("state", execution_id=eid, wait=True)
     first, reason, turn, checked, laps = record, "", True, False, 0
+
+    def _recheck():
+        nonlocal eid, record, first, checked
+        if revalidate is None:
+            return False
+        fresh_res = revalidate()
+        if fresh_res.session == eid:
+            return False
+        note = fresh_res.redirect or f"target changed while waiting: {eid} → {fresh_res.session}"
+        notes.append(note)
+        print(f"↪️  {note}", flush=True)
+        if not fresh_res.session.startswith("cc-"):
+            raise _TargetMoved(fresh_res)
+        eid = fresh_res.session
+        if on_retarget is not None:
+            on_retarget(fresh_res)
+        record = host.call("state", execution_id=eid, wait=False)
+        first = record or first
+        checked = False
+        return True
+
     while True:
         if record is not None:
             if record.get('archived'):
@@ -389,6 +473,8 @@ def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: flo
                 raise Refused(f"{eid}: {reason}")
             turn = verdict == "steer"   # `steer`: its own turn is open; `wait`: starting, closing, a recovery or retry
             if verdict in ("open", "resume"):
+                if laps > 0 and _recheck():
+                    continue
                 if check_context and not checked:
                     check_context(record)
                     checked = True
@@ -416,6 +502,8 @@ def send_claude(host, eid: str, message: str, *, deadline: float, when_idle: flo
             raise Busy(eid, reason, turn, program=info.get("program"), conductor=info.get("role") == "conductor")
         sleep(POLL)
         laps += 1
+        if _recheck():
+            continue
         try:
             record = host.call("state", execution_id=eid, wait=False) or first
         except SeatError as e:
@@ -807,14 +895,16 @@ def agy_context_line(host, eid: str, record: dict) -> str:
 #   id=oc_ask@send_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Send one question to a live Antigravity (Neon) session with only_if_idle=True, --when-idle polling, Neon context guard, and typed SendBusy -> BusyRefused; never resends on a lost reply.,
+#   comment=Send one question to a live Antigravity (Neon) session with only_if_idle=True, --when-idle polling with pre-admission target revalidation across handover, Neon context guard, and typed SendBusy -> BusyRefused; never resends on a lost reply.,
 # ]
 def send_agy(host, eid: str, message: str, *, deadline: float, when_idle: float = 0.0, clock=time.monotonic,
-             sleep=time.sleep, stamp: dict | None = None, check_context=None, attach=None):
+             sleep=time.sleep, stamp: dict | None = None, check_context=None, attach=None,
+             revalidate=None, on_retarget=None):
     """Send the question ONCE to a live Antigravity session with only_if_idle=True, never into a turn in progress ->
     (message_uuid, state at send, record, notes). Uses oc_steer.agy_gate and oc_agy.deliver(..., only_if_idle=True);
     a typed SendBusy refusal becomes Busy (turn=True -> BusyRefused) when --when-idle expires or is 0. `attach`
-    (QuestionDigest.prepare) gives the message actually sent, immediately before the send.
+    (QuestionDigest.prepare) gives the message actually sent, immediately before the send. `revalidate` re-resolves
+    logical targets across --when-idle waits and right before admission.
     Raises Refused, Busy or SeatError; a delivered message is never sent twice."""
     notes: list[str] = []
     if not oc_agy.supports_only_if_idle(host):
@@ -826,6 +916,29 @@ def send_agy(host, eid: str, message: str, *, deadline: float, when_idle: float 
     if record is None:
         raise Refused(f"no Antigravity host session {eid}")
     first, reason, turn, checked, laps = record, "", True, False, 0
+
+    def _recheck():
+        nonlocal eid, record, first, checked
+        if revalidate is None:
+            return False
+        fresh_res = revalidate()
+        if fresh_res.session == eid:
+            return False
+        note = fresh_res.redirect or f"target changed while waiting: {eid} → {fresh_res.session}"
+        notes.append(note)
+        print(f"↪️  {note}", flush=True)
+        if not fresh_res.session.startswith("agy-"):
+            raise _TargetMoved(fresh_res)
+        eid = fresh_res.session
+        if on_retarget is not None:
+            on_retarget(fresh_res)
+        record = oc_agy.state(host, eid)
+        if record is None:
+            raise Refused(f"no Antigravity host session {eid}")
+        first = record
+        checked = False
+        return True
+
     while True:
         if record is not None:
             verdict, reason = oc_steer.agy_gate(record)
@@ -835,6 +948,8 @@ def send_agy(host, eid: str, message: str, *, deadline: float, when_idle: float 
                 raise Refused(f"{eid}: {reason}")
             turn = verdict == "wait" and reason.startswith(("own_turn", "pending_input", "wake_due", "retry"))
             if verdict == "open":
+                if laps > 0 and _recheck():
+                    continue
                 if check_context and not checked:
                     check_context(record)
                     checked = True
@@ -860,6 +975,8 @@ def send_agy(host, eid: str, message: str, *, deadline: float, when_idle: float 
                        conductor=oc_steer._is_agy_conductor(info))
         sleep(POLL)
         laps += 1
+        if _recheck():
+            continue
         try:
             raw = _agy_call(host, "state", wait=False, execution_id=eid)
             if raw is not None and (not isinstance(raw, dict) or raw.get("execution_id") != eid):
@@ -942,36 +1059,63 @@ def wait_agy(host, eid: str, mid: str, *, deadline: float, clock=time.monotonic,
 
 def send_opencode(sid: str, message: str, *, deadline: float = float("inf"), when_idle: float = 0.0,
                   clock=time.monotonic, sleep=time.sleep, stamp: dict | None = None,
-                  check_context=None, attach=None) -> tuple[str, str, dict]:
+                  check_context=None, attach=None, revalidate=None, on_retarget=None) -> tuple[str, str, dict]:
     """Send the question ONCE, never into a turn in progress → (msg_ id, state at send, session). Busy = listed in
     /api/session/active (a session waiting on its own background shell is not, so it is askable): refused at once
     (Busy), or with `when_idle` looked at again every POLL seconds for up to that long, within the deadline. The send is
     delivery "queue" (OpenCode never takes it inside a running turn: it opens a turn of its own), under its own msg_ id
     chosen first (new_message_id), `stamp` in its metadata; a lost reply is read back by that id (prompt_evidence),
     never resent. `check_context(session)` (the context guard) runs before the send; `attach` (QuestionDigest.prepare)
-    then gives the message actually sent (a Conductor session's: its program's digest inside it)."""
+    then gives the message actually sent (a Conductor session's: its program's digest inside it). `revalidate`
+    re-resolves logical targets across `--when-idle` waits and right before admission."""
     from oc_running import is_manager_session
-    try:
-        session = oc_session(sid)
-    except OpenCodeError as error:
-        if error.status == 404:
-            refusal = gone_refusal(sid)
-            if refusal:
-                raise Refused(refusal) from None
-        raise
-    if is_manager_session(session):
-        raise Refused(f"{sid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
+
+    def _load_session(target_sid):
+        try:
+            sess = oc_session(target_sid)
+        except OpenCodeError as error:
+            if error.status == 404:
+                refusal = gone_refusal(target_sid)
+                if refusal:
+                    raise Refused(refusal) from None
+            raise
+        if is_manager_session(sess):
+            raise Refused(f"{target_sid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
+        return sess
+
+    session = _load_session(sid)
     t0, laps = clock(), 0
     until = min(deadline, t0 + max(0.0, when_idle))
+
+    def _recheck():
+        nonlocal sid, session
+        if revalidate is None:
+            return False
+        fresh_res = revalidate()
+        if fresh_res.session == sid:
+            return False
+        note = fresh_res.redirect or f"target changed while waiting: {sid} → {fresh_res.session}"
+        print(f"↪️  {note}", flush=True)
+        if fresh_res.session.startswith(("cc-", "agy-")):
+            raise _TargetMoved(fresh_res)
+        sid = fresh_res.session
+        if on_retarget is not None:
+            on_retarget(fresh_res)
+        session = _load_session(sid)
+        return True
+
     while True:
         ok, status = oc_status()
         if not ok or sid not in status:   # unreadable: the queue still keeps it out of any running turn
+            if laps > 0 and _recheck():
+                continue
             break
         if clock() >= until:
             md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
             raise Busy(sid, "working on its own turn", program=md.get("program"), conductor=md.get("kind") == "conductor")
         sleep(POLL)
         laps += 1
+        _recheck()
     state = waited("idle" if ok else "status unknown (queued: it opens a turn of its own)", clock() - t0, laps)
     if check_context:
         check_context(session)
@@ -1501,7 +1645,7 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Send one question once across Claude, Antigravity (only_if_idle + oc_agy.turn_reply + Neon context guard) and OpenCode with existing busy context queue answer-window checker Q&A and History rules; an asker outside the program it asks gets its Q&A in that program and one pointer line in its own socket or fork Result. Keep the immediate sent receipt; proven Manager notifications end cleanly for not-yet answers or typed mid-turn deferrals only. Other callers refusals attention and UNKNOWN keep their codes; never restore or resend.,
+#   comment=Send one question once across Claude, Antigravity (only_if_idle + oc_agy.turn_reply + Neon context guard) and OpenCode via unified Seats.resolve: checks --wait-on BEFORE resolve so receipt re-attach never redirects retired owners, prints redirects, revalidates targets before --when-idle admission across handover, and preserves Manager-conversation refusal, digest attachment, Q&A records and History rules.,
 # ]
 def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -1516,7 +1660,16 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
             raise Refused(str(e)) from None
     model, effort = check_choice(a.check_model) if a.check_answer or a.check_model else (None, None)
     when_idle = max(0.0, a.when_idle or 0.0)
-    sid, how, named_socket, program = resolve(a.target)
+    # C16: --wait-on MUST bypass resolve so re-attaching a sent receipt never redirects away from a retired/ended owner.
+    if a.wait_on:
+        raw_target = (a.target or "").strip().strip("`'\"")
+        sid = raw_target[len("session:"):].strip() if raw_target.lower().startswith("session:") else raw_target
+        how, named_socket, program = "", None, None
+    else:
+        resolved = _resolve_target(a.target)
+        sid, how, named_socket, program = resolved.session, _how_for_resolved(resolved), resolved.socket, resolved.program
+        if resolved.redirect:
+            print(f"↪️  {resolved.redirect}", flush=True)
     asking = asker() if asking is None else asking
     manager = asking.get("kind") == "manager" and not asking.get("fork")
     notes: list[str] = []
@@ -1579,129 +1732,147 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
         return busy_refusal(a, busy, question, program=program or busy.program,
                             conductor=bool(program) or busy.conductor)
 
-    if sid.startswith("agy-"):
-        host = oc_agy.connect(wait=True)
-        sid = oc_agy.resolve_id(sid, host)
-        if not oc_agy.supports_operation(host, "turn_reply"):
-            raise Refused(f"{sid}: the running Antigravity host does not yet expose turn_reply "
-                          "(Piece C host activation pending)")
-        if a.wait_on:
-            receipt = _agy_call(host, "receipt", wait=True, execution_id=sid, message_uuid=a.wait_on)
-            record = oc_agy.state(host, sid) or {}
-            if not receipt:
-                raise Refused(f"{sid} has no question {a.wait_on} (copy the id from the not-yet line)")
-            mid, question = a.wait_on, question_of(receipt.get("original") or "")
-            known = ledger_entry(sid, mid) or {}
-            retake(known)
-            state = known.get("state") or "asked in its own turn"
-            verdict, text = wait_agy(host, sid, mid, deadline=deadline)
-        else:
-            def guard(record: dict) -> None:
-                try:
-                    reading = context_reading(report=agy_context_report(host, sid, record), session=record)
-                except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
-                    reading = None
-                context_guard(sid, reading, force=a.force_context)
-            attaching = QuestionDigest(sid, program)
-            try:
-                mid, state, record, notes = send_agy(host, sid, compose(question, asking), deadline=deadline,
-                                                     when_idle=when_idle, check_context=guard,
-                                                     stamp=question_stamp(asking), attach=attaching.prepare)
-            except Busy as busy:
-                raise refused_busy(busy) from None
-            sent(mid, state, named_socket or record.get("socket"), record.get("program"), opened=True)
-            verdict, text = wait_agy(host, sid, mid, deadline=deadline)
-        title = str((record.get("labels") or {}).get("title") or "")
-        who = f"{sid} · {agy_describe(record)}" + (f" · {title[:60]}" if title else "")
-        socket = named_socket or record.get("socket")
-        target_program = record.get("program")
-        context = (lambda: agy_context_line(host, sid, record)) if copy == 'live' else lambda: ''
-        answer_msg = None
-    elif sid.startswith("cc-"):
-        host = oc_claude.connect(require_seats=False, wait=True)
-        sid = oc_backend.resolve_claude_id(sid, host)
-        if a.wait_on:
-            receipt = host.call("receipt", execution_id=sid, message_uuid=a.wait_on, wait=True)
-            record = host.call("state", execution_id=sid, wait=True)
-            if not receipt and (record or {}).get('archived'):
-                mid, state = a.wait_on, 'asked earlier'
-                verdict, text, question, copy = history_answer(sid, mid)
-            elif not receipt:
-                raise Refused(f"{sid} has no question {a.wait_on} (copy the id from the not-yet line)")
-            else:
-                mid, question = a.wait_on, question_of(receipt.get("original") or "")
-                known = ledger_entry(sid, mid) or {}
-                retake(known)
-                state = "mid-turn" if receipt.get("kind") == "steer" else "asked in its own turn"
-                verdict, text = wait_claude(host, sid, mid, deadline=deadline, check=checker(mid), on_opened=heard)
-        else:
-            def guard(record: dict) -> None:
-                try:
-                    reading = context_reading(report=oc_claude.context_report(host, sid, record), session=record)
-                except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
-                    reading = None
-                context_guard(sid, reading, force=a.force_context)
-            attaching = QuestionDigest(sid, program)
-            try:
-                mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline,
-                                                        when_idle=when_idle, check_context=guard,
-                                                        stamp=question_stamp(asking) if oc_claude.host_send_stamps(host)
-                                                        else None, attach=attaching.prepare)
-            except Busy as busy:
-                raise refused_busy(busy) from None
-            sent(mid, state, named_socket or record.get("socket"), record.get("program"))
-            verdict, text = wait_claude(host, sid, mid, deadline=deadline, check=checker(mid), on_opened=heard)
-        title = str((record.get("labels") or {}).get("title") or "")
-        who = f"{sid} · {oc_claude.describe(record)}" + (f" · {title[:60]}" if title else "")
-        socket = named_socket or record.get("socket")
-        target_program = record.get("program")
-        context = (lambda: oc_claude.context_of(sid, host=host)["line"].split(" · measured")[0]) if copy == 'live' else lambda: ''
-        answer_msg = None
-    else:
-        if a.wait_on:
-            mid, state = a.wait_on, 'asked earlier'
-            try:
-                session = oc_session(sid)
-            except OpenCodeError as error:
-                if error.status != 404:
-                    raise
-                session = {'id': sid}
-                verdict, text, question, copy = history_answer(sid, mid)
+    def _on_retarget(fresh_res) -> None:
+        nonlocal sid, named_socket, program
+        sid = fresh_res.session
+        named_socket = fresh_res.socket
+        program = fresh_res.program
+
+    revalidate_fn = (lambda: _resolve_target(a.target)) if (not a.wait_on and when_idle > 0) else None
+    remaining_idle = when_idle
+
+    while True:
+        try:
+            if sid.startswith("agy-"):
+                host = oc_agy.connect(wait=True)
+                sid = oc_agy.resolve_id(sid, host)
+                if not oc_agy.supports_operation(host, "turn_reply"):
+                    raise Refused(f"{sid}: the running Antigravity host does not yet expose turn_reply "
+                                  "(Piece C host activation pending)")
+                if a.wait_on:
+                    receipt = _agy_call(host, "receipt", wait=True, execution_id=sid, message_uuid=a.wait_on)
+                    record = oc_agy.state(host, sid) or {}
+                    if not receipt:
+                        raise Refused(f"{sid} has no question {a.wait_on} (copy the id from the not-yet line)")
+                    mid, question = a.wait_on, question_of(receipt.get("original") or "")
+                    known = ledger_entry(sid, mid) or {}
+                    retake(known)
+                    state = known.get("state") or "asked in its own turn"
+                    verdict, text = wait_agy(host, sid, mid, deadline=deadline)
+                else:
+                    def guard(record: dict) -> None:
+                        try:
+                            reading = context_reading(report=agy_context_report(host, sid, record), session=record)
+                        except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
+                            reading = None
+                        context_guard(sid, reading, force=a.force_context)
+                    attaching = QuestionDigest(sid, program)
+                    try:
+                        mid, state, record, notes = send_agy(host, sid, compose(question, asking), deadline=deadline,
+                                                             when_idle=remaining_idle, check_context=guard,
+                                                             stamp=question_stamp(asking), attach=attaching.prepare,
+                                                             revalidate=revalidate_fn, on_retarget=_on_retarget)
+                    except Busy as busy:
+                        raise refused_busy(busy) from None
+                    sent(mid, state, named_socket or record.get("socket"), record.get("program"), opened=True)
+                    verdict, text = wait_agy(host, sid, mid, deadline=deadline)
+                title = str((record.get("labels") or {}).get("title") or "")
+                who = f"{sid} · {agy_describe(record)}" + (f" · {title[:60]}" if title else "")
+                socket = named_socket or record.get("socket")
+                target_program = record.get("program")
+                context = (lambda: agy_context_line(host, sid, record)) if copy == 'live' else lambda: ''
+                answer_msg = None
+            elif sid.startswith("cc-"):
+                host = oc_claude.connect(require_seats=False, wait=True)
+                sid = oc_backend.resolve_claude_id(sid, host)
+                if a.wait_on:
+                    receipt = host.call("receipt", execution_id=sid, message_uuid=a.wait_on, wait=True)
+                    record = host.call("state", execution_id=sid, wait=True)
+                    if not receipt and (record or {}).get('archived'):
+                        mid, state = a.wait_on, 'asked earlier'
+                        verdict, text, question, copy = history_answer(sid, mid)
+                    elif not receipt:
+                        raise Refused(f"{sid} has no question {a.wait_on} (copy the id from the not-yet line)")
+                    else:
+                        mid, question = a.wait_on, question_of(receipt.get("original") or "")
+                        known = ledger_entry(sid, mid) or {}
+                        retake(known)
+                        state = "mid-turn" if receipt.get("kind") == "steer" else "asked in its own turn"
+                        verdict, text = wait_claude(host, sid, mid, deadline=deadline, check=checker(mid), on_opened=heard)
+                else:
+                    def guard(record: dict) -> None:
+                        try:
+                            reading = context_reading(report=oc_claude.context_report(host, sid, record), session=record)
+                        except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
+                            reading = None
+                        context_guard(sid, reading, force=a.force_context)
+                    attaching = QuestionDigest(sid, program)
+                    try:
+                        mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline,
+                                                                when_idle=remaining_idle, check_context=guard,
+                                                                stamp=question_stamp(asking) if oc_claude.host_send_stamps(host)
+                                                                else None, attach=attaching.prepare,
+                                                                revalidate=revalidate_fn, on_retarget=_on_retarget)
+                    except Busy as busy:
+                        raise refused_busy(busy) from None
+                    sent(mid, state, named_socket or record.get("socket"), record.get("program"))
+                    verdict, text = wait_claude(host, sid, mid, deadline=deadline, check=checker(mid), on_opened=heard)
+                title = str((record.get("labels") or {}).get("title") or "")
+                who = f"{sid} · {oc_claude.describe(record)}" + (f" · {title[:60]}" if title else "")
+                socket = named_socket or record.get("socket")
+                target_program = record.get("program")
+                context = (lambda: oc_claude.context_of(sid, host=host)["line"].split(" · measured")[0]) if copy == 'live' else lambda: ''
                 answer_msg = None
             else:
-                question = question_of(msg_text(prompt_evidence(sid, mid)[1] or {}))
-                known = ledger_entry(sid, mid) or {}
-                retake(known)
-                # A question sent with the queue opened its own turn (the ledger says so); one sent before it, unknown.
-                verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, check=checker(mid),
-                                                          opened=known.get("opened_turn"))
-        else:
-            def guard(session: dict) -> None:
-                try:
-                    reading = context_reading(messages=list(reversed(oc_recent_messages(sid, n=RECENT))),
-                                              model=session.get("model") or {}, session=session)
-                except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
-                    reading = None
-                context_guard(sid, reading, force=a.force_context)
-            attaching = QuestionDigest(sid, program)
-            try:
-                mid, state, session = send_opencode(sid, compose(question, asking), deadline=deadline,
-                                                    when_idle=when_idle, stamp=question_stamp(asking),
-                                                    check_context=guard, attach=attaching.prepare)
-            except Busy as busy:
-                raise refused_busy(busy) from None
-            md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
-            # delivery "queue": OpenCode never takes it inside a running turn, so it opens a turn of its own.
-            sent(mid, state, named_socket or oc_steer.seat_socket(session), md.get("program"), opened=True)
-            verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, check=checker(mid), opened=True)
-        who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
-                                              (session.get("title") or "")[:60]) if bit)
-        socket = named_socket or oc_steer.seat_socket(session)
-        target_program = (session.get("metadata") if isinstance(session.get("metadata"), dict) else {}).get("program")
-        tokens = msg_tokens(answer_msg) if answer_msg else {}
-        used = (tokens.get("input", 0) + tokens.get("cache", {}).get("read", 0)
-                + tokens.get("cache", {}).get("write", 0)) if tokens else 0
-        context = (lambda: f"context {used:,} tokens" if used else "")
+                if a.wait_on:
+                    mid, state = a.wait_on, 'asked earlier'
+                    try:
+                        session = oc_session(sid)
+                    except OpenCodeError as error:
+                        if error.status != 404:
+                            raise
+                        session = {'id': sid}
+                        verdict, text, question, copy = history_answer(sid, mid)
+                        answer_msg = None
+                    else:
+                        question = question_of(msg_text(prompt_evidence(sid, mid)[1] or {}))
+                        known = ledger_entry(sid, mid) or {}
+                        retake(known)
+                        # A question sent with the queue opened its own turn (the ledger says so); one sent before it, unknown.
+                        verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, check=checker(mid),
+                                                                  opened=known.get("opened_turn"))
+                else:
+                    def guard(session: dict) -> None:
+                        try:
+                            reading = context_reading(messages=list(reversed(oc_recent_messages(sid, n=RECENT))),
+                                                      model=session.get("model") or {}, session=session)
+                        except Exception:  # noqa: BLE001 - an unreadable context is no reason to refuse
+                            reading = None
+                        context_guard(sid, reading, force=a.force_context)
+                    attaching = QuestionDigest(sid, program)
+                    try:
+                        mid, state, session = send_opencode(sid, compose(question, asking), deadline=deadline,
+                                                            when_idle=remaining_idle, stamp=question_stamp(asking),
+                                                            check_context=guard, attach=attaching.prepare,
+                                                            revalidate=revalidate_fn, on_retarget=_on_retarget)
+                    except Busy as busy:
+                        raise refused_busy(busy) from None
+                    md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+                    # delivery "queue": OpenCode never takes it inside a running turn, so it opens a turn of its own.
+                    sent(mid, state, named_socket or oc_steer.seat_socket(session), md.get("program"), opened=True)
+                    verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, check=checker(mid), opened=True)
+                who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
+                                                      (session.get("title") or "")[:60]) if bit)
+                socket = named_socket or oc_steer.seat_socket(session)
+                target_program = (session.get("metadata") if isinstance(session.get("metadata"), dict) else {}).get("program")
+                tokens = msg_tokens(answer_msg) if answer_msg else {}
+                used = (tokens.get("input", 0) + tokens.get("cache", {}).get("read", 0)
+                        + tokens.get("cache", {}).get("write", 0)) if tokens else 0
+                context = (lambda: f"context {used:,} tokens" if used else "")
+            break
+        except _TargetMoved as moved:
+            _on_retarget(moved.resolved)
+            remaining_idle = max(0.0, when_idle - (time.monotonic() - t0))
     if a.wait_on and not a.no_record:
         entry = ledger_read(sid, mid)   # the Q&A its send wrote, waiting for this answer
     qa = (entry or {}).get("qa") or None

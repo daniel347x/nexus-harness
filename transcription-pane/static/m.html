@@ -48,11 +48,11 @@
             <!-- ❓ Help (help.js; content in help-content.js): the row's last button, a modal with tabs. -->
             <button id="m-help" type="button" data-opc-help aria-haspopup="dialog" aria-expanded="false" aria-label="Help" title="Help: every way to ask an agent, and where its answer comes back">?</button>
           </div>
-          <section class="phone-warning-stack" data-phone-warning-stack aria-label="Warnings">
-            <div id="m-warning-list" class="phone-warning-list" data-phone-warning-list>
+          <section class="phone-warning-stack" data-phone-warning-stack aria-label="Warnings" hidden>
+            <button class="phone-warning-toggle" data-phone-warning-toggle type="button" aria-controls="m-warning-list" aria-expanded="false" hidden></button>
+            <div id="m-warning-list" class="phone-warning-list" data-phone-warning-list role="region" aria-label="Active warnings and Claude renewal">
               <div class="claude-login-header" data-claude-login-header hidden></div>
             </div>
-            <button class="phone-warning-toggle" data-phone-warning-toggle type="button" aria-controls="m-warning-list" aria-expanded="false" hidden></button>
           </section>
         </header>
         <div id="m-chat-view">
@@ -460,6 +460,7 @@
   <script src="/composer-view.js"></script>
   <script src="/phone-composer.js"></script>
   <script src="/composer-delivery.js"></script>
+  <script src="/page-source.js"></script>
   <script src="/m.js"></script>
   <script src="/rounds-timing.js"></script>
   <script src="/claude-renewal.js"></script>

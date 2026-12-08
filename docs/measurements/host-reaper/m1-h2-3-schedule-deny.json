@@ -1,0 +1,32 @@
+{
+  "commit": "e888aaea0572cad66f84d040df8738d3799c5cff",
+  "tree": "dc8c46f6cbf865428fa3ece3627b9988458d5912",
+  "measurement": "M1",
+  "supersedes": "m1-h2-3-blocked.json",
+  "readings": {
+    "execution_id": "agy-ce609a93-d5d0-4941-afe2-796d4802e4e9",
+    "native_session_id": "aef96467-b612-4571-a836-884e9a11825a",
+    "native_version": "1.5.25",
+    "native_binary_sha256": "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449",
+    "generation": 1,
+    "deny_hook_state": "emitted",
+    "deny_reason": "native schedule is not available to harness seats; wake through background waits",
+    "deny_response_sha256": "867237755b3ebda84d8c6febff329f46d93b151f9982fc2676a2c5465ae321d5",
+    "denied_at": 1796639373.5316334,
+    "emitted_at": 1796639373.556013,
+    "observed_until": 1796639553.5340314,
+    "observed_seconds": 180.002398,
+    "model_shown_denial": true,
+    "model_reply_verbatim": "DENIAL_SEEN: tool call denied by pre-tool hook: native schedule is not available to harness seats; wake through background waits",
+    "cron_fired": false,
+    "post_tool_use_schedule": [],
+    "runtime_turns_after_stop": [],
+    "SCHEDULE_DENY_HONOURED": true,
+    "idle_close_after_denial": true,
+    "binding_processes_after_host_stop": 0,
+    "fresh_scratch_seat": true,
+    "evidence": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h2-3/evidence/test_a_native_schedule_deny_is_honoured_and_shown_to_the_model-1796639345.json",
+    "evidence_sha256": "daeac8964421317886d678354397698affa407dfeb123559dab7b68762511f0e"
+  },
+  "pass": true
+}

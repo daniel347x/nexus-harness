@@ -198,8 +198,9 @@ refusals leave the item new.
 The Switchboard's `owned_watch_counts` is the one count owner. It resolves an
 indexed program's current Conductor through Meta; an unindexed or unreadable
 program uses only its own indexed Conductor fallback, never a recursive cold
-program read. Released cold row conversions retain their enclosing store and
-reader rather than opening the default live store for each idle Claude row.
+program read. Host row constructors remain pure; watched overlays use the
+enclosing Meta's batch-scoped lazy owner reader, never a per-row live reader.
+The accepted cold whole-program display exception still has no watched overlay.
 
 A row's default is not fixed at intake (P3 rev 2.5, L4): after tx B, Meta hands
 `watch.judge` its facts for each new row (the session's class; its program's state as
@@ -378,7 +379,7 @@ observes its source, and never closes or deletes a native session itself:
 
 - **`session.closed`**, in the step, when a Claude card's owner turns gone or a Neon
   card's absence is proved. `_close_fact` carries the card's owner facts as proof and
-  a typed decider: the card's own `{kind, ref}` when the host records one, else
+  a typed decider: the one on its `card/1`'s close when the host records one, else
   `collector` for Claude's `close_reason: collected`, else `unknown`.
 - **`session.forgotten`**, in the step with decider `unknown` when a session is found
   gone (OpenCode 404, Claude tombstone) and History has no prune record for it; from
@@ -391,9 +392,16 @@ one short scalar, so a decider is never prose; it carries `attested`, true only 
 the host proved the caller. `Meta.claims` reads, for many sessions at once, the
 claims Program Core can see: a standing tenure (Seats' holder of a role), a retained
 base (lifetime class `base`, while the session is registered in the seat-base map)
-and an armed watch (open Switchboard watches the session owns). An OpenCode waiter
-and Meta's OpenCode turn end share one decision, `opencode.observe`, through
-`oc_seat.wait_phase`. Every runtime's start that names a socket stamps
+and an armed watch (open Switchboard watches the session owns). Every reading Meta
+makes comes from the session's `card/1` (P3 E2.1): `rules.reading` and
+`rules.turn_ended`, `phase(card)` through one table, `failed` for an attention card
+whose episode failed, and `waiting` for a done session that owns open watches (their
+count from the Switchboard's one reader, `owned_watch_counts`, kept beside a host card as
+`facts.watched`; an OpenCode card carries it itself).
+Claude's flat Catalog card rows (H1 R4 + H2.1-wire) and Neon's stored cards ride on
+their feeds' rows through part 2's adapters (`from_claude_row`, `from_neon_body`);
+OpenCode's is written by Program Core's card writer (`opencode.observe`, which a
+waiter's `oc_seat.wait_phase` shares) and stored as the row's `facts.card1`. Every runtime's start that names a socket stamps
 `oc_landing.result_boundary` on the input it sends, its id chosen before the send:
 fresh starts, dispatches and forks keep it with their first-input record, and a
 follow-up stamps its own input; a Result carrying its line is attributed `named`.
@@ -410,8 +418,7 @@ Not built yet, and so not drawn above as behaviour:
   state on their own clocks; `index.session_changes` is the engine-side feed such an
   interface would follow, and `meta_cursors.opencode.at` its OpenCode age bound.
 - **Host items activate with H2.** The watch intake and census verbs are built and
-  additive on older cards with no items. The separate E2.1 phase migration is not
-  part of this diagram's early watch-duty landing.
+  additive on older cards with no items.
 
 The existing source still does not join exact native completion, a complete socket
 Result revision, Program Core ingestion and conversation archive / row durability

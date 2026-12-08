@@ -15,13 +15,23 @@ done (``starting`` within the launch grace, else ``attention``). Archive is a se
 service's 404 is ``gone``.
 
 ``observe`` takes the reads as callables, so a caller reads only what the decision needs, in the order it needs it:
-``oc_seat.wait_phase`` (the fresh observation every waiter and Meta's turn end make through this code) and any batch
-observer alike. A read that raises a 404 (``status`` 404) means the session is gone. Pure: no I/O of its own.
+``oc_seat.wait_phase`` (a waiter's fresh observation) and Meta's step and fresh reads (``feeds.ServerOpenCode.card``)
+alike. A read that raises a 404 (``status`` 404) means the session is gone. Pure: no I/O of its own.
+
+**The card** (P3 [ap:Y1I5DT] E2.1): the observation carries its ``card/1`` (``Observation.card``), built with
+``session_card``'s constructors, the decision written as the card's facts so that ``session_card.phase(card)`` reads the
+same phase (a turn its closing marker or newest assistant message ended on an error is ``attention``, its outcome
+``failed`` or ``interrupted``, as ``oc_seat._turn_end`` reads it). Meta's step stores it as the session row's
+``facts.card1``, the one stored form W1's OpenCode adapter reads (``session_card.from_meta_row``).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import time
+
+import session_card
+
+from . import rules
 
 UNSENT_GRACE = 120.0       # seconds a session with no message yet reads starting: its first input is being sent
 GONE = "the OpenCode server no longer has this session (deleted?); nothing more will happen there"
@@ -38,6 +48,7 @@ class Observation:
     shells: list | None = None                  # its own running background shells
     messages: list | None = None                # its history as read (None while an execution or an input decided)
     witness: dict | None = field(default=None)  # the typed idle message that closed its last execution
+    card: dict | None = field(default=None, compare=False)   # its card/1, this decision's facts (None: no id to name)
 
 
 def _gone(error) -> bool:
@@ -60,14 +71,22 @@ def _kind(message) -> str:
 #   id=engine-meta-opencode@observe,
 #   slice_labels=opc-seat-lifecycle,opc-opencode-sessions,opc-program-core,
 #   kind=ast,
-#   comment=The OpenCode card writer's one decision (E7O4O0 §2.5): from the session record (None: 404), its active membership and three injected reads (inbox, history, its location's shells) → Observation: gone only on 404; archive a separate fact; running on an owned execution; waiting on a pending input or a running shell; done only when all three work reads say empty and the newest message is the closing idle witness; unknown when a work read fails or the last execution left active without its witness; starting/attention before any input. Reads are made lazily in that order.,
+#   comment=The OpenCode card writer's one decision (E7O4O0 §2.5) and its card/1 (P3 Y1I5DT E2.1): from the session record (None: 404), its active membership and three injected reads (inbox, history, its location's shells) → Observation: gone only on 404; archive a separate fact; running on an owned execution; waiting on a pending input, a running shell or a watch it owns; done only when all three work reads say empty and the newest message is the closing idle witness; unknown when a work read fails or the last execution left active without its witness; starting/attention before any input. Reads are made lazily in that order. Its card (session_card's constructors) reads the same phase, a closing turn's error making it attention.,
 # ]
 def observe(session: dict | None, *, active: bool, inbox, messages, shells, watched=None,
-            now: float | None = None) -> Observation:
+            now: float | None = None, sid: str | None = None) -> Observation:
     """One OpenCode session's phase from its native facts (see the module). ``session`` is its record (None: the
     service answered 404); ``active``: its id is in the active map; ``inbox``, ``messages`` and ``shells`` are
-    callables reading its inbox, its history (oldest first) and its own location's running shells, each made only when
-    the decision needs it; ``watched`` (optional) counts the Switchboard watches it owns, a wait it holds."""
+    callables reading its inbox, its history (oldest first; its newest messages suffice) and its own location's running
+    shells, each made only when the decision needs it; ``watched`` (optional) counts the Switchboard watches it owns, a
+    wait it holds. ``sid`` names the session when its record cannot (a 404). The answer carries its ``card/1``."""
+    now = time.time() if now is None else now
+    seen = _decide(session, active=active, inbox=inbox, messages=messages, shells=shells, watched=watched, now=now)
+    return replace(seen, card=card_of(seen, session, sid=sid, now=now))
+
+
+def _decide(session, *, active, inbox, messages, shells, watched, now) -> Observation:
+    """``observe``'s decision, in its order: the module's rules, one return each."""
     if session is None:
         return Observation("gone", GONE)
     archived = bool(isinstance(session.get("time"), dict) and session["time"].get("archived"))
@@ -92,7 +111,6 @@ def observe(session: dict | None, *, active: bool, inbox, messages, shells, watc
                            pending=pending)
     if not history:
         created = (session.get("time") or {}).get("created")
-        now = time.time() if now is None else now
         if isinstance(created, (int, float)) and not isinstance(created, bool) and created > 0 \
                 and (now - created / 1000.0) < UNSENT_GRACE:
             return Observation("starting", "created; its first message is being sent", archived, execution=False,
@@ -120,3 +138,103 @@ def observe(session: dict | None, *, active: bool, inbox, messages, shells, watc
                            witness=history[-1])
     return Observation("done", "", archived, execution=False, pending=pending, shells=running, messages=history,
                        witness=history[-1])
+
+
+# ------------------------------------------------------------------------------------------------ the card (E2.1)
+
+_IDLE_WORK = {"coverage": "complete", "running": 0, "wake": "none", "pending_inputs": 0, "native_idle": True}
+
+
+def _error_text(err) -> str | None:
+    """One OpenCode error object (an assistant message's, or the idle marker's own) in one line; None for none."""
+    if not err:
+        return None
+    if not isinstance(err, dict):
+        return " ".join(str(err).split())[:300]
+    words = " ".join(str(err.get("message") or "").split())
+    return (f"{err.get('type') or 'error'}" + (f" {err['status']}" if err.get("status") else "")
+            + (f": {words[:300]}" if words else ""))
+
+
+def outcome(history: list | None) -> tuple[str | None, str | None]:
+    """How the newest turn ended → (``episode.outcome``, its error in words), read as ``oc_seat._turn_error`` reads it
+    (``test_meta_card1_phase`` pins the two equal): the error on the newest assistant message, else the closing idle
+    marker's own, else the marker's outcome ``failed``. With an error: ``failed``, or ``interrupted`` when the marker
+    says OpenCode interrupted the turn. Without one: ``succeeded`` when the marker says so, else ``unknown``. No
+    closing marker: (None, None)."""
+    if not history or _kind(history[-1]) != "idle":
+        return None, None
+    marker = history[-1]
+    said = marker.get("outcome")
+    said = str(said.get("type") or said) if isinstance(said, dict) else str(said or "?")
+    newest = next((m for m in reversed(history) if _kind(m) == "assistant"), None)
+    text = (_error_text((newest or {}).get("error")) or _error_text(marker.get("error"))
+            or ("OpenCode reported that the turn failed" if said == "failed" else None))
+    if text:
+        return ("interrupted" if said == "interrupted" else "failed"), text
+    return ("succeeded" if said == "succeeded" else "unknown"), None
+
+
+def _groups(seen: Observation, now: float) -> dict:
+    """The decision as ``card/1``'s groups (P2 [ap:DSXMTG] §3.2), so that ``session_card.phase`` reads ``seen.phase``.
+    OpenCode has no process (``none``); a session whose first input is being sent is ``starting``."""
+    idle = {"state": "idle", "started_by": "input"}
+    process = {"state": "none", "ready": True}
+    if seen.phase == "gone":
+        return {"process": {"state": "none"}, "forgotten": {"at": now, "decider": session_card.decider("unknown")}}
+    if seen.phase == "running":
+        return {"process": process, "turn": {"state": "in_progress", "started_by": "input"},
+                "episode": {"state": "open"}, "work": {"native_idle": False}}
+    history = seen.messages
+    if seen.pending:                                        # an input no execution owns yet (its history unread)
+        return {"process": process, "turn": idle, "work": {"pending_inputs": len(seen.pending)}}
+    if history is None:                                     # a work read failed before the history (unknown)
+        return {"process": process, "turn": idle, "work": {}}
+    if not history:                                         # no input ever: starting within its grace, else attention
+        if seen.phase == "starting":
+            return {"process": {"state": "starting", "ready": False}, "turn": idle, "episode": {"state": "none"},
+                    "work": _IDLE_WORK}
+        return {"process": process, "turn": idle, "episode": {"state": "none"}, "work": _IDLE_WORK,
+                "faults": [{"code": "never_started", "detail": seen.reason}]}
+    if seen.witness is None:                                # it left active with no closing marker: its close unknown
+        return {"process": process, "turn": {"state": "unknown"}, "episode": {"state": "unknown"},
+                "work": {"pending_inputs": 0}}
+    said, error = outcome(history)
+    last = next((m.get("id") for m in reversed(history) if _kind(m) == "user"), None)
+    episode = {"state": "closed", "input": last, "outcome": said}
+    faults = [{"code": "terminal_error", "detail": error}] if error else []
+    if seen.shells is None:                                 # its shells unread: work unknown
+        return {"process": process, "turn": idle, "episode": episode, "work": {"pending_inputs": 0},
+                "faults": faults}
+    tasks = [{"id": str(sh.get("id") or "?"), "state": "running"} for sh in seen.shells]
+    work = {**_IDLE_WORK, "tasks": tasks, "running": len(tasks),
+            "wake": "pending" if (seen.phase == "waiting" and not tasks) else "none"}   # a watch it owns wakes it
+    return {"process": process, "turn": idle, "episode": episode, "work": work, "faults": faults}
+
+
+def card_of(seen: Observation, session: dict | None, *, sid: str | None, now: float) -> dict | None:
+    """``seen`` as one ``card/1`` (Program Core is its writer; the store's version and identity are the reader's
+    overlay, ``session_card.from_meta_row``); None when nothing names the session. Its class is the stamped one; an
+    unstamped session the one Manager test classifies as a Manager (``rules.is_manager``: its agent and no ownership
+    stamp, never a title) is ``manager`` (P3 rev 2.5 E2.1, B5), as the watch's ``items.detail_of`` reads it. A card over
+    16 KiB keeps its identity and drops its labels."""
+    session = session if isinstance(session, dict) else {}
+    sid = session.get("id") or sid
+    if not sid:
+        return None
+    labels = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+    role = labels.get("seat_role") or labels.get("role")
+    identity = {"program": labels.get("program"), "socket": labels.get("socket"),
+                "parent": session.get("parentID") or labels.get("parent_seat"), "role": role,
+                "agent": labels.get("agent")}
+    lifetime = session_card.lifetime_class(labels, role)
+    if lifetime == "unknown" and rules.is_manager(session):   # B5: no launcher stamps an OpenCode Manager
+        lifetime = "manager"
+    built = dict(id=sid, runtime="opencode", native_id=sid, generation=None,
+                 lifetime_class=lifetime, identity=identity,
+                 schedule={"coverage": "complete"}, store={"kind": "engine", "identity": None}, updated_at=now,
+                 **_groups(seen, now))
+    try:
+        return session_card.card(labels=labels, **built)
+    except ValueError:
+        return session_card.card(labels={}, **built)

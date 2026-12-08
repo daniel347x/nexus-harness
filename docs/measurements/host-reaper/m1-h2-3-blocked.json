@@ -1,0 +1,29 @@
+{
+  "commit": "5b596969f1dbfd2efb0002172890deb5d2de8f65",
+  "tree": "026e993100530412eb2321b8430d4833dfef563c",
+  "measurement": "M1",
+  "readings": {
+    "status": "Blocked before the schedule scenario by native account verification.",
+    "environment": "HTTP 403: Verify your account to continue.",
+    "preceding_scenario": "test_a_close_that_times_out_is_finished_by_the_host",
+    "execution_id": "agy-a67c0a85-eb76-4422-a2cc-797033d25202",
+    "native_session_id": "0810646e-c0ae-45ca-a089-99de4472889d",
+    "generations_attempted": [1, 2],
+    "caller_timed_out": true,
+    "host_finished_close": true,
+    "finished_by": "sigterm",
+    "close_seconds": 1.85,
+    "binding_processes_after_close": 0,
+    "binding_processes_after_host_stop": 0,
+    "resume_answered_successfully": false,
+    "schedule_deny_attempted": false,
+    "model_shown_denial": null,
+    "SCHEDULE_DENY_HONOURED": null,
+    "provisional_constant_in_dependency": true,
+    "constant_changed_by_this_measurement": false,
+    "evidence": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h2-3/evidence/test_a_close_that_times_out_is_finished_by_the_host-1796636225.json",
+    "evidence_sha256": "63880dc3a7bdd2d4ffefcdd874e844768ebc4814912ca303a88a15f22255dac8",
+    "next_step": "After the account owner resolves verification, run the timeout, background and schedule scenarios one at a time. The schedule scenario must observe three minutes after the emitted denial."
+  },
+  "pass": false
+}

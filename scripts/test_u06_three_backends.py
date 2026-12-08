@@ -523,6 +523,12 @@ def test_view_now_agy_inventory_bounded_changes_fallback_never_calls_unfiltered_
     calls = []
     c1 = _agy_card(AGY_COND, phase="running", busy=True, created=T0 - 200, recency=T0 - 10)
     c1["version"] = 5
+    c1["card_version"] = 5
+    c1["card_pending"] = False
+    c1["card1"] = meta_feeds.double_card(
+        AGY_COND, "neon", "running", owner=c1["owner"], absence_proved=c1["occupied"] is False,
+        labels=c1["labels"], identity=c1, generation=c1["generation"],
+    )
 
     class FakeHost:
         health = {"antigravity_feed": 1, "antigravity_operations": ["changes", "select"]}

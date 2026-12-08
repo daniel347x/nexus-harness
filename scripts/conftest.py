@@ -25,6 +25,13 @@ def _no_live_neon_quota(tmp_path, monkeypatch):
         raise RuntimeError("Native quota is offline in tests")
     monkeypatch.setattr(oc_usage_neon, "_native_command", offline)
 
+
+@pytest.fixture(autouse=True)
+def _no_live_neon_login(tmp_path, monkeypatch):
+    """Offline tests never read Dan's live Neon login file (~/.gemini/antigravity-cli/antigravity-oauth-token);
+    a test exercising login_account sets OC_NEON_LOGIN_PATH or writes to this private fixture path."""
+    monkeypatch.setenv("OC_NEON_LOGIN_PATH", str(tmp_path / "neon-oauth-token.json"))
+
 # The exclusive group: what `run_tests.sh --parallel N` keeps out of the parallel pass and runs alone, serially and in
 # its usual order, once that pass ends. An entry is a whole file ("test_x.py") or one test function, every one of its
 # parametrizations ("test_x.py::test_y", "test_x.py::Class::test_y"). A test belongs here when it asserts a wall-clock
@@ -117,6 +124,12 @@ def _no_live_card_queue_child(monkeypatch):
 def _private_stream_native_root(tmp_path, monkeypatch):
     """Keep native facts private per test, including runs with an explicit native-root override."""
     monkeypatch.setenv("OC_STREAM_NATIVE_ROOT", str(tmp_path / "stream-native"))
+
+
+@pytest.fixture(autouse=True)
+def _private_memory_state_dir(tmp_path, monkeypatch):
+    """Keep memory state private per test; a test can set its own directory after this default."""
+    monkeypatch.setenv("OC_MEMORY_STATE_DIR", str(tmp_path / "memory-state"))
 
 
 @pytest.fixture(autouse=True)

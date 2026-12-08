@@ -10,7 +10,8 @@ backup group A). It never lists sessions through the Claude host. Every source h
 source writes null and its reason (``missing``) instead of delaying or failing the sample.
 
 Reading (New York time unless --utc):
-  oc.sh vitals                 the last hour, one line a minute
+  oc.sh vitals                 the last hour: min/p50/max summary, slow/failed minutes (with why), and last 5
+  oc.sh vitals --all           every minute in the window (no nominal collapse)
   oc.sh vitals --since 6h      any window: 30m, 6h, 2d or an ISO time (--until likewise)
   oc.sh vitals --slow          only the minutes where something answered slowly or a source failed, and why
   oc.sh vitals --hourly        one line an hour: medians and worst
@@ -887,6 +888,60 @@ def _median(values):
     return None if not values else values[len(values) // 2]
 
 
+TAIL_MINUTES = 5
+DEFAULT_SLOW_ROWS = 15
+DEFAULT_SLOW_MODE_ROWS = 25
+
+
+def _minmax_p50(records, path):
+    values = [get(r, path) for r in records if type(get(r, path)) in (int, float)]
+    if not values:
+        return None
+    values.sort()
+    return values[0], values[len(values) // 2], values[-1]
+
+
+def _fmt_val(value, unit=""):
+    if value is None:
+        return "—"
+    if unit == "s":
+        return f"{value / 1000:.1f}s" if value >= 1000 else f"{value:.0f}ms"
+    if unit == "G":
+        return f"{value / 1024:.0f}G"
+    return f"{value:.0f}{unit}"
+
+
+def _fmt_triple(triple, unit=""):
+    if triple is None:
+        return "—"
+    lo, mid, hi = (_fmt_val(v, unit) for v in triple)
+    return lo if lo == mid == hi else f"{lo}/{mid}/{hi}"
+
+
+def summary_lines(records, slow_count, utc=False):
+    """Compact min/p50/max window summary plus latest process counts."""
+    tz = "UTC" if utc else "NY"
+    span = f"{_clock(records[0]['t'], utc):%m-%d %H:%M}–{_clock(records[-1]['t'], utc):%H:%M} {tz}"
+    wf_errs = sum(1 for r in records if "workflowy.read_ms" in (r.get("missing") or {})
+                  or "workflowy" in (r.get("missing") or {}))
+    host_errs = sum(1 for r in records if "claude_host" in (r.get("missing") or {}))
+    wf_tail = f" ({wf_errs} err)" if wf_errs else ""
+    host_tail = f" ({host_errs} err)" if host_errs else ""
+    last = records[-1]
+    t = lambda path, unit="": _fmt_triple(_minmax_p50(records, path), unit)  # noqa: E731
+    return [
+        f"Vitals · {len(records)} samples · {slow_count} slow/failed · {span}",
+        "Summary (min/p50/max):",
+        f"  cpu {t('cpu.busy_pct', '%')} (core {t('cpu.busiest_core_pct', '%')}) · load {t('cpu.load1')} · free {t('mem.available_mb', 'G')}",
+        f"  host {t('claude_host.answer_ms', 's')}{host_tail} · lag {t('claude_host.loop_lag_max_ms', 's')} · "
+        f"busy {t('claude_host.busy_pct', '%')} · oc {t('opencode.answer_ms', 's')}",
+        f"  wf read {t('workflowy.read_ms', 's')}{wf_tail} · wf ctl {t('workflowy.control_ms', 's')} · "
+        f"daemon {t('components.nexus_daemon.cpu_pct', '%')} · {t('components.nexus_daemon.ws_mb', 'G')}",
+        f"  procs latest: claude {_fmt_val(get(last, 'procs.claude.n'))} · agy {_fmt_val(get(last, 'procs.agy.n'))} · "
+        f"py {_fmt_val(get(last, 'procs.python.n'))}",
+    ]
+
+
 HOURLY = (("cpu.busy_pct", "cpu %"), ("cpu.busiest_core_pct", "core %"), ("claude_host.answer_ms", "host ms"),
           ("claude_host.loop_lag_max_ms", "lag ms"), ("claude_host.busy_pct", "host busy %"),
           ("workflowy.read_ms", "wf read ms"), ("workflowy.control_ms", "wf ctl ms"),
@@ -910,11 +965,18 @@ def hourly(records, utc=False):
     return out
 
 
+# @beacon[
+#   id=oc-vitals@read,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Render vitals log windows: default text prints a min/p50/max summary, slow/failed minutes (with why, newest 15) and the last 5 minutes with a shared oc_common.cap_line omission footer (--all prints every minute); --slow, --hourly and --json keep their schemas and lazily import oc_common only when reading text.,
+# ]
 def read(args):
     now = time.time()
     since = parse_when(args.since or ("24h" if args.hourly else "1h"), now)
     until = parse_when(args.until, now) if args.until else now
     records = load(since, until)
+    show_all = bool(getattr(args, "all", False))
     if args.hourly:
         rows = hourly(records, args.utc)
         if args.json:
@@ -937,12 +999,50 @@ def read(args):
         print(f"no {'slow ' if args.slow else ''}records between {_clock(since, args.utc):%Y-%m-%d %H:%M} and "
               f"{_clock(until, args.utc):%Y-%m-%d %H:%M} ({'UTC' if args.utc else 'New York'}) in {LOG_DIR}")
         return 0
-    print(HEADER + ("   why" if args.slow else ""))
-    for record in records:
-        print(line(record, args.utc) + ("   " + "; ".join(slow_reasons(record)) if args.slow else ""))
-    print(f"({len(records)} records, {'UTC' if args.utc else 'New York time'}; host = Claude host health answer; "
-          f"lag = its worst loop lag in 60 s; busy% = its core busy share over the minute; wf = Workflowy; "
-          f"daemon% = the Workflowy daemon's CPU, % of one core)")
+    from oc_common import cap_line, cap_list
+    if args.slow:
+        shown, more = cap_list(
+            records,
+            None if show_all else DEFAULT_SLOW_MODE_ROWS,
+            flag="--all",
+            noun="earlier slow minutes",
+            tail=True,
+        )
+        print(HEADER + "   why")
+        if more:
+            print(more)
+        for record in shown:
+            print(line(record, args.utc) + "   " + "; ".join(slow_reasons(record)))
+        return 0
+    reasons_by_idx = {i: slow_reasons(r) for i, r in enumerate(records)}
+    slow_idxs = [i for i, reasons in reasons_by_idx.items() if reasons]
+    for out_line in summary_lines(records, len(slow_idxs), args.utc):
+        print(out_line)
+    if show_all:
+        shown_idxs = list(range(len(records)))
+        more = None
+    else:
+        kept_slow, _ = cap_list(slow_idxs, DEFAULT_SLOW_ROWS, tail=True)
+        slow_omitted = len(slow_idxs) - len(kept_slow)
+        recent_start = max(0, len(records) - TAIL_MINUTES)
+        shown_idxs = sorted(set(kept_slow) | set(range(recent_start, len(records))))
+        omitted = len(records) - len(shown_idxs)
+        nominal_omitted = omitted - slow_omitted
+        if omitted <= 0:
+            more = None
+        elif slow_omitted:
+            more = cap_line(omitted, flag="--all", noun=f"minutes ({slow_omitted} slow, {nominal_omitted} nominal)")
+        else:
+            more = cap_line(omitted, flag="--all", noun="nominal minute" if omitted == 1 else "nominal minutes")
+    has_why = any(reasons_by_idx[i] for i in shown_idxs)
+    print()
+    print(HEADER + ("   why" if has_why else ""))
+    for i in shown_idxs:
+        reasons = reasons_by_idx[i]
+        tail = ("   " + "; ".join(reasons)) if reasons else ""
+        print(line(records[i], args.utc) + tail)
+    if more:
+        print(more)
     return 0
 
 
@@ -1048,6 +1148,7 @@ def main(argv=None):
     parser.add_argument("--since", help="window start: 30m, 6h, 2d or an ISO time (default 1h; --hourly 24h)")
     parser.add_argument("--until", help="window end, same forms (default now)")
     parser.add_argument("--slow", action="store_true", help="only slow minutes and failed sources, with why")
+    parser.add_argument("--all", action="store_true", help="every minute in the window (uncaps default and --slow)")
     parser.add_argument("--hourly", action="store_true", help="one summary line an hour")
     parser.add_argument("--json", action="store_true", help="JSON lines instead of text")
     parser.add_argument("--utc", action="store_true", help="times in UTC (default New York)")

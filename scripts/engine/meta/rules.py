@@ -13,6 +13,7 @@ The authority table (§4), and the function that decides each row:
 | its Conductor now | the registry rows by number: the newest row bound to a session, if its backend reports that session live; never an older row; that backend unreadable → UNKNOWN; a row's closed state does not enter it; a sealed program has none (R9 as amended, [ap:S0QDQS]) | ``conductor_now`` |
 | its lifecycle | the Program Seal record: the Library's seal index line (its outcome, completed or stopped; a reopen unseals), the root's ``program_interface.seal`` pointer (with no index line, the note it names, when read: a seal to finish), and the 📇 card's typed seal request (its Seal part), fulfilled once a seal record exists (R8, [ap:R8L9XH]); a pointer the index lacks and no one read is a problem, never a pick | ``lifecycle``, ``seal_pointer`` |
 | its status and activity | sealed from the lifecycle; paused from the root's ``program_pause`` record while no unpause, later seal, resume or real work has ended it (U03, [ap:2UPBBM] §5.2; a record that cannot be read: UNKNOWN); running while a leg is open or a member busy; halted or done from the card's current Result (a resume after it supersedes it), else ``quick_state``; activity read over these, its Conductor and their sessions' readings ([ap:JRXE4M]); the seal's outcome when none is named (done and nothing owed: completed) | ``program_status``, ``pause_record``, ``pause_now``, ``worked_at``, ``result_now``, ``card_verdict``, ``auto_outcome``, ``program_activity`` |
+| a session's reading and its turn end | its ``card/1``'s ``phase`` (seam 1, ``session_card.phase``) through one table; a card whose writer is stalled (its feed silent) reads UNKNOWN (P3 [ap:Y1I5DT] E2.1) | ``PHASE_READINGS``, ``reading``, ``turn_ended`` |
 | its Conductors in order | the registry rows (archive included) | ``tenures`` |
 | a session's Conductor number | its own tenure, its stamp's ``conductor_n``/``registry_n``, its stamped Conductor's tenure | ``conductor_number`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link | ``RunningOwners`` |
@@ -34,9 +35,9 @@ stays re-exported for the Claude host, which imports the name, and ``oc_running`
 (``brief``, ``metadata``, ``program_handle`` …) to their callers. M1a Leg 2 replaced the moved ``newest_live_row`` by
 ``conductor_now`` (R9): Meta's answer, ``acting_conductor`` and ``current_conductor`` all decide through it.
 
-Imports: the standard library and ``oc_binding`` (stdlib only, import-free) at the top; ``oc_common`` and
-``oc_running`` only inside the two functions that read through them, so the old modules can re-export from here
-without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only inside
+Imports: the standard library, ``oc_binding`` and ``session_card`` (both stdlib only, import-free) at the top;
+``oc_common`` and ``oc_running`` only inside the two functions that read through them, so the old modules can re-export
+from here without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only inside
 ``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here writes,
 sends, starts or stops anything (spec §9).
 """
@@ -52,7 +53,8 @@ import math
 import re
 
 from oc_binding import row_binding, row_session_id
-from .views import format_coverage, is_silent
+import session_card
+from .views import UNKNOWN, format_coverage, is_silent
 
 MANAGER_AGENTS = ("manager", "manager-gpt")  # the primary agents a Manager conversation runs as
 _DISPLAY_CONDUCTOR_PREFIX = re.compile(r"^\s*\[ap:[A-Z0-9]+\]-\d{3}\b(?!\s*▸)", re.I)
@@ -1629,17 +1631,75 @@ def program_status(lifecycle_: dict | None, *, open_work: bool, card: dict | Non
     return quick_state if quick_state in ("running", "halted", "done") else "UNKNOWN"
 
 
+# Meta on card/1 (P3 [ap:Y1I5DT] E2.1): seam 1's eight phase values → (Meta's reading of the session, the phase its turn
+# end is told with on seat.ended; None: no turn ended). The one table: no other code maps a card, a host phase or a row
+# to a reading, for any runtime. Program Core's own claim beside it: a ``done`` session that owns open Switchboard
+# watches reads ``waiting`` (VXED27 §18 stage 2: the Switchboard wakes it, as a background task's end would), a fact
+# no host card carries (OpenCode's writer puts it on its card itself: ``work.wake`` pending).
+PHASE_READINGS = {
+    "starting": ("busy", None),
+    "running": ("busy", None),
+    "recovering": ("busy", None),
+    "waiting": ("waiting", "waiting"),
+    "done": ("idle", "done"),
+    "attention": ("attention", "attention"),
+    "gone": ("ended", "gone"),
+    "unknown": (UNKNOWN, None),
+}
+
+
+def _phase_of(card, stalled: bool, watched) -> str:
+    """``session_card.phase`` of ``card``; no card, or its writer stalled (its feed silent now), reads unknown through
+    the phase's own rule 1, never a guess; ``done`` with open Switchboard watches its session owns reads ``waiting``."""
+    if not isinstance(card, dict):
+        return "unknown"
+    if stalled:
+        card = {**card, "writer": {**(card.get("writer") or {}), "stalled": True}}
+    phase = session_card.phase(card)
+    return "waiting" if phase == "done" and isinstance(watched, int) and watched > 0 else phase
+
+
+# @beacon[
+#   id=engine-meta@reading,
+#   slice_labels=opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Meta's reading of a session (busy, waiting, idle, ended, attention, UNKNOWN) for every runtime: phase(card), part 2's pure function, through PHASE_READINGS, the one table (P3 Y1I5DT E2.1). No card, or a stalled writer (its feed silent), reads UNKNOWN; a done session that owns open Switchboard watches reads waiting (Program Core's claim, VXED27 §18).,
+# ]
+def reading(card, *, stalled: bool = False, watched: int = 0) -> str:
+    """busy · waiting · idle · ended · attention · UNKNOWN: ``phase(card)`` through ``PHASE_READINGS``. ``stalled``:
+    the card's feed is silent now, so its writer reads stalled (phase rule 1: unknown); ``watched``: the open
+    Switchboard watches the session owns, recorded when its card was written (a ``done`` card then reads waiting)."""
+    return PHASE_READINGS[_phase_of(card, stalled, watched)][0]
+
+
+# @beacon[
+#   id=engine-meta@turn_ended,
+#   slice_labels=opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The phase a turn end is told with on seat.ended, from the card through PHASE_READINGS: done, waiting (a done session that owns open Switchboard watches too), attention, gone; failed (the watches' seat.failed) for an attention card whose episode outcome is failed, the backend's typed outcome, never its words; None while the card shows no turn ended (busy, unknown): the step reads it again next pass.,
+# ]
+def turn_ended(card, *, watched: int = 0) -> str | None:
+    """done · waiting · attention · failed · gone, or None (no turn ended that a card can tell: starting, running,
+    recovering, unknown). ``failed`` is an ``attention`` card whose episode ended ``failed`` (the error its backend
+    recorded, Q6S2S2); an interrupted one stays ``attention``. ``watched`` as ``reading``'s."""
+    ended = PHASE_READINGS[_phase_of(card, False, watched)][1]
+    if ended == "attention" and ((card.get("episode") or {}).get("outcome")) == "failed":
+        return "failed"
+    return ended
+
+
 # @beacon[
 #   id=engine-meta@program_activity,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=What a program is doing now, a reading over its status, its Conductor (with typed ConductorStatus) and its sessions' readings (JRXE4M; never stored): sealed; working (a member busy); waiting (its Conductor's turn ended on its own work, nothing busy); resting (its Conductor idle, a leg open or not); no live Conductor (NO_ROW, NOT_LIVE or SEALED); UNKNOWN when ConductorStatus is UNKNOWN or unrecognized.,
+#   comment=What a program is doing now, a reading over its status, its Conductor (with typed ConductorStatus) and its sessions' readings (JRXE4M; never stored): sealed; working (a member busy); waiting (its Conductor's turn ended on its own work, nothing busy); resting (its Conductor idle, or stopped on attention, a leg open or not); no live Conductor (NO_ROW, NOT_LIVE or SEALED); UNKNOWN when ConductorStatus is UNKNOWN or unrecognized.,
 # ]
 def program_activity(status: str, conductor: dict | None, conductor_status: ConductorStatus | str | None, *,
                      busy: bool) -> str:
     """sealed · working · waiting · resting · no live Conductor · UNKNOWN. ``conductor``: the view's (``{session,
     number, state}``) or None with ``conductor_status`` (``ConductorStatus`` from ``conductor_now``); ``busy``: whether
-    any member reads busy."""
+    any member reads busy. A Conductor reading ``attention`` (its last turn ended on an error or an interruption) is at
+    rest: nothing of it runs, and the watch tells the attention itself."""
     if status == "sealed":
         return "sealed"
     if busy or (conductor or {}).get("state") == "busy":
@@ -1648,7 +1708,7 @@ def program_activity(status: str, conductor: dict | None, conductor_status: Cond
         if conductor_status in (ConductorStatus.NO_ROW, ConductorStatus.NOT_LIVE, ConductorStatus.SEALED):
             return "no live Conductor"
         return "UNKNOWN"
-    return {"waiting": "waiting", "idle": "resting"}.get(conductor.get("state"), "UNKNOWN")
+    return {"waiting": "waiting", "idle": "resting", "attention": "resting"}.get(conductor.get("state"), "UNKNOWN")
 
 
 # ------------------------------------------------------------------------------ a program's waits (U04, [ap:06TT8A] §6.3)
@@ -1760,7 +1820,7 @@ def _words(text) -> str | None:
     return " ".join(str(text).split())[:WORDS_CHARS] or None if text is not None else None
 
 
-def _ended(at, why: str, ref) -> dict:
+def _ending(at, why: str, ref) -> dict:
     return {"at": at, "why": why, "ref": ref}
 
 
@@ -1894,7 +1954,7 @@ def program_records(quick: dict | None, card: dict | None, card_why: list, previ
             if key == current or _source_of(key) != "quick_state":
                 continue
             why = "superseded" if current else ends.get(state)
-            ended = endings.get(key) or (_ended(updated, why, current if current else ref) if why else None)
+            ended = endings.get(key) or (_ending(updated, why, current if current else ref) if why else None)
             legacy.append(_legacy(key, "quick_state", ref, words_before.get(key), since_of(key), ended))
         if current:
             legacy.append(_legacy(current, "quick_state", ref, _words(question), since_of(current), None))
@@ -1912,13 +1972,13 @@ def program_records(quick: dict | None, card: dict | None, card_why: list, previ
             ending = None
             if state == "halted" and resumed is not None and resumed >= at:
                 if how == "accepted":
-                    ending = _ended(resumed, "resumed", ref)
+                    ending = _ending(resumed, "resumed", ref)
                 elif how != "delivery":
                     sources["card"] = "unknown"
                     reasons.append((("card",), PRE_U04_RESUME if how is None else
                                     f"its resumed_how {how!r} is not one ProgramCards writes"))
             elif state in ("running", "done"):
-                ending = _ended(at, "resumed" if state == "running" else "finished", ref)
+                ending = _ending(at, "resumed" if state == "running" else "finished", ref)
             current = wait_key(core, "card", anchor, None) if state == "halted" else None
             text = _words(result.get("text"))
             for key in identity:
@@ -2032,14 +2092,14 @@ def finish_records(records: dict, *, keeper, lifecycle: dict | None, status: str
     if sealed:
         for wait in items:
             if wait.get("ended") is None:
-                wait["ended"] = _ended(_num(lifecycle.get("sealed_at")), "finished", lifecycle.get("seal"))
+                wait["ended"] = _ending(_num(lifecycle.get("sealed_at")), "finished", lifecycle.get("seal"))
     elif status == "done":
         card = records.get("card")
         at = _num((card or {}).get("at")) if card_verdict(card) == "done" else None
         at = at if at is not None else _num((records.get("quick") or {}).get("updated"))
         for wait in items:
             if wait.get("ended") is None and ok(wait):
-                wait["ended"] = _ended(at, "finished", ref)
+                wait["ended"] = _ending(at, "finished", ref)
     living = stop is not None and stop.get("ended") is None
     identity = [i for i in (stop or {}).get("identity") or () if isinstance(i, str)] if living else []
     if living and identity:
@@ -2055,7 +2115,7 @@ def finish_records(records: dict, *, keeper, lifecycle: dict | None, status: str
         if endings:
             latest = max(reversed(endings), key=lambda e: (_num(e.get("at")) is not None, _num(e.get("at")) or 0))
             why = "finished" if any(e.get("why") == "finished" for e in endings) else latest.get("why")
-            stop = {**stop, "ended": _ended(latest.get("at"), why, latest.get("ref"))}
+            stop = {**stop, "ended": _ending(latest.get("at"), why, latest.get("ref"))}
     listed = sorted((w for w in items if w.get("ended") is None or w["id"] in identity), key=lambda w: w["id"])
     kept = coverage.get("since") if coverage.get("state") == "stale" else None
     final = _coverage(sources, reasons, read_at=read_at, kept=kept)

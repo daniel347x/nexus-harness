@@ -251,15 +251,16 @@ def kind_of(who: dict | None) -> str:
 #   id=opc-manager@identity_of,
 #   slice_labels=opc-manager,opc-addressing,
 #   kind=ast,
-#   comment=Shared sender identity from runtime identity and stored role or launch labels: Claude and Antigravity Managers carry Manager authority, their worker forks carry only scoped Manager relay rights, and workers helpers or Conductor forks gain neither from titles. Sets reply to 'oc.sh steer "<program>"' for Conductors, and 'oc.sh steer "<home>" --sid <sid>' (raw instance, exact id for agy-) for every worker, lead seat, helper, and non-Conductor session.,
+#   comment=Shared sender identity from runtime identity and stored role or launch labels: Claude and Antigravity Managers carry Manager authority, their worker forks carry only scoped Manager relay rights, and workers helpers or Conductor forks gain neither from titles. Stores canonical addresses directly in who['reply']: program:[ap:P] for Conductors, socket:[ap:S] for workers/lead seats/helpers with a socket, and session:<exact-cid> for socketless program sessions (zero --sid minted).,
 # ]
 def identity_of(caller: dict, record: dict | None) -> dict:
     """Pure. caller_of's answer plus the caller's own native host record or OpenCode session → the identity:
     caller_of's fields and {kind: manager | conductor | worker | lead seat | helper | session | unknown, program,
     socket, conductor_n, lead, stamp, fork, result, label, reply}. `label` is the SENDER of the label grammar
     (oc_steer.LABEL_HEAD): `Conductor -NNN of [ap:P]`, `worker|lead seat|helper on [ap:S]`, else `session ‹id›`; a
-    Manager's comes from its stamp. `reply` is the oc.sh command line that reaches the caller (None: none); an agy-
-    sender's carries its exact id (labels stay short), so answering it never resolves a prefix. `fork`: a
+    Manager's comes from its stamp. `reply` is the canonical address string that reaches the caller
+    (`program:[ap:P]`, `socket:[ap:S]`, `session:<exact-cid>`, or None), formatted into runnable `oc.sh steer "…"`
+    prose tails by `oc_steer._reply_hint` (labels stay short; exact ids avoid prefix lookups). `fork`: a
     Manager's fork, the one `session` that relays Dan's ruling (as its Manager); `stamp` is its own Manager-Session
     number, `result` its own 🍴 Result / 🚜 Forklift AP when its launch recorded one. Unknown = no session id (a terminal). A session id whose own record cannot be read (no Claude host role,
     no OpenCode session) is `session ‹id›` with `unread`: known only by its id, it never carries a Manager's label or
@@ -333,13 +334,14 @@ def identity_of(caller: dict, record: dict | None) -> dict:
     if kind == "conductor" and str(n or "").isdigit() and _ap(program):
         who["conductor_n"] = int(n)
         who["label"] = f"Conductor -{int(n):03d} of {program}"
-        who["reply"] = f'oc.sh steer "{program}"'
+        who["reply"] = f"program:{program}"
         return who
     who["label"] = f"{kind} on {socket}" if kind in ("worker", "lead seat", "helper") and socket else \
         f"session {short_id(cid)}"
-    home = _ap(program) or socket
-    sid = cid if cid.startswith("agy-") else short_id(cid)   # P1 R6: a Neon reply needs no prefix lookup on the host
-    who["reply"] = f'oc.sh steer "{home}" --sid {sid}' if home else None
+    if socket:
+        who["reply"] = f"socket:{socket}"
+    elif _ap(program):
+        who["reply"] = f"session:{cid}"
     return who
 
 
@@ -946,7 +948,7 @@ def you_line(state: dict) -> str:
 #   id=oc-managers@render,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Renders `oc.sh managers` summary text (Current Manager, Sub-sessions, Programs ask, Watch, Allocator, Inbox, other standing roles). Standing lines currently print raw session IDs via oc_allocator_agent.line / oc_inbox_agent.line, which callers and fork prompts copy into raw-sid oc.sh ask calls.,
+#   comment=Renders `oc.sh managers` summary text (Current Manager, Sub-sessions, Programs ask, Watch, Allocator, Inbox, other standing roles). Standing lines print reusable role addresses (role:allocator, role:inbox, role:<name>) beside holder titles via oc_allocator_agent.line / oc_inbox_agent.line.,
 # ]
 def render(state: dict) -> str:
     lines = []
@@ -1007,8 +1009,10 @@ def render(state: dict) -> str:
     shown = ("inbox", "allocator", "primary", "watch")
     for name, reading in ((state.get("standing") or {}).get("roles") or {}).items():
         if name not in shown:   # any other declared standing role: one line from the same reading (§11.2)
-            who = " ".join(x for x in (reading.get("title"), reading.get("session")) if x) or "none"
-            lines.append(f"{name.capitalize()}: {reading['state']} · {who} · {reading['reason']}")
+            title, sid = reading.get("title"), reading.get("session")
+            who = f"{title} (role:{name})" if title else (f"role:{name}" if sid else "none")
+            bits = [reading["state"], who, *([sid] if sid else ()), reading["reason"]]
+            lines.append(f"{name.capitalize()}: " + " · ".join(bits))
     if (state.get("standing") or {}).get("waits"):   # the delivery table's mark (oc.sh standing wait-on)
         import oc_standing
         lines.append(oc_standing.waits_line(state["standing"]["waits"]))

@@ -12,7 +12,7 @@ import pytest
 
 import oc_agy
 from claude_headless import agy_reads
-from claude_headless.antigravity import Native, Runtime, owner_evidence, phase, terminal_error
+from claude_headless.antigravity import Native, Runtime, owner_evidence, work_status, terminal_error
 from claude_headless.agy_context import Transcript
 from claude_headless.agy_delivery import Delivery
 from claude_headless.errors import error_code
@@ -47,7 +47,7 @@ def test_gone_owner_running_history_is_attention_not_running():
     record = execution(owner='gone', own_turn='running', fully_idle=None,
                        final_response=None, active_response='old RPC', pending_inputs=['old input'])
     before = copy.deepcopy(record)
-    assert phase(record, delivery()) == 'attention'
+    assert work_status(record, delivery())['phase'] == 'attention'
     assert record == before
     turn = seat_turn.turn_end(record['execution_id'], record={**record, 'phase': 'attention'})
     assert (turn.phase, turn.owner, turn.live) == ('attention', 'gone', False)
@@ -61,15 +61,19 @@ def test_gone_owner_running_history_is_attention_not_running():
     {'terminal_error': 'legacy terminal error'}, {'choices': {'verified': False}},
 ])
 def test_gone_without_all_settled_facts_is_attention(change):
-    assert phase(execution(owner='gone', **change), delivery()) == 'attention'
+    """P2 rev 2.6 §3.3 rule 7 & §3.5: every gone owner without settled delivery reads attention."""
+    assert work_status(execution(owner='gone', **change), delivery())['phase'] == 'attention'
 
 
 def test_gone_done_and_unknown_ownership_keep_the_six_value_oracle():
-    assert phase(execution(owner='gone'), delivery()) == 'done'
-    assert phase(execution(owner='unknown', own_turn='running'), delivery()) == 'unknown'
-    for report in (delivery(complete=False), delivery(observation_pending=True),
-                   delivery(required_incomplete=True)):
-        assert phase(execution(owner='gone'), report) == 'attention'
+    assert work_status(execution(owner='gone'), delivery())['phase'] == 'done'
+    # P2 rev 2.6 §3.3 rule 4 excludes unknown owners; falls to rule 6 unknown (row 6).
+    assert work_status(execution(owner='unknown', own_turn='running'), delivery())['phase'] == 'unknown'
+    for report, expected in ((delivery(complete=False), 'attention'),
+                             (delivery(observation_pending=True), 'unknown'),
+                             (delivery(required_incomplete=True), 'attention')):
+        # P2 rev 2.6: rows 7 & 9 map to delivery_incomplete -> attention; row 8 transient observation -> unknown.
+        assert work_status(execution(owner='gone'), report)['phase'] == expected
 
 
 def test_gone_occupancy_requires_stored_positive_absence(tmp_path, monkeypatch):
@@ -502,7 +506,7 @@ def test_card_phase_and_busy_use_the_one_native_oracle(feed, change, expected):
     record = execution(**change)
     put(feed, record)
     card, = stored(feed, 'changes')['rows']
-    assert card['phase'] == phase(record, Delivery(feed.store, record).report()) == expected
+    assert card['phase'] == work_status(record, Delivery(feed.store, record).report())['phase'] == expected
     assert card['busy'] == (expected in ('starting', 'running'))
     assert card['occupied'] == oc_agy.socket_occupied(record)
 

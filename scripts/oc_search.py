@@ -16,10 +16,10 @@ of hundreds of API reads: *was `webfetch` ever called? which seats ran `ssh-gpu1
   Filters (combine freely):  --program "[ap:X]" (the program's sessions, as Meta answers it: conductors, seats,
   workers, helpers and their children; a conversation no longer live by the program History archived it under) ·
   --title SUBSTR · --agent NAME · --since 7d (s/m/h/d) · --sid SID (one session, or a unique prefix)
-  Output:  --max-hits 60 (total, default) · --per-session 5 · --crop 220 (characters of context per hit)
+  Output:  --max-hits 25 (total, default) · --per-session 3 · --crop 140 · --all (uncapped)
 
-Each hit prints `#N` = the message's position in the session (oldest first), the same index `oc_peek --at` takes, and
-each session block ends with the oc_peek command that opens it. Run it like every oc_* script, through `oc.sh` (from
+Each hit prints `#N` = the message's position in the session (oldest first), the same index `oc.sh peek --sid SID --at N`
+takes. Run it like every oc_* script, through `oc.sh` (from
 Windows it re-runs itself inside WSL, where the database lives: ~/.local/share/opencode/opencode.db). Read-only: it
 opens the database with mode=ro and never writes, sends or pushes to the modal. History-only main conversations use
 the same filters, with History's verified reduced copy as fallback, or its verified full original with --original.
@@ -49,6 +49,12 @@ from opencode_parts import has_parts, message_parts, with_parts
 
 DB = Path.home() / ".local/share/opencode/opencode.db"
 WS = re.compile(r"\s+")
+DEFAULT_MAX_HITS = 25
+DEFAULT_PER_SESSION = 3
+DEFAULT_CROP = 140
+TITLE_CAP = 60
+MAX_FAILED_NOTES = 5
+EXPECTED_PATH_RX = re.compile(r" \(expected /[^)]+\)")
 
 
 def to_wsl_path(p: Path) -> str:
@@ -222,17 +228,49 @@ def claude_rows(sid: str, *, original=False, _decoded=False, **kwargs):
 _UNSET = object()
 
 
-def copy_notes(accounting):
+def _clip(text: str, limit: int) -> str:
+    s = WS.sub(" ", (text or "").strip())
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _short_label(label: str) -> str:
+    """Shorten verbose MCP Workflowy/context tool names in hit labels while keeping tool:<name> <io>."""
+    if not label.startswith("tool:"):
+        return label
+    name, sep, tail = label[5:].partition(" ")
+    for pre in ("mcp__workflowy__", "mcp_workflowy_", "workflowy_", "workflowy-"):
+        if name.startswith(pre):
+            return f"tool:wf.{name[len(pre):]}{sep}{tail}"
+    if name in ("mcp__context__context_status", "mcp_context_context_status"):
+        return f"tool:context_status{sep}{tail}"
+    return label
+
+
+def _compact_failure(entry: str) -> str:
+    """Keep the conversation key and every error code while stripping repeated ids and verbose expected paths."""
+    key, sep, rest = entry.partition(": ")
+    if not sep:
+        return entry
+    cleaned = EXPECTED_PATH_RX.sub("", rest)
+    bare_id = key.split(":", 1)[1] if ":" in key else key
+    cleaned = cleaned.replace(f"{key}: ", "").replace(f"{bare_id}: ", "")
+    return f"{key}: {cleaned}"
+
+
+def copy_notes(accounting, *, show_all: bool = False):
     """One run's copy limitations/failures, once each, for both text and tool-count output."""
     counts = accounting['copies']
     if counts['History']:
-        print("(note: History's reduced copy keeps no thinking and no tool outputs, and tool inputs only as "
-              f"120-character previews; --original searches the full originals of those {counts['History']} conversation(s).)")
+        print("(note: History has no thinking and no tool outputs, tool inputs as 120-char previews; "
+              f"--original reads {counts['History']} full original(s).)")
     if accounting.get('history_error'):
         print(f"(note: History is unavailable ({accounting['history_error']}): conversations that are no longer live were NOT searched.)")
     if accounting['failed']:
-        print(f"(note: {len(accounting['failed'])} conversation(s) could not be read (" +
-              '; '.join(accounting['failed']) + '): not searched.)')
+        from oc_common import cap_list
+        entries = [_compact_failure(e) for e in accounting['failed']]
+        shown, more = cap_list(entries, None if show_all else MAX_FAILED_NOTES, flag="--all", noun="unreadable")
+        tail = f"; {more}" if more else ""
+        print(f"(note: {len(entries)} conversation(s) could not be read (" + '; '.join(shown) + tail + '): not searched.)')
     if accounting['older']:
         print(f"(note: {accounting['older']} History cop(ies) predate archive version 3: their mid-turn messages "
               'are only in the full originals (--original).)')
@@ -414,7 +452,7 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None, *,
 
 
 def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool, *, original=False, _history=_UNSET,
-              accounting=None) -> None:
+              accounting=None, show_all: bool = False) -> None:
     """Count tools from SQL JSON or existing copy-message dicts without encoding dicts just to parse them."""
     counts, where, agents = collections.Counter(), collections.defaultdict(set), collections.defaultdict(collections.Counter)
     accounting = accounting if accounting is not None else _accounting()
@@ -437,14 +475,23 @@ def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool
         print(line)
     if not counts:
         print("  (none)")
-    copy_notes(accounting)
+    copy_notes(accounting, show_all=show_all)
 
 
+# @beacon[
+#   id=oc-search@cmd_search,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Render matching --grep / --tool hits with concise session headers (60-char titles, no repeated per-session peek lines), shortened Workflowy/context tool labels, defaults of 25 hits / 3 per session / 140-char crop (--all uncaps), and shared oc_common.cap_line omission footers.,
+# ]
 def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argparse.Namespace, *, _history=_UNSET,
                accounting=None) -> None:
     """Render fields and stable indexes from existing dicts or narrowed SQL JSON, retaining escaped tool names."""
     rx = matcher(args)
     tool = args.tool
+    show_all = bool(getattr(args, "all", False))
+    max_hits = None if show_all else args.max_hits
+    per_session = args.per_session if args.per_session is not None else (None if show_all else DEFAULT_PER_SESSION)
     prefilter = None
     if rx is not None and not args.regex:
         prefilter = args.grep.lower() if not args.case else None
@@ -457,7 +504,7 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
     order = sorted(admitted, key=lambda s: admitted[s]["created"] or 0)
     total, shown_sessions, per = 0, 0, collections.Counter()
     current = None
-    stopped = False
+    omitted_max = 0
     accounting = accounting if accounting is not None else _accounting()
     for sid, pos, mtype, created, raw in messages(con, order, prefilter, admitted=admitted,
             original=getattr(args, 'original', False), _history=_history, accounting=accounting, _decoded=True):
@@ -474,39 +521,44 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
                 if not m:
                     continue
                 hit = snippet(text, m.start(), m.end(), args.crop)
-            if per[sid] >= args.per_session:
+            if per_session is not None and per[sid] >= per_session:
                 per[sid] += 1
                 continue
-            if total >= args.max_hits:
-                stopped = True
+            if max_hits is not None and total >= max_hits:
+                omitted_max += 1
                 continue
             if current != sid:
                 if current is not None:
-                    footer(current, per[current], args, admitted[current]['copy'])
+                    footer(current, per[current], per_session)
                 s = admitted[sid]
-                kind = ("Claude Code" + (f" ← {s['parent'][:11]}" if s["parent"] else "")) if s.get("claude") else \
-                    "child" if s["parent"] else "top-level"
-                print(f"\n▶ {sid} · {s['title'][:90]} · {s['agent'] or '?'} · {kind} · {day(s['created'])} · {s['copy']}")
+                parent = f" ← {s['parent'][:11]}" if s.get("parent") else ""
+                print(f"\n▶ {sid} · {_clip(s['title'], TITLE_CAP)} · {s['agent'] or '?'}{parent} · {day(s['created'])} · {s['copy']}")
                 if s['copy_label'] != s['copy']:
                     print(f"   copy: {s['copy_label']}")
                 current = sid; shown_sessions += 1
             from oc_client import who
             role = who({**data, 'type': mtype}) if mtype == 'user' else mtype
-            print(f"   #{pos} {day(created)[11:]} [{role}/{label}] {hit}")
+            print(f"   #{pos} {day(created)[11:]} [{role}/{_short_label(label)}] {hit}")
             per[sid] += 1; total += 1
     if current is not None:
-        footer(current, per[current], args, admitted[current]['copy'])
-    if stopped:
-        print(f"\n… stopped at --max-hits {args.max_hits}; narrow with --program / --since / --tool, or raise it.")
+        footer(current, per[current], per_session)
+    if omitted_max:
+        from oc_common import cap_line
+        print("\n" + cap_line(omitted_max, flag="--all", noun="hit" if omitted_max == 1 else "hits"))
     copies = accounting['copies']
     print(f"\n{total} hit(s) shown in {shown_sessions} session(s), out of {sum(copies.values())} session(s) searched: "
           f"{copies['live']} live, {copies['History']} History, {copies['full original']} full original.")
-    copy_notes(accounting)
+    if total and copies['full original']:
+        print("peek a full-original hit: oc.sh peek --sid <sid> --at N --original")
+    copy_notes(accounting, show_all=show_all)
 
 
-def footer(sid: str, hits: int, args: argparse.Namespace, copy='live') -> None:
-    more = f" (+{hits - args.per_session} more in this session)" if hits > args.per_session else ""
-    print(f"   ⇒ oc.sh peek --sid {sid} --at N" + (' --original' if copy == 'full original' else '') + more)
+def footer(sid: str, hits: int, per_session: int | None) -> None:
+    if per_session is not None and hits > per_session:
+        from oc_common import cap_line
+        more = cap_line(hits - per_session, flag="--all", noun="in session")
+        if more:
+            print(f"   {more}")
 
 
 # @beacon[
@@ -535,9 +587,13 @@ def main() -> int:
     only = ap.add_mutually_exclusive_group()
     only.add_argument("--claude-only", action="store_true", help="search only Claude Code sessions (cc-…)")
     only.add_argument("--opencode-only", action="store_true", help="search only OpenCode sessions (ses_…)")
-    ap.add_argument("--max-hits", type=int, default=60)
-    ap.add_argument("--per-session", type=int, default=5)
-    ap.add_argument("--crop", type=int, default=220)
+    ap.add_argument("--all", action="store_true", help="show every matching hit (uncaps --max-hits and --per-session)")
+    ap.add_argument("--max-hits", type=int, default=DEFAULT_MAX_HITS,
+                    help=f"max hits shown (default {DEFAULT_MAX_HITS}; ignored with --all)")
+    ap.add_argument("--per-session", type=int, default=None,
+                    help=f"max hits per session (default {DEFAULT_PER_SESSION}; uncapped with --all)")
+    ap.add_argument("--crop", type=int, default=DEFAULT_CROP,
+                    help=f"snippet width in chars (default {DEFAULT_CROP})")
     args = ap.parse_args()
     if not (args.grep or args.tools or args.tool):
         ap.error("give --grep TEXT, --tools, or --tool NAME")
@@ -584,7 +640,8 @@ def main() -> int:
             copy_notes(accounting)
             return 1
         if args.tools:
-            cmd_tools(con, admitted, args.by_agent, original=args.original, _history=archive, accounting=accounting)
+            cmd_tools(con, admitted, args.by_agent, original=args.original, _history=archive,
+                      accounting=accounting, show_all=args.all)
         else:
             cmd_search(con, admitted, args, _history=archive, accounting=accounting)
         return 0

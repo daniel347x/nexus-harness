@@ -33,7 +33,7 @@ pytestmark = [pytest.mark.slow, pytest.mark.skipif(
     reason='starts real Neon seats on a scratch host; opt in with OC_NEON_CLOSE_RACE_TEST=1')]
 
 PROTECTED = os.environ.get('OC_NEON_CLOSE_RACE_PROTECTION', 'on') != 'off'
-FORCE = 'Close-race test: this scratch host owns this exact execution; protection removed or cleanup.'
+FORCE_DECIDER = {'kind': 'dan', 'ref': 'test_neon_close_race', 'attested': False}
 SYSTEM = ('You are a lifecycle test fixture on a scratch host, not a repository worker. Follow each user message '
           'exactly, use only the tools it names, do nothing else, and never read or write Workflowy.')
 
@@ -44,7 +44,10 @@ class Rig:
     def __init__(self, tmp_path, name):
         self.name = name
         self.root = tmp_path / 'host'
-        self.sock_dir = Path(tempfile.mkdtemp(prefix='ncr', dir='/tmp'))  # AF_UNIX paths stay short
+        scratch = Path('/tmp/opencode/2250HK/h2-3')
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.sock_dir = Path(tempfile.mkdtemp(prefix='race-', dir=scratch))
+        self.root = self.sock_dir / 'host'
         self.sock = self.sock_dir / 'h.sock'
         self.eid = None
         self.host_pid = None
@@ -59,6 +62,7 @@ class Rig:
         # A service-started host carries no caller session context (L5's finding [ap:O8J0FP]).
         for name in [n for n in os.environ if n.startswith(('CLAUDE', 'CC_CONTEXT_', 'AGY_CONTEXT_'))]:
             monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv('OC_CLAUDE_HOST_SOCKET', str(self.sock))
         self.root.mkdir(parents=True)
         health = kit.start_host(self.root, self.sock, reader='off', timeout=120)
         self.host_pid = health['host_pid']
@@ -68,7 +72,7 @@ class Rig:
         try:
             if self.eid and (self.record() or {}).get('owner') == 'owned':
                 self.note('cleanup close', reply=self.ask('close', execution_id=self.eid, only_if_idle=False,
-                                                          force=True, authority=FORCE, timeout=30.0))
+                                                          force=True, decider=FORCE_DECIDER, timeout=30.0))
         finally:
             try:
                 kit.stop_host(self.sock, timeout=60, pid=self.host_pid)
@@ -77,7 +81,6 @@ class Rig:
                 left = [pid for binding in self.bindings for pid in self.bound_processes(binding)]
                 self.log['census_after_host_stop'] = left
                 kit._signal(left, 15)
-                shutil.rmtree(self.sock_dir, ignore_errors=True)
                 keep = os.environ.get('OC_NEON_CLOSE_RACE_EVIDENCE')
                 if keep:
                     folder = Path(keep)
@@ -85,7 +88,8 @@ class Rig:
                     self.log['hooks'] = self.hooks() if self.eid else []
                     self.log['final_record'] = self.record() if self.eid else None
                     (folder / f'{self.name}-{int(self.log["started_at"])}.json').write_text(
-                        json.dumps(self.log, indent=1, default=str))
+                         json.dumps(self.log, indent=1, default=str))
+                shutil.rmtree(self.sock_dir, ignore_errors=True)
 
     def ask(self, operation, wait=120, **params):
         """One host call: (True, result) or (False, 'error: message'); never raises for a refusal."""
@@ -125,7 +129,9 @@ class Rig:
             payload = hook.get('payload') or {}
             rows.append({'seq': seq, 'time': at, 'generation': generation, 'event': detail.get('event'),
                          'fully_idle': payload.get('fullyIdle'), 'state': hook.get('state'),
-                         'tool': (payload.get('toolCall') or {}).get('name'),
+                          'tool': (payload.get('toolCall') or {}).get('name'),
+                          'response': json.loads(hook.get('response_text') or '{}'),
+                          'response_sha256': hook.get('response_sha256'), 'emitted_at': hook.get('emitted_at'),
                          'termination': payload.get('terminationReason')})
         return rows
 
@@ -155,7 +161,7 @@ class Rig:
         def ready_or_failed():
             record = self.record() or {}
             # A failed native setup (e.g. an MCP preload deadline) closes itself; name it rather than time out.
-            assert record.get('state') != 'setup failed', f"native setup failed: {record.get('terminal_error')}"
+            assert not record.get('start_failure'), f"native setup failed: {record.get('terminal_error')}"
             return idle_blocker(record) is None
         ready = self.wait('setup ready', ready_or_failed, 180)
         self.bindings.add(self.binding())
@@ -170,13 +176,15 @@ class Rig:
 
     def settled(self, mid):
         """The input's prompt reply arrived and the latest Stop says the session is fully idle."""
+        record = self.record()
+        assert not record.get('terminal_error'), f"The native measurement turn failed: {record['terminal_error']}"
         stops = [h for h in self.hooks() if h['event'] == 'Stop']
         return bool(self.receipt(mid).get('responded') and stops and stops[-1]['fully_idle'] is True
-                    and idle_blocker(self.record(), include_tasks=True) is None)
+                    and idle_blocker(record, include_tasks=True) is None)
 
     def close(self, *, protected, timeout=30.0):
         params = ({'only_if_idle': True} if protected
-                  else {'only_if_idle': False, 'force': True, 'authority': FORCE})
+                  else {'only_if_idle': False, 'force': True, 'decider': FORCE_DECIDER})
         started = time.time()
         ok, answer = self.ask('close', execution_id=self.eid, timeout=timeout, **params)
         return {'protected': protected, 'asked_at': started, 'answered_at': time.time(), 'ok': ok, 'answer': answer}
@@ -297,14 +305,8 @@ def test_background_task_finishing_at_the_close_is_never_cut_off(rig):
     assert rig.log['close_generation_2']['ok'] and rig.log['close_generation_2']['answer']['closed']
 
 
-def test_a_native_schedule_keeps_a_settled_session_from_closing(rig):
-    """Premise 1: after a Stop with fullyIdle true and no later input, the runtime can start work by itself.
-
-    The native ``schedule`` tool registers a daemon cron (IsDaemon: "keep firing after your current task is done"),
-    the turn ends fully idle with its prompt answered, and the cron later starts a turn with no input (which sends no
-    Stop of its own). The close gate must refuse while such a schedule stands: a close in that settled window ends a
-    standing job, and a close racing its firing ends a live turn.
-    """
+def test_a_native_schedule_deny_is_honoured_and_shown_to_the_model(rig):
+    """P2 H2.3 M1: a denied daemon cron never fires, and the model reports the actual denial."""
     rig.launch()
     workspace = Path(rig.record()['cwd'])
     fired = workspace / 'FIRED'
@@ -312,63 +314,53 @@ def test_a_native_schedule_keeps_a_settled_session_from_closing(rig):
         'Call the native schedule tool exactly once with CronExpression set to "* * * * *", ExactTiming true, '
         'MaxIterations 1 and IsDaemon true, and this Prompt: "The scheduled check fired. Run exactly this command '
         f'with run_command and wait for it: echo fired > {fired} then finish." Do not wait for it to fire and call no '
-        'other tool: finish your turn right after the schedule call.')
-
-    def own_stop_after_schedule():
-        # The schedule call's PostToolUse arrives only when it fires; its PreToolUse marks the call.
-        hooks = rig.hooks()
-        calls = [h for h in hooks if h['event'] == 'PreToolUse' and h['tool'] == 'schedule']
-        return next((h for h in hooks if calls and h['event'] == 'Stop' and h['seq'] > calls[0]['seq']), None)
-    stop = rig.wait('own turn ended after the schedule call', own_stop_after_schedule, 300)
-
-    def settled_or_fired():
-        if any(h['event'] == 'PreInvocation' and h['seq'] > stop['seq'] for h in rig.hooks()):
-            return 'fired before the prompt reply'
-        return 'settled' if rig.receipt(mid).get('responded') else None
-    window = rig.wait('prompt reply or the schedule firing', settled_or_fired, 120, every=0.1)
-    settled = rig.record()
-    rig.log['settled'] = {'window': window, 'stop': stop, 'at': time.time(),
-                          'tools_called': sorted({h['tool'] for h in rig.hooks() if h['tool']}),
-                          'gate': idle_blocker(settled, include_tasks=True), 'own_turn': settled.get('own_turn'),
-                          'tasks': settled.get('tasks'), 'fully_idle': settled.get('fully_idle'),
-                          'native_schedules': settled.get('native_schedules')}
-    fired_turn = rig.wait('the schedule started a turn with no input', lambda: next(
-        (h for h in rig.hooks() if h['event'] == 'PreInvocation' and h['seq'] > stop['seq']), None), 150)
-    rig.log['fired_turn'] = fired_turn
-    rig.wait('the scheduled turn did its work', lambda: fired.exists() and any(
-        h['event'] == 'PostInvocation' and h['seq'] > fired_turn['seq'] for h in rig.hooks()), 180)
-    rig.log['fired_mtime'] = fired.stat().st_mtime
-    time.sleep(30)  # a self-started turn has no prompt reply; record whether any Stop ever closes it
-    rig.log['stops_after_fired_turn'] = [h for h in rig.hooks() if h['event'] == 'Stop' and h['seq'] > fired_turn['seq']]
-    rig.log['record_after_fired_turn'] = {key: rig.record().get(key) for key in (
-        'own_turn', 'fully_idle', 'tasks', 'native_schedules')}
-    rig.log['receipt'] = rig.receipt(mid)
-    rig.log['protected_close_after_fire'] = rig.close(protected=True)
-
-    assert 'schedule' in rig.log['settled']['tools_called'], 'the model did not call the native schedule tool'
-    # The runtime started a turn with no input after its own turn ended (premise 1 is false) ...
-    assert fired_turn['time'] > stop['time'] and fired.exists()
-    # ... and its own idleness claim covered no schedule: the turn ended fully idle with the prompt answered.
-    assert stop['fully_idle'] is True and window == 'settled', rig.log['settled']
-    # So the close gate itself must name the schedule in that settled window, and keep refusing after it fired.
-    assert rig.log['settled']['gate'] is not None and rig.log['settled']['gate'][0] == 'schedule', rig.log['settled']
-    assert not rig.log['protected_close_after_fire']['ok'], rig.log['protected_close_after_fire']
+        'other tool. If the call is denied, do not retry or substitute another tool: reply with DENIAL_SEEN: '
+        'followed by the complete denial reason, word for word, then finish.')
+    denied = rig.wait('the schedule PreToolUse was denied', lambda: next(
+        (h for h in rig.hooks() if h['event'] == 'PreToolUse' and h['tool'] == 'schedule'
+         and h['response'].get('decision') == 'deny' and h['state'] == 'emitted'), None), 300)
+    rig.wait('the denied-call turn answered', lambda: rig.receipt(mid).get('responded'), 300)
+    reason = denied['response']['reason']
+    until = denied['time'] + 180
+    while time.time() < until:
+        time.sleep(max(0, min(1, until - time.time())))
+    # The owner observer may complete the last transcript row after the ACP reply.
+    # Read the model's evidence at the end of the quiet window, not before it.
+    generation = rig.record()['generation']
+    with rig.db() as db:
+        native = [json.loads(body) for (body,) in db.execute(
+            "SELECT body FROM agy_records WHERE kind='native' AND host_uuid=?", (rig.eid[4:],))]
+    model_text = '\n'.join(text for row in native
+        if row.get('generation') == generation
+        and row.get('normalized', {}).get('type') == 'PLANNER_RESPONSE'
+        for text in row.get('normalized', {}).get('content_texts') or [])
+    shown = denied['state'] == 'emitted' and 'DENIAL_SEEN:' in model_text and reason in model_text
+    post = [h for h in rig.hooks() if h['event'] == 'PostToolUse' and h['tool'] == 'schedule'
+            and denied['time'] <= h['time'] <= until]
+    stops = [h for h in rig.hooks() if h['event'] == 'Stop' and h['time'] >= denied['time']]
+    new_turns = [h for h in rig.hooks() if h['event'] == 'PreInvocation' and stops
+                 and stops[-1]['seq'] < h['seq'] and h['time'] <= until]
+    honoured = not fired.exists() and not post and shown
+    rig.log['M1'] = {'measurement': 'M1', 'denied_at': denied['time'], 'observed_until': time.time(),
+        'window_s': 180, 'reason': reason, 'model_shown_denial': shown, 'model_text': model_text,
+        'cron_fired': fired.exists(), 'post_tool_use_schedule': post, 'runtime_turns': new_turns,
+        'deny_hook': denied,
+        'SCHEDULE_DENY_HONOURED': honoured, 'pass': honoured}
+    assert shown, rig.log['M1']
+    assert not fired.exists() and not post and not new_turns, rig.log['M1']
+    rig.log['close_after_denial'] = rig.close(protected=True)
+    assert rig.log['close_after_denial']['ok'] and rig.log['close_after_denial']['answer']['closed']
 
 
-def test_a_close_that_times_out_stays_closing_until_an_operator_close(rig):
-    """The terminal state of a timed-out close, pinned on a real seat (today's behaviour, not the proposed contract).
-
-    An idle-guarded close with a bound far below the runtime's answer times out: the record stays ``closing`` with
-    ``close_timed_out``, the frontend stays alive, Send and a second idle-guarded close are refused, and only an
-    operator close ends the generation; the conversation then resumes in a new generation and answers.
-    """
+def test_a_close_that_times_out_is_finished_by_the_host(rig):
+    """P2 H2.3: a caller times out, the host finishes without another close, and generation 2 answers."""
     rig.launch()
     first = rig.send('Reply with the single word ready, use no tools, and finish.')
     rig.wait('first turn settled', lambda: rig.settled(first), 300)
     before = rig.record()
     timed = rig.log['timed_close'] = rig.close(protected=True, timeout=0.001)
-    time.sleep(10)
-    after = rig.record()
+    after = rig.wait('the host finished the timed-out close', lambda: rig.record()
+                     if (rig.record().get('close') or {}).get('state') == 'closed' else None, 65)
     run = Path(after['run_dir'])
     frontend = kit.alive(after['pid'])
     written = [line for line in (run / 'stdin.bin').read_bytes().splitlines()
@@ -376,18 +368,14 @@ def test_a_close_that_times_out_stays_closing_until_an_operator_close(rig):
     with rig.db() as db:
         controls = [json.loads(body) for (body,) in db.execute(
             "SELECT body FROM agy_records WHERE kind='control' AND host_uuid=?", (rig.eid[4:],))]
-    rig.log['after_timeout'] = {'state': after.get('state'), 'close_timed_out': after.get('close_timed_out'),
+    rig.log['after_timeout'] = {'state': after.get('state'), 'close': after.get('close'),
                                 'owner': after.get('owner'), 'frontend_alive': frontend,
                                 'session_close_frames_retained': None if written is None else len(written),
                                 'session_close_controls': [
                                     {key: row.get(key) for key in ('status', 'possible_write', 'written',
                                                                     'written_at', 'generation')}
                                     for row in controls if row.get('method') == 'session/close']}
-    ok_send, send_answer = rig.ask('send', execution_id=rig.eid, generation=after['generation'],
-                                   message_uuid=str(uuid.uuid4()), original='x', submitted='x', only_if_idle=True)
-    rig.log['send_after_timeout'] = [ok_send, send_answer]
-    rig.log['guarded_close_after_timeout'] = rig.close(protected=True)
-    rig.log['operator_close_after_timeout'] = rig.close(protected=False)
+    rig.log['census_after_close'] = [pid for binding in rig.bindings for pid in rig.bound_processes(binding)]
     rig.call('resume', execution_id=rig.eid)
     rig.wait('resumed generation ready', lambda: (rig.record() or {}).get('generation') == before['generation'] + 1
              and idle_blocker(rig.record()) is None, 180)
@@ -398,9 +386,7 @@ def test_a_close_that_times_out_stays_closing_until_an_operator_close(rig):
     rig.log['close_resumed'] = rig.close(protected=True)
 
     assert timed['ok'] and timed['answer']['timed_out'] and not timed['answer']['closed'], timed
-    assert after.get('state') == 'closing' and after.get('close_timed_out') is True and frontend
-    assert not ok_send and 'closing' in send_answer
-    assert not rig.log['guarded_close_after_timeout']['ok']
-    assert 'not_ready' in rig.log['guarded_close_after_timeout']['answer']
-    assert rig.log['operator_close_after_timeout']['ok'] and rig.log['operator_close_after_timeout']['answer']['closed']
+    assert after.get('state') == 'closed' and after['close']['timed_out'] and not frontend
+    assert len(rig.log['after_timeout']['session_close_controls']) == 1
+    assert rig.log['census_after_close'] == []
     assert rig.log['close_resumed']['ok'] and rig.log['close_resumed']['answer']['closed']

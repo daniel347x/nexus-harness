@@ -662,8 +662,8 @@ runtime, program, own}`: `kind` is `oc_managers.caller_identity` on the receipt'
 `--prompt-author`; `own` when the asker's program is this one. Entries stored before the history are backfilled once,
 on a program's first history read and by every sweep before an entry can go (legacy asker: `prompt_author` when
 marked, else `manager`). `Cache.questions(since, limit)` reads them, newest first. Looking is free (no build, no model,
-no Workflowy write): **`oc.sh view "[ap:PROG]" --asked [--since 7d|ISO] [--limit N] [--json]`** lists them, 30 by
-default, one row each: `‹run› · ‹YYYY-MM-DD HH:MM›Z · ‹kind›[ own] ‹session, 12› · "‹question, 160›" · ‹size› ·
+no Workflowy write): **`oc.sh view "[ap:PROG]" --asked [--since 7d|ISO] [--limit N | --all] [--json]`** lists them, 10 by
+default (`--all` or `--limit 0` for every one; `+N more older · --all` when capped), one row each: `‹run› · ‹YYYY-MM-DD HH:MM›Z · ‹kind›[ own] · "‹question, 100›" · ‹size› ·
 ‹[ap:node] | no node›` (`--json`: the records without their answers); **`oc.sh view --answer RUN [--json]`** prints one
 word for word (a header, `Question:`, `Answer:`; over 400 lines, its head and tail and where the whole text is; an
 unknown run: exit 1, one line). **The answer node** `🧾 Answer · ‹run› · ‹the question's first words›` (its note: the
@@ -1009,7 +1009,9 @@ coverage qualifies counts/groups as observed only, never known zero-running, idl
 
 `oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
 positively identified Manager conversations, grouped by
-program/Manager ownership with task, agent and model/thinking. Each running row carries the session's pool
+program/Manager ownership with task, agent and model/thinking (deduplicating redundant `conductor/conductor`,
+parent program/job title, duplicate socket and routine busy phase prose, with no `Peek a session:` or pure-read
+doorbell footer). Each running row carries the session's pool
 beside its model: `claude:‹login›` (the login the host record for that process carries), `chatgpt:‹active›`
 (a running ChatGPT session follows the active account at its next credential resolution), `kimi:main`,
 `zai:main`, `grok:main`, `go`, `openrouter`; an unknown pool shows `pool ?`. It reads no conversation histories
@@ -1025,7 +1027,8 @@ omitting them with its one count line) and counted in `managers_active`, beside 
 and `chatgpt_active`. Unknown stays null with the reason in `notes`; `status` is `partial` when a source was
 down (an absent usage-ledger row is normal enrichment, not degradation); an unreadable active list is the
 explicit error envelope with exit 2. No model call.
-`oc.sh view --recent 10` (or `--r 10`) selects **ten logical entries by latest observed update/activity,
+`oc.sh view --recent [N]` (or `--r [N]`, default 15, ending with `+M more older entries · --recent N` when more exist)
+selects **N logical entries by latest observed update/activity,
 not creation**: all observed conductors and owned workers/helpers of one program count once; each
 independent Manager-direct job counts separately, with its lead worker's messages and its own helpers.
 Manager conversations are excluded **before selecting N**, so they consume no recent slots; Manager labels
@@ -1075,7 +1078,6 @@ the copy read, and `--sid` also takes History's `claude:cc-…` / `opencode:ses_
 in the header, never read as "no Claude sessions".
 Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
-A named program's compact view ends with its newest implementer telemetry rows (below).
 
 ## One program's For-the-human pages
 
@@ -1322,7 +1324,7 @@ a background wait the caller started itself wakes it. So every script that leave
 (`oc_doorbell.wake_line`): a start with `--no-wait` (`seat dispatch|quick|fork|resume`, `oc.sh claude start|follow-up`),
 `oc.sh quick` and `oc.sh launch` (on the Conductor), a wait that returns at 2 or 5 (`seat wait`, a start's own wait,
 `oc.sh claude wait`, `ask`; a Manager's normal wait notification exits 0), a delivered `steer`, and a look at a live session (`seat info`, `seat socket`,
-`claude info|socket`, `view --running`, `doorbells` with an unwatched start; compact `oc.sh view` omits it as a pure read):
+`claude info|socket`, `doorbells` with an unwatched start; pure reads `oc.sh view` and `view --running` omit it):
 
 The example below is the worker/internal numeric form; a Manager notification replaces that legend with the plain
 outcome instructions above.
@@ -1776,7 +1778,8 @@ would look at, starting and writing nothing.
 
 **The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
 closed list of kinds (`store.EVENT_KINDS`, unit 2's spec [ap:VXED27] §7), each with one writer and one meaning.
-Program Core's observations: `seat.started`, `seat.ended` (phase done · attention · waiting · gone), `steer.arrived`
+Program Core's observations: `seat.started`, `seat.ended` (phase done · attention · failed · waiting · gone, told
+from the session's `card/1`), `steer.arrived`
 (with its cause), `leg.changed` (a landed leg's with the `episode` its landing is attributed to), `conductor.seated`,
 `conductor.gone`, and the coarse lifecycle facts the state machine reads, never rung and never in the inbox's log
 (`oc_inbox_agent.RECORD_ONLY`, beside `pause.changed`): `session.closed` (its `proof` and typed `decider`),
@@ -1796,10 +1799,12 @@ Unit 2 of the engine (spec [ap:VXED27]; what it is, in short: ⚙️ [ap:UTKAIP]
 same store. **Program Core** (Dan's name; `Meta` in the code and the spec, `scripts/engine/meta/`) is the session and
 program record: one read-only answer to five questions (a session, a socket, a program, the overview, the changes since
 a cursor), from four feeds it reads once a pass (the Claude host's catalog, OpenCode's session list, the host's stored
-Antigravity cards, the NEXUS write journal) into an index in the store that `oc.sh meta rebuild` can drop. An `agy-`
-session (a native Neon seat) is a first-class session: its state is the host's stored phase (`UNKNOWN` while the host is
-unsure or silent; `busy` while its card reads attention with its writer not proved settled; `ended` once its owner is
-gone), read through `changes`, `select` and `inputs` only, never the host's `state`. A host that does not advertise
+Antigravity cards, the NEXUS write journal) into an index in the store that `oc.sh meta rebuild` can drop. Every
+session's state is its `card/1` (P3 E2.1): `phase(card)` through one table (busy · waiting · idle · ended · attention ·
+`UNKNOWN`; a done session that owns open Switchboard watches reads waiting). Claude's and Neon's cards ride on their feeds'
+rows through part 2's adapters (a pending, behind or missing card reads `UNKNOWN`); OpenCode's is written by Program
+Core's card writer and kept as the row's `facts.card1`. An `agy-` session (a native Neon seat) is a first-class session,
+read through `changes`, `select` and `inputs` only, never the host's `state`. A host that does not advertise
 `antigravity_feed` leaves the feed `not offered` (its cursor row: `silent: host predates antigravity_feed`), which
 changes nothing for Claude, OpenCode or Workflowy. Durable record kinds live separately in
 `engine.meta.records` (`meta.records`, independent of the index); rebuilding the index never drops kinds or retype
@@ -2317,8 +2322,8 @@ Source means contents, not glob/ls/find filenames, directory listings or empty/f
 searches, dynamic Python paths/conditions or unsupported output transforms get `b1_uncertain` without guessing B1.
 A follow-up job in the same session shows `carried` context, never start-up. ⚑ counts review flags (a boundary
 resting on shell parsing, or report writes before the last edit); `--full` shows each boundary's message index
-(`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, largest items (KB), helpers and every
-flag. `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
+(`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, top 5 largest items (KB), helpers and every
+flag (bounded to the newest 10 job segments by default; `--all` uncaps). `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
 Only implementers' job-context phases are classified in this default view. **The pane** shows it on every
 program-tree row (desktop sidebar and phone Programs) through `pane_program` / `pane_session`, the library entry it
 calls in-process: these same fields for implementer jobs, and for every other role only its context at each job
@@ -2350,8 +2355,9 @@ bash scripts/oc.sh telemetry --sid ses_e9fc0d8a1ffecW6yOdcvyh2Po9 --phases \
 ```
 
 `--since`/`--until` are ISO timestamps (explicit offset recommended; otherwise local time). They select **whole
-steps by request start**, inclusive/exclusive, not clipped intervals. `--full` adds each step with its stable
-`peek --index` message pin; `--json` includes those details, counts and fractional wall/active shares (`oc-telemetry-phases/2`).
+steps by request start**, inclusive/exclusive, not clipped intervals. `--full` adds step pins with their stable
+`peek --index` message pin (bounded to the newest 25 steps on one session, or newest 10 steps across the newest 10
+sessions on a program; `--all` uncaps); `--json` includes full step details, counts and fractional wall/active shares (`oc-telemetry-phases/2`).
 `peek --index` also shows stored created→completed duration in seconds, or a dash when unavailable/live.
 
 Timing uses OpenCode's stored event clocks, not token-rate estimates: wait = step created→first item created;
@@ -2680,7 +2686,7 @@ record a minute to `~/.local/state/opencode-companion/vitals/YYYY-MM-DD.jsonl`: 
 busiest), load, pressure, memory, disk, process counts, RSS and CPU by kind, the Claude host's answer time, loop lag
 and busy share over the minute, OpenCode's answer time, the Workflowy daemon's control and read times and its Windows
 CPU and memory, and session counts. It never lists sessions through the host, and it raises no alarm. Read it with
-`oc.sh vitals [--since 6h] [--slow] [--hourly] [--json]`. Every field, its unit and source, and the cost:
+`oc.sh vitals [--since 6h] [--all] [--slow] [--hourly] [--json]`. Every field, its unit and source, and the cost:
 [System vitals](vitals.md).
 
 ## What does NOT live here

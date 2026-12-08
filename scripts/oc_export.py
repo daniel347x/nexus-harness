@@ -27,22 +27,31 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fnmatch
 import html
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import statistics
 import subprocess
 import sys
 import time
+import uuid
 
 import oc_export_layout as L
 from oc_export_git import Busy, GitError, Repo
 from published_source import stable_entry
 from workflowy_invocation import tool_error, tool_error_code
+
+_UNSET = object()
+METRICS_WINDOW_S = 86400.0
+METRICS_PRUNE_AGE_S = 2 * 86400.0
+CHURN_WINDOW_DAYS = 7
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
@@ -102,6 +111,15 @@ def default_repository() -> Path:
 def settings_path() -> Path:
     """~/.config/opencode-companion/export.json, or OC_EXPORT_SETTINGS (read at each call: tests isolate it)."""
     return Path(os.environ.get("OC_EXPORT_SETTINGS") or Path.home() / ".config/opencode-companion/export.json")
+
+
+def export_status_path() -> Path:
+    """~/.local/state/opencode-companion/export/status.json, or OC_EXPORT_STATUS (isolated under OC_EXPORT_SETTINGS)."""
+    if os.environ.get("OC_EXPORT_STATUS"):
+        return Path(os.environ["OC_EXPORT_STATUS"])
+    if os.environ.get("OC_EXPORT_SETTINGS"):
+        return Path(os.environ["OC_EXPORT_SETTINGS"]).parent / "status.json"
+    return Path.home() / ".local/state/opencode-companion/export/status.json"
 
 
 def load_settings(path: Path | None = None) -> Settings:
@@ -327,24 +345,53 @@ class Outcome:
     lines: list = field(default_factory=list)
 
 
+@dataclass
+class PreparedUnit:
+    """In-flight prepare output staged in .git/nexus-export/render/<unit>/ while holding only run.lock."""
+    unit: Unit
+    root: L.Node | None = None
+    nodes: dict = field(default_factory=dict)
+    folder: str | None = None
+    folder_at_prepare: str | None = None
+    promote_from: str | None = None
+    quick: bool = False
+    chapters: bool = False
+    full: bool = False
+    staged_dir: Path | None = None
+    staged_files: dict[str, Path] = field(default_factory=dict)
+    moves: list[tuple[str, str]] = field(default_factory=list)
+    deletes: set = field(default_factory=set)
+    structural_removed: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    reason: str = ""
+    journal_through: str | None = None
+    promote_journal_through: str | None = None
+    advance_cursor: str | None = None
+    leaving: dict | None = None
+    skipped: str | None = None
+    gone: bool = False
+
+
 # ============================================================================= the exporter
 
 # @beacon[
 #   id=oc-export@Exporter,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=nexus-data's engine: finds a program's folder by its AP-ID (never by today's title), makes the one move out of quick/ at a promotion as a commit of its own, writes a book or chapters by the file rule, CARD.md and the README index, commits artifacts with their program (and one report's folder at once, commit_artifact), removes a file only for a journaled delete of an unfrozen page, one program per commit with Reason and Journal-Through lines; tick() is the timer, sweep() the nightly pass.,
+#   comment=nexus-data's engine: splits every export, sweep and checkpoint unit into Prepare (holding only run.lock: journal, Workflowy reads/renders staged under .git/nexus-export/render/<unit>/) and Apply (holding writer.lock via Repo.bulk: reconcile folder by AP-ID with HEAD, recompute removals, promote+commit under the unified Journal-Through trailer rule, advance cursor, drain pending foreground requests); releases writer.lock between units; housekeeping runs outside both locks.,
 # ]
 class Exporter:
     def __init__(self, repo: Repo, source, settings: Settings, *, journal: Journal | None = None, clock=time.time,
-                 log=print):
+                 log=print, memory_state_dir: Path | None = None):
         self.repo = repo
         self.source = source
         self.settings = settings
         self.journal = journal
         self.clock = clock
         self.log = log
+        self.memory_state_dir = Path(memory_state_dir) if memory_state_dir is not None else None
         self._dirs = None
+        self._housekeeping_due = False
 
     # ------------------------------------------------------------------ local state, inside .git
     def _state_path(self) -> Path:
@@ -362,6 +409,44 @@ class Exporter:
         side.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(side, self._state_path())
 
+    def _record_apply_time(self, seconds: float) -> None:
+        try:
+            log = self.repo.state_dir() / "apply-times.jsonl"
+            line = json.dumps({"at": float(self.clock()), "apply_s": round(float(seconds), 6)}) + "\n"
+            fd = os.open(log, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def _drain_under_writer(self, *, max_requests: int = 20) -> list[dict]:
+        """Drain pending foreground requests while caller already holds writer.lock; yields to waiting marks."""
+        if self.memory_state_dir is None:
+            return []
+        from memory import gitwriter
+        return gitwriter.drain(self.repo, self.memory_state_dir, max_requests=max_requests, yield_to_waiters=True)
+
+    def drain_pending(self, *, max_requests: int = 20) -> list[dict]:
+        """Drain pending foreground requests in bounded bulk holds, taking writer.lock only when pending exist."""
+        if self.memory_state_dir is None:
+            return []
+        from memory import gitwriter
+        total: list[dict] = []
+        while gitwriter.has_pending_requests(self.memory_state_dir):
+            started = time.perf_counter()
+            with self.repo.bulk():
+                self.repo.ensure_ref_lock_timeouts()
+                batch = gitwriter.drain(self.repo, self.memory_state_dir, max_requests=max_requests,
+                                        yield_to_waiters=True)
+            if batch:
+                self._record_apply_time(time.perf_counter() - started)
+                total.extend(batch)
+            if not any(row.get("progressed") for row in batch):
+                break
+        return total
+
     def units(self) -> dict[str, Unit]:
         return {rid: Unit(**u) for rid, u in (self.state().get("units") or {}).items()}
 
@@ -378,9 +463,9 @@ class Exporter:
             self.save_state(units=units)
 
     def cursor(self) -> str | None:
-        """The journal position everything before which is committed: the last commit's Journal-Through line, or
-        the local position a run that found nothing to commit recorded (whichever is later)."""
-        committed = parse_trailer(self.repo.head_message(), "Journal-Through")
+        """The journal position everything before which is committed: the newest export commit's Journal-Through
+        reachable from HEAD (request commits carry none), or the local state cursor (whichever is later)."""
+        committed = parse_trailer(self.repo.latest_export_message(), "Journal-Through")
         local = self.state().get("cursor")
         return max((c for c in (committed, local) if c), key=cursor_key, default=None)
 
@@ -403,132 +488,123 @@ class Exporter:
                 return path
         return None
 
-    # ------------------------------------------------------------------ one unit
-    # @beacon[
-    #   id=oc-export@export_unit,
-    #   slice_labels=opc-export,
-    #   kind=ast,
-    #   comment=One program or tagged Dock brought up to date, always under its caller's writer lock (tick, sweep, now): the daemon's records and render (Source), files written beside and renamed on E:, exact add and rm, then at most two commits (a promotion's move first). A failure resets staging (files already written stay; not a rollback); a promotion's move committed before the failure stays, its Journal-Through computed without this unit's own changes. A unit gone from Workflowy keeps its files.,
-    # ]
-    async def export_unit(self, unit: Unit, *, paths=None, deletes=(), reason: str, journal_through: str | None,
-                          full: bool = False, extra_written=(), archived=None, leaving: dict | None = None) -> Outcome:
-        """Bring one program (or tagged Dock) up to date: at most two commits (a promotion's move, then the rest).
-        Phase 2's checkpoint adds `extra_written` (pages it rendered into this folder), `archived` (path → the archive
-        file, the index's mark) and `leaving` ({subject, archive, lines}: a commit made even with nothing changed,
-        with its Archive: line)."""
-        started = time.perf_counter()
-        out = Outcome(unit=unit.core or unit.root_id[:8])
+    # ------------------------------------------------------------------ stage helper (prepare phase)
+    def _stage_file(self, staged_dir: Path, staged_files: dict[str, Path], rel: str, data: bytes) -> None:
+        target = staged_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        side = target.with_name(f".{target.name}.stage-tmp")
+        side.write_bytes(data)
+        os.replace(side, target)
+        staged_files[rel] = target
+
+    # ------------------------------------------------------------------ one unit (prepare + apply)
+    async def prepare_unit(self, unit: Unit, *, paths=None, deletes=(), reason: str, journal_through: str | None,
+                           promote_journal_through=_UNSET, advance_cursor: str | None = None,
+                           full: bool = False, extra_files: dict[str, bytes] | None = None,
+                           archived=None, leaving: dict | None = None) -> PreparedUnit:
+        """Prepare one unit outside writer.lock (holding only run.lock): daemon reads/renders staged under
+        .git/nexus-export/render/<unit>/; touches zero working-tree paths and makes zero Git writes."""
+        promo_through = journal_through if promote_journal_through is _UNSET else promote_journal_through
+        prepared = PreparedUnit(
+            unit=unit, reason=reason, journal_through=journal_through, promote_journal_through=promo_through,
+            advance_cursor=advance_cursor, deletes=set(deletes or ()), leaving=leaving, full=full,
+        )
         try:
-            try:
-                records = await self.source.records(unit.root_id)
-            except ExportFailed as error:
-                if not gone_error(error):
-                    raise
-                out.skipped = "gone from Workflowy: its files stay"
-                self.forget(unit)
-                return out
-            unit.root_id = root_id_of(records, unit.root_id)
-            root, nodes = L.build_tree(records, unit.root_id)
-            unit.core = L.ap_of(root.name) or unit.core or root.id.replace("-", "")[:8]
-            out.unit = unit.core
-            if unit.kind == "program" and L.has_tag(root.name, L.OPT_OUT_TAG):
-                out.skipped = "#git--none"
-                return out
-            if unit.kind == "dock" and not L.has_tag(root.name, L.DOCK_TAG):
-                out.skipped = "the Dock no longer carries #git--nexus"
-                return out
-            quick = unit.kind == "program" and self.is_quick(root)
-            folder = self.find_folder(unit)
-            if folder is None:
-                folder = (L.program_folder(root.created, unit.core, root.name, quick) if unit.kind == "program"
-                          else L.dock_folder(unit.core, root.name))
-                full = True
-            elif unit.kind == "program" and L.is_quick_folder(folder) and not quick:
-                folder = self.promote(unit, folder, journal_through, out)
-            unit.folder = folder
-            out.folder = folder
-            committed = set(self.repo.ls_files(folder))
-            chapters = f"{folder}/README.md" in committed and f"{folder}/PROGRAM.md" not in committed
-            written, notes = [], []
-            removed = self.journaled_removals(folder, deletes, nodes)
-            if not chapters and L.holds_unit(root):
-                chapters, full = True, True  # a program or tagged Dock inside keeps its own folder, never copied
-                if f"{folder}/PROGRAM.md" in committed:
-                    removed.append(f"{folder}/PROGRAM.md")
-            if not chapters:
-                data = None
-                if L.visible_bytes(root) < 2 * self.settings.cap:  # far past the cap: no whole-program render
-                    body = await self.source.render(root.id)
-                    data = L.with_header(L.header(root.id, L.ap_of(root.name), unit.core, root.created, "live"), body)
-                if data is not None and len(data) < self.settings.cap:
-                    self.put(f"{folder}/PROGRAM.md", data, written)
-                else:
-                    chapters, full = True, True
-                    if f"{folder}/PROGRAM.md" in committed:
-                        removed.append(f"{folder}/PROGRAM.md")
-                        notes.append("grew past 256 KiB: a book became chapters")
-            written += list(extra_written)
-            if chapters:
-                await self.write_chapters(unit, root, folder, committed, paths, full, written, removed, notes,
-                                          archived=archived or {})
-            if unit.kind == "program":
-                card = next((c for c in root.children if not c.completed and L.has_tag(c.name, L.CARD_TAG)), None)
-                self.put(f"{folder}/CARD.md", L.card_text(unit.core, root.title, "quick" if quick else "full",
-                                                          root.created, root.id, card.note if card else None), written)
-            artifacts, skipped = self.artifacts(folder)
-            notes += [f"not committed, over 5 MB (keep it in the Library, with a pointer here): {s}" for s in skipped]
-            out.files = len(written)
-            self.repo.add(sorted(set(written + artifacts)))
-            self.repo.remove(sorted(set(removed)))
-            if self.repo.staged() or leaving:
-                changes = self.repo.staged_names()
-                out.changed = len(changes)
-                message = self.message(unit, root, changes, reason, journal_through, notes, leaving=leaving)
-                out.commit = self.repo.commit(message, allow_empty=bool(leaving))
-                out.commits += 1
-                out.lines = changes
-            self.remember(unit)
-            return out
-        except Exception as error:  # noqa: BLE001 — one program's failure never commits half of it
-            out.error = f"{type(error).__name__}: {str(error)[:300]}"
-            out.error_code = tool_error_code(error)
-            try:
-                self.repo.reset_index()
-            except GitError:
-                pass
-            return out
-        finally:
-            out.seconds = round(time.perf_counter() - started, 2)
-            self._dirs = None
-
-    def put(self, rel: str, data: bytes, written: list) -> None:
-        self.repo.write(rel, data)
-        written.append(rel)
-
-    @staticmethod
-    def is_quick(root: L.Node) -> bool:
-        from oc_common import quick_policy
-        return quick_policy(html.unescape(root.note or "")) is not None
-
-    def promote(self, unit: Unit, folder: str, journal_through: str | None, out: Outcome) -> str:
-        """The one move: out of quick/, as a commit that only moves (Git sees renames, byte for byte)."""
-        new = L.promoted_folder(folder)
-        if self.repo.staged():
-            self.repo.reset_index()
-        self.repo.move(folder, new)
-        message = (f"{unit.core} · promoted · moved out of quick/\n\nMoved-From: {folder}\nMoved-To: {new}\n"
-                   f"Reason: promoted to the full procedure (a commit of renames only)\n"
-                   + (f"Journal-Through: {journal_through}\n" if journal_through else ""))
-        out.commit = self.repo.commit(message)
-        out.commits += 1
+            records = await self.source.records(unit.root_id)
+        except ExportFailed as error:
+            if not gone_error(error):
+                raise
+            prepared.gone = True
+            prepared.skipped = "gone from Workflowy: its files stay"
+            return prepared
+        unit.root_id = root_id_of(records, unit.root_id)
+        root, nodes = L.build_tree(records, unit.root_id)
+        unit.core = L.ap_of(root.name) or unit.core or root.id.replace("-", "")[:8]
+        prepared.root = root
+        prepared.nodes = nodes
+        if unit.kind == "program" and L.has_tag(root.name, L.OPT_OUT_TAG):
+            prepared.skipped = "#git--none"
+            return prepared
+        if unit.kind == "dock" and not L.has_tag(root.name, L.DOCK_TAG):
+            prepared.skipped = "the Dock no longer carries #git--nexus"
+            return prepared
+        quick = unit.kind == "program" and self.is_quick(root)
+        prepared.quick = quick
         self._dirs = None
-        return new
+        existing_folder = self.find_folder(unit)
+        prepared.folder_at_prepare = existing_folder
+        if existing_folder is None:
+            folder = (L.program_folder(root.created, unit.core, root.name, quick) if unit.kind == "program"
+                      else L.dock_folder(unit.core, root.name))
+            full = True
+            promote_from = None
+        elif unit.kind == "program" and L.is_quick_folder(existing_folder) and not quick:
+            promote_from = existing_folder
+            folder = L.promoted_folder(existing_folder)
+        else:
+            promote_from = None
+            folder = existing_folder
+        prepared.folder = folder
+        prepared.promote_from = promote_from
+        prepared.full = full
+        unit.folder = folder
 
-    async def write_chapters(self, unit, root, folder, committed, paths, full, written, removed, notes, *,
-                             archived=None):
-        """README.md (the note and the index) for the root and each Dock folder; a file per record; a record found
-        under another folder of this unit is moved there (a rename); a record is rendered when new, when the journal
-        names it, or on a full pass."""
+        # Read HEAD committed files (remapped across a pending promotion) strictly read-only.
+        if promote_from:
+            committed = {folder + p[len(promote_from):] for p in self.repo.ls_files(promote_from)}
+        else:
+            committed = set(self.repo.ls_files(folder))
+
+        safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", unit.core or unit.root_id[:8])
+        staged_dir = self.repo.state_dir() / "render" / f"{safe_key}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        prepared.staged_dir = staged_dir
+
+        chapters = f"{folder}/README.md" in committed and f"{folder}/PROGRAM.md" not in committed
+        structural_removed: list[str] = []
+        notes: list[str] = []
+        preview_removed = self.journaled_removals(promote_from or folder, prepared.deletes, nodes)
+        if promote_from:
+            preview_removed = [folder + p[len(promote_from):] for p in preview_removed]
+        if not chapters and L.holds_unit(root):
+            chapters, full = True, True  # a program or tagged Dock inside keeps its own folder, never copied
+            if f"{folder}/PROGRAM.md" in committed:
+                structural_removed.append(f"{folder}/PROGRAM.md")
+        if not chapters:
+            data = None
+            if L.visible_bytes(root) < 2 * self.settings.cap:  # far past the cap: no whole-program render
+                body = await self.source.render(root.id)
+                data = L.with_header(L.header(root.id, L.ap_of(root.name), unit.core, root.created, "live"), body)
+            if data is not None and len(data) < self.settings.cap:
+                self._stage_file(staged_dir, prepared.staged_files, f"{folder}/PROGRAM.md", data)
+            else:
+                chapters, full = True, True
+                if f"{folder}/PROGRAM.md" in committed:
+                    structural_removed.append(f"{folder}/PROGRAM.md")
+                    notes.append("grew past 256 KiB: a book became chapters")
+        prepared.chapters = chapters
+        prepared.full = full
+        prepared.structural_removed = structural_removed
+        prepared.notes = notes
+        for rel, raw in (extra_files or {}).items():
+            self._stage_file(staged_dir, prepared.staged_files, rel, raw)
+        if chapters:
+            await self._prepare_chapters(
+                prepared, committed, paths, full, preview_removed,
+                archived=archived or {}, head_folder=promote_from or folder,
+            )
+        if unit.kind == "program":
+            card = next((c for c in root.children if not c.completed and L.has_tag(c.name, L.CARD_TAG)), None)
+            self._stage_file(
+                staged_dir, prepared.staged_files, f"{folder}/CARD.md",
+                L.card_text(unit.core, root.title, "quick" if quick else "full",
+                            root.created, root.id, card.note if card else None),
+            )
+        return prepared
+
+    async def _prepare_chapters(self, prepared: PreparedUnit, committed: set[str], paths, full: bool,
+                                preview_removed: list[str], *, archived: dict, head_folder: str) -> None:
+        unit, root, folder = prepared.unit, prepared.root, prepared.folder
         files_by_ident, dirs_by_ident = {}, {}
         for path in committed:
             parent, _, leaf = path.rpartition("/")
@@ -550,15 +626,16 @@ class Exporter:
                 dirty.add(owner)
         repo_windows = L.windows_path(str(self.repo.path))
         live_files, file_of = set(), {}
+        moved_sources: set[str] = set()
         for record_id, (parent, node) in placement.records.items():
             token = L.ident(node.id, node.name)
             current = files_by_ident.get(token)
             if current:
                 target = f"{parent}/{current.rpartition('/')[2]}"
                 if current != target:
-                    self.repo.move(current, target)
-                    removed.append(current)  # already staged as a rename; listed so no index calls it gone
-                    notes.append(f"moved inside the program: {current} → {target}")
+                    prepared.moves.append((current, target))
+                    moved_sources.add(current)
+                    prepared.notes.append(f"moved inside the program: {current} → {target}")
             else:
                 target = f"{parent}/" + L.record_file_name(node.created, node.id, node.name, parent_path=parent,
                                                            repo_windows=repo_windows)
@@ -567,12 +644,17 @@ class Exporter:
             if full or not current or record_id in dirty:
                 body = await self.source.render(node.id)
                 state = "frozen" if L.is_frozen(node.name) else "live"
-                self.put(target, L.with_header(L.header(node.id, L.ap_of(node.name), unit.core, node.created, state),
-                                               body), written)
-        artifacts_of = self.artifact_index(folder)
-        present = committed | set(written)
+                self._stage_file(
+                    prepared.staged_dir, prepared.staged_files, target,
+                    L.with_header(L.header(node.id, L.ap_of(node.name), unit.core, node.created, state), body),
+                )
+        artifacts_of = self.artifact_index(folder) or (
+            self.artifact_index(head_folder) if head_folder != folder else [])
+        present = committed | set(prepared.staged_files)
+        removed_preview_set = set(prepared.structural_removed) | set(preview_removed) | moved_sources
         for folder_id, (path, node) in placement.folders.items():
-            marks = {f"{path}/{rel}": file for rel, file in ARCHIVED_MARK.findall(self.repo.show(f"{path}/README.md") or "")}
+            head_readme = (head_folder + path[len(folder):] + "/README.md") if head_folder != folder else f"{path}/README.md"
+            marks = {f"{path}/{rel}": file for rel, file in ARCHIVED_MARK.findall(self.repo.show(head_readme) or "")}
             marks.update(archived or {})
             entries = []
             for child in node.children:
@@ -586,16 +668,160 @@ class Exporter:
                                     "frozen": L.is_frozen(child.name)})
             for file in sorted(f for f in present if f.startswith(path + "/") and f.count("/") == path.count("/") + 1):
                 leaf = file.rpartition("/")[2]
-                if (leaf in ("README.md", "PROGRAM.md", "CARD.md") or file in live_files or file in removed
-                        or not leaf.endswith(".md")):
+                if (leaf in ("README.md", "PROGRAM.md", "CARD.md") or file in live_files
+                        or file in removed_preview_set or not leaf.endswith(".md")):
                     continue
                 entries.append({"title": leaf[:-3], "path": leaf, "gone": True,
                                 "why": f"archived to {marks[file]}" if file in marks else "no longer in Workflowy"})
             note = await self.source.render(node.id, alone=True)
             body = L.index_text(node.title, note, entries, artifacts_of if node is root else [])
             ap = L.ap_of(node.name)
-            self.put(f"{path}/README.md",
-                     L.with_header(L.header(node.id, ap, unit.core, node.created, "live"), body), written)
+            self._stage_file(
+                prepared.staged_dir, prepared.staged_files, f"{path}/README.md",
+                L.with_header(L.header(node.id, ap, unit.core, node.created, "live"), body),
+            )
+
+    def apply_unit(self, prepared: PreparedUnit, out: Outcome) -> str:
+        """Apply one prepared unit under writer.lock (Repo.bulk()): reconcile folder with HEAD, recompute
+        removals against HEAD, promote+commit under the unified Journal-Through rule, advance cursor, drain
+        pending requests, release writer.lock. Returns 'ok' or 'reprepare'."""
+        with self.repo.bulk():
+            apply_started = time.perf_counter()
+            self.repo.ensure_ref_lock_timeouts()
+            self._dirs = None
+            current_folder = self.find_folder(prepared.unit)
+            if current_folder != prepared.folder_at_prepare:
+                return "reprepare"
+            try:
+                if self.repo.staged():
+                    self.repo.reset_index()
+                if prepared.promote_from:
+                    self.promote(prepared.unit, prepared.promote_from, prepared.promote_journal_through, out)
+                folder = prepared.folder
+                head_committed = set(self.repo.ls_files(folder))
+                removed = [p for p in prepared.structural_removed if p in head_committed]
+                removed += self.journaled_removals(folder, prepared.deletes, prepared.nodes)
+                for src, dst in prepared.moves:
+                    if src in head_committed:
+                        self.repo.move(src, dst)
+                written: list[str] = []
+                for rel, staged_path in prepared.staged_files.items():
+                    self.repo.write(rel, staged_path.read_bytes())
+                    written.append(rel)
+                artifacts, skipped = self.artifacts(folder)
+                notes = list(prepared.notes) + [
+                    f"not committed, over 5 MB (keep it in the Library, with a pointer here): {s}" for s in skipped]
+                out.files = len(written)
+                self.repo.add(sorted(set(written + artifacts)))
+                self.repo.remove(sorted(set(removed)))
+                if self.repo.staged() or prepared.leaving:
+                    changes = self.repo.staged_names()
+                    out.changed = len(changes)
+                    message = self.message(prepared.unit, prepared.root, changes, prepared.reason,
+                                           prepared.journal_through, notes, leaving=prepared.leaving)
+                    out.commit = self.repo.commit(message, allow_empty=bool(prepared.leaving))
+                    out.commits += 1
+                    out.lines = changes
+                self.remember(prepared.unit)
+                if prepared.advance_cursor:
+                    local = self.state().get("cursor")
+                    new_cursor = max((c for c in (local, prepared.advance_cursor) if c), key=cursor_key)
+                    self.save_state(cursor=new_cursor)
+                self._record_apply_time(time.perf_counter() - apply_started)
+                self._drain_under_writer()
+                return "ok"
+            except BaseException:
+                try:
+                    self.repo.reset_index()
+                except GitError:
+                    pass
+                raise
+            finally:
+                self._dirs = None
+
+    # @beacon[
+    #   id=oc-export@export_unit,
+    #   slice_labels=opc-export,
+    #   kind=ast,
+    #   comment=One program or tagged Dock brought up to date in two phases: prepare_unit (outside writer.lock: daemon reads/renders staged under .git/nexus-export/render/<unit>/) then apply_unit (under Repo.bulk() writer.lock: reconcile folder by AP-ID with HEAD, re-prepare once outside writer if moved, recompute removals, promotion+unit commits under the unified Journal-Through rule, advance cursor, drain pending requests, release writer). A failed prepare writes nothing; a unit gone from Workflowy keeps its files.,
+    # ]
+    async def export_unit(self, unit: Unit, *, paths=None, deletes=(), reason: str, journal_through: str | None,
+                          promote_journal_through=_UNSET, advance_cursor: str | None = None,
+                          full: bool = False, extra_written=(), extra_files: dict[str, bytes] | None = None,
+                          archived=None, leaving: dict | None = None) -> Outcome:
+        """Bring one program (or tagged Dock) up to date via Prepare (no writer) -> Apply (writer.lock)."""
+        started = time.perf_counter()
+        out = Outcome(unit=unit.core or unit.root_id[:8])
+        staged_dirs: list[Path] = []
+        # Back-compat for callers passing extra_written paths already on disk: read bytes for staging.
+        merged_extra = dict(extra_files or {})
+        for rel in extra_written or ():
+            if rel not in merged_extra:
+                full_path = self.repo.path / rel
+                if full_path.is_file():
+                    merged_extra[rel] = full_path.read_bytes()
+        try:
+            for attempt in range(2):
+                prepared = await self.prepare_unit(
+                    unit, paths=paths, deletes=deletes, reason=reason, journal_through=journal_through,
+                    promote_journal_through=promote_journal_through, advance_cursor=advance_cursor,
+                    full=full, extra_files=merged_extra, archived=archived, leaving=leaving,
+                )
+                if prepared.staged_dir is not None:
+                    staged_dirs.append(prepared.staged_dir)
+                out.unit = unit.core or out.unit
+                out.folder = prepared.folder
+                if prepared.gone:
+                    out.skipped = prepared.skipped
+                    self.forget(unit)
+                    return out
+                if prepared.skipped:
+                    out.skipped = prepared.skipped
+                    return out
+                status = self.apply_unit(prepared, out)
+                if status == "ok":
+                    return out
+                if attempt == 1:
+                    raise ExportFailed(f"{out.unit}: folder moved at HEAD twice during apply")
+            return out
+        except Exception as error:  # noqa: BLE001 — one program's failure never commits half of it
+            out.error = f"{type(error).__name__}: {str(error)[:300]}"
+            out.error_code = tool_error_code(error)
+            return out
+        finally:
+            for sdir in staged_dirs:
+                shutil.rmtree(sdir, ignore_errors=True)
+            out.seconds = round(time.perf_counter() - started, 2)
+            self._dirs = None
+
+    def put(self, rel: str, data: bytes, written: list) -> None:
+        self.repo.write(rel, data)
+        written.append(rel)
+
+    @staticmethod
+    def is_quick(root: L.Node) -> bool:
+        from oc_common import quick_policy
+        return quick_policy(html.unescape(root.note or "")) is not None
+
+    # @beacon[
+    #   id=oc-export@promote,
+    #   slice_labels=opc-export,
+    #   kind=ast,
+    #   comment=The one promotion move out of quick/ as a rename-only commit inside apply_unit's writer hold: its Journal-Through obeys the unified trailer rule (earliest first-write among later ripe, unripe, failed, and the promoted unit itself) so a failure before the unit's content commit leaves the cursor at or before this unit's first write.,
+    # ]
+    def promote(self, unit: Unit, folder: str, journal_through: str | None, out: Outcome) -> str:
+        """The one move: out of quick/, as a commit that only moves (Git sees renames, byte for byte)."""
+        new = L.promoted_folder(folder)
+        if self.repo.staged():
+            self.repo.reset_index()
+        self.repo.move(folder, new)
+        message = (f"{unit.core} · promoted · moved out of quick/\n\nMoved-From: {folder}\nMoved-To: {new}\n"
+                   f"Reason: promoted to the full procedure (a commit of renames only)\n"
+                   + (f"Journal-Through: {journal_through}\n" if journal_through else ""))
+        out.commit = self.repo.commit(message)
+        out.commits += 1
+        self._dirs = None
+        return new
 
     def artifact_index(self, folder: str) -> list[str]:
         base = self.repo.path / folder / "artifacts"
@@ -666,9 +892,10 @@ class Exporter:
     #   id=oc-export@tick,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=One timer tick, inside cmd_run's writer lock: read the write journal from the cursor, mark each known program or Dock a line touches (a new #prog-root joins at once), and export those quiet two minutes or waiting fifteen, oldest first, each through export_unit with its daemon reads and renders under the lock; each commit's Journal-Through is the position before every change not yet committed, so a killed run repeats cleanly; the cursor is saved once, at the end of the tick.,
+    #   comment=One timer tick, holding only run.lock: drains pending foreground requests first (taking writer.lock only when pending exist), reads the write journal from the cursor, marks ripe units (quiet 2 min or waiting 15 min), and exports each oldest first via Prepare (outside writer) then Apply (under Repo.bulk()); unified Journal-Through rule puts a promotion rename commit at or before the promoted unit's first write; saves cursor after each apply and at end of tick.,
     # ]
     async def tick(self) -> list[Outcome]:
+        self.drain_pending()
         if self.journal is None:
             return []
         cursor = self.cursor()
@@ -712,9 +939,13 @@ class Exporter:
             later = [pending[r].first_at for r in ripe[index + 1:]] + waiting
             through = min(later, key=cursor_key) if later else end
             p = pending[rid]
-            outcome = await self.export_unit(units[rid], paths=p.paths, deletes=p.deletes, journal_through=through,
-                                             reason=f"journal: {p.writes} write{'s' if p.writes != 1 else ''}, "
-                                                    f"{'quiet two minutes' if now - p.last >= self.settings.quiet else 'fifteen minutes waiting'}")
+            promote_through = min([p.first_at] + later, key=cursor_key)
+            outcome = await self.export_unit(
+                units[rid], paths=p.paths, deletes=p.deletes, journal_through=through,
+                promote_journal_through=promote_through, advance_cursor=through,
+                reason=f"journal: {p.writes} write{'s' if p.writes != 1 else ''}, "
+                       f"{'quiet two minutes' if now - p.last >= self.settings.quiet else 'fifteen minutes waiting'}",
+            )
             outcomes.append(outcome)
             if outcome.error:
                 waiting.append(p.first_at)
@@ -743,7 +974,7 @@ class Exporter:
     #   id=oc-export@sweep,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The nightly sweep (the first run at or after 03:00 Eastern, or run --sweep), inside the same run's writer lock: every live program found from the Library and every exported Dock rendered again in full, one commit each and only when Git sees a change; STARRED.md rebuilt from the App's star and pin files; Git's housekeeping (git gc in the foreground, up to 3600 s). Afterwards the cursor moves to where the journal stood when the sweep began.,
+    #   comment=The nightly sweep (the first run at or after 03:00 Eastern, or run --sweep), under run.lock: discovers and prepares/applies every live program and exported Dock unit by unit (releasing writer.lock between units), applies STARRED.md as a unit, updates sweep state, and marks housekeeping due so cmd_run spawns git gc at idle priority AFTER releasing run.lock.,
     # ]
     async def sweep(self, reason: str = "nightly sweep", only: list[Unit] | None = None) -> list[Outcome]:
         start = self.journal.end() if self.journal else None
@@ -754,10 +985,7 @@ class Exporter:
             outcomes.append(await self.export_unit(unit, reason=reason, journal_through=through, full=True))
         if only is None:
             outcomes.append(self.write_starred(through))
-            try:
-                self.repo.housekeeping()
-            except GitError as error:
-                self.log(f"housekeeping: {error}")
+            self._housekeeping_due = True
             changes = {"last_sweep": self.clock(), "last_sweep_day": f"{L.eastern(self.clock()):%Y-%m-%d}"}
             if start and not any(o.error for o in outcomes):
                 changes["cursor"] = max((c for c in (start, self.state().get("cursor")) if c), key=cursor_key)
@@ -765,13 +993,16 @@ class Exporter:
         return outcomes
 
     def write_starred(self, through) -> Outcome:
+        """Prepare STARRED.md outside writer.lock (under run.lock), then apply under Repo.bulk()."""
         out = Outcome(unit="STARRED.md")
+        staged_dir = None
         try:
             import oc_history_settings
             settings = oc_history_settings.load()
             stars = set(_mark_cores(settings.mark_path("stars"), "pins"))
             pins = set(_mark_cores(settings.mark_path("showcase"), "showcase"))
             rows = []
+            self._dirs = None
             folders = {L.ident_in(p.split("/")[-1]): p for p in self.committed_dirs()
                        if p.startswith("programs/") and p.count("/") in (3, 4) and L.ident_in(p.split("/")[-1])}
             for core in stars | pins:
@@ -783,15 +1014,36 @@ class Exporter:
                 rows.append({"core": core, "folder": folder, "starred": core in stars, "pinned": core in pins,
                              "date": f"{parts[1]}-{parts[2]}-{leaf[:2]}", "title": leaf.split("--", 2)[-1]})
             rows.sort(key=lambda r: (r["date"], r["core"]), reverse=True)
-            self.repo.write("STARRED.md", L.starred_text(rows).encode("utf-8"))
-            self.repo.add(["STARRED.md"])
-            if self.repo.staged():
-                out.commit = self.repo.commit(f"nexus-data · STARRED.md · {len(rows)} programs\n\nReason: nightly sweep\n"
-                                              + (f"Journal-Through: {through}\n" if through else ""))
-                out.commits = 1
+            data = L.starred_text(rows).encode("utf-8")
+            staged_dir = self.repo.state_dir() / "render" / f"STARRED-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            staged_file = staged_dir / "STARRED.md"
+            staged_file.write_bytes(data)
+            with self.repo.bulk():
+                apply_started = time.perf_counter()
+                self.repo.ensure_ref_lock_timeouts()
+                if self.repo.staged():
+                    self.repo.reset_index()
+                try:
+                    self.repo.write("STARRED.md", staged_file.read_bytes())
+                    self.repo.add(["STARRED.md"])
+                    if self.repo.staged():
+                        out.commit = self.repo.commit(
+                            f"nexus-data · STARRED.md · {len(rows)} programs\n\nReason: nightly sweep\n"
+                            + (f"Journal-Through: {through}\n" if through else ""))
+                        out.commits = 1
+                except BaseException:
+                    with contextlib.suppress(GitError):
+                        self.repo.reset_index()
+                    raise
+                self._record_apply_time(time.perf_counter() - apply_started)
+                self._drain_under_writer()
         except Exception as error:  # noqa: BLE001
             out.error = f"{type(error).__name__}: {str(error)[:200]}"
-            self.repo.reset_index()
+        finally:
+            if staged_dir is not None:
+                shutil.rmtree(staged_dir, ignore_errors=True)
+            self._dirs = None
         return out
 
     def sweep_due(self) -> bool:
@@ -856,7 +1108,7 @@ class Exporter:
     #   id=oc-export@export_earlier,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The checkpoint for an earlier-record Dock about to be archived: every page in it (and in its Working notes · earlier) rendered into its program's folder, found by program and AP-ID: a page that had a file is rendered into that same file (no diff when it was current), a page that sat inside another page gets a file of its own; the program's README marks each as archived to the Dock's file; one commit with an Archive line. A move out of the program changed nothing before this.,
+    #   comment=The checkpoint for an earlier-record Dock about to be archived: renders every page outside writer.lock (in-memory/render scratch), then applies into the program's folder under Repo.bulk() (a page that had a file keeps its file; a nested page gets its own file; README marks archived; one commit with an Archive line). When the program is gone (not_found), commits the pages alone under Repo.bulk().,
     # ]
     async def export_earlier(self, unit: Unit, *, reason: str, journal_through: str | None) -> Outcome:
         started = time.perf_counter()
@@ -865,6 +1117,7 @@ class Exporter:
             records = await self.source.records(unit.root_id)
             dock, _ = L.build_tree(records, unit.root_id)
             program = Unit("program", unit.program_root, unit.core)
+            self._dirs = None
             folder = self.find_folder(program)
             if folder is None:
                 first = await self.export_unit(program, reason=reason, journal_through=journal_through, full=True)
@@ -888,14 +1141,15 @@ class Exporter:
                 else:
                     pages.append((child, folder))
             repo_windows = L.windows_path(str(self.repo.path))
-            written, lines = [], []
+            extra_files: dict[str, bytes] = {}
+            lines = []
             for page, place_in in pages:
                 target = by_ident.get(L.ident(page.id, page.name)) or f"{place_in}/" + L.record_file_name(
                     page.created, page.id, page.name, parent_path=place_in, repo_windows=repo_windows)
                 body = await self.source.render(page.id)
                 state = "frozen" if L.is_frozen(page.name) else "live"
-                self.put(target, L.with_header(L.header(page.id, L.ap_of(page.name), unit.core, page.created, state),
-                                               body), written)
+                extra_files[target] = L.with_header(
+                    L.header(page.id, L.ap_of(page.name), unit.core, page.created, state), body)
                 lines.append(target)
             archive = unit.archive or "an archive file"
             number = EARLIER_NAME.search(L.name_text(dock.name))
@@ -904,27 +1158,43 @@ class Exporter:
                        "archive": archive, "lines": lines}
             program.folder = folder
             result = await self.export_unit(program, reason=reason, journal_through=journal_through,
-                                            extra_written=written, archived={p: archive for p in lines}, leaving=leaving)
+                                            extra_files=extra_files, archived={p: archive for p in lines},
+                                            leaving=leaving)
             if result.error and result.error_code == "not_found":
-                self.repo.add(written)  # the program itself is gone: commit the pages alone
-                result = Outcome(unit=unit.core, folder=folder)
-                result.commit = self.repo.commit(f"{unit.core} · {leaving['subject']}\n\n"
-                                                 + "".join(f"leaving  {p}\n" for p in lines)
-                                                 + f"\nReason: {reason}\nArchive: {archive}\n", allow_empty=True)
-                result.commits = 1
+                with self.repo.bulk():
+                    apply_started = time.perf_counter()
+                    self.repo.ensure_ref_lock_timeouts()
+                    if self.repo.staged():
+                        self.repo.reset_index()
+                    try:
+                        written_paths = sorted(extra_files)
+                        for rel in written_paths:
+                            self.repo.write(rel, extra_files[rel])
+                        self.repo.add(written_paths)  # the program itself is gone: commit the pages alone
+                        result = Outcome(unit=unit.core, folder=folder)
+                        result.commit = self.repo.commit(
+                            f"{unit.core} · {leaving['subject']}\n\n"
+                            + "".join(f"leaving  {p}\n" for p in lines)
+                            + f"\nReason: {reason}\nArchive: {archive}\n"
+                            + (f"Journal-Through: {journal_through}\n" if journal_through else ""),
+                            allow_empty=True,
+                        )
+                        result.commits = 1
+                    except BaseException:
+                        with contextlib.suppress(GitError):
+                            self.repo.reset_index()
+                        raise
+                    self._record_apply_time(time.perf_counter() - apply_started)
+                    self._drain_under_writer()
             if result.error:
                 raise ExportFailed(result.error, code=result.error_code)
             out.folder, out.commit = folder, result.commit
             out.commits += result.commits
-            out.changed, out.files, out.lines = result.changed, len(written), result.lines
+            out.changed, out.files, out.lines = result.changed, len(extra_files), result.lines
             return out
         except Exception as error:  # noqa: BLE001 — nothing half-committed; the archive is refused and retries
             out.error = f"{type(error).__name__}: {str(error)[:300]}"
             out.error_code = tool_error_code(error)
-            try:
-                self.repo.reset_index()
-            except GitError:
-                pass
             return out
         finally:
             out.seconds = round(time.perf_counter() - started, 2)
@@ -976,11 +1246,12 @@ class Exporter:
     #   id=oc-export@commit_artifact,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=Commit one artifact folder now, including tracked files gone from that folder, in a commit of its own: ‹ID› · HTML report · ‹name›, its paths, Reason, and the current Journal-Through so the tick's cursor is carried forward unchanged. The caller holds the repository's lock. Every existing file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). No other folder is staged. For a live program it brings existing artifacts forward; a removed artifact reaches Git on the next successful land, not an ordinary export.,
+    #   comment=Commit one artifact folder now, including tracked files gone from that folder, in a commit of its own under the caller's writer lock (Repo.foreground() via gitwriter's artifact applier or direct caller). Request-driven commits carry Request: <id> and no Journal-Through trailer. Every existing file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). No other folder is staged.,
     # ]
-    def commit_artifact(self, folder: Path, *, title: str, reason: str) -> str | None:
+    def commit_artifact(self, folder: Path, *, title: str, reason: str,
+                        request_id: str | None = None, carry_journal_through: bool = True) -> str | None:
         """One artifact folder (a report's, named by its identifier), committed now; the commit, or None when nothing
-        changed, including tracked removals inside this folder only. The caller holds the repository's lock (acquire)."""
+        changed, including tracked removals inside this folder only. The caller holds writer.lock."""
         folder = Path(folder)
         try:
             rel = folder.resolve().relative_to(self.repo.path.resolve())
@@ -1006,7 +1277,7 @@ class Exporter:
                               if not (self.repo.path / path).exists()])
             if not self.repo.staged():
                 return None
-            through = self.cursor()
+            through = self.cursor() if (carry_journal_through and not request_id) else None
             body = [f"{ident} · HTML report · {' '.join(str(title).split())}", ""]
             for line in self.repo.staged_names():
                 status, _, path = line.partition("\t")
@@ -1014,6 +1285,8 @@ class Exporter:
             body += ["", f"Reason: {' '.join(str(reason).split())}"]
             if through:
                 body.append(f"Journal-Through: {through}")
+            if request_id:
+                body.append(f"Request: {request_id}")
             return self.repo.commit("\n".join(body) + "\n")
         except Exception:
             self.repo.reset_index()
@@ -1136,6 +1409,204 @@ def timer(action: str) -> int:
     return 0
 
 
+# ============================================================================= S10.6 status record & churn_7d
+
+def _is_record_path(path: str) -> bool:
+    if not (path.startswith("programs/") or path.startswith("docks/")):
+        return False
+    if not path.endswith(".md") or "/artifacts/" in f"/{path}":
+        return False
+    leaf = path.rpartition("/")[2]
+    return leaf not in ("README.md", "PROGRAM.md", "CARD.md")
+
+
+def _program_ident_of(path: str) -> str:
+    parts = path.split("/")
+    if parts[0] == "programs" and len(parts) >= 5:
+        folder = parts[4] if parts[3] == "quick" and len(parts) >= 6 else parts[3]
+        ident = L.ident_in(folder)
+        if ident:
+            return ident
+    if parts[0] == "docks" and len(parts) >= 3:
+        return parts[1].split("--", 1)[0]
+    return parts[0]
+
+
+def compute_churn_7d(repo: Repo, *, now: float | None = None) -> dict:
+    """Count record files added and then deleted over the last 7 days (S10.6), plus bytes and top 5 programs."""
+    if not repo.exists() or not repo.head():
+        return {"files": 0, "bytes": 0, "top_programs": []}
+    now = time.time() if now is None else float(now)
+    since = datetime.fromtimestamp(now - CHURN_WINDOW_DAYS * 86400.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    code, raw = repo.git("log", "--reverse", f"--since={since}", "--diff-filter=AD",
+                         "--raw", "--no-abbrev", "--no-renames", "--format=", check=False)
+    if code != 0 or not raw:
+        return {"files": 0, "bytes": 0, "top_programs": []}
+    added: dict[str, str] = {}
+    churned: list[tuple[str, str]] = []
+    for line in raw.splitlines():
+        if not line.startswith(":"):
+            continue
+        meta, sep, path = line.partition("\t")
+        if not sep or not _is_record_path(path):
+            continue
+        fields = meta[1:].split()
+        if len(fields) < 5:
+            continue
+        old_sha, new_sha, status = fields[2], fields[3], fields[4]
+        if status.startswith("A"):
+            added[path] = new_sha
+        elif status.startswith("D") and path in added:
+            blob = old_sha if old_sha.strip("0") else added[path]
+            churned.append((path, blob))
+            added.pop(path, None)
+    if not churned:
+        return {"files": 0, "bytes": 0, "top_programs": []}
+    unique_blobs = list(dict.fromkeys(blob for _, blob in churned if blob and blob.strip("0")))
+    sizes: dict[str, int] = {}
+    if unique_blobs:
+        code, out = repo.git("cat-file", "--batch-check=%(objectname) %(objectsize)",
+                             input_text="\n".join(unique_blobs) + "\n", check=False)
+        if code == 0:
+            for row in out.splitlines():
+                sha, _, size_s = row.partition(" ")
+                if size_s.isdigit():
+                    sizes[sha] = int(size_s)
+    total_bytes = 0
+    by_prog: dict[str, dict] = {}
+    for path, blob in churned:
+        b = sizes.get(blob, 0)
+        total_bytes += b
+        prog = _program_ident_of(path)
+        entry = by_prog.setdefault(prog, {"program": prog, "files": 0, "bytes": 0})
+        entry["files"] += 1
+        entry["bytes"] += b
+    top = sorted(by_prog.values(), key=lambda r: (-r["bytes"], -r["files"], r["program"]))[:5]
+    return {"files": len(churned), "bytes": total_bytes, "top_programs": top}
+
+
+def _read_metric_samples(path: Path, field: str, cutoff: float, *, prune_before: float | None = None) -> list[float]:
+    if not path.is_file():
+        return []
+    kept_lines: list[str] = []
+    values: list[float] = []
+    try:
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for raw in raw_lines:
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        at = row.get("at")
+        val = row.get(field)
+        if isinstance(at, (int, float)) and isinstance(val, (int, float)):
+            if at >= cutoff:
+                values.append(float(val))
+            if prune_before is None or at >= prune_before:
+                kept_lines.append(raw)
+    if prune_before is not None and len(kept_lines) < len(raw_lines):
+        try:
+            side = path.with_name(f".{path.name}.tmp")
+            side.write_text(("\n".join(kept_lines) + "\n") if kept_lines else "", encoding="utf-8")
+            os.replace(side, path)
+        except OSError:
+            pass
+    return values
+
+
+def _pending_request_metrics(memory_state_dir: Path | None, now: float) -> tuple[int, float]:
+    if memory_state_dir is None:
+        return 0, 0.0
+    active_dir = Path(memory_state_dir) / "requests" / "active"
+    if not active_dir.is_dir():
+        return 0, 0.0
+    count = 0
+    oldest_s = 0.0
+    for entry in active_dir.iterdir():
+        if entry.name.startswith(".") or entry.suffix != ".json":
+            continue
+        try:
+            data = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("state") != "pending":
+            continue
+        count += 1
+        created_ms = data.get("created_at")
+        if isinstance(created_ms, (int, float)):
+            age = max(0.0, now - (created_ms / 1000.0))
+            oldest_s = max(oldest_s, age)
+    return count, oldest_s
+
+
+# @beacon[
+#   id=oc-export@write_status,
+#   slice_labels=opc-export,opc-stores,
+#   kind=ast,
+#   comment=Atomically writes ~/.local/state/opencode-companion/export/status.json after every export run (S10.6): folds 24h apply durations and Repo.foreground() waits, active pending request counts/age, 7-day record churn (churn_7d), and null-safe view_* fields until S10.5.,
+# ]
+def write_status(repo: Repo, *, ok: bool, run_s: float, error: str | None = None,
+                 memory_state_dir: Path | None = None, status_path: Path | None = None,
+                 now: float | None = None) -> dict:
+    """Write S10.6's status record atomically for S0's nexus:write and store:nexus-data lines."""
+    now = time.time() if now is None else float(now)
+    cutoff = now - METRICS_WINDOW_S
+    state_dir = repo.state_dir() if repo.exists() else None
+    apply_samples = (_read_metric_samples(state_dir / "apply-times.jsonl", "apply_s", cutoff,
+                                          prune_before=now - METRICS_PRUNE_AGE_S)
+                     if state_dir is not None else [])
+    wait_samples = (_read_metric_samples(state_dir / "foreground-waits.jsonl", "wait_s", cutoff)
+                    if state_dir is not None else [])
+    pending_count, oldest_s = _pending_request_metrics(memory_state_dir, now)
+    churn = compute_churn_7d(repo, now=now)
+    record = {
+        "at": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "ok": bool(ok),
+        "run_s": round(float(run_s), 3),
+        "applies": len(apply_samples),
+        "apply_s_p50": round(statistics.median(apply_samples), 4) if apply_samples else None,
+        "apply_s_max": round(max(apply_samples), 4) if apply_samples else None,
+        "foreground_wait_s_max": round(max(wait_samples), 4) if wait_samples else None,
+        "pending_requests": pending_count,
+        "oldest_request_s": round(oldest_s, 3),
+        "churn_7d": churn,
+        "view_head": None,
+        "view_behind_s": None,
+        "view_blocked": None,
+        "error": error,
+    }
+    target = Path(status_path) if status_path is not None else export_status_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    side = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    side.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(side, target)
+    return record
+
+
+def _memory_state_for_repo(repo: Repo) -> Path | None:
+    """Resolve the matching memory state_dir only when memory config targets this same nexus-data repo."""
+    override = os.environ.get("OC_MEMORY_STATE_DIR")
+    if override:
+        return Path(override)
+    if os.environ.get("OC_EXPORT_SETTINGS"):
+        # Isolated export settings (tests or scratch repos) must never inherit the live user's
+        # ~/.local/state/opencode-companion/memory through memory.config.load()'s settings fallback.
+        return None
+    try:
+        from memory import config as mem_config
+        cfg = mem_config.load()
+        nexus = Path(cfg["nexus_data"])
+        if nexus.resolve() == repo.path.resolve():
+            return Path(cfg["state_dir"])
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 # ============================================================================= the CLI
 
 def open_repo(settings: Settings, *, create: bool) -> Repo:
@@ -1153,23 +1624,31 @@ def open_repo(settings: Settings, *, create: bool) -> Repo:
     return repo
 
 
-async def acquire_async(repo: Repo, wait: float) -> None:
+@contextlib.asynccontextmanager
+async def _run_lock_async(repo: Repo, wait: float):
+    """Acquire run.lock (never writer.lock) asynchronously up to wait seconds; fails closed with Busy."""
     deadline = time.monotonic() + wait
+    cm = None
     while True:
+        cm = repo.run_lock(wait=False)
         try:
-            repo.lock()
-            return
+            cm.__enter__()
+            break
         except Busy:
             if time.monotonic() >= deadline:
                 raise
-            await asyncio.sleep(2)
+            await asyncio.sleep(0.1)
+    try:
+        yield repo
+    finally:
+        cm.__exit__(None, None, None)
 
 
 # @beacon[
 #   id=oc-export@checkpoint,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The delete checkpoint (one hook, fail closed): called first by oc_freeze.archive_delete with the archive's own Workflowy connection. Not set up (no settings file) → None, the delete goes through as today. Set up → waits for writer.lock (acquire_async: a try every 2 s, up to 600 s) and holds it through now(): every program and earlier-record Dock at, above or beneath the handle rendered and committed with an Archive line, else ExportFailed or Busy (a missing repository, a lock held past ten minutes, any failed render or commit).,
+#   comment=The delete checkpoint (one hook, fail closed): called first by oc_freeze.archive_delete with the archive's own Workflowy connection. Not set up → None. Set up → takes run.lock (never writer.lock) up to NOW_LOCK_WAIT and runs now(), which prepares each unit outside writer.lock and applies under Repo.bulk(); fails closed with ExportFailed or Busy.,
 # ]
 async def checkpoint(wf, handle: str, *, archive: str | None = None, reason: str | None = None):
     if not settings_path().exists():
@@ -1178,32 +1657,12 @@ async def checkpoint(wf, handle: str, *, archive: str | None = None, reason: str
     repo = Repo(settings.repository)
     if not repo.exists():
         raise ExportFailed(f"the export is set up but its repository {settings.repository} is missing")
-    await acquire_async(repo, NOW_LOCK_WAIT)
-    try:
+    async with _run_lock_async(repo, NOW_LOCK_WAIT):
         exporter = Exporter(repo, Source(wf, repo.state_dir() / "render"), settings,
-                            journal=Journal(journal_folder()), log=lambda *a: None)
+                            journal=Journal(journal_folder()), log=lambda *a: None,
+                            memory_state_dir=_memory_state_for_repo(repo))
         name = re.split(r"[\\/]", str(archive))[-1] if archive else None
         return await exporter.now(handle, reason or f"before the archive deletes {handle}", leaving=True, archive=name)
-    finally:
-        repo.unlock()
-
-
-# @beacon[
-#   id=oc-export@acquire,
-#   slice_labels=opc-export,
-#   kind=ast,
-#   comment=How export now and an HTML land wait for writer.lock (checkpoint uses its async twin, acquire_async): a non-blocking try every 2 s until the deadline (600 s for now and the checkpoint, 120 s for land), then Busy. No queue and no turn: a back-to-back export run can take the lock in the gap between tries.,
-# ]
-def acquire(repo: Repo, wait: float) -> None:
-    deadline = time.monotonic() + wait
-    while True:
-        try:
-            repo.lock()
-            return
-        except Busy:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(2)
 
 
 def print_outcomes(outcomes: list[Outcome]) -> None:
@@ -1231,42 +1690,82 @@ async def with_source(repo: Repo, settings: Settings, body, *, journal=True):
 #   id=oc-export@cmd_run,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The timer's entry (oc-export.service, every minute): tries writer.lock non-blocking (held by anyone: 'this tick skips', exit 0) and holds it for the whole run: the Workflowy connection, tick (each ripe unit's daemon reads, renders, writes on E:, staging and commit, then the cursor) and, once a night, the sweep with git gc; a foreground writer waiting meanwhile gets no turn. Released only when the run ends.,
+#   comment=The timer's entry (oc-export.service, every minute): takes run.lock non-blocking (skips when held), runs one-time S10.2 receipt migration and drains pending foreground requests before Workflowy connect, runs tick() and due sweep() (each unit prepares outside writer.lock and applies under Repo.bulk()), advances non-pending active requests outside writer.lock, writes S10.6 export/status.json, releases run.lock, and spawns idle-priority git gc after sweep outside both locks.,
 # ]
 def cmd_run(args) -> int:
     settings = load_settings()
     created = not settings.configured
     repo = open_repo(settings, create=True)
     try:
-        repo.lock()
+        run_cm = repo.run_lock(wait=False)
+        run_cm.__enter__()
     except Busy:
         print("another export is running: this tick skips")
         return 0
+    started = time.perf_counter()
+    mem_state = _memory_state_for_repo(repo)
+    ran_sweep = False
+    run_ok = True
+    run_error: str | None = None
+    outcomes: list[Outcome] = []
     try:
+        if mem_state is not None:
+            from memory import gitwriter
+            gitwriter.migrate_unsynced_runs_once(repo.path, mem_state)
+            Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
+
         async def body(exporter: Exporter):
-            outcomes = await exporter.tick()
+            nonlocal ran_sweep
+            if exporter.memory_state_dir is None and mem_state is not None:
+                exporter.memory_state_dir = mem_state
+            result = await exporter.tick()
             if args.sweep or (exporter.sweep_due() and not created):  # the creating run only sets the cursor
-                outcomes += await exporter.sweep("run --sweep" if args.sweep else "nightly sweep")
-            return outcomes
+                result += await exporter.sweep("run --sweep" if args.sweep else "nightly sweep")
+                ran_sweep = True
+            return result
+
         outcomes = asyncio.run(with_source(repo, settings, body))
+        if mem_state is not None:
+            from memory import gitwriter
+            gitwriter.advance_active(repo.path, mem_state)
+            Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
+            gitwriter.advance_active(repo.path, mem_state, spawn_deliverers=False)
         print_outcomes(outcomes)
-        return 1 if any(o.error for o in outcomes) else 0
+        failed = [o for o in outcomes if o.error]
+        if failed:
+            run_ok = False
+            run_error = "; ".join(f"{o.unit}: {o.error}" for o in failed)[:400]
+        return 1 if failed else 0
+    except Exception as error:  # noqa: BLE001
+        run_ok = False
+        run_error = f"{type(error).__name__}: {str(error)[:300]}"
+        raise
     finally:
-        repo.unlock()
+        with contextlib.suppress(Exception):
+            write_status(repo, ok=run_ok, run_s=time.perf_counter() - started, error=run_error,
+                         memory_state_dir=mem_state)
+        run_cm.__exit__(None, None, None)
+        if ran_sweep:
+            try:
+                repo.housekeeping(detach=True)
+            except Exception as error:  # noqa: BLE001
+                print(f"housekeeping: {error}", file=sys.stderr)
 
 
 def cmd_now(args) -> int:
     settings = load_settings()
     repo = open_repo(settings, create=False)
-    acquire(repo, NOW_LOCK_WAIT)
-    try:
-        outcomes = asyncio.run(with_source(repo, settings, lambda e: e.now(args.handle, args.reason)))
+    mem_state = _memory_state_for_repo(repo)
+    with repo.run_lock(wait_s=NOW_LOCK_WAIT):
+        async def body(exporter: Exporter):
+            if exporter.memory_state_dir is None and mem_state is not None:
+                exporter.memory_state_dir = mem_state
+            return await exporter.now(args.handle, args.reason)
+        outcomes = asyncio.run(with_source(repo, settings, body))
         print_outcomes(outcomes)
         if not outcomes:
             print(f"nothing exported at, above or beneath {args.handle}")
         return 0
-    finally:
-        repo.unlock()
 
 
 def cmd_dir(args) -> int:

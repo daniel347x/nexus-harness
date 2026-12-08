@@ -11,7 +11,7 @@ What is pinned, all through a fake MCP client that records every call (no networ
   * the dead `result_summary.warnings` read is gone: only top-level `warnings` reach the output;
   * `progress.*` and `result_summary.files_refreshed` are still printed;
   * exactly one launch per explicit targeted run, and the adopt step's job LIST call carries no `view`;
-  * repository-root calls plan mark to main from joined snapshot paths, use up to three FILE jobs or one FOLDER,
+  * repository-root calls plan mark to main and use one FOLDER job whose C11.2 daemon skips unchanged files,
     wait on cooldown and re-read the mark, publish success atomically, and do no daemon work for empty ranges;
   * an older daemon's `forbidden_parameter` refusal whose message names `view` logs ONE fallback line and every
     poll after it omits `view`; any other error — a different code, or `forbidden_parameter` for a different
@@ -19,7 +19,7 @@ What is pinned, all through a fake MCP client that records every call (no networ
   * folder mode keeps ONE probe file per folder, `zz_oc_map_refresh_probe.py`: every run rewrites it with a sentinel
     function that did not exist before, waits on that name, and never deletes the file (so no ghost FILE node and no
     `file_missing` from beacon.check); its name lands once in git's local `info/exclude` (the shared one for a linked
-    worktree); a refused launch puts the probe back exactly as it was; file mode never writes one.
+    worktree); a refused launch puts the probe back exactly as it was; --no-probe writes none.
 
 "Before" (RED) evidence — the base poller, which never sends `view` and still reads `result_summary.warnings`:
 
@@ -52,7 +52,7 @@ LAUNCH_JOB = "carto-refresh-folder-0123abcd"
 ADOPTED_JOB = "carto-refresh-folder-fedc9876"
 SENTINEL = "oc_test_sentinel"
 
-_NOTE_TEXT = json.dumps({"success": True, "name": "test node", "note": "Path: scripts"})
+_NOTE_TEXT = json.dumps({"success": True, "name": "test node", "note": "Observer fixture"})
 _GOOD_LAUNCH = {"success": True, "job_id": LAUNCH_JOB, "status": "running"}
 _RESOLVED = {"success": True, "match_count": 1}
 _FORBIDDEN_VIEW = {
@@ -242,7 +242,7 @@ def _completed(files_refreshed, warnings=None, summary_warnings=None) -> dict:
 
 
 def _run(mod, monkeypatch, capsys, *, polls, launch=None, adopt=None, resolve=None, timeout=600, poll=15,
-         mode="file", expect_symbol=SENTINEL, repo_path=None, manager=None) -> tuple[int, str, str, list]:
+         mode="folder", expect_symbol=SENTINEL, repo_path=None, manager=None) -> tuple[int, str, str, list]:
     wf = _FakeWorkflowy(launch=launch, polls=polls, adopt=adopt, resolve=resolve)
     clock = _FakeClock()
 
@@ -257,7 +257,7 @@ def _run(mod, monkeypatch, capsys, *, polls, launch=None, adopt=None, resolve=No
         node=NODE,
         mode=mode,
         repo_path=repo_path,
-        no_probe=False,
+        no_probe=expect_symbol is not None,
         expect_symbol=expect_symbol,
         timeout=timeout,
         poll=poll,
@@ -309,7 +309,7 @@ def _assert_one_launch(calls) -> None:
     launches = _launches(calls)
     assert len(launches) == 1, f"expected exactly one launch, got {launches}"
     assert launches[0].get("node_handle") == NODE
-    assert launches[0].get("mode") == "file"
+    assert launches[0].get("mode") == "folder"
 
 
 # ----------------------------------------------------------------------------------------------------------- the tests
@@ -332,8 +332,8 @@ def test_loop_asks_for_the_summary_view_and_completed_exits_zero(client, monkeyp
     assert "1/4 files" in out and "2/4 files" in out
     assert "files_refreshed=4" in out
     assert "sentinel resolved yes" in out
-    # file mode writes no probe and resolves the caller-supplied sentinel
-    assert not list(tmp_path.glob("zz_oc_map_refresh_probe*")), "file mode must never write a probe"
+    # --no-probe resolves the caller-supplied sentinel without writing a probe.
+    assert not list(tmp_path.glob("zz_oc_map_refresh_probe*")), "--no-probe must never write a probe"
     resolves = [p for f, v, p in calls if (f, v) == ("beacon", "resolve")]
     assert resolves and all(p.get("source_handle") == SENTINEL for p in resolves)
 
@@ -614,7 +614,7 @@ def test_restart_recovers_launch_or_poll_never_refires(client, adapter, monkeypa
             return _RESOLVED
         return json.loads(_NOTE_TEXT)
     peer.reader = read
-    args = argparse.Namespace(node=NODE, mode='file', repo_path=None, no_probe=True, expect_symbol=SENTINEL,
+    args = argparse.Namespace(node=NODE, mode='folder', repo_path=None, no_probe=True, expect_symbol=SENTINEL,
                               timeout=600, poll=0, dry_run=False)
     with serving(peer) as url:
         monkeypatch.setattr(client, 'Workflowy', lambda: adapter(url))
@@ -651,12 +651,7 @@ def test_unknown_launch_keeps_probe_and_never_adopts_or_refires(client, monkeypa
     assert 'do NOT re-fire' in capsys.readouterr().err
 
 
-# --------------------------------------------------------------------- P4 rev 2.6, C11.1: mark to main, entirely offline
-
-LEFT = "11111111-aaaa-bbbb-cccc-dddddddddddd"
-RIGHT = "22222222-aaaa-bbbb-cccc-dddddddddddd"
-GUIDE = "33333333-aaaa-bbbb-cccc-dddddddddddd"
-FOURTH = "44444444-aaaa-bbbb-cccc-dddddddddddd"
+# ---------------------------------------------------------- P4 rev 2.8, C11: mark to main, entirely offline
 
 
 @pytest.fixture(autouse=True)
@@ -697,17 +692,6 @@ def range_repo(tmp_path, monkeypatch):
     base = _git(repo, "rev-parse", "main")
     nodes = [
         {"id": NODE, "parent_id": None, "name": "[ap:MAPTEST] Source map", "note": f"Root: {repo}"},
-        {"id": "scripts", "parent_id": NODE, "name": "scripts", "note": "Path: scripts"},
-        {"id": "left", "parent_id": "scripts", "name": "left", "note": "Path: left"},
-        {"id": "right", "parent_id": "scripts", "name": "right", "note": "Path: right"},
-        {"id": LEFT, "parent_id": "left", "name": "twin.py", "note": "Path: twin.py"},
-        {"id": RIGHT, "parent_id": "right", "name": "twin.py", "note": "Path: twin.py"},
-        {"id": "docs", "parent_id": NODE, "name": "docs", "note": "Path: docs"},
-        {"id": GUIDE, "parent_id": "docs", "name": "guide.md", "note": "Path: guide.md"},
-        {"id": FOURTH, "parent_id": "scripts", "name": "fourth.py", "note": "Path: fourth.py"},
-        # Neither another map's basename nor a folder is the requested FILE node.
-        {"id": "other-map", "parent_id": None, "name": "Other map", "note": "Root: /elsewhere"},
-        {"id": "other-twin", "parent_id": "other-map", "name": "twin.py", "note": "Path: twin.py"},
     ]
     runtime = tmp_path / "daemon"
     account = runtime / "cartographer_jobs" / ".coherence" / ("a" * 32)
@@ -784,24 +768,23 @@ def _run_range(client, fixture, monkeypatch, capsys, *, wf=None, on_sleep=None, 
 
 
 def _planned(client, fixture):
-    return client.plan_range(fixture.repo, NODE, fixture.base, nodes=fixture.nodes)
+    return client.plan_range(fixture.repo, NODE, fixture.base)
 
 
-@pytest.mark.parametrize("paths,expected", [
-    (["scripts/left/twin.py"], [LEFT]),
-    (["scripts/left/twin.py", "scripts/right/twin.py"], [LEFT, RIGHT]),
-    (["scripts/left/twin.py", "scripts/right/twin.py", "docs/guide.md"], [GUIDE, LEFT, RIGHT]),
+@pytest.mark.parametrize("paths", [
+    ["scripts/left/twin.py"],
+    ["scripts/left/twin.py", "scripts/right/twin.py"],
+    ["scripts/left/twin.py", "scripts/right/twin.py", "docs/guide.md"],
 ])
-def test_c11_range_joins_path_segments_and_uses_file_nodes_through_three_files(client, range_repo, paths, expected):
+def test_c11_small_ranges_take_one_folder(client, range_repo, paths):
     target = _commit_changes(range_repo, *paths)
     plan = _planned(client, range_repo)
-    assert plan["through"] == target and plan["mode"] == "file"
-    assert [item["node_handle"] for item in plan["targets"]] == expected
-    assert all(item["mode"] == "file" for item in plan["targets"])
+    assert plan["through"] == target and plan["mode"] == "folder"
+    assert plan["targets"] == [{"node_handle": NODE, "mode": "folder"}]
 
 
-@pytest.mark.parametrize("change", ["four_files", "added", "removed", "renamed", "missing_node", "folder_not_file"])
-def test_c11_structural_large_or_unmapped_ranges_take_one_folder(client, range_repo, change):
+@pytest.mark.parametrize("change", ["four_files", "added", "removed", "renamed"])
+def test_c11_structural_or_large_ranges_take_one_folder(client, range_repo, change):
     if change == "four_files":
         _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py", "docs/guide.md", "scripts/fourth.py")
     elif change == "added":
@@ -812,14 +795,6 @@ def test_c11_structural_large_or_unmapped_ranges_take_one_folder(client, range_r
     elif change == "renamed":
         _git(range_repo.repo, "mv", "scripts/left/twin.py", "scripts/left/renamed.py")
         _git(range_repo.repo, "commit", "-m", "Rename mapped file")
-    else:
-        _commit_changes(range_repo, "scripts/left/twin.py")
-        if change == "missing_node":
-            range_repo.nodes[:] = [row for row in range_repo.nodes if row["id"] != LEFT]
-        else:
-            # A joined Path for the directory cannot stand in for the changed file.
-            row = next(row for row in range_repo.nodes if row["id"] == LEFT)
-            row["note"] = "Path: ."
     plan = _planned(client, range_repo)
     assert plan["mode"] == "folder"
     assert plan["targets"] == [{"node_handle": NODE, "mode": "folder"}]
@@ -831,10 +806,10 @@ def test_c11_excluded_changes_do_not_refresh_or_hide_mapped_markdown(client, ran
     assert plan["mode"] == "none" and plan["targets"] == []
     _commit_changes(range_repo, "docs/guide.md")
     plan = _planned(client, range_repo)
-    assert plan["mode"] == "file" and plan["targets"][0]["node_handle"] == GUIDE
+    assert plan["mode"] == "folder" and plan["targets"] == [{"node_handle": NODE, "mode": "folder"}]
 
 
-def test_c11_two_file_jobs_advance_the_mark_only_after_both_succeed_and_wait_one_grace(
+def test_c11_two_file_change_advances_the_mark_after_one_folder_and_its_probe(
         client, range_repo, monkeypatch, capsys):
     target = _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
     _seed_mark(range_repo)
@@ -846,28 +821,15 @@ def test_c11_two_file_jobs_advance_the_mark_only_after_both_succeed_and_wait_one
     wf = _RangeWorkflowy(range_repo, on_poll=before_terminal)
     code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
     assert code == 0, out + err
-    assert _launches(calls) == [{"node_handle": LEFT, "mode": "file"}, {"node_handle": RIGHT, "mode": "file"}]
-    assert observed == [range_repo.base, range_repo.base]
-    assert sleeps.count(client.BLIND_GRACE_S) == 1
-    assert not _sentinels(calls) and not (range_repo.repo / client.PROBE_NAME).exists()
+    assert _launches(calls) == [{"node_handle": NODE, "mode": "folder"}]
+    assert observed == [range_repo.base]
+    assert client.BLIND_GRACE_S not in sleeps
+    assert _sentinels(calls) and (range_repo.repo / client.PROBE_NAME).exists()
     record = json.loads(range_repo.mark.read_text())
     assert set(record) == {"at", "ok", "refreshed_through", "mode", "error"}
     assert record["ok"] is True and record["error"] is None
-    assert record["refreshed_through"] == target and record["mode"] == "file"
-    assert record["at"].endswith("Z") and "folder_refreshes=0" in out
-
-
-def test_c11_failed_later_file_never_advances_the_mark(client, range_repo, monkeypatch, capsys):
-    _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
-    _seed_mark(range_repo)
-    wf = _RangeWorkflowy(range_repo, polls=[_completed(1), {"status": "failed", "error": {
-        "code": "test_failure", "message": "The second file failed",
-    }}])
-    code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
-    assert code == 4, out + err
-    assert len(_launches(calls)) == 2
-    assert json.loads(range_repo.mark.read_text())["refreshed_through"] == range_repo.base
-    assert client.BLIND_GRACE_S not in sleeps
+    assert record["refreshed_through"] == target and record["mode"] == "folder"
+    assert record["at"].endswith("Z") and "folder_refreshes=1" in out
 
 
 @pytest.mark.parametrize("initial_mark", [False, True], ids=["first_call", "added_file"])
@@ -909,18 +871,17 @@ def test_c11_cooldown_wait_rereads_mark_and_exits_zero_when_another_call_covered
     assert json.loads(range_repo.mark.read_text())["refreshed_through"] == target
 
 
-def test_c11_later_file_cooldown_waits_then_takes_one_folder(client, range_repo, monkeypatch, capsys):
+def test_c11_folder_cooldown_waits_then_takes_one_folder(client, range_repo, monkeypatch, capsys):
     target = _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
     _seed_mark(range_repo)
     refused = {"success": False, "error": {
         "code": "cooldown_active", "message": "Cooling down", "retry_after": 67,
     }}
-    wf = _RangeWorkflowy(range_repo, launches=[_GOOD_LAUNCH, refused, _GOOD_LAUNCH])
+    wf = _RangeWorkflowy(range_repo, launches=[refused, _GOOD_LAUNCH])
     code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
     assert code == 0, out + err
     assert _launches(calls) == [
-        {"node_handle": LEFT, "mode": "file"}, {"node_handle": RIGHT, "mode": "file"},
-        {"node_handle": NODE, "mode": "folder"},
+        {"node_handle": NODE, "mode": "folder"}, {"node_handle": NODE, "mode": "folder"},
     ]
     assert 67 in sleeps and "folder_refreshes=1" in out
     assert json.loads(range_repo.mark.read_text())["refreshed_through"] == target
@@ -941,7 +902,7 @@ def test_c11_cooldown_without_coverage_replans_from_the_new_mark(client, range_r
 
     code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf, on_sleep=another_call)
     assert code == 0, out + err
-    assert _launches(calls) == [{"node_handle": LEFT, "mode": "file"}, {"node_handle": RIGHT, "mode": "file"}]
+    assert _launches(calls) == [{"node_handle": NODE, "mode": "folder"}, {"node_handle": NODE, "mode": "folder"}]
     assert json.loads(range_repo.mark.read_text())["refreshed_through"] == target
 
 
@@ -963,7 +924,7 @@ def test_c11_dry_run_reads_snapshot_but_writes_no_probe_or_mark(client, range_re
     assert not _launches(calls) and not sleeps
     assert range_repo.mark.read_bytes() == before
     assert not (range_repo.repo / client.PROBE_NAME).exists()
-    assert LEFT in out and "DRY RUN" in out
+    assert NODE in out and "DRY RUN" in out
 
 
 def test_c11_ignore_edit_is_a_folder_refresh_even_when_it_excludes_itself(client, range_repo, monkeypatch, capsys):
@@ -1027,23 +988,25 @@ def test_c11_mark_never_regresses_when_another_call_covers_newer_main(client, ra
     code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf)
     assert code == 0, out + err
     assert newer and newer[0] != target
-    assert _launches(calls) == [{"node_handle": LEFT, "mode": "file"}]
+    assert _launches(calls) == [{"node_handle": NODE, "mode": "folder"}]
     assert json.loads(range_repo.mark.read_text())["refreshed_through"] == newer[0]
 
 
-@pytest.mark.parametrize("cache_only", [False, True], ids=["later_job_running", "final_cache_grace"])
+@pytest.mark.parametrize("cache_only", [False, True], ids=["folder_job_running", "final_cache_grace"])
 def test_c11_timeout_only_marks_a_completely_refreshed_range(
         client, range_repo, monkeypatch, capsys, cache_only):
     target = _commit_changes(range_repo, "scripts/left/twin.py", "scripts/right/twin.py")
     _seed_mark(range_repo)
-    polls = [_completed(1), _completed(1) if cache_only else _running(0, 1)]
+    polls = [_completed(2) if cache_only else _running(0, 2)]
     wf = _RangeWorkflowy(range_repo, polls=polls)
+    if cache_only:
+        wf.resolve = [{"success": True, "match_count": 0}]
     code, out, err, calls, sleeps = _run_range(client, range_repo, monkeypatch, capsys, wf=wf, timeout=3)
     assert code == (0 if cache_only else 5), out + err
     record = json.loads(range_repo.mark.read_text())
     assert record["refreshed_through"] == (target if cache_only else range_repo.base)
     assert record["ok"] is cache_only
-    assert len(_launches(calls)) == 2
+    assert len(_launches(calls)) == 1
 
 
 def test_c11_unknown_range_launch_stops_without_another_job_or_mark_advance(
@@ -1085,6 +1048,6 @@ def test_c11_bursts_need_at_most_one_folder_and_current_calls_do_no_work(client,
     assert _launches(first[3]) == [{"node_handle": NODE, "mode": "folder"}]
     assert _launches(burst[3]) == [{"node_handle": NODE, "mode": "folder"}]
     assert same[3] == covered[3] == []
-    assert _launches(small[3]) == [{"node_handle": LEFT, "mode": "file"}, {"node_handle": RIGHT, "mode": "file"}]
+    assert _launches(small[3]) == [{"node_handle": NODE, "mode": "folder"}]
     assert "folder_refreshes=1" in first[1] and "folder_refreshes=1" in burst[1]
-    assert "folder_refreshes=0" in small[1]
+    assert "folder_refreshes=1" in small[1]

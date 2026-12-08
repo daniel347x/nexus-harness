@@ -213,7 +213,6 @@ class Rendering(unittest.TestCase):
         code, out, histories, modal, roots = self.render(sessions, recent=2)
         self.assertEqual(code, 0)
         self.assertIn("2 of 2 logical entries", out)
-        self.assertIn("not creation", out)
         self.assertEqual([c.args[0] for c in histories.call_args_list], [s["id"] for s in cs] + ["other"])
         self.assertEqual(out.count("Program [ap:PROG01]"), 1)
         self.assertIn("worker", out)
@@ -235,7 +234,7 @@ class Rendering(unittest.TestCase):
         _, out, h, _, _ = self.render(sessions, recent=2, title=["Manager-Session-169"])
         self.assertEqual([c.args[0] for c in h.call_args_list], ["m", "lead"])
         manager_block = out.split("Manager-Session-169 · conversation")[1]
-        self.assertNotIn("workers/helpers:", manager_block.split(V.RULE)[0])
+        self.assertNotIn("workers/helpers:", manager_block.split("\n\nQuick job")[0])
 
     def test_recent_filters_before_n_and_combined_manager_selectors_do_not_consume_slots(self):
         sessions = [session(f"m{i}", f"Manager-Session-{i}", updated=100 + i, agent="manager") for i in range(3)]
@@ -261,7 +260,7 @@ class Rendering(unittest.TestCase):
         blocks = out.split("  ▶ ")[1:]
         self.assertEqual(len(blocks), 5)
         for block in blocks:
-            body = block.split(V.RULE)[0]
+            body = block.split("\n\nProgram [ap:")[0]
             for line in body.splitlines()[1:]:
                 if line:
                     self.assertTrue(line.startswith("  "), repr(line))
@@ -272,8 +271,8 @@ class Rendering(unittest.TestCase):
             self.assertIn("      [", body)
         self.assertIn("    workers/helpers: 1", out)
         self.assertIn("      · worker", out)
-        self.assertIn(V.RULE + "\nProgram [ap:OTHER1]", out)
-        self.assertFalse(any(line.startswith("  " + V.RULE) for line in out.splitlines()))
+        self.assertIn("\n\nProgram [ap:OTHER1]", out)
+        self.assertNotIn(V.RULE, out)
 
     def test_remaining_workers_and_job_lead_nested_full_multiline_tail_also_nested(self):
         sessions = [conductor(i, updated=i) for i in range(1, 9)]

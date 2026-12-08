@@ -3024,7 +3024,7 @@ def _neon_read_card(host, eid, health, *, wait=False):
 
 
 def _restore_antigravity(original, sources, host, item):
-    """Restore a Neon original's run folder and native files without replacement, then call paged reinstate (P4 §6.1 N1.3)."""
+    """Restore a Neon original's files without replacement, then call paged reinstate (P4 §6.1 N1.3); an execution-only original sends one empty records page, with running totals checked before commit."""
     if host is None:
         from oc_backend import HostConnection, host_socket
         host = HostConnection(host_socket())
@@ -3085,19 +3085,33 @@ def _restore_antigravity(original, sources, host, item):
     if not already_live:
         live_early = False
         non_exec = [r for r in original['records'] if not (r['kind'] == 'execution' and r['record_key'] == '')]
-        for batch in _neon_reinstate_pages(non_exec):
-            page_ans = host.call('reinstate', execution_id=eid, part='records', rows=batch, wait=True)
-            if isinstance(page_ans, dict) and page_ans.get('reinstated') is False and page_ans.get('from') == 'live':
-                live_early = True
-                answer = page_ans
-                break
-        if not live_early:
-            for batch in _neon_reinstate_pages(original['events']):
-                page_ans = host.call('reinstate', execution_id=eid, part='events', rows=batch, wait=True)
+        sent = {'records': 0, 'events': 0}
+        for part, rows in (('records', non_exec), ('events', original['events'])):
+            pages = _neon_reinstate_pages(rows) if rows or part != 'records' or original['events'] else [[]]
+            for batch in pages:
+                page_ans = host.call('reinstate', execution_id=eid, part=part, rows=batch, wait=True)
                 if isinstance(page_ans, dict) and page_ans.get('reinstated') is False and page_ans.get('from') == 'live':
                     live_early = True
                     answer = page_ans
                     break
+                sent[part] += len(batch)
+                restored = page_ans.get('restored') if isinstance(page_ans, dict) else None
+                got_records = restored.get('records') if isinstance(restored, dict) else None
+                got_events = restored.get('events') if isinstance(restored, dict) else None
+                if (type(got_records) is not int or type(got_events) is not int
+                        or got_records != sent['records'] or got_events != sent['events']):
+                    item.update(
+                        outcome='failed',
+                        host=page_ans,
+                        detail=(
+                            f'files are back; host reinstate running totals mismatch on {part} page '
+                            f'(expected records={sent["records"]}, events={sent["events"]}; '
+                            f'host reported {restored!r}); commit not sent; run the same command again'
+                        ),
+                    )
+                    return []
+            if live_early:
+                break
         if not live_early:
             answer = host.call('reinstate', execution_id=eid, commit={'record': record}, wait=True)
         item['host'] = answer
@@ -4176,7 +4190,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         agy_ops = health.get('antigravity_operations') or []
         forget = 'forget' in implemented
         forget_neon = 'forget_neon' in implemented
-        host_caps = {'forget': forget, 'forget_neon': forget_neon,
+        hold_advertised = 'hold' in implemented
+        host_caps = {'forget': forget, 'forget_neon': forget_neon, 'hold': hold_advertised,
                      'export_original': 'export_original' in agy_ops,
                      'antigravity_operations': list(agy_ops),
                      'state_root': health.get('state_root')}
@@ -4826,7 +4841,7 @@ def _moved_since_verified(con, sources, rows, removed):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions across Claude, OpenCode and Neon: serialize maintenance, not captures. Lock each removal closure through fresh verification, originals, deletion/forget (Claude and Neon route to Host.forget; Neon observes tombstone card forgotten without pending) and stamping; reread OpenCode time.updated just before DELETE. Pack a program's bookkeeping after all its conversations are observed trimmed.,
+#   comment=The ONE trim executor for prune/sweep/sessions across Claude, OpenCode and Neon: serialize maintenance, not captures. Lock each removal closure through fresh verification, originals, deletion/forget (Claude and Neon route to Host.forget passing History's typed decider('history', 'trim:<plan id>') when hold is advertised; Neon observes tombstone card forgotten without pending) and stamping; reread OpenCode time.updated just before DELETE. Pack a program's bookkeeping after all its conversations are observed trimmed.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
@@ -4992,7 +5007,11 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                             result['deleted'].extend(_mark_pruned(con, removed))
                     else:
                         try:
-                            answer = host.call('forget', execution_ids=[row['id']], wait=True)   # an explicit control
+                            forget_kwargs = {}
+                            if plan.get('host', {}).get('hold'):
+                                from session_card import decider as card_decider
+                                forget_kwargs['decider'] = card_decider('history', f'trim:{Path(path).stem}')
+                            answer = host.call('forget', execution_ids=[row['id']], wait=True, **forget_kwargs)   # an explicit control
                         except Exception as error:
                             from claude_headless.errors import UNKNOWN_METHOD, error_code
                             if error_code(error) != UNKNOWN_METHOD or getattr(error, 'lost', False):

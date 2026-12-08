@@ -357,3 +357,338 @@ async function probe(metaContent) {{
     data = json.loads(proc.stdout)
     assert data["withMeta"] == [f"/src/companion/{commit}/dictation-worklet.js"]
     assert data["noMeta"] == ["/dictation-worklet.js"]
+
+
+def _build_use_time_harness(tmp_path: Path):
+    """Build C0/N0 snapshots with an imported scripts/ producer so browser-only, server-only,
+    imported-producer, paired-hold, and iframe-pin behaviors all exercise real HTTP routes."""
+    index_v0 = (
+        '<!doctype html><html><head>'
+        '<link rel="stylesheet" href="/style.css">'
+        '<script src="page-source.js"></script>'
+        '<script src="app.js"></script>'
+        '</head><body><div id="v">index-c0</div></body></html>'
+    )
+    glimpse_v0 = (
+        '<!doctype html><html><head>'
+        '<link rel="stylesheet" href="/nexus-md/katex/katex.min.css">'
+        '<script src="/nexus-md/marked.min.js"></script>'
+        '<script src="/glimpse.js"></script>'
+        '</head><body><div id="g">glimpse-c0</div></body></html>'
+    )
+    harness = build_published_source_harness(
+        tmp_path,
+        extra_companion_files={
+            "transcription-pane/server.py": (
+                "def route_cards():\n"
+                "    import program_cards\n"
+                "    return program_cards.build()\n"
+            ),
+            "scripts/program_cards.py": "def build():\n    return {'v': 0}\n",
+            "scripts/oc_desk.py": "def desk_only():\n    return 0\n",
+            "transcription-pane/static/index.html": index_v0,
+            "transcription-pane/static/glimpse.html": glimpse_v0,
+            "transcription-pane/static/page-source.js": "/* ps-c0 */\n",
+            "transcription-pane/static/app.js": "console.log('app-c0');\n",
+            "transcription-pane/static/style.css": "body{color:#000}\n",
+            "transcription-pane/static/glimpse.js": "console.log('glimpse-c0');\n",
+            "chrome-extension/codenomad-session-watcher/tool-record-text.js": "/* w-c0 */\n",
+            "chrome-extension/codenomad-session-watcher/tool-preview-core.js": "/* p-c0 */\n",
+        },
+        extra_nexus_files={
+            "workflowy-glimpse-cache/marked.min.js": "/* marked-n0 */\n",
+            "workflowy-glimpse-cache/katex/katex.min.css": ".katex{content:'n0'}\n",
+            "workflowy-glimpse-cache/katex/fonts/KaTeX_Main-Regular.woff2": b"woff2-n0",
+        },
+    )
+    store = published_source.SourceStore(
+        {
+            "opencode-companion": harness.primary,
+            "workflowy-nexus-mcp-tools": harness.nexus_primary,
+        },
+        root=harness.runtime_root,
+    )
+    c0 = store.materialize("opencode-companion", harness.initial_commit)
+    n0 = store.materialize("workflowy-nexus-mcp-tools", harness.initial_nexus_commit)
+    return harness, store, c0, n0
+
+
+def test_browser_only_reload_serves_newest_pair_without_restart(tmp_path: Path) -> None:
+    """Browser-only companion change (+ unimported CLI script change) and NEXUS update go live on reload
+    with no restart notice, while /api/pane-quiet preserves startup C0/N0 and reports newest page_source."""
+    harness, store, c0, n0 = _build_use_time_harness(tmp_path)
+    httpd, port = _start_server(store, c0.to_dict(), n0.to_dict())
+    try:
+        # Advance companion browser files + unimported scripts/oc_desk.py (no server-executing Python change).
+        c1_sha = harness.commit_and_push_from_worktree(
+            {
+                "transcription-pane/static/index.html": (
+                    '<!doctype html><html><head><script src="app.js"></script></head>'
+                    '<body><div id="v">index-c1-newest</div></body></html>'
+                ),
+                "transcription-pane/static/app.js": "console.log('app-c1');\n",
+                "scripts/oc_desk.py": "def desk_only():\n    return 1\n",
+            },
+            message="browser-only + oc_desk change",
+        )
+        # Dirty primary checkout with poison HTML — must NEVER be served.
+        harness.dirty_primary({
+            "transcription-pane/static/index.html": "<html><head></head><body>DIRTY_CHECKOUT</body></html>",
+        })
+        # Advance NEXUS local origin/main to N1.
+        n1_sha = harness.push_remote_only(
+            {"workflowy-glimpse-cache/marked.min.js": "/* marked-n1 */\n"},
+            message="advance nexus to n1",
+            nexus=True,
+        )
+        subprocess.run(["git", "-C", str(harness.nexus_primary), "fetch", "--quiet", "origin", "main"], check=True)
+
+        st, _h, body = _http_req(port, "GET", "/")
+        assert st == 200
+        html = body.decode("utf-8")
+        assert "index-c1-newest" in html
+        assert "DIRTY_CHECKOUT" not in html
+        assert f'<meta name="opc-companion-commit" content="{c1_sha}">' in html
+        assert f'<meta name="opc-nexus-commit" content="{n1_sha}">' in html
+        assert f'src="/src/companion/{c1_sha}/app.js"' in html
+        assert "opc-page-restart-required" not in html
+
+        # Serving the newly stamped companion & NEXUS assets works immediately.
+        st_js, _, b_js = _http_req(port, "GET", f"/src/companion/{c1_sha}/app.js")
+        assert st_js == 200 and b"app-c1" in b_js
+        st_nx, _, b_nx = _http_req(port, "GET", f"/src/nexus/{n1_sha}/marked.min.js")
+        assert st_nx == 200 and b"marked-n1" in b_nx
+
+        # /api/pane-quiet preserves startup C0/N0 and reports additive page_source.
+        st_q, _, b_q = _http_req(port, "GET", "/api/pane-quiet")
+        assert st_q == 200
+        q = json.loads(b_q.decode("utf-8"))
+        assert q["companion_source"]["commit"] == c0.commit
+        assert q["nexus_source"]["commit"] == n0.commit
+        assert q["page_source"] == {
+            "served_companion_commit": c1_sha,
+            "latest_companion_commit": c1_sha,
+            "served_nexus_commit": n1_sha,
+            "latest_nexus_commit": n1_sha,
+            "restart_required": False,
+            "changed_server_files": [],
+        }
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_server_only_change_holds_c0_n0_quietly_without_notice(tmp_path: Path) -> None:
+    """When server-executing Python changed but neither companion browser assets nor NEXUS changed,
+    hold (C0, N0) cleanly with restart_required=False and zero restart notice meta."""
+    harness, store, c0, n0 = _build_use_time_harness(tmp_path)
+    httpd, port = _start_server(store, c0.to_dict(), n0.to_dict())
+    try:
+        c1_sha = harness.commit_and_push_from_worktree(
+            {"transcription-pane/server.py": "def route_cards():\n    import program_cards\n    return {'v': 99}\n"},
+            message="server python only",
+        )
+        st, _, body = _http_req(port, "GET", "/")
+        assert st == 200
+        html = body.decode("utf-8")
+        assert f'<meta name="opc-companion-commit" content="{c0.commit}">' in html
+        assert f'<meta name="opc-nexus-commit" content="{n0.commit}">' in html
+        assert "opc-page-restart-required" not in html
+
+        st_q, _, b_q = _http_req(port, "GET", "/api/pane-quiet")
+        q = json.loads(b_q.decode("utf-8"))
+        assert st_q == 200
+        assert q["page_source"]["served_companion_commit"] == c0.commit
+        assert q["page_source"]["latest_companion_commit"] == c1_sha
+        assert q["page_source"]["restart_required"] is False
+        assert q["page_source"]["changed_server_files"] == ["transcription-pane/server.py"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_imported_scripts_producer_and_browser_change_holds_with_notice(tmp_path: Path) -> None:
+    """Tower landing obligation [ap:MRTMOM]: when ONLY an imported scripts/ producer (scripts/program_cards.py)
+    and a browser file change — with ZERO transcription-pane/*.py edits — the real HTTP route MUST hold (C0, N0)
+    and stamp the restart-required notice. Narrowing the predicate to transcription-pane/*.py is its failing mutation."""
+    harness, store, c0, n0 = _build_use_time_harness(tmp_path)
+    httpd, port = _start_server(store, c0.to_dict(), n0.to_dict())
+    try:
+        c1_sha = harness.commit_and_push_from_worktree(
+            {
+                "scripts/program_cards.py": "def build():\n    return {'v': 1, 'new_field': True}\n",
+                "transcription-pane/static/app.js": "console.log('reads new_field');\n",
+            },
+            message="imported scripts producer + browser reader",
+        )
+        st, _, body = _http_req(port, "GET", "/")
+        assert st == 200
+        html = body.decode("utf-8")
+        assert "index-c0" in html
+        assert f'<meta name="opc-companion-commit" content="{c0.commit}">' in html
+        assert f'<meta name="opc-nexus-commit" content="{n0.commit}">' in html
+        assert '<meta name="opc-page-restart-required" content="1">' in html
+        assert f'<meta name="opc-latest-companion-commit" content="{c1_sha}">' in html
+        assert '<meta name="opc-changed-server-files" content="scripts/program_cards.py">' in html
+        assert f'src="/src/companion/{c0.commit}/app.js"' in html
+        assert f'src="/src/companion/{c1_sha}/app.js"' not in html
+
+        st_q, _, b_q = _http_req(port, "GET", "/api/pane-quiet")
+        q = json.loads(b_q.decode("utf-8"))
+        assert st_q == 200
+        assert q["page_source"]["restart_required"] is True
+        assert q["page_source"]["changed_server_files"] == ["scripts/program_cards.py"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_server_mismatch_holds_paired_c0_n0_never_mixing_c0_with_n1(tmp_path: Path) -> None:
+    """Tower landing obligation [ap:MRTMOM]: when server-executing code changed and NEXUS also advanced N0 -> N1,
+    the real HTTP route holds BOTH companion and NEXUS at startup pair (C0, N0) — NEVER stamping N1 onto held C0 HTML."""
+    harness, store, c0, n0 = _build_use_time_harness(tmp_path)
+    httpd, port = _start_server(store, c0.to_dict(), n0.to_dict())
+    try:
+        # Case A: server Python changed + NEXUS renderer changed (even with zero companion static edits).
+        c1_sha = harness.commit_and_push_from_worktree(
+            {"transcription-pane/server.py": "def route_cards():\n    import program_cards\n    return {'v': 2}\n"},
+            message="server python changed",
+        )
+        n1_sha = harness.push_remote_only(
+            {"workflowy-glimpse-cache/marked.min.js": "/* marked-n1-new-api */\n"},
+            message="advance nexus renderer",
+            nexus=True,
+        )
+        subprocess.run(["git", "-C", str(harness.nexus_primary), "fetch", "--quiet", "origin", "main"], check=True)
+
+        st, _, body = _http_req(port, "GET", "/glimpse.html")
+        assert st == 200
+        html = body.decode("utf-8")
+        assert f'<meta name="opc-companion-commit" content="{c0.commit}">' in html
+        assert f'<meta name="opc-nexus-commit" content="{n0.commit}">' in html
+        assert f'<meta name="opc-nexus-commit" content="{n1_sha}">' not in html
+        assert f'src="/src/nexus/{n0.commit}/marked.min.js"' in html
+        assert f'src="/src/nexus/{n1_sha}/marked.min.js"' not in html
+        assert '<meta name="opc-page-restart-required" content="1">' in html
+        assert f'<meta name="opc-latest-companion-commit" content="{c1_sha}">' in html
+        assert f'<meta name="opc-latest-nexus-commit" content="{n1_sha}">' in html
+
+        # Case B: companion browser also changes -> still paired (C0, N0) hold.
+        c2_sha = harness.commit_and_push_from_worktree(
+            {"transcription-pane/static/glimpse.js": "console.log('glimpse-c2');\n"},
+            message="browser glimpse.js changed too",
+        )
+        st2, _, body2 = _http_req(port, "GET", "/glimpse.html")
+        assert st2 == 200
+        html2 = body2.decode("utf-8")
+        assert f'<meta name="opc-companion-commit" content="{c0.commit}">' in html2
+        assert f'<meta name="opc-nexus-commit" content="{n0.commit}">' in html2
+        assert f'src="/src/nexus/{n0.commit}/marked.min.js"' in html2
+        assert f'<meta name="opc-latest-companion-commit" content="{c2_sha}">' in html2
+        assert f'<meta name="opc-latest-nexus-commit" content="{n1_sha}">' in html2
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_iframe_commit_pins_interim_loads_and_incompatible_pin_ignore(tmp_path: Path) -> None:
+    """Post-activation iframe ?_c=&_n= pins honor materialized server-compatible commits without Git materialization;
+    unpinned interim loads get current compatible pair; invalid, unmaterialized, or incompatible pins are cleanly ignored."""
+    harness, store, c0, n0 = _build_use_time_harness(tmp_path)
+    # Materialize C1 (browser-only, compatible with C0) and N1.
+    c1_sha = harness.commit_and_push_from_worktree(
+        {"transcription-pane/static/glimpse.html": '<!doctype html><html><head><script src="/glimpse.js"></script></head><body>glimpse-c1</body></html>'},
+        message="browser-only c1",
+    )
+    n1_sha = harness.push_remote_only(
+        {"workflowy-glimpse-cache/marked.min.js": "/* marked-n1 */\n"},
+        message="nexus n1",
+        nexus=True,
+    )
+    subprocess.run(["git", "-C", str(harness.nexus_primary), "fetch", "--quiet", "origin", "main"], check=True)
+    c1 = store.materialize("opencode-companion", c1_sha)
+    n1 = store.materialize("workflowy-nexus-mcp-tools", n1_sha)
+
+    # Create an unmaterialized browser-only commit C_unmat (in Git, NOT in runtime store).
+    c_unmat = harness.commit_and_push_from_worktree(
+        {"transcription-pane/static/glimpse.js": "/* unmat */\n"},
+        message="unmaterialized c_unmat",
+    )
+    # Advance to materialized C2 (browser-only, compatible with C0) as newest origin/main.
+    c2_sha = harness.commit_and_push_from_worktree(
+        {"transcription-pane/static/glimpse.html": '<!doctype html><html><head><script src="/glimpse.js"></script></head><body>glimpse-c2</body></html>'},
+        message="browser-only c2",
+    )
+    c2 = store.materialize("opencode-companion", c2_sha)
+
+    # Also materialize an incompatible commit C_incompat (different server.py) and reset origin/main back to C2.
+    c_incompat_sha = harness.commit_and_push_from_worktree(
+        {"transcription-pane/server.py": "def route_cards():\n    return {'incompat': True}\n"},
+        message="incompatible server commit",
+    )
+    store.materialize("opencode-companion", c_incompat_sha)
+    subprocess.run(["git", "-C", str(harness.primary), "update-ref", "refs/remotes/origin/main", c2_sha], check=True)
+
+    httpd, port = _start_server(store, c0.to_dict(), n0.to_dict())
+    try:
+        with patch.object(store, "materialize", side_effect=AssertionError("pin must never materialize")):
+            # 1. Valid materialized compatible pin (C1, N0) serves pinned (C1, N0) even though newest is (C2, N1).
+            st_pin, _, b_pin = _http_req(port, "GET", f"/glimpse.html?_c={c1.commit}&_n={n0.commit}")
+            assert st_pin == 200
+            h_pin = b_pin.decode("utf-8")
+            assert "glimpse-c1" in h_pin
+            assert f'<meta name="opc-companion-commit" content="{c1.commit}">' in h_pin
+            assert f'<meta name="opc-nexus-commit" content="{n0.commit}">' in h_pin
+
+            # 2. Unpinned interim load serves current compatible newest (C2, N1).
+            st_cur, _, b_cur = _http_req(port, "GET", "/glimpse.html")
+            assert st_cur == 200
+            h_cur = b_cur.decode("utf-8")
+            assert "glimpse-c2" in h_cur
+            assert f'<meta name="opc-companion-commit" content="{c2.commit}">' in h_cur
+            assert f'<meta name="opc-nexus-commit" content="{n1.commit}">' in h_cur
+
+            # 3. Invalid, unmaterialized, and server-incompatible pins all return HTTP 200 serving (C2, N1).
+            for bad_q in (
+                "?_c=not-a-sha",
+                f"?_c={c_unmat}",
+                f"?_c={c_incompat_sha}&_n={n0.commit}",
+            ):
+                st_bad, _, b_bad = _http_req(port, "GET", f"/glimpse.html{bad_q}")
+                assert st_bad == 200, f"expected 200 for {bad_q}, got {st_bad}"
+                h_bad = b_bad.decode("utf-8")
+                assert f'<meta name="opc-companion-commit" content="{c2.commit}">' in h_bad
+                assert f'<meta name="opc-nexus-commit" content="{n1.commit}">' in h_bad
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_source_error_returns_503_on_html_and_200_on_pane_quiet_and_missing_html_404(tmp_path: Path) -> None:
+    """Missing refs/remotes/origin/main fails HTML with 503 (zero checkout/STATIC fallback) while /api/pane-quiet
+    still returns 200 so start.sh restart can recover; missing HTML in a SourceStore snapshot returns 404."""
+    harness, store, c0, n0 = _build_use_time_harness(tmp_path)
+    httpd, port = _start_server(store, c0.to_dict(), n0.to_dict())
+    try:
+        # m.html is absent from our synthetic C0 snapshot: MUST return 404, never silently serve STATIC/m.html.
+        st_404, _, _ = _http_req(port, "GET", "/m.html")
+        assert st_404 == 404
+
+        # Delete refs/remotes/origin/main so latest_published raises SourceError("ref_unavailable").
+        subprocess.run(["git", "-C", str(harness.primary), "update-ref", "-d", "refs/remotes/origin/main"], check=True)
+        st_503, _, b_503 = _http_req(port, "GET", "/")
+        assert st_503 == 503
+        err_body = json.loads(b_503.decode("utf-8"))
+        assert err_body["code"] == "ref_unavailable"
+
+        # /api/pane-quiet MUST stay HTTP 200 with startup identities and nested page_source error.
+        st_q, _, b_q = _http_req(port, "GET", "/api/pane-quiet")
+        assert st_q == 200
+        q = json.loads(b_q.decode("utf-8"))
+        assert q["companion_source"]["commit"] == c0.commit
+        assert q["nexus_source"]["commit"] == n0.commit
+        assert q["page_source"]["code"] == "ref_unavailable"
+        assert "error" in q["page_source"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

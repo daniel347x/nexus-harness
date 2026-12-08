@@ -1,7 +1,7 @@
 /* 💾 The WSL backup's warning (desktop and /m): reads GET /api/backup/status once a minute and shows only when the
    backup, or History's 15-minute capture, has been in trouble for five unbroken minutes. Quiet otherwise. On desktop
    it sits as a compact amber item in the title bar right of #pane-toggles, expanding its full details in an overlay
-   so it never pushes the panes down; on /m it stays an amber box under the header. It never acts: it names the
+   so it never pushes the panes down; on /m its original card joins the phone warning strip's overlay. It never acts: it names the
    problem and the one command, oc.sh backup status. */
 'use strict';
 
@@ -52,7 +52,7 @@
   //   id=opc-pane@createBackupWatch,
   //   slice_labels=opc-pane,opc-backup,
   //   kind=ast,
-  //   comment=The backup warning's five-minute rule (title-bar item on desktop, box under the header on /m), pure (no DOM, no fetch, no timer): each good reading either starts or continues the problem (its first red reading is since) or clears it; a failed or unreadable reading neither starts, continues past STALE_MS nor clears one; the warning is visible only when the newest good reading is red, at most STALE_MS old, and the problem has held GRACE_MS without a good clear reading or a gap.,
+  //   comment=The backup warning's five-minute rule (title-bar item on desktop, card in the phone warning overlay on /m), pure (no DOM, no fetch, no timer): each good reading either starts or continues the problem (its first red reading is since) or clears it; a failed or unreadable reading neither starts, continues past STALE_MS nor clears one; the warning is visible only when the newest good reading is red, at most STALE_MS old, and the problem has held GRACE_MS without a good clear reading or a gap.,
   // ]
   function createWatch({ graceMs = GRACE_MS, staleMs = STALE_MS } = {}) {
     let since = null, lastAt = null, problems = [];
@@ -109,7 +109,7 @@
   //   id=opc-pane@mountBackupWarning,
   //   slice_labels=opc-pane,opc-backup,
   //   kind=ast,
-  //   comment=Mounts the backup warning over GET /api/backup/status and createWatch: on desktop (when #pane-toggles is present), inserts a compact amber one-line button right of #pane-toggles that expands the full amber .claude-login-warning details and oc.sh backup status in a fixed overlay without pushing panes down (click again, click away, iframe focus or Escape closes it); on /m (no #pane-toggles), mounts the full amber box directly after [data-claude-login-header] as before.,
+  //   comment=Mounts the backup warning over GET /api/backup/status and createWatch: on desktop (when #pane-toggles is present), inserts a compact amber one-line button right of #pane-toggles that expands the full amber .claude-login-warning details and oc.sh backup status in a fixed overlay without pushing panes down (click again, click away, iframe focus or Escape closes it); on /m (no #pane-toggles), mounts the original card after [data-claude-login-header] for the phone warning stack to present in its shared overlay.,
   // ]
   function mount(doc, { fetchJson, now = () => Date.now(), every = (fn, ms) => setInterval(fn, ms),
     later = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id) } = {}) {

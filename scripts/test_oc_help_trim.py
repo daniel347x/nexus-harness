@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STEER_FLAGS = (
     "--help", "--manager", "--file", "--rules", "--asks", "--writes", "--note", "--note-id",
     "--adds-file", "--allocator", "--tripwire", "--desk", "--under", "--sid", "--session",
-    "--remember", "--record", "--socket", "--force", "--no-reminder", "--queue", "--max",
+    "--remember", "--record", "--socket", "--fallback-program", "--force", "--no-reminder", "--queue", "--max",
     "--deliver-wait", "--dry-run", "--model", "--variant", "--queue-class", "--queue-care",
     "--queue-care-file", "--queue-note", "--queue-note-file", "--queue-hold", "--queue-hold-file",
     "--keep-hold",

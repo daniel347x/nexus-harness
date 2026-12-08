@@ -158,6 +158,14 @@ def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=N
     return [_row(r) for r in _read(store, sql, args)]
 
 
+def cardless(store, backend: str, limit: int) -> list[dict]:
+    """The newest ``limit`` session rows of ``backend`` whose facts hold no ``card1`` (P3 [ap:Y1I5DT] E2.1: rows the card
+    writer has not written yet, from before it or read as history), newest first. Read-only."""
+    sql = ("SELECT * FROM meta_sessions WHERE backend=? AND instr(COALESCE(facts, ''), '\"card1\"') = 0 "
+           "ORDER BY recency DESC, id LIMIT ?")
+    return [_row(r) for r in _read(store, sql, (backend, int(limit)))]
+
+
 def put_sessions(tx, rows: list[dict], *, replace: bool = True) -> int:
     """Upsert whole session rows (one statement for the batch); ``replace=False`` adds only rows the index lacks (a
     writer beside the keeper never overwrites a row it wrote meanwhile). Each row written takes the next versions of

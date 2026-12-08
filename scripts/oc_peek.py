@@ -3,8 +3,8 @@
 oc_peek answers *what exactly happened here?*
 
     oc.sh peek ("[ap:PROG]" [--worker current|all|N] | --sid SID)     # Conductor by default; ses_… or cc-…
-        --index                        one line per message for the WHOLE history:
-                                       '#126 13:48   219.6s assistant (build) [thinking, tool:shell] "first ~90 chars"'
+        --index [--all]                one line per message (newest 40 by default; --all for whole history):
+                                       '#126 13:48 219.6s assistant [thinking, wf.node×2, shell] "first ~90 chars"'
         --grep TEXT [--regex]          search EVERYTHING — reasoning, text, tool inputs, tool outputs —
                                        hits as '#idx [role/part-type] …snippet with the »match« marked…'
         --at IDX [--before 3 --after 5]   the window: full thinking + text + tool input/output for IDX-3..IDX+5
@@ -56,6 +56,7 @@ from workflowy_read import split_node_read
 from oc_common import (
     AP_RE,
     WorkflowyHTTP,
+    cap_list,
     row_backend,
     extract_yaml_block,
     quick_policy,
@@ -78,8 +79,8 @@ from oc_common import (
     who,
 )
 
-RULE = "=" * 96
 THIN = "-" * 96
+DEFAULT_INDEX_LIMIT = 40
 WS = re.compile(r"\s+")
 STEER_HEADER = re.compile(r"(?m)^\*Sent by oc_steer\.py · steer to the Conductor · session "
                           r"`(?P<sid>(?:ses_|cc-)[\w-]+)` · status at send: \*\*[^\n]*?\*\* · (?P<delivery>[^\n]+)\*$")
@@ -406,6 +407,36 @@ def part_kinds(pieces: list[dict]) -> list[str]:
     return kinds
 
 
+def short_tool_name(name: str | None) -> str:
+    """Shorten verbose MCP tool names for compact --index display (mcp__workflowy__node → wf.node)."""
+    n = name or "?"
+    for pre in ("mcp__workflowy__", "mcp_workflowy_", "workflowy_", "workflowy-"):
+        if n.startswith(pre):
+            return "wf." + n[len(pre):]
+    if n in ("mcp__context__context_status", "mcp_context_context_status"):
+        return "context_status"
+    if n.startswith("mcp__") and "__" in n[5:]:
+        server, tool = n[5:].split("__", 1)
+        return f"{server}.{tool}"
+    return n
+
+
+def index_part_kinds(pieces: list[dict]) -> list[str]:
+    """Compact part badges for --index: short tool names with repeats collapsed as name×N."""
+    non_tools: list[str] = []
+    tool_counts: dict[str, int] = {}
+    for p in pieces:
+        if p.get("type") == "tool":
+            label = short_tool_name(p.get("name"))
+            tool_counts[label] = tool_counts.get(label, 0) + 1
+        else:
+            k = piece_kind(p)
+            if k not in non_tools:
+                non_tools.append(k)
+    tools = [f"{name}×{count}" if count > 1 else name for name, count in tool_counts.items()]
+    return non_tools + tools
+
+
 def first_words(pieces: list[dict]) -> str:
     for want in ("text", "thinking"):
         for p in pieces:
@@ -434,15 +465,29 @@ def tool_io(p: dict) -> tuple[str, str, str]:
 # ----------------------------------------------------------------------------- modes
 
 
-def render_index(msgs: list[dict]) -> None:
+# @beacon[
+#   id=oc-peek@render_index,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Render compact --index lines (stable #idx pins, duration, compact role, short/collapsed tool badges, preview); caps to the newest limit messages via oc_common.cap_list(tail=True) with a leading +N more earlier · --all line when truncated.,
+# ]
+def render_index(msgs: list[dict], *, limit: int | None = None, agent: str | None = None) -> None:
     """Stable message pins plus stored created→completed wall seconds; missing/live durations stay unknown."""
-    for idx, m in enumerate(msgs):
+    indexed = list(enumerate(msgs))
+    shown, more = cap_list(indexed, limit, flag="--all", noun="earlier", tail=True)
+    if more:
+        print(more)
+    same_agent = f"assistant ({agent})" if agent else None
+    for idx, m in shown:
         pieces = items(m)
         err = " ⚠️error" if m.get("error") else ""
         clock = m.get("time") or {}
         a, b = clock.get("created"), clock.get("completed")
         duration = f"{(b - a) / 1000:.1f}s" if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b >= a else "—"
-        print(f"#{idx:<4} {hms(msg_created(m))} {duration:>8} {who(m):<22} [{', '.join(part_kinds(pieces))}]{err} \"{first_words(pieces)}\"")
+        role = who(m)
+        if same_agent and role == same_agent:
+            role = "assistant"
+        print(f"#{idx:<4} {hms(msg_created(m))} {duration:>6} {role} [{', '.join(index_part_kinds(pieces))}]{err} \"{first_words(pieces)}\"")
 
 
 # @beacon[
@@ -565,7 +610,7 @@ def window_tools(msgs: list[dict], indices: list[int]) -> list[dict]:
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. A ses_ id skips the Claude host's whole-inventory walk (a cc- id already skips OpenCode's); an exact cc- id asks the host for that one session, a cc- prefix for its candidates and a program for its sessions with their helpers. Unavailable OpenCode and unreadable selections do not hide readable copies; under --json emit one trailing Contract C receipt with tools[].state for window modes.,
+#   comment=Peek selected live or archived conversations through conversation with every copy and limit named; --index caps to the newest DEFAULT_INDEX_LIMIT messages unless --all is passed. Exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. A ses_ id skips the Claude host's whole-inventory walk (a cc- id already skips OpenCode's); an exact cc- id asks the host for that one session, a cc- prefix for its candidates and a program for its sessions with their helpers. Unavailable OpenCode and unreadable selections do not hide readable copies; under --json emit one trailing Contract C receipt with tools[].state for window modes.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
@@ -607,12 +652,13 @@ async def run(args: argparse.Namespace) -> int:
     targets = await select_sessions(args, sessions, status)
 
     failed = False
-    for s in targets:
+    for target_i, s in enumerate(targets):
+        if target_i > 0:
+            print()
         sid = s["id"]
         try:
             read = conversation(sid, original=getattr(args, 'original', False))
         except CopyUnavailable as error:
-            print(RULE)
             print(f"▶ {s.get('title') or '(untitled)'}\n  sid={sid}\n  copy: none readable · {error}")
             failed = True
             continue
@@ -625,20 +671,22 @@ async def run(args: argparse.Namespace) -> int:
         if is_claude_id(sid):
             link = md.get("parent_seat") or md.get("conductor_sid")
             parent = f"  parent={link}" if link else ""
-        print(RULE)
         print(f"▶ {s.get('title') or '(untitled)'}")
         print(f"  sid={sid}  agent={s.get('agent') or '?'}  status={st}  messages={len(msgs)}{parent}")
         print(f"  copy: {read['label']}")
         if phase_note(s):
             print(f"  {phase_note(s)}")
-        print(RULE)
         if not msgs:
             print("(no messages)")
             if is_window_mode and observed_tools is None:
                 observed_tools = []
             continue
         if args.index:
-            render_index(msgs)
+            render_index(
+                msgs,
+                limit=None if getattr(args, "all", False) else DEFAULT_INDEX_LIMIT,
+                agent=s.get("agent"),
+            )
         elif args.grep is not None:
             render_grep(msgs, args.grep, args.regex)
         elif args.at is not None:
@@ -692,7 +740,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--worker", help="instead of the Conductor: current | all | N of its worker (child) sessions")
     ap.add_argument("--sid", help="session id or unique prefix (ses_… or cc-…), or History key opencode:ses_… / claude:cc-…")
     ap.add_argument("--original", action="store_true", help="when no live copy is readable, try its verified full original before History")
-    ap.add_argument("--index", action="store_true", help="one line per message, whole history (default mode)")
+    ap.add_argument("--index", action="store_true",
+                    help=f"one line per message, newest {DEFAULT_INDEX_LIMIT} by default (--all for whole history; default mode)")
+    ap.add_argument("--all", action="store_true",
+                    help=f"with --index: show every message instead of the newest {DEFAULT_INDEX_LIMIT}")
     ap.add_argument("--grep", help="search reasoning, text, tool inputs and tool outputs")
     ap.add_argument("--regex", action="store_true", help="treat --grep as a regular expression")
     ap.add_argument("--at", type=int, help="window around message index IDX")
@@ -712,8 +763,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.wait_steer is not None or args.deadline is not None:
         if not args.program or not args.wait_steer or args.deadline is None:
             ap.error("--wait-steer needs the program root, the recorded Steer AP and --deadline")
-        if args.worker or args.sid or args.index or any(v is not None for v in
-                                                       (args.grep, args.at, args.turns, args.since)):
+        if args.worker or args.sid or args.index or args.all or any(v is not None for v in
+                                                                   (args.grep, args.at, args.turns, args.since)):
             ap.error("--wait-steer follows the recorded Conductor; omit other peek selectors and modes")
         rc = wait_steer(args.program, args.wait_steer, args.deadline)
         if args.json:

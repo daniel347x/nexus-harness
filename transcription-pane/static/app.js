@@ -1004,7 +1004,7 @@ function renderClaudeLayout(native) {
   document.body?.classList?.toggle('claude-mode', native);
   const viewer = $('claude-viewer'), frame = $('claude-sessions-frame');
   if (viewer) viewer.hidden = !native;
-  if (native && frame && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/sessions?embedded=1');
+  if (native && frame && !frame.getAttribute?.('src')) frame.setAttribute?.('src', globalThis.opcSource?.frameUrl?.('/sessions?embedded=1') ?? '/sessions?embedded=1');
   if (placeToolInspector(native)) readers.forEach((r, i) => { if (r) { r.scrollTop = kept[i][0] || 0; r.scrollLeft = kept[i][1] || 0; } });
   paneToggles();
 }
@@ -1068,7 +1068,7 @@ function tokensDock(flip = false) {
   if (!button || !dock || !frame) return;
   let on = ls.get(K.tokensPane, 'hidden') === 'shown';
   if (flip) { on = !on; try { ls.set(K.tokensPane, on ? 'shown' : 'hidden'); } catch (_) { /* display preference only */ } }
-  if (on && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/tokens.html?embedded=1&live=1');
+  if (on && !frame.getAttribute?.('src')) frame.setAttribute?.('src', globalThis.opcSource?.frameUrl?.('/tokens.html?embedded=1&live=1') ?? '/tokens.html?embedded=1&live=1');
   dock.hidden = !on; if (divider) divider.hidden = !on;
   document.body?.classList?.toggle('tokens-docked', on);
   button.setAttribute?.('aria-pressed', String(on));
@@ -4413,7 +4413,8 @@ function desktopOpenInView(handle = null, origin = null) {
   if (!frame.getAttribute('src')) {
     const query = new URLSearchParams(handle ? { handle } : {});
     if (handle) for (const key of ['from', 'where']) if (typeof origin?.[key] === 'string' && origin[key]) query.set(key, origin[key]);
-    frame.setAttribute('src', '/glimpse.html' + (handle ? '?' + query : ''));
+    const viewUrl = '/glimpse.html' + (handle ? '?' + query : '');
+    frame.setAttribute('src', globalThis.opcSource?.frameUrl?.(viewUrl) ?? viewUrl);
   } else if (handle) { if (view()) open(); else frame.addEventListener('load', open, { once: true }); }
   else if (sheet.hidden) void view()?.resume?.();
   sheet.hidden = false;

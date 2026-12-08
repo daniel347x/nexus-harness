@@ -23,9 +23,12 @@ UNAVAILABLE_CARD = frozenset(("card_stale", "card_pending", "card1_missing", "ca
 
 
 def preserve(row: dict, raw: dict) -> dict:
-    """Carry only the stored fields the additive intake and Neon watchdog consume; Leg B owns the phase readers."""
-    row["facts"].update({k: copy.deepcopy(raw[k]) for k in
-                         ("card1", "items", "holds", "generation", "class", "context", "turn") if k in raw})
+    """Carry the stored context report the Neon watchdog reads (``facts.context``, part 1 §5.5, unchanged in form)
+    when the row builder has not. The card and every group the intake reads (items, holds, generation, class, turn)
+    are the row's ``facts.card1``, projected by part 2's adapters in Meta's row builders (P3 [ap:Y1I5DT] E2.1), so the
+    raw feed's are never laid over them."""
+    if "context" in raw and "context" not in row["facts"]:
+        row["facts"]["context"] = copy.deepcopy(raw["context"])
     return row
 
 
@@ -189,15 +192,21 @@ def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
     try:
         state = intake_cursor(meta.store)
         changed = set()
+        # the sessions with card causes indexed, read once an intake and kept as its cards raise more: a card with no
+        # items whose session has none indexed has nothing to raise or clear, so it is not reconciled
+        held = {entry["item"]["key"][0] for entry in indexed(meta.store, source="card")}
 
         def project(row):
             changed.add(row["id"])
             evidence = _levels(row, "items")
             if row.get("backend") != "opencode" and evidence is not None:
                 entries = evidence["items"]
-                enriched = [{**entry, "detail": {**detail_of(meta, row), **(entry.get("detail") or {})}}
-                            for entry in entries]
-                reconcile(meta.store, row["id"], enriched, source="card", at=now)
+                if entries or row["id"] in held:
+                    enriched = [{**entry, "detail": {**detail_of(meta, row), **(entry.get("detail") or {})}}
+                                for entry in entries]
+                    reconcile(meta.store, row["id"], enriched, source="card", at=now)
+                    if entries:
+                        held.add(row["id"])
             _core(meta, row, now)
 
         while True:

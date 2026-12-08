@@ -326,7 +326,7 @@ class MapClient:
         pass
 
     async def read_note_text(self, handle):
-        return "Root: unused"
+        return "Observer fixture"
 
     async def call(self, family, verb, params, **kwargs):
         self.calls.append((family, verb, params))
@@ -341,7 +341,9 @@ class MapClient:
                 return I.result_text(result)
             if self.stage == "launch-overrun":
                 self.clock.now += 5
-            if self.stage in {"adopt", "refused"}:
+            if self.stage == "adopt":
+                return json.dumps({"success": True, "message": "job started"})
+            if self.stage == "refused":
                 return json.dumps({"success": False, "error": {"code": "overlap_conflict"}})
             return json.dumps({"success": True, "job_id": "carto-refresh-folder-1234abcd"})
         if verb == "job.status" and "job_id" not in params:
@@ -361,12 +363,13 @@ class MapClient:
 def test_map_observer_stage_dispositions_and_probe_ownership(clock, monkeypatch, capsys, tmp_path, stage):
     wf = MapClient(clock, stage)
     monkeypatch.setattr(M, "Workflowy", lambda: wf)
+    monkeypatch.setattr(M, "_cache_records", lambda: [])  # Observer stages do not exercise the disk range planner.
     probe = tmp_path / M.PROBE_NAME
     probe.write_text("previous probe")
     args = argparse.Namespace(node="abcd1234", mode="folder", repo_path=str(tmp_path), no_probe=False,
                               expect_symbol=None, timeout=.5, poll=0, dry_run=False)
     if stage == "blind":
-        args.mode, args.no_probe = "file", True
+        args.no_probe = True
     code = asyncio.run(M.main(args))
     text = capsys.readouterr()
     combined = text.out + text.err
@@ -398,7 +401,8 @@ def test_map_observer_stage_dispositions_and_probe_ownership(clock, monkeypatch,
 def test_map_poll_and_sentinel_sleeps_are_clamped_to_original_deadline(clock, monkeypatch, capsys):
     wf = MapClient(clock, "running")
     monkeypatch.setattr(M, "Workflowy", lambda: wf)
-    args = argparse.Namespace(node="abcd1234", mode="file", repo_path=None, no_probe=True,
+    monkeypatch.setattr(M, "_cache_records", lambda: [])
+    args = argparse.Namespace(node="abcd1234", mode="folder", repo_path=None, no_probe=True,
                               expect_symbol="sentinel", timeout=.5, poll=15, dry_run=False)
     assert asyncio.run(M.main(args)) == M.EXIT_TIMEOUT
     assert clock.sleeps == [.5] and clock.now == .5

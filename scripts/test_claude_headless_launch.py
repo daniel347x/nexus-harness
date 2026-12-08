@@ -590,29 +590,38 @@ def test_collection_refusal_rejudges_stored_unknown_env_names_against_current_li
             "native_effective_settings_generation": 1,
         }
 
-    # Previously leaked 2.1.337 parent-session name now stripped -> collectable once native proof passes.
-    assert rules.collection_refusal(record_with([
-        "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
-    ])) is None
+    # Previously leaked 2.1.337 parent-session name now stripped -> collectable and not unreviewed.
+    rec1 = record_with(["unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"])
+    assert rules.collection_refusal(rec1) is None
+    assert rules.unreviewed_envelope_names(rec1) == []
     # Multiple newly stripped parent names -> also cleared.
-    assert rules.collection_refusal(record_with([
+    rec2 = record_with([
         "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS, CLAUDE_CODE_STARTER_SAVES_NOTHING",
-    ])) is None
-    # A genuinely unreviewed name alongside a stripped one -> still refuses with only the unreviewed name.
-    refusal = rules.collection_refusal(record_with([
+    ])
+    assert rules.collection_refusal(rec2) is None
+    assert rules.unreviewed_envelope_names(rec2) == []
+    # A genuinely unreviewed name alongside a stripped one -> does not refuse (P2 §4.10 / N7) and surfaces only the unreviewed name.
+    rec3 = record_with([
         "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS, CLAUDE_CODE_FUTURE_FEATURE",
-    ]))
-    assert refusal == "launch envelope not collectable: unknown_env_names: CLAUDE_CODE_FUTURE_FEATURE"
-    # A real proof reason alongside a cleared env name -> still refuses.
+    ])
+    assert rules.collection_refusal(rec3) is None
+    assert rules.unreviewed_envelope_names(rec3) == ["CLAUDE_CODE_FUTURE_FEATURE"]
+    # A real proof reason alongside a cleared env name -> still refuses with typed code.
     refusal = rules.collection_refusal(record_with([
         "cron_gate_open: DISABLE_CRON is not '1'",
         "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
     ]))
-    assert refusal == "launch envelope not collectable: cron_gate_open: DISABLE_CRON is not '1'"
+    assert refusal == {
+        "code": "cron_gate_open",
+        "text": "launch envelope not collectable: cron_gate_open: DISABLE_CRON is not '1'",
+    }
     # Native proof still binds even when the stored env reason clears.
     bad_native = record_with(["unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"])
     bad_native["native_effective_settings"]["env"]["DISABLE_CRON"] = "0"
-    assert rules.collection_refusal(bad_native) == "native effective env does not report DISABLE_CRON=1"
+    assert rules.collection_refusal(bad_native) == {
+        "code": "cron_gate_open",
+        "text": "native effective env does not report DISABLE_CRON=1",
+    }
 
 
 @pytest.mark.parametrize("name", PARENT_SESSION_ENVIRONMENT)

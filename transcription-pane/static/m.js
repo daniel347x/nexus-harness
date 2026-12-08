@@ -1259,7 +1259,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       const query=new URLSearchParams({handle});
       for (const key of ['from','active','where']) if (typeof origin?.[key] === 'string' && origin[key]) query.set(key,origin[key]);
       if (origin?.turn) query.set('turn',JSON.stringify(origin.turn));
-      frame.src='/glimpse.html?'+query;
+      const viewUrl='/glimpse.html?'+query;
+      frame.src=globalThis.opcSource?.frameUrl?.(viewUrl) ?? viewUrl;
     }
     else if (view()) void view().openHandle(handle,'node',origin);
     else frame.addEventListener('load',()=>void view()?.openHandle(handle,'node',origin),{once:true});
@@ -1269,7 +1270,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // Programs was never opened (the same reads Programs makes); null if it is not up within waitMs.
   async function programsSidebar(waitMs=20000) {
     const frame=$('programs-frame'), started=Date.now();
-    if (!frame.getAttribute('src') && !frame.hasAttribute('srcdoc')) frame.src='/m-programs.html';
+    if (!frame.getAttribute('src') && !frame.hasAttribute('srcdoc')) frame.src=globalThis.opcSource?.frameUrl?.('/m-programs.html') ?? '/m-programs.html';
     for (;;) {
       try { const api=frame.contentWindow?.opcSidebar; if (api) return api; } catch (_) { return null; }
       if (Date.now()-started > waitMs) return null;
@@ -5165,7 +5166,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         phoneRunningPane?.tick(true);
       });
     }
-    if(!source.getAttribute('src'))source.src='/sessions?embedded=1';
+    if(!source.getAttribute('src'))source.src=globalThis.opcSource?.frameUrl?.('/sessions?embedded=1') ?? '/sessions?embedded=1';
     phoneRunningPane?.tick(true);
   }
   // The composer (and Refine setup below it) stays under every view; body[data-view] lets the keyboard shell lay out as Chat's
@@ -5192,7 +5193,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('view-'+view).scrollIntoView?.({block:'nearest',inline:'nearest'});
     renderTarget(); state.observeNext=0;
     if (view === 'programs') {
-      const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src='/m-programs.html';
+      const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src=globalThis.opcSource?.frameUrl?.('/m-programs.html') ?? '/m-programs.html';
       syncProgramManager();
     } else if (view === 'running') {
       mountPhoneRunning();
@@ -5204,7 +5205,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         frame._opcRefreshVisibility=true;
         frame.addEventListener('load',()=>{try{frame.contentWindow?.opcGlimpseView?.shown?.(state.view==='glimpse');}catch(_){/* report navigation */}});
       }
-      if (!frame.getAttribute('src')) frame.src='/glimpse.html';
+      if (!frame.getAttribute('src')) frame.src=globalThis.opcSource?.frameUrl?.('/glimpse.html') ?? '/glimpse.html';
     } else if (view === 'starred') {
       starredList();
     } else if (view === 'context') {

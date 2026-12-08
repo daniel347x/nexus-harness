@@ -239,3 +239,67 @@ def test_peek_by_program_reads_the_conductor_meta_names(monkeypatch):
     with pytest.raises(SystemExit) as refused:
         peek([], claude=[card(cc2, program=p)], silent=("opencode",))
     assert "UNKNOWN: row -003 (ses_three)" in str(refused.value.code) and "use --sid" in str(refused.value.code)
+
+
+# ------------------------------------------------------------------------------------ peek --index concise output
+
+def test_render_index_caps_to_newest_with_shared_cap_line_and_shortens_tools(capsys):
+    msgs = []
+    for i in range(50):
+        msgs.append({
+            "id": f"m{i}",
+            "type": "assistant",
+            "agent": "quick-sol61-xhigh",
+            "time": {"created": 1_700_000_000_000 + i * 1000, "completed": 1_700_000_001_500 + i * 1000},
+            "content": [
+                {"type": "reasoning", "text": f"thinking {i}"},
+                {"type": "tool", "name": "mcp__workflowy__node", "state": {"status": "completed"}},
+                {"type": "tool", "name": "mcp__workflowy__node", "state": {"status": "completed"}},
+                {"type": "tool", "name": "workflowy_anchor", "state": {"status": "completed"}},
+                {"type": "tool", "name": "mcp__context__context_status", "state": {"status": "completed"}},
+                {"type": "tool", "name": "Bash", "state": {"status": "completed"}},
+                {"type": "text", "text": f"message body {i}"},
+            ],
+        })
+    oc_peek.render_index(msgs, limit=40, agent="quick-sol61-xhigh")
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert lines[0] == "+10 more earlier · --all"
+    assert len(lines) == 41
+    assert lines[1].startswith("#10 ") and lines[-1].startswith("#49 ")
+    assert "#9 " not in out
+    assert "[thinking, text, wf.node×2, wf.anchor, context_status, Bash]" in lines[1]
+    assert "mcp__workflowy__" not in out and "tool:" not in out
+    assert "(quick-sol61-xhigh)" not in out
+
+    # Exact boundary: 40 messages emit no cap line; --all (limit=None) shows every message from #0.
+    oc_peek.render_index(msgs[:40], limit=40, agent="quick-sol61-xhigh")
+    exact = capsys.readouterr().out
+    assert "+0" not in exact and "--all" not in exact and len(exact.splitlines()) == 40
+    oc_peek.render_index(msgs, limit=None, agent="quick-sol61-xhigh")
+    full = capsys.readouterr().out
+    assert "--all" not in full and full.splitlines()[0].startswith("#0 ") and len(full.splitlines()) == 50
+
+
+def test_peek_index_cli_defaults_to_40_and_all_shows_every_message(monkeypatch, capsys):
+    import asyncio
+    msgs = [{"id": f"m{i}", "type": "user", "time": {"created": 1_700_000_000_000 + i * 1000}, "text": f"turn {i}"}
+            for i in range(45)]
+    monkeypatch.setattr(oc_peek, "oc_sessions", lambda: [{"id": OC_SID, "title": "demo", "agent": "build"}])
+    monkeypatch.setattr(oc_peek, "oc_status", lambda: (True, {OC_SID: "idle"}))
+    monkeypatch.setattr(oc_peek, "conversation", lambda sid, original=False: {
+        "messages": msgs, "copy": "live", "label": "live", "row": None})
+
+    with pytest.raises(SystemExit) as ok:
+        oc_peek.main(["--sid", OC_SID, "--index"])
+    assert ok.value.code == 0
+    out = capsys.readouterr().out
+    assert "+5 more earlier · --all" in out and "#5 " in out and "#44 " in out and "#4 " not in out
+    assert "=" * 20 not in out
+
+    with pytest.raises(SystemExit) as ok_all:
+        oc_peek.main(["--sid", OC_SID, "--index", "--all"])
+    assert ok_all.value.code == 0
+    out_all = capsys.readouterr().out
+    assert "--all" not in out_all and "#0 " in out_all and "#44 " in out_all
+

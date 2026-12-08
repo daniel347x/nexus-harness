@@ -284,9 +284,8 @@ class Boom(unittest.TestCase):
     def test_recent_lean_rows_and_exact_sid_include_claude_sessions(self):
         code, out = self.run_view(recent=1)
         self.assertEqual(code, 0)
-        self.assertIn("Claude host: 3 sessions, 1 live", out)
-        self.assertIn("  cc-22222222 · bg-wait · conductor/conductor · anthropic/claude-opus-5-5#xhigh · "
-                      "[ap:PROG01]-002 · Real name · claude: 1 background task(s)", out)
+        self.assertIn("  cc-22222222 · bg-wait · conductor · anthropic/claude-opus-5-5#xhigh · "
+                      "-002 · claude: 1 background task(s)", out)
         code, out = self.run_view(sid=["cc-33333333"])
         self.assertEqual(code, 0)
         self.assertIn(f"sid={WORKER}  status=idle", out)
@@ -302,7 +301,9 @@ class Boom(unittest.TestCase):
             self.assertEqual(asyncio.run(oc_running.run_running(no_workflowy=True)), 0)
         out = buf.getvalue()
         self.assertIn("RUNNING · 1 active sessions", out)
-        self.assertIn("cc-22222222 · bg-wait · conductor/conductor", out)
+        self.assertIn("cc-22222222 · bg-wait · conductor", out)
+        self.assertNotIn("🛎️", out)
+        self.assertNotIn("Peek a session:", out)
 
 
 class PeekAndSearch(unittest.TestCase):

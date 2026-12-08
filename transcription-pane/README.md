@@ -1,15 +1,25 @@
 # transcription-pane: Transcription Control for OpenCode / Claude
 
-> **Activation & live-snapshot verification (all changes, including static/browser-only):**
-> The Manager App serves an immutable published `origin/main` snapshot bound at server start
-> (`/var/lib/opencode-companion/runtime/opencode-companion/<C>/`, browser URLs `/src/companion/<C>/`
-> and `/src/nexus/<N>/`; `docs/architecture/opc-runtime-code.md`). **Every Manager App change —
-> including browser-only JS/CSS/HTML and Help content — requires a Manager App restart
-> (`bash transcription-pane/start.sh restart --max 1800`) FIRST, then a desktop and `/m` browser
-> reload.** Never *"reload only"* or *"no server restart"*. Never accept a landed change as live
-> until confirming the running snapshot contains the landed commit
-> (`git merge-base --is-ancestor <commit> <running_commit>`, reading `companion_source.commit` /
-> `nexus_source.commit` from `GET /api/pane-quiet`).
+> **Activation & live-snapshot verification:**
+> The Manager App server executes loaded Python from the published `origin/main` snapshot bound at
+> startup (`companion_source` `C0`, `nexus_source` `N0`; `docs/architecture/opc-runtime-code.md`),
+> while HTML routes and their commit-addressed `/src/companion/<C>/` and `/src/nexus/<N>/` assets
+> follow the **newest locally published `refs/remotes/origin/main` snapshot** whenever server-executing
+> Python is unchanged between `C0` and `C1`.
+> - **Browser-only changes** (`transcription-pane/static/*`, Help content, shared watcher JS, or
+>   already-local NEXUS `workflowy-glimpse-cache/*`): push to `origin/main`, then **reload** the
+>   desktop App and `/m` — no server restart needed. (A merge made directly on GitHub reaches local
+>   `refs/remotes/origin/main` at the next `--refresh` activation fetch.)
+> - **Server-executing Python changes** (`transcription-pane/*.py` or imported `scripts/**/*.py`),
+>   and any browser/NEXUS change paired with them: the server holds the startup `(C0, N0)` pair and
+>   shows a compact expandable amber title-bar notice (`↻ App restart needed ▾`, or a warning row on
+>   `/m`) until `bash transcription-pane/start.sh restart --max 1800` runs, followed by a desktop
+>   and `/m` reload.
+> - **Verification:** never accept a landed change as live until confirming
+>   `git merge-base --is-ancestor <commit> <active_commit>` against `GET /api/pane-quiet`
+>   (`companion_source.commit` / `nexus_source.commit` for server restarts;
+>   `page_source.served_companion_commit` / `served_nexus_commit` with `restart_required: false`
+>   for browser-only reloads).
 
 ## Claude Manager / live history — the terminal cockpit is gone
 
@@ -146,7 +156,7 @@ or `config/session-history.json`, the archive scripts (`oc_archive_daily.py`, `o
 and 📦 ARCHIVING [ap:8AWIWO], updates that tab, its Glossary terms and `checked` too; the test reads the unit files and
 the three config files, so a changed schedule or limit fails it until the tab says the same.
 Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
-Activation for Help content: a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`), then a desktop and `/m` page reload (never reload only). The tool inspector lives in
+Activation for Help content: once pushed to `origin/main`, reload the desktop App and `/m` (Help content is a browser-only static asset and follows the newest compatible published snapshot without a server restart; if server-executing Python also changed, run `transcription-pane/start.sh restart --max 1800` first). The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
@@ -2776,8 +2786,9 @@ in the title bar to the right of the pane toggles—taking no vertical space and
 down—when `oc.sh backup status` has been red, or History's 15-minute capture failed or stale, for five
 minutes without a break; clicking it expands the full amber **WSL backup needs attention** details
 (the problem lines, "and N more", and `oc.sh backup status`) in a fixed overlay over the panes, and
-clicking again, clicking away or pressing Escape closes it. On the phone (`/m`), the same amber box stays
-under the header (joining the phone warning stack's bell when other warnings are present). Either way it
+clicking again, clicking away or pressing Escape closes it. On the phone (`/m`), it joins the one-line
+**⚠️ N warnings ▾** strip under the header, even when it is the only warning. Tap for the original
+cards in a scrollable overlay over the panes; tap again, tap outside or press Escape to close. Either way it
 reports no good run since a time, an alarm latched (check the sources, then `oc.sh backup ack`), a verify
 that failed or is overdue, or a Library copy missing, names the one command `oc.sh backup status`, and
 goes at the first good reading. A failed or late reading shows nothing; the Windows watchdog covers WSL
@@ -4454,20 +4465,26 @@ and read by ElevenLabs in a pop-over player.
     bash transcription-pane/start.sh stop|status
     bash transcription-pane/start.sh restart [--max SECONDS]
 
-**`start.sh restart` is how the pane server is restarted — and it is required for EVERY Manager App change,
-including browser-only JS/CSS/HTML and Help content.** Because `start.sh` routes through `scripts/source_entry.sh`
-and binds immutable published `origin/main` snapshots under `/var/lib/opencode-companion/runtime/`
-(`/src/companion/<C>/` and `/src/nexus/<N>/`; `docs/architecture/opc-runtime-code.md`), a browser reload alone
-reloads the old startup snapshot. `start.sh restart` refreshes both companion and NEXUS `origin/main`, waits for
-a quiet moment (`tools/pane_quiet.py`: no Send, Refine, control, reconnect or launch in flight in the pane on
-`/api/pane-quiet`, and every live Manager's reply finished — host records: turn closed, no Send unanswered; a
-Manager only waiting on a background task is quiet — two checks a second apart), then stops, starts on the new
-bound snapshots, and verifies `companion_source` and `nexus_source` on `GET /api/pane-quiet`. Once restarted,
-open pane tabs resync by themselves for server-only changes, and desktop + `/m` browser reloads load updated
-browser-side assets. Never accept a change as live until confirming `git merge-base --is-ancestor <commit> <running_commit>`
-against `GET /api/pane-quiet`. From a Manager's own turn, run it in the background (`--max 1800`): it restarts
-once that turn ends. `--max` gives up (exit 3, nothing restarted). A pane server older than the quiet check is
-waited on only for the Managers' replies, once.
+**`start.sh restart` is how the pane server is restarted — required for server-executing Python changes
+(and any browser/NEXUS change paired with them) and to fetch GitHub-side merges.** Pure browser-only
+companion changes (`transcription-pane/static/*`, Help content, shared watcher JS) and already-local
+NEXUS renderer updates go live on a desktop and `/m` page reload without restarting the server, because
+HTML routes select the newest locally published `refs/remotes/origin/main` snapshot when the server's
+executing Python closure (`transcription-pane/*.py` and imported `scripts/**/*.py`) is unchanged
+(`docs/architecture/opc-runtime-code.md`). When server-executing Python and browser/NEXUS assets both
+change, the server holds the working startup `(C0, N0)` pair and displays a compact expandable amber
+title-bar notice (`page-source.js`) until restarted. `start.sh restart` refreshes both companion and
+NEXUS `origin/main`, waits for a quiet moment (`tools/pane_quiet.py`: no Send, Refine, control,
+reconnect or launch in flight in the pane on `/api/pane-quiet`, and every live Manager's reply finished
+— host records: turn closed, no Send unanswered; a Manager only waiting on a background task is quiet —
+two checks a second apart), then stops, starts on the new bound snapshots, and verifies
+`companion_source` and `nexus_source` on `GET /api/pane-quiet` (which also reports additive
+`page_source`). Once restarted, open pane tabs resync by themselves for server-only changes, and
+desktop + `/m` browser reloads load updated browser-side assets and clear any restart notice. Never
+accept a change as live until confirming `git merge-base --is-ancestor <commit> <active_commit>`
+against `GET /api/pane-quiet`. From a Manager's own turn, run it in the background (`--max 1800`): it
+restarts once that turn ends. `--max` gives up (exit 3, nothing restarted). A pane server older than
+the quiet check is waited on only for the Managers' replies, once.
 
 `~/.local/state/opencode-companion/transcription-pane.log` uses the same 4 MiB diagnostic bound, keeping a
 recent 2 MiB tail on overflow. `start.sh` trims an already-oversized log before launching the server and drains
@@ -5697,6 +5714,13 @@ conversation's title, and the line under it says *Live · idle*, *Working* or *S
 conversation filling the middle, and the text box with its five buttons at the bottom, under every view
 (*The text box under every view* below). One scroll below, **Refine setup** and **Last original** share one
 row of toggles; each opens its panel below the row.
+
+**Header warnings** take just one amber **⚠️ N warnings ▾** strip, including a single warning.
+Tap it for the full original cards, newest arrival first, in a viewport-bounded scrollable overlay
+over the panes; opening it never changes the header height or pushes the panes down. Tap again,
+tap outside or press Escape to close. Claude renewal actions open their same private form in that
+overlay; folding it preserves the form, and a renewal remains reachable even if all warnings clear.
+Warning conditions, grace periods, text and actions are unchanged. No warnings or renewal: no strip.
 
 The Chat status under the Manager chips reserves one line, even when empty, in ordinary and
 maximized Chat. If a notice runs past the available width, tap the row (▾) for the full text;

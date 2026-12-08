@@ -160,6 +160,7 @@ def claude_card(record, *, live):
         id=record.get('execution_id'), runtime='claude', native_id=record.get('native_uuid'), generation=generation,
         lifetime_class=lifetime_class(labels, record.get('role')),
         identity={key: record.get(key) for key in ('program', 'socket', 'parent', 'role', 'agent')}, labels=labels,
+        account=None,
         process=process, turn=turn, episode=episode, work=work,
         schedule={'coverage': 'complete', 'calls': [], 'denied': 0},  # DISABLE_CRON=1, proved per generation
         settled_since=settled_since, close=record.get('close'), holds=record.get('holds') or (),
@@ -206,59 +207,76 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: pending inputs read as an open episode; terminal host task states map to ended and live ones to running; map unfinished observation, the whole absence proof, schedule counts and coverage, and current-turn delivery faults without a file or clock read; card_body adds it to the stored card off the loop.,
+#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: rev 2.6 process.state, turn.state from own_turn alone, stamped account, positive end_turn episode outcomes with inherited-input unknown, shared never_turned_record native_idle guard, permanent-over-transient observation_pending dominance, whole witness/census absence proof, per-generation release, schedule coverage, and choices_unverified/delivery_incomplete faults without a file or clock read.,
 # ]
 def neon_card(record, *, source, delivery=None):
-    """Build Neon's ``card/1`` (§3.5), never observe, reconcile or decide a phase.
+    """Build Neon's ``card/1`` (§3.5, rev 2.6), never observe, reconcile or decide a phase.
 
     ``source`` is the generation's stored row (``Transcript.source``'s one keyed read), not a transcript. An idle
-    unfinished observation reads unknown work. A never-turned generation is natively idle by construction; after a
-    turn, non-idleness with neither task nor wake leaves coverage unknown. The optional full stored delivery report
-    contributes a current-turn delivery fault (the count, with details retained in the report); a close-gate build
-    omits it and lists ``delivery`` in ``unknown``.
-    Schedule coverage also reads the scan's lost-generation list; the prefix must cover the live boundary with no
-    lost capture.
-    Episodes use the execution's active response, pending input IDs and last input ID; a pending input reads open,
-    as approved for this additive landing in [ap:IDO1IF]. Distinguishing an unanswered receipt from a responded but
-    unconsumed receipt needs a later stored receipt summary, not an extra input or store read in this writer.
-    Host terminal task states map to ended; all other host statuses map to running, as the host's task reader treats
-    them. Existing ended entries, end reasons and coverage are preserved. The constructors own the shape, list caps
-    and defaults; this writer only maps the host's facts."""
-    from .antigravity import _TERMINAL_TASK_STATES, _is_current_turn_result, terminal_error
+    unfinished observation reads unknown work, adding ``observation_pending`` when transient so an absent process
+    waits for part 1's observer while permanent observation faults read attention. ``turn.state`` comes from
+    ``own_turn`` alone; ``active_response`` opens ``episode``. Only a positively never-turned generation is natively
+    idle by construction (an explicit ``fully_idle: False`` or any turn evidence is never overridden); after a turn,
+    non-idleness with no running task and no due wake leaves coverage unknown. The optional full stored delivery report
+    contributes current-turn or post-turn/absent delivery faults; a close-gate build omits it and lists ``delivery``
+    in ``unknown``. Schedule coverage also reads the scan's lost-generation list; the prefix must cover the live
+    boundary with no lost capture. Host terminal task states map to ended; all other host statuses map to running,
+    preserving ended entries, end reasons and coverage. The constructors own the shape, list caps and defaults; this
+    writer only maps the host's facts."""
+    from .antigravity import _TERMINAL_TASK_STATES, _is_current_turn_result, never_turned_record, terminal_error
 
     source = source if isinstance(source, dict) else {}
     generation = record.get('generation')
     owner, state = record.get('owner'), record.get('state')
     witness = record.get('process_witness')
     evidence = record.get('owner_evidence')
+    error = terminal_error(record.get('terminal_error'))
     absent = (isinstance(evidence, dict) and bool(witness) and evidence.get('process_witness') == witness and
               evidence.get('generation') == generation and bool(record.get('run_dir')) and
               evidence.get('run_dir') == record['run_dir'] and evidence.get('process_checked') is True and
               evidence.get('process_absent') is True and evidence.get('lock_held') is False)
+    if isinstance(evidence, dict) and evidence.get('census_checked') is True:
+        same = evidence.get('generation') == generation and bool(record.get('run_dir')) and (
+            evidence.get('run_dir') == record['run_dir'])
+        no_frontend = (not witness and (record.get('close') or {}).get('finished_by') in ('no_process', 'abandoned'))
+        witnessed_absent = (bool(witness) and evidence.get('process_witness') == witness and
+                            evidence.get('process_absent') is True and evidence.get('lock_held') is not True)
+        absent = absent or bool(same and evidence.get('binding_processes') == 0 and
+                                (no_frontend or witnessed_absent))
     process_state = ('absent' if owner == 'gone' else
                      'starting' if owner == 'owned' and state in ('registered', 'starting', 'initializing') and
-                     not record.get('start_failure') else 'alive' if owner == 'owned' else 'unknown')
+                     not record.get('start_failure') and not record.get('protocol_unknown_reason') and not error
+                     else 'alive' if owner == 'owned' else 'unknown')
     release = record.get('release')
     release = release if isinstance(release, dict) else {}
+    choices = record.get('choices') if isinstance(record.get('choices'), dict) else {}
     process = {
         'state': process_state,
-        'ready': bool(state == 'ready' and record.get('setup_complete') and (record.get('choices') or {}).get('verified')),
+        'ready': bool(state == 'ready' and record.get('setup_complete') and choices.get('verified')),
         'witness': witness, 'absence_proved': absent,
         'released': (release.get('released_at') is not None
                      if owner == 'gone' and release.get('generation') == generation else None),
-        'unreleased_generations': int(bool(release.get('outstanding'))),
+        'unreleased_generations': int(bool(release.get('outstanding'))) + sum(
+            bool(previous.get('outstanding')) for previous in release.get('previous') or ()),
         'transport': 'channels' if record.get('channels') is not None else 'pipe' if witness else None}
-    turn_state = ('in_progress' if record.get('own_turn') == 'running' or record.get('active_response') else
+    turn_state = ('in_progress' if record.get('own_turn') == 'running' else
                   'idle' if record.get('own_turn') == 'idle' else 'unknown')
     pending = list(dict.fromkeys([*(record.get('pending_inputs') or ()),
                                   *(record.get('pending_message_uuids') or ())]))
-    error = terminal_error(record.get('terminal_error'))
-    outcome = 'interrupted' if error and error['category'] == 'interrupted' else 'failed' if error else 'succeeded'
+    final_response = record.get('final_response')
+    positive_final = isinstance(final_response, dict) and final_response.get('stopReason') == 'end_turn'
     current = record.get('last_input_uuid')
+    history = record.get('generation_history')
+    prev_entry = history[-1] if isinstance(history, list) and history and isinstance(history[-1], dict) else None
+    inherited_input = bool(current and prev_entry is not None and current == prev_entry.get('last_input_uuid'))
+    outcome = ('interrupted' if error and error['category'] == 'interrupted' else
+               'failed' if error or not positive_final else 'succeeded')
     if record.get('active_response') or pending:
         episode = {'state': 'open', 'input': current or (pending[0] if pending else None), 'outcome': None}
     elif current:
-        episode = {'state': 'closed', 'input': current, 'outcome': outcome}
+        episode = {'state': 'closed', 'input': current, 'outcome': 'unknown' if inherited_input else outcome}
+    elif positive_final:
+        episode = {'state': 'closed', 'input': None, 'outcome': outcome}
     else:
         episode = {'state': 'none', 'input': None, 'outcome': None}
 
@@ -268,27 +286,53 @@ def neon_card(record, *, source, delivery=None):
         task_state = str(row.get('state', 'running')).strip().lower()
         task_items.append({**row, 'state': 'ended' if task_state in _TERMINAL_TASK_STATES or task_state == 'ended'
                            else 'running'})
-    native_idle = True if record.get('turned_generation') != generation else record.get('fully_idle')
+    hook_coverage = record.get('hook_coverage') if isinstance(record.get('hook_coverage'), dict) else {}
+    never_turned = never_turned_record(record)
+    has_turned = not never_turned
+    native_idle = True if never_turned else record.get('fully_idle')
+    running_tasks = sum(row.get('state', 'running') == 'running' for row in task_items)
     work = {'coverage': tasks.get('coverage', 'unknown'), 'tasks': task_items,
-            'running': sum(row.get('state', 'running') == 'running' for row in task_items),
+            'running': running_tasks,
             'wake': 'pending' if record.get('wake_pending') is True else
                     'none' if record.get('wake_pending') is False else 'unknown',
             'pending_inputs': len(pending), 'retry': bool(record.get('native_retry_active')),
             'recovery': False, 'native_idle': native_idle, 'advisories': []}
     unknown = []
-    if native_idle is not True and not task_items and record.get('wake_pending') is not True:
+    if episode['outcome'] == 'unknown':
+        unknown.append('outcome')
+    if native_idle is not True and running_tasks == 0 and record.get('wake_pending') is not True:
         work['coverage'] = 'unknown'
         unknown.append('native_idle')
-    if turn_state == 'idle' and (source.get('pending') or source.get('prefix_ok') is False or
-                                source.get('reconciled') is False or record.get('observation_unavailable') or
-                                delivery is not None and delivery.get('observation_pending')):
+    raw_unavailable = record.get('observation_unavailable')
+    obs_unavailable = bool(
+        raw_unavailable and (
+            not isinstance(raw_unavailable, dict)
+            or raw_unavailable.get('generation') in (None, generation)
+        )
+    )
+    permanent_obs_failure = (
+        obs_unavailable
+        or source.get('prefix_ok') is False
+        or bool(source.get('continuity_lost'))
+    )
+    transient_obs_pending = (
+        source.get('reconciled') is False
+        or bool(source.get('pending'))
+        or (delivery is not None and bool(delivery.get('observation_pending')))
+    )
+    if turn_state == 'idle' and (permanent_obs_failure or transient_obs_pending):
         work['coverage'] = 'unknown'
         unknown.append('observation')
+        if not permanent_obs_failure and transient_obs_pending:
+            unknown.append('observation_pending')
     faults = []
     if error:
         faults.append({'code': 'terminal_error', 'detail': error['message']})
     if record.get('native_model_mismatch'):
         faults.append({'code': 'model_mismatch', 'detail': record['native_model_mismatch']})
+    if record.get('setup_complete') and not choices.get('verified'):
+        faults.append({'code': 'choices_unverified',
+                       'detail': choices.get('reason') or 'model/effort choices are not verified'})
     if record.get('protocol_unknown_reason'):
         faults.append({'code': 'uncertain_input', 'detail': record['protocol_unknown_reason']})
     if delivery is None:
@@ -299,11 +343,30 @@ def neon_card(record, *, source, delivery=None):
                   for row in delivery.get('results') or ())
         if bad:
             faults.append({'code': 'delivery_incomplete', 'detail': {'count': bad}})
+        elif 'observation_pending' not in unknown and (turn_state == 'idle' or process_state == 'absent'):
+            if delivery.get('required_incomplete'):
+                incomplete_ids = delivery.get('incomplete_result_ids')
+                unconsumed = (len(incomplete_ids) if isinstance(incomplete_ids, list) and incomplete_ids else
+                              sum(bool(row.get('required')) and _is_current_turn_result(record, row) and
+                                  row.get('state') != 'delivered' for row in delivery.get('results') or ()))
+                detail = ({'count': unconsumed} if unconsumed else
+                          (delivery.get('reason') or 'required delivery is incomplete'))
+                faults.append({'code': 'delivery_incomplete', 'detail': detail})
+            elif delivery.get('complete') is False and (has_turned or hook_coverage.get('state') == 'incomplete'):
+                faults.append({'code': 'delivery_incomplete',
+                               'detail': delivery.get('reason') or 'delivery is incomplete'})
+    raw_account = record.get('account')
+    account = ({'identity': raw_account['identity'], 'label': raw_account['label']}
+               if isinstance(raw_account, dict)
+               and isinstance(raw_account.get('identity'), str) and raw_account['identity']
+               and isinstance(raw_account.get('label'), str) and raw_account['label']
+               else None)
     labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
     return card(
         id=record.get('execution_id'), runtime='neon', native_id=record.get('native_session_id'), generation=generation,
         lifetime_class=lifetime_class(labels, record.get('role')),
         identity={key: record.get(key) for key in ('program', 'socket', 'parent', 'role', 'agent')}, labels=labels,
+        account=account,
         process=process, turn={'state': turn_state, 'started_by': record.get('turn_started_by'),
                               'boundary_at': record.get('boundary_at')},
         episode=episode, work=work, schedule=_neon_schedule(record, source),

@@ -47,10 +47,8 @@ def main(*, fork_parent=False):
     parser.add_argument('--_reader', choices=('on', 'off'), default=None, help=argparse.SUPPRESS)
     parser.add_argument('--silence-threshold', type=float, default=600,
                         help='observation seconds only; NEVER interrupts/kills/resends')
-    parser.add_argument('--collection-threshold', type=float, default=10800,
-                        help='continuous verified native settlement seconds before proof-gated EOF (default 3 hours)')
-    parser.add_argument('--collection-cadence', type=float, default=180,
-                        help='seconds between collector passes (each pass checks every eligible session)')
+    # Test/measurement-only grace override (P2 §4.13 N3; JSON number or {class: seconds}).
+    parser.add_argument('--_grace-override', default=None, help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('serve', help='foreground service; stdin/pane are not its lifetime')
     commands.add_parser('start', help='explicit detached start; does not reuse/restart any existing host')
@@ -71,8 +69,9 @@ def main(*, fork_parent=False):
                 except OSError as error:  # health.reader then says failed, with this error (ruling 73.3)
                     print(f'Claude host: no Reader this run (fork parent not started: {type(error).__name__}: '
                           f'{error})', file=sys.stderr, flush=True)
+            grace_override = json.loads(args._grace_override) if args._grace_override is not None else None
             asyncio.run(Host(args.state_root, args.socket_path, silence_threshold=args.silence_threshold,
-                collection_threshold=args.collection_threshold, collection_cadence=args.collection_cadence,
+                grace_override=grace_override,
                 host_lock_fd=args._host_lock_fd, operation_id=args.operation_id, start_token=args.start_token).serve())
         elif args.command == 'start':
             root = private_dir(args.state_root)
@@ -84,8 +83,7 @@ def main(*, fork_parent=False):
                     process = subprocess.Popen(host_argv([sys.executable, str(Path(__file__).resolve()),
                         '--socket-path', str(args.socket_path), '--state-root', str(root),
                         '--silence-threshold', str(args.silence_threshold),
-                        '--collection-threshold', str(args.collection_threshold),
-                        '--collection-cadence', str(args.collection_cadence),
+                        *(['--_grace-override', args._grace_override] if args._grace_override is not None else []),
                         '--_host-lock-fd', str(lock_fd),
                         *(['--_reader', args._reader] if args._reader else []),
                         *(['--operation-id', args.operation_id] if args.operation_id else []),

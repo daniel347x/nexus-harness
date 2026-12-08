@@ -4,10 +4,13 @@
 (``test_session_lifecycle_phases``), A1 (``…_rtm_prose``), A2 (``…_rtm_settled``), U5 (``…_neon_settled``) and
 ``oc_agy.socket_occupied``'s and ``idle_blocker``'s own rows (``test_agy_feed``, ``test_oc_steer_ask_agy``).
 
-- **Neon:** each row's record also runs through today's pure deciders (``_phase_with_flags``, ``idle_blocker``,
+- **Neon:** each row's record also runs through the host projection (``work_status``, ``idle_blocker``,
   ``oc_agy.socket_occupied``), so both sides of the equivalence are asserted here. The card is the one §3.5's Neon
   table writes for that record, built by ``card_writer.neon_card``. The pure predicate tests below still construct
-  cards directly so they test one rule at a time. Deleting today's host deciders belongs to H2.1-wire, not this leg.
+  cards directly so they test one rule at a time. H2.1-wire removed the old phase oracle and N1 delegated
+  ``idle_blocker`` to ``may_send``/``may_close``; historical differences remain named in the table, while the host now
+  reads the same phase and send/close gates as the card (save delivery-only facts that record-only ``idle_blocker``
+  does not receive).
 - **Claude:** the card is ``card_writer.claude_card(record)``; today's phase is ``oc_claude._read_turn``'s, today's
   settled ``settlement_blockers(require_native=True) == []``.
 - **OpenCode:** the card is hand-written (Program Core's writer is P3's); today's phase is the one U1, A1 and A2 assert
@@ -28,7 +31,7 @@ import oc_agy
 import oc_claude
 import seat_turn
 import session_card as sc
-from claude_headless.antigravity import _phase_with_flags, idle_blocker
+from claude_headless.antigravity import work_status, idle_blocker
 from claude_headless import card_writer
 from claude_headless.card_writer import claude_card
 from engine import switchboard
@@ -93,7 +96,7 @@ def answers(card):
 def today_neon(record, report):
     """The same five answers from today's pure Neon deciders; A2's settled is close admitted, socket free and done."""
     send, close = idle_blocker(record), idle_blocker(record, include_tasks=True)
-    occupied, phase = oc_agy.socket_occupied(record), _phase_with_flags(record, report)[0]
+    occupied, phase = oc_agy.socket_occupied(record), work_status(record, report)['phase']
     return (send[0] if send else None, close[0] if close else None, occupied, phase,
             close is None and not occupied and phase == 'done')
 
@@ -129,8 +132,9 @@ NEON_ROWS = [
       'occupied': (False, '§3.7 row 7: unknown work coverage is occupied')}),
     ('U5 gone owner without evidence', {'owner': 'gone'}, {},
      {'process': {'state': 'absent', 'ready': False, 'absence_proved': False}},
-     (None, 'gone', True, 'done', False),
-     {'close': (None, '§3.7 row 2: may_close answers gone for an absent process')}),
+     ('account_unknown', 'gone', True, 'done', False),
+     {'send': (None, '§3.7 rev 2.5: an absent Neon card with no stamped account answers account_unknown'),
+      'close': (None, '§3.7 row 2: may_close answers gone for an absent process')}),
     ('U5 retained native schedule', {'native_schedules': [{'tool_call_id': 'fixture schedule'}]}, {},
      {'schedule': {'calls': [{'key': 'hook:fixture schedule', 'generation': 1, 'kind': 'unknown',
                               'source': 'hook'}]}},
@@ -148,8 +152,9 @@ NEON_ROWS = [
                                                        'process_witness': WITNESS,
                                                        'run_dir': '/fixture/generation-1'}, {},
      {'process': {'state': 'absent', 'ready': False, 'absence_proved': True}},
-     (None, 'gone', False, 'done', False),
-     {'close': (None, '§3.7 row 2: may_close answers gone for an absent process'),
+     ('account_unknown', 'gone', False, 'done', False),
+     {'send': (None, '§3.7 rev 2.5: an absent Neon card with no stamped account answers account_unknown'),
+      'close': (None, '§3.7 row 2: may_close answers gone for an absent process'),
       'settled': (True, '§3.3: settled needs an alive process; a closed one is gone, not settled')}),
     ('A2 task ended, wake not consumed', {'wake_pending': True}, {}, {'work': {'wake': 'pending'}},
      ('wake_due', 'wake_due', True, 'waiting', False), {}),
@@ -168,8 +173,8 @@ NEON_ROWS = [
         'tasks': {'coverage': 'complete', 'items': [
             {'id': 'old task', 'generation': 1, 'state': 'ended', 'end_reason': 'died_with_generation'}]}}, {}, {},
      (None, None, False, 'done', True),
-     {'close': ('wake_due', '§3.7 row 3 and §4.7: an ended generation task is not running work'),
-      'occupied': (True, '§3.7 row 3 and §4.7: ended tasks no longer occupy the socket'),
+      # H2.2 already changed has_background_work: the legacy close now ignores ended tasks too.
+      {'occupied': (True, '§3.7 row 3 and §4.7: ended tasks no longer occupy the socket'),
       'phase': ('waiting', '§3.7 row 3 and §4.7: ended tasks no longer make a session waiting'),
       'settled': (False, '§3.7 row 3 and §4.7: a task that died with its generation is settled')}),
     ('P2 quiet runtime turn recorded unknown', {'own_turn': 'unknown', 'turn_started_by': 'runtime',
@@ -205,9 +210,16 @@ def test_neon_rows_through_card1(name, facts, report_facts, groups, expected, ch
 
 @pytest.mark.parametrize('name,facts,report_facts,groups,expected,changed', NEON_ROWS, ids=[r[0] for r in NEON_ROWS])
 def test_neon_rows_through_today(name, facts, report_facts, groups, expected, changed):
-    record, report = execution(**copy.deepcopy(facts)), delivery(**report_facts)
+    record, report = execution(**{'last_input_uuid': MID, 'turned_generation': 1,
+                                  'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': 0},
+                                  'schedule_denied': [],
+                                  **copy.deepcopy(facts)}), delivery(**report_facts)
     today = dict(zip(ANSWER, expected))
-    today.update({key: value for key, (value, _why) in changed.items()})
+    # H2.1-wire delegated phase and N1 delegated idle_blocker to card/1; only occupancy (P3 W1) and delivery-report
+    # close facts (not passed to record-only idle_blocker) keep their legacy values here.
+    today.update({key: value for key, (value, _why) in changed.items()
+                  if key == 'occupied' or (key == 'close' and bool(report_facts))})
+    today['settled'] = today['close'] is None and not today['occupied'] and today['phase'] == 'done'
     assert today_neon(record, report) == tuple(today[key] for key in ANSWER)
 
 
@@ -216,12 +228,13 @@ def test_the_named_neon_differences_are_exactly_these():
     assert named == {
         ('U5 pending input', 'send'), ('U5 pending input', 'close'), ('U5 pending input', 'phase'),
         ('U5 pending delivery observation', 'close'), ('U5 pending delivery observation', 'occupied'),
+        ('U5 gone owner without evidence', 'send'),
         ('U5 gone owner without evidence', 'close'), ('U5 retained native schedule', 'settled'),
         ('U1 ownership unknown', 'send'), ('U1 ownership unknown', 'close'),
+        ('U1 idle work with closed owner, absence proved', 'send'),
         ('U1 idle work with closed owner, absence proved', 'close'),
         ('U1 idle work with closed owner, absence proved', 'settled'),
         ('A1 a terminal error, in any words', 'settled'),
-        ('P2 resumed task ended with its generation', 'close'),
         ('P2 resumed task ended with its generation', 'occupied'),
         ('P2 resumed task ended with its generation', 'phase'),
         ('P2 resumed task ended with its generation', 'settled'),
@@ -359,13 +372,22 @@ PHASE_RULES = [
     (4, {'turn': {'state': 'in_progress', 'started_by': 'runtime'}}, 'running'),
     (5, {'work': {'recovery': True}}, 'recovering'),
     (6, {'process': {'state': 'unknown'}}, 'unknown'),
+    (6, {'process': {'state': 'unknown'}, 'turn': {'state': 'in_progress'}}, 'unknown'),
     (6, {'turn': {'state': 'unknown'}}, 'unknown'),
     (7, {'process': {'state': 'absent'}, 'episode': {'state': 'open'}}, 'attention'),
+    (7, {'process': {'state': 'absent'}, 'episode': {'state': 'none', 'input': None, 'outcome': None}}, 'attention'),
+    (7, {'process': {'state': 'absent'}, 'episode': {'state': 'unknown', 'input': None, 'outcome': None}}, 'attention'),
     (7, {'process': {'state': 'absent'}, 'work': {'pending_inputs': 2}}, 'attention'),
+    (7, {'process': {'state': 'absent'}, 'work': {'running': 1}}, 'attention'),
+    (7, {'process': {'state': 'absent'}, 'work': {'wake': 'pending'}}, 'attention'),
+    (7, {'process': {'state': 'absent'}, 'work': {'native_idle': False}}, 'attention'),
+    (7, {'process': {'state': 'absent'}, 'work': {'coverage': 'unknown'}}, 'attention'),
+    (7, {'process': {'state': 'absent'}, 'work': {'wake': 'unknown'}}, 'attention'),
     (8, {'work': {'running': 2}}, 'waiting'),
     (8, {'work': {'native_idle': False}}, 'waiting'),
     (8, {'episode': {'state': 'open'}}, 'waiting'),
     (9, {'work': {'coverage': 'unknown'}}, 'unknown'),
+    (9, {'process': {'state': 'absent'}, 'work': {'coverage': 'unknown'}, 'unknown': ['observation_pending']}, 'unknown'),
     (9, {'work': {'wake': 'unknown'}}, 'unknown'),
     (10, {'episode': {'outcome': 'interrupted'}}, 'attention'),
     (10, {'faults': [{'code': 'model_mismatch', 'detail': 'asked for one model, got another'}]}, 'attention'),
@@ -391,8 +413,76 @@ def test_each_phase_rule(rule, changes, expected):
 
 
 def test_first_match_wins():
-    card = neon_card(process={'state': 'absent'}, turn={'state': 'in_progress'}, work={'recovery': True})
+    card = neon_card(turn={'state': 'in_progress'}, work={'recovery': True})
     assert sc._phase(card) == ('running', 4)  # rule 4 before 5 and 7: a running turn is read first
+
+
+@pytest.mark.parametrize('turn', ['in_progress', 'unknown'])
+def test_p2_rev24_an_absent_owner_is_attention_never_running(turn):
+    """H2.3: P2 rev 2.4 §3.3 rules 4, 6 and 7 restore the gone owner's attention reading."""
+    card = neon_card(process={'state': 'absent'}, turn={'state': turn})
+    assert sc.phase(card) == 'attention'
+    assert sc.phase_reasons(card)
+
+
+@pytest.mark.parametrize('mode', ['forced', 'final'])
+def test_p2_rev24_witnessed_nonready_and_unknown_owners_admit_the_terminal_act(mode):
+    """Admission does not signal: close_task confirms the witness at the act's instant."""
+    for state in ('starting', 'draining', 'unknown'):
+        assert sc.may_close(neon_card(process={'state': state, 'ready': False}), mode=mode)['ok']
+    assert sc.may_close(neon_card(process={'state': 'starting', 'witness': None}), mode=mode)['code'] == 'not_ready'
+    assert sc.may_close(neon_card(process={'state': 'absent'}), mode=mode)['code'] == 'gone'
+    assert sc.may_close(neon_card(process={'state': 'unknown'}), mode='operator')['code'] == 'owner_uncertain'
+
+
+def test_p2_rev24_stalled_bounds_and_unknown_class_grace():
+    assert sc.GRACE['unknown'] == 10800
+    assert sc.FINAL_S == 172800
+    assert sc.PAST_GRACE_SLACK == 300
+    for code in ('pending_input', 'not_ready', 'own_turn'):
+        assert sc.stalled_bound(neon_card(), code) == sc.QUIET
+    assert sc.stalled_bound(neon_card(turn={'state': 'in_progress'}), 'own_turn') == sc.STALL_BUSY == 10800
+    for code in ('wake_due', 'retry'):
+        assert sc.stalled_bound(neon_card(), code) == sc.STALL_BUSY
+    assert sc.stalled_bound(neon_card(), 'advisory') == sc.GRACE['job']
+    assert sc.stalled_bound(neon_card(), 'schedule') is None
+    own_item = sc.item(AGY, 1, 'self_started_turn', raised_at=1.0)
+    assert sc.stalled_bound(neon_card(items=[own_item]), 'own_turn') is None
+    unknown = neon_card(lifetime_class='unknown')
+    assert sc.may_close(unknown, mode='automatic', now_mono=10900, boot_id=BOOT)['ok']
+
+
+def test_p2_rev26_phase_rules_reasons_and_stalled_bounds():
+    """P2 rev 2.6 §3.3: rule 4 unknown-owner exclusion, rule 7 absent-process reasons, and stalled_bound."""
+    assert sc._phase(neon_card(process={'state': 'unknown'}, turn={'state': 'in_progress'})) == ('unknown', 6)
+    assert 'process ownership is unknown' in sc.phase_reasons(
+        neon_card(process={'state': 'unknown'}, turn={'state': 'in_progress'}))
+    assert 'the process closed without completing an episode' in sc.phase_reasons(
+        neon_card(process={'state': 'absent'}, episode={'state': 'none', 'input': None, 'outcome': None}))
+    for work in ({'running': 1}, {'wake': 'pending'}, {'native_idle': False}):
+        card = neon_card(process={'state': 'absent'}, work=work)
+        assert sc._phase(card) == ('attention', 7)
+        assert 'the process closed with background work or a wake unfinished' in sc.phase_reasons(card)
+    for work in ({'coverage': 'unknown'}, {'wake': 'unknown'}):
+        card = neon_card(process={'state': 'absent'}, work=work)
+        assert sc._phase(card) == ('attention', 7)
+        assert 'the process closed with unproved work coverage' in sc.phase_reasons(card)
+    pending_obs = neon_card(process={'state': 'absent'}, work={'coverage': 'unknown'},
+                            unknown=['observation', 'observation_pending'])
+    assert sc._phase(pending_obs) == ('unknown', 9)
+    # stalled_bound('own_turn'): STALL_BUSY while turn is running or background work is active; QUIET otherwise.
+    for busy_changes in ({'turn': {'state': 'in_progress'}}, {'work': {'running': 1}},
+                         {'work': {'wake': 'pending'}}, {'work': {'native_idle': False}}):
+        assert sc.stalled_bound(neon_card(episode={'state': 'open'}, **busy_changes), 'own_turn') == sc.STALL_BUSY
+    assert sc.stalled_bound(neon_card(episode={'state': 'open'}), 'own_turn') == sc.QUIET
+    assert sc.stalled_bound(neon_card(turn={'state': 'unknown'}), 'own_turn') == sc.QUIET
+    own_item = sc.item(AGY, 1, 'self_started_turn', raised_at=1.0)
+    assert sc.stalled_bound(neon_card(items=[own_item], turn={'state': 'in_progress'}), 'own_turn') is None
+    assert sc.stalled_bound(neon_card(items=[own_item], work={'running': 1}), 'own_turn') is None
+    # Post-turn native_idle=None routes through unchanged may_close rule 8 -> wake_due -> STALL_BUSY (§4.8/§4.8.1).
+    post_turn_unknown_idle = neon_card(work={'native_idle': None, 'coverage': 'unknown', 'wake': 'none', 'running': 0})
+    assert sc.may_close(post_turn_unknown_idle, mode='operator')['code'] == 'wake_due'
+    assert sc.stalled_bound(post_turn_unknown_idle, 'wake_due') == sc.STALL_BUSY
 
 
 # --------------------------------------------------------------------------------------------- the predicates (§3.3)
@@ -401,7 +491,9 @@ SEND_RULES = [
     ({'forgotten': {'at': 1.0, 'decider': None}}, 'forgotten', False),
     ({'close': {'state': 'closing'}}, 'closing', False),
     ({'writer': {'behind': True}}, 'unknown', False),
-    ({'process': {'state': 'absent'}}, None, True),
+    ({'process': {'state': 'absent'}}, 'account_unknown', False),
+    ({'process': {'state': 'absent'}, 'account': {'identity': 'a' * 16, 'label': 'neon:personal'}}, None, True),
+    ({'runtime': 'claude', 'process': {'state': 'absent'}}, None, True),
     ({'process': {'state': 'starting'}}, 'not_ready', False),
     ({'process': {'state': 'draining'}}, 'not_ready', False),
     ({'process': {'ready': False}}, 'not_ready', False),
@@ -444,8 +536,6 @@ CLOSE_RULES = [
     (11, {'schedule': {'calls': [{'key': 'transcript:1:0', 'generation': 1, 'source': 'transcript'}]}}, 'schedule'),
     (12, {'schedule': {'coverage': 'unknown'}}, 'schedule_unknown'),
     (14, {'work': {'advisories': ['settings_mismatch']}}, 'advisory'),
-    (15, {'lifetime_class': 'unknown'}, 'class_unknown'),
-    (15, {'episode': {'state': 'none', 'input': None, 'outcome': None}, 'lifetime_class': 'unknown'}, 'class_unknown'),
     ('15a', {'episode': {'state': 'none', 'input': None, 'outcome': None}}, 'never_started'),
     (16, {'holds': [sc.hold('stays', 'item:3', admitted_at=1.0, admitted_by=sc.decider('watch_seat', 'item:3'))]},
      'held'),
@@ -470,7 +560,7 @@ def test_may_close_by_mode():
     busy = neon_card(turn={'state': 'in_progress'}, work={'pending_inputs': 2})
     assert sc.may_close(busy, mode='forced')['ok'] is True        # rule 5: past the readiness rules only
     assert sc.may_close(busy, mode='operator')['code'] == 'own_turn'
-    assert sc.may_close(neon_card(process={'state': 'starting'}), mode='forced')['code'] == 'not_ready'
+    assert sc.may_close(neon_card(process={'state': 'starting'}), mode='forced')['ok']  # P2 rev 2.4: witnessed
     held = neon_card(holds=[sc.hold('tenure', 'role:watch', admitted_at=1.0, admitted_by=sc.decider('keeper'))])
     assert sc.may_close(held, mode='operator')['ok'] is True       # a hold binds the collector only
     with pytest.raises(ValueError):
@@ -603,6 +693,7 @@ def test_the_hold():
 
 @pytest.mark.parametrize('labels,role,expected', [
     ({'lifetime_class': 'standing', 'kind': 'helper'}, None, 'standing'),
+    ({'lifetime_class': 'standing', 'kind': 'desk'}, 'worker', 'standing'),
     ({'lifetime_class': 'eternal', 'kind': 'helper'}, None, 'job'),
     ({}, 'Manager', 'manager'),
     ({'kind': 'conductor'}, None, 'conductor'),
@@ -610,9 +701,12 @@ def test_the_hold():
     ({'standing_role': 'watch'}, None, 'standing'),
     ({'kind': 'warm'}, None, 'base'),
     ({'kind': 'fork'}, None, 'job'),
+    ({'kind': 'desk', 'memory_role': 'desk'}, 'worker', 'job'),
+    ({}, 'worker', 'unknown'),
     ({'quick': True}, None, 'job'),
     ({'quick': 'true', 'title': 'A quick helper'}, None, 'unknown'),
     ({'title': 'Conductor 3 of a program'}, None, 'unknown'),  # never a title
+    ({'title': 'Desk-423'}, 'worker', 'unknown'),
 ])
 def test_rule_c(labels, role, expected):
     assert sc.lifetime_class(labels, role) == expected
@@ -623,8 +717,8 @@ def test_rule_c(labels, role, expected):
 def test_every_key_is_present_and_unstated_facts_read_unknown():
     bare = sc.card(id=AGY, runtime='neon', store=STORE)
     assert set(bare) == {'format', 'id', 'runtime', 'native_id', 'generation', 'class', 'identity', 'labels',
-                         'process', 'turn', 'episode', 'work', 'schedule', 'settled_since', 'close', 'holds',
-                         'items', 'faults', 'forgotten', 'unknown', 'store', 'version', 'updated_at'}
+                         'account', 'process', 'turn', 'episode', 'work', 'schedule', 'settled_since', 'close',
+                         'holds', 'items', 'faults', 'forgotten', 'unknown', 'store', 'version', 'updated_at'}
     assert bare['unknown'] == ['owner', 'turn', 'episode', 'work_coverage', 'wake', 'schedule_coverage']
     assert (sc.phase(bare), sc.settled(bare), sc.socket_occupied(bare)) == ('unknown', False, True)
     assert sc.may_close(bare, mode='operator')['code'] == 'owner_uncertain'
@@ -699,7 +793,7 @@ def test_from_claude_row():
     missing = sc.from_claude_row(_claude_row(None), store_identity='t')
     assert (missing['id'], missing['class'], missing['identity']['agent']) == (CC, 'job', 'quick-opus55-xhigh')
     assert 'card1_missing' in missing['unknown'] and missing['writer']['behind'] is False
-    assert sc.phase(missing) == 'unknown' and sc.may_close(missing, mode='forced')['code'] == 'owner_uncertain'
+    assert sc.phase(missing) == 'unknown' and sc.may_close(missing, mode='forced')['ok']  # rev 2.4 rule 3
 
 
 @pytest.mark.parametrize('stale', [False, True])
@@ -785,3 +879,25 @@ def test_adapters_never_change_what_they_read():
     sc.from_neon_body(body, version=2, card_version=1, card_pending=False, store_identity='s')
     sc.from_neon_body(body, version=1, card_version=1, card_pending=False, store_identity='s')
     assert body == kept
+
+
+def test_n1_idle_blocker_delegates_to_card1_and_native_has_no_duplicate():
+    """P2 §4.13 N1: antigravity.idle_blocker delegates to session_card.may_send / may_close; Native.idle_blocker is gone."""
+    from claude_headless import antigravity
+    assert not hasattr(antigravity.Native, 'idle_blocker')
+    base = execution(
+        last_input_uuid=MID, turned_generation=1,
+        schedule_scan={'requests': {}, 'prefix_through': -1, 'live_from': 0}, schedule_denied=[])
+    assert idle_blocker(base) is None and idle_blocker(base, include_tasks=True) is None
+    assert idle_blocker(base, process_exited=True)[0] == 'not_ready'
+    assert idle_blocker(base, include_tasks=True, process_exited=True)[0] == 'not_ready'
+    # Empty/missing record never raises ValueError from card/1's id check.
+    assert idle_blocker({})[0] == 'not_ready'
+    assert idle_blocker({}, include_tasks=True)[0] == 'owner_uncertain'
+    # Background wait with Stop(fullyIdle=False) leaves wake_pending=None: Send still admits; close stays fail-closed.
+    bg_wait = execution(
+        last_input_uuid=MID, turned_generation=1, fully_idle=False, wake_pending=None,
+        tasks={'coverage': 'complete', 'items': [{'id': 't1'}]},
+        schedule_scan={'requests': {}, 'prefix_through': -1, 'live_from': 0}, schedule_denied=[])
+    assert idle_blocker(bg_wait) is None
+    assert idle_blocker(bg_wait, include_tasks=True)[0] == 'wake_due'

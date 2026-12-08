@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Tests pinning scripts/oc.sh's fast-path routing for read-only mem and seat commands."""
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+OC_SH = SCRIPTS_DIR / "oc.sh"
+NEXUS_VENV_PY = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python")
+
+
+def _run_synthetic_launcher(tmp_path: Path, cmd_name: str, args: list[str], *, set_oc_py: bool = True) -> dict:
+    """Run exact oc.sh bytes inside a synthetic bound snapshot without touching any live host or Workflowy."""
+    from test_published_source_fixture import write_bound_snapshot_manifest
+
+    snap = tmp_path / "snap"
+    caller = tmp_path / "caller"
+    root = snap / "scripts"
+    root.mkdir(parents=True)
+    caller.mkdir()
+    write_bound_snapshot_manifest(snap)
+
+    launcher = root / "oc.sh"
+    launcher.write_bytes(OC_SH.read_bytes())
+
+    canonical = cmd_name[:-3] if cmd_name.endswith(".py") else cmd_name
+    canonical = canonical[3:] if canonical.startswith("oc_") else canonical
+    target_script = root / f"oc_{canonical}.py"
+    target_script.write_text("# synthetic placeholder\n", encoding="utf-8")
+
+    fake_py = root / "fake_python"
+    fake_py.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$@" > "$TEST_ARGV"\n'
+        'printf "%s" "$PWD" > "$TEST_CWD"\n'
+        'printf "%s" "${TEST_SETUP_RAN:-no}" > "$TEST_SETUP"\n'
+        'printf "%s" "$0" > "$TEST_INTERP"\n'
+        "exit 23\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o700)
+
+    (root / "_oc_wsl_env.sh").write_text(
+        f"export PY={shlex.quote(str(fake_py))}\n"
+        "export TEST_SETUP_RAN=yes\n"
+        f"cd {shlex.quote(str(root))}\n",
+        encoding="utf-8",
+    )
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WORKFLOWY_") and k != "OC_PY"}
+    if set_oc_py:
+        env["OC_PY"] = str(fake_py)
+    env["TEST_ARGV"] = str(tmp_path / "argv")
+    env["TEST_CWD"] = str(tmp_path / "cwd")
+    env["TEST_SETUP"] = str(tmp_path / "setup")
+    env["TEST_INTERP"] = str(tmp_path / "interp")
+
+    proc = subprocess.run(
+        ["bash", str(launcher), cmd_name, *args],
+        cwd=caller,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return {
+        "returncode": proc.returncode,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+        "argv": (tmp_path / "argv").read_text(encoding="utf-8").splitlines() if (tmp_path / "argv").exists() else None,
+        "cwd": (tmp_path / "cwd").read_text(encoding="utf-8") if (tmp_path / "cwd").exists() else None,
+        "setup": (tmp_path / "setup").read_text(encoding="utf-8") if (tmp_path / "setup").exists() else None,
+        "interp": (tmp_path / "interp").read_text(encoding="utf-8") if (tmp_path / "interp").exists() else None,
+        "expected_script": str(target_script),
+        "expected_cwd": str(caller),
+    }
+
+
+@pytest.mark.parametrize(
+    "cmd_name,args,expect_setup",
+    [
+        # Read-only mem subcommands and help -> fast path (no _oc_wsl_env.sh)
+        ("mem", [], False),
+        ("mem", ["-h"], False),
+        ("mem", ["--help"], False),
+        ("mem", ["status"], False),
+        ("mem", ["status", "--json"], False),
+        ("mem", ["search", "desk cards"], False),
+        ("mem", ["search", "desk cards", "--no-vectors", "--for", "decide"], False),
+        ("mem", ["search", "--help"], False),
+        ("mem", ["show", "h:claude:cc-1#t1¶0"], False),
+        ("mem", ["walk", "h:claude:cc-1#t1¶0", "--depth", "2"], False),
+        ("mem", ["verify", "No shadow. Just bring it live."], False),
+        ("mem", ["ingest", "--help"], False),
+        ("mem", ["embed", "-h"], False),
+        ("oc_mem.py", ["status"], False),
+        # Mutating / Workflowy / diagnostic mem subcommands -> full path (_oc_wsl_env.sh)
+        ("mem", ["ingest"], True),
+        ("mem", ["ingest", "--levels", "1"], True),
+        ("mem", ["embed", "--probe"], True),
+        ("mem", ["compact"], True),
+        ("mem", ["prune-misfiled-l2", "--dry-run"], True),
+        ("mem", ["selftest"], True),
+        ("mem", ["claims", "list"], True),
+        ("mem", ["claims", "run"], True),
+        ("mem", ["claim", "add", "--file", "draft.yaml"], True),
+        ("mem", ["timers", "--status"], True),
+        ("mem", ["timers", "--install"], True),
+        ("mem", ["unknown-subcmd"], True),
+    ],
+)
+def test_mem_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], expect_setup: bool) -> None:
+    res = _run_synthetic_launcher(tmp_path, cmd_name, args)
+    assert res["returncode"] == 23 and not res["stdout"] and not res["stderr"]
+    assert res["argv"] == ["-X", "utf8", res["expected_script"], *args]
+    assert res["cwd"] == res["expected_cwd"]
+    assert res["setup"] == ("yes" if expect_setup else "no")
+
+
+@pytest.mark.parametrize(
+    "cmd_name,args,expect_setup",
+    [
+        # Read-only seat subcommands, help, and non-Neon/non-socket/non-fork waits -> fast path
+        ("seat", [], False),
+        ("seat", ["-h"], False),
+        ("seat", ["--help"], False),
+        ("seat", ["quick", "--help"], False),
+        ("seat", ["fork", "-h"], False),
+        ("seat", ["wait", "--help"], False),
+        ("seat", ["wait", "-h"], False),
+        ("seat", ["info", "agy-fe35dd39-52e7-4e72-bc45-304ce6738ae7"], False),
+        ("seat", ["info", "cc-11111111", "--tail", "500", "--diagnostics"], False),
+        ("seat", ["info", "ses_abc123", "--relay"], False),
+        ("seat", ["state", "agy-fe35dd39", "--json"], False),
+        ("seat", ["state", "cc-11111111"], False),
+        ("seat", ["socket", "[ap:WBSFG9]"], False),
+        ("seat", ["list"], False),
+        ("seat", ["list", "--program", "[ap:WIOHDG]"], False),
+        ("seat", ["forks", "[ap:WIOHDG]"], False),
+        ("seat", ["forks", "[ap:WIOHDG]", "--live"], False),
+        ("seat", ["fork-reads"], False),
+        ("seat", ["fork-reads", "--group", "routing", "--fork", "cc-11111111", "--max", "30"], False),
+        ("seat", ["--session", "375", "info", "agy-fe35dd39"], False),
+        ("seat", ["--session=375", "state", "cc-11111111", "--json"], False),
+        ("seat", ["--session", "375", "quick", "--help"], False),
+        ("seat", ["wait", "cc-11111111-1111-4111-8111-111111111111", "--max", "540"], False),
+        ("seat", ["wait", "11111111-1111-4111-8111-111111111111", "--max", "30", "--tail", "2000"], False),
+        ("seat", ["wait", "ses_abc123", "--max", "60", "--all", "--keep-others", "--force"], False),
+        ("seat", ["wait", "--max=30", "--tail=500", "cc-11111111"], False),
+        ("seat", ["--session", "375", "wait", "cc-11111111", "--max", "60"], False),
+        ("oc_seat.py", ["info", "agy-fe35dd39"], False),
+        # Neon waits (oc_socket_wait.read_socket -> Workflowy/mcp), socket waits, fork waits -> full path
+        ("seat", ["wait", "agy-fe35dd39-52e7-4e72-bc45-304ce6738ae7", "--max", "540"], True),
+        ("seat", ["wait", "AGY-FE35DD39", "--max", "60"], True),
+        ("seat", ["wait", "'agy-fe35dd39'", "--max", "60"], True),
+        ("seat", ["wait", "`agy-fe35dd39`", "--max", "60"], True),
+        ("seat", ["wait", "--socket", "[ap:JOB123]", "--max", "540"], True),
+        ("seat", ["wait", "--socket=[ap:JOB123]"], True),
+        ("seat", ["wait", "--fork", "cc-11111111", "--max", "3000"], True),
+        ("seat", ["wait", "--forklift", "ses_abc123", "--doorbell", "auto"], True),
+        ("seat", ["wait", "cc-11111111", "--unknown-flag"], True),
+        ("seat", ["wait"], True),
+        ("seat", ["wait", "cc-11111111", "cc-22222222"], True),
+        # Start, fork, resume, report, cancel, close, resolve, malformed global flags -> full path
+        ("seat", ["create", "--program", "[ap:P]", "--agent", "sol61-xhigh", "--role", "lead", "--manifest-ap", "[ap:M]"], True),
+        ("seat", ["fork", "--base", "sb-1234", "--socket", "[ap:S]"], True),
+        ("seat", ["fork", "--self", "--note", "hand off"], True),
+        ("seat", ["quick", "--agent", "quick-neon-xhigh", "--socket", "[ap:S]", "--no-wait"], True),
+        ("seat", ["quick", "--fork-self", "--title", "check"], True),
+        ("seat", ["dispatch", "--agent", "sol61-xhigh", "--socket", "[ap:S]", "--program", "[ap:P]"], True),
+        ("seat", ["resume", "cc-11111111", "--socket", "[ap:S]"], True),
+        ("seat", ["report", "--receipt", "[ap:R]", "--title", "t", "--report-file", "r.md"], True),
+        ("seat", ["cancel", "cc-11111111", "--note", "stop"], True),
+        ("seat", ["close", "cc-11111111"], True),
+        ("seat", ["resolve", "cc-11111111", "--note", "done"], True),
+        ("seat", ["--session"], True),
+        ("seat", ["--session", "--help"], True),
+        ("seat", ["--unknown", "info", "cc-11111111"], True),
+    ],
+)
+def test_seat_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], expect_setup: bool) -> None:
+    res = _run_synthetic_launcher(tmp_path, cmd_name, args)
+    assert res["returncode"] == 23 and not res["stdout"] and not res["stderr"]
+    assert res["argv"] == ["-X", "utf8", res["expected_script"], *args]
+    assert res["cwd"] == res["expected_cwd"]
+    assert res["setup"] == ("yes" if expect_setup else "no")
+
+
+def test_mem_search_picks_numpy_venv_without_sourcing_wsl_env(tmp_path: Path) -> None:
+    """When OC_PY is unset, mem search uses the shared numpy-equipped venv directly; mem status uses python3."""
+    from test_published_source_fixture import write_bound_snapshot_manifest
+
+    snap = tmp_path / "snap"
+    root = snap / "scripts"
+    root.mkdir(parents=True)
+    write_bound_snapshot_manifest(snap)
+    launcher = root / "oc.sh"
+    launcher.write_bytes(OC_SH.read_bytes())
+    (root / "_oc_wsl_env.sh").write_text("echo PROBE_SHOULD_NOT_RUN >&2; exit 99\n", encoding="utf-8")
+    (root / "oc_mem.py").write_text(
+        "import json, sys\n"
+        "try:\n"
+        "    import numpy\n"
+        "    has_numpy = True\n"
+        "except ImportError:\n"
+        "    has_numpy = False\n"
+        'print(json.dumps({"exe": sys.executable, "has_numpy": has_numpy, "argv": sys.argv[1:]}))\n',
+        encoding="utf-8",
+    )
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WORKFLOWY_") and k != "OC_PY"}
+
+    p_status = subprocess.run(
+        ["bash", str(launcher), "mem", "status"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p_status.returncode == 0, p_status.stderr
+    import json
+
+    status_info = json.loads(p_status.stdout)
+    assert status_info["argv"] == ["status"]
+    assert ".venv-wsl" not in status_info["exe"]
+
+    p_search = subprocess.run(
+        ["bash", str(launcher), "mem", "search", "desk cards"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p_search.returncode == 0, p_search.stderr
+    search_info = json.loads(p_search.stdout)
+    assert search_info["argv"] == ["search", "desk cards"]
+    if NEXUS_VENV_PY.is_file() and os.access(NEXUS_VENV_PY, os.X_OK):
+        assert ".venv-wsl" in search_info["exe"]
+        assert search_info["has_numpy"] is True
+
+
+def test_real_help_and_mem_offline_output_identical_on_fast_path(tmp_path: Path) -> None:
+    """Real oc_seat.py --help and oc_mem.py --help/status/search/show/walk/verify produce byte-identical output
+    through the fast path with _oc_wsl_env.sh poisoned and WORKFLOWY_* stripped."""
+    from test_published_source_fixture import write_bound_snapshot_manifest
+    import json
+
+    # Build a minimal snapshot copy pointing scripts/ directly to our worktree scripts via symlinks,
+    # except oc.sh (exact bytes) and _oc_wsl_env.sh (poisoned to exit 99 if sourced).
+    snap = tmp_path / "snap"
+    snap_scripts = snap / "scripts"
+    snap_scripts.mkdir(parents=True)
+    write_bound_snapshot_manifest(snap)
+    for item in SCRIPTS_DIR.iterdir():
+        if item.name in ("oc.sh", "_oc_wsl_env.sh"):
+            continue
+        (snap_scripts / item.name).symlink_to(item)
+    (snap / "config").symlink_to(SCRIPTS_DIR.parent / "config")
+    (snap / "packages").mkdir()
+    (snap_scripts / "oc.sh").write_bytes(OC_SH.read_bytes())
+    (snap_scripts / "_oc_wsl_env.sh").write_text("echo PROBE_SHOULD_NOT_RUN >&2; exit 99\n", encoding="utf-8")
+
+    # Isolated HOME with tiny local memory index so no live data or network is touched.
+    fake_home = tmp_path / "home"
+    cfg_dir = fake_home / ".config" / "opencode-companion"
+    cfg_dir.mkdir(parents=True)
+    mem_dir = fake_home / "mem"
+    mem_dir.mkdir()
+    (cfg_dir / "memory.json").write_text(
+        json.dumps(
+            {
+                "index_path": str(mem_dir / "index.sqlite3"),
+                "cache_dir": str(mem_dir),
+                "state_dir": str(mem_dir / "state"),
+                "nexus_data": str(mem_dir / "nexus-data"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    from memory import store
+
+    db = store.open_index(mem_dir / "index.sqlite3")
+    db.upsert_doc(
+        {
+            "key": "h:claude:cc-1#t1",
+            "level": 1,
+            "author": "dan",
+            "kind": "turn",
+            "event_ts": 1796209200000,
+            "session": "Manager-Session-999",
+            "meta_json": {},
+        },
+        [{"text": "Keep launcher probing off read-only commands.", "class": "said"}],
+    )
+    db.close()
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("WORKFLOWY_") and k not in ("OC_PY", "PYTHONPATH", "AGY_SCRIPTS")
+    }
+    env["HOME"] = str(fake_home)
+
+    for cmd, args in [
+        ("seat", ["--help"]),
+        ("seat", ["list"]),
+        ("mem", ["--help"]),
+        ("mem", ["status"]),
+        ("mem", ["search", "launcher probing", "--no-vectors"]),
+        ("mem", ["show", "h:claude:cc-1#t1¶0"]),
+        ("mem", ["walk", "h:claude:cc-1#t1¶0"]),
+        ("mem", ["verify", "Keep launcher probing off read-only commands."]),
+    ]:
+        fast = subprocess.run(
+            ["bash", str(snap_scripts / "oc.sh"), cmd, *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        direct = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / f"oc_{cmd}.py"), *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert fast.returncode == direct.returncode == 0, (cmd, args, fast.stderr, direct.stderr)
+        assert fast.stderr == direct.stderr == ""
+        if cmd == "mem" and args[0] == "search":
+            # Footer carries elapsed_s which varies by milliseconds; compare all lines before it and footer prefix.
+            f_lines, d_lines = fast.stdout.splitlines(), direct.stdout.splitlines()
+            assert f_lines[:-1] == d_lines[:-1]
+            assert f_lines[-1].rsplit(" · ", 1)[0] == d_lines[-1].rsplit(" · ", 1)[0]
+        else:
+            assert fast.stdout == direct.stdout

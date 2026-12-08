@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_FILE = REPO / "config/memory.json"
+_DEFAULT_FILE = DEFAULT_FILE
 USER_FILE = Path("~/.config/opencode-companion/memory.json")
 
 
@@ -34,7 +35,7 @@ def overlay(base: dict, extra: dict) -> dict:
 #   id=memory-config@load,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Loads config/memory.json (currently from caller snapshot REPO) overlaid by ~/.config/opencode-companion/memory.json and expands local path settings.,
+#   comment=Loads config/memory.json via published_source.latest_published_root(__file__) (honoring explicit path or test-monkeypatched DEFAULT_FILE) overlaid by ~/.config/opencode-companion/memory.json and expands local path settings.,
 # ]
 def load(path: Path | str | None = None, *, user_path: Path | str | None = None) -> Config:
     """Read config/memory.json overlaid by ~/.config/opencode-companion/memory.json.
@@ -42,7 +43,14 @@ def load(path: Path | str | None = None, *, user_path: Path | str | None = None)
     Explicit paths are test seams, not alternate production defaults. Path settings
     are expanded strings, usable by both Path and subprocess callers.
     """
-    data = json.loads(Path(path or DEFAULT_FILE).read_text(encoding="utf-8"))
+    if path is not None:
+        default_path = Path(path)
+    elif DEFAULT_FILE != _DEFAULT_FILE:
+        default_path = Path(DEFAULT_FILE)
+    else:
+        from published_source import latest_published_root
+        default_path = latest_published_root(__file__) / "config/memory.json"
+    data = json.loads(default_path.read_text(encoding="utf-8"))
     user = Path(user_path or USER_FILE).expanduser()
     if user.is_file():
         data = overlay(data, json.loads(user.read_text(encoding="utf-8")))

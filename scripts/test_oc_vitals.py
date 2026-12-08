@@ -307,6 +307,55 @@ def test_reader_windows_slow_and_hourly(tmp_path, monkeypatch, capsys):
     assert v.parse_when("2h", 10_000.0) == 2_800.0
 
 
+def test_default_vitals_summarizes_and_shows_slow_plus_tail_and_all(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(v, "LOG_DIR", tmp_path)
+    base = 1_796_580_000.0   # 2026-12-06 UTC
+    records = []
+    for i in range(60):
+        rec = {
+            "t": base + i * 60,
+            "cpu": {"busy_pct": 4.0 + (i % 3), "busiest_core_pct": 50.0, "load1": 12.0},
+            "mem": {"available_mb": 170 * 1024, "total_mb": 200 * 1024},
+            "claude_host": {"answer_ms": 15.0, "loop_lag_max_ms": 200.0, "busy_pct": 25.0},
+            "workflowy": {"read_ms": 1100.0, "control_ms": 3.0},
+            "opencode": {"answer_ms": 14.0},
+            "procs": {"claude": {"n": 100}, "agy": {"n": 20}, "python": {"n": 80}},
+            "components": {"nexus_daemon": {"cpu_pct": 10.0, "ws_mb": 8 * 1024}},
+            "missing": {},
+        }
+        if i in (10, 25):
+            rec["claude_host"]["busy_pct"] = 65.0
+        records.append(rec)
+    v.day_file(date(2026, 12, 6), tmp_path).write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    monkeypatch.setattr(v.time, "time", lambda: base + 60 * 60)
+
+    # Default: summary + 2 slow minutes + last 5 minutes = 7 table rows, +53 omitted nominal minutes.
+    assert v.main(["--since", "2h", "--utc"]) == 0
+    out = capsys.readouterr().out
+    assert "Vitals · 60 samples · 2 slow/failed" in out
+    assert "Summary (min/p50/max):" in out
+    assert "host busy 65" in out
+    assert "+53 more nominal minutes · --all" in out
+    assert "host = Claude host health answer" not in out
+    data_rows = [ln for ln in out.splitlines() if ln.startswith("12-06 ")]
+    assert len(data_rows) == 7
+
+    # --all: every minute in the window, no cap line.
+    assert v.main(["--since", "2h", "--utc", "--all"]) == 0
+    full = capsys.readouterr().out
+    assert "+53" not in full and "--all" not in full
+    assert len([ln for ln in full.splitlines() if ln.startswith("12-06 ")]) == 60
+
+    # Quiet window: no slow minutes -> only summary + last 5 minutes + cap line (no why column).
+    quiet = [{**r, "claude_host": {**r["claude_host"], "busy_pct": 20.0}} for r in records]
+    v.day_file(date(2026, 12, 6), tmp_path).write_text("\n".join(json.dumps(r) for r in quiet) + "\n")
+    assert v.main(["--since", "2h", "--utc"]) == 0
+    q_out = capsys.readouterr().out
+    assert "0 slow/failed" in q_out and "   why" not in q_out
+    assert "+55 more nominal minutes · --all" in q_out
+    assert len([ln for ln in q_out.splitlines() if ln.startswith("12-06 ")]) == 5
+
+
 def test_install_renders_units_and_rewrites_only_changes(tmp_path, monkeypatch):
     calls = []
 

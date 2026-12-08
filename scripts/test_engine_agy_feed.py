@@ -154,9 +154,15 @@ class RuntimeHost:
         return stored(self.runtime, op, **params)  # part 1 R2: stored reads, once the card publisher has run
 
 
+CARD_FIELDS = {"card1", "card_version", "card_pending"}   # P3 [ap:Y1I5DT] E2.1: the row's card/1, published beside it
+
+
 def test_the_double_card_and_reads_have_the_merged_hosts_shapes(tmp_path):
     """MemoryAntigravity's card has exactly Runtime.card's keys, and its changes · select · inputs envelopes exactly the
-    host's; HostAntigravity decodes the real host's answers (a store of the merged host code, no live service)."""
+    host's; the rows publish their card/1 beside the host's own fields (part 1's read, P3 E2.1: three keys the host's
+    answers do not carry yet), which part 2's adapter reads as the phase its row states. HostAntigravity decodes the
+    real host's answers (a store of the merged host code, no live service)."""
+    import session_card as sc
     store, runtime, eid = _runtime(tmp_path)
     try:
         real = stored(runtime, "changes", since=0, limit=10)
@@ -164,9 +170,10 @@ def test_the_double_card_and_reads_have_the_merged_hosts_shapes(tmp_path):
         mem.take_input(AGY, MID, LAUNCH, at=11.0)
         mine = mem.call("antigravity", operation="changes", since=0, limit=10)
         assert set(mine) == set(real) == {"store", "version", "has_more", "rows"}
-        # Part 1 R2 adds the stored card's fields to the host's card ([ap:NQ6Z23] §5.5, §5.7); the double has the rest.
-        assert set(real["rows"][0]) - set(mine["rows"][0]) == {"card_version", "delivery_report", "context"}
-        assert set(mine["rows"][0]) <= set(real["rows"][0])
+        # Part 1 R2 adds the stored card's fields to the host's card ([ap:NQ6Z23] §5.5, §5.7); the double publishes
+        # card1 with its currency (P3 E2.1) and has the rest.
+        assert set(real["rows"][0]) - set(mine["rows"][0]) <= {"card_version", "delivery_report", "context"}
+        assert set(mine["rows"][0]) - set(real["rows"][0]) <= CARD_FIELDS
         assert set(mine["rows"][0]["delivery"]) == set(real["rows"][0]["delivery"])
         # Part 1 R4 pages select (§5.8): the host adds the page keys; the double answers one whole page.
         assert set(mem.call("antigravity", operation="select", by="execution_id", value=AGY)) == {"store", "rows"}
@@ -183,7 +190,10 @@ def test_the_double_card_and_reads_have_the_merged_hosts_shapes(tmp_path):
         assert port.select("program", PROG)[0]["id"] == eid and port.select("socket", "SOCK01")[0]["id"] == eid
         assert port.select("parent", CC)[0]["id"] == eid and port.session(eid)["program"] == PROG
         assert port.inputs(eid, None, MID) == ([{"id": MID, "stamp": LAUNCH, "read": True, "consumed": True}], True)
-        assert port.phase(eid) == ("done", [])
+        row = mem.call("antigravity", operation="select", by="execution_id", value=AGY)["rows"][0]
+        card = sc.from_neon_body(row, version=row["version"], card_version=row["card_version"],
+                                 card_pending=row["card_pending"], store_identity=mem.store)
+        assert sc.phase(card) == row["phase"] == "running"    # its card/1 reads the phase its host row states
     finally:
         store.db.close()
 
@@ -388,20 +398,23 @@ def test_a_terminal_error_rings_failed_only_when_structured_and_not_interrupted(
 
 
 def test_attention_while_the_native_writer_may_be_live_warns_and_never_reads_idle():
+    """P3 [ap:Y1I5DT] E2.1: the attention comes from the host's card (its last episode interrupted), and the
+    Switchboard's LIVE warning from the raw ``occupied`` fact on the seat.ended native block — never an idle reading."""
     env = ran(Agy())
     env.host.put(AGY, phase="attention", occupied=True, own_turn="idle", terminal_error=None,
                  reasons=["required result r1 compacted"])
     env.step(T0 + 5)
     ring = env.rings[-1]
-    assert ring["kind"] == "attention" and ring["reasons"][:2] == ["required result r1 compacted", LIVE]
+    assert ring["kind"] == "attention" and ring["reasons"][:2] == ["the last episode interrupted", LIVE]  # P3 E2.1: card's
     assert env.state() == "attention"                    # P22: Bug-2 occupied mask deleted; stopped faulted owned -> attention
     facts = inbox.ring_facts({"target": AGY, "key": AGY}, 4, "", kind="attention", reasons_=ring["reasons"])
     assert LIVE in facts["summary"] and facts["summary"].startswith("agy-ce8ae5de")
 
 
 def test_a_gone_owner_after_a_warm_restart_is_attention_named_never_rested():
-    """§3.5 warm host restart + P22 _agy_state: gone+done+!occupied -> ended; gone+attention+!occupied -> attention;
-    gone+occupied -> busy (unproved absence keeps live-writer warning); never rested by a restart."""
+    """§3.5 warm host restart on card/1 (P3 [ap:Y1I5DT] E2.1: the host's card decides, P2 §3.7's rows): gone+attention
+    -> attention whether or not absence is proved (the LIVE warning still comes from the raw occupied fact);
+    gone+done+!occupied -> idle (a done card, its process absent and resumable, never busy); never rested by a restart."""
     env = ran(Agy(restarts=[{"cause": "a Claude host restart", "at": T0 + 2, "sessions": None}]))
     env.host.put(AGY, phase="attention", owner="gone", occupied=False,
                  reasons=["native frontend exited without settled completion"])
@@ -413,19 +426,23 @@ def test_a_gone_owner_after_a_warm_restart_is_attention_named_never_rested():
     gone.host.put(AGY2, phase="attention", owner="gone", occupied=True, reasons=["no process witness"])
     gone.step(T0 + 5)
     assert gone.rings[-1]["kind"] == "attention" and LIVE in gone.rings[-1]["reasons"]
-    assert gone.state(AGY2) == "busy"
+    assert gone.state(AGY2) == "attention"               # P3 E2.1: its card says attention; unproved absence warns
     settled_gone = ran(Agy(), OTHER)
     settled_gone.host.put(OTHER, owner="gone", **SETTLED)
     settled_gone.socket(note(("## Result", marker(OTHER))))
     settled_gone.step(T0 + 5)
-    assert settled_gone.state(OTHER) == "ended"
+    assert settled_gone.state(OTHER) == "idle"           # P3 E2.1: a done card, its process absent and resumable
 
 
 def test_an_execution_absent_on_a_reachable_host_rings_gone_and_closes():
+    """An execution the host no longer has, re-expressed on card/1 (P3 [ap:Y1I5DT] E2.1): the host that still answers
+    publishes its gone card (part 1's forgotten: its record a tombstone), so Meta tells seat.ended gone, the watch rings
+    gone and closes, and the session reads ended. A row Meta already marked unread is read again each pass; what
+    decides it is the card, never a phase read."""
     env = ran(Agy())
     env.host.put(AGY, phase="unknown", owner="unknown", occupied=True)
     env.step(T0 + 5)                                      # unread: read again each pass
-    del env.host.cards[AGY]                               # the host no longer holds it
+    env.host.put(AGY, phase="gone")                       # the host no longer holds it: a gone card, at a new version
     env.step(T0 + 10)
     assert env.events("seat.ended")[-1]["phase"] == "gone" and env.rings[-1]["kind"] == "gone"
     assert W.find(env.store, AGY) is None and env.state() == "ended"

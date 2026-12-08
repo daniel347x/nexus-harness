@@ -310,8 +310,9 @@ def run_job(request, send, stopped=lambda: False):
         snapshot = json.loads(json.dumps(record))
         view = shadow_view(store, record, reference)
         if birth_proof:
-            # Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no reference and no
-            # committed native/receipt rows runs only reconcile_background_tasks on its read-only shadow.
+            # Birth-proof rule B (P1 rev 13.2 §5.6, P2 rev 2.6 §6 H2.3): proved ready, never-turned generation with
+            # no reference and no committed native/receipt rows runs only generation-bound reconcile_background_tasks
+            # on its read-only shadow and commits by checked frame.
             store.phase = 'effects'
             Native.reconcile_background_tasks(view)
             facts = _facts(store, sid, generation)

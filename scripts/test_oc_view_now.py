@@ -136,7 +136,8 @@ def test_compact_caps_finished_counts_idle_jobs_and_expands_blocks(stores, monke
     rows = N.program_rows(w, cards=cards, now_ms=NOW)
     lines = N.render_compact(rows, w, "48h", now_ms=NOW)
     assert sum(line.startswith("✓") for line in lines) == 2
-    assert any("+2 more finished programs" in line for line in lines)
+    assert any("+2 more finished · --all" in line for line in lines)
+    assert not any(line.startswith("More: ") for line in lines)
     expanded = N.render_compact(rows, w, "48h", now_ms=NOW, expanded={"[ap:P0AAAA]": ["BLOCK"]})
     assert "BLOCK" in expanded and not any(line.startswith("✓ [ap:P0AAAA]") for line in expanded)
 
@@ -453,8 +454,9 @@ def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger
     alpha, beta = (next(r for r in rows if r.handle == h) for h in ("[ap:AAAAAA]", "[ap:BBBBBB]"))
     assert (alpha.agents, alpha.first, alpha.agents_partial) == (3, NOW - 101 * HOUR, False)
     assert (beta.agents, beta.first) == (40, NOW - 300 * HOUR)
-    assert "full program · 3 agents · 2027-01-10 22:00 → 01-15 02:00 ET" in N.row_line(alpha, w.status, NOW)
-    assert "full program · 40 agents · 2027-01-02 15:00 → 01-15 01:00 ET" in N.row_line(beta, w.status, NOW)
+    assert "full · 01-10→01-15 02:00" in N.row_line(alpha, w.status, NOW)
+    assert "3 agents" not in N.row_line(alpha, w.status, NOW)
+    assert "full · 01-02→01-15 01:00" in N.row_line(beta, w.status, NOW)
     assert w.notes == [] and w.source_status["opencode"] == "ok" and len(w.sessions) == 2   # the window is untouched
 
     monkeypatch.setattr(N, "db_sessions", lambda where, params: None)
@@ -462,7 +464,7 @@ def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger
     rows = N.program_rows(w, cards=cards, now_ms=NOW)
     N.program_reach(rows, w)
     alpha = next(r for r in rows if r.handle == "[ap:AAAAAA]")
-    assert (alpha.agents, alpha.agents_partial) == (1, True) and "≥1 agent" in N.row_line(alpha, w.status, NOW)
+    assert (alpha.agents, alpha.agents_partial) == (1, True) and N.reach_text(alpha) == "≥1 agent"
     assert any("lower bounds" in n for n in w.notes) and w.source_status["opencode"] == "ok"
 
 
@@ -492,7 +494,7 @@ def test_a_programs_kind_is_its_cards_else_metas_never_a_title_or_the_sessions_e
     assert {r.handle: r.program_kind for r in rows} == {"[ap:AAAAAA]": "full", P: "quick", "[ap:LEGACY]": None}
     assert asked == [sorted([P, "[ap:LEGACY]"])]
     legacy = next(r for r in rows if r.handle == "[ap:LEGACY]")
-    assert "program kind unknown" in N.row_line(legacy, w.status, NOW)
+    assert "kind ?" in N.row_line(legacy, w.status, NOW)
 
 
 def test_activity_stamps_match_eastern_dst_midnight_and_cross_years():
