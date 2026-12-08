@@ -350,3 +350,40 @@ def test_daily_cut_keeps_the_untagged_registry_fixture_even_when_finished():
     assert plan["number"] == 9  # the earlier-record Dock's number still comes from the full registry
     assert plan["summary"]["eligible"]["nodes"] == 0
     assert plan["summary"]["kept"]["by_reason"]["not frozen"]["nodes"] == 2  # the program root too
+
+
+def test_registry_read_drops_duplicate_sessions_and_caps_closed_rows(monkeypatch, capsys):
+    rows = [(n, "stopped") for n in range(1, 10)] + [(10, "running")]
+    wf = FakeWorkflowy(root(rows))
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: wf)
+
+    def cli(*argv):
+        monkeypatch.setattr(registry.sys, "argv", ["oc_registry.py", "read", PROGRAM, *argv])
+        registry.main()
+        return json.loads(capsys.readouterr().out)
+
+    default = cli()
+    assert "sessions" not in default["program_interface"]
+    assert default["sessions_total"] == 10
+    assert [row["number"] for row in default["sessions"]] == [5, 6, 7, 8, 9, 10]
+    assert default["sessions_omitted"] == 4
+    assert default["more"] == "+4 more closed · --all"
+
+    full = cli("--all")
+    assert "sessions" not in full["program_interface"]
+    assert full["sessions_total"] == 10
+    assert [row["number"] for row in full["sessions"]] == list(range(1, 11))
+    assert "sessions_omitted" not in full and "more" not in full
+
+    one = cli("--number", "2")
+    assert "sessions" not in one["program_interface"]
+    assert one["sessions_total"] == 10
+    assert [row["number"] for row in one["sessions"]] == [2]
+    assert "sessions_omitted" not in one and "more" not in one
+
+    # Boundary: at or below DEFAULT_CLOSED_LIMIT emits no cap fields.
+    small = registry.format_read_result({"schema_version": 1, "sessions": []},
+                                        [{"number": n, "state": "stopped"} for n in range(1, 6)]
+                                        + [{"number": 6, "state": "running"}])
+    assert [row["number"] for row in small["sessions"]] == [1, 2, 3, 4, 5, 6]
+    assert "sessions_omitted" not in small and "more" not in small

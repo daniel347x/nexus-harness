@@ -449,7 +449,7 @@ seal lands. Other Conductor stops use `oc.sh registry close "[ap:ROOT]" --number
 `registry activate "[ap:ROOT]" --number N`; it allocates no new number.
 Manual startup uses `registry register "[ap:ROOT]" --authority-file A [--session-id SID]`
 with known `--model` and `--variant`; an unknown identity stays unknown, not a reservation.
-`registry read "[ap:ROOT]" --number N` returns one session; `--live` reads only root rows.
+`registry read "[ap:ROOT]"` prints metadata and one copy of live plus newest 5 closed rows (`--all` includes every closed row; `--number N` returns one session; `--live` reads only root rows).
 `registry compact "[ap:ROOT]"` migrates already-closed rows; run it only when its Conductor
 is quiet and no registry write is in progress. Copy/readback precedes root removal, so an
 interrupted move is completed by repeating that registry operation, never by launching again.

@@ -31,7 +31,7 @@ import threading
 import yaml
 from yaml.nodes import MappingNode, SequenceNode
 
-from oc_common import prose_flag
+from oc_common import cap_list, prose_flag
 
 ARCHIVE_KEY = "conductor_sessions_archive"
 ARCHIVE_TITLE = "🗃️ Conductor sessions archive"
@@ -946,16 +946,43 @@ async def fill_live_models(wf, program):
     return changed
 
 
+DEFAULT_CLOSED_LIMIT = 5
+
+
+def format_read_result(interface, rows, *, number=None, show_all=False):
+    """Build the CLI ``registry read`` payload: metadata once (without duplicating ``sessions``) and one
+    ``sessions`` list with all live rows plus the newest ``DEFAULT_CLOSED_LIMIT`` closed rows (all rows with
+    ``show_all=True``, or just ``--number``). Uses ``oc_common.cap_list`` for the cap line."""
+    meta = ({key: value for key, value in interface.items() if key != "sessions"}
+            if isinstance(interface, dict) else interface)
+    total = len(rows)
+    if number is not None:
+        shown = [row for row in rows if int(row["number"]) == number]
+        return {"program_interface": meta, "sessions": shown, "sessions_total": total}
+    live_rows = [row for row in rows if not closed(row)]
+    closed_rows = [row for row in rows if closed(row)]
+    shown_closed, cap = cap_list(
+        closed_rows,
+        None if show_all else DEFAULT_CLOSED_LIMIT,
+        flag="--all",
+        noun="closed",
+        tail=True,
+    )
+    shown = sorted([*live_rows, *shown_closed], key=lambda row: int(row["number"]))
+    out = {"program_interface": meta, "sessions": shown, "sessions_total": total}
+    if cap is not None:
+        out["sessions_omitted"] = len(closed_rows) - len(shown_closed)
+        out["more"] = cap
+    return out
+
+
 async def run(args):
     from oc_common import WorkflowyHTTP
     async with WorkflowyHTTP() as wf:
         if args.command == "read":
             _, note = await wf.read_note(args.program)
             interface, rows = await read_registry(wf, note, history=not args.live)
-            if args.number is not None:
-                rows = [row for row in rows if int(row["number"]) == args.number]
-                interface = {**interface, "sessions": rows} if interface is not None else None
-            return {"program_interface": interface, "sessions": rows}
+            return format_read_result(interface, rows, number=args.number, show_all=getattr(args, "all", False))
         if args.command == "activate":
             return await activate(wf, args.program, args.number)
         if args.command == "state":
@@ -998,8 +1025,10 @@ def main():
             child.add_argument("--target", help="the root child titled ⚙️ ConductorState · (default: the one there is)")
             child.add_argument("--apply", action="store_true", help="write the pointer (default: show the change)")
         elif command == "read":
-            child.add_argument("--live", action="store_true")
-            child.add_argument("--number", type=int)
+            child.add_argument("--live", action="store_true", help="read root rows only; skip the closed archive")
+            child.add_argument("--number", type=int, help="return only this numbered session row")
+            child.add_argument("--all", action="store_true",
+                               help=f"include every closed row (default: live plus newest {DEFAULT_CLOSED_LIMIT} closed)")
         elif command == "activate":
             child.add_argument("--number", type=int, required=True)
         elif command == "snapshot":
