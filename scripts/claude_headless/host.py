@@ -6789,7 +6789,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Create the shared core tick page before serve_parts and adopted catch-up, then bind the listener and release pending lifecycle work; own readiness supervision and rows with unchanged channel tail and Syncer ownership; stop parts before the page, drain admitted work on SIGTERM and preserve native processes on ordinary cancellation.,
+    #   comment=Create the shared core tick page before serve_parts and adopted catch-up, then bind the listener and release pending lifecycle work; own readiness supervision and rows with unchanged channel tail and Syncer ownership; stop parts before a final release_tick and the page, cancel collector and release tasks, drain admitted work on SIGTERM and preserve native processes on ordinary cancellation.,
     # ]
     async def serve(self):
         from . import close_task
@@ -6845,6 +6845,9 @@ class Host:
                 loop.remove_signal_handler(signal.SIGTERM)
                 signal.signal(signal.SIGTERM, prior_term)
             await asyncio.gather(*(part.stop() for part in reversed(self.serve_parts)), return_exceptions=True)  # socket closed
+            close_task.release_tick(self)
+            if getattr(self, 'antigravity', None) is not None:
+                close_task.release_tick(self.antigravity)
             if self.channel_tail_task is not None:
                 self.channel_tail_task.cancel()
                 await asyncio.gather(self.channel_tail_task, return_exceptions=True)
@@ -6873,7 +6876,11 @@ class Host:
             if self.rows_backfill_task is not None:
                 self.rows_backfill_task.cancel()
                 await asyncio.gather(self.rows_backfill_task, return_exceptions=True)
-            running = [task for task in self.collector.tasks.values() if not task.done()]
+            running = [task for task in (
+                *self.collector.tasks.values(),
+                *getattr(self, 'release_tasks', {}).values(),
+                *getattr(getattr(self, 'antigravity', None), 'release_tasks', {}).values(),
+            ) if not task.done()]
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
