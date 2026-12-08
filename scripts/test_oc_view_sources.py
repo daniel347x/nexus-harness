@@ -398,6 +398,8 @@ class IndexWF:
         if (family, verb) == ("node", "ancestors"):
             core = next((core for core in TITLES if short(core) == params["node_handle"]), None)
             return ("⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY.\n" if core in self.archived else "") + "Key: ⚓ Dock\n# ⦿ Root"
+        if (family, verb) == ("node", "resolve"):
+            return {"success": True, "match_count": int(params["node_handle"] in SHORTS)}
         if (family, verb) == ("lightning_rod", "render_nodes"):
             assert params["root_handles"] == ["b49affa1-3930-95e3-b2fe-ad9b881285e2"] and params["include_archives"]
             lines, missing = ["# [b49affa1] 🗡️ Workflowy Root ▸16 · desc:9 · self:22B · tree:1MiB", ""], []
@@ -544,8 +546,26 @@ def test_render_symbols_drop_a_commit_hash_but_keep_a_known_handle_even_when_it_
     missing = absent_token(repo, "00000000", "deadbeef", "a909ab00")
     symbols = [short, missing, "[ap:ABC123]"]
     # A known node handle survives its collision with a commit hash; an unknown token that names no Git object stays.
-    assert V._render_symbols(symbols, {short.lower()}, [repo]) == symbols
-    assert V._render_symbols(symbols, set(), [repo]) == [missing, "[ap:ABC123]"]
+    assert asyncio.run(V._render_symbols(IndexWF(), symbols, {short.lower()}, [repo])) == symbols
+    assert asyncio.run(V._render_symbols(IndexWF(), symbols, set(), [repo])) == [missing, "[ap:ABC123]"]
+
+
+def test_a_real_node_unknown_to_the_packet_survives_a_git_collision(tmp_path, monkeypatch):
+    repo, commit = commit_repo(tmp_path)
+    token = commit[:8]
+    monkeypatch.setitem(SHORTS, token, "A real outside node")
+    assert asyncio.run(V._render_symbols(IndexWF(), [token], set(), [repo])) == [token]
+
+
+def test_a_failed_collision_check_keeps_the_handle(tmp_path):
+    repo, commit = commit_repo(tmp_path)
+    token = commit[:8]
+
+    class Unavailable:
+        async def call(self, *_args):
+            raise RuntimeError("Daemon unavailable")
+
+    assert asyncio.run(V._render_symbols(Unavailable(), [token], set(), [repo])) == [token]
 
 
 def test_a_decision_s_commit_hash_never_reaches_the_render_batch_and_a_real_short_handle_does(tmp_path, monkeypatch):

@@ -21,12 +21,13 @@ session_lines reads only the usage database (read-only, two-second bound). The W
 when the packet does not carry it whole (found as oc_preflight finds it), one batched headings-only title read
 (lightning_rod.render_nodes, archive-inclusive, scoped to the Workflowy root so an unresolved handle is listed rather
 than failing the batch; a bare 8-hex token a DECISION names is left out when it names a Git object in the program's
-working directory or the companion or NEXUS checkout and is not a known node handle, so such commit hashes never
+working directory or the companion or NEXUS checkout and a node-only pre-check confirms no node, so commit hashes never
 reach the daemon) and, for a title the render marks 📦, one ancestry read to tell an archived node from a live title
 that begins with 📦.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -697,17 +698,27 @@ def _git_object_tokens(tokens, repos):
     return found
 
 
-def _render_symbols(symbols, known, repos):
+async def _render_symbols(wf, symbols, known, repos):
     """The symbols a title read may ask for: every AP handle, UUID and short token, except a bare 8-hex string that
-    names a Git object in `repos` and is not a known node handle (a DECISION's commit hash; `known` holds the
-    spellings the program's own configuration already declares, kept even when one collides). An unknown token that
-    names no Git object stays: without a node index the client cannot tell it from a handle."""
+    names a Git object in `repos` and is confirmed not to be a node. Known node handles need no check; a possible
+    collision uses the node-only resolve verb, never a render or code-symbol scan. Failed checks keep the token."""
     unknown = [symbol for symbol in symbols
                if re.fullmatch(r"[0-9a-fA-F]{8}", symbol) and symbol.lower() not in known]
     if not unknown:
         return symbols
-    objects = _git_object_tokens(unknown, repos)
-    return [symbol for symbol in symbols if symbol.lower() not in objects]
+    objects = await asyncio.to_thread(_git_object_tokens, unknown, repos)
+
+    async def non_node(token):
+        try:
+            reply = _json(await wf.call("node", "resolve", {"node_handle": token}))
+        except Exception:  # noqa: BLE001 — no proof of absence means keep the handle
+            return None
+        if isinstance(reply, dict) and reply.get("success") is True and reply.get("match_count") == 0:
+            return token
+        return None  # a unique/ambiguous node or an unavailable read must survive
+
+    absent = set(await asyncio.gather(*(non_node(token) for token in sorted(objects))))
+    return [symbol for symbol in symbols if symbol.lower() not in absent]
 
 
 async def _titles(wf, symbols, program, notes):
@@ -930,7 +941,7 @@ async def _reference_parts(packet, wf, notes):
     """The reads and parses the references block shares with the other-sources index: Part A's source (the
     StageConfiguration as oc_preflight finds it, or a quick program's `policy:` block), one batched headings-only title
     read of the outside handles Part A, the orientation and the DECISIONs name (less a bare 8-hex token that names a
-    Git object and is not a known node handle: a DECISION's commit hash), Part A's rows and the curated DECISION
+    Git object and is confirmed not to be a node: a DECISION's commit hash), Part A's rows and the curated DECISION
     entries. → {"parsed", "stageHandle", "partA", "decisions", "decisionCount", "resolved"}."""
     rows = _packet_rows(packet)
     index = HandleIndex(rows)
@@ -961,7 +972,7 @@ async def _reference_parts(packet, wf, notes):
             known.add(locator.lower())  # a packet row is a real node, whatever hex string spells its segment
         if row is None or row["id"] not in owned_rows:
             symbols.append(locator)
-    symbols = _render_symbols(list(dict.fromkeys(symbols)), known, _git_repositories(base))
+    symbols = await _render_symbols(wf, list(dict.fromkeys(symbols)), known, _git_repositories(base))
     resolved = await _titles(wf, symbols, (packet or {}).get("program") or (packet or {}).get("handle"), notes)
     aps = {value["short"]: value["ap"] for value in resolved.values() if value.get("ap")}
 
