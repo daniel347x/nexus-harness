@@ -49,12 +49,19 @@ def test_opencode_caller_uses_native_metadata_and_keeps_own_run():
     reads = []
     def read(backend, sid):
         reads.append((backend, sid))
-        return {"metadata": {"kind": "desk", "run": "DK-own"}}
+        return {"metadata": {"kind": "desk", "memory_role": "desk", "run": "DK-own"}}
     identity = lambda: seats.caller_details(identity_reader=lambda: who, record_reader=read)
     assert identity()["category"] == "desk"
     assert oc_desk.caller_allowed("DK-own", caller_details=identity) is None
     assert "own run" in oc_desk.caller_allowed("DK-other", caller_details=identity)
     assert set(reads) == {("opencode", "ses_desk")}
+
+
+def test_ordinary_opencode_worker_keeps_other_category_for_hand_started_runs():
+    got = seats.caller_details(
+        identity_reader=lambda: {"conversation": "ses_worker", "kind": "worker", "backend": "opencode"},
+        record_reader=lambda *a: {"metadata": {"kind": "seat"}})
+    assert got["category"] == "other"
 
 
 def test_inline_quick_installs_doctrine_before_exact_input(runtime, monkeypatch, tmp_path):

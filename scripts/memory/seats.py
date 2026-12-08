@@ -109,7 +109,7 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
 #   id=memory-seats@caller_details,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Read the actual caller through the existing identity owner and its native labels or OpenCode metadata; preserve the Desk's own-run authorization and never infer a memory role from title text.,
+#   comment=Read native memory-role and kind facts through the existing caller owner while ordinary OpenCode workers remain other; preserve Desk own-run authorization and never infer a memory role from title text.,
 # ]
 def caller_details(*, identity_reader: Callable | None = None,
                    record_reader: Callable | None = None) -> dict:
@@ -134,7 +134,9 @@ def caller_details(*, identity_reader: Callable | None = None,
         backend = who["backend"]
         record = record_reader(backend, who["conversation"]) or {}
         labels = record.get("metadata" if backend == "opencode" else "labels") or {}
-        category = labels.get("kind") or "other"
+        # Ordinary OpenCode workers keep their existing "other" category.
+        # A memory seat carries both its semantic kind and memory_role at birth.
+        category = (labels.get("kind") or "other") if backend == "claude" or labels.get("memory_role") else "other"
     else:
         category = "other"
     return {"category": category, "run": labels.get("run"), "labels": labels, "identity": who}
