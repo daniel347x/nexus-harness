@@ -34,9 +34,9 @@ STALL_BUSY = 10800     # stalled:own_turn while a turn is in progress or backgro
 PAST_GRACE_SLACK = 300
 FINAL_S = 172800       # the collector's final bound, with no native boundary, no hold and not a Manager
 WRITER_STALL_MS = {'host_claude': 10000, 'host_neon': 10000, 'engine': 30000}  # by store.kind: an older tick reads unknown
-# Set from committed Measurement M9 verdict (docs/measurements/host-reaper/m9-neon-bg-prompt.json; P2 §7 M9).
-# Initially True in scratch-probe mode on branch 2250HK/h4-1 until M9 commits its verdict.
-NEON_BG_PROMPT_SUPPORTED = True
+# Finalized from committed Measurement M9 verdict (docs/measurements/host-reaper/m9-neon-bg-prompt.json; P2 §7 M9):
+# verdict == "M9-B" (agy acp 1.5.26 defers rpc2's JSON-RPC response until Stop(fullyIdle=True) on rolling hand-off).
+NEON_BG_PROMPT_SUPPORTED = False
 
 DECIDER_KINDS = ('collector', 'keeper', 'watch_seat', 'manager', 'dan', 'history', 'session', 'unknown')
 HOLD_CLASSES = ('tenure', 'base', 'stays')

@@ -196,7 +196,7 @@ def test_a_settled_resident_seat():
         'card/1', 'claude', CC, 2, 'job')
     assert card['process'] == {'state': 'alive', 'ready': True, 'witness': WITNESS, 'absence_proved': False,
                                'released': None, 'unreleased_generations': 0, 'transport': 'pipe'}
-    assert card['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'unknown'}
+    assert card['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'unknown', 'consumed': None}
     assert card['settled_since'] == {'mono': 50.0, 'boot_id': 'fixture boot', 'at': 1796610000.0}
     assert card['schedule'] == {'coverage': 'complete', 'calls': [], 'denied': 0}
     assert card['unknown'] == ['outcome'] and card['store'] == {'kind': 'host_claude', 'identity': None}
@@ -245,8 +245,10 @@ def test_the_fixed_table():
     assert broken['process']['ready'] is False and broken['faults'] == [
         {'code': 'infrastructure_error', 'detail': 'disk full'}]
     assert facts(state='launching')['process']['state'] == 'starting'
-    assert facts(primary_turn_open=True)['episode'] == {'state': 'open', 'input': MID, 'outcome': None}
-    assert facts(last_input_uuid=None)['episode'] == {'state': 'none', 'input': None, 'outcome': None}
+    assert facts(primary_turn_open=True)['episode'] == {'state': 'open', 'input': MID, 'outcome': None, 'consumed': True}
+    assert facts(primary_turn_open=True, pending_message_uuids=[MID])['episode'] == {
+        'state': 'open', 'input': MID, 'outcome': None, 'consumed': False}
+    assert facts(last_input_uuid=None)['episode'] == {'state': 'none', 'input': None, 'outcome': None, 'consumed': None}
 
 
 def test_a_closed_process_keeps_only_what_outlives_it():
@@ -322,11 +324,11 @@ def test_neon_record_mapping_and_rule_c():
     assert built['process'] == {'state': 'alive', 'ready': True, 'witness': WITNESS, 'absence_proved': False,
                                 'released': None, 'unreleased_generations': 0, 'transport': 'channels'}
     assert built['turn'] == {'state': 'idle', 'started_by': 'input', 'boundary_at': record['boundary_at']}
-    assert built['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'succeeded'}
+    assert built['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'succeeded', 'consumed': None}
     assert built['settled_since'] == record['settled_since']
     assert built['work'] == {'coverage': 'complete', 'tasks': [], 'running': 0, 'wake': 'none',
-                             'pending_inputs': 0, 'retry': False, 'recovery': False, 'native_idle': True,
-                             'advisories': []}
+                             'pending_inputs': 0, 'unconsumed_inputs': 0, 'retry': False, 'recovery': False,
+                             'native_idle': True, 'advisories': []}
     assert built['schedule'] == {'coverage': 'complete', 'calls': [], 'denied': 0}
     assert built['store'] == {'kind': 'host_neon', 'identity': None}
     assert built['unknown'] == [] and 'writer' not in built
@@ -401,13 +403,13 @@ def test_neon_never_turned_and_an_end_without_stop():
     for turned in (None, 0):
         built = build_neon({**fresh, 'turned_generation': turned})
         assert built['work']['native_idle'] is True and built['work']['coverage'] == 'complete'
-        assert built['episode'] == {'state': 'none', 'input': None, 'outcome': None}
+        assert built['episode'] == {'state': 'none', 'input': None, 'outcome': None, 'consumed': None}
     # Resumed unused generation inherits prior last_input_uuid from generation_history[-1].
     resumed = {**fresh, 'generation': 2, 'turned_generation': 1, 'last_input_uuid': MID,
                'generation_history': [{'generation': 1, 'last_input_uuid': MID}]}
     built_resumed = build_neon(resumed)
     assert built_resumed['work']['native_idle'] is True and built_resumed['work']['coverage'] == 'complete'
-    assert built_resumed['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'unknown'}
+    assert built_resumed['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'unknown', 'consumed': None}
     # Stamped turned_generation (from Native.prompt / PreInvocation) is never overridden to idle.
     for native_idle in (None, False):
         built = build_neon({**record, 'fully_idle': native_idle})
@@ -463,10 +465,10 @@ def test_neon_rev26_turn_episode_choices_and_delivery_faults():
     # Closed current-generation episode requires positive end_turn final_response (row 1).
     for bad_final in (None, {'stopReason': 'max_tokens'}, 'end_turn'):
         no_reply = build_neon({**record, 'final_response': bad_final})
-        assert no_reply['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'failed'}
+        assert no_reply['episode'] == {'state': 'closed', 'input': MID, 'outcome': 'failed', 'consumed': None}
         assert sc.phase(no_reply) == 'attention'
     legacy = build_neon({**record, 'last_input_uuid': None, 'final_response': {'stopReason': 'end_turn'}})
-    assert legacy['episode'] == {'state': 'closed', 'input': None, 'outcome': 'succeeded'}
+    assert legacy['episode'] == {'state': 'closed', 'input': None, 'outcome': 'succeeded', 'consumed': None}
     # Post-setup choices_unverified fault (rows 5 & 14); no fault before setup_complete.
     unv = build_neon({**record, 'setup_complete': True, 'choices': {'verified': False, 'reason': 'model drifted'}})
     assert {'code': 'choices_unverified', 'detail': 'model drifted'} in unv['faults']

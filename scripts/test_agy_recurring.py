@@ -204,10 +204,12 @@ def test_c1_only_if_idle_send_busy_reasons_and_duplicate_idempotency(tmp_path):
             assert done1['completed'] is True and done1['consumed'] is True and done1['status'] == 'completed'
             assert oc_agy.receipt_state(done1) == 'completed'
 
-            # Test every other SendBusy reason: not_ready, pending_inputs (open episode -> own_turn per P2 §3.3/§3.5 N1), wake_due, retry
+            # Test every other SendBusy reason: not_ready, pending_input, episode_open, wake_due, retry
+            unc_mid = str(uuid.uuid4())
             cases = [
                 ('not_ready', {'state': 'starting', 'setup_complete': False}),
-                ('own_turn', {'pending_inputs': [str(uuid.uuid4())]}),
+                ('pending_input', {'pending_inputs': [unc_mid], 'unconsumed_inputs': [unc_mid]}),
+                ('episode_open', {'active_response': 'rpc-wedged', 'pending_inputs': [], 'unconsumed_inputs': []}),
                 ('wake_due', {'wake_pending': True}),
                 ('retry', {'native_retry_active': True}),
             ]

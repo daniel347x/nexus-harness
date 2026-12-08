@@ -114,10 +114,8 @@ NEON_ROWS = [
      ('own_turn', 'own_turn', True, 'running', False), {}),
     ('U5 pending input', {'pending_inputs': ['fixture input']}, {},
      {'episode': {'state': 'open', 'input': 'fixture input', 'outcome': None}, 'work': {'pending_inputs': 1}},
-     ('own_turn', 'own_turn', True, 'waiting', False),
-     {'send': ('pending_input', 'found: an accepted input is an open episode (§3.5), refused by may_send rule 5 '
-                                'before rule 6; both refuse'),
-      'close': ('pending_input', 'found: may_close rule 6 before rule 7; both refuse'),
+     ('pending_input', 'own_turn', True, 'waiting', False),
+     {'close': ('pending_input', 'found: may_close rule 6 before rule 7; both refuse'),
       'phase': ('unknown', 'found: §3.3 rule 8 reads an accepted unresolved input as waiting, not as doubt')}),
     ('U5 pending wake', {'wake_pending': True}, {}, {'work': {'wake': 'pending'}},
      ('wake_due', 'wake_due', True, 'waiting', False), {}),
@@ -179,7 +177,7 @@ NEON_ROWS = [
       'settled': (False, '§3.7 row 3 and §4.7: a task that died with its generation is settled')}),
     ('P2 quiet runtime turn recorded unknown', {'own_turn': 'unknown', 'turn_started_by': 'runtime',
                                                 'fully_idle': None}, {}, {},
-     ('own_turn', 'own_turn', True, 'unknown', False), {}),
+     ('unknown', 'own_turn', True, 'unknown', False), {}),
     ('P2 end_turn without a final Stop, native not idle', {'fully_idle': False}, {}, {},
      (None, 'wake_due', True, 'waiting', False), {}),
     ('P2 end_turn without a final Stop, native idle unknown', {'fully_idle': None}, {}, {},
@@ -226,7 +224,7 @@ def test_neon_rows_through_today(name, facts, report_facts, groups, expected, ch
 def test_the_named_neon_differences_are_exactly_these():
     named = {(name, key) for name, *_rest, changed in NEON_ROWS for key in changed}
     assert named == {
-        ('U5 pending input', 'send'), ('U5 pending input', 'close'), ('U5 pending input', 'phase'),
+        ('U5 pending input', 'close'), ('U5 pending input', 'phase'),
         ('U5 pending delivery observation', 'close'), ('U5 pending delivery observation', 'occupied'),
         ('U5 gone owner without evidence', 'send'),
         ('U5 gone owner without evidence', 'close'), ('U5 retained native schedule', 'settled'),
@@ -498,7 +496,8 @@ SEND_RULES = [
     ({'process': {'state': 'draining'}}, 'not_ready', False),
     ({'process': {'ready': False}}, 'not_ready', False),
     ({'turn': {'state': 'in_progress'}}, 'own_turn', False),
-    ({'episode': {'state': 'open'}}, 'own_turn', False),
+    ({'turn': {'state': 'unknown'}}, 'unknown', False),
+    ({'episode': {'state': 'open'}}, 'episode_open', False),
     ({'work': {'pending_inputs': 1}}, 'pending_input', False),
     ({'work': {'wake': 'pending'}}, 'wake_due', False),
     ({'work': {'retry': True}}, 'retry', False),
@@ -901,3 +900,119 @@ def test_n1_idle_blocker_delegates_to_card1_and_native_has_no_duplicate():
         schedule_scan={'requests': {}, 'prefix_through': -1, 'live_from': 0}, schedule_denied=[])
     assert idle_blocker(bg_wait) is None
     assert idle_blocker(bg_wait, include_tasks=True)[0] == 'wake_due'
+
+
+def test_may_send_bg_wait_m9a_and_m9b(monkeypatch):
+    """P2 H4.1 §3.3 rules 5, 5a, 5b, 6-10: Neon idle-turn background wait with open episode under M9-A vs M9-B,
+    wedged open episode (episode_open), unconsumed input (pending_input), unknown turn (rule 5a), and Claude bg wait.
+
+    Fails if may_send collapses idle-turn open episodes to own_turn, omits bg_rpc_open under M9-B, omits episode_open
+    for wedged RPCs without background work, skips wake_due/retry during an M9-A bg wait, or weakens may_close/phase.
+    """
+    bg_open = neon_card(
+        turn={'state': 'idle'},
+        episode={'state': 'open', 'input': MID, 'outcome': None, 'consumed': True},
+        work={'running': 1, 'native_idle': False, 'pending_inputs': 1, 'unconsumed_inputs': 0,
+              'wake': 'none', 'retry': False, 'coverage': 'complete'},
+    )
+    # M9-A admits idle-turn Neon background waits while may_close and phase remain conservative.
+    assert sc.may_send(bg_open, only_if_idle=True, bg_prompt_supported=True) == {
+        'ok': True, 'code': None, 'resume': False}
+    assert sc.may_close(bg_open, mode='operator')['code'] == 'own_turn'
+    assert sc.phase(bg_open) == 'waiting'
+    assert sc.settled(bg_open) is False
+
+    # M9-B refuses truthfully with bg_rpc_open (never own_turn).
+    assert sc.may_send(bg_open, only_if_idle=True, bg_prompt_supported=False) == {
+        'ok': False, 'code': 'bg_rpc_open', 'resume': False}
+
+    # Dynamic lookup of module-level NEON_BG_PROMPT_SUPPORTED when bg_prompt_supported is omitted.
+    monkeypatch.setattr(sc, 'NEON_BG_PROMPT_SUPPORTED', True)
+    assert sc.may_send(bg_open, only_if_idle=True)['ok'] is True
+    monkeypatch.setattr(sc, 'NEON_BG_PROMPT_SUPPORTED', False)
+    assert sc.may_send(bg_open, only_if_idle=True)['code'] == 'bg_rpc_open'
+
+    # Open episode with native_idle=False alone (running=0) still counts as background wait.
+    bg_non_idle = neon_card(
+        turn={'state': 'idle'},
+        episode={'state': 'open', 'input': MID, 'outcome': None, 'consumed': True},
+        work={'running': 0, 'native_idle': False, 'pending_inputs': 1, 'unconsumed_inputs': 0,
+              'wake': 'none', 'retry': False, 'coverage': 'unknown'},
+    )
+    assert sc.may_send(bg_non_idle, only_if_idle=True, bg_prompt_supported=True)['ok'] is True
+    assert sc.may_send(bg_non_idle, only_if_idle=True, bg_prompt_supported=False)['code'] == 'bg_rpc_open'
+
+    # Wedged open episode with NO background work refuses episode_open under BOTH M9-A and M9-B.
+    wedged = neon_card(
+        turn={'state': 'idle'},
+        episode={'state': 'open', 'input': MID, 'outcome': None, 'consumed': True},
+        work={'running': 0, 'native_idle': True, 'pending_inputs': 1, 'unconsumed_inputs': 0,
+              'wake': 'none', 'retry': False, 'coverage': 'complete'},
+    )
+    assert sc.may_send(wedged, only_if_idle=True, bg_prompt_supported=True)['code'] == 'episode_open'
+    assert sc.may_send(wedged, only_if_idle=True, bg_prompt_supported=False)['code'] == 'episode_open'
+
+    # Unconsumed input in an open episode refuses pending_input under BOTH M9-A and M9-B.
+    unconsumed = neon_card(
+        turn={'state': 'idle'},
+        episode={'state': 'open', 'input': MID, 'outcome': None, 'consumed': False},
+        work={'running': 1, 'native_idle': False, 'pending_inputs': 1, 'unconsumed_inputs': 1,
+              'wake': 'none', 'retry': False, 'coverage': 'complete'},
+    )
+    assert sc.may_send(unconsumed, only_if_idle=True, bg_prompt_supported=True)['code'] == 'pending_input'
+    assert sc.may_send(unconsumed, only_if_idle=True, bg_prompt_supported=False)['code'] == 'pending_input'
+
+    # Rules 7/8/9 still apply on M9-A bg waits.
+    assert sc.may_send(
+        _card_with({'episode': {'state': 'open', 'consumed': True},
+                    'work': {'running': 1, 'native_idle': False, 'pending_inputs': 1,
+                             'unconsumed_inputs': 0, 'wake': 'pending'}}),
+        only_if_idle=True, bg_prompt_supported=True)['code'] == 'wake_due'
+    assert sc.may_send(
+        _card_with({'episode': {'state': 'open', 'consumed': True},
+                    'work': {'running': 1, 'native_idle': False, 'pending_inputs': 1,
+                             'unconsumed_inputs': 0, 'retry': True}}),
+        only_if_idle=True, bg_prompt_supported=True)['code'] == 'retry'
+
+    # Rule 5a: unknown turn state returns unknown (never own_turn).
+    assert sc.may_send(neon_card(turn={'state': 'unknown'}), only_if_idle=True)['code'] == 'unknown'
+
+    # Claude idle-turn background wait admits regardless of NEON_BG_PROMPT_SUPPORTED.
+    claude_bg = claude_card({**copy.deepcopy(CLAUDE_BASE), 'primary_turn_open': False,
+                             'native_session_state': 'running',
+                             'background_tasks': {'t1': {'status': 'running'}}}, live=(1, None, 0, None))
+    assert claude_bg['turn']['state'] == 'idle'
+    assert sc.may_send(claude_bg, only_if_idle=True, bg_prompt_supported=False)['ok'] is True
+    assert sc.may_send(claude_bg, only_if_idle=True, bg_prompt_supported=True)['ok'] is True
+
+
+def test_legacy_card_without_unconsumed_inputs_fails_closed():
+    """P2 H4.1 §3.2/§3.3/§3.5 (C2/C6): a pre-H4 card or Neon record omitting unconsumed_inputs and episode.consumed
+    with pending_inputs=1 fails closed to pending_input even under M9-A.
+
+    Fails if may_send defaults absent work.unconsumed_inputs to 0 instead of pending_inputs, or if card_writer.neon_card
+    defaults an absent record['unconsumed_inputs'] to 0 / consumed=True.
+    """
+    legacy_card = neon_card(
+        turn={'state': 'idle'},
+        episode={'state': 'open', 'input': MID, 'outcome': None},
+        work={'running': 1, 'native_idle': False, 'pending_inputs': 1, 'wake': 'none', 'retry': False},
+    )
+    legacy_card['episode'].pop('consumed', None)
+    legacy_card['work'].pop('unconsumed_inputs', None)
+    assert sc.may_send(legacy_card, only_if_idle=True, bg_prompt_supported=True) == {
+        'ok': False, 'code': 'pending_input', 'resume': False}
+    assert sc.may_send(legacy_card, only_if_idle=True, bg_prompt_supported=False) == {
+        'ok': False, 'code': 'pending_input', 'resume': False}
+
+    # Pre-H4 Neon record lacking unconsumed_inputs key completely: neon_card fails closed.
+    legacy_rec = execution(
+        last_input_uuid=MID, turned_generation=1, own_turn='idle', fully_idle=False, wake_pending=False,
+        active_response='rpc-legacy', pending_inputs=[MID],
+        tasks={'coverage': 'complete', 'items': [{'id': 't1', 'generation': 1, 'state': 'running'}]},
+        schedule_scan={'requests': {}, 'prefix_through': -1, 'live_from': 0}, schedule_denied=[])
+    legacy_rec.pop('unconsumed_inputs', None)
+    built = card_writer.neon_card(legacy_rec, source={'prefix_ok': True, 'reconciled': True})
+    assert built['work']['unconsumed_inputs'] == 1
+    assert built['episode']['consumed'] is False
+    assert sc.may_send(built, only_if_idle=True, bg_prompt_supported=True)['code'] == 'pending_input'

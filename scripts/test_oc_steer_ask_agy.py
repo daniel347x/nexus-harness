@@ -899,3 +899,88 @@ def test_backend_capabilities_antigravity_resume_is_true():
     assert oc_seat.backend_supports_resume(EID) is True
     assert oc_seat.backend_supports_resume("cc-11111111-2222-3333-4444-555555555555") is True
     assert oc_seat.backend_supports_resume("ses_abc") is True
+
+
+def test_door_and_steer_surface_bg_rpc_open_and_episode_open(monkeypatch):
+    """P2 H4.1 §6: oc_steer.agy_gate, oc_agy.deliver, and engine.door.AgyAdapter surface typed bg_rpc_open and
+    episode_open refusals strictly pre-input (zero runtime writes), admit M9-A bg waits cleanly, and allow
+    re-admission after a rolled-back pre-write 'not admitted' receipt.
+
+    Fails if oc_steer.agy_gate collapses bg_rpc_open/episode_open to own_turn, if AgyAdapter swallows the typed
+    SendBusy reason or treats a rolled-back 'not admitted' receipt as uncertain, or if any send fires before gate pass.
+    """
+    import session_card
+    from engine.door import AgyAdapter
+
+    mid1 = str(uuid.uuid4())
+    bg_rec = make_record(
+        own_turn="idle",
+        fully_idle=False,
+        wake_pending=None,
+        active_response="rpc-bg-1",
+        active_responses={"rpc-bg-1": {"message_uuid": mid1, "seq": 1}},
+        pending_inputs=[mid1],
+        unconsumed_inputs=[],
+        tasks={"coverage": "complete", "items": [{"id": "task-1", "generation": 1, "state": "running"}]},
+    )
+    wedged_rec = make_record(
+        own_turn="idle",
+        fully_idle=True,
+        wake_pending=False,
+        active_response="rpc-wedged-1",
+        active_responses={"rpc-wedged-1": {"message_uuid": mid1, "seq": 1}},
+        pending_inputs=[mid1],
+        unconsumed_inputs=[],
+        tasks={"coverage": "complete", "items": []},
+    )
+
+    # 1. oc_steer.agy_gate under M9-A vs M9-B and wedged episode_open
+    monkeypatch.setattr(session_card, "NEON_BG_PROMPT_SUPPORTED", True)
+    kind_a, why_a = oc_steer.agy_gate(bg_rec)
+    assert kind_a == "open" and "background" in why_a
+    kind_w_a, why_w_a = oc_steer.agy_gate(wedged_rec)
+    assert kind_w_a == "wait" and why_w_a.startswith("episode_open:")
+
+    monkeypatch.setattr(session_card, "NEON_BG_PROMPT_SUPPORTED", False)
+    kind_b, why_b = oc_steer.agy_gate(bg_rec)
+    assert kind_b == "wait" and why_b.startswith("bg_rpc_open:") and "own_turn" not in why_b
+    kind_w_b, why_w_b = oc_steer.agy_gate(wedged_rec)
+    assert kind_w_b == "wait" and why_w_b.startswith("episode_open:")
+
+    # 2. AgyAdapter.send surfaces typed SEND_BUSY with exact reason (bg_rpc_open / episode_open) & writes nothing
+    for code, rec in (("bg_rpc_open", bg_rec), ("episode_open", wedged_rec)):
+        host = FakeAgyHost(copy.deepcopy(rec))
+        monkeypatch.setattr(oc_backend, "connect", lambda *a, _h=host, **kw: _h)
+        adapter = AgyAdapter()
+        mid = str(uuid.uuid4())
+        out = adapter.send(EID, "hello", message_id=mid, stamp=None, when="idle")
+        assert out.state == "refused" and out.code == SEND_BUSY, out
+        assert code in out.detail, out
+        assert host.sent == [], f"expected zero host sends on pre-input {code} gate refusal"
+
+    # 3. AgyAdapter.send also propagates typed Host SendBusy(bg_rpc_open / episode_open) when gate opened (race)
+    monkeypatch.setattr(session_card, "NEON_BG_PROMPT_SUPPORTED", True)
+    for code in ("bg_rpc_open", "episode_open"):
+        host = FakeAgyHost(copy.deepcopy(bg_rec))
+        host.send_errors.append(oc_backend.SeatBusy(f"busy: {code}: detail", reason=code))
+        monkeypatch.setattr(oc_backend, "connect", lambda *a, _h=host, **kw: _h)
+        adapter = AgyAdapter()
+        mid = str(uuid.uuid4())
+        out = adapter.send(EID, "hello", message_id=mid, stamp=None, when="idle")
+        assert out.state == "refused" and out.code == SEND_BUSY and code in out.detail, out
+        assert host.sent == []
+
+    # 4. Rolled-back pre-write 'not admitted' receipt is treated as unsent (re-admittable, never uncertain)
+    mid_retry = str(uuid.uuid4())
+    idle_rec = make_record(own_turn="idle", fully_idle=True, wake_pending=False)
+    host_retry = FakeAgyHost(copy.deepcopy(idle_rec))
+    host_retry.receipts[(EID, mid_retry)] = {
+        "execution_id": EID, "message_uuid": mid_retry, "original": "retry me", "submitted": "retry me",
+        "status": "not admitted", "accepted": False, "admitted": False,
+        "write_intent": False, "written": False, "possible_write": False, "reason": "own_turn",
+    }
+    monkeypatch.setattr(oc_backend, "connect", lambda *a, _h=host_retry, **kw: _h)
+    adapter_retry = AgyAdapter()
+    assert adapter_retry.look(EID, mid_retry) is None
+    res = adapter_retry.send(EID, "retry me", message_id=mid_retry, stamp=None, when="idle")
+    assert res.state == "pending" and len(host_retry.sent) == 1 and host_retry.sent[0]["message_uuid"] == mid_retry

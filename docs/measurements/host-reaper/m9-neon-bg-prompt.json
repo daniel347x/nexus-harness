@@ -1,0 +1,98 @@
+{
+  "commit": "066df0bf6f380709cd8d8ef8d83c1d43f97a43a9",
+  "tree": "023d093a3e6fd7d3eeb0f8976461167882c9ad63",
+  "measurement": "M9",
+  "verdict": "M9-B",
+  "readings": {
+    "execution_id": "agy-9e4a7976-6fde-4008-90c2-8f296ccd42c5",
+    "native_session_id": "1b9eb8e6-feba-4b61-9c32-bb2c2d1eaa10",
+    "native_acp_server": "Antigravity ACP Server",
+    "native_acp_version": "1.5.26",
+    "model": "gemini-4-neon",
+    "effort": "xhigh",
+    "rpc1_id": "4148d409-10b5-4770-9454-ce9a6e8443a9",
+    "rpc2_id": "989ba4f2-31eb-4ca7-abc2-4d75bb7392a8",
+    "mid1": "f713163f-e8fa-4964-8a8c-2a3c7a752732",
+    "mid2": "965fcfbf-6b6f-40fd-88e2-160c64185892",
+    "rpc2_written_while_bg_running": true,
+    "rpc2_outcome": "rolling_handoff_jsonrpc_response_deferred_until_fully_idle_true",
+    "rpc2_turn_executed_while_bg_running": true,
+    "rpc2_jsonrpc_response_while_bg_running": false,
+    "rpc1_preserved": false,
+    "rpc1_outcome": "closed_early_end_turn_on_rpc2_handoff",
+    "bg_task_preserved": true,
+    "framing_ok": true,
+    "rpc1_response": {
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 24284,
+        "outputTokens": 500,
+        "cachedReadTokens": 19573,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 372,
+        "totalTokens": 44357
+      }
+    },
+    "rpc1_error": null,
+    "rpc2_response": {
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 4515,
+        "outputTokens": 201,
+        "cachedReadTokens": 40486,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 142,
+        "totalTokens": 45202
+      }
+    },
+    "rpc2_error": null,
+    "protocol_unknown_reason": null,
+    "terminal_error": null,
+    "stdout_parse_errors": [],
+    "bg_task_id": "1b9eb8e6-feba-4b61-9c32-bb2c2d1eaa10/task-2",
+    "planner_texts": [
+      {
+        "step_index": 3,
+        "texts": [
+          "BG_STARTED"
+        ]
+      },
+      {
+        "step_index": 5,
+        "texts": [
+          "M9_PONG"
+        ]
+      },
+      {
+        "step_index": 7,
+        "texts": [
+          "Background task `1b9eb8e6-feba-4b61-9c32-bb2c2d1eaa10/task-2` completed with exit code 0 (`M9_BG_DONE`)."
+        ]
+      }
+    ],
+    "timestamps_wall_seconds": {
+      "t_send1": 1796750805.0974371,
+      "t_pretool_run_command": 1796750810.8912952,
+      "t_stop1_fully_idle_false": 1796750814.9548283,
+      "t_bg_wait_entered": 1796750815.0571682,
+      "t_send2_called": 1796750815.0576215,
+      "t_rpc2_written": 1796750815.0662098,
+      "t_send2_returned": 1796750815.0672464,
+      "t_rpc1_responded": 1796750815.1028986,
+      "t_rpc2_pre_invocation": 1796750815.3395393,
+      "t_rpc2_post_invocation": 1796750823.3237364,
+      "t_stop2_fully_idle_false": 1796750823.5989466,
+      "t_bg_done_file": 1796750830.946105,
+      "t_bg_done_seen": 1796750831.01732,
+      "t_bg_post_tool_use": 1796750831.193853,
+      "t_wake_pre_invocation": 1796750831.4872901,
+      "t_wake_post_invocation": 1796750835.9287713,
+      "t_stop3_fully_idle_true": 1796750836.2165294,
+      "t_rpc2_responded": 1796750836.2746499
+    },
+    "clean_idle_close_ok": true,
+    "leftover_bound_pids_after_stop": [],
+    "observed_behavior": "Antigravity ACP Server 1.5.26 performs a rolling outer-RPC hand-off: 36.7 ms after rpc2 was written to stdin.bin while the 20 s background task still had 15.88 s remaining, agy acp immediately closed rpc1 with stopReason=end_turn (no error/cancel) and immediately executed rpc2 (+273 ms PreInvocation, M9_PONG at step 5 and Stop(fullyIdle=False) 7.35 s before bg_done). The 20 s background task ran to completion (20.05 s, exit 0, M9_BG_DONE) and woke the model (step 7) cleanly with zero framing errors. However, agy acp deferred rpc2's JSON-RPC response until 1796750836.275 (+58 ms after Stop(fullyIdle=True), +5.33 s after bg_done, +12.68 s after M9_PONG finished). Under P2 rev 2.7 §7 M9's mechanical trigger rules, because rpc2's JSON-RPC response was deferred until Stop(fullyIdle=True) (leaving receipt2.responded/completed False across the entire background wait, which stalls oc_ask.wait_agy / agy_reads.turn_reply_page and concatenates the later wake turn into mid2's turn_reply) and rpc1 closed early rather than remaining open through bg_done, the mechanical verdict is M9-B and NEON_BG_PROMPT_SUPPORTED is set to False."
+  },
+  "pass": true
+}

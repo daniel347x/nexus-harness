@@ -2627,13 +2627,13 @@ class Native:
                     self.save()
 
                 def pre_write_gate():
-                    if (self.record.get('state') == 'closing' or self.record.get('close_pending')
-                            or (self.record.get('close') or {}).get('state') == 'closing'):
-                        return ('closing', 'the native frontend is closing; the next input resumes a new generation')
                     if (self.record.get('generation') != generation
                             or self.record.get('owner') == 'gone'
                             or not _stdin_is_open(self.process)):
                         return ('gone', _IDLE_BLOCKER_DETAIL['gone'])
+                    if (self.record.get('state') == 'closing' or self.record.get('close_pending')
+                            or (self.record.get('close') or {}).get('state') == 'closing'):
+                        return ('closing', 'the native frontend is closing; the next input resumes a new generation')
                     if self.record.get('owner') != 'owned':
                         return ('owner_uncertain', _IDLE_BLOCKER_DETAIL['owner_uncertain'])
                     if self.record.get('durability') != 'verified':
