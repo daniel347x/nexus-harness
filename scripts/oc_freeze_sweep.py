@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The sweep (MasterSpec [ap:NMAS6N] §7.3, rev 5): freeze what a program's own records already show as finished.
 
-    oc.sh freeze_sweep "[ap:PROG]"            dry run: every node each rule S1–S5 matches, the gate that holds it
-                                              (control record, pin, live socket, no work day, the rule's window),
-                                              and the live-session reader's list (§8.3)
+    oc.sh freeze_sweep "[ap:PROG]"            dry run: summary counts, actionable candidates (top 25; --all for
+                                              every match), blocking holds (pin, live socket, facts unreadable),
+                                              and live sessions (§8.3)
+    oc.sh freeze_sweep "[ap:PROG]" --all      list every matched page, including already frozen and window holds
     oc.sh freeze_sweep "[ap:PROG]" --apply    freeze the matches no gate holds (basis sweep_S1 … sweep_S5)
     oc.sh freeze_sweep … --json               the same as one JSON object
 
@@ -25,14 +26,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import re
 import sys
 
 import oc_freeze
 from oc_archive_inventory import HandleIndex, decode_record, handle_tokens, title
+from oc_common import cap_line, cap_list
 from oc_landing import read_landing, scan_note as _scan
+
+DEFAULT_SWEEP_SHOW = 25
 
 STEER_KINDS = ("exchange_record", "declared_closed", "navigator_account", "conductor_report")
 # S4's records, anywhere beneath the root (rev 5, CF-13 and CF-19), and the settled root audit Dock.
@@ -570,20 +574,81 @@ async def sweep(wf, program, *, apply=False, now=None, inventory=None):
             "problems": problems, "settings": settings}
 
 
-def print_sweep(data, out=print):
+def _gate_bucket(gate_text):
+    if gate_text.startswith("window "):
+        return "window"
+    if gate_text.startswith("live socket"):
+        return "live socket"
+    if gate_text.startswith("facts unreadable"):
+        return "facts unreadable"
+    if gate_text.startswith("no work day"):
+        return "no work day"
+    return gate_text
+
+
+def _is_blocking_gate(gate_text):
+    return gate_text == "pin" or gate_text.startswith(("live socket", "facts unreadable"))
+
+
+def print_sweep(data, out=print, *, show_all=False):
     out(f"🧹 Sweep · {data['title']} · {data['program']} · {'apply' if data['apply'] else 'dry run'}")
     work = data.get("work")
     out("   work days: " + (", ".join(work["days"][-6:]) or "none" if work is not None else "unknown"))
-    for match in sorted(data["matches"], key=lambda m: (m["rule"], m["row"].get("order", 0))):
-        row = match["row"]
-        verdict = "would freeze" if match["gate"] is None else f"held: {match['gate']}"
-        out(f"   {match['rule']} {handle_of(row)} {title(row)[:70]} · ref {match['ref']} · {verdict}")
-    for match, reply in data["applied"]:
+    matches_all = data["matches"]
+    free_all = [m for m in matches_all if m["gate"] is None]
+    would = list(data.get("would_freeze")) if data.get("would_freeze") is not None else free_all
+    nested_free = max(0, len(free_all) - len(would))
+    held = [m for m in matches_all if m["gate"] is not None]
+    rule_counts = Counter(m["rule"] for m in would)
+    rule_detail = ", ".join(f"{r} {n}" for r, n in sorted(rule_counts.items()))
+    gate_counts = Counter(_gate_bucket(m["gate"]) for m in held)
+    gate_detail = ", ".join(f"{n} {g}" for g, n in sorted(gate_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    would_word = f"{len(would)} {'eligible' if data['apply'] else 'would freeze'}"
+    if rule_detail:
+        would_word += f" ({rule_detail})"
+    if nested_free:
+        would_word += f" (+{nested_free} nested)"
+    held_word = f"{len(held)} held" + (f" ({gate_detail})" if gate_detail else "")
+    out(f"   summary: {would_word} · {held_word}")
+    if show_all:
+        for match in sorted(matches_all, key=lambda m: (m["rule"], m["row"].get("order", 0))):
+            row = match["row"]
+            verdict = "would freeze" if match["gate"] is None else f"held: {match['gate']}"
+            out(f"   {match['rule']} {handle_of(row)} {title(row)[:70]} · ref {match['ref']} · {verdict}")
+    else:
+        if not data["apply"]:
+            ordered_would = sorted(would, key=lambda m: (m["rule"], m["row"].get("order", 0)))
+            shown_wf, wf_cap = cap_list(ordered_would, DEFAULT_SWEEP_SHOW, flag="--all", noun="candidates")
+            for match in shown_wf:
+                row = match["row"]
+                out(f"   {match['rule']} {handle_of(row)} {title(row)[:70]} · ref {match['ref']} · would freeze")
+            if wf_cap:
+                out(f"   {wf_cap}")
+        blocking = sorted((m for m in held if _is_blocking_gate(m["gate"])),
+                          key=lambda m: (m["rule"], m["row"].get("order", 0)))
+        for match in blocking:
+            row = match["row"]
+            out(f"   {match['rule']} {handle_of(row)} {title(row)[:70]} · ref {match['ref']} · held: {match['gate']}")
+        routine_count = len(held) - len(blocking)
+        if routine_cap := cap_line(routine_count, flag="--all", noun="held matches"):
+            out(f"   {routine_cap}")
+    applied = data.get("applied") or []
+    shown_applied, applied_cap = cap_list(applied, None if show_all else DEFAULT_SWEEP_SHOW,
+                                          flag="--all", noun="frozen")
+    for match, reply in shown_applied:
         oc_freeze.report("freeze", reply, out=lambda line: out("   " + line))
-    out("   live sessions:" + ("" if data["live"]["sessions"] else " none found"))
-    for session in data["live"]["sessions"]:
-        out(f"     {session['id']} {session.get('role') or ''} · socket {session.get('socket') or '—'} · "
-            + (f"live: {session['why']}" if session["live"] else f"not live ({session['why']})"))
+    if applied_cap:
+        out(f"   {applied_cap}")
+    sessions = data["live"]["sessions"]
+    live_only = [s for s in sessions if s.get("live")]
+    ended_count = len(sessions) - len(live_only)
+    if live_only:
+        out(f"   live sessions ({len(live_only)} live" + (f", {ended_count} ended" if ended_count else "") + "):")
+        for session in live_only:
+            out(f"     {session['id']} {session.get('role') or ''} · socket {session.get('socket') or '—'} · "
+                f"live: {session['why']}")
+    else:
+        out("   live sessions: none" + (f" ({ended_count} ended)" if ended_count else ""))
     for problem in data["problems"] + data["live"]["notes"]:
         out(f"   ⚠️ {problem}")
 
@@ -592,6 +657,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("program")
     p.add_argument("--apply", action="store_true", help="freeze the matches no gate holds (default: dry run)")
+    p.add_argument("--all", action="store_true", help="list every matched page, including already frozen and window holds")
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
 
@@ -615,7 +681,7 @@ def main(argv=None):
                           "applied": [reply for _, reply in data["applied"]]}, ensure_ascii=False, indent=1,
                          default=str))
     else:
-        print_sweep(data)
+        print_sweep(data, show_all=args.all)
     return 0
 
 

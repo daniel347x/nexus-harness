@@ -23,6 +23,7 @@ import asyncio
 from collections import Counter, defaultdict
 import contextlib
 from datetime import datetime, timezone
+import io
 import json
 import re
 import sys
@@ -785,8 +786,14 @@ async def read_rows(wf, program):
     """The program's inventory: one complete scry, read the way the cut reads it (ids, parents, names, tags, times)."""
     from oc_archive_cut import scry_source  # the cut owns the scry transport and its file cleanup
     from oc_archive_inventory import inventory_from_scry
-    with contextlib.redirect_stdout(sys.stderr):
-        reply, terrain, _output = await scry_source(wf, program)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            reply, terrain, _output = await scry_source(wf, program)
+    finally:
+        for line in buf.getvalue().splitlines():
+            if line.startswith("WARN:") and not line.startswith("WARN: keystone identification"):
+                print(line, file=sys.stderr)
     inventory = inventory_from_scry(reply, DOCK_TAGS, terrain=terrain)
     return inventory["root"], inventory["rows"]
 
