@@ -265,6 +265,7 @@ def test_cards_route_projects_closed_resumable_and_gone(cards_env):
         6, label='Closed Neon Manager', owner='gone', state='exited',
         close={'state': 'closed', 'decider': session_card.decider('manager', 'manual'), 'closed_at': NOW},
     )
+    agy_closed.update(last_input_uuid='input-6', final_response={'stopReason': 'end_turn'})
     agy_gone = neon_record(7, label='Gone Neon Manager', owner='gone', state='exited')
     facade, host, store, _, httpd, _ = cards_env([], neon_rows=[agy_closed, agy_gone])
     # Mark agy_gone's stored card as forgotten (trimmed/deleted).

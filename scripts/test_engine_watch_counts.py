@@ -225,7 +225,7 @@ def test_runtime_callers_keep_waiting_on_the_same_failed_program_answer(watched_
     sid = "ses_open_code"
     board.watch("OpenCode worker", program=OTHER, owner=f"session:{sid}", by=sid, now=T0)
     meta.feeds["opencode"].sessions[sid] = {
-        "id": sid, "title": sid, "time": {"created": T0 * 1000, "updated": T0 * 1000},
+        "id": sid, "title": sid, "time": {"created": (T0 + 1) * 1000, "updated": (T0 + 1) * 1000},
         "metadata": {"program": OTHER, "kind": "seat"},
     }
     raw_c1 = {k: v for k, v in meta.feeds["claude"].cards[C1].items() if k != "_v"}
