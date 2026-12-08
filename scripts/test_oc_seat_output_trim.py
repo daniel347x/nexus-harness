@@ -286,3 +286,183 @@ def test_seat_wait_neon_dedupes_attention_and_wait_turn_done_omits_settlement():
     assert oc_agy.wait_turn(EID_AGY, host=host2, out=out2.append, max_s=0, result_text=collected) == 0
     assert out2 == [f"· {EID_AGY} turn ended", "Fork done report."]
     assert collected == ["Fork done report."]
+
+
+def test_compact_quota_line_and_claude_start_filter():
+    raw = (
+        "🔋 Max quota: weekly 73.0% (resets ?) · account personal (login 2d6902ef, epoch 19) · "
+        "api/oauth/usage · Claude Code login · as of 06:46 · native overage rejected · native as of 06:47"
+    )
+    assert oc_seat._compact_quota_line(raw) == "🔋 Max quota: weekly 73.0% · account personal"
+
+    with_reset = (
+        "🔋 Max quota: weekly 67.0% (resets 16:00) · account personal (login 2d6902ef, epoch 19) · "
+        "annual native frame · as of 05:49 · native overage unknown · native as of 05:49"
+    )
+    assert oc_seat._compact_quota_line(with_reset) == "🔋 Max quota: weekly 67.0% (resets 16:00) · account personal"
+
+    exhausted = (
+        "🔋 Max quota: weekly 100.0% (resets 16:00) · account personal (login 2d6902ef, epoch 19) · "
+        "api/oauth/usage · as of 06:46 · native overage allowed · native as of 06:47 · provider rejected this window"
+    )
+    assert oc_seat._compact_quota_line(exhausted) == (
+        "🔋 Max quota: weekly 100.0% (resets 16:00) · account personal · "
+        "native overage allowed · provider rejected this window"
+    )
+
+    unknown = "🔋 Max quota: unknown (no rate-limit frame for this account on the host yet) · account personal (login 2d6902ef, epoch 19)"
+    assert oc_seat._compact_quota_line(unknown) == "🔋 Max quota: unknown · account personal"
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        emit = oc_seat._claude_start_out(fork=True)
+        emit(raw)
+        emit("🔑 fork login: personal · parent: weekly usage is 73%, reading 1 min old · on its annual token, as the parent runs")
+        emit("🔑 fork login: work · explicit: --login work")
+        emit("🔑 fork login: personal · parent: weekly usage is 73% · the parent's login, labelled old at its launch")
+        emit("⚠️  fork notice fix off: Claude Code 2.1 failed its check")
+    lines = buf.getvalue().splitlines()
+    assert lines == [
+        "🔋 Max quota: weekly 73.0% · account personal",
+        "🔑 fork login: work · explicit: --login work",
+        "🔑 fork login: personal · parent: weekly usage is 73% · the parent's login, labelled old at its launch",
+        "⚠️  fork notice fix off: Claude Code 2.1 failed its check",
+    ]
+
+
+def test_actionable_posture_lines_prints_zero_on_open_and_one_on_warning():
+    assert oc_seat._actionable_posture_lines(["🎛️ posture 03:34 UTC · worker grok on line"]) == []
+    hot = [
+        "🎛️ posture 14:35 UTC · worker claude hot",
+        "⚠️🎛️ the worker's subscription family claude reads HOT on the allocator's posture: no open seat found.",
+    ]
+    assert oc_seat._actionable_posture_lines(hot) == [hot[1]]
+    closed_unreadable = [
+        "🎛️ posture unreadable (no reading within 25 s): seats not checked.",
+        "⚠️🎛️ the worker's subscription family claude is CLOSED for this program.",
+    ]
+    assert oc_seat._actionable_posture_lines(closed_unreadable) == [closed_unreadable[1]]
+    unreadable_only = ["🎛️ posture unreadable (no reading within 25 s): seats not checked."]
+    assert oc_seat._actionable_posture_lines(unreadable_only) == unreadable_only
+
+
+def test_fork_wait_strips_wait_chatter_but_keeps_report_warnings_and_non_done_details(monkeypatch):
+    import engine.switchboard
+    monkeypatch.setattr(engine.switchboard, "waiting", lambda _: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(oc_seat, "launched_conductors", lambda *_: ([], None))
+
+    report = (
+        "[ap:RCPT01]\n"
+        "ROUTE: PROCEED\n"
+        "Summary paragraph.\n"
+        "---\n"
+        "Programs:\n"
+        "- none · Answered directly."
+    )
+
+    def fake_claude_wait(sid, max_s, superseded=None, tail=None, result_text=None):
+        print(f"⚙️  {sid} running: accepted input awaiting its result; native turn running")
+        print(f"· {sid} turn ended · worker · fork · ⚡ quick · — (claude-opus-5-5 · xhigh)")
+        print("   🍴 forked from cc-mgr · first-turn cache HIT: read 354.3 KT of the base's 354.3 KT (100%), wrote 17.9 KT · warm: no extra cost")
+        print("---")
+        print(report)
+        result_text.append(report)
+        return 0
+
+    monkeypatch.setattr(oc_seat, "wait_any", fake_claude_wait)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = oc_seat.fork_wait(EID_CC, doorbell="auto", max_s=60, caller=None)
+    assert code == 0 and code.headline == "🍴 fork done: [ap:RCPT01]"
+    out = buf.getvalue()
+    assert "⚙️" not in out and "turn ended" not in out and "first-turn cache HIT" not in out
+    assert report in out  # including the internal "---" horizontal rule inside the report!
+
+    # Cache MISS and ⚠️ warnings are preserved
+    def fake_wait_with_miss(sid, max_s, superseded=None, tail=None, result_text=None):
+        print(f"⚙️  {sid} running: native turn running")
+        print("   🍴 forked from cc-mgr · first-turn cache MISS: wrote 300.0 KT")
+        print("   ⚠️  fork notice: false tasks stopped notice")
+        print("---")
+        print(report)
+        result_text.append(report)
+        return 0
+
+    monkeypatch.setattr(oc_seat, "wait_any", fake_wait_with_miss)
+    buf_warn = io.StringIO()
+    with redirect_stdout(buf_warn):
+        assert oc_seat.fork_wait(EID_CC, doorbell="auto", max_s=60, caller=None) == 0
+    warn_out = buf_warn.getvalue()
+    assert "first-turn cache MISS" in warn_out and "⚠️  fork notice" in warn_out
+    assert "⚙️" not in warn_out
+
+    # Non-done exits (attention / running) keep full diagnostics unchanged
+    def fake_attention(sid, max_s, superseded=None, tail=None, result_text=None):
+        print(f"⚠️  {sid} NEEDS ATTENTION · worker")
+        print("   - native turn failed")
+        return 4
+
+    monkeypatch.setattr(oc_seat, "wait_any", fake_attention)
+    buf_attn = io.StringIO()
+    with redirect_stdout(buf_attn):
+        assert oc_seat.fork_wait(EID_CC, doorbell="auto", max_s=60, caller=None) == 4
+    assert "NEEDS ATTENTION" in buf_attn.getvalue() and "native turn failed" in buf_attn.getvalue()
+
+
+def test_fork_wait_strips_neon_turn_ended_chatter(monkeypatch):
+    import engine.switchboard
+    monkeypatch.setattr(engine.switchboard, "waiting", lambda _: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(oc_seat, "launched_conductors", lambda *_: ([], None))
+
+    report = "[ap:NEON01]\nROUTE: PROCEED\nPrograms:\n- none · Direct Neon fork."
+
+    def fake_agy_wait_turn(eid, **kw):
+        print(f"· {eid} turn ended")
+        print(report)
+        kw["result_text"].append(report)
+        return 0
+
+    monkeypatch.setattr(oc_agy, "wait_turn", fake_agy_wait_turn)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = oc_seat.fork_wait(EID_AGY, doorbell="auto", max_s=60, caller=None)
+    assert code == 0 and code.headline == "🍴 fork done: [ap:NEON01]"
+    out = buf.getvalue()
+    assert "turn ended" not in out and report in out
+
+
+def test_start_quick_and_dispatch_warn_only_on_unacknowledged_delivery(monkeypatch):
+    # Neon quick worker warns only when receipt_state is not accepted/consumed
+    monkeypatch.setattr(oc_seat, "guard_socket", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "socket_title", lambda *a, **k: "Task")
+    monkeypatch.setattr(oc_seat, "conductor_of", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "seat_number", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "manager_session", lambda: "376")
+    monkeypatch.setattr(oc_seat, "record_first_input", lambda sid, b, text, stamp, **k: {
+        "text": text, "stamp": stamp, "message_id": k["message_id"], "result_boundary": k["result_boundary"],
+    })
+    monkeypatch.setattr(oc_seat, "send_stamp_for", lambda *a, **k: {"kind": "launch"})
+    monkeypatch.setattr(oc_seat, "launch_stamp_for", lambda **k: {"row": "IMPL.primary"})
+    monkeypatch.setattr(oc_seat.oc_agy, "new_execution_id", lambda: EID_AGY)
+    monkeypatch.setattr(oc_seat.oc_agy, "connect", lambda **k: object())
+    monkeypatch.setattr(oc_seat.oc_agy, "call", lambda h, op, **k: {"execution_id": EID_AGY})
+    monkeypatch.setattr(oc_seat.oc_agy, "wait_ready", lambda h, eid: {"generation": 1})
+    monkeypatch.setattr(oc_seat.oc_backend, "composition_warnings", lambda *a, **k: None)
+    import claude_headless.antigravity as agy_mod
+    monkeypatch.setattr(agy_mod, "compose_quick_worker_prompt", lambda *a, **k: {"text": "prompt", "kind": "test"})
+
+    monkeypatch.setattr(oc_seat.oc_agy, "deliver", lambda *a, **k: {"status": "accepted"})
+    buf_ok = io.StringIO()
+    with redirect_stdout(buf_ok):
+        assert oc_seat.start_quick_agy(agent="quick-neon-xhigh", socket="[ap:S1]", program="[ap:P1]") == EID_AGY
+    assert buf_ok.getvalue().splitlines() == [
+        f"⚡ QUICK WORKER {EID_AGY} · quick-neon-xhigh (gemini-4-neon · xhigh · Antigravity) · socket [ap:S1]"
+    ]
+
+    monkeypatch.setattr(oc_seat.oc_agy, "deliver", lambda *a, **k: {"status": "uncertain"})
+    buf_unc = io.StringIO()
+    with redirect_stdout(buf_unc):
+        assert oc_seat.start_quick_agy(agent="quick-neon-xhigh", socket="[ap:S1]", program="[ap:P1]") == EID_AGY
+    lines_unc = buf_unc.getvalue().splitlines()
+    assert len(lines_unc) == 2 and "⚠️ first message " in lines_unc[1] and "uncertain" in lines_unc[1]

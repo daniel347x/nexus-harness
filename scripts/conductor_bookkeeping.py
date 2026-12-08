@@ -5494,9 +5494,10 @@ def _wait_target(journal, job, max_s):
     receipt = journal.data.get("starts", {}).get(job["key"], {})
     if not receipt.get("target"):
         return None
+    from published_source import stable_entry
     kind = receipt.get("kind", "seat")
     bound = _wait_bound(job["compiled_start"], max_s)
-    words = ["bash", str(Path(__file__).with_name("oc.sh")), "relay" if kind == "relay" else "seat", "wait"]
+    words = ["bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "relay" if kind == "relay" else "seat", "wait"]
     words += ["--series", receipt["target"]] if kind == "relay" else [receipt["target"]]
     words += ["--max", str(bound)]
     return {"job": job["key"], "kind": kind, "target": receipt["target"], "max_s": bound,
@@ -6708,14 +6709,15 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
 #   id=conductor-bookkeeping@BookkeepingRuntime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs; surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service; the return_loop boundaries hand an adopted program's waits (its own return_loop: adopted and stage 2 live) to the Switchboard through oc.sh switchboard, adopting no program themselves.,
+#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs (resolving self.launcher canonically via published_source.stable_entry); surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service; the return_loop boundaries hand an adopted program's waits (its own return_loop: adopted and stage 2 live) to the Switchboard through oc.sh switchboard, adopting no program themselves.,
 # ]
 class BookkeepingRuntime:
     """Reuse existing step and stop owners; preserve inventory refusals and doubtful-launch evidence."""
     def __init__(self, wf, *, journal_directory=None):
+        from published_source import stable_entry
         self.wf = wf
         self.journal_directory = journal_directory
-        self.launcher = str(Path(__file__).with_name("oc.sh"))
+        self.launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
 
     async def inventory(self, program):
         """Read the complete archive-inclusive tree; request it uncapped (size_limit 0) and

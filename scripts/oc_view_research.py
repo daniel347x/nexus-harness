@@ -37,6 +37,7 @@ import oc_common as common
 import oc_pack as pack
 import oc_seat as seat
 import oc_seat_posture as posture
+from published_source import stable_entry
 from seat_turn import TurnEnd, turn_end
 
 
@@ -447,7 +448,7 @@ def _toc(bundle: dict, scratch: Path, packet_text: str, packet_path: str) -> dic
 #   id=oc-view-research@prepare_research,
 #   slice_labels=opc-basic,opc-boom,opc-addressing,
 #   kind=ast,
-#   comment=Prepare the standing or tool gatherer's existing packet inventory current rounds frame references and table of contents, with the appropriate select-never-answer or gather-never-answer brief. Keep FINALs first and whole, leg Results watched, asking and company-facing helper rules, earlier questions and measured budgets. Each fallback has a distinct manifest and dossier path; source inputs remain shared.,
+#   comment=Prepare the standing or tool gatherer's existing packet inventory current rounds frame references and table of contents, with the appropriate select-never-answer or gather-never-answer brief resolving scripts/oc.sh via published_source.stable_entry. Keep FINALs first and whole, leg Results watched, asking and company-facing helper rules, earlier questions and measured budgets. Each fallback has a distinct manifest and dossier path; source inputs remain shared.,
 # ]
 def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packet: dict | None = None,
                      tools: dict | None = None) -> dict:
@@ -511,7 +512,7 @@ def prepare_research(run: dict, bundle: dict, *, base: dict | None = None, packe
 
     title = str(run.get("title") or run.get("target") or run.get("program") or "program")
     target = str(run.get("target") or run.get("program"))
-    launcher = shlex.quote(str(Path(__file__).resolve().with_name("oc.sh")))
+    launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
     prompt = [
         "You are a QUICK WORKER selecting evidence for the boom. A separate sealed writer writes the account; "
         "you select, you never answer.",
@@ -665,7 +666,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     title = str(run.get("title") or run.get("target") or run.get("program") or "program")
     target = str(run.get("target") or run.get("program"))
     asked = f'"{target}"' if re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", target) else shlex.quote(target)
-    launcher = shlex.quote(str(Path(__file__).resolve().with_name("oc.sh")))
+    launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
     check = f" --check-model {shlex.quote(str(run['checkModel']))}" if run.get("checkModel") else ""
     ask_flags = f"--max 540 --when-idle 300 --check-answer{check}"
     sources = scratch / "other-sources.json"
@@ -1623,7 +1624,7 @@ async def gather_research(run: dict, bundle: dict, *, base=None, packet=None, wf
 #   id=oc-view-research@trim_research,
 #   slice_labels=opc-boom,opc-addressing,
 #   kind=ast,
-#   comment=The ceiling's one trim turn is recorded under the same gatherer row and uses the shared typed turn waiter when the seat's backend supports follow-ups (capturing a socket-kind child; else records the capability fact without creating a trim socket and returns directly to the owner's oldest-first drops). Re-render and check the target; attention gone or oversize returns directly to the owner's oldest-first drops, spending no nudge or fallback because the original manifest is already usable. Both modes retain their briefs and authoritative renders.,
+#   comment=The ceiling's one trim turn is recorded under the same gatherer row and uses the shared typed turn waiter when the seat's backend supports follow-ups (capturing a socket-kind child; else records the capability fact without creating a trim socket and returns directly to the owner's oldest-first drops). Re-render and check the target; attention gone or oversize returns directly to the owner's oldest-first drops, spending no nudge or fallback because the original manifest is already usable. Both modes retain their briefs and authoritative renders, resolving scripts/oc.sh via published_source.stable_entry.,
 # ]
 async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=None, progress=None) -> dict:
     """Ask the same gatherer once to rewrite its manifest within `target_characters` of rendered evidence.
@@ -1647,7 +1648,7 @@ async def trim_research(run: dict, bundle: dict, *, target_characters: int, wf=N
     async def save():
         await _notify(progress, seats=copy.deepcopy({**run["seats"], "gatherer": rows}), trimSocket=turn.get("socket"))
     if tools:
-        launcher = shlex.quote(str(Path(__file__).resolve().with_name("oc.sh")))
+        launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
         handed = len(bundle.get("text") or "") + len(bundle.get("outsideText") or "")
         sizes = [f"- {row.get('order')}: {row.get('kind')} {row.get('locator')} · {row.get('characters') or 0:,} characters"
                  f" · {'from the packet' if row.get('packet') else 'outside the packet'}"

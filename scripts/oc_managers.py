@@ -563,8 +563,9 @@ def read_inbox_agent():
 
 def inbox_conversation(agent: dict) -> dict:
     """The inbox agent as a conversation entry (describe's shape)."""
+    from engine.meta.rules import backend_of
     sid = agent["session"]
-    return {"id": sid, "backend": "claude" if str(sid).startswith("cc-") else "opencode",
+    return {"id": sid, "backend": backend_of(sid),
             "numbers": [], "title": agent.get("title") or "Inbox", "status": agent["status"], "busy": None,
             "active_at": agent.get("last_wake_at")}
 
@@ -590,10 +591,11 @@ def inbox_target(state: dict) -> dict:
 
 
 def _inbox_entry(agent: dict) -> dict:
+    from engine.meta.rules import backend_of
     sid = agent["session"]
     return {"session": sid, "title": agent.get("title") or "Inbox", "page": agent.get("page"),
             "status": agent["status"], "reason": agent.get("reason"),
-            "backend": "claude" if str(sid).startswith("cc-") else "opencode"}
+            "backend": backend_of(sid)}
 
 
 # @beacon[

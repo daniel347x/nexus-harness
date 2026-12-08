@@ -101,24 +101,38 @@ def test_an_idle_dispatched_seat_is_refused_unless_force(env):
 
 
 def test_a_batch_can_wake_the_registered_inbox_by_its_standings_page(env, monkeypatch):
-    """A batch's answer line naming the inbox's own page is delivered by Seats to the role's holder now (the Door);
-    the page is a record of the role, not a session's route."""
+    """U06 [ap:C7MJ6Y] §6.3 (C5/C6): naming the inbox's standing page routes through run_manager -> run_inbox (never
+    bypassing policy/admission via Seats.deliver), while non-Manager standing roles (allocator) deliver via Seats."""
     from engine.seats import Seats
     from test_engine_seats import wired
 
-    page = "[ap:INBX01]"
-    seat = dispatched(sid="ses_inbox1", socket=None, program=None)
-    env.sessions = [seat]
+    inbox_page = "[ap:INBX01]"
+    inbox_seat = dispatched(sid="ses_inbox1", socket=None, program=None)
+    alloc_page = "[ap:ALLOC1]"
+    alloc_seat = dispatched(sid="ses_alloc1", socket=None, program=None)
+    env.sessions = [inbox_seat, alloc_seat]
     s, backend = wired()
-    s.hand_over("inbox", to=seat["id"], page=page, tell=False)
+    s.hand_over("inbox", to=inbox_seat["id"], page=inbox_page, tell=False)
+    s.hand_over("allocator", to=alloc_seat["id"], page=alloc_page, tell=False)
     monkeypatch.setattr(Seats, "open", classmethod(lambda cls, roles=None: s))   # the steer's Seats: this store, this Door
-    code, out = steer(env, program=page, rules=False, asks=True, record=True,
+
+    # Inbox tenure page routes through run_manager -> run_inbox (admits 📥1, never bypasses policy via Seats.deliver)
+    code, out = steer(env, program=inbox_page, rules=False, asks=True, record=True)
+    assert code == 0 and f"STEER → Inbox-001 📥1 ({inbox_seat['id']})" in out and "delivered" in out, out
+    assert backend.sent == [] and env.sent and env.sent[0][0] == inbox_seat["id"]
+    assert env.recorded and env.recorded[0][1]["parent"] == inbox_page
+
+    # Non-Manager standing role (allocator) delivers via run_standing -> Seats.deliver with trimmed header + address
+    env.sent.clear()
+    env.recorded.clear()
+    code, out = steer(env, program=alloc_page, rules=False, asks=True, record=True,
                       relay={"number": "316", "via": "Inbox-005"})
-    assert code == 0 and f"STEER → the inbox (Inbox-001, {seat['id']})" in out and "delivered" in out, out
+    assert code == 0 and f"STEER → the allocator (Allocator-001, {alloc_seat['id']}) · from" in out, out
+    assert "address: role:allocator" in out and "=" * 10 not in out and "delivered" in out, out
     message = (f"Manager-Session-316 writes: {TEXT} (from Manager-Session-316 via Inbox-005, not Dan; reply with "
                f"oc.sh steer --manager)")
     [sent] = backend.sent
-    assert sent["session"] == seat["id"] and sent["message"] == message
+    assert sent["session"] == alloc_seat["id"] and sent["message"] == message
     assert env.sent == [] and env.recorded == [] and not env.resumed
 
 
@@ -304,10 +318,11 @@ def test_explicit_legacy_registry_conductor_stamps_without_extra_root_read(env, 
             reads.append(root)
             return PROG, root_note()
     monkeypatch.setattr(oc_steer, 'Workflowy', WF)
-    paused_program_meta(monkeypatch, paused=False)         # an unpaused program: its ruling stamps (A2 as amended)
+    paused_program_meta(monkeypatch, paused=False, sid='ses_old1',
+                        title=PROG + '-001 · old unlabelled Conductor', metadata={})
     env.sessions = [{'id': 'ses_old1', 'title': PROG + '-001 · old unlabelled Conductor'}]
     assert steer(env, sid='ses_old1')[0] == 0
-    assert reads == [PROG] and env.resumed == [(PROG, {'halted_only': True})]
+    assert reads == [] and env.resumed == [(PROG, {'halted_only': True})]
 
 
 def test_delivered_steer_recovers_only_the_lost_record(env, adapter, monkeypatch):
@@ -371,20 +386,24 @@ def conductor_session(env):
     return c
 
 
-def paused_program_meta(monkeypatch, *, paused=True):
+def paused_program_meta(monkeypatch, *, paused=True, sid="ses_cond0000000000000001",
+                        title=None, metadata=None):
     """The real Meta on in-memory adapters (never a stubbed answer, [ap:2UPBBM] §5.4) holding this program's root, with
     Dan's pause block while ``paused``: Program Core's index then reads it paused (or running)."""
     import oc_meta
     from test_engine_meta import QUICK_NOTE, T0, meta_indexed, pause_block
     note = QUICK_NOTE + (pause_block() if paused else "")
+    md = {"kind": "conductor", "program": PROG} if metadata is None else dict(metadata)
     meta = meta_indexed(roots={PROG: {"name": f"{PROG} Demo #prog", "note": note,
                                       "registry": [{"number": 1,
-                                                    "execution": {"backend": "opencode",
-                                                                  "id": "ses_cond0000000000000001"}}]}},
-                        opencode=[{"id": "ses_cond0000000000000001", "title": f"{PROG}-001 · Demo",
-                                   "metadata": {"kind": "conductor", "program": PROG},
+                                                    "execution": {"backend": "opencode", "id": sid}}]}},
+                        opencode=[{"id": sid, "title": title or f"{PROG}-001 · Demo",
+                                   "metadata": md,
                                    "time": {"created": T0 * 1000, "updated": T0 * 1000}}])
-    assert [(c.handle, c.status) for c in meta.overview().programs] == [(PROG, "paused" if paused else "running")]
+    if md:
+        assert [(c.handle, c.status) for c in meta.overview().programs] == [(PROG, "paused" if paused else "running")]
+    else:
+        assert meta.program(PROG).status == ("paused" if paused else "running")
     monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
     return meta
 
@@ -942,3 +961,46 @@ def test_only_a_manager_relays_dans_ruling_its_fork_as_it_and_dans_own_terminal(
         code, out = steer(env, sid="ses_cond0000000000000001", session="183")
         assert code == 0 and env.sent[-1][1] == f"Dan rules: {TEXT} (relayed by Manager-Session-183)", out
     assert len(env.sent) == 4
+
+
+def test_compact_receipt_warns_on_opencode_status_unavailable(env, monkeypatch):
+    """C2 Leg 4 regression: when OpenCode's status endpoint fails, live steer prints a warning line."""
+    conductor_session(env)
+    monkeypatch.setattr(oc_steer, "oc_status", lambda: (False, {}))
+    code, out = steer(env, sid="ses_cond0000000000000001", session="183")
+    assert code == 0, out
+    assert "⚠️ OpenCode status endpoint unavailable" in out and "✅ delivered:" in out
+
+
+def test_compact_receipt_warns_on_ambiguous_manager_conversations_and_unreadable_inbox(env, monkeypatch):
+    """C2 Leg 4 regression: steering a Manager number shared by multiple conversations, or falling back to primary
+    when inbox status is unreadable (unknown with reason), prints a warning line in the compact receipt."""
+    # Case 1: two conversations carry Manager-Session-260.
+    s_old = {"id": "ses_mgr0000000000000260old", "agent": "manager", "title": "Manager-Session-260",
+             "time": {"created": 1, "updated": 2}}
+    s_new = {"id": "ses_mgr0000000000000260new", "agent": "manager", "title": "Manager-Session-260",
+             "time": {"created": 1, "updated": 5}}
+    env.sessions = [s_old, s_new]
+    convs = {
+        s_old["id"]: {"id": s_old["id"], "backend": "opencode", "numbers": ["260"], "title": s_old["title"],
+                      "status": "idle", "busy": False, "active_at": 2},
+        s_new["id"]: {"id": s_new["id"], "backend": "opencode", "numbers": ["260"], "title": s_new["title"],
+                      "status": "idle", "busy": False, "active_at": 5},
+    }
+    state = oc_managers.assemble((260, {"uuid": "dock-260"}), [], convs, {"claude": True, "opencode": True}, MANAGER)
+
+    async def fixed_ambiguous(**k):
+        return state
+    monkeypatch.setattr(oc_managers, "manager_state", fixed_ambiguous)
+    code, out = steer(env, program=None, manager="260", rules=False, asks=True, session="259")
+    assert code == 0, out
+    assert "⚠️  2 conversations carry Manager-Session-260: the most recently active" in out
+    assert env.sent[-1][0] == s_new["id"]
+
+    # Case 2: inbox agent status is unknown with an unreadable reason.
+    mgrs = manager_world(env, monkeypatch, CONDUCTOR,
+                         agent={"status": "unknown", "session": None, "reason": "unreadable (store locked)"})
+    code, out = ask_manager(env)
+    assert code == 0, out
+    assert "⚠️  the current primary, as no inbox agent covers (unreadable (store locked))" in out
+    assert env.sent[-1][0] == mgrs["260"]["id"]

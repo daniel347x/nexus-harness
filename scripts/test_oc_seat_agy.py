@@ -347,7 +347,8 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch):
     assert host.writes[0]["message_uuid"] == first["message_id"]
     assert host.writes[0]["stamp"] == first["stamp"]
     assert len(host.writes) == 1
-    assert "registered" in capsys.readouterr().out
+    start_out = capsys.readouterr().out
+    assert f"⚡ QUICK WORKER {eid}" in start_out and "durable admission" not in start_out
 
     assert oc_seat.main(["info", eid]) == 0
     info = capsys.readouterr().out

@@ -112,7 +112,7 @@ def test_claude_quick_worker_start(host, monkeypatch):
                          "note is your prompt. Read it in full and follow it, as your instructions say."
                          + attributed(sid)]
     assert f"⚡ QUICK WORKER {sid} · quick-opus55-high (anthropic/claude-opus-5-5#high · Claude Code on Max)" in out
-    assert "acknowledged by Claude" in out and "🔋 Max quota" in out
+    assert "🔋 Max quota" in out and "acknowledged by Claude" not in out
     assert oc_claude.HINT != oc_seat.SEAT_HINT                                # hints restored after the start
 
 

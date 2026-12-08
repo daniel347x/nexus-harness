@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from oc_export_git import Repo
 from memory import formats, quote, seats, store
 from memory.gitwriter import MemoryWriter, Queued, RequestFailed
+from published_source import stable_entry
 
 REPO = Path(__file__).resolve().parents[2]
 NY = ZoneInfo("America/New_York")
@@ -608,8 +609,8 @@ def _window(since, previous, now) -> tuple[int, int]:
 
 
 def _first_message(data, folder: Path, cfg, execution_id: str) -> str:
-    launcher = "bash " + shlex.quote(str(REPO / "scripts/oc.sh"))
-    helper_launcher = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh"
+    launcher = "bash " + shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
+    helper_launcher = shlex.quote(str(stable_entry("scripts/oc_seat.sh", origin=__file__)))
     settings = cfg.get("seats", {})
     helper = settings.get("helper_agent", "quick-ds41ollama-flash")
     company = settings.get("company_helper_agent", "quick-haiku55-high")
