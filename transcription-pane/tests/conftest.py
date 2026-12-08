@@ -26,6 +26,15 @@ def no_live_neon_quota_reads(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def no_live_crunch_policy(monkeypatch):
+    """No test reads the published crunch file (config/claude-crunch.json through claude_crunch): a boom default is
+    the environment's or the built-in one unless a test injects its own policy."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import claude_crunch
+    monkeypatch.setattr(claude_crunch, "_read", lambda: {})
+
+
+@pytest.fixture(autouse=True)
 def owned_claude_list_followers(monkeypatch):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import claude_live

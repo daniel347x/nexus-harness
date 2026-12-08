@@ -547,7 +547,9 @@ model or agent runs, a question or tool mode included (every other account optio
 `-v` still shows the rest of each block at once; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the standing account's sealed
 writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question).
 `--research-agent AGENT` or `OC_VIEW_RESEARCH_AGENT` selects the gatherer for standing-account builds over the
-budget and for every question (the `boom_gatherers` ladder, initially Grok 4.7 xhigh, then GLM 5.4 max);
+budget and for every question (the `boom_gatherers` ladder, initially Grok 4.7 xhigh, then GLM 5.4 max;
+while `config/claude-crunch.json` names a ladder, its rungs replace the page's for the boom: Dan's Claude-less days,
+`scripts/claude_crunch.py`);
 an unknown name warns and uses
 the next default, and never refuses. **`--no-chinese`** (or
 `OC_VIEW_NO_CHINESE=1`) runs no Chinese-provider model anywhere in the build (the gatherer below); it is automatic
@@ -951,7 +953,8 @@ window share appears only when known; older answers report that the largest sing
 gone. `No new answer` names an exhausted role without a usable answer file; any previous saved answer stays available.
 Overrides, each flag beating its environment
 twin (an unknown agent warns and uses the default; a model that is not a Claude id refuses, and an unsuffixed Claude
-model takes `xhigh`): `--answer-agent` ·
+model takes `xhigh`; under both, a ladder `config/claude-crunch.json` names replaces the page's for the boom):
+`--answer-agent` ·
 `OC_VIEW_ANSWER_AGENT`, `--research-agent` · `OC_VIEW_RESEARCH_AGENT`, `--helper-agent` · `OC_VIEW_HELPER_AGENT`
 (the gatherer's helpers, `quick-ds41go-flash`; `quick-haiku55-high` under the no-Chinese rule), `--combiner-model` ·
 `OC_VIEW_COMBINER_MODEL`, `--check-model` · `OC_VIEW_CHECK_MODEL` (the answer checker the agents' ask lines name,

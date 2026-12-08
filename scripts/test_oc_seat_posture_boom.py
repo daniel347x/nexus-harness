@@ -109,3 +109,77 @@ def test_neon_is_non_chinese_but_still_forbidden_for_background_finders(monkeypa
         oc_view_find.launch_finder("quick-neon-xhigh", socket="[ap:FIND01]", title="Find",
                                   log_path="/tmp/find.log", no_chinese=True)
     assert started == []
+
+
+# ----------------------------------------------------------------------- the crunch file (config/claude-crunch.json)
+
+CRUNCH = {
+    "seat_ladders": {
+        "boom_answerers": {"preferred": ["sol61-xhigh"]},
+        "boom_gatherers": {"preferred": ["glm54sub-max"],
+                           "acceptable": ["ds41opendesign-flash", "ds41ollama-flash", "ds41cmdcode-flash", "ds41go-flash"]},
+    },
+}
+
+
+@pytest.fixture
+def crunch(monkeypatch):
+    import claude_crunch
+    monkeypatch.setattr(claude_crunch, "_read", lambda: CRUNCH)
+    return CRUNCH
+
+
+def test_the_crunch_ladder_replaces_the_page_ladder_for_both_boom_roles(reading, crunch):
+    """Dan's Claude-less days, as committed: the answering agent is ordinary Sol with no Opus rung behind it; the
+    gatherer is GLM 5.4 with the DeepSeek pools behind it, and the boom has no Grok rung to take the Desk's room."""
+    assert research.seat_choices("answerer") == ["quick-sol61-xhigh"]
+    assert research.seat_choices("gatherer") == ["quick-glm54sub-max", "quick-ds41opendesign-flash"]
+    assert research.research_agent_choice() == "quick-glm54sub-max"
+
+
+def test_walls_still_skip_the_crunch_rungs_and_the_pools_go_by_room(reading, crunch, monkeypatch):
+    monkeypatch.setattr(posture, "read_bands", lambda: (
+        {"chatgpt": "wall", "glm": "wall", "opendesign": "hot", "ollama": "on line", "cmdcode": "cold", "go": "wall"},
+        "now", None))
+    assert research.seat_choices("gatherer") == ["quick-ds41cmdcode-flash", "quick-ds41ollama-flash"]
+    # With ChatGPT walled a question fails here and starts nothing: Claude is not the crunch's fallback.
+    with pytest.raises(research.ResearchError, match="No open rung on the boom boom_answerers ladder"):
+        research.seat_choices("answerer")
+
+
+def test_an_explicit_or_environment_agent_is_still_rung_zero_over_the_crunch(reading, crunch, monkeypatch):
+    assert research.seat_choices("answerer", "quick-sol61-high") == ["quick-sol61-high", "quick-sol61-xhigh"]
+    monkeypatch.setenv("OC_VIEW_RESEARCH_AGENT", "quick-grok47sub-xhigh")
+    assert research.seat_choices("gatherer") == ["quick-grok47sub-xhigh", "quick-glm54sub-max"]
+    monkeypatch.setenv("OC_VIEW_RESEARCH_AGENT", "quick-neon-xhigh")
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        research.seat_choices("gatherer")
+
+
+def test_the_no_chinese_rule_keeps_the_pages_company_order_under_the_crunch(reading, crunch, monkeypatch):
+    """Sample Swarm and --no-chinese keep the page's own order: Grok first, Haiku (Claude) next. The answering agent's
+    crunch seat is allow-listed, so Sol holds there too; a Chinese-provider crunch seat is never offered."""
+    monkeypatch.setattr(posture, "read_bands", lambda: ({"grok": "cold", "claude": "cold"}, "now", None))
+    assert research.seat_choices("gatherer", no_chinese=True) == ["quick-grok47sub-xhigh", "quick-haiku55-xhigh"]
+    assert research.seat_choices("answerer", no_chinese=True) == ["quick-sol61-xhigh"]
+    assert research.crunch_first("gatherer") == "quick-glm54sub-max"
+    assert research.crunch_first("gatherer", no_chinese=True) is None
+    assert research.crunch_first("answerer", no_chinese=True) == "quick-sol61-xhigh"
+    assert research.crunch_first("finder") is None
+
+
+def test_without_a_crunch_file_the_page_ladder_decides_as_before(reading, monkeypatch):
+    import claude_crunch
+    monkeypatch.setattr(claude_crunch, "_read", lambda: {})
+    assert research.seat_choices("answerer") == ["quick-opus55-xhigh"]       # grok walled in the reading
+    assert research.seat_choices("gatherer") == ["quick-glm54sub-max"]
+    assert research.crunch_first("answerer") is None
+
+
+def test_an_unreadable_page_still_gets_the_crunch_ladder_and_the_run_records_both_sources(reading, crunch, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(posture, "read_ladders", lambda: (None, posture.LADDERS_PAGE))
+    run, seen = {}, {}
+    asyncio.run(research.prepare_seats(run, ["answerer"], progress=lambda **changes: seen.update(changes)))
+    assert run["seatChoices"]["answerer"] == ["quick-sol61-xhigh"]         # not the role's built-in default
+    assert seen["seatPosture"]["ladders"] == f"{posture.LADDERS_PAGE} · config/claude-crunch.json"

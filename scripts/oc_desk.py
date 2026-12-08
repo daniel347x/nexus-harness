@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from memory import config, desk_records as records, formats, gitwriter, l45_files, manager_turns, seats, store
 from memory.gitwriter import MemoryWriter, Queued, RequestFailed
+import claude_crunch
 from oc_export_git import Repo
 
 REPO = Path(__file__).resolve().parent.parent
@@ -1450,7 +1451,7 @@ def sync_receipts(cfg, path, run, *, writer=None, lock_wait_s: float = 900.0):
 #   id=opc-memory@desk_finish,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), submits any unsynced receipts requests, drains pending requests through MemoryWriter (committing nothing of its own), refuses while any accepted item's request remains in pending/committed/delivering/delivered, marks finished under <run_dir>/run.lock, reads only this run's committed rulings in batched cat-file --batch reads, queues its card notice, spawns detached explain, and prints a concise one-line receipt by default (full run JSON under --json).,
+#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), submits any unsynced receipts requests, drains pending requests through MemoryWriter (committing nothing of its own), refuses while any accepted item's request remains in pending/committed/delivering/delivered, marks finished under <run_dir>/run.lock, reads only this run's committed rulings in batched cat-file --batch reads, queues its card notice, spawns detached explain unless the crunch file pauses automatic reports (the run stays enrolled and owed), and prints a concise one-line receipt by default (full run JSON under --json).,
 # ]
 def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None, engine_store=None,
                lock_wait_s: float = 900.0):
@@ -1575,7 +1576,8 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
         if re.search(r"log(?:ged)? only", output, re.I):
             print("The card notice was logged only; cards wait in oc.sh desk cards --open.")
         run, _ = update_run(path, lambda cur: cur.__setitem__("card_notice", card_notice))
-    if enrolled:
+    paused = enrolled and not claude_crunch.desk_reports_auto()
+    if enrolled and not paused:
         try:
             import oc_usage_wake
             import service_env
@@ -1588,14 +1590,17 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
             # A failed handoff leaves enrollment owed; it must never fail the notice.
             with contextlib.suppress(OSError):
                 _explain_log(cfg, f"{run['run']} · not started · {type(error).__name__}: {_explain_error(error)}")
+    if paused:
+        # The run keeps its `explain` enrollment: the owed reports wait for the switch, none is dropped.
+        _explain_log(cfg, f"{run['run']} · automatic report paused · {claude_crunch.SOURCE} desk_reports_auto false · enrolled and owed")
     if getattr(args, "json", False):
         emit(run, args)
     else:
-        print(_finish_line(run, cards=len(cards), shown=len(shown)))
+        print(_finish_line(run, cards=len(cards), shown=len(shown), paused=paused))
     return 1 if (run.get("card_notice") or {}).get("state") in ("failed", "uncertain") else 0
 
 
-def _finish_line(run, *, cards=0, shown=0):
+def _finish_line(run, *, cards=0, shown=0, paused=False):
     items = len(run.get("items") or [])
     parts = [
         f"{run['run']} finished",
@@ -1604,6 +1609,8 @@ def _finish_line(run, *, cards=0, shown=0):
     ]
     if shown:
         parts.append(f"{shown} for Dan")
+    if paused:
+        parts.append("automatic report paused (enrolled and owed)")
     notice_state = (run.get("card_notice") or {}).get("state")
     if notice_state:
         parts.append(f"notice {notice_state}")
@@ -2023,7 +2030,7 @@ class _ExplainCard:
 #   id=opc-memory@desk_explain,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Explains explicit ruling ids (ruling_id lookup) or the enrolled owed backlog (globs and parses every DK run.json under desk/runs ever written and spawns Repo.show per item) through the existing report door and writer; serializes each card with an inherited door lock reconciles pages and sessions confirms first input and merges only report under writer.lock. No cap poller or live Docket dependency.,
+#   comment=Explains explicit ruling ids (ruling_id lookup) or the enrolled owed backlog (globs and parses every DK run.json under desk/runs ever written and spawns Repo.show per item) through the existing report door and writer; serializes each card with an inherited door lock reconciles pages and sessions confirms first input and merges only report under writer.lock. No cap poller or live Docket dependency. While the crunch file pauses automatic reports (claude_crunch.desk_reports_auto) the bare backlog form waits and marks nothing done; named ids are asked for and go on.,
 # ]
 def cmd_explain(args, cfg, *, caller_details=None, writer=None, door=None, start=None, dock_pages=None,
                 socket_sessions=None, first_input=None) -> int:
@@ -2033,6 +2040,17 @@ def cmd_explain(args, cfg, *, caller_details=None, writer=None, door=None, start
     reason = caller_allowed(caller_details=caller_details)
     results = []
     refused = reason is not None
+    if not reason and not ids and not claude_crunch.desk_reports_auto():
+        # The bare backlog is the automatic path (a Desk finish's detached spawn): paused, it waits. Nothing is marked
+        # done and no writer starts, so every enrolled run is still owed when the switch goes; named ids go on below.
+        paused = (f"automatic Desk reports are paused ({claude_crunch.SOURCE}: desk_reports_auto false): the enrolled "
+                  "runs stay owed until it is removed; name ruling ids (DR-YYYYMMDD-NNN) to write one now")
+        _explain_log(cfg, paused)
+        if args.json:
+            emit({"schemaVersion": 1, "results": results, "reason": None, "paused": paused}, args)
+        else:
+            print(paused)
+        return 0
     if not reason and not (cfg.get("desk_reports") or {}).get("dock"):
         reason = "desk_reports.dock is not set"
         results = [{"id": rid, "result": "not started", "reason": reason, "report": None} for rid in ids]

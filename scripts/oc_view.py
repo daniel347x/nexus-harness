@@ -76,6 +76,7 @@ Usage:
     oc.sh view "[ap:PROG]" -v --refresh           # deliberate detached full-source rebuild; old account now
                                                  #   gatherer over the budget: --research-agent AGENT, else OC_VIEW_RESEARCH_AGENT,
                                                  #   else the boom_gatherers ladder on [ap:UM3CSW]; an unknown name warns and uses the ladder
+                                                 #   (a ladder config/claude-crunch.json names is used in the page's place: Dan's Claude-less days)
     oc.sh view "[ap:PROG]" -v --no-chinese         # no Chinese-provider model anywhere in the build (OC_VIEW_NO_CHINESE=1):
                                                  #   uses each ladder's company_facing order and allow-listed providers
                                                  #   (anthropic, openai, xai, antigravity); automatic for company-facing
@@ -2204,9 +2205,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--tools", metavar="SIZE", nargs="?", type=_tool_size, const=tool_numbers(None), default=None,
                     help=f"tool budget (-v): {sizes}; {TOOL_MIN_TOKENS // 1000}K-{TOOL_MAX_TOKENS // 1000}K")
     ap.add_argument("--answer-agent", metavar="AGENT", default=None,
-                    help="answering agent (default quick-opus55-xhigh)")
+                    help="answering agent (default: the boom_answerers ladder on [ap:UM3CSW], as config/claude-crunch.json "
+                         "may replace it; quick-opus55-xhigh when neither reads)")
     ap.add_argument("--research-agent", metavar="AGENT", default=None,
-                    help="gatherer (boom_gatherers; quick-grok47sub-xhigh)")
+                    help="gatherer (default: the boom_gatherers ladder on [ap:UM3CSW], as config/claude-crunch.json may "
+                         "replace it; quick-grok47sub-xhigh when neither reads)")
     ap.add_argument("--helper-agent", metavar="AGENT", default=None,
                     help="gatherer helper (default quick-ds41go-flash)")
     ap.add_argument("--combiner-model", metavar="MODEL[:EFFORT]", type=_combiner_model, default=None,

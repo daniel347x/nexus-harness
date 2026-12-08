@@ -1306,3 +1306,23 @@ def test_pre_recorded_quota_refusal_cannot_restore_a_saved_neon_fallback(tmp_pat
     assert result["status"] == "unavailable" and result["text"] is None
     assert "Neon is forbidden" in result["error"]
     assert boom.seat.starts == []
+
+
+def test_the_crunch_file_puts_its_seat_ahead_of_the_builtin_default_and_changes_nothing_else(monkeypatch, capsys):
+    """config/claude-crunch.json's boom_answerers (Dan's Claude-less days): its first seat answers when neither the
+    flag nor the environment names an agent. An explicit agent and the environment still win, and the no-Chinese rule
+    keeps an allow-listed crunch seat."""
+    import claude_crunch
+    monkeypatch.delenv(answering.ANSWER_AGENT_ENV, raising=False)
+    monkeypatch.setattr(claude_crunch, "_read",
+                        lambda: {"seat_ladders": {"boom_answerers": {"preferred": ["sol61-xhigh"]}}})
+    assert answering.answer_agent_choice(None) == "quick-sol61-xhigh"
+    assert capsys.readouterr().err == ""
+    assert answering.answer_agent_choice("quick-no-such-agent") == "quick-sol61-xhigh"
+    assert "'quick-no-such-agent' is not a registered quick agent; using quick-sol61-xhigh" in capsys.readouterr().err
+    assert answering.answer_agent_choice("quick-sol61-high") == "quick-sol61-high"   # the flag still wins
+    monkeypatch.setenv(answering.ANSWER_AGENT_ENV, "quick-opus55-max")
+    assert answering.answer_agent_choice(None) == "quick-opus55-max"                 # so does the environment
+    monkeypatch.delenv(answering.ANSWER_AGENT_ENV)
+    assert answering.answer_agent_choice("quick-glm53sub-max", no_chinese=True) == "quick-sol61-xhigh"
+    assert "not allowed under the no-Chinese rule; using quick-sol61-xhigh" in capsys.readouterr().err

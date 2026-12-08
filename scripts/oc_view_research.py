@@ -37,6 +37,7 @@ import oc_common as common
 import oc_pack as pack
 import oc_seat as seat
 import oc_seat_posture as posture
+import claude_crunch
 from published_source import stable_entry
 from seat_turn import TurnEnd, turn_end
 
@@ -136,15 +137,23 @@ def run_no_chinese(run: dict) -> bool:
 #   id=oc-view-research@research_agent_choice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the non-Neon gatherer from explicit or environment choices then the boom ladder and posture. Neon overrides refuse and cached Neon rungs are filtered; standing accounts and questions share this choice while unreadable readings retain ladder order or the default.,
+#   comment=Resolve the non-Neon gatherer from explicit or environment choices then the boom_gatherers ladder (the crunch file's replacement while config/claude-crunch.json names one, else the seat ladders page) and posture. Neon overrides refuse and cached Neon rungs are filtered; standing accounts and questions share this choice while unreadable readings retain ladder order or the default.,
 # ]
 def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
     """Flag, environment, then the first open boom_gatherers rung; tools has the same ladder."""
     return seat_choices("gatherer", value, no_chinese=no_chinese)[0]
 
 
+# @beacon[
+#   id=oc-view-research@seat_choices,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=One boom role's seat plan of up to two non-Neon seats: an explicit or environment agent is rung zero, then the role's ladder as the crunch file (config/claude-crunch.json) has replaced it, else as the seat ladders page reads, else its built-in default; walls and program rules skip rungs and DeepSeek pools go by room.,
+# ]
 def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[str]:
-    """Up to two non-Neon seats from the ladder; explicit and environment Neon overrides refuse."""
+    """Up to two non-Neon seats from the ladder; explicit and environment Neon overrides refuse. The ladder is the
+    crunch file's replacement for the role while config/claude-crunch.json names one, else the page's, else the
+    role's built-in default."""
     from background_seat_policy import check_launch, is_neon
     name, _, env, default = BOOM_ROLES[role]
     if reading is None:
@@ -154,7 +163,7 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
             print(f"⚠️ Boom seat reading: {why or source}; using available ladder order.", file=sys.stderr)
     else:
         bands, ladders = reading
-    bands, ladders = bands or {}, ladders or {}
+    bands, ladders = bands or {}, claude_crunch.ladders(ladders)
     if not posture.helper_rungs(ladders, company_facing=no_chinese, ladder_name=name):
         if not posture.disabled():
             print(f"⚠️ Boom ladder {name} is unreadable; using its built-in default.", file=sys.stderr)
@@ -216,7 +225,19 @@ async def prepare_seats(run, roles, *, progress=None):
         requested = claimed[0]["agent"] if claimed else run.get(BOOM_ROLES[role][1])
         plans[role] = seat_choices(role, requested, no_chinese=run_no_chinese(run),
                                    reading=(bands, ladders))
-    await _notify(progress, seatChoices=plans, seatPosture={"bands": bands, "at": at, "warning": why, "ladders": source})
+    await _notify(progress, seatChoices=plans,
+                  seatPosture={"bands": bands, "at": at, "warning": why, "ladders": claude_crunch.source(source)})
+
+
+def crunch_first(role, *, no_chinese=False) -> str | None:
+    """The crunch file's first seat for a boom role (`seat_ladders` in config/claude-crunch.json), or None when it
+    names none for it. Under the no-Chinese rule only an allow-listed seat is offered: the answering agent's crunch
+    seat (Sol) holds on a company-facing program, and a Chinese-provider seat never does."""
+    rungs = posture.helper_rungs(claude_crunch.ladders({}), ladder_name=BOOM_ROLES[role][0])
+    if not rungs:
+        return None
+    agent = rungs[0] if rungs[0].startswith("quick-") else f"quick-{rungs[0]}"
+    return agent if not no_chinese or non_chinese_agent(agent) else None
 
 
 def helper_agent_choice(value=None, *, no_chinese=False) -> str:

@@ -56,30 +56,38 @@ class AnswerError(RuntimeError):
     """A readable failure of the answering seat: the build fails with this one line."""
 
 
+# @beacon[
+#   id=oc-view-answer@answer_agent_choice,
+#   slice_labels=opc-boom,
+#   kind=ast,
+#   comment=The single answering seat by name: an explicit --answer-agent, else OC_VIEW_ANSWER_AGENT, else the crunch file's first boom_answerers seat while config/claude-crunch.json names one, else quick-opus55-xhigh. An unknown name warns and falls to the next default; under the no-Chinese rule only an allow-listed seat starts.,
+# ]
 def answer_agent_choice(requested=None, *, no_chinese=False) -> str:
-    """The answering agent: an explicit name (--answer-agent), else OC_VIEW_ANSWER_AGENT, else quick-opus55-xhigh.
+    """The answering agent: an explicit name (--answer-agent), else OC_VIEW_ANSWER_AGENT, else the crunch file's first
+    boom_answerers seat while config/claude-crunch.json names one, else quick-opus55-xhigh.
 
-    An unknown or non-quick name warns on stderr and uses the next default (a valid env agent, else Opus): a headless
-    boom never stops because a flag was mistyped. Under the no-Chinese rule a choice outside the allow-list
-    (Anthropic, OpenAI, xAI, Antigravity) warns too and becomes the env agent when that is allowed, else Opus."""
+    An unknown or non-quick name warns on stderr and uses the next default (a valid env agent, else the crunch seat,
+    else Opus): a headless boom never stops because a flag was mistyped. Under the no-Chinese rule a choice outside
+    the allow-list (Anthropic, OpenAI, xAI, Antigravity) warns too and becomes the env agent when that is allowed,
+    else the crunch seat when that is allowed, else Opus."""
     from background_seat_policy import check_launch
     explicit = (requested or "").strip()
     env = (os.environ.get(ANSWER_AGENT_ENV) or "").strip()
+    crunch = research.crunch_first("answerer", no_chinese=no_chinese) or DEFAULT_ANSWER_AGENT
     known = research._registered_quick
     if explicit and known(explicit):
         agent = explicit
     elif explicit:
-        agent = env if known(env) else DEFAULT_ANSWER_AGENT
+        agent = env if known(env) else crunch
         print(f"⚠️  answer agent {explicit!r} is not a registered quick agent; using {agent}", file=sys.stderr)
     elif env and known(env):
         agent = env
     else:
         if env:
-            print(f"⚠️  answer agent {env!r} is not a registered quick agent; using {DEFAULT_ANSWER_AGENT}",
-                  file=sys.stderr)
-        agent = DEFAULT_ANSWER_AGENT
+            print(f"⚠️  answer agent {env!r} is not a registered quick agent; using {crunch}", file=sys.stderr)
+        agent = crunch
     if no_chinese and not research.non_chinese_agent(agent):
-        safe = env if research.non_chinese_agent(env) else DEFAULT_ANSWER_AGENT
+        safe = env if research.non_chinese_agent(env) else crunch
         print(f"⚠️  answer agent {agent!r} is not allowed under the no-Chinese rule; using {safe}", file=sys.stderr)
         agent = safe
     try:

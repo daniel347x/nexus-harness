@@ -557,6 +557,26 @@ def test_cast_lists_permitted_entries_and_environment_aware_defaults(monkeypatch
     assert gatherer['agent'] == 'quick-grok47sub-xhigh' and gatherer['runnable'] is True and gatherer['reason'] is None
 
 
+def test_cast_defaults_follow_the_crunch_file_and_keep_the_company_facing_rule(monkeypatch, tmp_path):
+    """config/claude-crunch.json's seats (Dan's Claude-less days) are each role's default when no environment override
+    names one; a company-facing program is offered no Chinese-provider crunch seat, and the environment still wins."""
+    import claude_crunch
+    fake_agents(monkeypatch, tmp_path)
+    clean_cast_env(monkeypatch)
+    monkeypatch.setattr(claude_crunch, '_read', lambda: {'seat_ladders': {
+        'boom_answerers': {'preferred': ['sol61-xhigh']}, 'boom_gatherers': {'preferred': ['beta-max']}}})
+    payload = bridge(loud_runner()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]'})[1]
+    answerer, gatherer = payload['defaults']['answerer'], payload['defaults']['gatherer']
+    assert answerer['agent'] == 'quick-sol61-xhigh' and answerer['runnable'] is True and answerer['nonChinese'] is True
+    assert gatherer['agent'] == 'quick-beta-max' and gatherer['runnable'] is True
+    company = bridge(loud_runner()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:swsmp1]'})[1]
+    assert company['defaults']['answerer']['agent'] == 'quick-sol61-xhigh'      # Sol is allow-listed
+    assert company['defaults']['gatherer']['agent'] == 'quick-grok47sub-xhigh'  # the page's own company order
+    monkeypatch.setenv('OC_VIEW_ANSWER_AGENT', 'quick-alpha-xhigh')
+    again = bridge(loud_runner()).answer({'schemaVersion': 1, 'mode': 'cast', 'handle': '[ap:ABC123]'})[1]
+    assert again['defaults']['answerer']['agent'] == 'quick-alpha-xhigh'
+
+
 def test_cast_for_a_company_facing_program_offers_no_chinese_entry(monkeypatch, tmp_path):
     fake_agents(monkeypatch, tmp_path)
     clean_cast_env(monkeypatch)

@@ -592,6 +592,40 @@ def test_finish_enrolls_the_transition_and_spawns_once_with_clean_identity(
     assert "done_at" not in oc_desk.read_json(directory / "run.json")["explain"]
 
 
+def test_a_crunch_pause_keeps_the_run_enrolled_and_owed_and_starts_no_automatic_writer(
+        cfg, draft, runtime, product_explain, capsys, monkeypatch):
+    """config/claude-crunch.json's desk_reports_auto false (Dan's Claude-less days): a Desk finish enrolls its run and
+    spawns nothing; the bare backlog explain waits and marks nothing done; a ruling asked for by name still writes;
+    the switch gone, the owed run is taken up."""
+    import claude_crunch
+    path = seed(cfg, draft)
+    directory, run = run_record(cfg, [path], enrolled=False, state="running")
+    spawns = []
+    monkeypatch.setattr(wake, "_SPAWN", lambda *a, **kw: spawns.append((a, kw)))
+    monkeypatch.setattr(claude_crunch, "_read", lambda: {"desk_reports_auto": False})
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg, caller_details=caller()) == 0
+    assert "automatic report paused (enrolled and owed)" in capsys.readouterr().out and not spawns
+    assert oc_desk.read_json(directory / "run.json")["explain"] == {"enrolled_at": STAMP}
+    log = Path(cfg["state_dir"]) / "desk/explain/explain.log"
+    assert f"{run['run']} · automatic report paused" in log.read_text()
+    # The bare backlog (what the finish would have spawned) waits: no page, no writer, nothing marked done.
+    assert product_explain(args("explain"), cfg, caller_details=caller()) == 0
+    assert "automatic Desk reports are paused (config/claude-crunch.json: desk_reports_auto false)" in capsys.readouterr().out
+    code, value, _, _ = cli(capsys, "explain", "--json")
+    assert code == 0 and value["results"] == [] and value["reason"] is None
+    assert value["paused"].startswith("automatic Desk reports are paused")
+    assert not runtime.doors and not runtime.starts
+    assert "done_at" not in oc_desk.read_json(directory / "run.json")["explain"]
+    # A ruling asked for by name is not automatic: it writes on the run's configured writer.
+    assert product_explain(args("explain", RID), cfg, caller_details=caller()) == 0
+    assert len(runtime.starts) == 1 and saved(cfg) is not None
+    # The switch gone, the owed run is taken up by the backlog (its one card already has its writer).
+    monkeypatch.setattr(claude_crunch, "_read", lambda: {})
+    assert product_explain(args("explain"), cfg, caller_details=caller()) == 0
+    assert oc_desk.read_json(directory / "run.json")["explain"]["done_at"] == STAMP
+    assert len(runtime.starts) == 1
+
+
 def test_old_finished_unenrolled_run_is_preserved_green_at_base(cfg, draft, runtime, monkeypatch):
     path = seed(cfg, draft)
     directory, run = run_record(cfg, [path], enrolled=False, state="finished")

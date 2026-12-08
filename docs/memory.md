@@ -181,7 +181,10 @@ all programs); set `desk_feed` in the settings overlay to change them.
 ## Reports that explain a Desk card's question
 
 Reports start automatically only for cards that ask Dan to decide (`to-dan`),
-at a qualifying Desk run's finish. Any other card can have one on demand:
+at a qualifying Desk run's finish. While `config/claude-crunch.json` says
+`"desk_reports_auto": false` (Dan's Claude-less days, `scripts/claude_crunch.py`),
+that finish still enrolls the run but starts no writer, and the bare
+`oc.sh desk explain` waits; nothing owed is dropped. Any other card can have one on demand:
 **Generate report** in the App, or `oc.sh desk explain DR-…`. They live in
 the Desk decision reports Dock [ap:S1GYXQ]; the writer follows HTML REPORT
 [ap:JMH50D] §11: background, user story and question first, the answer last.

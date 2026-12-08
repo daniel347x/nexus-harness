@@ -246,7 +246,7 @@ class _Job:
 #   id=opc-pane@BoomBridge,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/boom's owner: fixed CLI routes for list and program snapshots, all stored questions and exact stored answers, plus asynchronous standing-account rebuilds and tool questions. Questions go on stdin, never argv, with optional answer/research agent choices (file-backed and host-only native quick aliases alike) validated against the CLI's registry and Dan's standing model rulings while Default defers live ladder and posture selection to the run owner; the read-only cast mode lists permitted agents and environment-aware defaults without running posture or Workflowy. Stable operation ids join the same request, cast included, and polling never resends it. Children run off the request thread in their own process group and hold PaneActivity. Ordinary program reuse and last-good behavior stay separate from question answers and deliberate rebuilds.,
+#   comment=POST /api/boom's owner: fixed CLI routes for list and program snapshots, all stored questions and exact stored answers, plus asynchronous standing-account rebuilds and tool questions. Questions go on stdin, never argv, with optional answer/research agent choices (file-backed and host-only native quick aliases alike) validated against the CLI's registry and Dan's standing model rulings while Default defers live ladder and posture selection to the run owner; the read-only cast mode lists permitted agents and each role's environment override, crunch-file seat or built-in default without running posture or Workflowy. Stable operation ids join the same request, cast included, and polling never resends it. Children run off the request thread in their own process group and hold PaneActivity. Ordinary program reuse and last-good behavior stay separate from question answers and deliberate rebuilds.,
 # ]
 class BoomBridge:
     def __init__(self, *, runner=None, clock=time.time, activity=None, start=None, oc_sh=OC_SH, cwd=REPO,
@@ -341,11 +341,11 @@ class BoomBridge:
     def _cast(self, handle):
         """One program's permitted question-boom cast, computed fresh per request in its worker thread: file-backed
         and host-only native quick aliases read through the same predicates that guard a start, plus each role's
-        environment override or built-in default without running live posture or Workflowy (actual ladder selection
-        belongs to the run owner)."""
+        environment override, the crunch file's first seat or built-in default without running live posture or
+        Workflowy (actual ladder selection belongs to the run owner)."""
         import oc_backend
         import oc_seat as seat
-        from oc_view_research import BOOM_ROLES, _registered_quick, company_facing, non_chinese_agent
+        from oc_view_research import BOOM_ROLES, _registered_quick, company_facing, crunch_first, non_chinese_agent
         company = company_facing(None, handle)
         candidates = [path.stem for path in sorted((seat.REPO / 'agents' / 'agent').glob('quick-*.md'))]
         for agent in sorted(oc_backend.native_quick_workers()):
@@ -366,7 +366,7 @@ class BoomBridge:
         entries.sort(key=lambda row: (row['model'], row['level'] or '', row['agent']))
         defaults = {}
         for role in ('answerer', 'gatherer'):
-            agent = _env_agent(role) or BOOM_ROLES[role][3]
+            agent = _env_agent(role) or crunch_first(role, no_chinese=company) or BOOM_ROLES[role][3]
             problem = _cast_problem(agent, chinese_ok=not company)
             row = {'agent': agent, 'model': None, 'level': None, 'nonChinese': None,
                    'runnable': problem is None, 'reason': problem}
