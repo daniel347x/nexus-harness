@@ -8,7 +8,9 @@
                                              beneath X, now (the checkpoint; also how a Dock tagged #git--nexus joins)
     oc.sh export dir "[ap:X]"                the folder for X's artifacts and reports (found by its name when it exists,
                                              else created; printed as a WSL path)
-    oc.sh export status [--json]             set up?, the last commit, how far the journal is covered, the timer
+    oc.sh export status [--json]             set up?, the last commit, how far the journal is covered, the timer, E: view
+    oc.sh export relocate [--to PATH] [--apply] [--allow-dirty-view] [--pause-view | --unpause-view]
+                                             crash-safe move of nexus-data to Linux ext4 with read-only E: clone (dry run by default)
     oc.sh export timer --install | --on | --off | --status
                                              the system timer (every minute); --install leaves it OFF; --on is Dan's word
 
@@ -97,10 +99,17 @@ class Settings:
     quiet: int = L.QUIET_SECONDS
     wait: int = L.MAX_WAIT_SECONDS
     configured: bool = False
+    view_repository: Path | None = None
+    view_paused: bool = False
 
 
 def default_repository() -> Path:
-    """nexus-data under the repositories folder the daily Git backup reads (config/backup.json groups.K.roots)."""
+    """Default authoritative nexus-data location on Linux ext4 (~/nexus-data; P4 rev 2.8 §11c S10.5)."""
+    return Path.home() / "nexus-data"
+
+
+def default_view_repository() -> Path:
+    """E: read-only view clone under the repositories folder the daily Git backup reads (config/backup.json groups.K.roots)."""
     config = json.loads(BACKUP_CONFIG.read_text(encoding="utf-8"))
     roots = ((config.get("groups") or {}).get("K") or {}).get("roots") or []
     if not roots:
@@ -127,18 +136,34 @@ def load_settings(path: Path | None = None) -> Settings:
     if not path.exists():
         return Settings(repository=default_repository(), configured=False)
     data = json.loads(path.read_text(encoding="utf-8"))
-    return Settings(repository=Path(data.get("repository") or default_repository()),
+    raw_repo = data.get("repository")
+    repo = Path(raw_repo).expanduser() if raw_repo else default_repository()
+    raw_view = data.get("view_repository")
+    view_repo = Path(raw_view).expanduser() if raw_view else None
+    return Settings(repository=repo,
                     cap=int(data.get("cap_bytes", L.CAP_BYTES)), quiet=int(data.get("quiet_seconds", L.QUIET_SECONDS)),
-                    wait=int(data.get("max_wait_seconds", L.MAX_WAIT_SECONDS)), configured=True)
+                    wait=int(data.get("max_wait_seconds", L.MAX_WAIT_SECONDS)), configured=True,
+                    view_repository=view_repo, view_paused=bool(data.get("view_paused", False)))
 
 
 def save_settings(settings: Settings, path: Path | None = None) -> None:
     path = path or settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = {"repository": str(settings.repository), "cap_bytes": settings.cap, "quiet_seconds": settings.quiet,
-            "max_wait_seconds": settings.wait}
-    side = path.with_suffix(".json.tmp")
-    side.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    data: dict = {"repository": str(settings.repository), "cap_bytes": settings.cap, "quiet_seconds": settings.quiet,
+                  "max_wait_seconds": settings.wait}
+    if settings.view_repository is not None:
+        data["view_repository"] = str(settings.view_repository)
+        data["view_paused"] = bool(settings.view_paused)
+    elif settings.view_paused:
+        data["view_paused"] = True
+    side = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    raw = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    fd = os.open(side, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     os.replace(side, path)
 
 
@@ -1547,12 +1572,12 @@ def _pending_request_metrics(memory_state_dir: Path | None, now: float) -> tuple
 #   id=oc-export@write_status,
 #   slice_labels=opc-export,opc-stores,
 #   kind=ast,
-#   comment=Atomically writes ~/.local/state/opencode-companion/export/status.json after every export run (S10.6): folds 24h apply durations and Repo.foreground() waits, active pending request counts/age, 7-day record churn (churn_7d), and null-safe view_* fields until S10.5.,
+#   comment=Atomically writes ~/.local/state/opencode-companion/export/status.json after every export run (S10.6/S10.5): folds 24h apply durations and Repo.foreground() waits, active pending request counts/age, 7-day record churn (churn_7d), and E: view publication fields (view_head, view_behind_s, view_blocked, late_e_artifacts when configured).,
 # ]
 def write_status(repo: Repo, *, ok: bool, run_s: float, error: str | None = None,
                  memory_state_dir: Path | None = None, status_path: Path | None = None,
-                 now: float | None = None) -> dict:
-    """Write S10.6's status record atomically for S0's nexus:write and store:nexus-data lines."""
+                 now: float | None = None, view_status: dict | None = None) -> dict:
+    """Write S10.6/S10.5's status record atomically for S0's nexus:write, nexus:view and store:nexus-data lines."""
     now = time.time() if now is None else float(now)
     cutoff = now - METRICS_WINDOW_S
     state_dir = repo.state_dir() if repo.exists() else None
@@ -1574,17 +1599,49 @@ def write_status(repo: Repo, *, ok: bool, run_s: float, error: str | None = None
         "pending_requests": pending_count,
         "oldest_request_s": round(oldest_s, 3),
         "churn_7d": churn,
-        "view_head": None,
-        "view_behind_s": None,
-        "view_blocked": None,
+        "view_head": view_status.get("view_head") if view_status else None,
+        "view_behind_s": view_status.get("view_behind_s") if view_status else None,
+        "view_blocked": view_status.get("view_blocked") if view_status else None,
         "error": error,
     }
+    if view_status is not None:
+        record["late_e_artifacts"] = list(view_status.get("late_e_artifacts") or [])
     target = Path(status_path) if status_path is not None else export_status_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     side = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     side.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(side, target)
     return record
+
+
+# @beacon[
+#   id=oc-export@publish_view,
+#   slice_labels=opc-export,opc-stores,
+#   kind=ast,
+#   comment=S10.5 read-only E: clone fast-forward publication entry point delegating to oc_export_relocate.publish_view; takes no lock on the Linux copy, never overwrites or restores E: files, and raises/clears one nexus:view standing item on block/resume.,
+# ]
+def publish_view(repo: Repo, settings: Settings | None = None, *, view_path: Path | None = None,
+                 paused: bool | None = None, now: float | None = None, intake=None,
+                 state_path: Path | None = None) -> dict | None:
+    """Fast-forward the configured read-only E: clone from the Linux authoritative copy."""
+    import oc_export_relocate as R
+    if settings is None and view_path is None:
+        settings = load_settings()
+    target_view = view_path if view_path is not None else (settings.view_repository if settings else None)
+    is_paused = paused if paused is not None else (bool(settings.view_paused) if settings else False)
+    return R.publish_view(repo, target_view, paused=is_paused, now=now, intake=intake, state_path=state_path)
+
+
+# @beacon[
+#   id=oc-export@cmd_relocate,
+#   slice_labels=opc-export,opc-stores,
+#   kind=ast,
+#   comment=CLI entry for `oc.sh export relocate` (dry run by default; --apply acts; --allow-dirty-view; --pause-view / --unpause-view), delegating to oc_export_relocate.cmd_relocate.,
+# ]
+def cmd_relocate(args) -> int:
+    """Crash-safe move of nexus-data to Linux ext4 with read-only E: clone (P4 rev 2.8 §11c S10.5)."""
+    import oc_export_relocate as R
+    return R.cmd_relocate(args)
 
 
 def _memory_state_for_repo(repo: Repo) -> Path | None:
@@ -1690,7 +1747,7 @@ async def with_source(repo: Repo, settings: Settings, body, *, journal=True):
 #   id=oc-export@cmd_run,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The timer's entry (oc-export.service, every minute): takes run.lock non-blocking (skips when held), runs one-time S10.2 receipt migration and drains pending foreground requests before Workflowy connect, runs tick() and due sweep() (each unit prepares outside writer.lock and applies under Repo.bulk()), advances non-pending active requests outside writer.lock, writes S10.6 export/status.json, releases run.lock, and spawns idle-priority git gc after sweep outside both locks.,
+#   comment=The timer's entry (oc-export.service, every minute): takes run.lock non-blocking (skips when held), runs one-time S10.2 receipt migration and drains pending foreground requests before Workflowy connect, runs tick() and due sweep() (each unit prepares outside writer.lock and applies under Repo.bulk()), advances non-pending active requests outside writer.lock, publishes the read-only E: clone via publish_view when configured, writes S10.6/S10.5 export/status.json, releases run.lock, and spawns idle-priority git gc after sweep outside both locks.,
 # ]
 def cmd_run(args) -> int:
     settings = load_settings()
@@ -1741,9 +1798,15 @@ def cmd_run(args) -> int:
         run_error = f"{type(error).__name__}: {str(error)[:300]}"
         raise
     finally:
+        view_status = None
+        if settings.view_repository is not None:
+            try:
+                view_status = publish_view(repo, settings)
+            except Exception as error:  # noqa: BLE001
+                print(f"publish_view: {error}", file=sys.stderr)
         with contextlib.suppress(Exception):
             write_status(repo, ok=run_ok, run_s=time.perf_counter() - started, error=run_error,
-                         memory_state_dir=mem_state)
+                         memory_state_dir=mem_state, view_status=view_status)
         run_cm.__exit__(None, None, None)
         if ran_sweep:
             try:
@@ -1808,6 +1871,25 @@ def cmd_status(args) -> int:
         report["timer"] = timer_state()
     except (OSError, subprocess.SubprocessError):
         report["timer"] = {"installed": None}
+    status_rec = None
+    try:
+        sp = export_status_path()
+        if sp.is_file():
+            status_rec = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        status_rec = None
+    if settings.view_repository is not None or (
+        isinstance(status_rec, dict)
+        and any(status_rec.get(k) is not None for k in ("view_head", "view_behind_s", "view_blocked"))
+    ):
+        report["view"] = {
+            "repository": str(settings.view_repository) if settings.view_repository else None,
+            "paused": bool(settings.view_paused),
+            "view_head": status_rec.get("view_head") if isinstance(status_rec, dict) else None,
+            "view_behind_s": status_rec.get("view_behind_s") if isinstance(status_rec, dict) else None,
+            "view_blocked": status_rec.get("view_blocked") if isinstance(status_rec, dict) else None,
+            "late_e_artifacts": status_rec.get("late_e_artifacts") if isinstance(status_rec, dict) else None,
+        }
     if args.json:
         print(json.dumps(report, indent=2))
         return 0
@@ -1825,6 +1907,22 @@ def cmd_status(args) -> int:
               f"{report['programs']} programs, {report['docks']} Docks known")
         for old in report["written_to_old_places"]:
             print(f"  ⚠️  files written to a folder that moved out of quick/: {old}")
+    if "view" in report:
+        v = report["view"]
+        vh = (v.get("view_head") or "none")[:12]
+        vb = v.get("view_behind_s")
+        behind_str = f"{vb:.1f}s behind" if isinstance(vb, (int, float)) else "behind unknown"
+        print(f"  view {v.get('repository') or '?'} · head {vh} · {behind_str}"
+              + (" · PAUSED" if v.get("paused") else ""))
+        blocked = v.get("view_blocked")
+        if blocked:
+            if isinstance(blocked, dict):
+                files = blocked.get("files") or []
+                reason = blocked.get("reason") or "blocked"
+                detail = ", ".join(files) if files else (blocked.get("error") or "")
+                print(f"  ⚠️  view publication blocked ({reason}): {detail}")
+            else:
+                print(f"  ⚠️  view publication blocked: {blocked}")
     t = report["timer"]
     print(f"  timer {UNIT}.timer: installed {'yes' if t.get('installed') else 'no'} · enabled {t.get('enabled')} · "
           f"active {t.get('active')}")
@@ -1843,8 +1941,17 @@ def main(argv=None) -> int:
     prose_flag(now, "--reason", required=True, help="why this checkpoint runs, in your own words")
     folder = sub.add_parser("dir", help="the folder for a page's artifacts and reports")
     folder.add_argument("handle")
-    status = sub.add_parser("status", help="set up?, the last commit, the journal, the timer")
+    status = sub.add_parser("status", help="set up?, the last commit, the journal, the timer, E: view")
     status.add_argument("--json", action="store_true")
+    rel = sub.add_parser("relocate", help="crash-safe move of nexus-data to Linux ext4 with read-only E: clone (dry run by default)")
+    rel.add_argument("--to", default=None, help="destination Linux repository path (default: ~/nexus-data)")
+    rel.add_argument("--from", dest="from_path", default=None, help="explicit source E: repository path (for recovery)")
+    rel.add_argument("--apply", action="store_true", help="execute the relocation (without --apply, dry run only)")
+    rel.add_argument("--allow-dirty-view", action="store_true",
+                     help="proceed with dirty/untracked E: artifacts by pausing E: publication (--pause-view)")
+    rel.add_argument("--pause-view", action="store_true", help="pause E: read-only view publication")
+    rel.add_argument("--unpause-view", action="store_true", help="resume E: read-only view publication")
+    rel.add_argument("--json", action="store_true", help="print structured JSON result")
     tm = sub.add_parser("timer", help="the system timer: --install (off) | --on | --off | --status")
     group = tm.add_mutually_exclusive_group(required=True)
     for flag in ("install", "on", "off", "status"):
@@ -1859,6 +1966,8 @@ def main(argv=None) -> int:
             return cmd_dir(args)
         if args.verb == "status":
             return cmd_status(args)
+        if args.verb == "relocate":
+            return cmd_relocate(args)
         return timer(args.action)
     except NotSetUp as error:
         print(f"oc.sh export: {error}", file=sys.stderr)

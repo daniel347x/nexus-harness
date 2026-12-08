@@ -131,7 +131,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 #   id=phone-links@serve,
 #   slice_labels=opc-export,opc-html-report,opc-runtime-code,
 #   kind=ast,
-#   comment=Runs the resident phone-links server on 127.0.0.1:8505 from its startup-bound published snapshot launched via source_entry.sh, logging startup source while resolving nexus-data report folders per request.,
+#   comment=Runs the resident phone-links server on 127.0.0.1:8505 from its startup-bound published snapshot launched via source_entry.sh, logging startup source while resolving /r/<ID>/ report folders per request from the configured nexus-data repository (~/nexus-data on Linux ext4 after S10.5).,
 # ]
 def serve(root: str = ROOT, port: int = PORT) -> None:
     """Serve until killed: the old files from `root`, the reports from nexus-data, the startup source said once."""
