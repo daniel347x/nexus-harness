@@ -829,13 +829,17 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
 
 # @beacon[
 #   id=oc-usage-neon@read_calls,
-#   slice_labels=opc-basic,opc-neon-usage,
+#   slice_labels=opc-basic,opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Scan retained host execution, receipt, source and native records, then reconcile transcript token scalars by conversation and step; strict estimates require complete evidence while ledger recovery can retain checkpoints, launch metadata and explicit source errors.,
+#   comment=Classifies agy_records kind=source via agy_context.classify_source (P2 §5.3a) and enforces generation-independent possible_generations completeness: fails closed on corrupt rows, any possible generation with continuity_lost, or any possible generation without intact observed coverage at g'>=gen, while letting zero-work pathless attaches pass cleanly.,
 # ]
 def read_calls(path, cache, *, partial=False, include_executions=False, include_checkpoints=False):
     """Read one host snapshot; partial ledger recovery never turns incomplete history into a quota reading."""
-    calls, stored, sources, executions, possible, errors, rejected = {}, {}, [], {}, set(), [], set()
+    from claude_headless import agy_context
+
+    calls, stored, sources, seen_sources = {}, {}, [], set()
+    executions, possible_generations, classified_by_host = {}, {}, {}
+    errors, rejected = [], set()
 
     def issue(host, error):
         if not partial:
@@ -852,52 +856,102 @@ def read_calls(path, cache, *, partial=False, include_executions=False, include_
             fields = ("native", "tier", "execution_id", "model", "effort", "agent", "program",
                       "socket", "parent", "labels", "first_launched_at")
             executions[host] = dict(zip(fields, json.loads(encoded)))
-        for (host,) in db.execute(
-                "SELECT DISTINCT host_uuid FROM agy_records WHERE kind='receipt' "
+        for host, gen in db.execute(
+                "SELECT DISTINCT host_uuid, json_extract(body, '$.generation') "
+                "FROM agy_records WHERE kind='receipt' "
                 "AND json_extract(body,'$.write_intent')=1 "
                 "AND json_extract(body,'$.status') IS NOT 'not admitted'"):
-            possible.add(host)
-        for host, encoded in db.execute(
-                "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.path') "
-                "FROM agy_records WHERE kind='source'"):
-            native, source = json.loads(encoded)
+            possible_generations.setdefault(host, set()).add(gen)
+        for host, record_key, raw_body in db.execute(
+                "SELECT host_uuid, record_key, body FROM agy_records WHERE kind='source'"):
             try:
-                if not native or not source:
-                    raise api.ProviderError("A host-observed Neon transcript reference is missing")
-                if not isinstance(source, str) or not Path(source).is_absolute():
-                    raise api.ProviderError("A host-observed Neon transcript reference is not an absolute path")
-                if host not in executions or executions[host]["native"] != native:
-                    raise api.ProviderError("Neon transcript and execution identities disagree")
-            except api.ProviderError as error:
-                issue(host, error)
+                row = json.loads(raw_body)
+            except (TypeError, ValueError):
+                issue(host, api.ProviderError("A host-observed Neon source record is corrupt: invalid JSON"))
                 continue
-            sources.append((host, native, source))
+            if (isinstance(row, dict) and "generation" not in row
+                    and isinstance(record_key, str) and record_key.isdigit()
+                    and int(record_key) >= 1 and str(int(record_key)) == record_key):
+                row = dict(row, generation=int(record_key))
+            status = agy_context.classify_source(
+                row, execution_native=(executions.get(host) or {}).get("native"))
+            if status.cohort == "corrupt":
+                issue(host, api.ProviderError(f"A host-observed Neon source record is corrupt: {status.reason}"))
+                continue
+            host_sources = classified_by_host.setdefault(host, {})
+            if status.generation in host_sources:
+                issue(host, api.ProviderError(
+                    "Duplicate Neon source records exist for the same generation; usage is unknown"))
+                continue
+            host_sources[status.generation] = status
+            if status.cohort == "observed":
+                source_key = (host, executions[host]["native"], status.path)
+                if source_key not in seen_sources:
+                    seen_sources.add(source_key)
+                    sources.append(source_key)
         for host, encoded in db.execute(
                 "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.normalized.step_index', "
                 "'$.normalized.model', '$.status', '$.created_at', '$.input_tokens', "
-                "'$.cache_read_tokens', '$.output_tokens', '$.normalized.type', '$.normalized.source') "
+                "'$.cache_read_tokens', '$.output_tokens', '$.normalized.type', '$.normalized.source', "
+                "'$.generation') "
                 "FROM agy_records WHERE kind='native' AND "
                 "((json_extract(body,'$.normalized.type')='PLANNER_RESPONSE' "
                 "AND json_extract(body,'$.normalized.source')='MODEL')" +
                 (" OR (json_extract(body,'$.normalized.type')='CHECKPOINT' "
                  "AND json_extract(body,'$.normalized.source')='SYSTEM')" if include_checkpoints else "") + ")"):
-            native, step, model, status, created, fresh, cached, output, kind, origin = json.loads(encoded)
+            native, step, model, status_val, created, fresh, cached, output, kind, origin, gen = json.loads(encoded)
             try:
                 if host not in executions or native != executions[host]["native"]:
                     raise api.ProviderError("Neon invocation and execution identities disagree")
+                possible_generations.setdefault(host, set()).add(gen)
                 call = _call({"type": kind, "source": origin, "step_index": step,
-                              "model": model, "status": status, "created_at": created,
+                              "model": model, "status": status_val, "created_at": created,
                               "input_tokens": fresh, "cache_read_tokens": cached, "output_tokens": output}, native,
                              include_checkpoints=include_checkpoints)
                 if call is not None:
-                    possible.add(host)
                     _merge(stored, call)
             except api.ProviderError as error:
                 if native and type(step) is int and (native, step) in stored:
                     rejected.add((native, step))
                 issue(host, error)
-    for host in possible - {host for host, _, _ in sources}:
-        issue(host, api.ProviderError("A possibly submitted Neon execution has no recorded transcript; usage is unknown"))
+    for host, gens in possible_generations.items():
+        host_sources = classified_by_host.get(host) or {}
+        ordered_gens = sorted(
+            gens,
+            key=lambda g: (0, 0) if g is None else ((1, g) if type(g) is int else (2, 0)),
+        )
+        for gen in ordered_gens:
+            if gen is None:
+                has_observed = any(st.cohort == "observed" for st in host_sources.values())
+                has_lost = any(st.continuity_lost for st in host_sources.values())
+                if has_lost:
+                    issue(host, api.ProviderError(
+                        "Neon transcript continuity was lost on a generation with submitted input; usage is unknown"))
+                elif not has_observed:
+                    issue(host, api.ProviderError(
+                        "A possibly submitted Neon execution has no recorded transcript; usage is unknown"))
+            elif type(gen) is int and gen >= 1:
+                gen_status = host_sources.get(gen)
+                if gen_status is not None and gen_status.continuity_lost:
+                    issue(host, api.ProviderError(
+                        "Neon transcript continuity was lost on a generation with submitted input; usage is unknown"))
+                    continue
+                covered = any(
+                    g_obs >= gen and st.cohort == "observed"
+                    and not any(
+                        host_sources[gx].continuity_lost
+                        for gx in host_sources
+                        if gen <= gx <= g_obs
+                    )
+                    for g_obs, st in host_sources.items()
+                )
+                if not covered:
+                    issue(host, api.ProviderError(
+                        "A possibly submitted Neon generation has no intact post-input transcript observation; "
+                        "usage is unknown"))
+            else:
+                issue(host, api.ProviderError(
+                    "A possibly submitted Neon generation is invalid; usage is unknown"))
     files, hits = {}, 0
     for host, native, source in sources:
         try:

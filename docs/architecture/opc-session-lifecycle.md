@@ -115,25 +115,27 @@ while the execution's records stand, so every superseded generation keeps its ro
 
 ```mermaid
 flowchart LR
-  subgraph WRITERS["Writers (host core and observer)"]
-    OBS["Transcript.observe at a hook boundary: path, offset, prefix, last_step"]
-    UNAV["Transcript.unavailable: ok=False, prefix_ok=False, reason; keeps whatever path the stored row had"]
-    ATTACH["agy_lifecycle.reconcile_history_on_attach (resume, load) for generation N+1:<br/>verified prefix -> a row seeded at the prior frontier with the prior path (no prior rows copied);<br/>no prior transcript reference -> a pathless ok=False row 'awaiting first new-generation hook';<br/>lost continuity, missing file or replaced file -> Transcript.unavailable over the new generation's default, also pathless"]
-    RT["Runtime reconcile_owned and observer frames: reconciled flag, observed increments"]
+  subgraph WRITERS["Writers (unchanged ledger append/update; rows retained until P4 N1 forget)"]
+    OBS["Transcript.observe -> observed (path, native_session_id, offset, prefix)"]
+    UNAV["Transcript.unavailable -> unavailable (prefix_ok=False / continuity_lost, pathful or pathless)"]
+    ATTACH["reconcile_history_on_attach -> observed (seeded) | awaiting_hook (pathless, offset=0) | unavailable"]
   end
   SRC["agy_records kind=source (execution, generation)"]
-  subgraph READERS["Readers"]
-    CARD["card_writer.neon_card(source=current generation): observation_pending, prefix and continuity facts"]
-    HOSTR["host owners: delivery, collector, observer worker, schedule-prefix and background-task scans (all generations), fork and attach (prior generation)"]
-    USAGE["oc_usage_neon.read_calls: every source row of every execution; strict mode raises on any row without native_session_id or an absolute path"]
+  CLS["Writer-owned total classifier: agy_context.classify_source (§5.3a, N11)<br/>-> corrupt | unavailable | observed | awaiting_hook"]
+  subgraph HOST_READERS["Host-internal readers (unchanged in H4.2; zero host restart)"]
+    CARD["neon_card / card_body / collector / observer / delivery: current generation only"]
+    MULTI["host multi-gen scans: skip offset==0 / <=capture_base_offset"]
+  end
+  subgraph EXT_READERS["External / cross-generation readers"]
+    USAGE["oc_usage_neon.read_calls (H4.2): calls classify_source; enforces generation-independent possible_generations witness<br/>(fails closed on corrupt, any possible gen with continuity_lost, or possible gen lacking intact observed g'>=gen;<br/>zero-work pathless attaches benign)"]
+    CONV["History & U06-L5 conversation readers: read native rows & events (never source rows)"]
   end
   OBS --> SRC
   UNAV --> SRC
   ATTACH --> SRC
-  RT --> SRC
   SRC --> CARD
-  SRC --> HOSTR
-  SRC --> USAGE
+  SRC --> MULTI
+  SRC --> CLS --> USAGE
 ```
 
 - **A pathless row is a normal state, not damage.** A generation attached with no prior
@@ -141,17 +143,19 @@ flowchart LR
   pathless (`Transcript.unavailable` copies the new generation's default row, which has no
   `path`); one with no prior reference gains a path at its first hook; a generation closed or superseded
   before that hook keeps its pathless row for good.
-- **The readers disagree about it.** The card writer reads only the current generation's
-  row and treats an unfinished observation as unknown work. The host owners read the rows
-  they need by generation. `oc_usage_neon.read_calls` reads every row and, in strict
-  mode, fails the whole pooled estimate on one pathless row ("A host-observed Neon
-  transcript reference is missing"), so `oc.sh usage` shows `neon:host unavail` while
-  superseded generations stand. No document states what a superseded or unavailable
-  generation's row means to a reader.
+- **One total writer-owned classifier (`agy_context.classify_source`, P2 §5.3a, N11).**
+  Host-internal single-generation and capture-chain readers keep their scoped reads unchanged.
+  External cross-generation readers (`oc_usage_neon.read_calls`) classify every `source` row
+  exclusively through `agy_context.classify_source` (`corrupt` → `unavailable` before `observed` →
+  `observed` → `awaiting_hook` → `corrupt` catch-all) and enforce the generation-independent
+  `possible_generations` completeness witness: failing closed on any `corrupt` row, any
+  submitted generation with `continuity_lost=True` (current or superseded), or any submitted
+  generation lacking intact `observed` coverage at `g' >= gen`, while treating zero-work
+  pathless attaches as benign.
 - History's Neon adapter and the conversation readers do not read `source` rows; they read
   stored `native` rows and host `events`.
 
-Sources: `scripts/claude_headless/agy_context.py:Transcript.source,Transcript.unavailable,Transcript.observe`;
+Sources: `scripts/claude_headless/agy_context.py:SourceStatus,classify_source,Transcript.source,Transcript.unavailable,Transcript.observe`;
 `scripts/claude_headless/agy_lifecycle.py:reconcile_history_on_attach`;
 `scripts/claude_headless/card_writer.py:neon_card`; `scripts/claude_headless/agy_delivery.py`,
 `collector.py`, `agy_observer_worker.py`, `antigravity.py` (`agy_get('source', …)` and `agy_records('source', …)` call sites);

@@ -35,7 +35,7 @@ def source(tmp_path, monkeypatch):
     transcript.write_text(json.dumps(row()) + "\n")
     put(db, "execution", "", {"native_session_id": NATIVE, "native_tier": {"name": "Google AI Ultra"}})
     put(db, "receipt", "input", {"write_intent": True, "status": "responded"})
-    put(db, "source", "1", {"native_session_id": NATIVE, "path": str(transcript)})
+    put(db, "source", "1", {"generation": 1, "native_session_id": NATIVE, "path": str(transcript)})
     native = row()
     put(db, "native", "1:0:100:hash", {
         "native_session_id": NATIVE, "normalized": {key: native[key] for key in
@@ -66,17 +66,18 @@ def test_native_counts_are_priced_once_and_every_assumption_is_named(source):
 
 
 def test_duplicate_generations_and_host_corroboration_never_add_spend(source):
-    db, _, _ = source
+    db, transcript, _ = source
     body = json.loads(db.execute("SELECT body FROM agy_records WHERE kind='native'").fetchone()[0])
     body["generation"] = 2
+    put(db, "source", "2", {"generation": 2, "native_session_id": NATIVE, "path": str(transcript)})
     put(db, "native", "2:0:100:another-hash", body)
     assert read(source)["provider_data"]["totals"]["weekly"]["calls"] == 1
 
 
 def test_later_native_calls_survive_a_stalled_host_prefix(source):
     db, transcript, _ = source
-    put(db, "source", "1", {"native_session_id": NATIVE, "path": str(transcript),
-                           "ok": False, "reason": "native record is not complete"})
+    put(db, "source", "1", {"generation": 1, "native_session_id": NATIVE, "path": str(transcript),
+                            "ok": False, "reason": "native record is not complete"})
     with transcript.open("a") as stream:
         stream.write(json.dumps({"type": "GENERIC", "source": "MODEL", "status": "RUNNING"}) + "\n")
         stream.write(json.dumps(row(step=3)) + "\n")
@@ -448,3 +449,383 @@ def test_errored_planner_host_corroboration_and_status_conflict(source):
         "status": "DONE",
     })
     assert not read(source)["ok"]
+
+
+# --- P2 [ap:DSXMTG] §5.3a & §6 H4.2: total source-row classifier & generation-independent completeness ---
+
+
+def _legal_observed_complete(path="/abs/transcript_full.jsonl", *, generation=1, native=NATIVE):
+    return {
+        "ok": True, "prefix_ok": True, "pending": False,
+        "generation": generation, "offset": 4096, "last_step": 12,
+        "native_session_id": native, "path": str(path),
+        "reason": "continuous complete native prefix",
+    }
+
+
+def _legal_observed_pending(path="/abs/transcript_full.jsonl", *, generation=1, native=NATIVE):
+    return {
+        "ok": False, "prefix_ok": True, "pending": True,
+        "generation": generation, "offset": 2048, "last_step": 7,
+        "native_session_id": native, "path": str(path),
+        "reason": "native record is pending: RUNNING at step 8",
+    }
+
+
+def _legal_awaiting_attach(*, generation=2, native=NATIVE, prior_gen=1):
+    """Exact row shape written by agy_lifecycle.reconcile_history_on_attach L393."""
+    return {
+        "ok": False, "prefix_ok": True, "pending": False,
+        "generation": generation, "offset": 0, "prefix_sha256": "e3b0c442",
+        "tail_sha256": "e3b0c442", "last_step": -1,
+        "native_session_id": native,
+        "attached_from_generation": prior_gen, "attached_via": "resume",
+        "attached_prior_offset": 0, "attached_prior_last_step": -1,
+        "reason": "no prior hook transcript reference recorded; awaiting first new-generation hook",
+    }
+
+
+def _legal_default_source(*, generation=1, native=NATIVE):
+    """Exact row shape returned by agy_context.Transcript.source() L576."""
+    return {
+        "ok": False, "reason": "no hook-supplied native transcript has been observed",
+        "generation": generation, "offset": 0, "prefix_sha256": "e3b0c442",
+        "tail_sha256": "e3b0c442", "last_step": -1,
+        "native_session_id": native,
+    }
+
+
+def _seed_host(db, host, native, transcript, *, gen=1, receipt_gen=1, native_gen=1):
+    put(db, "execution", "", {"native_session_id": native, "native_tier": {"name": "Google AI Ultra"}}, host=host)
+    if receipt_gen is not False:
+        rcpt = {"write_intent": True, "status": "responded"}
+        if receipt_gen is not None:
+            rcpt["generation"] = receipt_gen
+        put(db, "receipt", f"r-{gen}", rcpt, host=host)
+    if gen is not None:
+        put(db, "source", str(gen), _legal_observed_complete(transcript, generation=gen, native=native), host=host)
+    if native_gen is not False:
+        item = row()
+        body = {
+            "native_session_id": native,
+            "normalized": {k: item[k] for k in ("type", "source", "step_index", "model")},
+            **{k: item[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")},
+        }
+        if native_gen is not None:
+            body["generation"] = native_gen
+        put(db, "native", f"{native_gen or 1}:0:100:{host}", body, host=host)
+
+
+# (a) Total classifier unit tests over all concrete holes and legal shapes.
+@pytest.mark.parametrize("bad_row,exec_native", [
+    (None, NATIVE),
+    ([], NATIVE),
+    ("not-a-dict", NATIVE),
+    (123, NATIVE),
+    (_legal_observed_complete(), None),
+    (_legal_observed_complete(), ""),
+    (_legal_observed_complete(), 42),
+    (_legal_observed_complete() | {"generation": None}, NATIVE),
+    (_legal_observed_complete() | {"generation": 0}, NATIVE),
+    (_legal_observed_complete() | {"generation": -1}, NATIVE),
+    (_legal_observed_complete() | {"generation": "1"}, NATIVE),
+    (_legal_observed_complete() | {"generation": True}, NATIVE),
+    (_legal_observed_complete() | {"generation": False}, NATIVE),
+    (_legal_observed_complete() | {"generation": 1.0}, NATIVE),
+    ({k: v for k, v in _legal_observed_complete().items() if k != "generation"}, NATIVE),
+    (_legal_observed_complete() | {"native_session_id": "other-native"}, NATIVE),
+    (_legal_awaiting_attach() | {"native_session_id": "other-native"}, NATIVE),
+    (_legal_awaiting_attach() | {"native_session_id": False}, NATIVE),
+    (_legal_awaiting_attach() | {"native_session_id": 0}, NATIVE),
+    # Absolute path with missing / empty native_session_id
+    (_legal_observed_complete() | {"native_session_id": None}, NATIVE),
+    (_legal_observed_complete() | {"native_session_id": ""}, NATIVE),
+    ({k: v for k, v in _legal_observed_complete().items() if k != "native_session_id"}, NATIVE),
+    # Invalid path forms
+    (_legal_observed_complete() | {"path": "relative/transcript_full.jsonl"}, NATIVE),
+    (_legal_observed_complete() | {"path": 123}, NATIVE),
+    (_legal_observed_complete() | {"path": False}, NATIVE),
+    (_legal_observed_complete() | {"path": ["/abs/x"]}, NATIVE),
+    # Pathless row claiming committed bytes or steps (even with prefix_ok=False)
+    ({"generation": 2, "native_session_id": NATIVE, "offset": 1, "last_step": -1, "ok": False, "prefix_ok": False}, NATIVE),
+    ({"generation": 2, "native_session_id": NATIVE, "path": "", "offset": 0, "last_step": 0, "ok": False, "prefix_ok": False}, NATIVE),
+    ({"generation": 2, "native_session_id": NATIVE, "path": None, "offset": 512, "last_step": 3, "ok": False}, NATIVE),
+    # Invalid offset or last_step types / bounds (including bool subclass of int!)
+    (_legal_observed_complete() | {"offset": -1}, NATIVE),
+    (_legal_observed_complete() | {"offset": True}, NATIVE),
+    (_legal_observed_complete() | {"offset": False}, NATIVE),
+    (_legal_observed_complete() | {"offset": None}, NATIVE),
+    (_legal_observed_complete() | {"offset": "0"}, NATIVE),
+    (_legal_observed_complete() | {"last_step": -2}, NATIVE),
+    (_legal_observed_complete() | {"last_step": True}, NATIVE),
+    (_legal_observed_complete() | {"last_step": False}, NATIVE),
+    (_legal_observed_complete() | {"last_step": None}, NATIVE),
+    (_legal_observed_complete() | {"last_step": "-1"}, NATIVE),
+    # Step 5 catch-all: pathless ok=True or pathless missing offset/last_step without unavailable flags
+    ({"generation": 2, "native_session_id": NATIVE, "ok": True, "offset": 0, "last_step": -1}, NATIVE),
+    ({"generation": 2, "native_session_id": NATIVE, "ok": False, "prefix_ok": True}, NATIVE),
+    ({"generation": 2, "native_session_id": NATIVE, "ok": None, "offset": 0, "last_step": -1}, NATIVE),
+])
+def test_h4_2_a_classify_source_corrupt_holes(bad_row, exec_native):
+    from claude_headless.agy_context import SourceStatus, classify_source
+
+    status = classify_source(bad_row, execution_native=exec_native)
+    assert isinstance(status, SourceStatus)
+    assert status.cohort == "corrupt"
+    assert status.reason
+
+
+def test_h4_2_a_classify_source_unavailable_precedes_observed_and_legal_cohorts():
+    from claude_headless.agy_context import classify_source
+
+    # Pathful Transcript.unavailable after an earlier observation MUST classify unavailable, NEVER observed.
+    pathful_prefix_false = {
+        "generation": 1, "native_session_id": NATIVE, "path": "/abs/transcript_full.jsonl",
+        "ok": False, "pending": False, "prefix_ok": False,
+        "offset": 1024, "last_step": 10, "reason": "native record has an unsupported completion status",
+    }
+    st = classify_source(pathful_prefix_false, execution_native=NATIVE)
+    assert st.cohort == "unavailable"
+    assert st.path == "/abs/transcript_full.jsonl"
+    assert st.generation == 1
+    assert st.continuity_lost is False
+
+    pathful_continuity_lost = pathful_prefix_false | {
+        "continuity_lost": True, "reason": "native complete prefix has a step gap",
+    }
+    st_lost = classify_source(pathful_continuity_lost, execution_native=NATIVE)
+    assert st_lost.cohort == "unavailable"
+    assert st_lost.path == "/abs/transcript_full.jsonl"
+    assert st_lost.continuity_lost is True
+
+    # Even ok=True + prefix_ok=True with continuity_lost=True classifies unavailable (Step 2 before Step 3).
+    st_ok_lost = classify_source(_legal_observed_complete() | {"continuity_lost": True}, execution_native=NATIVE)
+    assert st_ok_lost.cohort == "unavailable" and st_ok_lost.continuity_lost is True
+
+    # Pathless unavailable (Desk-429 attach row with prefix_ok=False and absent last_step) -> unavailable.
+    pathless_unav = {
+        "ok": False, "reason": "native record has an unsupported completion status",
+        "generation": 2, "offset": 0, "prefix_sha256": "e3b0c442",
+        "native_session_id": NATIVE, "pending": False, "prefix_ok": False,
+    }
+    st_pathless_unav = classify_source(pathless_unav, execution_native=NATIVE)
+    assert st_pathless_unav.cohort == "unavailable"
+    assert st_pathless_unav.path is None
+    assert st_pathless_unav.generation == 2
+    assert st_pathless_unav.continuity_lost is False
+
+    # Legal Transcript.observe complete and pending rows -> observed.
+    st_complete = classify_source(_legal_observed_complete(), execution_native=NATIVE)
+    assert st_complete.cohort == "observed"
+    assert st_complete.path == "/abs/transcript_full.jsonl"
+    assert st_complete.generation == 1
+    assert st_complete.continuity_lost is False
+
+    st_pending = classify_source(_legal_observed_pending(), execution_native=NATIVE)
+    assert st_pending.cohort == "observed"
+    assert st_pending.path == "/abs/transcript_full.jsonl"
+    assert st_pending.continuity_lost is False
+
+    # Legal reconcile_history_on_attach L393 and default Transcript.source() L576 -> awaiting_hook.
+    st_attach = classify_source(_legal_awaiting_attach(), execution_native=NATIVE)
+    assert st_attach.cohort == "awaiting_hook"
+    assert st_attach.path is None
+    assert st_attach.generation == 2
+    assert st_attach.continuity_lost is False
+
+    st_default = classify_source(_legal_default_source(), execution_native=NATIVE)
+    assert st_default.cohort == "awaiting_hook"
+    assert st_default.path is None
+    assert st_default.generation == 1
+    assert st_default.continuity_lost is False
+
+    # Default Transcript.source() with native_session_id=None on row before native id set -> awaiting_hook.
+    st_default_nonat = classify_source(_legal_default_source(native=None), execution_native=NATIVE)
+    assert st_default_nonat.cohort == "awaiting_hook"
+
+
+# (b) Desk-429 regression: zero-work pathless attaches on superseded/closed generations pass cleanly.
+def test_h4_2_b_desk_429_zero_work_pathless_attaches_pass_strict(source, tmp_path):
+    db, _, cache = source
+
+    # 8c6228dc shape: gen 1 observed + zero-work pathless gen 2 awaiting_hook (no gen 2 receipt/native).
+    t1 = tmp_path / "t_8c6228dc.jsonl"
+    t1.write_text(json.dumps(row(step=1)) + "\n")
+    _seed_host(db, "8c6228dc", "nat-8c6228dc", t1, gen=1, receipt_gen=1, native_gen=1)
+    put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-8c6228dc", prior_gen=1), host="8c6228dc")
+
+    # d9b7c8d3 shape: gen 1 observed + zero-work pathless gen 2 awaiting_hook + gen 3 pathless unavailable.
+    t2 = tmp_path / "t_d9b7c8d3.jsonl"
+    t2.write_text(json.dumps(row(step=1)) + "\n")
+    _seed_host(db, "d9b7c8d3", "nat-d9b7c8d3", t2, gen=1, receipt_gen=1, native_gen=1)
+    put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-d9b7c8d3", prior_gen=1), host="d9b7c8d3")
+    put(db, "source", "3", {
+        "ok": False, "prefix_ok": False, "pending": False,
+        "generation": 3, "offset": 0, "native_session_id": "nat-d9b7c8d3",
+        "reason": "native record has an unsupported completion status",
+    }, host="d9b7c8d3")
+
+    # Live Desk-429 exact multi-gen shape: gen 1 pathful prefix_ok=False + gen 2 pathless prefix_ok=False + gen 3 observed.
+    t3 = tmp_path / "t_live_desk429.jsonl"
+    t3.write_text(json.dumps(row(step=1)) + "\n")
+    _seed_host(db, "live-429", "nat-live-429", t3, gen=None, receipt_gen=1, native_gen=1)
+    put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "uncertain"}, host="live-429")
+    put(db, "source", "1", {
+        "ok": False, "prefix_ok": False, "pending": False, "generation": 1,
+        "offset": 8265, "last_step": 4, "native_session_id": "nat-live-429", "path": str(t3),
+        "reason": "native record has an unsupported completion status",
+    }, host="live-429")
+    put(db, "source", "2", {
+        "ok": False, "prefix_ok": False, "pending": False, "generation": 2,
+        "offset": 0, "native_session_id": "nat-live-429",
+        "reason": "native record has an unsupported completion status",
+    }, host="live-429")
+    put(db, "source", "3", _legal_observed_pending(t3, generation=3, native="nat-live-429"), host="live-429")
+
+    calls, evidence = neon.read_calls(neon.HOST_DB, {})
+    assert len(calls) == 4
+    assert evidence["host_invocations"] == 4
+    reading = read(source)
+    assert reading["ok"], reading.get("error")
+
+
+# (c) Q4 superseded-continuity_lost regression: MUST raise ProviderError even with zero missing native rows.
+def test_h4_2_c_superseded_continuity_lost_on_submitted_generation_raises(source, tmp_path):
+    db, _, _ = source
+    t = tmp_path / "t_q4.jsonl"
+    t.write_text(json.dumps(row(step=1)) + "\n")
+    # Gen 1 observed -> gen 2 submitted input + continuity_lost=True (zero missing native rows) -> gen 3 resumed & observed.
+    _seed_host(db, "q4-host", "nat-q4", t, gen=1, receipt_gen=1, native_gen=1)
+    put(db, "execution", "", {
+        "native_session_id": "nat-q4", "generation": 3, "native_tier": {"name": "Google AI Ultra"},
+    }, host="q4-host")
+    put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "responded"}, host="q4-host")
+    put(db, "source", "2", {
+        "ok": False, "prefix_ok": False, "pending": False, "continuity_lost": True,
+        "generation": 2, "offset": 4096, "last_step": 1,
+        "native_session_id": "nat-q4", "path": str(t),
+        "reason": "native complete prefix has a step gap",
+    }, host="q4-host")
+    put(db, "source", "3", _legal_observed_complete(t, generation=3, native="nat-q4"), host="q4-host")
+
+    with pytest.raises(neon.api.ProviderError, match="continuity was lost"):
+        neon.read_calls(neon.HOST_DB, {})
+    assert not read(source)["ok"]
+
+
+def test_h4_2_c_intermediate_continuity_lost_breaks_later_observed_witness(source, tmp_path):
+    db, _, _ = source
+    t = tmp_path / "t_q4_mid.jsonl"
+    t.write_text(json.dumps(row(step=1)) + "\n")
+    # Gen 2 submitted input (awaiting_hook) -> gen 3 continuity_lost=True -> gen 4 observed: gen 4 cannot witness gen 2.
+    _seed_host(db, "q4-mid", "nat-q4-mid", t, gen=1, receipt_gen=1, native_gen=1)
+    put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "uncertain"}, host="q4-mid")
+    put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-q4-mid", prior_gen=1), host="q4-mid")
+    put(db, "source", "3", {
+        "ok": False, "prefix_ok": False, "pending": False, "continuity_lost": True,
+        "generation": 3, "offset": 0, "last_step": -1, "native_session_id": "nat-q4-mid",
+        "reason": "native transcript file was replaced before attach",
+    }, host="q4-mid")
+    put(db, "source", "4", _legal_observed_complete(t, generation=4, native="nat-q4-mid"), host="q4-mid")
+
+    with pytest.raises(neon.api.ProviderError, match="no intact post-input transcript observation"):
+        neon.read_calls(neon.HOST_DB, {})
+
+
+def test_h4_2_c_legacy_gen_none_receipt_fails_when_any_generation_lost_continuity(source):
+    db, transcript, _ = source
+    # Fixture receipt has no generation (gen is None); adding continuity_lost on gen 2 must fail closed.
+    put(db, "source", "2", {
+        "ok": False, "prefix_ok": False, "pending": False, "continuity_lost": True,
+        "generation": 2, "offset": 0, "last_step": -1, "native_session_id": NATIVE,
+        "reason": "native transcript file was replaced before attach",
+    })
+    with pytest.raises(neon.api.ProviderError, match="continuity was lost"):
+        neon.read_calls(neon.HOST_DB, {})
+
+
+# (d) Submitted generation with awaiting_hook and no later g' >= 2 observed raises ProviderError.
+def test_h4_2_d_submitted_awaiting_hook_without_later_observed_raises(source, tmp_path):
+    db, _, _ = source
+    t = tmp_path / "t_d.jsonl"
+    t.write_text(json.dumps(row(step=1)) + "\n")
+    _seed_host(db, "host-d", "nat-d", t, gen=1, receipt_gen=1, native_gen=1)
+    put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "accepted"}, host="host-d")
+    put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-d", prior_gen=1), host="host-d")
+
+    with pytest.raises(neon.api.ProviderError, match="no intact post-input transcript observation"):
+        neon.read_calls(neon.HOST_DB, {})
+    assert not read(source)["ok"]
+
+
+def test_h4_2_d_not_admitted_receipt_with_awaiting_hook_is_not_submitted(source, tmp_path):
+    db, _, _ = source
+    t = tmp_path / "t_d_not_adm.jsonl"
+    t.write_text(json.dumps(row(step=1)) + "\n")
+    _seed_host(db, "host-d-na", "nat-d-na", t, gen=1, receipt_gen=1, native_gen=1)
+    put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "not admitted"}, host="host-d-na")
+    put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-d-na", prior_gen=1), host="host-d-na")
+
+    calls, _ = neon.read_calls(neon.HOST_DB, {})
+    assert len(calls) == 2
+
+
+# (e) Submitted generation with transient unavailable (continuity_lost=False) covered by later observed passes.
+@pytest.mark.parametrize("pathful", [False, True], ids=["pathless-unav", "pathful-unav"])
+def test_h4_2_e_submitted_transient_unavailable_covered_by_later_observed_passes(source, tmp_path, pathful):
+    db, _, _ = source
+    t = tmp_path / f"t_e_{pathful}.jsonl"
+    t.write_text(json.dumps(row(step=1)) + "\n")
+    _seed_host(db, "host-e", "nat-e", t, gen=1, receipt_gen=1, native_gen=1)
+    put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "responded"}, host="host-e")
+    unav = {
+        "ok": False, "prefix_ok": False, "pending": False, "continuity_lost": False,
+        "generation": 2, "offset": 100 if pathful else 0, "last_step": 1 if pathful else -1,
+        "native_session_id": "nat-e", "reason": "native transcript unavailable: PermissionError",
+    }
+    if pathful:
+        unav["path"] = str(t)
+    put(db, "source", "2", unav, host="host-e")
+    put(db, "source", "3", _legal_observed_complete(t, generation=3, native="nat-e"), host="host-e")
+
+    calls, _ = neon.read_calls(neon.HOST_DB, {})
+    assert len(calls) == 2
+    assert read(source)["ok"]
+
+
+# (f) Corrupt source row raises ProviderError on any generation (even zero-work executions) + N11 spy check.
+@pytest.mark.parametrize("corrupt_body", [
+    {"generation": 2, "native_session_id": "nat-f", "offset": 50, "last_step": -1, "ok": False},
+    {"generation": 2, "native_session_id": "nat-f", "path": "relative/path.jsonl"},
+    {"generation": 2, "native_session_id": None, "path": "/abs/transcript_full.jsonl"},
+    {"generation": 0, "native_session_id": "nat-f", "path": "/abs/transcript_full.jsonl"},
+    {"generation": 2, "native_session_id": "nat-f", "ok": True, "offset": 0, "last_step": -1},
+])
+def test_h4_2_f_corrupt_source_row_always_raises(source, corrupt_body):
+    db, _, _ = source
+    # Zero receipts and zero native rows on host-f — corrupt MUST still fail closed.
+    put(db, "execution", "", {"native_session_id": "nat-f"}, host="host-f")
+    put(db, "source", "2", corrupt_body, host="host-f")
+
+    with pytest.raises(neon.api.ProviderError, match="corrupt"):
+        neon.read_calls(neon.HOST_DB, {})
+    assert not read(source)["ok"]
+
+
+def test_h4_2_n11_read_calls_delegates_every_source_row_to_classify_source(source, monkeypatch):
+    from claude_headless import agy_context
+
+    db, transcript, _ = source
+    put(db, "source", "2", _legal_awaiting_attach(generation=2, native=NATIVE, prior_gen=1))
+    seen = []
+    real_classify = agy_context.classify_source
+
+    def spy_classify(row_arg, *, execution_native):
+        result = real_classify(row_arg, execution_native=execution_native)
+        seen.append((row_arg.get("generation"), execution_native, result.cohort))
+        return result
+
+    monkeypatch.setattr(agy_context, "classify_source", spy_classify)
+    calls, _ = neon.read_calls(neon.HOST_DB, {})
+    assert len(calls) == 1
+    assert sorted(seen) == [(1, NATIVE, "observed"), (2, NATIVE, "awaiting_hook")]

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import time
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 
@@ -54,6 +55,93 @@ def _continuity(source):
     return {key: value for key, value in source.items()
             if key not in ('observed_at', 'reconciled', 'reconciled_through_step',
                            'inline_awaiting_invocation')}
+
+
+class SourceStatus(NamedTuple):
+    cohort: str
+    reason: str
+    path: str | None
+    generation: int | None
+    continuity_lost: bool
+
+
+# @beacon[
+#   id=agy-context@classify_source,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,
+#   kind=ast,
+#   comment=Total writer-owned classifier of one agy_records kind=source row into corrupt, unavailable, observed or awaiting_hook under P2 §5.3a; consumed by cross-generation external readers such as oc_usage_neon.read_calls (N11).,
+# ]
+def classify_source(row, *, execution_native) -> SourceStatus:
+    """Classify one agy_records(kind='source') row totally under P2 [ap:DSXMTG] §5.3a.
+
+    Five-step total order (first match wins, zero holes):
+      1. corrupt
+      2. unavailable (checked BEFORE observed so pathful prefix_ok=False / continuity_lost=True never read observed)
+      3. observed
+      4. awaiting_hook
+      5. corrupt (catch-all)
+    """
+    if not isinstance(row, dict):
+        return SourceStatus('corrupt', 'source row is not a mapping', None, None, False)
+    raw_gen = row.get('generation')
+    gen = raw_gen if type(raw_gen) is int and raw_gen >= 1 else None
+    continuity_lost = bool(row.get('continuity_lost'))
+    if not (isinstance(execution_native, str) and execution_native):
+        return SourceStatus('corrupt', 'execution native_session_id is missing or invalid', None, gen, continuity_lost)
+    if gen is None:
+        return SourceStatus('corrupt', 'source row generation is missing or invalid', None, None, continuity_lost)
+    native = row.get('native_session_id')
+    if native is not None and native != '' and native != execution_native:
+        return SourceStatus('corrupt', 'source row native_session_id disagrees with execution', None, gen, continuity_lost)
+    if 'offset' in row:
+        raw_offset = row['offset']
+        if type(raw_offset) is not int or raw_offset < 0:
+            return SourceStatus('corrupt', 'source row offset must be a non-negative int', None, gen, continuity_lost)
+    if 'last_step' in row:
+        raw_last_step = row['last_step']
+        if type(raw_last_step) is not int or raw_last_step < -1:
+            return SourceStatus('corrupt', 'source row last_step must be an int >= -1', None, gen, continuity_lost)
+    raw_path = row.get('path')
+    has_path = raw_path is not None and raw_path != ''
+    if has_path:
+        if (not isinstance(raw_path, str) or '\x00' in raw_path
+                or not Path(raw_path).is_absolute() or native != execution_native):
+            return SourceStatus(
+                'corrupt',
+                'source row path is invalid or lacks matching native_session_id',
+                None, gen, continuity_lost,
+            )
+    else:
+        offset = row.get('offset', 0)
+        last_step = row.get('last_step', -1)
+        if offset > 0 or last_step >= 0:
+            return SourceStatus(
+                'corrupt',
+                'pathless source row claims committed bytes or steps',
+                None, gen, continuity_lost,
+            )
+
+    raw_reason = row.get('reason')
+    reason_text = raw_reason if isinstance(raw_reason, str) and raw_reason else ''
+
+    # Step 2: unavailable (checked BEFORE observed)
+    if continuity_lost or row.get('prefix_ok') is False:
+        reason = reason_text or (
+            'native transcript continuity lost' if continuity_lost else 'native transcript prefix unavailable'
+        )
+        return SourceStatus('unavailable', reason, raw_path if has_path else None, gen, continuity_lost)
+
+    # Step 3: observed
+    if has_path and native == execution_native:
+        return SourceStatus('observed', reason_text or 'observed', raw_path, gen, False)
+
+    # Step 4: awaiting_hook
+    if (not has_path and row.get('offset') == 0 and row.get('last_step') == -1
+            and row.get('ok') is False and row.get('prefix_ok') is not False):
+        return SourceStatus('awaiting_hook', reason_text or 'awaiting first hook', None, gen, False)
+
+    # Step 5: corrupt (catch-all)
+    return SourceStatus('corrupt', 'source row does not match any legal schema state', None, gen, False)
 
 
 def capture_chain_for(sources, generation, target_offset, *, run_dir=None):
