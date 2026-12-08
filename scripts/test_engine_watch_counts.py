@@ -208,9 +208,11 @@ def test_meta_and_the_single_reader_call_the_owners_one_batch_seam(watched_progr
 
 
 def test_runtime_callers_keep_waiting_on_the_same_failed_program_answer(watched_programs, monkeypatch):
-    import oc_agy
+    from contextlib import contextmanager
     import oc_claude
-    import oc_seat
+    import seat_turn
+    from engine.store import Store
+    from test_turn_end_on_card import phase_card
 
     meta, board, _reads = watched_programs
     reader = partial(switchboard.owned_watches, store=meta.store, meta=meta)
@@ -220,11 +222,27 @@ def test_runtime_callers_keep_waiting_on_the_same_failed_program_answer(watched_
             {"execution_id": sid, "owner": "host", "state": "ready", "native_session_state": "idle"})
     agy = "agy-77777777-0000-4000-8000-000000000007"
     board.watch("Neon worker", program=OTHER, owner=f"session:{agy}", by=agy, now=T0)
-    assert oc_agy._turn_end(agy, record={"execution_id": agy, "owner": "owned", "phase": "done"}).phase == "waiting"
     sid = "ses_open_code"
     board.watch("OpenCode worker", program=OTHER, owner=f"session:{sid}", by=sid, now=T0)
-    monkeypatch.setattr(oc_seat, "oc_get", lambda path, **kwargs: {} if path.endswith("/active") else {"id": sid})
-    monkeypatch.setattr(oc_seat, "oc_inbox", lambda _: [])
-    monkeypatch.setattr(oc_seat, "oc_messages", lambda _: [{"type": "idle"}])
-    monkeypatch.setattr(oc_seat, "own_shells", lambda *args, **kwargs: [])
-    assert oc_seat.wait_phase(sid)[0] == "waiting"
+    meta.feeds["opencode"].sessions[sid] = {
+        "id": sid, "title": sid, "time": {"created": T0 * 1000, "updated": T0 * 1000},
+        "metadata": {"program": OTHER, "kind": "seat"},
+    }
+    assert meta.step(T0 + 1)["errors"] == []
+    assert switchboard.owned_watches(agy, store=meta.store, meta=meta) == 1
+    with meta.store.write("meta") as tx:
+        meta_module.index.put_sessions(tx, [{
+            "id": agy, "backend": "antigravity", "program": OTHER, "role": "worker", "updated_at": T0 + 1,
+            "facts": {"card1": phase_card("done", "neon", agy),
+                      "watched": switchboard.owned_watches(agy, store=meta.store, meta=meta)},
+        }])
+
+    @contextmanager
+    def _reader(*_a, **_kw):
+        yield meta.store
+
+    monkeypatch.setattr(Store, "reader", staticmethod(_reader))
+    monkeypatch.setattr(seat_turn, "_stored_evidence", lambda *a, **k: {})
+    assert seat_turn.turn_end(C1, record=phase_card("done", "claude", C1)).phase == "waiting"
+    assert seat_turn.turn_end(agy, record=phase_card("done", "neon", agy)).phase == "waiting"
+    assert seat_turn.turn_end(sid, record=phase_card("done", "opencode", sid)).phase == "waiting"
