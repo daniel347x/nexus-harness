@@ -157,18 +157,21 @@ def test_mem_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], e
         ("seat", ["wait", "--max=30", "--tail=500", "cc-11111111"], False),
         ("seat", ["--session", "375", "wait", "cc-11111111", "--max", "60"], False),
         ("oc_seat.py", ["info", "agy-fe35dd39"], False),
-        # Neon waits (oc_socket_wait.read_socket -> Workflowy/mcp), socket waits, fork waits -> full path
-        ("seat", ["wait", "agy-fe35dd39-52e7-4e72-bc45-304ce6738ae7", "--max", "540"], True),
-        ("seat", ["wait", "AGY-FE35DD39", "--max", "60"], True),
-        ("seat", ["wait", "'agy-fe35dd39'", "--max", "60"], True),
-        ("seat", ["wait", "`agy-fe35dd39`", "--max", "60"], True),
-        ("seat", ["wait", "--socket", "[ap:JOB123]", "--max", "540"], True),
-        ("seat", ["wait", "--socket=[ap:JOB123]"], True),
-        ("seat", ["wait", "--fork", "cc-11111111", "--max", "3000"], True),
-        ("seat", ["wait", "--forklift", "ses_abc123", "--doorbell", "auto"], True),
-        ("seat", ["wait", "cc-11111111", "--unknown-flag"], True),
-        ("seat", ["wait"], True),
-        ("seat", ["wait", "cc-11111111", "cc-22222222"], True),
+        # All seat waits (including agy-*, --socket, --fork/--forklift) now use stdlib WorkflowyHTTP -> fast path
+        ("seat", ["wait", "agy-fe35dd39-52e7-4e72-bc45-304ce6738ae7", "--max", "540"], False),
+        ("seat", ["wait", "AGY-FE35DD39", "--max", "60"], False),
+        ("seat", ["wait", "'agy-fe35dd39'", "--max", "60"], False),
+        ("seat", ["wait", "`agy-fe35dd39`", "--max", "60"], False),
+        ("seat", ["wait", "--socket", "[ap:JOB123]", "--max", "540"], False),
+        ("seat", ["wait", "--socket=[ap:JOB123]"], False),
+        ("seat", ["wait", "--fork", "cc-11111111", "--max", "3000"], False),
+        ("seat", ["wait", "--fork", "agy-fe35dd39", "--doorbell", "auto", "--max", "3000"], False),
+        ("seat", ["wait", "--forklift", "ses_abc123", "--doorbell", "auto"], False),
+        ("seat", ["--session", "375", "wait", "--socket", "[ap:JOB123]", "--max", "60"], False),
+        ("seat", ["--session=375", "wait", "--fork", "cc-11111111", "--max", "60"], False),
+        ("seat", ["wait", "cc-11111111", "--unknown-flag"], False),
+        ("seat", ["wait"], False),
+        ("seat", ["wait", "cc-11111111", "cc-22222222"], False),
         # Start, fork, resume, report, cancel, close, resolve, malformed global flags -> full path
         ("seat", ["create", "--program", "[ap:P]", "--agent", "sol61-xhigh", "--role", "lead", "--manifest-ap", "[ap:M]"], True),
         ("seat", ["fork", "--base", "sb-1234", "--socket", "[ap:S]"], True),
@@ -314,6 +317,7 @@ def test_real_help_and_mem_offline_output_identical_on_fast_path(tmp_path: Path)
 
     for cmd, args in [
         ("seat", ["--help"]),
+        ("seat", ["wait", "--help"]),
         ("seat", ["list"]),
         ("mem", ["--help"]),
         ("mem", ["status"]),
@@ -347,3 +351,30 @@ def test_real_help_and_mem_offline_output_identical_on_fast_path(tmp_path: Path)
             assert f_lines[-1].rsplit(" · ", 1)[0] == d_lines[-1].rsplit(" · ", 1)[0]
         else:
             assert fast.stdout == direct.stdout
+
+    # Newly fast seat wait error/validation routes also match direct execution byte-for-byte with _oc_wsl_env.sh poisoned.
+    for args in [
+        ["wait"],
+        ["wait", "cc-11111111", "--socket", "[ap:JOB123]"],
+        ["wait", "--fork", "not-a-sid"],
+        ["wait", "cc-11111111", "--doorbell", "auto"],
+    ]:
+        fast = subprocess.run(
+            ["bash", str(snap_scripts / "oc.sh"), "seat", *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        direct = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "oc_seat.py"), *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert fast.returncode == direct.returncode == 1, (args, fast.returncode, fast.stderr, direct.stderr)
+        assert fast.stdout == direct.stdout
+        assert fast.stderr == direct.stderr
