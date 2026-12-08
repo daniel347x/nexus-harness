@@ -187,11 +187,56 @@ def artifact_dir(repository: Path, ident: str) -> Path | None:
 
 # ============================================================================= the daemon, behind one seam
 
+_WIN_MOUNT_RE = re.compile(r"^/mnt/[A-Za-z]/")
+WSL_C_DRIVE = Path("/mnt/c")
+WSL_RENDER_SCRATCH = Path("/mnt/c/tmp/oc-export-render")
+
+
+def _is_windows_visible(path: Path) -> bool:
+    """True when `path` resolves under a WSL Windows drive mount (`/mnt/<single-letter>/`)."""
+    return bool(_WIN_MOUNT_RE.match(path.resolve().as_posix()))
+
+
+def _is_wsl_drive_mount(mount_point: Path = WSL_C_DRIVE) -> bool:
+    """True when `mount_point` (default `/mnt/c`) is a live WSL Windows drive mount (drvfs)."""
+    try:
+        if not mount_point.is_mount():
+            return False
+        target = mount_point.as_posix()
+        with open("/proc/mounts", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 4 and parts[1] == target and (parts[2] == "drvfs" or "drvfs" in parts[3]):
+                    return True
+        return False
+    except OSError:
+        return False
+
+
+# @beacon[
+#   id=oc-export@render_scratch_dir,
+#   slice_labels=opc-export,
+#   kind=ast,
+#   comment=Resolves the Windows-visible scratch folder for Workflowy daemon output_file calls (Source.records / Source.render): honors OC_EXPORT_RENDER_DIR, keeps repo.state_dir()/render when already under a /mnt/<letter>/ drive mount, otherwise uses /mnt/c/tmp/oc-export-render on WSL (when /mnt/c is a drvfs mount), falling back to repo.state_dir()/render on non-WSL hosts.,
+# ]
+def render_scratch_dir(repo: Repo) -> Path:
+    """Windows-visible scratch directory for Workflowy daemon `output_file` calls (`Source.records` / `Source.render`)."""
+    override = (os.environ.get("OC_EXPORT_RENDER_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    state_render = repo.git_dir / "nexus-export" / "render"
+    if _is_windows_visible(state_render):
+        return state_render
+    if _is_wsl_drive_mount():
+        return WSL_RENDER_SCRATCH
+    return state_render
+
+
 # @beacon[
 #   id=oc-export@Source,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The composer adapter: the daemon behind one seam. node.export's raw records (a file when the reply is too large) and the composer's render to a file (glimpse.run root_handle + output_file, or one node alone), both from the cache, with no Workflowy tab; the render is written beside in .git/nexus-export/render and read back. Tests use a fake with the same four methods.,
+#   comment=The composer adapter: the daemon behind one seam. node.export's raw records (per-PID records-<pid>.json when the reply is too large) and the composer's render to a file (glimpse.run root_handle + output_file to per-PID render-<pid>.md, or one node alone), both from the cache, with no Workflowy tab; scratch lives in a Windows-visible dir chosen by render_scratch_dir (/mnt/c/tmp/oc-export-render on WSL for Linux repos) and every temp file is unlinked in finally. Tests use a fake with the same four methods.,
 # ]
 class Source:
     """The daemon: records, renders, a root's identity and a node's ancestors. Cache only; no tab; no write."""
@@ -226,12 +271,14 @@ class Source:
         try:
             data = await self._json("node", "export", {"node_handle": handle})
         except ReplyTooLarge:
-            target = self.scratch / "records.json"
+            target = self.scratch / f"records-{os.getpid()}.json"
             target.unlink(missing_ok=True)
-            await self._json("node", "export", {"node_handle": handle, "output_file": str(target),
-                                                "archive_name": "nexus-data export (scratch)"})
-            data = json.loads(target.read_bytes())
-            target.unlink(missing_ok=True)
+            try:
+                await self._json("node", "export", {"node_handle": handle, "output_file": str(target),
+                                                    "archive_name": "nexus-data export (scratch)"})
+                data = json.loads(target.read_bytes())
+            finally:
+                target.unlink(missing_ok=True)
         rows = data.get("nodes")
         if not isinstance(rows, list) or not rows:
             raise EmptyExport(f"node.export {handle}: no records")
@@ -246,8 +293,8 @@ class Source:
             params["render_spec"] = {"node": node_id}
         else:
             params.update(root_handle=node_id, allow_anchor_dock=True)
-        await self._json("glimpse", "run", params)
         try:
+            await self._json("glimpse", "run", params)
             text = target.read_bytes().decode("utf-8")
         finally:
             target.unlink(missing_ok=True)
@@ -1715,7 +1762,7 @@ async def checkpoint(wf, handle: str, *, archive: str | None = None, reason: str
     if not repo.exists():
         raise ExportFailed(f"the export is set up but its repository {settings.repository} is missing")
     async with _run_lock_async(repo, NOW_LOCK_WAIT):
-        exporter = Exporter(repo, Source(wf, repo.state_dir() / "render"), settings,
+        exporter = Exporter(repo, Source(wf, render_scratch_dir(repo)), settings,
                             journal=Journal(journal_folder()), log=lambda *a: None,
                             memory_state_dir=_memory_state_for_repo(repo))
         name = re.split(r"[\\/]", str(archive))[-1] if archive else None
@@ -1738,7 +1785,7 @@ def print_outcomes(outcomes: list[Outcome]) -> None:
 async def with_source(repo: Repo, settings: Settings, body, *, journal=True):
     from oc_view import Workflowy
     async with Workflowy() as wf:
-        source = Source(wf, repo.state_dir() / "render")
+        source = Source(wf, render_scratch_dir(repo))
         exporter = Exporter(repo, source, settings, journal=Journal(journal_folder()) if journal else None)
         return await body(exporter)
 
