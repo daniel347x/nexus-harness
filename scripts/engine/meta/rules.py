@@ -54,6 +54,7 @@ import re
 
 from oc_binding import row_binding, row_session_id
 import session_card
+from session_kinds import has_trait
 from .views import UNKNOWN, format_coverage, is_silent
 
 MANAGER_AGENTS = ("manager", "manager-gpt")  # the primary agents a Manager conversation runs as
@@ -61,6 +62,11 @@ _DISPLAY_CONDUCTOR_PREFIX = re.compile(r"^\s*\[ap:[A-Z0-9]+\]-\d{3}\b(?!\s*▸)"
 _MANAGER_NUMBER = re.compile(r"0*(\d+)(-[a-z])?", re.I)
 BOOM_ROWS = frozenset(("MGR_TOOL.boom", "MGR_TOOL.finder"))
 BOOM_LAUNCHERS = ("oc_view.", "oc_view_find.")
+
+
+def is_manager_agent(agent, kind=None) -> bool:
+    """The shared Manager identity predicate: the primary agents or a registered Manager kind."""
+    return agent in MANAGER_AGENTS or has_trait(kind, "is_manager")
 
 
 def brief(value, width=90):
@@ -121,7 +127,7 @@ def session_socket(session, first_prompt=None) -> tuple[str | None, bool]:
 #   id=engine-meta@is_conductor_session,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The one typed Conductor check across OpenCode sessions, Claude host records and Antigravity cards: registry binding (when given), else for Antigravity standing_role/role conductor (never keyed on kind, keeping role worker), and for Claude/OpenCode kind/role conductor or top-level conductor agent, excluding Conductor forks (fork_source conductor) and non-Antigravity seat/helper/warm/fork kinds; never parses titles.,
+#   comment=The shared typed Conductor check uses registry traits and excludes all fork traits or Conductor fork sources; preserve explicit registry binding and Neon's standing_role or role branch while rejecting registered non-Conductor kinds on Claude and OpenCode. Never parses titles.,
 # ]
 def is_conductor_session(session: dict, numbers=None) -> bool:
     """Whether ``session`` (OpenCode session, Claude host record or Antigravity card) is a Conductor, from typed facts
@@ -134,17 +140,17 @@ def is_conductor_session(session: dict, numbers=None) -> bool:
         return True
     md = metadata(session)
     labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
+    kind = md.get("kind") or labels.get("kind")
     fork_source = md.get("fork_source") or labels.get("fork_source")
-    if fork_source == "conductor":
+    if fork_source == "conductor" or has_trait(kind, "is_fork"):
         return False
     backend = session.get("backend") or md.get("backend") or (backend_of(sid) if sid else None)
     if backend == "antigravity":
         standing_role = md.get("standing_role") or labels.get("standing_role")
         return standing_role == "conductor" or session.get("role") == "conductor"
-    kind = md.get("kind") or labels.get("kind")
-    if kind in ("seat", "helper", "warm", "fork"):
+    if kind and not has_trait(kind, "is_conductor"):
         return False
-    if kind == "conductor" or session.get("role") == "conductor":
+    if has_trait(kind, "is_conductor") or session.get("role") == "conductor":
         return True
     return not session.get("parentID") and session.get("agent") == "conductor"
 
@@ -208,7 +214,7 @@ def _parse_iso_epoch(value) -> float | None:
 #   id=engine-meta@fork_boundary_epoch,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=The one typed fork-boundary timestamp reader (epoch seconds): for a Claude record or OpenCode session whose typed launch fields mark it as a fork (fork_origin, kind fork or fork=True, never kind warm), returns its launch/creation timestamp (first_launched_at, fork_boundary_at, or OpenCode time.created/1000); None for non-forks or unstamped sessions.,
+#   comment=Read a fork's own birth boundary from typed lineage registered is_fork traits or historical fork flags; warm bases remain excluded and missing timestamps stay unknown. No title or live source history is consulted.,
 # ]
 def fork_boundary_epoch(source) -> float | None:
     """Epoch seconds at which a forked session's own history begins, from typed fork metadata alone; else None."""
@@ -219,7 +225,8 @@ def fork_boundary_epoch(source) -> float | None:
     if md.get("kind") == "warm" or labels.get("kind") == "warm" or source.get("kind") == "warm":
         return None
     is_fork = (bool(fork_origin(source)) or md.get("kind") == "fork" or labels.get("kind") == "fork"
-               or source.get("kind") == "fork" or md.get("fork") is True or labels.get("fork") is True)
+               or source.get("kind") == "fork" or md.get("fork") is True or labels.get("fork") is True
+               or any(has_trait(holder.get("kind"), "is_fork") for holder in (md, labels, source)))
     if not is_fork:
         return None
     launched = source.get("first_launched_at")
@@ -268,7 +275,7 @@ class Owner:
 #   id=engine-meta@RunningOwners,
 #   slice_labels=opc-engine,opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Resolve program or Manager ownership from registry bindings, typed launch metadata and parent links, then native Manager identity, fork source and Manager Session stamps. Registry or parent disagreements remain explicit problems rather than a silent choice. Titles can supply display names but never ownership; label supplies the shared Program or Group header.,
+#   comment=Resolve ownership from registry bindings typed launch and parent facts including registered Manager kinds and historical unstamped Manager agents; preserve fork-source attribution and explicit disagreement problems. Titles supply display labels only and never ownership.,
 # ]
 class RunningOwners:
     def __init__(self, sessions, roots=None):
@@ -345,7 +352,8 @@ class RunningOwners:
             elif not identities:
                 # Native Manager sessions are keyed by their SID via agent/role alone (never title words).
                 # Not a second Manager test: this keys display ownership; place reads is_manager (the one test).
-                if not md.get("quick") and not md.get("kind") and (s.get("agent") in MANAGER_AGENTS or s.get("role") == "Manager"):
+                if not md.get("quick") and (not md.get("kind") or has_trait(md.get("kind"), "is_manager")) and (
+                        is_manager_agent(s.get("agent"), md.get("kind")) or s.get("role") == "Manager"):
                     result = Owner("manager", sid, "parent")
                 elif md.get("quick") and isinstance(md.get("forked_from"), str):
                     source = self.owner(md["forked_from"], (*path, sid))
@@ -1392,7 +1400,6 @@ _FENCE = re.compile(r"^[ \t]*```(.*)$")
 # A program's own work (§5.2 (b)): sessions its Conductor or oc.sh launch starts with the program's own launch stamp
 # (vocab.Start's kinds; a warm base is parked, never work), and never a session that only reads the program: a boom, a
 # Manager's fork or forklift, the Desk, the inbox, the allocator (their places and their codebook rows' families).
-WORK_KINDS = ("conductor", "seat", "helper", "fork")
 READING_PLACES = ("MANAGER", "INBOX", "ALLOCATOR", "BOOM", "WARM", "FORK", "FORKLIFT", "QUICK_JOB", "SUB_SESSION")
 READING_ROWS = ("MANAGER", "MGR_TOOL", "FORKLIFT")
 
@@ -1550,13 +1557,15 @@ def pause_now(record: dict | None, *, sealed_at: float | None = None, resumed_at
 
 def program_work(session: dict, program: str) -> bool:
     """Whether a session's start is its program's own work (§5.2 (b)): launched with this program's own launch stamp
-    (its ``program``), as a Conductor, a seat (a worker), a helper or a Conductor's fork (``WORK_KINDS``), never a
+    (its ``program``), with a registered work or Conductor trait or a legacy non-Manager fork, never a
     session that only reads the program (a Manager's fork or forklift, a boom, the Desk, the inbox, the allocator: their
     fork source, codebook row or place). ``session``: an index row (or a cold read's), its ``facts`` the backend's."""
     md = metadata(session.get("facts") or {})
     if not program or program_handle(md.get("program")) != program_handle(program):
         return False
-    if (md.get("kind") or session.get("kind")) not in WORK_KINDS:
+    kind = md.get("kind") or session.get("kind")
+    if not (has_trait(kind, "is_work") or has_trait(kind, "is_conductor")
+            or (kind == "fork" and md.get("fork_source") != "manager")):
         return False
     if md.get("fork_source") == "manager" or md.get("forklift"):
         return False
@@ -2294,7 +2303,7 @@ def place(session: dict, owner: Owner, holds: str | None = None) -> str:
     if owner.kind == "program":
         return "PROGRAM"
     if owner.kind in ("manager", "manager-label"):
-        if md.get("kind") == "fork" or md.get("fork") or md.get("forked_from"):
+        if md.get("kind") == "fork" or has_trait(md.get("kind"), "is_fork") or md.get("fork") or md.get("forked_from"):
             return "FORKLIFT" if md.get("quick") else "FORK"
         if session.get("parentID"):
             return "SUB_SESSION"

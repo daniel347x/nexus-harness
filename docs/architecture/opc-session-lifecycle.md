@@ -3,7 +3,43 @@
 Beacon topic: `opc-session-lifecycle` (with Neon host nodes in `opc-neon-host`, caller gates in
 `opc-seat-lifecycle` and `opc-claude-seats`, OpenCode delivery in `opc-opencode-sessions`).
 Contract authority: P2 `[ap:DSXMTG]` rev 2.7 LOCKED (§3, §4.8.2, §4.13 N1, §5.2, §5.3, §7 M9, §9.1).
-This describes existing behavior on `main`, not a target design.
+This describes implemented behavior, not an attestation of resident activation.
+
+## Birth attribution (W1-B Phase A1)
+
+`config/session_kinds.toml` is the sole session-kind registry: birth class, default
+accounting owner, optional row reference and traits. `session_card.LIFETIME_CLASSES`
+still owns the five classes; `oc_stamp.ROWS` owns row codes, and
+`config/standing_roles.toml` owns standing roles' rows. The stdlib `session_kinds`
+loader validates those references and reloads on `(resolved_path, st_mtime_ns,
+st_size)` changes, so adding one row needs no classifier edit or resident restart.
+
+```mermaid
+flowchart LR
+  TOML["session_kinds.toml: kind, class, owner, row, traits"] --> SK["session_kinds: validated stat-keyed lookup"]
+  CLI["seat quick --kind; existing Manager, seat, report and probe owners"] --> VOC["vocab.Start and backend spellings"]
+  SK --> VOC
+  VOC --> OC["OpenCode: birth metadata"]
+  VOC --> CC["Claude: immutable birth labels"]
+  VOC --> AGY["Neon: immutable birth labels"]
+  OC --> CARD["card/1 reads the stamped lifetime class"]
+  CC --> CARD
+  AGY --> CARD
+```
+
+Every managed launcher resolves its kind before stamping `lifetime_class` and
+`accounting_owner`. A program wins attribution, followed by `standing:<role>`,
+then a helper or seat fork's parent's stamped owner, then the kind default.
+`manager_fork` is a job; `conductor_fork` has Conductor lifetime but is not the
+current Conductor. OpenCode forks clear stale parent class and owner.
+`seat quick --kind` is optional; existing seat/helper defaults and native
+model, fork and delivery behavior remain with their current owners.
+
+Rule C in `session_card.lifetime_class` and `engine/meta/items.detail_of`'s
+OpenCode Manager fallback are frozen historical/unmanaged readers, not extension
+points. Phase A1 adds no launch-boundary refusals. Phase A2's strict presence
+checks remain deferred until resident activation, the closed-cohort check and
+the fresh-launch audit; the live one-row, three-runtime witness follows G2.
 
 ## Send admission and delivery across the three runtimes
 

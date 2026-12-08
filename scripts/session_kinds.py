@@ -15,8 +15,7 @@ from session_card import LIFETIME_CLASSES
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "session_kinds.toml"
 TRAITS = ("is_conductor", "is_manager", "is_work", "is_seat", "is_fork")
-_cache_key: tuple[Path, int, int] | None = None
-_cache_rows: dict[str, SessionKind] = {}
+_cache: tuple[tuple[Path, int, int], dict[str, SessionKind]] | None = None
 
 
 class UnknownSessionKind(KeyError):
@@ -80,14 +79,16 @@ def _parse_and_validate(path: Path) -> dict[str, SessionKind]:
 
 
 def _load(path: Path | None = None) -> dict[str, SessionKind]:
-    global _cache_key, _cache_rows
+    global _cache
     resolved = Path(path if path is not None else DEFAULT_PATH).resolve()
     stat = resolved.stat()
     key = (resolved, stat.st_mtime_ns, stat.st_size)
-    if key != _cache_key:
-        rows = _parse_and_validate(resolved)
-        _cache_rows, _cache_key = rows, key
-    return _cache_rows
+    cached = _cache
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    rows = _parse_and_validate(resolved)
+    _cache = (key, rows)
+    return rows
 
 
 # @beacon[

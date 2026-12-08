@@ -747,17 +747,15 @@ def conductor_start(program: str, n: int, quick: bool, launcher: str):
                        quick_program=bool(quick))
 
 
-NOT_CONDUCTOR_KINDS = ("seat", "worker", "helper", "warm")
-
-
 def conductor_like(kind, role=None, standing_role=None) -> bool:
     """Whether a session carrying a Conductor's title prefix counts as that Conductor for the one-session-per-row check:
     labelled `conductor` (kind, host role, or Antigravity standing_role), or unlabelled (old Conductors carry no kind).
     A seat, worker, helper or warm fork never does: oc_quick's pre-Conductor worker carries `[ap:CORE]-001` before its
     Conductor launches."""
-    if "conductor" in (kind, role, standing_role):
-        return True
-    return kind not in NOT_CONDUCTOR_KINDS
+    from engine.meta.rules import is_conductor_session
+    return is_conductor_session({"agent": "conductor", "role": role,
+                                 "backend": "antigravity" if standing_role else "opencode",
+                                 "metadata": {"kind": kind, "standing_role": standing_role}})
 
 
 def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: float | None,

@@ -574,20 +574,20 @@ async def program_record_home(program: str) -> tuple[str, str]:
     return (hit["uuid"], f"📁 Working notes {hit['uuid'][:8]} of {program}") if hit else (program, program)
 
 
-SEAT_KINDS = ("seat", "helper")   # session metadata `kind` of every seat the scripts start (oc_seat dispatch/fork/quick)
-
-
 # @beacon[
 #   id=oc_steer@is_worker_session,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Who gets a direct (worker) steer on OpenCode: a child session, or a top-level seat the scripts started (oc_seat dispatch/fork/quick: metadata kind seat|helper). Idle → refused unless --force; reminder line; --record under its socket.,
+#   comment=Recognize direct-steer workers by parentage or the registry's is_seat trait with historical non-Conductor fork compatibility; existing idle force reminder and socket-record behavior is unchanged.,
 # ]
 def is_worker_session(session: dict) -> bool:
     """A direct-steer target: a child session (parentID), or a seat the scripts started as a TOP-LEVEL session
-    (`oc_seat dispatch`, fork, quick: metadata kind seat|helper), which has no parentID. A Conductor is neither."""
+    (the registry's is_seat trait), which has no parentID. Legacy non-Conductor forks remain readable."""
+    from session_kinds import has_trait
     md = session.get("metadata") or {}
-    return bool(session.get("parentID")) or str(md.get("kind") or "") in SEAT_KINDS
+    kind = md.get("kind")
+    return (bool(session.get("parentID")) or has_trait(kind, "is_seat")
+            or (kind == "fork" and md.get("fork_source") != "conductor"))
 
 
 def seat_socket(session: dict) -> str | None:

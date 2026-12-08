@@ -211,7 +211,8 @@ def opencode(start: Start, **own) -> dict:
         metadata.update(dict.fromkeys(names))
     for fact, value in _facts(start, own).items():
         metadata[SPELLINGS[fact][0]] = value
-    metadata.update(own)
+    metadata.update({key: value for key, value in own.items()
+                     if key not in ("lifetime_class", "accounting_owner", "parent_owner")})
     return metadata
 
 
@@ -236,7 +237,8 @@ def claude(start: Start, **own) -> tuple[dict, dict]:
         canonical = oc_stamp.ap_handle(facts["program"] or "")
         labels["program_core"] = canonical[4:-1] if canonical else ""
     labels.update(oc_stamp.claude_labels(start.stamp))          # the launch stamp in label form: its known keys
-    labels.update({key: value for key, value in own.items() if value is not None})
+    labels.update({key: value for key, value in own.items()
+                   if value is not None and key not in ("lifetime_class", "accounting_owner", "parent_owner")})
     record = {SPELLINGS[fact][2]: facts[fact] for fact in SPELLINGS if SPELLINGS[fact][2]}
     return labels, record
 
