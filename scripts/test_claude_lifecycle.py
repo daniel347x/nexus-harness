@@ -743,3 +743,101 @@ def test_empty_conversation_genesis_is_never_a_missing_history_fallback(tmp_path
         finally:
             await teardown(host, serving)
     asyncio.run(run())
+
+
+def test_host_health_advertises_context_tool_rebind_and_admits_rebound_resume(tmp_path, monkeypatch):
+    """P4 §11d S11.3: host health advertises context_tool_rebind, and Host.launch admits a resumed mcp.json whose
+    context-tool script path moved from an older runtime tree to the running host's tree (while refusing other paths)."""
+    import hashlib
+    from claude_headless import launch
+    from claude_headless.launch import context_mcp_script, mcp_url_only_change
+
+    stale_script = (
+        '/var/lib/opencode-companion/runtime/opencode-companion/'
+        '1111111111111111111111111111111111111111/scripts/claude_context_mcp.py'
+    )
+    original_builder = launch.build_launch
+    monkeypatch.setattr(launch, 'default_gateway_ip', lambda: '172.20.0.1')
+    monkeypatch.setenv('WORKFLOWY_MCP_BEARER', 'dummy-not-a-secret')
+    monkeypatch.delenv('WORKFLOWY_MCP_URL', raising=False)
+
+    def private_builder(run_dir, **kwargs):
+        spec = original_builder(run_dir, **kwargs)
+        spec['argv'] = [sys.executable, str(Path(__file__).parent / 'fixtures/claude_lifecycle_cli.py')]
+        return spec
+
+    monkeypatch.setattr(launch, 'build_launch', private_builder)
+
+    async def run():
+        async def auth():
+            return {'subscriptionType': 'max', 'cli_version': '2.1.299 (Claude Code)'}
+
+        host = Host(tmp_path / 'state', tmp_path / 'h.sock', auth_check=auth)
+        serving = asyncio.create_task(host.serve())
+        await until(lambda: host.socket_path.exists())
+        try:
+            health = await host.dispatch({'method': 'health', 'params': {}})
+            assert 'context_tool_rebind' in health['implemented']
+
+            row = await host.launch(
+                native_uuid=str(uuid.uuid4()), cwd=str(tmp_path), model='haiku',
+                effort='low', system_prompt='exact saved persona', role='Manager',
+            )
+            session = host.sessions[row['native_uuid']]
+            await until(lambda: session.record.get('native_session_state') == 'idle'
+                        and not session.record.get('setting_control_pending'))
+            prior = Path(row['run_dir'])
+            await host.dispatch({'method': 'close_input', 'params': {'execution_id': session.sid, 'generation': 1}})
+            await until(lambda: session.record['owner'] == 'gone')
+
+            # Rewrite g1's saved mcp.json + stored sha256 to look like a session launched under an older commit tree.
+            old_mcp = (prior / 'mcp.json').read_bytes().replace(
+                context_mcp_script().encode('utf-8'), stale_script.encode('utf-8'), 1
+            )
+            assert stale_script.encode('utf-8') in old_mcp
+            (prior / 'mcp.json').write_bytes(old_mcp)
+            old_sha = hashlib.sha256(old_mcp).hexdigest()
+            saved_launch = json.loads((prior / 'launch.json').read_text(encoding='utf-8'))
+            saved_launch['mcp_sha256'] = old_sha
+            (prior / 'launch.json').write_text(json.dumps(saved_launch), encoding='utf-8')
+            rec = host.store.get('sessions', session.sid)
+            rec['launch']['mcp_sha256'] = old_sha
+            host.store.put('sessions', session.sid, rec)
+
+            resumed = await host.reconnect(execution_id=session.sid, generation=1)
+            current = Path(resumed['run_dir'])
+            assert (prior / 'prompt.md').read_bytes() == (current / 'prompt.md').read_bytes()
+            assert (prior / 'settings.json').read_bytes() == (current / 'settings.json').read_bytes()
+            new_mcp = (current / 'mcp.json').read_bytes()
+            assert json.loads(new_mcp)['mcpServers']['context']['args'] == [context_mcp_script()]
+            proof = mcp_url_only_change(old_mcp, new_mcp)
+            assert proof['url_only'] and not proof['identical'] and proof['context_script_changed']
+            assert proof['previous_context_script'] == stale_script
+            assert proof['current_context_script'] == context_mcp_script()
+            page = host.store.replay(sid=session.sid, limit=500)
+            evidence = next(event for event in page['events'] if event['kind'] == 'context_tool_rebound')
+            assert evidence['detail']['current_context_script'] == context_mcp_script()
+            assert evidence['detail']['all_other_snapshot_bytes'] == 'identical'
+
+            # Host.launch refuses a context-tool path rewritten to anything other than the running host's script.
+            replacement = host.sessions[session.sid]
+            await until(lambda: replacement.record['native_session_state'] == 'idle'
+                        and not replacement.record.get('setting_control_pending'))
+            await host.dispatch({'method': 'close_input', 'params': {'execution_id': session.sid, 'generation': 2}})
+            await until(lambda: replacement.record['owner'] == 'gone')
+
+            def rogue_builder(run_dir, **kwargs):
+                spec = private_builder(run_dir, **kwargs)
+                rogue = (run_dir / 'mcp.json').read_bytes().replace(
+                    context_mcp_script().encode('utf-8'), b'/tmp/rogue/claude_context_mcp.py', 1
+                )
+                (run_dir / 'mcp.json').write_bytes(rogue)
+                return spec
+
+            monkeypatch.setattr(launch, 'build_launch', rogue_builder)
+            with pytest.raises(ValueError, match='resume configuration differs'):
+                await host.reconnect(execution_id=session.sid, generation=2)
+        finally:
+            await teardown(host, serving)
+
+    asyncio.run(run())

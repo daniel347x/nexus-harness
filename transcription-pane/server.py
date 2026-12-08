@@ -6370,13 +6370,13 @@ class Handler(BaseHTTPRequestHandler):
             pin_c = raw_c if isinstance(raw_c, str) and re.fullmatch(r"[0-9a-f]{40}", raw_c) else None
             pin_n = raw_n if isinstance(raw_n, str) and re.fullmatch(r"[0-9a-f]{40}", raw_n) else None
             if pin_c is not None:
-                pin_c_root = self._resolve_commit_root("opencode-companion", pin_c, "companion_source")
+                pin_c_root = self._resolve_commit_root("opencode-companion", pin_c, "companion_source", rematerialize=False)
                 if pin_c_root is not None:
                     pin_c_dict = c0 if pin_c == c0["commit"] else {"commit": pin_c, "root": str(pin_c_root)}
                     if _server_compat(self.server, c0, pin_c_dict).compatible:
                         served_companion = pin_c_dict
                         if pin_n is not None:
-                            pin_n_root = self._resolve_commit_root("workflowy-nexus-mcp-tools", pin_n, "nexus_source")
+                            pin_n_root = self._resolve_commit_root("workflowy-nexus-mcp-tools", pin_n, "nexus_source", rematerialize=False)
                             if pin_n_root is not None:
                                 served_nexus = n0 if pin_n == n0["commit"] else {"commit": pin_n, "root": str(pin_n_root)}
                             elif pin_c == c0["commit"] and not compat.compatible:
@@ -6394,29 +6394,86 @@ class Handler(BaseHTTPRequestHandler):
             "extra_meta": extra_meta,
         }
 
+    def _is_on_origin_main(self, store, repository: str, commit: str) -> bool:
+        """Return True iff *commit* is an ancestor of local refs/remotes/origin/main for *repository*."""
+        repos = getattr(store, "repositories", None)
+        checkout = repos.get(repository) if isinstance(repos, dict) else None
+        if checkout is None:
+            return False
+        cmd = ["git", "-C", str(checkout), "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"]
+        runner = getattr(store, "_runner", subprocess.run)
+        try:
+            if runner is subprocess.run:
+                result = subprocess.run(cmd, capture_output=True, check=False, timeout=15)
+            else:
+                result = runner(cmd, capture_output=True, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return getattr(result, "returncode", 1) == 0
+
+    def _tree_vanished(self, repository: str, commit: str, repo_root: pathlib.Path) -> bool:
+        """True when a resolved commit tree was pruned (removed or lost its manifest) before file open."""
+        if not repo_root.is_dir():
+            return True
+        store = getattr(self.server, "source_store", None)
+        if store is not None and callable(getattr(store, "materialized_root", None)):
+            store_root = getattr(store, "root", None)
+            if store_root is not None:
+                try:
+                    resolved_store = pathlib.Path(store_root).resolve()
+                    if resolved_store in repo_root.parents:
+                        return store.materialized_root(repository, commit) is None
+                except OSError:
+                    pass
+        return False
+
     # @beacon[
     #   id=opc-pane@Handler._resolve_commit_root,
     #   slice_labels=opc-pane,opc-runtime-code,
     #   kind=ast,
-    #   comment=Resolves a 40-hex commit root for /src/companion/<commit>/ or /src/nexus/<commit>/ from the server's startup-pinned source dict or already-materialized SourceStore directory without Git I/O.,
+    #   comment=Resolves a 40-hex commit root for companion or NEXUS commit-addressed assets from the startup-pinned source dict or SourceStore; when rematerialize is true and the tree is absent (or vanished before open), checks local origin/main ancestry via git merge-base --is-ancestor and rematerializes pruned commits on origin/main history via SourceStore.materialize (returning None for any commit off origin/main).,
     # ]
-    def _resolve_commit_root(self, repository: str, commit: str, pinned_attr: str) -> pathlib.Path | None:
+    def _resolve_commit_root(
+        self,
+        repository: str,
+        commit: str,
+        pinned_attr: str,
+        *,
+        rematerialize: bool = True,
+    ) -> pathlib.Path | None:
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
             return None
         pinned = getattr(self.server, pinned_attr, None)
         if isinstance(pinned, dict) and pinned.get("commit") == commit and pinned.get("root"):
             candidate = pathlib.Path(pinned["root"]).resolve()
-            return candidate if candidate.is_dir() else None
+            if candidate.is_dir():
+                return candidate
         store = getattr(self.server, "source_store", None)
         if store is None:
             return None
-        return store.materialized_root(repository, commit)
+        existing = store.materialized_root(repository, commit)
+        if existing is not None:
+            return existing
+        if not rematerialize:
+            return None
+        materialize = getattr(store, "materialize", None)
+        if not callable(materialize) or not self._is_on_origin_main(store, repository, commit):
+            return None
+        try:
+            published = materialize(repository, commit)
+        except (published_source.SourceError, OSError):
+            return None
+        root = getattr(published, "root", None)
+        if root is None:
+            return None
+        resolved = pathlib.Path(root).resolve()
+        return resolved if resolved.is_dir() else None
 
     # @beacon[
     #   id=opc-pane@Handler._nexus_md_file,
     #   slice_labels=opc-pane,opc-runtime-code,
     #   kind=ast,
-    #   comment=Serves allowlisted NEXUS renderer assets strictly from /src/nexus/<commit>/ backed by the pinned or already-materialized immutable NEXUS snapshot (404 for unknown/unmaterialized commits); retains origin guard and containment without Git I/O.,
+    #   comment=Serves allowlisted NEXUS renderer assets strictly from commit-addressed /src/nexus paths via _resolve_commit_root, rematerializing pruned commits on local origin/main history (with one retry if pruned mid-open) and returning 404 for commits off origin/main; retains origin guard and containment.,
     # ]
     def _nexus_md_file(self, path):
         try:
@@ -6430,19 +6487,29 @@ class Handler(BaseHTTPRequestHandler):
             font = re.fullmatch(r"katex/fonts/[^/\\%]+", rel)
             if rel not in NEXUS_MD_FILES and not font:
                 raise ToolError(404, "NEXUS file not allowlisted")
-            repo_root = self._resolve_commit_root("workflowy-nexus-mcp-tools", commit, "nexus_source")
-            if repo_root is None:
-                raise ToolError(404, f"NEXUS commit {commit} is not materialized")
-            root = (repo_root / "workflowy-glimpse-cache").resolve()
-            file = (root / rel).resolve()
-            if root not in file.parents:
-                raise ToolError(404, "NEXUS file outside configured renderer root")
-            if not file.is_file():
-                raise ToolError(404, f"Missing NEXUS asset {rel} in commit {commit}")
-            ctype = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
-            if ctype.startswith("text/") or ctype.endswith("javascript"):
-                ctype += "; charset=utf-8"
-            return self._send(200, file.read_bytes(), ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
+            for attempt in range(2):
+                repo_root = self._resolve_commit_root("workflowy-nexus-mcp-tools", commit, "nexus_source")
+                if repo_root is None:
+                    raise ToolError(404, f"NEXUS commit {commit} is not materialized")
+                root = (repo_root / "workflowy-glimpse-cache").resolve()
+                file = (root / rel).resolve()
+                if root not in file.parents:
+                    raise ToolError(404, "NEXUS file outside configured renderer root")
+                try:
+                    data = file.read_bytes()
+                except FileNotFoundError:
+                    if attempt == 0 and (
+                        self._tree_vanished("workflowy-nexus-mcp-tools", commit, repo_root) or file.is_file()
+                    ):
+                        continue
+                    raise ToolError(404, f"Missing NEXUS asset {rel} in commit {commit}")
+                except IsADirectoryError:
+                    raise ToolError(404, f"Missing NEXUS asset {rel} in commit {commit}")
+                ctype = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype.endswith("javascript"):
+                    ctype += "; charset=utf-8"
+                return self._send(200, data, ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
+            raise ToolError(404, f"Missing NEXUS asset {rel} in commit {commit}")
         except ReaderError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
         except ToolError as error:
@@ -6454,7 +6521,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._companion_asset_file,
     #   slice_labels=opc-pane,opc-runtime-code,
     #   kind=ast,
-    #   comment=Serves companion browser assets (transcription-pane/static files and shared watcher JS) from /src/companion/<commit>/ via _resolve_commit_root with immutable caching and origin guard on guarded assets; returns 404 for unknown or unmaterialized commits.,
+    #   comment=Serves companion browser assets (transcription-pane/static files and shared watcher JS) from commit-addressed /src/companion paths via _resolve_commit_root, rematerializing pruned commits on local origin/main history (with one retry if pruned mid-open) and returning 404 for commits off origin/main, with immutable caching and origin guard on guarded assets.,
     # ]
     def _companion_asset_file(self, path):
         if self.command != "GET":
@@ -6468,26 +6535,42 @@ class Handler(BaseHTTPRequestHandler):
                 self._claude_origin()
             except ReaderError as e:
                 return self._json(e.code, envelope(status=e.status, error=str(e)))
-        repo_root = self._resolve_commit_root("opencode-companion", commit, "companion_source")
-        if repo_root is None:
-            return self._json(404, {"error": f"companion commit {commit} not found"})
-        if rel in ("tool-record-text.js", "tool-preview-core.js"):
-            watcher_root = (repo_root / "chrome-extension" / "codenomad-session-watcher").resolve()
-            shared = (watcher_root / rel).resolve()
-            if watcher_root not in shared.parents or not shared.is_file():
+        is_shared = rel in ("tool-record-text.js", "tool-preview-core.js")
+        for attempt in range(2):
+            repo_root = self._resolve_commit_root("opencode-companion", commit, "companion_source")
+            if repo_root is None:
+                return self._json(404, {"error": f"companion commit {commit} not found"})
+            if is_shared:
+                base_root = (repo_root / "chrome-extension" / "codenomad-session-watcher").resolve()
+                target = (base_root / rel).resolve()
+                if base_root not in target.parents:
+                    return self._json(404, {"error": "not found"})
+            else:
+                base_root = (repo_root / "transcription-pane" / "static").resolve()
+                target = (base_root / rel).resolve()
+                if base_root not in target.parents or target.suffix.lower() == ".html":
+                    return self._json(404, {"error": "not found"})
+            try:
+                data = target.read_bytes()
+            except FileNotFoundError:
+                if attempt == 0 and (
+                    self._tree_vanished("opencode-companion", commit, repo_root) or target.is_file()
+                ):
+                    continue
                 return self._json(404, {"error": "not found"})
-            return self._send(200, shared.read_bytes(), "text/javascript; charset=utf-8", cache_control=IMMUTABLE_CACHE_CONTROL)
-        static_root = (repo_root / "transcription-pane" / "static").resolve()
-        f = (static_root / rel).resolve()
-        if static_root not in f.parents or not f.is_file() or f.suffix.lower() == ".html":
-            return self._json(404, {"error": "not found"})
-        ctype = mimetypes.guess_type(f.name)[0]
-        if ctype is None and f.suffix.lower() == ".webmanifest":
-            ctype = "application/manifest+json"
-        ctype = ctype or "application/octet-stream"
-        if ctype.startswith("text/") or ctype.endswith("javascript"):
-            ctype += "; charset=utf-8"
-        return self._send(200, f.read_bytes(), ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
+            except OSError:
+                return self._json(404, {"error": "not found"})
+            if is_shared:
+                ctype = "text/javascript; charset=utf-8"
+            else:
+                ctype = mimetypes.guess_type(target.name)[0]
+                if ctype is None and target.suffix.lower() == ".webmanifest":
+                    ctype = "application/manifest+json"
+                ctype = ctype or "application/octet-stream"
+                if ctype.startswith("text/") or ctype.endswith("javascript"):
+                    ctype += "; charset=utf-8"
+            return self._send(200, data, ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
+        return self._json(404, {"error": "not found"})
 
     def _not_modified(self, etag, mtime):
         """A conditional GET this file version already answers: If-None-Match first, else If-Modified-Since."""

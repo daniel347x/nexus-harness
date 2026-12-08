@@ -25,9 +25,10 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
   setting sources, no auxiliary-inference request and compaction/memory/fast-mode off — and is
   recorded in ``safe``. Anything unrecognized renders the launch ineligible (fail-closed), never
   silently collectible;
-- a resume re-resolves the Workflowy endpoint (explicit override, then ``WORKFLOWY_MCP_URL``, then
-  the dynamic gateway; an endpoint an operator chose explicitly is preserved) and migrates the
-  stored ``mcp.json`` by replacing only the URL's lexical span—every other byte stays exact.
+- a resume or fork re-resolves the Workflowy endpoint (explicit override, then ``WORKFLOWY_MCP_URL``,
+  then the dynamic gateway; an endpoint an operator chose explicitly is preserved) and migrates the
+  stored ``mcp.json`` by replacing only the Workflowy URL and context-tool script path lexical spans—
+  every other byte stays exact.
 
 This module sets no timeouts of its own (the CLI's deadlines come from the maintained profile) and
 it never logs: the bearer token is never an argv, file or launch-record value.
@@ -705,6 +706,22 @@ def resolve_workflowy_endpoint(workflowy_url: str | None = None,
         f"http://{default_gateway_ip()}:{WORKFLOWY_PORT}{WORKFLOWY_PATH}"), "source": "gateway"}
 
 
+def context_mcp_script() -> str:
+    """Path to the running host's own ``claude_context_mcp.py``, matching what a fresh launch writes."""
+    return str(Path(__file__).resolve().parents[1] / "claude_context_mcp.py")
+
+
+def _validate_context_script(path: str) -> str:
+    """Refuse anything but an absolute path string for the context MCP script."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("the context MCP script path must be a non-empty string")
+    if any(character in path for character in "\r\n\x00"):
+        raise ValueError("refusing a context MCP script path with control characters")
+    if not Path(path).is_absolute():
+        raise ValueError("the context MCP script path must be an absolute path")
+    return path
+
+
 def _decode_saved_mcp(saved_mcp: bytes) -> str:
     """The stored snapshot as text, refusing anything but exact UTF-8 bytes."""
     try:
@@ -752,12 +769,7 @@ def _scan_json_value(text: str, index: int, path: tuple, spans: dict) -> int:
             if index >= len(text) or text[index] != ":":
                 raise ValueError("malformed JSON object member")
             index += 1
-            start = index
-            while start < len(text) and text[start] in " \t\r\n":
-                start += 1
             index = _scan_json_value(text, index, path + (key,), spans)
-            if start < len(text) and text[start] == '"':
-                spans[path + (key,)] = (start, index)
             while index < len(text) and text[index] in " \t\r\n":
                 index += 1
             if index < len(text) and text[index] == ",":
@@ -786,6 +798,7 @@ def _scan_json_value(text: str, index: int, path: tuple, spans: dict) -> int:
             raise ValueError("malformed JSON array")
     if char == '"':
         _, end = _scan_json_string(text, index)
+        spans[path] = (index, end)
         return end
     end = index
     while end < len(text) and text[end] not in ",}] \t\r\n":
@@ -795,14 +808,21 @@ def _scan_json_value(text: str, index: int, path: tuple, spans: dict) -> int:
     return end
 
 
-def _workflowy_url_span(text: str) -> tuple[int, int, str]:
-    """The exact (start, end, value) of the ``mcpServers.workflowy.url`` string token in *text*."""
+def _scan_mcp_spans(text: str) -> dict:
+    """Scan *text* as one JSON value and return all string-value token spans."""
     spans: dict = {}
     end = _scan_json_value(text, 0, (), spans)
     while end < len(text) and text[end] in " \t\r\n":
         end += 1
     if end != len(text):
         raise ValueError("the stored MCP snapshot has trailing content")
+    return spans
+
+
+def _workflowy_url_span(text: str, spans: dict | None = None) -> tuple[int, int, str]:
+    """The exact (start, end, value) of the ``mcpServers.workflowy.url`` string token in *text*."""
+    if spans is None:
+        spans = _scan_mcp_spans(text)
     span = spans.get(("mcpServers", "workflowy", "url"))
     if span is None:
         raise ValueError("the stored MCP snapshot has no mcpServers.workflowy.url string")
@@ -813,45 +833,112 @@ def _workflowy_url_span(text: str) -> tuple[int, int, str]:
     return span[0], span[1], value
 
 
+def _context_script_span(text: str, spans: dict | None = None) -> tuple[int, int, str] | None:
+    """The exact (start, end, value) of ``mcpServers.context.args[0]`` in *text*, or None when absent."""
+    if spans is None:
+        spans = _scan_mcp_spans(text)
+    parsed = json.loads(text)
+    servers = parsed.get("mcpServers") if isinstance(parsed, dict) else None
+    if not isinstance(servers, dict) or "context" not in servers:
+        return None
+    ctx = servers["context"]
+    if not isinstance(ctx, dict):
+        raise ValueError("mcpServers.context is not a JSON object")
+    if "args" not in ctx:
+        return None
+    args = ctx["args"]
+    if not isinstance(args, list) or not args or not isinstance(args[0], str):
+        raise ValueError("mcpServers.context.args[0] is not a plain JSON string")
+    span = spans.get(("mcpServers", "context", "args", 0))
+    if span is None:
+        raise ValueError("the stored MCP snapshot has no mcpServers.context.args[0] string")
+    value = json.loads(text[span[0]:span[1]])
+    if not isinstance(value, str) or value != args[0]:
+        raise ValueError("mcpServers.context.args[0] is not a plain JSON string")
+    return span[0], span[1], value
+
+
 # @beacon[
 #   id=claude-headless@migrate_mcp_endpoint,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Rewrites one stored mcp.json to a re-resolved Workflowy URL by replacing only the URL's lexical span; every other byte stays exact.,
+#   comment=Rewrites one stored mcp.json to a re-resolved Workflowy URL and/or the running host's context-tool script path by replacing only those lexical spans; every other byte stays exact.,
 # ]
-def migrate_mcp_endpoint(saved_mcp: bytes, endpoint: str) -> dict:
-    """Rewrite one stored ``mcp.json`` snapshot to ``endpoint``, byte-for-byte elsewhere.
+def migrate_mcp_endpoint(saved_mcp: bytes, endpoint: str, *, context_script: str | None = None) -> dict:
+    """Rewrite one stored ``mcp.json`` snapshot's Workflowy URL and/or context-tool path, byte-for-byte elsewhere.
 
-    Only the ``mcpServers.workflowy.url`` JSON string token's lexical span is replaced: key order,
-    indentation, whitespace, escaping and every other value stay exactly as stored, so a resumed
-    generation's snapshot differs from the old one only in the URL and the configuration hash can
-    prove it. The same URL returns the original bytes unchanged. Returns ``{"bytes", "changed",
-    "previous_url", "url", "url_span"}``; a snapshot that is not UTF-8, not valid JSON, or carries
-    no workflowy URL refuses with ``ValueError``.
+    Only the ``mcpServers.workflowy.url`` and (when ``context_script`` is given and present in the
+    snapshot) ``mcpServers.context.args[0]`` JSON string tokens' lexical spans are replaced: key
+    order, indentation, whitespace, escaping and every other value stay exactly as stored, so a
+    resumed or forked generation's snapshot differs from the saved one only in those migrated spans
+    and the host's admission check can prove it. Unchanged spans return the original bytes untouched.
     """
     endpoint = _validate_endpoint(endpoint)
+    if context_script is not None:
+        context_script = _validate_context_script(context_script)
     text = _decode_saved_mcp(saved_mcp)
-    start, end, previous_url = _workflowy_url_span(text)
-    if previous_url == endpoint:
-        return {"bytes": saved_mcp, "changed": False, "previous_url": previous_url,
-                "url": endpoint, "url_span": [start, end]}
-    migrated_text = text[:start] + json.dumps(endpoint) + text[end:]
+    spans = _scan_mcp_spans(text)
+    url_start, url_end, previous_url = _workflowy_url_span(text, spans)
+    ctx_info = _context_script_span(text, spans)
+    previous_ctx = ctx_info[2] if ctx_info is not None else None
+    ctx_span = [ctx_info[0], ctx_info[1]] if ctx_info is not None else None
+
+    replacements: list[tuple[int, int, str]] = []
+    if previous_url != endpoint:
+        replacements.append((url_start, url_end, json.dumps(endpoint)))
+    ctx_changed = context_script is not None and ctx_info is not None and previous_ctx != context_script
+    if ctx_changed:
+        assert ctx_info is not None and context_script is not None
+        replacements.append((ctx_info[0], ctx_info[1], json.dumps(context_script)))
+    target_ctx = context_script if ctx_changed else previous_ctx
+
+    if not replacements:
+        return {
+            "bytes": saved_mcp,
+            "changed": False,
+            "previous_url": previous_url,
+            "url": endpoint,
+            "url_span": [url_start, url_end],
+            "previous_context_script": previous_ctx,
+            "context_script": target_ctx,
+            "context_script_changed": False,
+            "context_script_span": ctx_span,
+        }
+
+    replacements.sort(key=lambda item: item[0], reverse=True)
+    if len(replacements) == 2 and replacements[1][1] > replacements[0][0]:
+        raise ValueError("refusing an MCP snapshot migration with overlapping spans")
+    migrated_text = text
+    for start, end, token in replacements:
+        migrated_text = migrated_text[:start] + token + migrated_text[end:]
     before = json.loads(text)
     after = json.loads(migrated_text)
     expected = json.loads(json.dumps(before))
     expected["mcpServers"]["workflowy"]["url"] = endpoint
+    if ctx_changed:
+        expected["mcpServers"]["context"]["args"][0] = context_script
     if after != expected:
-        raise ValueError("refusing an MCP snapshot migration that changes more than the URL")
-    return {"bytes": migrated_text.encode("utf-8"), "changed": True,
-            "previous_url": previous_url, "url": endpoint, "url_span": [start, end]}
+        raise ValueError("refusing an MCP snapshot migration that changes more than the migrated spans")
+    return {
+        "bytes": migrated_text.encode("utf-8"),
+        "changed": True,
+        "previous_url": previous_url,
+        "url": endpoint,
+        "url_span": [url_start, url_end],
+        "previous_context_script": previous_ctx,
+        "context_script": target_ctx,
+        "context_script_changed": ctx_changed,
+        "context_script_span": ctx_span,
+    }
 
 
 def mcp_url_only_change(prior: bytes, current: bytes) -> dict:
-    """Whether *current* is exactly *prior* with only the Workflowy URL value replaced.
+    """Whether *current* is *prior* with only the Workflowy URL and/or context-tool script path replaced.
 
-    The host's resume admission uses ``url_only``/``identical``: a resume may re-point a stored MCP
-    snapshot at a re-resolved endpoint and nothing else. A snapshot that cannot be parsed or does
-    not carry the URL reports ``url_only: False`` with the reason in ``error`` instead of raising.
+    The host's resume/fork admission uses ``url_only``/``identical``: a resume or fork may re-point
+    a stored MCP snapshot at a re-resolved Workflowy endpoint and/or the running host's own context
+    tool script path and nothing else. A snapshot that cannot be parsed or does not carry the URL
+    reports ``url_only: False`` with the reason in ``error`` instead of raising.
     """
     if prior == current:
         try:
@@ -861,14 +948,29 @@ def mcp_url_only_change(prior: bytes, current: bytes) -> dict:
         return {"identical": True, "url_only": True, "previous_url": previous_url,
                 "current_url": previous_url}
     try:
-        previous_url = _workflowy_url_span(_decode_saved_mcp(prior))[2]
-        current_url = _workflowy_url_span(_decode_saved_mcp(current))[2]
-        expected = migrate_mcp_endpoint(prior, current_url)["bytes"]
+        prior_text = _decode_saved_mcp(prior)
+        current_text = _decode_saved_mcp(current)
+        prior_spans = _scan_mcp_spans(prior_text)
+        current_spans = _scan_mcp_spans(current_text)
+        previous_url = _workflowy_url_span(prior_text, prior_spans)[2]
+        current_url = _workflowy_url_span(current_text, current_spans)[2]
+        prior_ctx = _context_script_span(prior_text, prior_spans)
+        current_ctx = _context_script_span(current_text, current_spans)
+        previous_script = prior_ctx[2] if prior_ctx is not None else None
+        current_script = current_ctx[2] if current_ctx is not None else None
+        script_arg = current_script if (prior_ctx is not None and current_ctx is not None) else None
+        expected = migrate_mcp_endpoint(prior, current_url, context_script=script_arg)["bytes"]
     except ValueError as exc:
         return {"identical": False, "url_only": False, "previous_url": None,
                 "current_url": None, "error": str(exc)}
-    return {"identical": False, "url_only": expected == current,
-            "previous_url": previous_url, "current_url": current_url}
+    admitted = expected == current
+    result = {"identical": False, "url_only": admitted,
+              "previous_url": previous_url, "current_url": current_url}
+    if admitted and previous_script != current_script:
+        result["previous_context_script"] = previous_script
+        result["current_context_script"] = current_script
+        result["context_script_changed"] = True
+    return result
 
 
 def _resume_endpoint(saved_launch: dict, previous_url: str, workflowy_url: str | None,
@@ -1012,7 +1114,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and role policy; resumes retain primary snapshots with URL-only MCP migration, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment, then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
+#   comment=Builds fixed native launches from bound settings and role policy; resumes and forks retain primary snapshots while migrating both the Workflowy URL and the context-tool script path in mcp.json to the running host's own tree, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment, then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -1050,7 +1152,7 @@ def build_launch(
     --session-id NEW``, a new session that starts with the base's whole conversation and leaves
     the base untouched. It requires ``snapshot_source`` (the base's stored run directory) and
     reuses that snapshot exactly as a resume does: the same ``prompt.md`` and ``settings.json``
-    bytes, ``mcp.json`` with only the Workflowy URL migrated, the stored role policy. Identical
+    bytes, ``mcp.json`` with only the Workflowy URL and context-tool script path migrated, the stored role policy. Identical
     bytes are what let the fork's first call read the base from the prompt cache. A fork never
     runs as a Manager, and a fork is never also a resume. A Manager base is forked only into a
     worker (``Host.fork_base`` checks its self-fork): from a snapshot whose launch recorded them,
@@ -1078,7 +1180,8 @@ def build_launch(
     A fresh launch materializes :data:`FORCED_LAUNCH_ENV`, :data:`UNRECOGNIZED_MODEL_ENV` and
     :data:`FORCED_PROFILE_SETTINGS` in the generated profile where the maintained profile is silent. A resume keeps the stored ``prompt.md``/``settings.json`` bytes
     exactly and writes ``mcp.json`` as the stored bytes with only the
-    ``mcpServers.workflowy.url`` span migrated to the endpoint resolved now
+    ``mcpServers.workflowy.url`` and ``mcpServers.context.args[0]`` spans migrated to the endpoint
+    resolved now and the running host's own ``claude_context_mcp.py`` path
     (:func:`migrate_mcp_endpoint`): an explicit resume-time ``workflowy_url`` wins; otherwise an
     endpoint the original record marked ``explicit`` is preserved as operator intent, and every
     other source is re-resolved (``WORKFLOWY_MCP_URL``, then the dynamic gateway).
@@ -1164,7 +1267,8 @@ def build_launch(
         saved_mcp = (source / 'mcp.json').read_bytes()
         previous_url = _workflowy_url_span(_decode_saved_mcp(saved_mcp))[2]
         resolution = _resume_endpoint(saved_launch, previous_url, workflowy_url, base_environ)
-        mcp_bytes = migrate_mcp_endpoint(saved_mcp, resolution['url'])['bytes']
+        mcp_bytes = migrate_mcp_endpoint(
+            saved_mcp, resolution['url'], context_script=context_mcp_script())['bytes']
     endpoint = resolution['url']
     child_env[BEARER_ENV] = _resolve_bearer(base_environ)
     if annual_credential is not None:
@@ -1186,7 +1290,7 @@ def build_launch(
                 "context": {
                     "type": "stdio",
                     "command": sys.executable,
-                    "args": [str(Path(__file__).resolve().parents[1] / 'claude_context_mcp.py')],
+                    "args": [context_mcp_script()],
                     "env": {name: '${' + name + '}' for name in
                             ('CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET')},
                     "timeout": MCP_SERVER_TIMEOUT_MS,

@@ -5212,16 +5212,22 @@ class Host:
                         current = run_dir / name
                         if prior.read_bytes() != current.read_bytes():
                             if name == 'mcp.json' and not self.launch_builder:
-                                from .launch import mcp_url_only_change
+                                from .launch import context_mcp_script, mcp_url_only_change
                                 migration = mcp_url_only_change(prior.read_bytes(), current.read_bytes())
+                                script_ok = (not migration.get('context_script_changed') or
+                                             migration.get('current_context_script') == context_mcp_script())
                                 if (migration.get('url_only') and
-                                        migration.get('current_url') == spec['safe'].get('workflowy_url')):
+                                        migration.get('current_url') == spec['safe'].get('workflowy_url') and
+                                        script_ok):
                                     endpoint_change = migration
                                     continue
                             raise ValueError("fork configuration differs from the base's snapshot" if not old else
                                              'resume configuration differs; explicit U04 correction required')
                     if endpoint_change:
-                        self.store.event(sid, generation, 'workflowy_endpoint_reresolved',
+                        event_kind = ('workflowy_endpoint_reresolved'
+                                      if endpoint_change.get('previous_url') != endpoint_change.get('current_url')
+                                      else 'context_tool_rebound')
+                        self.store.event(sid, generation, event_kind,
                             {**endpoint_change, 'source': spec['safe'].get('workflowy_url_source'),
                                 'all_other_snapshot_bytes': 'identical',
                                 'prior_generation': old['generation'] if old else None,
@@ -6361,7 +6367,8 @@ class Host:
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
                              'quota_checks', 'quota_check_control', 'forget', 'forget_neon', 'reinstate', 'working_store_status',
-                            'use_account', 'account_status', 'admit_account', 'release_account_admission', 'drain'],
+                            'use_account', 'account_status', 'admit_account', 'release_account_admission', 'drain',
+                            'context_tool_rebind'],
                     'account_admission': 1, 'default_account_switch': 1, 'fork_login': 1, 'seat_fork_login': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
                     'forget': self.forget_health(),

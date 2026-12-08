@@ -1528,3 +1528,192 @@ def test_fresh_launch_materializes_glob_honouring_gitignore(tmp_path):
     """A fresh launch's generated profile carries CLAUDE_CODE_GLOB_NO_IGNORE=false (from code, not the JSON)."""
     assert launch.FORCED_PROFILE_ENV == {"CLAUDE_CODE_GLOB_NO_IGNORE": "false"}
     assert "CLAUDE_CODE_GLOB_NO_IGNORE" in launch.ENVELOPE_REVIEWED_PROFILE_ENV
+
+
+# ---------------------------------------------------------------------------------------------
+# S11.3: Context-tool path rebinding on resume and fork
+# ---------------------------------------------------------------------------------------------
+
+STALE_CONTEXT_SCRIPT = (
+    "/var/lib/opencode-companion/runtime/opencode-companion/"
+    "0123456789abcdef0123456789abcdef01234567/scripts/claude_context_mcp.py"
+)
+
+
+def _rewrite_saved_context_script(mcp_bytes: bytes, script_path: str) -> bytes:
+    """Replace only the saved context.args[0] token in *mcp_bytes*, keeping every other byte exact."""
+    current = launch.context_mcp_script()
+    old_token = json.dumps(current).encode("utf-8")
+    new_token = json.dumps(script_path).encode("utf-8")
+    assert mcp_bytes.count(old_token) == 1
+    return mcp_bytes.replace(old_token, new_token, 1)
+
+
+def test_migrate_mcp_endpoint_replaces_context_script_and_url_spans_preserving_other_bytes():
+    odd_ctx_first = (
+        b'{\n "mcpServers": {\n'
+        b'  "context": {"type":"stdio", "args" : [ "' + STALE_CONTEXT_SCRIPT.encode() + b'" ] ,\n'
+        b'   "env": {"X": "${CC_CONTEXT_BINDING}"}},\n'
+        b'  "workflowy": {"type":"http", "url" : "http://old.example:8766/mcp" }\n },\n'
+        b' "extra": "keep\\u00e9\\nbytes"\n}\n'
+    )
+    odd_url_first = (
+        b'{\n "mcpServers": {\n'
+        b'  "workflowy": {"type":"http", "url" : "http://old.example:8766/mcp" },\n'
+        b'  "context": {"type":"stdio", "args" : [ "' + STALE_CONTEXT_SCRIPT.encode() + b'" ] }\n },\n'
+        b' "extra": "keep\\u00e9\\nbytes"\n}\n'
+    )
+    new_script = "/var/lib/opencode-companion/runtime/opencode-companion/fedcba9876543210fedcba9876543210fedcba98/scripts/claude_context_mcp.py"
+
+    # Context script only (URL unchanged): exact byte-for-byte preservation elsewhere.
+    ctx_only = launch.migrate_mcp_endpoint(odd_ctx_first, "http://old.example:8766/mcp", context_script=new_script)
+    assert ctx_only["changed"] is True
+    assert ctx_only["context_script_changed"] is True
+    assert ctx_only["previous_context_script"] == STALE_CONTEXT_SCRIPT
+    assert ctx_only["context_script"] == new_script
+    c_start, c_end = ctx_only["context_script_span"]
+    assert ctx_only["bytes"] == odd_ctx_first[:c_start] + json.dumps(new_script).encode() + odd_ctx_first[c_end:]
+    assert b'"keep\\u00e9\\nbytes"' in ctx_only["bytes"]
+
+    # Both spans migrated, regardless of server key order in the saved JSON.
+    for sample in (odd_ctx_first, odd_url_first):
+        both = launch.migrate_mcp_endpoint(sample, "https://new.example/mcp", context_script=new_script)
+        assert both["changed"] is True
+        assert both["context_script_changed"] is True
+        assert b'"keep\\u00e9\\nbytes"' in both["bytes"]
+        parsed = json.loads(both["bytes"])
+        assert parsed["mcpServers"]["workflowy"]["url"] == "https://new.example/mcp"
+        assert parsed["mcpServers"]["context"]["args"] == [new_script]
+        # Restoring both spans produces the exact original bytes.
+        restored = launch.migrate_mcp_endpoint(
+            both["bytes"], "http://old.example:8766/mcp", context_script=STALE_CONTEXT_SCRIPT
+        )
+        assert restored["bytes"] == sample
+
+    # No-op when both URL and context script already match.
+    same = launch.migrate_mcp_endpoint(odd_ctx_first, "http://old.example:8766/mcp", context_script=STALE_CONTEXT_SCRIPT)
+    assert same["changed"] is False
+    assert same["context_script_changed"] is False
+    assert same["bytes"] == odd_ctx_first
+
+
+def test_mcp_url_only_change_admits_context_script_rebind_and_refuses_other_edits(tmp_path):
+    build(tmp_path)
+    prior = _rewrite_saved_context_script((tmp_path / "mcp.json").read_bytes(), STALE_CONTEXT_SCRIPT)
+    rebound = launch.migrate_mcp_endpoint(prior, ENDPOINT, context_script=launch.context_mcp_script())["bytes"]
+    delta = launch.mcp_url_only_change(prior, rebound)
+    assert delta == {
+        "identical": False,
+        "url_only": True,
+        "previous_url": ENDPOINT,
+        "current_url": ENDPOINT,
+        "previous_context_script": STALE_CONTEXT_SCRIPT,
+        "current_context_script": launch.context_mcp_script(),
+        "context_script_changed": True,
+    }
+    both = launch.migrate_mcp_endpoint(
+        prior, "http://10.8.8.8:8766/mcp", context_script=launch.context_mcp_script()
+    )["bytes"]
+    both_delta = launch.mcp_url_only_change(prior, both)
+    assert both_delta["url_only"] is True
+    assert both_delta["current_url"] == "http://10.8.8.8:8766/mcp"
+    assert both_delta["current_context_script"] == launch.context_mcp_script()
+    assert both_delta["context_script_changed"] is True
+
+    # Unrelated change beside context-script migration is still refused.
+    tampered = rebound.replace(b"3600000", b"3600001")
+    assert launch.mcp_url_only_change(prior, tampered)["url_only"] is False
+
+
+def test_resume_rebinds_context_tool_path_to_running_host_tree(tmp_path, monkeypatch):
+    """P4 §11d S11.3 acceptance: a resume's mcp.json names the running host's tree and equals the saved bytes elsewhere."""
+    old, new, fresh = tmp_path / "g000001", tmp_path / "g000002", tmp_path / "fresh"
+    old.mkdir(); new.mkdir(); fresh.mkdir()
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
+    env = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN}
+
+    first = build(old, workflowy_url=None, environ=env)
+    # Simulate a snapshot saved under an older runtime commit tree, with non-default whitespace & unicode escape.
+    odd_saved = (
+        b'{\n "mcpServers": {\n'
+        b'  "context": {\n'
+        b'   "args": [ "' + STALE_CONTEXT_SCRIPT.encode() + b'" ],\n'
+        b'   "command": ' + json.dumps(sys.executable).encode() + b',\n'
+        b'   "env": {"CC_CONTEXT_BINDING": "${CC_CONTEXT_BINDING}", "CC_CONTEXT_EXECUTION_ID": "${CC_CONTEXT_EXECUTION_ID}", "CC_CONTEXT_HOST_SOCKET": "${CC_CONTEXT_HOST_SOCKET}"},\n'
+        b'   "timeout": 3600000, "type": "stdio"\n'
+        b'  },\n'
+        b'  "workflowy": {\n'
+        b'   "headers": {"Authorization": "Bearer ${WORKFLOWY_MCP_BEARER}"},\n'
+        b'   "timeout": 3600000, "type": "http", "url" : "http://172.18.176.1:8766/mcp"\n'
+        b'  }\n },\n "note": "keep\\u00e9"\n}\n'
+    )
+    (old / "mcp.json").write_bytes(odd_saved)
+    first["safe"]["mcp_sha256"] = hashlib.sha256(odd_saved).hexdigest()
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+
+    # Fresh launch's context path is the authority.
+    build(fresh, workflowy_url=None, environ=env)
+    fresh_script = json.loads((fresh / "mcp.json").read_bytes())["mcpServers"]["context"]["args"][0]
+    assert fresh_script == launch.context_mcp_script()
+
+    # Case 1: URL unchanged, stale context path -> ONLY context path span is rewritten to running host's tree.
+    resumed = build(new, resume=True, snapshot_source=str(old), workflowy_url=None, environ=env)
+    new_mcp = (new / "mcp.json").read_bytes()
+    assert json.loads(new_mcp)["mcpServers"]["context"]["args"] == [fresh_script]
+    assert new_mcp != odd_saved
+    assert b'"note": "keep\\u00e9"' in new_mcp
+    assert new_mcp == odd_saved.replace(STALE_CONTEXT_SCRIPT.encode(), fresh_script.encode())
+    assert (new / "prompt.md").read_bytes() == (old / "prompt.md").read_bytes()
+    assert (new / "settings.json").read_bytes() == (old / "settings.json").read_bytes()
+    assert resumed["safe"]["mcp_sha256"] == hashlib.sha256(new_mcp).hexdigest()
+    delta = launch.mcp_url_only_change(odd_saved, new_mcp)
+    assert delta["url_only"] is True and delta["context_script_changed"] is True
+    assert delta["current_context_script"] == fresh_script
+
+    # Case 2: Both gateway URL and stale context path migrate together; all other bytes stay identical.
+    new_both = tmp_path / "g000003"
+    new_both.mkdir()
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.9")
+    resumed_both = build(new_both, resume=True, snapshot_source=str(old), workflowy_url=None, environ=env)
+    both_mcp = (new_both / "mcp.json").read_bytes()
+    assert json.loads(both_mcp)["mcpServers"]["context"]["args"] == [fresh_script]
+    assert json.loads(both_mcp)["mcpServers"]["workflowy"]["url"] == "http://172.31.0.9:8766/mcp"
+    assert both_mcp == (
+        odd_saved
+        .replace(STALE_CONTEXT_SCRIPT.encode(), fresh_script.encode())
+        .replace(b"http://172.18.176.1:8766/mcp", b"http://172.31.0.9:8766/mcp")
+    )
+    assert resumed_both["safe"]["workflowy_url_changed"] is True
+
+
+def test_fork_rebinds_context_tool_path_to_running_host_tree(tmp_path, monkeypatch):
+    """P4 §11d S11.3: a fork's mcp.json also migrates a stale context-tool path to the running host's tree."""
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
+    env = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN}
+    base, fork, first = base_snapshot(tmp_path, workflowy_url=None, environ=env)
+    stale_mcp = _rewrite_saved_context_script((base / "mcp.json").read_bytes(), STALE_CONTEXT_SCRIPT)
+    (base / "mcp.json").write_bytes(stale_mcp)
+    first["safe"]["mcp_sha256"] = hashlib.sha256(stale_mcp).hexdigest()
+    (base / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+
+    # Fork with both moved gateway URL and stale context script.
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.30.0.5")
+    result = build(
+        fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base),
+        workflowy_url=None, environ=env,
+    )
+    fork_mcp = (fork / "mcp.json").read_bytes()
+    expected_script = launch.context_mcp_script()
+    assert json.loads(fork_mcp)["mcpServers"]["context"]["args"] == [expected_script]
+    assert json.loads(fork_mcp)["mcpServers"]["workflowy"]["url"] == "http://172.30.0.5:8766/mcp"
+    assert fork_mcp == (
+        stale_mcp
+        .replace(STALE_CONTEXT_SCRIPT.encode(), expected_script.encode())
+        .replace(b"http://172.18.176.1:8766/mcp", b"http://172.30.0.5:8766/mcp")
+    )
+    assert (fork / "prompt.md").read_bytes() == (base / "prompt.md").read_bytes()
+    assert (fork / "settings.json").read_bytes() == (base / "settings.json").read_bytes()
+    assert result["safe"]["mcp_sha256"] == hashlib.sha256(fork_mcp).hexdigest()
+    delta = launch.mcp_url_only_change(stale_mcp, fork_mcp)
+    assert delta["url_only"] is True and delta["context_script_changed"] is True
+    assert delta["current_context_script"] == expected_script

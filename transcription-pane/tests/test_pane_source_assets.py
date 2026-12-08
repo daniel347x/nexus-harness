@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -202,27 +203,187 @@ def test_retained_prior_commit_lazy_worklet_and_katex_fonts_served_immutably(tmp
         httpd.server_close()
 
 
-def test_unknown_or_unmaterialized_commit_returns_404(tmp_path: Path) -> None:
-    """Unknown or unmaterialized commit returns HTTP 404 without invoking Git or materialization."""
+def _create_off_main_commit(repo_path: Path, rel_path: str, content: str, message: str) -> str:
+    """Create a real Git commit on a side branch NOT reachable from refs/remotes/origin/main."""
+    side_wt = repo_path.parent / f"side-wt-{repo_path.name}"
+    subprocess.run(
+        ["git", "-C", str(repo_path), "worktree", "add", "--detach", str(side_wt), "refs/remotes/origin/main"],
+        check=True,
+        capture_output=True,
+    )
+    try:
+        target = side_wt / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(side_wt), "add", rel_path], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(side_wt), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message],
+            check=True,
+            capture_output=True,
+        )
+        sha = subprocess.run(
+            ["git", "-C", str(side_wt), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        # Keep the commit object reachable via a non-origin/main ref so it stays in the repo's object DB.
+        subprocess.run(["git", "-C", str(repo_path), "update-ref", "refs/heads/side-only", sha], check=True, capture_output=True)
+        return sha
+    finally:
+        subprocess.run(["git", "-C", str(repo_path), "worktree", "remove", "--force", str(side_wt)], check=True, capture_output=True)
+
+
+def test_unknown_or_off_origin_main_commit_returns_404_without_materializing(tmp_path: Path) -> None:
+    """Unknown, malformed, or real Git commits NOT on origin/main's history return 404 with zero materialization."""
     harness, store, _c1, c2, _n1, n2 = _build_pane_snapshots(tmp_path)
-    # Create a real commit in Git that is NOT materialized in runtime_root.
-    unmat_c = harness.commit_and_push_from_worktree(
-        {"transcription-pane/static/app.js": "console.log('unmaterialized');\n"},
-        message="unmaterialized commit",
+    side_c = _create_off_main_commit(
+        harness.primary,
+        "transcription-pane/static/app.js",
+        "console.log('side-branch-only');\n",
+        "companion side branch commit",
+    )
+    side_n = _create_off_main_commit(
+        harness.nexus_primary,
+        "workflowy-glimpse-cache/marked.min.js",
+        "/* nexus side branch */\n",
+        "nexus side branch commit",
     )
     httpd, port = _start_server(store, c2.to_dict(), n2.to_dict())
     try:
-        with patch.object(store, "materialize", side_effect=AssertionError("HTTP must never materialize")), \
-             patch.object(store, "select_published", side_effect=AssertionError("HTTP must never call Git")):
+        with patch.object(store, "materialize", side_effect=AssertionError("off-main commit must never materialize")), \
+             patch.object(store, "select_published", side_effect=AssertionError("HTTP must never call select_published")):
             for path in (
                 "/src/companion/0000000000000000000000000000000000000000/app.js",
-                f"/src/companion/{unmat_c}/app.js",
+                f"/src/companion/{side_c}/app.js",
                 "/src/companion/not-a-sha/app.js",
                 "/src/nexus/0000000000000000000000000000000000000000/marked.min.js",
+                f"/src/nexus/{side_n}/marked.min.js",
                 "/src/nexus/local/marked.min.js",
+                # Genuinely missing file in an intact materialized commit also returns 404 without materializing.
+                f"/src/companion/{c2.commit}/does-not-exist.js",
             ):
                 st, _, _ = _http_req(port, "GET", path)
                 assert st == 404, f"expected 404 for {path}, got {st}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_pruned_origin_main_commit_rematerializes_once_and_returns_200(tmp_path: Path) -> None:
+    """P4 §11d S11.4 acceptance: a request for an asset of a pruned commit on origin/main's history
+    returns 200 after one materialization (companion static, shared watcher, and NEXUS assets)."""
+    _harness, store, c1, c2, n1, n2 = _build_pane_snapshots(tmp_path)
+    # Prune both older C1 and N1 commit trees from the runtime store (both remain ancestors of origin/main).
+    shutil.rmtree(c1.root)
+    shutil.rmtree(n1.root)
+    assert not c1.root.exists() and not n1.root.exists()
+
+    mat_calls: list[tuple[str, str]] = []
+    real_materialize = store.materialize
+
+    def spy_materialize(repository: str, commit: str):
+        mat_calls.append((repository, commit))
+        return real_materialize(repository, commit)
+
+    httpd, port = _start_server(store, c2.to_dict(), n2.to_dict())
+    try:
+        with patch.object(store, "materialize", side_effect=spy_materialize):
+            # 1. Pruned companion static asset -> materializes C1 once and returns 200 with exact C1 bytes.
+            st1, hdr1, body1 = _http_req(port, "GET", f"/src/companion/{c1.commit}/dictation-worklet.js")
+            assert st1 == 200
+            assert body1 == b"/* worklet-c1 */\n"
+            assert hdr1.get("Cache-Control") == server.IMMUTABLE_CACHE_CONTROL
+            assert mat_calls == [("opencode-companion", c1.commit)]
+
+            # 2. Second asset from C1 (and shared watcher asset) hits disk with zero additional materialization.
+            st1b, _, body1b = _http_req(port, "GET", f"/src/companion/{c1.commit}/tool-record-text.js")
+            assert st1b == 200 and body1b == b"/* watcher-c1 */\n"
+            assert mat_calls == [("opencode-companion", c1.commit)]
+
+            # 3. Pruned NEXUS asset -> materializes N1 once and returns 200 with exact N1 bytes.
+            st2, hdr2, body2 = _http_req(port, "GET", f"/src/nexus/{n1.commit}/katex/fonts/KaTeX_Main-Regular.woff2")
+            assert st2 == 200
+            assert body2 == b"woff2-n1-immutable"
+            assert hdr2.get("Cache-Control") == server.IMMUTABLE_CACHE_CONTROL
+            assert mat_calls == [
+                ("opencode-companion", c1.commit),
+                ("workflowy-nexus-mcp-tools", n1.commit),
+            ]
+
+            # 4. Pruned startup-pinned NEXUS N2 (not held by App cmdline) also rematerializes cleanly.
+            shutil.rmtree(n2.root)
+            assert not n2.root.exists()
+            st3, _, body3 = _http_req(port, "GET", f"/src/nexus/{n2.commit}/marked.min.js")
+            assert st3 == 200 and body3 == b"/* marked-n2 */\n"
+            assert mat_calls[-1] == ("workflowy-nexus-mcp-tools", n2.commit)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_mid_open_pruned_tree_retries_once_rematerializes_and_returns_200(tmp_path: Path) -> None:
+    """P4 §11d S11.4: if a commit tree vanishes between resolution and file open, the handler retries once,
+    materializes the commit on origin/main's history, and returns 200 (and stops after 1 retry if it vanishes twice)."""
+    _harness, store, c1, c2, n1, n2 = _build_pane_snapshots(tmp_path)
+    assert c1.root.is_dir() and n1.root.is_dir()
+
+    mat_calls: list[tuple[str, str]] = []
+    real_materialize = store.materialize
+    real_materialized_root = store.materialized_root
+    vanished: set[tuple[str, str]] = set()
+
+    def spy_materialize(repository: str, commit: str):
+        mat_calls.append((repository, commit))
+        return real_materialize(repository, commit)
+
+    def race_materialized_root(repository: str, commit: str):
+        root = real_materialized_root(repository, commit)
+        key = (repository, commit)
+        if root is not None and key in {
+            ("opencode-companion", c1.commit),
+            ("workflowy-nexus-mcp-tools", n1.commit),
+        } and key not in vanished:
+            # Simulate S11.1 pruner removing the tree immediately after resolution and before open().
+            vanished.add(key)
+            shutil.rmtree(root)
+        return root
+
+    httpd, port = _start_server(store, c2.to_dict(), n2.to_dict())
+    try:
+        with patch.object(store, "materialized_root", side_effect=race_materialized_root), \
+             patch.object(store, "materialize", side_effect=spy_materialize):
+            # Companion mid-open vanish -> retries once, materializes C1 once, returns 200.
+            st_c, _, body_c = _http_req(port, "GET", f"/src/companion/{c1.commit}/app.js")
+            assert st_c == 200 and body_c == b"console.log('app-c1');\n"
+            assert mat_calls == [("opencode-companion", c1.commit)]
+
+            # NEXUS mid-open vanish -> retries once, materializes N1 once, returns 200.
+            st_n, _, body_n = _http_req(port, "GET", f"/src/nexus/{n1.commit}/marked.min.js")
+            assert st_n == 200 and body_n == b"/* marked-n1 */\n"
+            assert mat_calls == [
+                ("opencode-companion", c1.commit),
+                ("workflowy-nexus-mcp-tools", n1.commit),
+            ]
+
+        # Bounded retry: if the tree vanishes after resolution on BOTH attempts, stop after 1 retry and return 404.
+        resolve_calls: list[tuple[str, str]] = []
+        real_resolve = server.Handler._resolve_commit_root
+
+        def vanish_after_resolve(self_handler, repository: str, commit: str, pinned_attr: str, *, rematerialize: bool = True):
+            resolve_calls.append((repository, commit))
+            resolved = real_resolve(self_handler, repository, commit, pinned_attr, rematerialize=rematerialize)
+            if resolved is not None and commit == c1.commit:
+                shutil.rmtree(resolved)
+            return resolved
+
+        with patch.object(server.Handler, "_resolve_commit_root", vanish_after_resolve):
+            st_fail, _, _ = _http_req(port, "GET", f"/src/companion/{c1.commit}/app.js")
+            assert st_fail == 404
+            assert resolve_calls == [
+                ("opencode-companion", c1.commit),
+                ("opencode-companion", c1.commit),
+            ]
     finally:
         httpd.shutdown()
         httpd.server_close()
