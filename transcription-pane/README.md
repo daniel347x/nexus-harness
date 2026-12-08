@@ -59,12 +59,14 @@ reset, pace run-out, the 5h window, or why no warning is shown (browser-only; ac
 **#** button immediately to its left reads open Neon and Claude sessions together, with independent results and
 reading times together above collapsed session details in one popover. Neither reads until clicked; each press reads again without a cache or timeout,
 shows **Checking…** while waiting and **unavailable** on failure, never an invented zero. The button keeps its
-original title-bar slot, without moving the panes. Neon reuses `oc.sh neon_close --open --json`:
-the session figure counts distinct execution ids among exact live `agy` executables; each process with an
+original title-bar slot, without moving the panes. Neon reuses `oc.sh neon_switch quiet --json`:
+the session figure counts distinct execution ids among exact live `agy` processes; each process with an
 unreadable id counts separately. The raw process count remains secondary detail, with each session's PIDs,
-program phrase or standing role and any **not on the host's list** warning. Host records enrich names but never
-decide either Neon count. **Safe to sign in** means zero live `agy` processes, not zero host records or readable
-ids; otherwise it says **not safe to sign in**. Claude reuses `oc.sh unbog show --json`, paging the existing live
+program phrase or standing role and any **not on the host's list** warning. Host records (`health.lifecycle.neon.live`,
+the snapshot or keyed `select`) enrich names but never decide either Neon count. **Safe to sign in** means
+`verdict: "yes"` (a complete scan with zero live `agy` processes, zero open login-file holders and no login-file
+change during the scan), not zero host records or readable ids; non-process quiet failures or incomplete scans
+report **unavailable**, and live processes say **not safe to sign in**. Claude reuses `oc.sh unbog show --json`, paging the existing live
 host list and counting sessions not proved closed, including idle sessions; unknown ownership stays labelled.
 No new host API or automatic closer is involved. Copy remains separate and ungated.
 Activate with the guarded pane-server restart after publication, then desktop and `/m` page reloads.

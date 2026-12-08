@@ -181,7 +181,6 @@ exclude a writer outside the host: an `agy` run by hand on the same conversation
 |---|---|---|
 | The host's `list` | stored cards | refused unfiltered; a page is at most 200 rows and 1 MiB |
 | `Sources.antigravity_list()` with no role (`oc_history.archive` on every capture, sweep and seal; `trim_plan` on every full plan) | every `changes` page from version 0, held in memory | **none in total; no cursor is kept** |
-| `oc_neon_close.census` | every `changes` page from 0, 10 cards a page | 5,000 pages |
 | The engine's feed (`engine/meta/feeds.read_antigravity`) | `changes` from its own cursor | 5 pages of 200 a pass |
 | The host's start (`Host.__init__`) | `Store.agy_records('execution')`, each one reconstructed | **none: every execution not yet forgotten** |
 | `Sources.antigravity_select`, the doorbells, the freeze, the Managers list | `select` pages by program, role, parent or socket | the selection's size |
