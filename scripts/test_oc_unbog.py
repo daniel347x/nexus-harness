@@ -155,3 +155,44 @@ def test_json_failure_never_prints_private_host_error_text(monkeypatch, capsys):
     assert U.main(['show', '--json']) == 1
     text = capsys.readouterr().out
     assert 'PRIVATE_TOKEN' not in text and 'count' not in json.loads(text)
+
+
+def test_show_caps_blockers_and_managers_prioritizes_active_and_expands_with_all_and_verbose(monkeypatch, capsys):
+    idle_blockers = [
+        ({'execution_id': f'cc-idle-{i:02d}', 'native_uuid': f'u-{i:02d}', 'role': 'worker', 'generation': 1,
+          'state': 'ready', 'owner': 'host', 'native_session_state': 'idle', 'primary_turn_open': False,
+          'last_input_at': 100.0 + i,
+          'last_rate_limit_info': {'status': 'allowed_warning', 'rateLimitType': 'seven_day'}},
+         ['native background task level is unknown'])
+        for i in range(25)
+    ]
+    active = ({**STUCK, 'execution_id': 'cc-active-01', 'last_input_at': 50.0,
+               'last_rate_limit_info': {'status': 'allowed_warning', 'rateLimitType': 'seven_day'}},
+              ['native turn or required action in progress'])
+    managers = [
+        {'execution_id': f'cc-mgr-{i:02d}', 'native_uuid': f'mgr-uuid-{i:02d}', 'role': 'Manager', 'generation': 1,
+         'state': 'ready', 'owner': 'host', 'native_session_state': 'idle', 'last_input_at': 200.0 + i}
+        for i in range(8)
+    ]
+    all_rows = [r for r, _ in idle_blockers] + [active[0]] + managers
+    monkeypatch.setattr(U, 'partition_unsettled', lambda rows: (idle_blockers + [active], []))
+    monkeypatch.setattr(U, 'Client', lambda *_: FakeClient(all_rows))
+
+    assert U.main(['show']) == 0
+    compact = capsys.readouterr().out
+    assert 'cc-active-01' in compact               # active turn prioritized above idle unknown-level blockers
+    assert '+6 more blockers · --all' in compact   # 26 blockers -> 20 shown + 6 omitted
+    assert 'allowed_warning' not in compact        # non-blocking ratelimit JSON dropped in default
+    assert 'mgr-uuid-07' in compact and 'mgr-uuid-00' not in compact
+    assert '+3 more managers · --all' in compact   # 8 managers -> 5 shown + 3 omitted
+
+    assert U.main(['show', '--all']) == 0
+    full = capsys.readouterr().out
+    assert 'cc-idle-00' in full and 'mgr-uuid-00' in full
+    assert 'more blockers' not in full and 'more managers' not in full
+
+    assert U.main(['show', '--verbose']) == 0
+    verb = capsys.readouterr().out
+    assert 'allowed_warning' in verb and 'ratelimit:' in verb
+
+    assert U.main(['show', '--bogus']) == 2
