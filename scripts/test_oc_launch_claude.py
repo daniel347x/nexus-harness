@@ -673,7 +673,10 @@ def test_a_real_conductor_carrying_the_typed_row_still_refuses(env, where):
 
 def test_conductor_like_counts_conductors_and_unlabelled_sessions_only():
     assert oc_launch.conductor_like("conductor") and oc_launch.conductor_like(None)
-    assert oc_launch.conductor_like(None, "conductor") and oc_launch.conductor_like("seat", "conductor")
+    assert oc_launch.conductor_like(None, "conductor")
+    assert not oc_launch.conductor_like("seat", "conductor")  # registered non-Conductor identity wins
+    assert not oc_launch.conductor_like("conductor_fork", "conductor")
+    assert oc_launch.conductor_like("seat", "worker", "conductor")  # native Neon standing-role branch
     assert not any(oc_launch.conductor_like(k, "worker") for k in ("seat", "worker", "helper", "warm"))
 
 

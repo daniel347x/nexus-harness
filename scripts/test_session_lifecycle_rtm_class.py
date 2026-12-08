@@ -36,9 +36,10 @@ def test_creator_facts_stamp_a_lifetime_class(monkeypatch):
         records.extend((record, native_record))
 
     standing, provenance = vocab.antigravity(
-        vocab.Start("seat", quick=True), standing_role="watch", result_required="false")
-    assert (standing["kind"], standing["standing_role"], standing["result_required"]) == ("seat", "watch", "false")
+        vocab.Start("standing", quick=True), standing_role="watch", result_required="false")
+    assert (standing["kind"], standing["standing_role"], standing["result_required"]) == ("standing", "watch", "false")
     assert standing["lifetime_class"] == "standing"
+    assert standing["accounting_owner"] == "standing:watch"
     records.append(provenance)
 
     # Actual Conductor builders, with caller/config reads supplied in memory.

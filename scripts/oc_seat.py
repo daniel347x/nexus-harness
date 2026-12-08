@@ -2242,7 +2242,7 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
         from engine.seats.roles import load
         default_row = load().role(standing_role).row or default_row
     else:
-        default_row = sk.default_row or default_row
+        default_row = (sk.default_row or default_row) if kind is not None else (default_row or sk.default_row)
     facts: dict = {}
     detail = title if inline else socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper,
                                                quick=True, run_number=run_number, facts=facts, role_read=not helper,
@@ -2496,7 +2496,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
         from engine.seats.roles import load
         default_row = load().role(standing_role).row or default_row
     else:
-        default_row = sk.default_row or default_row
+        default_row = (sk.default_row or default_row) if kind is not None else (default_row or sk.default_row)
     who = "helper" if helper else "worker"
     facts: dict = {}
     full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts, role_read=not helper, socket_source=socket_source)}".strip()
@@ -2582,7 +2582,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
         from engine.seats.roles import load
         default_row = load().role(standing_role).row or default_row
     else:
-        default_row = sk.default_row or default_row
+        default_row = (sk.default_row or default_row) if kind is not None else (default_row or sk.default_row)
     who, facts = ("helper" if helper else "worker"), {}
     tail = socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper,
                         quick=True, facts=facts, role_read=not helper, socket_source=socket_source)
