@@ -6,7 +6,10 @@ own architecture stays with its topic: `opc-host-store` and `opc-rows`
 ([History](opc-host-store.md), *Retention and permanent copies*), `opc-neon-host`
 ([Neon](opc-neon-host.md)), `opc-backup` ([backups](opc-backup.md)), `opc-archive`
 ([Workflowy archiving](opc-archive.md)), `opc-workflowy-size`
-([Workflowy size](opc-workflowy-size.md)), `opc-pty` ([PTY daemon](opc-pty.md)).
+([Workflowy size](opc-workflowy-size.md)), `opc-pty` ([PTY daemon](opc-pty.md)),
+`opc-runtime-code` ([the runtime store](opc-runtime-code.md), *What the runtime store
+keeps*). How a conversation leaves the live stores of all three runtimes, and what of
+Neon's nothing reaches, is in [the trim](opc-trim.md).
 
 **Scope:** one view of every store that grows with use: what writes it, what reads it,
 what (if anything) ever deletes from it, which unit runs that, and its backup group.
@@ -35,6 +38,7 @@ flowchart LR
         Views["oc_view_cache · oc_telemetry"]
         Pub["published_source.py"]
         WT["workers · Conductors<br/>(git worktree add)"]
+        Seat["oc_seat quick starts<br/>(record_first_input)"]
     end
     subgraph Stores
         ODB[("opencode.db")]
@@ -42,7 +46,7 @@ flowchart LR
         HDB[("host.sqlite3 + WAL<br/>incl. agy_* tables")]
         ROWS[("rows.sqlite3 (derived)")]
         RUN[("~/.claude/projects transcripts<br/>+ host run folders")]
-        AGY[("Antigravity native store")]
+        AGY[("Antigravity native store<br/>conversations/, brain/,<br/>the shared summaries index")]
         HIS[("history/archive.sqlite3<br/>+ full originals")]
         ENG[("engine.sqlite3")]
         IDX[("memory index.sqlite3<br/>+ vectors/ + state")]
@@ -56,6 +60,7 @@ flowchart LR
         VS[("view-summaries/ + telemetry/<br/>(7-day idle sweeps;<br/>questions/*.json permanent)")]
         RTS[("/var/lib/opencode-companion/runtime<br/>(store:runtime-source)")]
         WTD[("~/oc-worktrees + E: oc-worktrees<br/>(scratch:worktrees)")]
+        FI[("first-inputs/<br/>(7 days by file age)")]
         BAK[("E:\\WSL-Backup + Library set")]
     end
     OCS --> ODB
@@ -77,6 +82,7 @@ flowchart LR
     Views --> VS
     Pub --> RTS
     WT --> WTD
+    Seat --> FI
 ```
 
 ## Retention owners
@@ -86,10 +92,11 @@ flowchart LR
 | `~/.local/share/opencode/opencode.db` | the OpenCode service (outside this repository) | read-only: `oc_search`, `opencode_parts`, `usage_db_sources.ingest_opencode`, `oc_view_now`, `oc_strands` | session `DELETE /api/session/{id}` only, through `oc_history.prune` after `trim_plan` (sealed age starts at the later of the seal and Keep activation; Keep or a program ★ holds it, and new programs are not starred at birth; freestanding and program-idle rules stay) and a verified full original | `oc-history-sweep.timer`, daily and independent of the App; its installer also carries capture and census | B (15 min, daily; Library daily, logins emptied) |
 | `~/.local/state/opencode-companion/usage.sqlite` | `oc_usage_db.build`, `usage_db_quota.sample` | `usage_totals`; exact quota witnesses; the fixed allocator demand snapshot; Tokens, lines and relay views | `usage_db_horizon.fold`: detail past 30 days becomes daily totals by provider, model, program, role and account, one session transaction and mark at a time; readings past 45 days keep six-hour cell edges by source and validity; one conversion to incremental vacuum, then page reclaim. The first apply waits for the App to contain reader commit `dc0212d9`, then latches. S4 code `02a41212`; evidence [ap:N953FQ] | daily at the end of the existing build; atomic `usage-horizon/status.json` feeds `usage:horizon`; Library copy keeps 14 days plus monthly | E (6 h) + `oc_usage_db.backup` |
 | `claude-headless/host.sqlite3` + WAL | the Claude host's `Store` | the host's Readers and the App through host calls; the ledger's receipts | `Host.maintain_working_store` (closed-stream and legacy row retirement, 1 s slices), `Host.forget` (whole conversations History has verified), `Store.reclaim_pages`; WAL capped at 64 MiB; `VACUUM` only in a guarded restart's `--compact-store` | the host's own loop | F (6 h; Library weekly) |
-| `agy_*` tables (in `host.sqlite3`) | `Store.agy_put` / `agy_event` | host reads, History capture, the ledger's Neon import | History's S2 Neon adapter (`oc_history._NeonTrimAdapter`, `trim_plan`, `write_originals`, `prune`) routes verified Neon executions to `Host.forget` after a 3-part original from P1 `export_original`; stays held under R3 until N1 makes `forget_neon` live on the host | `oc-history-sweep.timer` (effective with N1) | F |
+| `agy_*` tables (in `host.sqlite3`) | `Store.agy_put` / `agy_event` | host reads, History capture, the ledger's Neon import | `Host.closure_slice`, inside `Host.maintain_working_store`: a closed-with-proof generation's `hook`, `hook_sha`, delivered `batch` and responded `control` rows. Then the forget: History's Neon adapter (`oc_history._NeonTrimAdapter`, `trim_plan`, `write_originals`, `prune`) routes a verified execution to `Host.forget` → `forget_neon` after a 3-part original read through the host's `export_original`; `Host.run_neon_forget` deletes its other `agy_records` and its `agy_events`. The tombstone record and its `agy_versions` row stay. Both verbs are advertised by the running host, so Neon rows are judged by R1–R7 like Claude's | the host's own loop; `oc-history-sweep.timer` | F |
 | `claude-headless/rows.sqlite3` | the Projector, from the store | the host's row verbs, the App | per-session forget; rebuilt from the store, never backed up | the host | none (rebuilt) |
 | `~/.claude/projects/` + host run folders | Claude Code natively; the host's launch | History capture, memory, `oc_claude_view` | `Host.remove_forget_files`, after `oc_history.prune` verified the original | as History's trim | C (15 min changed, daily) |
-| Antigravity native store and Neon run-folder files (incl. `generation-‹N›/hooks.bin`) | the Antigravity CLI; the host's channel files (`antigravity.py` appends `hooks.bin`) | the host's `Runtime`, `agy_context.Transcript`, `oc_telemetry.agy_steps` (`hooks.bin`) | History's S2 Neon original archives run folders and native `conversations/<id>.db` (+ `-wal`/`-shm`) + `brain/<id>/` before routing to `Host.forget`; the host's forget (N1.2, advertised as `forget_neon`) deletes the run folder only; nothing under `~/.gemini` is deleted until N1.4 is cleared | as History's trim (effective with N1) | run folders in C; native folders join C at N1.4 |
+| Neon run folders (`claude-headless/antigravity/‹host_uuid›/`, incl. `generation-‹N›/hooks.bin`) | the host's channel files (`antigravity.py` appends `hooks.bin`); `agy` writes its `native-acp.log` there | the host's `Runtime`, `agy_context.Transcript`, `oc_telemetry.agy_steps` (`hooks.bin`) | `Host.remove_neon_files`, in the Neon forget's background deleter, after History's verified original | as History's trim | C (15 min changed, daily) |
+| Antigravity's native store, `~/.gemini/antigravity-cli/`: `conversations/‹id›.db`, `brain/‹id›/`, and the shared `conversation_summaries.db`, `cache/conversation_metadata.json`, `jetbox_summaries_proto.pb`, `annotations/` | the `agy` binary only | `agy` itself (every start reconciles the summaries index); History's original copies one conversation's `.db` and `brain/` (`_neon_native_files`); the census reads the index's header and counts `.db` names | **none.** The Neon forget removes nothing here; `agy`'s own `conversations clean` is never called; History's restore is the only writer of ours and replaces nothing. See [the trim](opc-trim.md) | — | **none**: nothing under `~/.gemini` is in any group |
 | `history/archive.sqlite3` + full originals | `oc_history.capture` → `write_session`; `write_originals` before a trim | the App's History, `oc_search`, the engine feeds, memory L1 | none: permanent (rows are marked pruned, not removed); originals permanent; the sweep removes day-old hidden publication temps only | `oc-history-capture.timer` (15 min); `oc-history-sweep.timer` (daily export and trim; atomic `trim-status.json` for `history:trim`) | D (15 min, daily); Library monthly images |
 | `engine/engine.sqlite3` | the engine keeper's `Store.write` | Meta, Seats, Switchboard, `oc.sh engine` | `Keeper._housekeeping` (P3 E3.2): at most one step or hourly piece per pass — 500-of-2,000 indexed `(age, rowid)` steps for deliveries/recoveries/once (7 days) and `meta_sessions`/journal (30 days); per-role `queue.edit`, `policy.prune`, `Switchboard.housekeeping`, History facts and stepped Meta kinds/carriers each in their own pass | `oc-engine.service` | A |
 | memory `index.sqlite3` + `vectors/` (`~/.cache/opencode-companion/memory/`) | `oc.sh mem ingest` / `embed` | `oc.sh mem search`, Desk quotation check | `memory/retention.prune` (`e6f397d3`): per-level windows `L1 none · L2 2y · L3 180d · L4 none · L5 2y · L6 none` delete aged-out docs whole and refresh `vectors/`; census lines `store:memory-index` (42 GB) and `store:memory-vectors` (10 GB) | `oc-mem-*` timers (`cmd_ingest`) | M (daily; Library newest 3) |
@@ -105,20 +112,25 @@ flowchart LR
 | `~/.local/state/opencode-companion/conductor-bookkeeping/‹program›/` | `conductor_bookkeeping.OperationJournal` (one folder per operation) | the bookkeeping runtime; finished repeats read `journal.json` first | final receipt cuts input to identity; `pack_finished` repairs old cuts, abandons sealed unfinished operations and packs folders after 14 days or History's completed program trim into verified monthly Library files; unsealed unfinished inputs and whole return projections stay | `execute_step`, `execute_handoff` at the finish; `oc-census.service` daily pack before census; `oc_history.prune` at the completed trim; `pack-status.json` feeds `bookkeeping:cut` | A; monthly packs live in the Library |
 | `~/.local/state/opencode-companion/view-summaries/v2/` | `oc_view_cache` | `oc.sh view`, the boom's history | `oc_view_cache` drops entries idle 7 days (`IDLE_SECONDS`); `questions/*.json` permanent by contract (the boom's history, never swept) | on use | not checked here |
 | `~/.local/state/opencode-companion/telemetry/` | `oc_telemetry` (parsed-message cache per session) | `oc.sh telemetry`, the App's program views | `oc_telemetry.cache_sweep`: entries idle 7 days, superseded or with removed sources, every six hours | on use | not checked here |
-| `/var/lib/opencode-companion/runtime` (`store:runtime-source`) | `published_source.py` (`select_published` / `materialize`: per-commit trees hardlinked to `blobs/`) | `scripts/oc.sh`, `source_entry.sh`, every unit and service | none yet (`published_source.py` removes staging only; old commit trees and their `__pycache__/*.pyc` files stay); mapped in census as `store:runtime-source` (2 GB alarm + 200,000-entry walk ceiling) | — | not backed up (re-materialized from Git) |
+| `/var/lib/opencode-companion/runtime` (`store:runtime-source`) | `published_source.py` (`select_published` / `materialize`: per-commit trees hardlinked to `blobs/`); every Python run from a tree adds that tree's own `__pycache__/*.pyc`, which no other tree shares | `scripts/oc.sh`, `source_entry.sh`, every unit and service; what pins a tree is in [the runtime store](opc-runtime-code.md) | none (`materialize` removes its own staging folder only; old commit trees, their `__pycache__` files and unreferenced blobs stay); mapped in census as `store:runtime-source` (2 GB alarm), whose walk stops at the 200,000-entry ceiling and so reads partial | — | not backed up (re-materialized from Git) |
+| `~/.local/state/opencode-companion/first-inputs/‹id›.json` | `oc_seat.record_first_input`, one file a quick start, all three runtimes | `finish_first_input`, the seat's socket lookup | the same writer: at each new record it removes files older than 7 days by file age (`FIRST_INPUT_DAYS`); not a member of any full original | every quick start | not checked here |
 | `~/oc-worktrees` and `E:\__daniel347x\__Dan_Root\__repos\oc-worktrees` (`scratch:worktrees`) | workers and Conductors (`git worktree add`) | active worker sessions | each worker/integrator removes its own worktree after landing (`git worktree remove`); no automatic pruner; mapped in census as `scratch:worktrees` (`~/oc-worktrees` daily on ext4; E: `oc-worktrees` weekly on 9P) | manual / worker cleanup | not backed up (scratch) |
 | `E:\WSL-Backup\` and the Library set | `oc_backup.run_snapshot`, `run_library` | `oc.sh backup status`, verify, restore | `plan_thinning` and `plan_library_thinning` (ladder counts; stopped by a latched shrink alarm) | `wsl-backup-*` timers | — |
 | Workflowy itself | every agent and Dan | everyone | the daily archive and `carry_forward` only | `oc-archive-daily.timer` | G (nodes cache, hourly) |
 
 ## The gaps, read off this table
 
-- No age or size limit at all: the `agy_*` tables, the Antigravity
-  native store and Neon run folders (`hooks.bin` included), History's archive,
+- No age or size limit at all: Antigravity's native store (every conversation's `.db` and
+  `brain/` folder and the shared summaries index: no deleter at all, see
+  [the trim](opc-trim.md)), History's archive,
   `~/.local/state/opencode-companion/memory/` (`store:memory-state`, awaiting M1 rev 2.8 trim),
-  `/var/lib/opencode-companion/runtime` (`store:runtime-source`, no old-tree pruner yet),
+  `/var/lib/opencode-companion/runtime` (`store:runtime-source`, no old-tree pruner),
   `~/oc-worktrees` and E: `oc-worktrees` (`scratch:worktrees`, manual cleanup),
   the Workflowy archive files, OpenCode's `snapshot/`, and `view-summaries/v2/questions/`
   (permanent by contract).
+- Bounded by History's rule (R1–R7, daily, on its own timer): OpenCode's sessions, the
+  Claude transcripts and run folders, the host's Claude rows, and since the Neon forget the
+  `agy_*` rows and Neon run folders. A forgotten Neon execution's tombstone stays.
 - Bounded by per-level windows: `memory index.sqlite3` and `vectors/` (`e6f397d3`:
   `L1 none · L2 2y · L3 180d · L4 none · L5 2y · L6 none`; census lines 42 GB and 10 GB).
 - Bounded by age, outside this repository: OpenCode 2.4.5 deletes shell `.out` and
@@ -126,6 +138,37 @@ flowchart LR
   whether the daemon's memory levels off past day 7 is still being observed (see
   [PTY](opc-pty.md)).
 - Bounded by idleness here: the `view-summaries/` and `telemetry/` caches (7 days).
-- `opencode.db` shrinks only by whole-session deletes, and only while the Manager App
-  runs its History sweep.
+- `opencode.db` shrinks only by whole-session deletes, in History's daily sweep
+  (`oc-history-sweep.timer`, independent of the App).
 - Every backup group's copy count is bounded; the bytes per copy follow the store.
+
+## The census: how a store gets a line, and who reads it
+
+```mermaid
+flowchart TD
+    T["oc-census.timer, daily 19:30 UTC<br/>oc-census.service"]
+    Pack["oc.sh step --pack<br/>(the bookkeeping folder's daily pack; its failure is ignored)"]
+    Table["config/census.json: the limits table<br/>one entry a line: id, kind, paths or source, way, line,<br/>judged_from, owner, basis; plus the measured roots and a revision"]
+    Measure["oc_census.measure, read-only, idle I/O priority<br/>SQLite: the file's 100-byte header, never an open<br/>folders: one walk, hardlinks counted once,<br/>stopped at 200,000 entries (partial)<br/>processes: resident set from /proc<br/>owners: their status records, the backup units, vitals"]
+    Roots["every top-level entry under the measured roots<br/>is an implicit line, listed or not"]
+    Judge["oc_census.judge, by each line's way<br/>windowed: over its line, and its rule's last run<br/>slow: 7-day growth; archive: reported<br/>alarm: its threshold; before judged_from: nothing raised"]
+    Report["census/‹date›.json, 60 days kept"]
+    Intake["oc.sh standing item raise / clear<br/>one item per crossed line, to the line's owner"]
+    Mgr["oc.sh managers: the Stores line<br/>(oc_managers.stores_health reads the newest report)"]
+    Weekly["Sundays, outside the daily run:<br/>census --tables store:host:neon (a backup copy, dbstat)<br/>census --weekly (the folders behind 9P)"]
+
+    T --> Pack --> Measure
+    Table --> Measure
+    Measure --> Roots --> Judge
+    Measure --> Judge --> Report
+    Judge --> Intake
+    Report --> Mgr
+    T --> Weekly --> Report
+```
+
+The census measures and reports; it deletes nothing but its own old reports. A store is
+mapped when it has an entry in `config/census.json` or sits under a measured root; it is
+bounded only when some owner in the table above deletes from it. Two places are mapped
+and have no deleter today: Antigravity's native store (inside `store:neon`, and the whole
+of `store:neon-index`) and `store:runtime-source`, whose reading is partial because its
+walk meets the entry ceiling.

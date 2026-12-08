@@ -213,6 +213,118 @@ flowchart TB
 | **App bridges & non-Desk keeper spawns** | Child `oc.sh`, `oc_seat.sh`, `oc_usage.py` | `boom_bridge`, `backup_status`, `standing_agents`, `desk_history`, `seal_queue`, `pane_telemetry`, `claude_accounts`, `keeper.py::LAUNCHER`, `actions.py::SEAT_SH`, `handover.py`, `return_actions.py`, `conductor_forks.py` | **Pinned (`C0`)** | Executable code boundaries, not use-time data files |
 | **Phone links / Memory cap / Tripwire & external live files** | External state (`nexus-data`, `oc-scratch`, SQLite, `sentinels.toml`, `quick-worker/AGENTS.md`) | `phone_links_server`, `oc_memory_cap`, `oc_tripwire`, `quick_agent.py` | **External (N/A)** | Zero companion-repository snapshot data reads at use time; already live external state/files |
 
+## What the runtime store keeps, what pins a tree, and what removes one
+
+```mermaid
+flowchart LR
+    Mat["SourceStore.materialize<br/>a cache miss for one published commit"]
+    subgraph Store["/var/lib/opencode-companion/runtime, ext4, owned by the user"]
+        Blobs[("blobs/‹2 hex›/‹oid›.‹mode›<br/>one file per Git blob and mode")]
+        Staging[(".staging-‹commit›-‹pid›-‹token›/<br/>while one materialize runs")]
+        Tree[("opencode-companion/‹commit›/<br/>every tracked file a hard link into blobs/<br/>.published-source.json, two live-data symlinks,<br/>and the __pycache__ files of whatever runs from it")]
+        NTree[("workflowy-nexus-mcp-tools/‹commit›/<br/>the workflowy-glimpse-cache subtree only")]
+    end
+    subgraph Pins["What still reads a tree after it was made"]
+        Proc["processes started from it: the Claude host, the App,<br/>the proxy, the keeper, every running oc.sh command<br/>and background wait (command line, working folder, lazy imports)"]
+        OCfg["~/.config/opencode/opencode.json:<br/>‹commit›/plugins is OpenCode's plugin folder,<br/>and the delete guard's bridge runs from that tree"]
+        Mcp["every Claude generation's run folder: mcp.json names<br/>‹commit›/scripts/claude_context_mcp.py; a resume or fork<br/>reuses those bytes with only the Workflowy endpoint migrated"]
+        Tabs["retained browser tabs: /src/companion/‹commit›/<br/>and /src/nexus/‹commit›/ (an absent commit answers 404)"]
+        Recipe["a restart recipe's target commit<br/>(recovery materializes it again)"]
+    end
+    Rm["Removal today: materialize deletes its own<br/>staging folder, nothing else"]
+    Mat --> Blobs
+    Mat --> Staging -->|"os.rename, atomic"| Tree
+    Mat --> NTree
+    Staging --> Rm
+    Tree --> Proc
+    Tree --> OCfg
+    Tree --> Mcp
+    Tree --> Tabs
+    Tree --> Recipe
+```
+
+- **One tree per published commit that anything loads.** Every `oc.sh` call and every unit
+  tick resolves the local `origin/main` and materializes it on a miss, so on a busy day the
+  store gains a tree for nearly every commit that reaches `main`.
+- **A tree's tracked files cost directory entries only;** its bytes are in the shared
+  `blobs/` pool. What a tree owns alone is its bytecode: Python writes `__pycache__/*.pyc`
+  into the tree it runs from, and no other tree shares those files. Most units set
+  `PYTHONDONTWRITEBYTECODE=1`; `oc-vitals.service` deliberately does not (its comment: the
+  cached bytecode keeps each minute's run fast), and an agent's own `oc.sh` calls do not, so
+  nearly every tree ends up with a full set.
+- **Nothing prunes.** No code removes a commit tree, its bytecode, or a blob no tree links
+  any more. The census maps the store as `store:runtime-source`; its walk stops at the
+  200,000-entry ceiling, so the line reads partial and understates the store.
+- **A tree is not dead when its commit is old.** The pins in the diagram outlive the commit:
+  a resident process keeps importing from its startup tree; OpenCode keeps its plugin folder
+  until its next activation; a Claude conversation's context tool is started from the tree
+  its generation was launched on for as long as that conversation can be resumed; a retained
+  browser tab keeps fetching its commit's assets. `launch.json`'s `companion_source.root`
+  records the tree for attestation and is not read back to load code.
+- **A blob is not dead when one tree drops it.** `materialize` decides which blobs it still
+  needs by checking the pool, then links them; a blob removed between that check and the
+  link fails the materialization of a new commit.
+- **Root installs** keep one folder per installed commit under
+  `/usr/local/lib/oc-tripwire/commits/` and `/usr/local/lib/oc-memory-cap/commits/`. They
+  grow only at an install, and nothing removes an old one.
+
+Measured on 2026-12-08, about 09:50 UTC, 2.3 days after the store's first tree: 278
+companion trees (109, 140 and 29 by day) and 4 NEXUS trees; `blobs/` 240 MB; three sampled
+trees each held 9.4 to 12.6 MB of bytecode of their own (170 to 223 files); 273 of 278 trees
+held bytecode; live processes named 11 distinct trees.
+
+## Which Python runs it
+
+```mermaid
+flowchart TD
+    Call["bash …/scripts/oc.sh ‹name› …<br/>an agent, a systemd unit, a wrapper"]
+    Entry["source_entry.sh binds the published tree<br/>(materializes with /usr/bin/python3 -I)"]
+    Fast{"oc.sh: is this command on the fast list?"}
+    Sys["python3, the system's<br/>(or $OC_PY when set)"]
+    Probe["_oc_wsl_env.sh: the first candidate that can import fastmcp:<br/>$OC_PY, then the NEXUS venv, then python3<br/>one interpreter start for the probe, on every such call"]
+    Venv["/mnt/e/…/workflowy-nexus-mcp-tools/.venv-wsl/bin/python<br/>a link to /usr/bin/python3; its site-packages are on /mnt/e,<br/>so every import of mcp, fastmcp or numpy crosses WSL's 9P bridge"]
+    Run["exec ‹python› -X utf8 ‹tree›/scripts/oc_‹name›.py"]
+    Child["children take sys.executable:<br/>oc_launch, detached seats, waits and timers, reviewers"]
+
+    Call --> Entry --> Fast
+    Fast -->|"yes: backup, vitals, usage_db, telemetry, search, tripwire,<br/>delete_guard, allocator, memory_cap, and the read-only peek, mem and seat forms"| Sys --> Run
+    Fast -->|"wfsize, mem search"| Venv
+    Fast -->|"no: everything that may reach Workflowy"| Probe --> Venv --> Run
+    Run --> Child
+```
+
+| Who names the NEXUS venv by its literal `/mnt/e` path | How |
+|---|---|
+| `scripts/_oc_wsl_env.sh` | the candidate list above; sourced by `oc.sh` (every command off the fast list), `oc_seat.sh` and `oc_measure.sh` |
+| `scripts/oc.sh` | `wfsize`, and the `mem search` fast path (it needs `numpy`) |
+| `scripts/oc_map_refresh.sh`, `scripts/oc_self_resume.sh` | the same candidate list, inline |
+| `scripts/run_tests.sh` | third choice, after `$OC_PY` and the ext4 test venv `~/.local/share/opencode-companion/test-venv` |
+| `replay_box/box.sh`, `replay_box/box.py` | the replay box's own candidate list |
+
+- **No unit names an interpreter.** Each `ExecStart` is the canonical `oc.sh ‹name›`, so a
+  unit reaches the venv exactly when its command is off the fast list: the keeper
+  (`engine run`), the engine's check and daily pass, the export, History's capture and
+  sweep, the memory ingest and claims, the census, the archive, the optimizer, the base
+  warmer, strands and the upgrade watch. The backups, vitals and the memory-cap watcher run
+  on the system `python3`.
+- **Not on the venv at all:** the Claude host (`claude_host.sh` runs `python3`; the host is
+  standard-library only, and its context tool and reviewers take its `sys.executable`), the
+  payload proxy, the Manager App server, `oc-phone-links` and the two root installs
+  (`/usr/bin/python3 -I`).
+- **The venv is the NEXUS checkout's, not this repository's.** It is built there with
+  `UV_PROJECT_ENVIRONMENT=.venv-wsl uv sync --python /usr/bin/python3` (`docs/install.md`);
+  this repository has no project file and builds only the ext4 test venv
+  (`run_tests.sh --setup`, from `scripts/requirements-test.txt`). The venv's console scripts
+  carry the absolute `/mnt/e` path in their first line.
+- **A relative name set for every agent shell.** `opencode_server.SERVICE_ENV` gives the
+  OpenCode service `UV_PROJECT_ENVIRONMENT=.venv-wsl`, so a `uv` command an agent runs
+  builds or reuses `‹project›/.venv-wsl` in whatever project it stands in. It keeps WSL's
+  `uv` out of a Windows-built `.venv`; it also means a venv moved elsewhere is rebuilt
+  beside the project by the next `uv sync` there.
+- **Who holds the path while running.** A process reads the candidate list once, at its
+  start. The keeper, background waits and timers (`oc_seat.py wait`, `oc_timer.py`) and boom
+  runs are the long-lived ones; every other `oc.sh` call resolves it afresh.
+
 ## Honest boundaries
 
 - **Live-acceptance verification:** never accept a landed change as live (nor clear its Owed
@@ -239,7 +351,8 @@ flowchart TB
   own identities.
 
 There is one maintained architecture document for `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`),
-carrying both the publication/loading diagram and the as-built resident use-time file-read diagram.
+carrying the publication/loading diagram, the as-built resident use-time file-read diagram, the
+runtime store's retention diagram and the interpreter diagram.
 The shell entry adapters above are documented here because the Cartographer map tracks
 Python, JavaScript and TypeScript AST symbols. The dynamic beacon slice (`opc-runtime-code`) marks the
 47 curated Python/JavaScript/TypeScript selection, loading, installation, use-time read and readback entry points.
