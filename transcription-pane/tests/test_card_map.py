@@ -121,6 +121,7 @@ def neon_record(number, *, label=None, generation=1, owner='owned', state='ready
         'tasks': {'coverage': 'complete', 'items': []},
         'schedule_denied': [],
         'schedule_scan': {'prefix_through': 0, 'live_from': 1, 'requests': {}, 'lost': []},
+        'account': {'identity': 'neon:fixture', 'label': 'fixture'},
     }
     if close is not None:
         rec['close'] = deepcopy(close)

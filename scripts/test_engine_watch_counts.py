@@ -228,6 +228,8 @@ def test_runtime_callers_keep_waiting_on_the_same_failed_program_answer(watched_
         "id": sid, "title": sid, "time": {"created": T0 * 1000, "updated": T0 * 1000},
         "metadata": {"program": OTHER, "kind": "seat"},
     }
+    raw_c1 = {k: v for k, v in meta.feeds["claude"].cards[C1].items() if k != "_v"}
+    meta.feeds["claude"].put({**raw_c1, "recency": T0 + 1})
     assert meta.step(T0 + 1)["errors"] == []
     assert switchboard.owned_watches(agy, store=meta.store, meta=meta) == 1
     with meta.store.write("meta") as tx:

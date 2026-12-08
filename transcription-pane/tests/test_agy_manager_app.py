@@ -852,6 +852,7 @@ class NeonManagerAppTests(unittest.TestCase):
         self.assertEqual(resume_calls[0], {'operation': 'resume', 'execution_id': AGY_EXEC})
 
         # Second reconnect while live reuses generation 2 idempotently (no second resume)
+        self.follow()
         code, rec2 = self.req('POST', '/api/claude/reconnect', {
             'schemaVersion': 1, 'backend': 'antigravity', 'targetRef': rec['targetRef'],
             'executionId': AGY_EXEC, 'generation': 2,
