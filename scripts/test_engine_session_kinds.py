@@ -5,6 +5,7 @@ import argparse
 import ast
 import importlib
 import inspect
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -109,6 +110,24 @@ def test_live_reload_sees_one_new_row_without_restart(tmp_path):
         sk.get_kind("missing", path=path)
 
 
+def test_reload_cache_keys_resolved_path_nanosecond_mtime_and_size(tmp_path):
+    sk = registry()
+    text = ('list_version = 1\n[kinds.test]\nlifetime_class = "job"\naccounting_owner = "one"\n'
+            'description = "A test kind."\n')
+    first = catalog(tmp_path, text)
+    second = tmp_path / "second.toml"
+    second.write_text(text.replace('"one"', '"two"'), encoding="utf-8")
+    stamp = first.stat()
+    os.utime(second, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert first.stat().st_size == second.stat().st_size
+    assert sk.get_kind("test", path=first).accounting_owner == "one"
+    assert sk.get_kind("test", path=second).accounting_owner == "two"
+    second.write_text(text.replace('"one"', '"six"'), encoding="utf-8")
+    os.utime(second, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000))
+    assert sk.get_kind("test", path=second).accounting_owner == "six"
+    assert sk.get_kind("test", path=first.parent / "." / first.name).accounting_owner == "one"
+
+
 @pytest.mark.parametrize("kind,kw,owner", [
     ("helper", {"program": "ap:abc123", "parent_owner": "desk"}, "[ap:ABC123]"),
     ("standing", {"program": "ABC123", "standing_role": "inbox"}, "[ap:ABC123]"),
@@ -150,16 +169,17 @@ def test_vocab_uses_one_class_enum_and_reexports_catalog():
 
 @pytest.mark.parametrize("backend", ["opencode", "claude", "antigravity"])
 def test_vocab_stamps_class_owner_and_rejects_class_drift(backend):
-    registry()
     from engine.meta import vocab
-    from fixtures.w1_fixtures import make_launch_owner
-    own = make_launch_owner(kind="helper", lifetime_class="job", accounting_owner="desk")
-    # The shared fixture is the label owner; do not duplicate its class/owner builder here.
-    start = vocab.Start("helper", program=own.get("program"), accounting_owner=own.get("accounting_owner"))
+    start = vocab.Start("helper")
     output = getattr(vocab, backend)(start)
     labels = output if backend == "opencode" else output[0]
     assert labels["lifetime_class"] == "job" and labels["accounting_owner"]
     assert labels["kind"] == "helper"
+    from fixtures.w1_fixtures import make_launch_owner
+    own = make_launch_owner(kind="helper", lifetime_class="job", accounting_owner="desk")
+    explicit = getattr(vocab, backend)(vocab.Start(own["kind"], accounting_owner=own["accounting_owner"]))
+    explicit = explicit if backend == "opencode" else explicit[0]
+    assert explicit["accounting_owner"] == "desk"
     with pytest.raises(ValueError, match="requires lifetime_class"):
         getattr(vocab, backend)(vocab.Start("helper", lifetime_class="conductor"))
     inherited = getattr(vocab, backend)(vocab.Start("seat_fork"), parent_owner="desk")
@@ -168,18 +188,18 @@ def test_vocab_stamps_class_owner_and_rejects_class_drift(backend):
 
 
 def test_legacy_readers_stay_frozen_and_accept_explicit_new_birth_class():
-    sk = registry()
     import session_card
     from engine.meta import items, vocab
-    from fixtures.w1_fixtures import make_card1, make_meta_store
     for kind, cls in (("fork", "job"), ("warm", "base"), ("conductor", "conductor"), ("desk", "job")):
         assert session_card.lifetime_class({"kind": kind}) == cls
     assert session_card.lifetime_class({"kind": "conductor_fork"}) == "unknown"
     labels, _ = vocab.claude(vocab.Start("conductor_fork", program="[ap:PROG01]"))
-    assert session_card.lifetime_class(labels) == sk.get_kind("conductor_fork").lifetime_class == "conductor"
+    assert session_card.lifetime_class(labels) == "conductor"
+    assert registry().get_kind("conductor_fork").lifetime_class == "conductor"
     assert "Frozen legacy" in inspect.getsource(session_card.lifetime_class)
     assert "Frozen pre-cutover" in inspect.getsource(items.detail_of)
     assert items.detail_of(None, {"facts": {"labels": labels}})["class"] == "conductor"
+    from fixtures.w1_fixtures import make_card1, make_meta_store
     card = make_card1("cc-00000000-0000-0000-0000-000000000001", lifetime_class="conductor", labels=labels)
     store = make_meta_store(sessions=[card])
     try:
@@ -190,7 +210,6 @@ def test_legacy_readers_stay_frozen_and_accept_explicit_new_birth_class():
 
 
 def test_manager_fork_kinds_cover_all_three_launchers():
-    sk = registry()
     import oc_seat
     import oc_manager_fork
     from engine.meta import vocab
@@ -201,13 +220,12 @@ def test_manager_fork_kinds_cover_all_three_launchers():
     for backend in ("opencode", "claude", "antigravity"):
         output = getattr(vocab, backend)(vocab.Start("manager_fork", fork_source="manager", forklift=True))
         output = output if backend == "opencode" else output[0]
-        assert output["lifetime_class"] == sk.get_kind("manager_fork").lifetime_class == "job"
+        assert output["lifetime_class"] == "job"
         assert output["accounting_owner"] == "manager" and output["fork_source"] == "manager"
         assert output["forklift"] is True
 
 
 def test_return_fork_labels_have_conductor_class_without_becoming_holder():
-    registry()
     import conductor_fork_return
     from engine.meta import rules
     labels = conductor_fork_return.return_labels(
@@ -222,20 +240,31 @@ def test_return_fork_labels_have_conductor_class_without_becoming_holder():
 
 @pytest.mark.parametrize("backend,path", [("opencode", "quick"), ("claude", "quick-claude")])
 def test_standing_stamps_match_on_quick_launchers(runtime, backend, path):
-    registry()
     _, labels = start_path(runtime, path, standing_role="inbox", row="INBOX")
     assert (labels["kind"], labels["lifetime_class"], labels["standing_role"]) == ("standing", "standing", "inbox")
     assert labels["accounting_owner"] == "[ap:PROG]"
 
 
 def test_native_standing_stamp_uses_same_registry_when_policy_is_stubbed(native_host, monkeypatch):
-    registry()
     import background_seat_policy
     import oc_seat
     monkeypatch.setattr(background_seat_policy, "check_launch", lambda **kw: None)
-    sid = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCKET]", program=None,
-                              standing_role="inbox", row="INBOX")
-    labels = native_host.rows[sid]["labels"]
+    seen = {}
+
+    class LaunchObserved(Exception):
+        pass
+
+    def observe(host, operation, **kwargs):
+        assert operation == "launch"
+        seen.update(kwargs)
+        raise LaunchObserved
+
+    monkeypatch.setattr(oc_seat.oc_agy, "call", observe)
+    monkeypatch.setattr(oc_seat, "guard_socket", lambda *args, **kwargs: None)
+    with pytest.raises(LaunchObserved):
+        oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCKET]", program=None,
+                            standing_role="inbox", row="MGR_TOOL.inbox")
+    labels = seen["labels"]
     assert (labels["kind"], labels["lifetime_class"], labels["accounting_owner"]) == (
         "standing", "standing", "standing:inbox")
 
@@ -281,7 +310,6 @@ def test_helper_inherits_parent_birth_owner_without_program(runtime, path):
 
 
 def test_quick_and_base_forks_stamp_seat_fork(runtime):
-    registry()
     _, labels = start_path(runtime, "quick-fork", program=None)
     assert labels["kind"] == "seat_fork" and labels["lifetime_class"] == "job"
     runtime["stamps"].clear()
@@ -295,7 +323,6 @@ def test_quick_and_base_forks_stamp_seat_fork(runtime):
     (["--kind", "seat", "--standing-role", "inbox"], "--standing-role requires --kind standing"),
 ])
 def test_cli_kind_refusals_precede_allocation(argv, message):
-    registry()
     import oc_seat
     args = oc_seat.parser().parse_args(["quick", *argv])
     with pytest.raises(SystemExit, match=message):
@@ -303,7 +330,6 @@ def test_cli_kind_refusals_precede_allocation(argv, message):
 
 
 def test_h01_h03_share_registry_traits_and_preserve_legacy_exclusions():
-    registry()
     import oc_doorbell
     import oc_socket_wait
     import oc_launch
@@ -322,6 +348,8 @@ def test_h01_h03_share_registry_traits_and_preserve_legacy_exclusions():
                                   "[ap:PROG01]")
     assert not rules.is_conductor_session({"backend": "antigravity", "labels": {"kind": "conductor_fork"},
                                            "role": "conductor"})
+    assert not rules.is_conductor_session({"id": "ses_fork", "metadata": {"kind": "conductor_fork"}},
+                                          numbers={"ses_fork": 1})
     assert rules.is_conductor_session({"backend": "antigravity", "role": "worker",
                                       "labels": {"standing_role": "conductor", "kind": "seat"}})
     assert rules.program_work({"facts": {"metadata": {"kind": "conductor_fork", "program": "[ap:PROG01]"}}},

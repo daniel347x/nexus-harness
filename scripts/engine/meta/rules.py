@@ -136,14 +136,14 @@ def is_conductor_session(session: dict, numbers=None) -> bool:
     if not isinstance(session, dict):
         return False
     sid = session.get("id") or session.get("execution_id")
-    if numbers and sid in numbers:
-        return True
     md = metadata(session)
     labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
     kind = md.get("kind") or labels.get("kind")
     fork_source = md.get("fork_source") or labels.get("fork_source")
     if fork_source == "conductor" or has_trait(kind, "is_fork"):
         return False
+    if numbers and sid in numbers:
+        return True
     backend = session.get("backend") or md.get("backend") or (backend_of(sid) if sid else None)
     if backend == "antigravity":
         standing_role = md.get("standing_role") or labels.get("standing_role")
