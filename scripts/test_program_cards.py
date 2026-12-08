@@ -497,15 +497,18 @@ def test_explicit_running_is_progress_and_inferred_running_still_refuses():
 
 
 @pytest.mark.parametrize('key', ['purpose', 'progress', 'result', 'owed'])
-def test_limits_per_part(key):
+def test_limits_per_part(key, capsys):
     def change(n):
         value = 'Dan: ' + 'x' * (n - 5) if key == 'owed' else 'x' * n
         return pc.replace_parts(parts(), by='C', at=AT, state='done', **{key: value})
     change(700)
-    with pytest.warns(UserWarning, match='701 characters'):
-        change(701)
-    with pytest.warns(UserWarning):
-        change(1400)
+    assert capsys.readouterr().err == ''
+    change(701)
+    err = capsys.readouterr().err
+    assert '701 characters' in err and 'UserWarning' not in err and 'program_cards.py' not in err
+    change(1400)
+    err = capsys.readouterr().err
+    assert '1400 characters' in err and 'UserWarning' not in err
     with pytest.raises(ValueError, match='maximum 1400'):
         change(1401)
 
@@ -828,15 +831,17 @@ def test_crash_after_workflowy_before_local_is_healed_without_duplicate(tmp_path
     assert healed['source'] == 'sync' and len(wf.children) == 1
 
 
-def test_length_refusal_before_any_write_and_one_warning(tmp_path):
+def test_length_refusal_before_any_write_and_one_warning(tmp_path, capsys):
     wf, cards = Workflowy(), store(tmp_path)
     with pytest.raises(ValueError):
         run(cards.write(wf, ROOT, by='M', purpose='x' * 1401))
     assert wf.calls == [] and not cards.folder.exists()
-    with pytest.warns(UserWarning) as caught:
-        run(cards.write(wf, ROOT, by='M', purpose='x' * 701))
-    assert sum('701 characters' in str(w.message) for w in caught) == 1
-    assert sum('missing program_interface' in str(w.message) for w in caught) == 1
+    capsys.readouterr()
+    run(cards.write(wf, ROOT, by='M', purpose='x' * 701))
+    err = capsys.readouterr().err
+    assert err.count('701 characters') == 1
+    assert err.count('missing program_interface') == 1
+    assert 'UserWarning' not in err and 'program_cards.py' not in err
 
 
 def test_sync_newer_equal_and_older_and_precision_resume(tmp_path):

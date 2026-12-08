@@ -23,10 +23,10 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import textwrap
 import time
-import warnings
 from zoneinfo import ZoneInfo
 
 import oc_history_settings
@@ -99,7 +99,7 @@ def _text(value, part, warn):
 
 
 def _warn(message):
-    warnings.warn(message, UserWarning, stacklevel=3)
+    print(f'⚠️ {message}', file=sys.stderr)
 
 
 def _progress_text(value, warn):
@@ -961,9 +961,6 @@ class ProgramCards:
             identity, children = await _terrain(wf, f'[ap:{core}]')
             from oc_seal_status import parse_root
             problem = parse_root(identity.get('note'))['identity_error']
-            if problem:
-                self.warn(f'{identity.get("name") or root}: {problem}; the card is still written, but this root '
-                          f'cannot be sealed. Check it with oc.sh records_check "[ap:{core}]".')
             previous = self.load(core, strict=True)
             found = find_card(children, warn=self.warn)
             parts = dict.fromkeys(PARTS)
@@ -1018,6 +1015,9 @@ class ProgramCards:
                                         seal_request=seal_request)
             except ValueError as error:  # the done rule's refusal names this program's root
                 raise ValueError(str(error).replace('[ap:‹ROOT›]', f'[ap:{core}]')) from None
+            if problem:
+                self.warn(f'{identity.get("name") or root}: {problem}; the card is still written, but this root '
+                          f'cannot be sealed. Check it with oc.sh records_check "[ap:{core}]".')
             note = render_note(updated)
             if found:
                 await _call(wf, 'node', 'edit', {'node_handle': found['id'],

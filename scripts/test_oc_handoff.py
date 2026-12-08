@@ -134,8 +134,11 @@ def test_dry_run_prints_full_plan_without_effects(tmp_path, quick):
     original = copy.deepcopy(runtime.notes)
     result = asyncio.run(H.run(args, runtime=runtime))
     rendered = H.render(result)
-    for label in ("export", "inventory", "candidate", "report", "self_resume", "startup_facts", "card", "sizes", "log"):
+    for label in ("Dry run: no effects.", "Program: [ap:PROG]", "State: ", "Tidy: ", "Pages: ", "Links/card: ",
+                  "Self-resume: ", "Effects ("):
         assert label in rendered
+    assert "```yaml" not in rendered and "conductor_report:" not in rendered
+    assert len(rendered.encode("utf-8")) < 1200
     assert result["sizes"]["state"]["after_basis"] == "projected"
     assert result["submitted_text"] == source
     assert runtime.notes == original and not runtime.calls and not runtime.launched
@@ -1213,7 +1216,41 @@ def test_dry_run_can_render_existing_registry_yaml_clocks(tmp_path):
     runtime = HandoffRuntime(tmp_path)
     plan = asyncio.run(B.plan_handoff("[ap:PROG]", request_for(runtime), runtime=runtime))
     plan["session"]["registered_at"] = datetime(2026, 12, 1, tzinfo=timezone.utc)
-    assert "2026-12-01T00:00:00+00:00" in oc_handoff.render(plan)
+    rendered = oc_handoff.render(plan)
+    assert "Dry run: no effects." in rendered and "session -003" in rendered
+    as_json = json.dumps(B._journal_values(plan), ensure_ascii=False)
+    assert "2026-12-01T00:00:00+00:00" in as_json
+
+
+def test_handoff_render_concise_live_and_unreviewed_tidy(tmp_path):
+    import oc_handoff
+    runtime = HandoffRuntime(tmp_path / "j1")
+    req = request_for(runtime)
+    # Unreviewed tidy items show copy-pasteable digests in dry run; reviewed ones stay one count line.
+    req_unrev = copy.deepcopy(req)
+    req_unrev["tidy"] = {"inventory": {}, "keep": [], "retire": []}
+    plan_unrev = asyncio.run(B.plan_handoff("[ap:PROG]", req_unrev, runtime=runtime))
+    out_unrev = oc_handoff.render(plan_unrev)
+    assert "2 unreviewed" in out_unrev and "Tidy unreviewed:" in out_unrev and "legacy:legacy_story" in out_unrev
+
+    runtime2 = HandoffRuntime(tmp_path / "j2")
+    runtime2.launch_result["output"] = "VERBOSE LAUNCH LOG " * 200
+    live = execute(runtime2, request_for(runtime2))
+    out_live = oc_handoff.render(live)
+    assert "Conductor hand-over: completed" in out_live
+    assert "Successor seated: -004 (cc-successor)" in out_live
+    assert "Return observations:" in out_live
+    assert "VERBOSE LAUNCH LOG" not in out_live
+    assert "Tidy inventory:" not in out_live and "Size observations:" not in out_live
+    assert len(out_live.encode("utf-8")) < 800
+
+    # Non-bound successor keeps raw exit and owner output for recovery.
+    live_fail = copy.deepcopy(live)
+    live_fail["outcome"] = "unknown"
+    live_fail["successor"] = {"status": "unknown", "target": "cc-doubt", "phase": "created",
+                              "raw_exit": 2, "output": "NEEDED RECOVERY DETAILS"}
+    out_fail = oc_handoff.render(live_fail)
+    assert "Self-resume raw exit: 2" in out_fail and "NEEDED RECOVERY DETAILS" in out_fail
 
 
 @pytest.mark.parametrize("occasion", ["handoff", "halt", "work_complete"])

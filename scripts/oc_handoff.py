@@ -18,7 +18,7 @@ def parser():
     command.add_argument("program", help="The existing program root")
     command.add_argument("--file", required=True, help="Absolute path to the small UTF-8 hand-over request, or - "
                                                        "for stdin")
-    command.add_argument("--dry-run", action="store_true", help="Print the complete read-only plan; write and start nothing")
+    command.add_argument("--dry-run", action="store_true", help="Print a concise read-only plan summary (full JSON with --json); write and start nothing")
     command.add_argument("--json", action="store_true", help="Print the same plan or receipt as JSON")
     return command
 
@@ -47,44 +47,135 @@ async def run(args, *, runtime=None):
         return await carry(BookkeepingRuntime(wf))
 
 
+def _fmt_sizes(sizes):
+    state = (sizes or {}).get("state") or {}
+    before, after = state.get("bytes_before_tidy"), state.get("bytes_after_tidy")
+    basis = state.get("after_basis") or "projected"
+    handle = state.get("handle") or "?"
+    line = f"State: {handle} · {before} → {after} B ({basis})"
+    prefixes = (sizes or {}).get("open_unit_prefixes") or []
+    if prefixes:
+        parts = [
+            f"{p['unit']} ({p['prefix']} {p['bytes']} B)" if p.get("prefix") else f"{p['unit']} (no PREFIX)"
+            for p in prefixes
+        ]
+        line += " · prefixes: " + ", ".join(parts)
+    return line
+
+
+def _render_dry_run(plan):
+    from oc_binding import row_session_id
+    session = _journal_values(plan.get("session") or {})
+    num = session.get("number")
+    num_s = f"-{int(num):03d}" if num is not None else "?"
+    sid = row_session_id(session) or "?"
+    st_state = session.get("state") or "?"
+    occasion = (plan.get("input") or {}).get("occasion") or "?"
+    profile = ((plan.get("context") or {}).get("policy") or {}).get("profile") or "?"
+    lines = [
+        "Dry run: no effects.",
+        f"Program: {plan['program']} · state {plan['state']['handle']} · session {num_s} ({sid}, {st_state}) · {occasion} · profile {profile}",
+    ]
+    exp = plan.get("export") or {}
+    st_before = (plan.get("state") or {}).get("value") or {}
+    st_after = (plan.get("state_plan") or {}).get("after") or {}
+    ver = (f" · v{st_before.get('version')} → v{st_after.get('version')}"
+           if "version" in st_before or "version" in st_after else "")
+    sha = f" · export {exp['sha256'][:12]}" if exp.get("sha256") else ""
+    lines.append(_fmt_sizes(plan.get("sizes")) + ver + sha)
+
+    inv_map = (plan.get("inventory") or {}).get("inventory") or {}
+    sp = plan.get("state_plan") or {}
+    unreviewed = list(sp.get("unreviewed_arrivals") or [])
+    retired = [r for r in (sp.get("retired") or []) if r.get("class") != "record"]
+    kept = max(0, len(inv_map) - len(retired) - len(unreviewed))
+    tidy_detail = f"{kept} kept · {len(retired)} retired" + (f" · {len(unreviewed)} unreviewed" if unreviewed else "")
+    lines.append(f"Tidy: {len(inv_map)} items ({tidy_detail})" if inv_map else "Tidy: 0 items")
+    if unreviewed:
+        missing = {key: inv_map[key] for key in unreviewed if key in inv_map}
+        lines.append("Tidy unreviewed: " + json.dumps(missing, ensure_ascii=False))
+
+    log_b = len((plan.get("log") or "").encode("utf-8"))
+    rep_b = len((plan.get("report_note") or "").encode("utf-8"))
+    hum_b = len((plan.get("human_note") or "").encode("utf-8"))
+    rep_mode = f"continue {plan['existing_report']['handle']}" if plan.get("existing_report") else "new"
+    lines.append(f"Pages: log {log_b} B · report ({rep_mode}) {rep_b} B · human {hum_b} B")
+
+    parts = []
+    reg = plan.get("registry_link") or {}
+    if reg.get("number") is not None:
+        parts.append(f"row -{int(reg['number']):03d} → report" + (" · close" if reg.get("close_after_link") else ""))
+    card = plan.get("card") or {}
+    card_s = ", ".join(f"{k} ({len(str(v).encode('utf-8'))} B)" for k, v in card.items()) if card else "none"
+    parts.append(f"card: {card_s}")
+    html = plan.get("html_link") or {}
+    if isinstance(html.get("command"), list) and len(html["command"]) >= 3:
+        parts.append(f"html: {html['command'][2]}")
+    if plan.get("tethers"):
+        parts.append(f"tethers: {len(plan['tethers'])}")
+    if plan.get("development_artifacts"):
+        parts.append(f"artifacts: {len(plan['development_artifacts'])}")
+    if plan.get("halt_pins"):
+        parts.append(f"halt pins: {len(plan['halt_pins'])}")
+    lines.append("Links/card: " + " · ".join(parts))
+
+    sr = plan.get("self_resume") or {}
+    sf = plan.get("startup_facts") or {}
+    if "noop" in sr:
+        lines.append(f"Self-resume: none ({sr['noop']})")
+    else:
+        succ_num = sf.get("successor_number")
+        succ_s = f"-{int(succ_num):03d}" if succ_num is not None else "?"
+        seat = sr.get("successor") or {}
+        seat_s = ""
+        if seat:
+            seat_s = f" · seat {seat.get('model') or 'inherit'}" + (f"#{seat['variant']}" if seat.get("variant") else "")
+        unres = len(sf.get("unresolved") or [])
+        carried = len(((sf.get("return_observations") or {}).get("carried_ids") or []))
+        lines.append(f"Self-resume: exit {sr.get('raw_exit')} · successor {succ_s}{seat_s} · {unres} unresolved · {carried} carried returns")
+        if sr.get("raw_exit") != 0 and sr.get("output"):
+            lines.append(sr["output"])
+
+    steps = plan.get("steps") or []
+    lines.append(f"Effects ({len(steps)}): " + " → ".join(steps))
+    return "\n".join(lines)
+
+
 def render(receipt):
     if "outcome" not in receipt:
-        # Insertion order is the dry-run contract, not an alphabetic JSON key order.
-        fields = (
-            ("Resolved identities", {"program": receipt["program"], "state": receipt["state"]["handle"],
-                                     "session": receipt["session"], "policy": receipt["context"]["policy"]}),
-            ("export", receipt["export"]), ("inventory", receipt["inventory"]),
-            ("candidate", receipt["candidate"]), ("sizes", receipt["sizes"]), ("log", receipt["log"]),
-            ("report", receipt["report_note"]), ("human", receipt["human_note"]),
-            ("tethers", receipt["tethers"]), ("development_artifacts", receipt["development_artifacts"]),
-            ("registry_link", receipt["registry_link"]), ("html_link", receipt["html_link"]),
-            ("self_resume", receipt["self_resume"]), ("startup_facts", receipt["startup_facts"]),
-            ("card", receipt["card"]), ("Ordered effects", receipt["steps"]),
-        )
-        return "Dry run: no effects.\n\n" + "\n\n".join(
-            heading + "\n" + (value if isinstance(value, str) else json.dumps(_journal_values(value), ensure_ascii=False, indent=2))
-            for heading, value in fields)
-    lines = [f"Conductor hand-over: {receipt['outcome']} · {receipt['operation']}",
-             "Receipt: " + (receipt["produce"].get("receipt") or "Publication is pending."),
-             "Journal: " + receipt["journal"]]
+        return _render_dry_run(receipt)
+    produce = receipt.get("produce") or {}
+    handles = ["Receipt: " + (produce.get("receipt") or "Publication is pending.")]
+    if produce.get("report"):
+        handles.append("Report: " + produce["report"])
+    if produce.get("human"):
+        handles.append("Human: " + produce["human"])
+    lines = [
+        f"Conductor hand-over: {receipt['outcome']} · {receipt['operation']}",
+        " · ".join(handles),
+        "Journal: " + receipt["journal"],
+    ]
     if receipt.get("sizes"):
-        lines += ["Size observations:", json.dumps(receipt["sizes"], ensure_ascii=False, indent=2)]
-    if receipt.get("tidy_inventory"):
-        lines += ["Tidy inventory:", *receipt["tidy_inventory"]["lines"],
-                  json.dumps({"inventory": receipt["tidy_inventory"]["inventory"]}, ensure_ascii=False)]
+        lines.append(_fmt_sizes(receipt["sizes"]))
+    tidy_inv = (receipt.get("tidy_inventory") or {}).get("inventory") or {}
+    if tidy_inv:
+        lines.append(f"Tidy: {len(tidy_inv)} reviewed")
     observations = receipt.get("observations", {})
-    lines += ["Return observations: " + observations.get("path", "The path is not yet available."),
-              "Emitted or updated ids: " + (", ".join(observations.get("ids", [])) or "None established.")]
+    lines.append("Return observations: " + observations.get("path", "The path is not yet available."))
+    if observations.get("ids"):
+        lines.append("Emitted or updated ids: " + ", ".join(observations["ids"]))
     lines += observations.get("limitations", [])
     successor = receipt.get("successor", {})
-    if successor.get("status") == "bound":
+    bound = successor.get("status") == "bound"
+    if bound:
         lines.append(f"Successor seated: -{successor['number']:03d} ({successor['target']}); ignition and binding established.")
     elif successor.get("target"):
         lines.append(f"Successor evidence: {successor['target']} · phase {successor.get('phase', 'unknown')}; reconcile this session.")
-    if "raw_exit" in successor:
-        lines.append(f"Self-resume raw exit: {successor['raw_exit']}")
-    if successor.get("output"):
-        lines += ["Self-resume owner output:", successor["output"]]
+    if not bound:
+        if "raw_exit" in successor:
+            lines.append(f"Self-resume raw exit: {successor['raw_exit']}")
+        if successor.get("output"):
+            lines += ["Self-resume owner output:", successor["output"]]
     if successor.get("error"):
         lines.append("Self-resume reconciliation: " + successor["error"])
     for name, value in receipt.get("pending", {}).items():
@@ -100,7 +191,7 @@ def render(receipt):
 #   id=oc-handoff@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The public hand-over command executes the authored facts file (or stdin) by default or prints the complete read-only plan; expose receipts actual successor evidence kept inventory HTML and measuring-only sizes without deciding what to keep or weakening doubtful-launch recovery.,
+#   comment=The public hand-over command executes the authored facts file (or stdin) by default or prints a concise read-only plan summary (--json prints the full structured plan or receipt); expose concise receipts, actual successor evidence, projected/actual sizes and recovery details without dumping state/report payloads or weakening doubtful-launch recovery.,
 # ]
 def main(argv=None):
     """The shared engine owns the operation; this adapter reads, prints and maps exits."""

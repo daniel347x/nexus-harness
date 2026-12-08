@@ -461,9 +461,10 @@ bash scripts/oc.sh handoff "[ap:PROG]" --file /absolute/request.yaml --dry-run
 bash scripts/oc.sh handoff "[ap:PROG]" --file /absolute/request.yaml
 ```
 
-Preview prints resolved identities, exact export, complete inventory, candidate
-state/baton, projected sizes, log, Report/human template, tether/artifact effects,
-registry/HTML links, existing self-resume dry run, startup facts and card call.
+Preview prints a concise summary of resolved identities, projected state sizes,
+tidy counts (plus any unreviewed inventory hashes), planned page sizes, links,
+card fields, self-resume preflight status and ordered effects; pass `--json`
+for the complete structured plan.
 It creates no throwaway session or persistent operation state.
 
 Execution exports; logs/freezes before tidy; writes and reads back the baton;
