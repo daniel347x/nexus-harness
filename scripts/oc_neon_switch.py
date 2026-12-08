@@ -83,7 +83,14 @@ def _emit(payload: dict, *, as_json: bool, render) -> None:
         print(render(payload))
 
 
+# @beacon[
+#   id=opc@oc_neon_switch._format_quiet,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=Prints the machine quiet reading including every explicitly exempted host-user manager or sd-pam PID.,
+# ]
 def _format_quiet(result: dict) -> str:
+    """Show quiet evidence and name every login-holder fd exemption."""
     verdict = result.get("verdict")
     source = result.get("source", "local")
     lines = [f"quiet: {verdict} (source: {source})"]
@@ -103,6 +110,11 @@ def _format_quiet(result: dict) -> str:
         )
     for holder in holders:
         lines.append(f"  holder pid={holder.get('pid')} comm={holder.get('comm')} user={holder.get('user')}")
+    for exempt in result.get("login_fd_exemptions") or []:
+        lines.append(
+            f"  login fd exemption: pid={exempt.get('pid')} comm={exempt.get('comm')} "
+            f"user={exempt.get('user')} parent={exempt.get('parent_pid')} reason={exempt.get('reason')}"
+        )
     not_inspected = result.get("not_inspected") or {}
     if not_inspected:
         summary = ", ".join(f"{user}={count}" for user, count in sorted(not_inspected.items()))

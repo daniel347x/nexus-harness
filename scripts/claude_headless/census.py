@@ -303,7 +303,7 @@ def _agy_environ(proc_root: Path, pid: int):
 #   id=opc@census._agy_processes_scan,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=Scans exact agy names machine-wide; full quiet also proves no login holder, skipping only single-thread zombies with no open files; gate-open can request process-only scope.,
+#   comment=Scans exact agy names machine-wide; full quiet names the exact host-user systemd --user and its sd-pam fd exemptions; every other unreadable host-user table remains unknown; gate-open is process-only.,
 # ]
 def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, include_binding_hash=False,
                         include_login=True):
@@ -311,8 +311,11 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
 
     ``include_login=False`` is the gate-open process check, not a login-holder proof:
     its holder scope and login observations are null, and it never reads fd tables.
-    Full quiet stays unknown on any unreadable host-user fd table that could hold
-    the file. A witnessed single-thread zombie has already released its files;
+    Full quiet exempts failed fd reads only for the host user's exact
+    /usr/lib/systemd/systemd --user (parent 1) and its same-uid (sd-pam)
+    child (DR-20261208-041), naming each in login_fd_exemptions. Readable
+    holders still answer no; every other unreadable host-user table is unknown.
+    A witnessed single-thread zombie has already released its files;
     its name still participates in the machine-wide agy check. A zombie leader
     with other threads is not exempt: those threads can still hold files.
     """
@@ -341,6 +344,9 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
 
     processes = []
     holders = []
+    login_fd_exemptions = []
+    user_managers = set()
+    fd_candidates = []
     not_inspected = {}
     comm_errors = []
     fd_unread = 0
@@ -364,7 +370,7 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
         return {
             'verdict': 'unknown', 'quiet': None, 'complete': False,
             'reason': f'proc_unreadable:{type(exc).__name__}',
-            'processes': [], 'token_holders': [], 'not_inspected': {},
+            'processes': [], 'token_holders': [], 'login_fd_exemptions': [], 'not_inspected': {},
             'fd_unread': 0, 'host_fd_unread': 0, 'comm_errors': [],
             'login_file': {'path': login_str, 'exists': login_before.get('exists'),
                            'changed_during_scan': False if include_login else None},
@@ -435,6 +441,7 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
             fd_unread += 1
             continue
 
+        stat_row = {}
         try:
             stat_row = _stat_at(root, pid)
             if stat_row['state'] == 'Z' and stat_row['threads'] == 1:
@@ -442,12 +449,32 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
         except (OSError, ValueError, IndexError):
             pass  # no zombie proof: inspect fds normally, retaining unknown on a failed read
 
+        ppid = stat_row.get('ppid')
+        if comm == 'systemd' and ppid == 1:
+            try:
+                if (entry / 'cmdline').read_bytes() == b'/usr/lib/systemd/systemd\0--user\0':
+                    user_managers.add(pid)
+            except OSError:
+                pass  # no exact manager identity: a failed fd read still means unknown
+        fd_candidates.append((entry, pid, comm, user, ppid))
+
+    # Identify every eligible manager before checking its children: /proc order is arbitrary.
+    for entry, pid, comm, user, ppid in fd_candidates:
+        exemption = None
+        if pid in user_managers:
+            exemption = 'host_user_manager'
+        elif comm == '(sd-pam)' and ppid in user_managers:
+            exemption = 'host_user_manager_sd_pam'
+        exempt_row = {'pid': pid, 'comm': comm, 'user': user, 'parent_pid': ppid, 'reason': exemption}
         fd_dir = entry / 'fd'
         try:
             fd_entries = list(fd_dir.iterdir())
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError:
+            if exemption:
+                login_fd_exemptions.append(exempt_row)
+                continue
             fd_unread += 1
             host_fd_unread += 1
             complete = False
@@ -460,6 +487,9 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except OSError:
+                if exemption:
+                    login_fd_exemptions.append(exempt_row)
+                    break
                 fd_unread += 1
                 host_fd_unread += 1
                 complete = False
@@ -529,6 +559,7 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
         'reason': reason,
         'processes': processes,
         'token_holders': holders,
+        'login_fd_exemptions': login_fd_exemptions,
         'not_inspected': not_inspected,
         'fd_unread': fd_unread,
         'host_fd_unread': host_fd_unread,
@@ -550,7 +581,7 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
 #   id=opc@census.agy_processes,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=Full machine quiet: exact agy names across all users and no login-file holder; single-thread zombies hold no files, other unreadable host-user fd tables remain unknown.,
+#   comment=Full machine quiet: exact agy names across all users and no login-file holder; names only the ruled host-user manager and sd-pam fd exemptions; other unreadable host-user tables remain unknown.,
 # ]
 def agy_processes(*, proc_root=None, login_path=None, host_uid=None):
     """One pass over ``/proc/*/comm``, ``stat``, ``environ`` and host-user ``fd`` links (P2 §4.8.2 (a)).
@@ -558,8 +589,10 @@ def agy_processes(*, proc_root=None, login_path=None, host_uid=None):
     Pure detector: signals nothing and never reads the host's records. Answers ``verdict == 'yes'``
     (``quiet is True``) only when the scan is complete, no process of any user has exact program
     name ``agy``, no process of the host user holds the Neon login file open, and the login file's
-    identity did not change during the scan. Single-thread zombies hold no open files;
-    every other unreadable host-user descriptor table keeps the holder proof unknown.
+    identity did not change during the scan, with the explicit DR-20261208-041
+    host-user manager and (sd-pam) fd exemptions named in login_fd_exemptions.
+    Single-thread zombies hold no open files; every other unreadable host-user
+    descriptor table keeps the holder proof unknown.
     """
     return _agy_processes_scan(proc_root=proc_root, login_path=login_path, host_uid=host_uid,
                                include_binding_hash=False)
