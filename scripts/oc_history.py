@@ -3141,7 +3141,7 @@ def _restore_antigravity(original, sources, host, item):
 #   id=opc-history@_TrimAdapter,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The per-backend trim interface with its three implementations in this file (_ClaudeTrimAdapter and _OpenCodeTrimAdapter and _NeonTrimAdapter): members and live and ended and activity and socket and labels and bytes for the rule; can_trim and can_forget for the gates; original_members for the full original; observe for a completed forget; restore. The delete itself is not on the interface: prune branches on the backend and calls OpenCode's DELETE or the host's forget.,
+#   comment=The per-backend trim interface with its three implementations in this file (_ClaudeTrimAdapter and _OpenCodeTrimAdapter and _NeonTrimAdapter): live and ended and labels and activity and socket and bytes for the rule's per-row decisions; can_trim and can_forget for the gates; original_members for the full original; observe for a completed forget; restore. members and witness are defined and have no caller because trim_plan enumerates each backend itself. The delete itself is not on the interface: prune branches on the backend and calls OpenCode's DELETE or the host's forget.,
 # ]
 class _TrimAdapter:
     """Per-backend trim interface (P4 rev 2.7 §6.2): Claude, OpenCode and Neon implement the same surface."""

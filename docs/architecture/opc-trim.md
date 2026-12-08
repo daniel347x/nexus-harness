@@ -49,13 +49,15 @@ flowchart TD
   adapters, live inside `scripts/oc_history.py` (about 5,400 lines; the trim is roughly its
   lines 2,500 to 5,075) beside capture, archive, export and the commands. There is no
   separate trim module.
-- **The adapters carry the decisions, not the delete.** `trim_plan` asks an adapter who a
-  program's members are, whether a row is live or ended, its activity, socket and bytes;
-  `write_originals` asks it for the original's members; `prune` asks it to observe a
-  completed forget and `restore` to put one back. The delete itself is not on the interface:
-  `prune` branches on the backend and calls OpenCode's DELETE or the host's `forget`
-  directly, and the R-rule code inside `trim_plan` still reads Claude, OpenCode and Neon
-  inventories in three separate stretches.
+- **The adapters carry per-row decisions, not the inventory and not the delete.**
+  `trim_plan` asks an adapter whether a row is live or ended, for its labels, activity,
+  socket and bytes, and whether its runtime can be trimmed at all; `write_originals` asks it
+  for the original's members; `prune` asks it whether the host can forget and to observe a
+  completed forget; `restore` asks it to put one back. Enumeration is not behind it:
+  `trim_plan` reads the Claude, OpenCode and Neon inventories itself, in three separate
+  stretches, and the adapters' `members` and the base `witness` have no caller. The delete
+  is not behind it either: `prune` branches on the backend and calls OpenCode's DELETE or
+  the host's `forget` directly.
 - **Automatic trimming is a setting** (`trim_enabled` in History's settings, off by default,
   on in production). With it off the sweep still archives and exports.
 - **What the locks cover.** `history_lock` admits one maintenance run; the per-session
@@ -127,11 +129,15 @@ flowchart LR
   files back without replacing any. No code opens the summaries index, the metadata cache,
   the jetbox file or the annotations. After a Neon forget the native files stay on disk,
   named only by a tombstone.
-- **Antigravity owns its index.** Every `agy` start reconciles `conversation_summaries.db`
-  against the saved conversations. Its own `agy conversations clean ‹id›` removes the `.db`,
-  the summary row and the annotation, leaves `brain/‹id›/`, the jetbox entry and the freed
-  pages, and the next start restores the summary row from what remained (measured live on
-  2026-12-07). Nothing in this repository calls `clean`, or `agy conversations list`.
+- **Antigravity owns its index, and what we know of it is observation.** On the two `agy`
+  starts examined on 2026-12-07 its log showed a startup reconciliation of the summaries
+  store that checked every saved conversation. Its own `agy conversations clean ‹id›`, run
+  on two conversations, removed the `.db`, the summary row and the annotation and left
+  `brain/‹id›/`, the jetbox entry and the freed pages; after a later `agy` start each
+  summary row was present again. Which retained file it was rebuilt from was not isolated.
+  Neither subject had full-text chunks or a metadata entry, and three cases were not run:
+  `brain/` gone as well, populated chunks and metadata, and a restore followed by a resume.
+  Nothing in this repository calls `clean`, or `agy conversations list`.
 - **A conversation no host record names** (an `agy -p` run by hand, or the files of a
   forgotten execution) is seen by nothing but the census's name count.
 - **No backup holds places 3 and 4.** Backup group C takes `claude-headless` (the run
@@ -164,7 +170,10 @@ sequenceDiagram
 
 The host's forget takes an id and a decider, no witness: nothing of the original (its `cut`,
 its files' sizes and times) is compared at the delete. What stands between History's last
-check and the tombstone is the closed-with-proof card and the two locks.
+check and the tombstone is the closed-with-proof card and the two locks. Those locks
+exclude the host's own launch, resume, load, send and close of that execution. They do not
+exclude a writer outside the host: an `agy` run by hand on the same conversation, or any
+`agy` start's work on the shared files.
 
 ## Who walks every Neon record
 
@@ -177,14 +186,14 @@ check and the tombstone is the closed-with-proof card and the two locks.
 | The host's start (`Host.__init__`) | `Store.agy_records('execution')`, each one reconstructed | **none: every execution not yet forgotten** |
 | `Sources.antigravity_select`, the doorbells, the freeze, the Managers list | `select` pages by program, role, parent or socket | the selection's size |
 | The census (`oc_census._saved_conversations`) | one directory listing of `conversations/`, names only | one listing; its tree walk stops at 200,000 entries |
-| Antigravity itself | every saved conversation, at each `agy` start | Antigravity's own |
+| Antigravity itself | every saved conversation, in the startup reconciliation its log showed on the starts examined | Antigravity's own |
 
 ## Faults today
 
 - **Neon's native store never shrinks.** The conversation files and the shared index have no
   deleter. The first automatic Neon forgets will leave their native files behind.
-- **The shared index grows with every conversation and its length**, is opened by every
-  `agy` start, and is rewritten by nothing of ours.
+- **The shared index grows with every conversation and its length**, is reconciled by
+  `agy` at its starts, and is rewritten by nothing of ours.
 - **The forget has no witness at the effect.** A conversation that changed between its
   original and its forget is protected only by its card and the locks.
 - **The delete is outside the adapter.** A fourth runtime, or a second Neon mechanism, means
