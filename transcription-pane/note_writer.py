@@ -1,4 +1,8 @@
-"""Claude writes the note: one sealed, one-shot Claude Code call on Dan's Max subscription (POST /api/note-writer).
+"""The shared one-shot writer (POST /api/note-writer).
+
+The Claude route below is unchanged. A crunch-gated OpenCode stateless text
+stopgap combines instructions and material, returns no usage or native receipt,
+and cannot prove cancellation after a client timeout or disconnect.
 
 The Edit Note window builds the prompt (its words live in static/refine-defaults.js, beside the other Refine prompts) and
 posts it here; this module runs the installed Claude Code CLI once and answers the model's text or a plain error:
@@ -51,6 +55,44 @@ class WriterError(Exception):
         self.code, self.status = code, status
 
 
+# @beacon[
+#   id=note-writer@parse_choice,
+#   slice_labels=opc-pane,opc-boom,
+#   kind=ast,
+#   comment=Parse every sealed caller's shared Claude or crunch-enabled OpenCode model and effort grammar; preserve legacy levels and reject conflicting embedded effort without inventing a second writer selection rule.,
+# ]
+def parse_choice(value, default_effort='high'):
+    """The sealed writer's model grammar; the public OpenCode stopgap is crunch-gated."""
+    text = str(value or '').strip()
+    model, sep, effort = text.rpartition(':')
+    if not sep:
+        model, effort = text, default_effort
+    model, effort = model.strip().removeprefix('anthropic/'), effort.strip().lower()
+    if '/' in model:
+        from claude_crunch import policy
+        from oc_client import parse_model_ref
+        if policy().get('sealed_opencode') is not True:
+            raise ValueError('use a Claude model id; the OpenCode sealed stopgap is not enabled')
+        ref = parse_model_ref(model)
+        embedded = ref.get('variant')
+        if embedded and sep and embedded != effort:
+            raise ValueError('model thinking conflicts with the supplied level')
+        effort = embedded or effort
+        model = f"{ref['providerID']}/{ref['id']}"
+    elif not MODEL.fullmatch(model):
+        raise ValueError('use a Claude model id or an enabled provider/model reference')
+    if effort not in EFFORTS:
+        raise ValueError('thinking must be one of ' + ', '.join(EFFORTS))
+    return model, effort
+
+
+@dataclass(frozen=True, slots=True)
+class OpenCodeRoute:
+    """Requested public model route, not a captured credential or a native receipt."""
+    model: str
+    backend: str = 'opencode'
+
+
 @dataclass(frozen=True, slots=True)
 class WriterRoute:
     """An in-memory writer choice, not a host ticket or a serializable run field."""
@@ -71,10 +113,13 @@ class WriterRoute:
 #   id=opc-pane@capture_route,
 #   slice_labels=opc-pane,opc-boom,opc-claude-seats,
 #   kind=ast,
-#   comment=Capture one selected account and owner-only annual revision for the sealed writer. If local capture is unavailable, verify the same selected folder's monthly Max route and warn. The Boom can carry this object from early quota admission to the one print spawn without saving it.,
+#   comment=Capture the requested OpenCode route without Claude account reads when the crunch stopgap is enabled; otherwise retain the selected Claude account annual revision and verified monthly fallback through admission and print spawn.,
 # ]
-def capture_route(*, select=None, cli=None, base_env=None, gate=None, gone=None, deadline=None, clock=time.monotonic):
-    """Keep one launch selection; only a failed local annual capture can select the verified monthly fallback."""
+def capture_route(*, model=None, select=None, cli=None, base_env=None, gate=None, gone=None, deadline=None, clock=time.monotonic):
+    """Keep the requested OpenCode route or one exact Claude selection and its verified fallback."""
+    if model and '/' in model:
+        selected, _ = parse_choice(model)
+        return OpenCodeRoute(selected)
     try:
         account = capture_selection(for_launch=True) if select is None else select()
     except RuntimeError:
@@ -201,19 +246,23 @@ def _unsealed(init, *, annual_auth=None, monthly_identity=None):
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=One sealed print call for Edit Note and the Boom. Use one captured route for annual native status and print, requiring the literal subscription seal and a successful result without affirmative route contradictions. Spawn under the shared transition gate, with stdin and no tools or persistence; cancellation and timeout stop the process group. Return useful text and safe provenance, never raw diagnostics.,
+#   comment=Dispatch through the captured Claude print route or the crunch-gated public OpenCode stateless text route. The latter combines instructions and material without tools MCP or session history and reports unavailable usage and cancellation honestly; never substitute a tool-enabled turn.,
 # ]
 def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None, workdir=None, select=None,
           gate=None, base_env=None, clock=time.monotonic, route=None):
-    """Run one call on the captured route; return text and the actual seal witness or a safe WriterError."""
-    if not isinstance(model, str) or not MODEL.fullmatch(model):
-        raise WriterError(400, 'schema', 'model must be a Claude model id (claude-opus-5-5, claude-sonnet-5-5, …)')
+    """Run on the selected route and return truthful route evidence or a safe WriterError."""
     if effort not in EFFORTS:
         raise WriterError(400, 'schema', 'thinking must be one of ' + ', '.join(EFFORTS))
+    try:
+        model, effort = parse_choice(f'{model}:{effort}')
+    except (ValueError, TypeError):
+        raise WriterError(400, 'schema', 'model must be a Claude model id or an enabled OpenCode provider/model') from None
     if not isinstance(system, str) or not system.strip() or len(system.encode('utf-8')) > SYSTEM_LIMIT or '\0' in system:
         raise WriterError(400, 'schema', 'the system prompt must be text up to 64 KiB')
     if not isinstance(user, str) or not user.strip():
         raise WriterError(400, 'schema', 'the prompt is empty')
+    if '/' in model:
+        return _write_opencode(system, user, model, effort, gone=gone, limit=limit, clock=clock, route=route)
     cli, gate = cli or CLI, gate or transition_lock
     started = clock()
     if route is None:
@@ -348,3 +397,42 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
                                   'cache_creation_input_tokens')},
             'route': {'apiKeySource': init['apiKeySource'], 'tools': len(init.get('tools') or []),
                       'mcpServers': len(init.get('mcp_servers') or [])}}
+
+
+# @beacon[
+#   id=note-writer@_write_opencode,
+#   slice_labels=opc-pane,opc-boom,
+#   kind=ast,
+#   comment=Use only public experimental stateless text generation on an explicit model and effort for the crunch stopgap; combine supplied instructions and material and return requested-route evidence. Usage and native receipt ids are unavailable; client timeout does not prove server cancellation.,
+# ]
+def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
+    """No session or agent turn is created; preserve the public route's actual limitations."""
+    from background_seat_policy import check_launch
+    from oc_client import oc_request, parse_model_ref
+    import gpt62_launch_guard
+    ref = parse_model_ref(model)
+    ref['variant'] = effort
+    check_launch(model=ref, launcher='oc_view.sealed')
+    gpt62_launch_guard.check_launch(ref)
+    if route is not None and (not isinstance(route, OpenCodeRoute) or route.model != model):
+        raise WriterError(502, 'route', 'the writer route does not match its requested OpenCode model')
+    if gone is not None and gone():
+        raise WriterError(499, 'gone', 'the page went away; no call started')
+    started = clock()
+    prompt = system + '\n\n--- User material ---\n\n' + user
+    try:
+        code, answer = oc_request('POST', '/api/experimental/generate/text',
+                                  {'model': ref, 'prompt': prompt}, timeout=limit)
+    except Exception:
+        raise WriterError(502, 'opencode', 'the OpenCode call could not be read; server completion is unknown') from None
+    if gone is not None and gone():
+        raise WriterError(499, 'gone', 'the page went away; the stateless call has no native cancellation receipt')
+    text = answer.get('text') if isinstance(answer, dict) else None
+    if code != 200 or not isinstance(text, str) or not text.strip():
+        raise WriterError(502, 'opencode', f'OpenCode returned no usable text (HTTP {code})')
+    return {'text': text, 'model': model, 'effort': effort, 'account': None,
+            'seconds': round(clock() - started, 1), 'durationMs': None, 'usage': {},
+            'route': {'backend': 'opencode', 'operation': 'experimental.generate.text',
+                      'stateless': True, 'tools': 0, 'mcpServers': 0, 'system': 'combined prompt',
+                      'modelEvidence': 'requested', 'usageAvailable': False,
+                      'cancellation': 'no native cancellation receipt; server completion after disconnect is unknown'}}

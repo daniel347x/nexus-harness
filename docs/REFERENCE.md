@@ -546,6 +546,17 @@ reviewed, approved, sent). `--no-summary` leaves the account out: none is shown 
 model or agent runs, a question or tool mode included (every other account option yields to it), while
 `-v` still shows the rest of each block at once; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the standing account's sealed
 writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question).
+During the Claude crunch, `sealed_models` in `config/claude-crunch.json` chooses
+ordinary `openai/gpt-6.1-sol` for the standing writer and selector at xhigh and
+the ask checker at high. Explicit flags and their environment overrides still
+win. `sealed_opencode: true` enables only OpenCode's public
+`experimental.generate.text` stopgap: one stateless combined prompt, explicit
+model and effort, no tools, MCP or session history. Its reply has no usage,
+resolved-model echo or native receipt id; records identify the requested route,
+not a captured account. A client timeout or closed page does not prove server
+cancellation. No automatic retry or Claude fallback is added by the harness.
+Removing those settings restores the existing Claude choices and print route.
+
 `--research-agent AGENT` or `OC_VIEW_RESEARCH_AGENT` selects the gatherer for standing-account builds over the
 budget and for every question (the `boom_gatherers` ladder, initially Grok 4.7 xhigh, then GLM 5.4 max;
 while `config/claude-crunch.json` names a ladder, its rungs replace the page's for the boom: Dan's Claude-less days,

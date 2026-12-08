@@ -11,6 +11,8 @@ there means "as before", and a failed read is an empty policy.
                          (`ladders`): the boom's seat choice then runs unchanged on them
     desk_reports_auto    false while a Desk finish starts no automatic report writer (`desk_reports_auto`)
     memory_seats         temporary registered quick-agent choices below the memory user's overlay
+    sealed_models        standing, selector and checker choices for the public stateless stopgap
+    sealed_opencode      true enables that public route; absent keeps the unchanged Claude writer
 """
 from __future__ import annotations
 
@@ -82,3 +84,10 @@ def desk_reports_auto() -> bool:
     reports but starts no writer, and the bare `oc.sh desk explain` (the owed backlog) waits; named ruling ids are
     asked for and still write."""
     return policy().get("desk_reports_auto") is not False
+
+
+def sealed_model(role: str, default: str) -> str:
+    """A temporary sealed-call model below explicit flags and environment values."""
+    values = policy().get("sealed_models")
+    value = values.get(role) if isinstance(values, dict) else None
+    return value.strip() if isinstance(value, str) and value.strip() else default

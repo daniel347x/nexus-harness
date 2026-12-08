@@ -3922,6 +3922,19 @@ the existing note and accepted blocks stay recoverable. It stops after 300 s, wh
 closes), or on any failure, killing its process group. A running call holds `start.sh restart` like a Send. Activation
 requires the approved quiet pane restart, then reload of the desktop pane and `/m`.
 
+**Temporary OpenCode route for the boom:** while `config/claude-crunch.json`
+enables `sealed_opencode`, the same `note_writer.write` entry also accepts an
+explicit `provider/model` and effort. It calls only the public stateless
+`POST /api/experimental/generate/text`, with supplied instructions followed by
+the user material in one prompt: no tools, MCP, session or transcript. This is
+not the exact Claude print contract. The public route returns text only, so
+usage and account remain unavailable, the model is labelled requested rather
+than independently echoed, and no native receipt id is invented. A client
+timeout or closed page cannot prove the server cancelled the call. The
+ordinary Edit Note model choice is unchanged; the boom's temporary standing,
+selector and checker choices come from `sealed_models`. The in-process writer
+and boom bridge need the approved App restart before this Python change is live.
+
 **The message in view** (`messageView` in `note-editor.js`, `.opc-msg` in `note-editor.css`, shared by this window and the reply view): a window on a
 starred or retained item, and every reply, shows the message it answers while he answers it, rendered as the conversation renders it (`opcMessageMarkdown`, GFM as
 written, not a note's line breaks), whole, in its own scroller. **Desktop:** the panel takes the page's whole size (up to 1560 × 1240), the message beside the working

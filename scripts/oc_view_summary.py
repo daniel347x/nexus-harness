@@ -105,14 +105,22 @@ contains no deterministic live-message appendix. Size and format the replacement
 
 
 def model_choice(value=None) -> tuple[str, str]:
-    """Keep the one existing model/effort owner, including its unsuffixed medium fallback."""
-    text = (value or os.environ.get("OC_VIEW_SUMMARY_MODEL") or DEFAULT_MODEL).strip()
-    model, _, effort = text.partition(":")
-    return model, effort or "medium"
+    """Explicit value and environment win over the reversible crunch model and existing default."""
+    from claude_crunch import sealed_model
+    text = (value or os.environ.get("OC_VIEW_SUMMARY_MODEL") or sealed_model("standing", DEFAULT_MODEL)).strip()
+    return sealed_choice(text, "medium")
+
+
+def sealed_choice(value, default_effort):
+    """Parse through the shared writer's grammar, independently of an injected generation callable."""
+    if str(PANE) not in sys.path:
+        sys.path.append(str(PANE))
+    from note_writer import parse_choice
+    return parse_choice(value, default_effort)
 
 
 def _writer():
-    """The Manager App's sealed, tool-free, no-persistence Max writer, imported without editing the App."""
+    """The shared one-shot writer, including its reversible public OpenCode stopgap."""
     if str(PANE) not in sys.path:
         sys.path.append(str(PANE))
     import note_writer
@@ -123,10 +131,12 @@ def _writer():
 #   id=oc-view-summary@quota_check,
 #   slice_labels=opc-boom,opc-claude-seats,
 #   kind=ast,
-#   comment=Standing account admission reads the shared quota for the writer's exact captured route without a host seat cap, from the host's quota rows for every login (oc_backend.quota_rows: record-shaped, never an inventory). The tool answering agent keeps its existing unbound precheck; unknown is not a refusal.,
+#   comment=Admit the captured writer route: OpenCode stateless calls skip Claude quota and account state while Claude keeps its exact annual or monthly check. Tool answering agents retain their unbound precheck and unknown remains distinct from refusal.,
 # ]
 def quota_check(*, route=None) -> tuple[str | None, str]:
     """Check the bound standing writer, or keep the existing unbound precheck for a tool answering agent."""
+    if getattr(route, "backend", None) == "opencode":
+        return None, "OpenCode stateless writer; Claude quota is not used"
     annual = route is not None and route.annual is not None
     try:
         import oc_backend
@@ -284,23 +294,19 @@ def _asked(at) -> str:
 
 
 def combiner_choice(value=None) -> tuple[str, str]:
-    """Tool mode's combiner model and level from MODEL[:EFFORT] (TOOL_COMBINER_MODEL when absent; an unsuffixed model
-    takes xhigh). The combiner is a sealed call on Max, so anything but a Claude id and a writer level raises ValueError."""
-    text = str(value or TOOL_COMBINER_MODEL).strip()
-    model, _, effort = text.partition(":")
-    effort = (effort or "xhigh").strip().lower()
-    if not re.fullmatch(r"claude-(?:opus|sonnet|haiku|fable)-[0-9]+(?:-[0-9]+)*", model.strip()) \
-            or effort not in ("low", "medium", "high", "xhigh", "max"):
-        raise ValueError(f"invalid combiner model {text!r}: use a Claude model id with an optional level "
-                         "(low, medium, high, xhigh, max), e.g. claude-opus-5-5:xhigh")
-    return model.strip(), effort
+    """The selector's existing model owner, using the common sealed grammar and reversible crunch choice."""
+    from claude_crunch import sealed_model
+    try:
+        return sealed_choice(value or sealed_model("selector", TOOL_COMBINER_MODEL), "xhigh")
+    except ValueError as error:
+        raise ValueError(f"invalid combiner model: {error}") from None
 
 
 # @beacon[
 #   id=oc-view-summary@combine_questions,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The foreground question combiner's one sealed Max call captures its own writer route without standing quota admission. It reads whole earlier answers at its own model and level and chooses by number, never rewriting: a base (the earlier question the new one repeats or nearly repeats) and the related ones (whose answers looked into what it asks; a mere mention never counts), COMBINER_RULES ([ap:NO3P6I] §1.7, E3's Fix B [ap:KLWN5E]); it returns {base, related} as keys, the base never in related, related oldest first, and also reads the older {related} reply. When an agent's question (any asker but Dan: oc_view_cache.agent_asker) is a candidate or the new one, every question is marked with who asked it and a bare reference in Dan's own question prefers his own antecedent (COMBINER_ASKERS).,
+#   comment=Select a base and related earlier questions by number through the shared one-shot writer on the chosen model and effort; preserve whole-answer reading asker labels COMBINER_RULES and the existing structured result without rewriting earlier answers.,
 # ]
 def combine_questions(hint, candidates, model, *, title=None, effort="xhigh", write=None, author=False,
                       asker=None) -> dict:

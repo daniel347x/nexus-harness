@@ -2191,7 +2191,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One check or build preserves cache cadence private standing writer quota and publication. Adopt claimed boom seat rows on owner restart; a deliberately new full-owed cycle archives those rows and clears its seat choices. Tool answers keep their delta and question record paths; a lost sealed call is never replayed and answer nodes never fail the stored answer.,
+#   comment=Preserve cache cadence and publication while binding a new standing call to its selected Claude or OpenCode route before quota; adopt existing seat rows and never replay a lost sealed call. Tool answer delta paths and local publication remain unchanged.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
                    answerer=None, sources=None, bind_quota=False):
@@ -2302,7 +2302,9 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             route = None
             if writer is None:
                 from oc_view_summary import _writer, summarize_one
-                route = await asyncio.to_thread(_writer().capture_route)
+                model = run["configuration"]["model"]
+                route = await asyncio.to_thread(_writer().capture_route,
+                                                 **({"model": model} if "/" in model else {}))
             refusal, quota_line = await asyncio.to_thread(quota, **({"route": route} if bind_quota and route else {}))
             _save_run(cache, run, quota=quota_line)
             if refusal:

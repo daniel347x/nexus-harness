@@ -2134,7 +2134,7 @@ def _tool_size(value):
 
 
 def _combiner_model(value):
-    """--combiner-model MODEL[:EFFORT] → "model:effort" by oc_view_summary.combiner_choice (a Claude model id, xhigh
+    """--combiner-model MODEL[:EFFORT] → "model:effort" by the sealed writer's common grammar, xhigh
     when unsuffixed); anything else is the flag's argparse error."""
     from oc_view_summary import combiner_choice
     try:
@@ -2147,7 +2147,7 @@ def _combiner_model(value):
 
 def _check_model(value):
     """--check-model MODEL[:EFFORT] → "model:effort" by oc_ask.check_choice, the rule the agents' own oc.sh ask calls
-    apply (a Claude model id, xhigh when unsuffixed); anything else is the flag's argparse error."""
+    apply (a Claude id or enabled OpenCode reference, xhigh when unsuffixed); anything else is the flag's argparse error."""
     import oc_ask
     if not str(value or "").strip():
         raise argparse.ArgumentTypeError(f"a Claude model id is required, e.g. {oc_ask.CHECK_MODEL}")
@@ -2173,7 +2173,7 @@ def _sealed_model(ap, value, twin, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Route --usage to the local ledger before loading any summary options. Otherwise route history, selectors and find, the standing account with -v, and tool questions for one named program. Prose flags share the file/stdin funnel; question-key normalization stays with normalize_hint. --standalone is ignored with one line, --no-summary wins and --wait-on restores the receipt without resending.,
+#   comment=Route usage before summary options and otherwise retain history selectors standing accounts and tool questions; explicit sealed-model flags and environment values precede reversible crunch choices. Keep question normalization and wait-on receipt restoration without resending.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route usage, selectors and accounts; load literal prose through the shared funnel."""
@@ -2354,9 +2354,11 @@ def main(argv: list[str] | None = None) -> None:
                      "has --combiner-model")
         from oc_ask import CHECK_MODEL
         # Each sealed call's model: the flag, else its OC_VIEW_* twin, else the default; the run records what was used.
+        from claude_crunch import sealed_model
         args.combiner_model = _sealed_model(ap, args.combiner_model, "OC_VIEW_COMBINER_MODEL", _combiner_model,
-                                            TOOL_COMBINER_MODEL)
-        args.check_model = _sealed_model(ap, args.check_model, "OC_VIEW_CHECK_MODEL", _check_model, CHECK_MODEL)
+                                            sealed_model("selector", TOOL_COMBINER_MODEL))
+        args.check_model = _sealed_model(ap, args.check_model, "OC_VIEW_CHECK_MODEL", _check_model,
+                                        sealed_model("checker", CHECK_MODEL))
     args.lines_explicit = any(a == "--lines" or a.startswith("--lines=") for a in argv)
     if args.recent < 0 or args.lines < 1 or args.conductors < 1 or args.finished < 0:
         ap.error("--recent/--finished must be nonnegative and --lines/--conductors must be positive")

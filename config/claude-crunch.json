@@ -16,5 +16,11 @@
   "memory_seats": {
     "desk": {"agent": "quick-grok47sub-xhigh", "effort": "xhigh"},
     "proxy": {"agent": "quick-grok47sub-high", "effort": "high"}
+  },
+  "sealed_opencode": true,
+  "sealed_models": {
+    "standing": "openai/gpt-6.1-sol:xhigh",
+    "selector": "openai/gpt-6.1-sol:xhigh",
+    "checker": "openai/gpt-6.1-sol:high"
   }
 }

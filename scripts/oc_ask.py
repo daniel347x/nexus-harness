@@ -592,21 +592,19 @@ def combined(texts: list[str]) -> str:
 
 # ----------------------------------------------------------------------------- the answer checker and the context guard
 
-CLAUDE_MODEL = re.compile(r"claude-(?:opus|sonnet|haiku|fable)-[0-9]+(?:-[0-9]+)*")   # = note_writer.MODEL
-CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")                           # = note_writer.EFFORTS
-
-
 def check_choice(value: str | None) -> tuple[str, str]:
-    """--check-model, else OC_ASK_CHECK_MODEL, else CHECK_MODEL → (model, effort): MODEL[:EFFORT] with a Claude model id
-    (an unsuffixed one at xhigh). Anything else is Refused (exit 4, never argparse's 2, which callers read as "not
-    yet"): the checker is a sealed call on Max."""
-    text = (value or os.environ.get("OC_ASK_CHECK_MODEL") or CHECK_MODEL).strip()
-    model, _, effort = text.partition(":")
-    model, effort = model.strip().removeprefix("anthropic/"), (effort.strip() or "xhigh").lower()
-    if not CLAUDE_MODEL.fullmatch(model) or effort not in CLAUDE_EFFORTS:
-        raise Refused(f"--check-model {text!r} is not a Claude model id with a Claude Code level (MODEL[:EFFORT], for "
-                      f"example {CHECK_MODEL}): the answer checker runs on Max only")
-    return model, effort
+    """Explicit value and environment precede the crunch checker choice; retain Refused for bad choices."""
+    from claude_crunch import sealed_model
+    from oc_view_summary import sealed_choice
+    text = value or os.environ.get("OC_ASK_CHECK_MODEL") or sealed_model("checker", CHECK_MODEL)
+    try:
+        return sealed_choice(text, "xhigh")
+    except ValueError as error:
+        from claude_crunch import policy
+        if policy().get("sealed_opencode") is not True:
+            raise Refused(f"--check-model {text!r} is not a Claude model id with a Claude Code level (MODEL[:EFFORT], "
+                          f"for example {CHECK_MODEL}): the answer checker runs on Max only") from None
+        raise Refused(f"--check-model {text!r}: {error}") from None
 
 
 def checker_gate(opened_turn: bool | None, notification_seen: bool) -> bool:
@@ -620,7 +618,7 @@ def checker_gate(opened_turn: bool | None, notification_seen: bool) -> bool:
 #   id=oc_ask@check_answer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The answer checker ([ap:GMOCN3] §9.4, prompt C.3): one sealed call through the boom's writer (note_writer.write, no tools, no persistence, on Max; a limit scaled like call_limit) that sees the question and the window's numbered replies with what came between (a tool call, a notification) and only selects: {"verdict": "waiting"} or {"verdict": "answered", "messages": [i, …]} naming replies that exist; any unreadable reply is waiting.,
+#   comment=Select whether the numbered reply window answers the question through the shared one-shot writer on the selected model; retain the existing raced and notified context and return only waiting or valid existing reply numbers.,
 # ]
 def check_answer(question: str, steps: list[dict], *, model: str, effort: str, write=None, raced: bool = False,
                  notified: bool = False, limit: float | None = None) -> dict:
