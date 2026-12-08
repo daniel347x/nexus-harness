@@ -128,7 +128,7 @@ in [the existing lifecycle diagram](opc-seat-lifecycle.md), not a second oracle 
 | Fact | Producer and authority | Qualification |
 | --- | --- | --- |
 | Registered, starting, initializing, ready | `Runtime.launch`, `Native.setup`; host bookkeeping and ACP setup/config replies | Ready is setup readiness, not completion or a certified MCP tool catalog. |
-| Own turn running | `Native.prompt` sets it on admitted prompt; `Runtime.hook` sets it on native `PreInvocation` | Host intent and a native hook are separate witnesses. |
+| Own turn running | `Native.prompt` sets it on admitted prompt; `Runtime.hook` sets it on native `PreInvocation`, with `turned_generation` and `turn_started_by` (`input` for an admitted unresolved receipt or active response, otherwise `runtime`) | Host intent and a native hook are separate witnesses. |
 | Own turn idle, fully idle | Native `Stop` hook and its typed `fullyIdle` field | Idle alone does not prove empty background work, delivery or a positive prompt response. |
 | Background tasks and wake pending | `Transcript.background_settlement`, native task artifacts and `SYSTEM_MESSAGE` completion, `manage_task` observations, `Native.reconcile_background_tasks` | A matched completion can make a wake due; it does not prove the wake turn finished. |
 | Final response | Correlated ACP `session/prompt` response with `stopReason == end_turn` | Receipt completion also needs an exact native input consumption witness. |
@@ -137,6 +137,55 @@ in [the existing lifecycle diagram](opc-seat-lifecycle.md), not a second oracle 
 | Gone owner | `Native.exited` or `Runtime.reconstruct`, plus `owner_evidence` | Positive frontend process absence and an unheld matching owner lock are distinct from the label `gone`. |
 | Phase done | Pure `phase` / `_phase_with_flags` over the above evidence | A settled turn can be done with an owned, still-live frontend. An unsettled gone owner is attention, never running history. |
 | Socket Result collected | `oc_agy.collection` after phase done, required delivery and an execution/input-attributed Result or PARTIAL | This is report collection, **not process collection**. It sends no close. |
+
+### Native schedule accounting (P2 H2.2)
+
+`Runtime.pre_tool` denies native `schedule` for every harness seat and records each
+denied call once, by call id and generation. `PostToolUse` proves an effective call;
+a denied pre-hook is effective only if acceptance M1 finds that the runtime ignores
+the deny (`SCHEDULE_DENY_HONOURED`). Those hook facts keep their timing and source.
+
+`Transcript.observe` retains typed `tool_names`. The one `Runtime.reconcile_owned`
+sequence, on live and observer shadow views alike, unions schedule requests by native
+step and origin generation in `schedule_scan.requests`; it never latches transcript
+requests as effective hooks. The card writer computes the nonnegative request surplus
+over denials per generation each time it builds the card.
+
+At activation and a later resume, `Runtime.scan_schedule_prefix` reads all generations'
+retained committed captures in a worker thread, including the current pre-upgrade prefix,
+then unions its result on the loop. Attach frontiers preserve the original generation
+across overlapping captures. An empty source committed nothing; a missing or short
+capture after committed rows is a lost generation (`schedule_scan.lost`), never complete
+coverage. `prefix_through` meets `live_from - 1` only after the prefix and live suffix
+join. New executions start at their first step with no prefix debt.
+
+Each task carries its origin generation and an end reason. The task reconciler ends
+an earlier generation's unresolved transcript task as `died_with_generation` only
+when that generation's close or owner evidence proves its process absent. It stays
+visible as an ended task, but is neither running work nor a pending wake. Without
+that proof the task stays running and work coverage is unknown. A new generation
+that has run no turn is idle by construction; replayed rows do not start new work.
+Both host records store the lifecycle containers (`holds`, `items`, `close`, `release`).
+Claude's record writer clears its settled span for an unreleased standing hold.
+
+### The writer's settled clock
+
+`Native.save` and the observer's buffered writes share one clock update over
+`settled(neon_card(record, source=...))`. The observation unit carries that update
+with its source and execution, and the final reconciliation saves again after
+`source.reconciled` becomes true. No reader or timer creates a span.
+
+Hooks, frames, admitted inputs and hold changes stamp `boundary_at` and restart
+the span. M7 found an idle frontend silent for 20 minutes, so output bytes alone
+also restart it; byte-only stamps are coalesced to at most once a minute.
+
+A warm adoption preserves a span only on the same boot, for the same witnessed
+frontend and unchanged channel and hook frontier. Its proved candidate survives
+R2's synthetic unfinished-source interval, but does not read settled while that
+interval stands. Actual activity or another unsettled fact ends the candidate.
+Changed boots, witnesses or unread bytes start a new span at the next settling write.
+The restore proof stays at that span's original frontier, including its settling
+frame's final atomic offset; later coalesced bytes never rewrite the proof.
 
 Protocol enums, hooks, process witnesses and strict transcript prefixes provide
 runtime-level evidence. The phase is their host projection, not a native single status
@@ -204,8 +253,9 @@ first and at most two at once, in a worker thread over its own read-only connect
 loop then writes it only if `agy_versions.version` is unchanged, giving the execution a
 new version so a `changes` reader sees publication as a change. Failures keep the mark and
 back off to 60 s; `Runtime.backfill_tick` publishes marks kept across restarts.
-`launch`, `fork`, `resume`, `load` and `close` await their own card off the loop before
+`launch`, `fork`, `resume` and `load` await their own card off the loop before
 answering the stored `state`.
+P2 H2.3's close instead answers `card/1`, `closed`, `timed_out` and `close`, with no full `state`.
 
 The context report is computed in `card_body` at publication, not stored with the
 execution record: the Conductor's ruling (DECISION [ap:MBACWL] item 1), a named deviation
@@ -305,7 +355,7 @@ retained native history, R its result history, B its batches and U its input rec
 | `send` | Exact receipt, current owner/generation, optional idle gate | Durable input receipt and execution, then scheduled prompt/control/raw writes | Yes | Durable admission followed by ACP round trip; duplicate input reads its receipt without replay. `oc_agy.deliver`, steer/ask and App Send. |
 | `_hook` | Keyed `hook_sha` duplicate lookup and the selected response; `reconcile_owned`, whose missing-hook check reads keyed open calls and a completed call's native range | Raw hook, source/native evidence, work state, open call membership, hook response and its index together, result/batch evidence; each changed write marks the card | Yes | O(1) duplicate search after one historical index build; missing-hook work follows open calls and their native ranges. The other boundary scans and proofs remain history-sized. Durable response, not a timer poll. Copied `agy_hooks.main`. |
 | `_hook_emitted` | Bound hook response and exact response hash | Hook state and emitted batch/result state | Yes | Stored batch/result updates; stdout emission is not native acceptance. Copied `agy_hooks.main`. |
-| `close` | Current record, owner, optional idle gate and process evidence | Closing/closed/timeout records; ACP close and exit evidence | Yes | Native round trip, drains and process wait, bounded by default 30 s. Explicit `oc_agy.close`; internal failed-start close uses `Native.close`. |
+| `close` | Current record, keyed source, `may_close` and witnessed process evidence | Durable closing admission, shared close task, census and release evidence | Yes | The default 30 s bounds only the caller's shielded wait. The host continues RPC (30 s), SIGTERM (10 s), SIGKILL (10 s), exit, census and release without a retry. |
 | `fork` | Source state, fork admissibility, transcript and delivery provenance | Child execution, unresolved child delivery, workspace and frontend setup | Yes | Source history/proof scan plus new native session; `oc_agy.fork` and seat fork/self-fork. |
 | `resume` | Ended owner evidence and prior native history | New generation, snapshots and attachment reconciliation; same execution/conversation | Yes | History validation and native startup via `_attach`; successful `Native.setup` arms `_watch(self).unobserved = True` so the owner observer reconciles the resumed generation with its retained transcript reference. Explicit reconnect/resume. |
 | `load` | Same attachment evidence and stored native history | Same generation machinery; suppresses loaded history as new spend | Yes | History validation and native startup via `_attach`; explicit load adapter. |
@@ -345,38 +395,62 @@ tool call, on a fresh client connection. Neither script has a periodic polling l
 
 ## What actually releases processes?
 
+P2 H2.3 ([ap:DSXMTG] rev 2.4; source checkpoints `86189821` and `b87e7042`,
+implementation record [ap:0LDEJ5]) replaces the
+cancellable `Native.close` with `close_task.run(owner, session, first_step='rpc')`.
+The branch is not live until H2's activation. Diagram A, from [ap:ITBZJE]:
+
 ```mermaid
-flowchart TD
-    End["ACP end_turn, Stop fullyIdle and required delivery settled"]
-    Done["phase done; frontend can remain owned and alive"]
-    Collect["oc_agy.collection: attributed Result returned to caller"]
-    Explicit["Explicit Runtime.close, or internal failed-start Native.close"]
-    Close["ACP session/close retires conversation worker"]
-    Front["Close local input; channel frontend also receives exact-process terminate"]
-    Exit["Native.exited: wait, drain output, release local lock, record owner evidence"]
-    Gone["Positive frontend absence and unheld owner lock"]
-    Keep["Host records, generation files and native history remain"]
-    Restart["Runtime.stop: observer descriptors/tasks only on channels"]
-    Survives["Existing native owner and its actual work state survive"]
-    End --> Done --> Collect
-    Done -.->|"No automatic close edge"| Explicit
-    Explicit --> Close --> Front --> Exit --> Gone --> Keep
-    Restart -->|"Same native frontend survives for warm attachment"| Survives
+stateDiagram-v2
+    [*] --> alive
+    alive --> settled: a boundary leaves the card settled, settled_since is set
+    settled --> alive: any native activity clears the clock
+    settled --> closing: collector. class grace elapsed, no hold, schedule coverage complete, gate re-read under the command lock
+    alive --> closing: operator close, decider recorded, same gate unless forced
+    alive --> terminating: rev 3.1. a setup failed before its first input (any branch, or found at reconstruct), decider collector
+    alive --> terminating: rev 3.1. terminate by witness. a forced close of an owner the host cannot see, its frontend confirmed alive
+    alive --> closing: rev 3.1. the final close, mode final. an item open with no native boundary for 48 h, no ordinary close possible, no hold, not a Manager, decider collector
+    closing --> terminating: session/close answered, or 30 s. stdin closed, SIGTERM to the witnessed frontend
+    terminating --> closed: exit, drains, census by binding empty
+    terminating --> killing: 10 s without exit. SIGKILL
+    killing --> closed: exit, drains, census empty
+    killing --> close_stuck: 10 s more. one item, Send still refused
+    closed --> released: release checklist done. tasks of this generation end as died_with_generation
+    released --> [*]: the next input resumes a NEW generation
 ```
 
-No idle Neon collector is wired in this baseline. `Host.lifecycle_tick` iterates
-`Host.sessions`, not `Host.antigravity.sessions`. `Runtime.stop` deliberately preserves
-channel frontends and native work; a host restart is not a reap.
-Natural exit records gone ownership, but leaves the execution and `Native` object
-registered until an explicit close or later attachment replaces/removes it.
-The setup-task dictionary also retains finished tasks; no periodic eviction exists.
+`Runtime.close` holds `command_lock` from `may_close(neon_card(...))` through the
+closing write and its durability fence, then creates the task inside that lock.
+The caller waits outside it with `wait_for(shield(task), timeout)`. A timeout changes
+only the caller's answer and `close.timed_out`; a second close returns the existing
+close, and Send refuses `closing`. Nothing reopens the generation.
+An interrupted natural-exit release also keeps the record `closing`, so reconstruction
+finishes it. The diagram's `closed` means frontend exit; `close.state` becomes `closed`
+when the release checklist is empty.
 
-`Runtime.close` reports success only after checked frontend absence and an unheld
-owner lock. That evidence is not a process-tree census: it does not independently
-prove every worker, MCP child, background tool or zombie has disappeared.
-The live lifecycle probes must establish descendant and RAM release separately.
-There is no Neon forget/retention executor here; close does not delete database rows,
-raw files, immutable result artifacts or native conversation history.
+A reconstructed close re-enters at `terminate`, never a second ACP close.
+Reconstruction marks pending acts only; failed setups are never readied, and the
+collector starts their task after serve. Both setup-failure branches close from
+`terminate` with collector / `setup_failed`; no frontend means `no_process`, or
+`abandoned` for an unwitnessed setup past its bound. Forced unknown ownership uses
+the exact frontend witness and the processes carrying its generation's binding,
+including bound lock holders, never a process with changed start ticks.
+
+Every terminal path runs `census.by_binding` on a worker thread. It detects bound
+processes, lock holders and the host's defunct children. `census.end_orphans` signals
+only the binding orphans of a frontend witnessed absent, confirming pid, start ticks
+and binding again at each signal. An old defunct child not named by a live transport
+is reaped with `waitpid`, not signalled.
+
+The release checklist names registry, generation tasks, readers, Syncer watch and
+owner-lock descriptor until each is released; `Host.lifecycle_tick` drives remaining
+entries each second. An entry outstanding five minutes after exit raises
+`release_stuck`. Natural exit needs no later operator close to release its resident
+object. A late hook is retained and raises `work_cut_by_close`.
+
+`Runtime.stop` still detaches the host observer, not native work. Close retains the
+database rows, generation files, immutable results and native conversation history;
+forget and retention remain separate work.
 
 ## Scaling and neighboring work
 

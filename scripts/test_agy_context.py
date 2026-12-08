@@ -351,9 +351,10 @@ def test_unavailable_sources_never_zero_or_foreign(tmp_path, fault):
         assert result['ok'] is False and result['occupancy'] is None
         assert result['reason'] and result['input_tokens'] is None
         if fault == 'model':
-            from claude_headless.antigravity import phase
+            from claude_headless.antigravity import work_status
             assert record['native_model_mismatch']['actual'] == 'another native model'
-            assert phase(record, Delivery(store, record).report()) == 'attention'
+            # H2.1-wire: P2 §3.3 unknown-turn/work rules precede the model-mismatch fault (rule 10).
+            assert work_status(record, Delivery(store, record).report())['phase'] == 'unknown'
         if fault == 'prefix':
             path.write_bytes(original)
             assert observer.observe(payload)['continuity_lost']

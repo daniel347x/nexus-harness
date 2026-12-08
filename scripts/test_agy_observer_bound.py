@@ -37,6 +37,7 @@ from claude_headless.agy_delivery import Delivery, canonical, sha
 from claude_headless.agy_lifecycle import LifecycleTranscript
 from claude_headless.antigravity import Native, ReconcileView, Runtime
 from claude_headless.store import Store, private_dir
+from test_neon_settled_clock import mask_clock_times
 
 NATIVE = '00000000-0000-4000-8000-0000000000aa'
 MODEL = 'gemini-4-neon-xhigh'
@@ -140,8 +141,13 @@ class Fixture:
             'tasks': {'coverage': 'complete', 'items': [
                 {'id': f'{NATIVE}/task-m{i}', 'state': 'finished', 'source': 'manage_task', 'step_index': -1,
                  'detail': 'x' * 64} for i in range(10 * scale)]},
+            'account': {'identity': 'a' * 16, 'label': 'neon:fixture', 'read_at': 1.0},
             **(record_extra or {})}
         self.store = Store(tmp_path / 'host')
+        self.store.meta_put('lifecycle.neon_gate', {
+            'state': 'open', 'epoch': 1, 'account': {'identity': 'a' * 16, 'label': 'neon:fixture'},
+            'at': 1.0, 'decider': {'kind': 'dan', 'ref': 'fixture'}, 'reason': 'fixture',
+        })
         self.store.agy_put('execution', self.sid, self.record)
         self.open()
 
@@ -149,6 +155,7 @@ class Fixture:
     def open(self, watches=None):
         self.host = SimpleNamespace(store=self.store, changed=asyncio.Event(), syncer=DeferredFiles(), warm={})
         self.runtime = Runtime(self.host)
+        self.runtime.login_account_reader = lambda: {'identity': 'a' * 16, 'label': 'neon:fixture'}
         self.runtime.OBSERVER_QUIET_S = 0
         self.runtime.watches = watches if watches is not None else {}
         record = self.store.agy_get('execution', self.sid)
@@ -218,6 +225,8 @@ class Fixture:
                 body.pop('arrival_at', None)
             if kind == 'source':
                 body.pop('observed_at', None)
+            if kind == 'execution':
+                mask_clock_times(body)  # P2 H2.2: preserve state and frontier equivalence, not sample instants.
             out[(kind, key)] = body
         return out
 

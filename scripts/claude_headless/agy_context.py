@@ -325,10 +325,10 @@ class Transcript:
     #   id=opc-neon-host@Transcript.observe,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Read the full native transcript, verify identity and committed-prefix hashes, and retain contiguous settled bytes and normalized rows. A page bound (max_rows, max_bytes) for the observer cuts only after a row or a whole parallel batch and leaves 'more to observe' pending; reconciled false is written with new rows or a changed continuity; the capture is compared up to the committed offset, a later tail is cut, and the append goes through Store.agy_raw_append. Pending or lost continuity stays explicit.,
+    #   comment=Retain the verified native prefix, exact bytes and typed tool_names. Observer pages cut after a row or whole parallel batch; reconciled false and the shared writer-clock transition accompany the observation unit, capture effects use the store seam, and pending or lost continuity stays explicit.,
     # ]
     def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
-        """Commit the exact settled prefix; seal async starts without settling their work.
+        """Commit the exact settled prefix and typed tool names; seal async starts without settling their work.
 
         ``max_rows`` and ``max_bytes`` bound one page for the observer ([ap:NQ6Z23] §5.6): a page always takes at least
         one unit (an ordinary row or a whole parallel batch), never splits a batch, and what is left stays pending
@@ -384,7 +384,10 @@ class Transcript:
             cursor = f'{self.generation}:{row_pos}:{row_end}:{digest(line)}'
             normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
                           'status': status, 'content_texts': content_texts(row.get('content')),
-                          'model': row.get('model')}
+                          'model': row.get('model'),
+                          'tool_names': [call['name'] for call in row['tool_calls']
+                                         if isinstance(call, dict) and isinstance(call.get('name'), str)]
+                                        if isinstance(row.get('tool_calls'), list) else None}
             receipt_ids = _row_receipt_ids(row)
             if receipt_ids:
                 normalized['receipt_ids'] = receipt_ids
@@ -561,6 +564,9 @@ class Transcript:
                 self.store.agy_put('native', self.sid, entry, entry['normalized']['cursor'])
             self.store.agy_put('source', self.sid, source, self.generation)
             self.record['context_epoch'] = epoch
+            # The observation unit's execution and source share this clock transition on live and shadow stores.
+            from .antigravity import _settled_clock
+            _settled_clock(self.record, source, monotonic=getattr(self, 'monotonic', None))
             self.store.agy_put('execution', self.sid, self.record)
         return source
 

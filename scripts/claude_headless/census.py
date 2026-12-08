@@ -1,0 +1,533 @@
+"""Generation-bound process evidence. Call on a worker thread, never on the host loop.
+
+``by_binding`` only detects. ``end_orphans`` has exactly one authority: a generation's
+witnessed frontend is absent, so nothing its binding descendants serve remains.
+Neither function reads or returns the private binding itself.
+"""
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import signal
+import time
+
+PROC = Path('/proc')
+NEON_LOGIN_PATH = Path.home() / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token'
+TERM_S = 10
+KILL_S = 10
+
+
+def neon_login_path(login_path=None):
+    """The one Neon shared login path constant (overridable for tests via argument or OC_NEON_LOGIN_PATH)."""
+    if login_path is not None:
+        return Path(login_path).expanduser()
+    override = os.environ.get('OC_NEON_LOGIN_PATH')
+    if override:
+        return Path(override).expanduser()
+    return NEON_LOGIN_PATH
+
+
+def _stat(pid):
+    try:
+        text = (PROC / str(pid) / 'stat').read_text()
+        end = text.rfind(')')
+        fields = text[end + 2:].split()
+        return {'pid': int(pid), 'command': text[text.find('(') + 1:end], 'state': fields[0],
+                'ppid': int(fields[1]), 'start_ticks': fields[19]}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _bound(pid, binding_hash, env_name):
+    if not binding_hash:
+        return False
+    try:
+        prefix = env_name.encode() + b'='
+        raw = (PROC / str(pid) / 'environ').read_bytes()
+        return any(part.startswith(prefix) and hashlib.sha256(part[len(prefix):]).hexdigest() == binding_hash
+                   for part in raw.split(b'\0'))
+    except OSError:
+        return False
+
+
+def _lock_holders(lock_path, processes):
+    if lock_path is None:
+        return []
+    try:
+        st = Path(lock_path).stat()
+        identity = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+        locks = (PROC / 'locks').read_text().splitlines()
+    except OSError:
+        return []
+    bound = {row['pid'] for row in processes}
+    result = {}
+    for line in locks:
+        fields = line.replace('-> ', '').split()
+        try:
+            major, minor, inode = fields[5].split(':')
+            if (int(major, 16), int(minor, 16), int(inode)) != identity:
+                continue
+            pid = int(fields[4])
+            row = _stat(pid)
+            if row:
+                result[pid] = {**row, 'binding': pid in bound}
+        except (ValueError, IndexError):
+            continue
+    return list(result.values())
+
+
+# @beacon[
+#   id=opc@census.by_binding,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=Detects processes carrying a generation's binding, its owner-lock holders and the host's defunct children; no signal. The separate end_orphans act ends only an absent frontend's binding orphans and reap_defunct reaps an old unowned child.,
+# ]
+def by_binding(binding_hash, *, env_name, lock_path=None):
+    """One /proc pass; one environ read per process. Optional lock_path adds the generation's lock holders."""
+    processes, defunct = [], []
+    try:
+        uptime = float((PROC / 'uptime').read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        uptime = time.monotonic()
+    hz = os.sysconf('SC_CLK_TCK')
+    for path in PROC.iterdir():
+        if not path.name.isdigit():
+            continue
+        row = _stat(int(path.name))
+        if row is None:
+            continue
+        if row['state'] == 'Z' and row['ppid'] == os.getpid():
+            defunct.append({**row, 'age_s': max(0, uptime - int(row['start_ticks']) / hz)})
+        if _bound(row['pid'], binding_hash, env_name):
+            current = _stat(row['pid'])
+            if current and current['start_ticks'] == row['start_ticks']:
+                processes.append(current)
+    return {'processes': processes, 'defunct_children': defunct,
+            'lock_holders': _lock_holders(lock_path, processes)}
+
+
+def binding_of(record):
+    neon = 'host_uuid' in record
+    return (record.get('context_binding_hash' if neon else 'context_binding_sha256'),
+            'AGY_CONTEXT_BINDING' if neon else 'CC_CONTEXT_BINDING')
+
+
+def lock_path(record):
+    if record.get('owner_lock_path'):
+        return record['owner_lock_path']
+    run = record.get('run_dir')
+    return Path(run) / 'owner.lock' if run else None
+
+
+def snapshot(record):
+    binding_hash, env_name = binding_of(record)
+    return by_binding(binding_hash, env_name=env_name, lock_path=lock_path(record))
+
+
+def frontend_alive(record):
+    from .host import witness
+    proof = record.get('process_witness')
+    return bool(proof and witness(proof['pid']) == proof)
+
+
+def _signal_bound(row, binding_hash, env_name, sig):
+    current = _stat(row['pid'])
+    if (not current or current['start_ticks'] != row['start_ticks'] or current['state'] == 'Z'
+            or not _bound(row['pid'], binding_hash, env_name)):
+        return False
+    try:
+        os.kill(row['pid'], sig)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _remaining(rows):
+    return [row for row in rows if (current := _stat(row['pid']))
+            and current['start_ticks'] == row['start_ticks'] and current['state'] != 'Z']
+
+
+# @beacon[
+#   id=opc@census.end_orphans,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=End only an absent frontend's binding orphans, confirming pid start ticks and binding at each SIGTERM or SIGKILL; return public outcomes for the host's orphans_ended journal and close_stuck item.,
+# ]
+def end_orphans(record):
+    """End an absent frontend's binding orphans, confirmed again at each signal; return only public outcomes.
+
+    The loop's caller journals ``orphans_ended`` with collector / census:orphans.
+    A live frontend, or one without a checkable absence, grants no act here.
+    """
+    from .host import witness
+    proof, pid = record.get('process_witness'), record.get('pid')
+    if frontend_alive(record) or (not proof and pid and witness(pid) is not None):
+        return []
+    binding_hash, env_name = binding_of(record)
+    rows = [row for row in snapshot(record)['processes'] if row['state'] != 'Z']
+    signalled = []
+    for sig, bound in ((signal.SIGTERM, TERM_S), (signal.SIGKILL, KILL_S)):
+        for row in _remaining(rows):
+            if _signal_bound(row, binding_hash, env_name, sig) and row not in signalled:
+                signalled.append(row)
+        until = time.monotonic() + bound
+        while _remaining(signalled) and time.monotonic() < until:
+            time.sleep(min(.05, max(0, until - time.monotonic())))
+    alive = {row['pid'] for row in _remaining(signalled)}
+    return [{'pid': row['pid'], 'start_ticks': row['start_ticks'],
+             'outcome': 'close_stuck' if row['pid'] in alive else 'ended'} for row in signalled]
+
+
+def reap_defunct(rows, *, live_pids=()):
+    """The host's own old zombies only, never a transport's child; waitpid is not a signal."""
+    reaped = []
+    for row in rows:
+        if row['pid'] in live_pids or row.get('age_s', 0) <= 3600:
+            continue
+        current = _stat(row['pid'])
+        if (not current or current['ppid'] != os.getpid() or current['state'] != 'Z'
+                or current['start_ticks'] != row['start_ticks']):
+            continue
+        try:
+            if os.waitpid(row['pid'], os.WNOHANG)[0]:
+                reaped.append(row['pid'])
+        except ChildProcessError:
+            pass
+    return reaped
+
+
+def _check_proc_hidepid(proc_root: Path):
+    """Return ``(hidepid_value_or_None, error_or_None)`` from ``mounts`` or ``self/mountinfo``."""
+    mounts = proc_root / 'mounts'
+    mountinfo = proc_root / 'self' / 'mountinfo'
+    real_proc = proc_root == Path('/proc')
+    for candidate, kind in ((mounts, 'mounts'), (mountinfo, 'mountinfo')):
+        try:
+            text = candidate.read_text(encoding='utf-8', errors='replace')
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return None, f'{kind}_unreadable:{type(exc).__name__}'
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            if kind == 'mounts':
+                fields = line.split()
+                if len(fields) < 4 or fields[2] != 'proc':
+                    continue
+                opts = fields[3].split(',')
+            else:
+                left, sep, right = line.partition(' - ')
+                if not sep:
+                    continue
+                rfields = right.split()
+                if not rfields or rfields[0] != 'proc':
+                    continue
+                lfields = left.split()
+                opts = (lfields[5].split(',') if len(lfields) > 5 else []) + (
+                    rfields[2].split(',') if len(rfields) > 2 else [])
+            for opt in opts:
+                if opt.startswith('hidepid='):
+                    val = opt.split('=', 1)[1].strip().lower()
+                    if val not in ('0', 'off'):
+                        return opt, None
+        return None, None
+    if real_proc:
+        return None, 'mounts_missing'
+    return None, None
+
+
+def _file_identity(path: Path):
+    try:
+        st = path.stat()
+        return {'exists': True, 'dev': st.st_dev, 'ino': st.st_ino,
+                'size': st.st_size, 'ctime_ns': st.st_ctime_ns, 'mtime_ns': st.st_mtime_ns}
+    except FileNotFoundError:
+        return {'exists': False, 'dev': None, 'ino': None, 'size': None, 'ctime_ns': None, 'mtime_ns': None}
+    except OSError as exc:
+        return {'exists': None, 'error': type(exc).__name__}
+
+
+def _proc_uid(entry: Path, proc_root: Path):
+    if proc_root != Path('/proc'):
+        status = entry / 'status'
+        try:
+            for line in status.read_text(encoding='utf-8', errors='replace').splitlines():
+                if line.startswith('Uid:'):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1])
+                    break
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+    return entry.stat().st_uid
+
+
+def _stat_at(proc_root: Path, pid: int):
+    text = (proc_root / str(pid) / 'stat').read_text(encoding='utf-8', errors='replace')
+    end = text.rfind(')')
+    fields = text[end + 2:].split()
+    return {'pid': int(pid), 'command': text[text.find('(') + 1:end], 'state': fields[0],
+            'ppid': int(fields[1]), 'start_ticks': fields[19]}
+
+
+def _agy_environ(proc_root: Path, pid: int):
+    """Read only public session/generation env vars and the SHA-256 of AGY_CONTEXT_BINDING (never raw)."""
+    session_id = None
+    generation = None
+    binding_hash = None
+    try:
+        raw = (proc_root / str(pid) / 'environ').read_bytes()
+    except OSError:
+        return session_id, generation, binding_hash
+    for part in raw.split(b'\0'):
+        if part.startswith(b'AGY_CONTEXT_EXECUTION_ID='):
+            val = part[len(b'AGY_CONTEXT_EXECUTION_ID='):].decode('utf-8', errors='replace').strip()
+            if val:
+                session_id = val
+        elif part.startswith(b'AGY_CONTEXT_GENERATION='):
+            val = part[len(b'AGY_CONTEXT_GENERATION='):].decode('utf-8', errors='replace').strip()
+            if val.isdigit():
+                generation = int(val)
+        elif part.startswith(b'AGY_CONTEXT_BINDING='):
+            val = part[len(b'AGY_CONTEXT_BINDING='):]
+            if val:
+                binding_hash = hashlib.sha256(val).hexdigest()
+    return session_id, generation, binding_hash
+
+
+def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, include_binding_hash=False):
+    root = Path(proc_root) if proc_root is not None else PROC
+    login = neon_login_path(login_path)
+    uid_self = os.geteuid() if host_uid is None else int(host_uid)
+    observed_start = time.time()
+
+    login_str = str(login)
+    try:
+        login_real = os.path.realpath(login_str)
+    except OSError:
+        login_real = login_str
+    login_name = login.name
+
+    hidepid, mount_err = _check_proc_hidepid(root)
+    complete = (hidepid is None and mount_err is None)
+    login_before = _file_identity(login)
+    if login_before.get('exists') is None:
+        complete = False
+
+    processes = []
+    holders = []
+    not_inspected = {}
+    comm_errors = []
+    fd_unread = 0
+    host_fd_unread = 0
+    uid_names = {}
+
+    def _username(uid: int) -> str:
+        name = uid_names.get(uid)
+        if name is None:
+            try:
+                name = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                name = str(uid)
+            uid_names[uid] = name
+        return name
+
+    try:
+        entries = list(root.iterdir())
+    except OSError as exc:
+        observed_end = time.time()
+        return {
+            'verdict': 'unknown', 'quiet': None, 'complete': False,
+            'reason': f'proc_unreadable:{type(exc).__name__}',
+            'processes': [], 'token_holders': [], 'not_inspected': {},
+            'fd_unread': 0, 'host_fd_unread': 0, 'comm_errors': [],
+            'login_file': {'path': login_str, 'exists': login_before.get('exists'), 'changed_during_scan': False},
+            'observed_at': {'start': observed_start, 'end': observed_end},
+            'scope': {'agy_processes': 'all_users', 'token_holders': f'uid:{uid_self}', 'observation_only': True},
+            'gate': None, 'login_account': None, 'stale': None,
+        }
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            comm = (entry / 'comm').read_text(encoding='utf-8', errors='replace').rstrip('\r\n')
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # exited during scan; not counted
+        except OSError as exc:
+            comm_errors.append({'pid': pid, 'error': type(exc).__name__})
+            complete = False
+            continue
+
+        try:
+            uid = _proc_uid(entry, root)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as exc:
+            comm_errors.append({'pid': pid, 'error': type(exc).__name__})
+            complete = False
+            continue
+        user = _username(uid)
+
+        if comm == 'agy':
+            try:
+                st_row = _stat_at(root, pid)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except (OSError, ValueError, IndexError):
+                st_row = {'ppid': None, 'start_ticks': None}
+            ppid = st_row.get('ppid')
+            parent_comm = None
+            if ppid is not None:
+                try:
+                    parent_comm = (root / str(ppid) / 'comm').read_text(
+                        encoding='utf-8', errors='replace').rstrip('\r\n')
+                except OSError:
+                    parent_comm = None
+            session_id, generation, binding_hash = _agy_environ(root, pid)
+            row = {
+                'pid': pid,
+                'start_ticks': st_row.get('start_ticks'),
+                'user': user,
+                'parent': {'pid': ppid, 'comm': parent_comm},
+                'session': session_id,
+                'generation': generation,
+                'known': None,
+                'owner': 'outside' if (session_id is None and binding_hash is None) else None,
+                'account': None,
+            }
+            if include_binding_hash:
+                row['_binding_hash'] = binding_hash
+            processes.append(row)
+
+        if uid != uid_self:
+            not_inspected[user] = not_inspected.get(user, 0) + 1
+            fd_unread += 1
+            continue
+
+        fd_dir = entry / 'fd'
+        try:
+            fd_entries = list(fd_dir.iterdir())
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            fd_unread += 1
+            host_fd_unread += 1
+            complete = False
+            continue
+
+        matched_holder = False
+        for fd_entry in fd_entries:
+            try:
+                target = os.readlink(fd_entry)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                fd_unread += 1
+                host_fd_unread += 1
+                complete = False
+                break
+            clean = target[:-10] if target.endswith(' (deleted)') else target
+            hit = (clean == login_str or clean == login_real)
+            if not hit and clean.startswith('/') and os.path.basename(clean) == login_name:
+                try:
+                    if os.path.realpath(clean) == login_real:
+                        hit = True
+                except OSError:
+                    pass
+            if not hit and login_before.get('exists') is True:
+                try:
+                    fst = os.stat(fd_entry)
+                    if (fst.st_dev, fst.st_ino) == (login_before['dev'], login_before['ino']):
+                        hit = True
+                except OSError:
+                    pass
+            if hit:
+                matched_holder = True
+                break
+        if matched_holder:
+            holders.append({'pid': pid, 'comm': comm, 'user': user})
+
+    login_after = _file_identity(login)
+    observed_end = time.time()
+    if login_after.get('exists') is None:
+        complete = False
+        login_changed = False
+    elif login_before.get('exists') is None:
+        login_changed = False
+    else:
+        login_changed = (login_before != login_after)
+
+    if processes or holders or login_changed:
+        verdict, quiet = 'no', False
+        reasons = []
+        if processes:
+            reasons.append('agy_processes_running')
+        if holders:
+            reasons.append('login_file_held')
+        if login_changed:
+            reasons.append('login_file_changed')
+        reason = ','.join(reasons)
+    elif not complete:
+        verdict, quiet = 'unknown', None
+        if hidepid is not None:
+            reason = f'proc_hidepid:{hidepid}'
+        elif mount_err is not None:
+            reason = mount_err
+        elif comm_errors:
+            reason = 'comm_unreadable'
+        elif host_fd_unread:
+            reason = 'fd_unreadable'
+        else:
+            reason = 'login_stat_error'
+    else:
+        verdict, quiet, reason = 'yes', True, None
+
+    return {
+        'verdict': verdict,
+        'quiet': quiet,
+        'complete': complete,
+        'reason': reason,
+        'processes': processes,
+        'token_holders': holders,
+        'not_inspected': not_inspected,
+        'fd_unread': fd_unread,
+        'host_fd_unread': host_fd_unread,
+        'comm_errors': comm_errors,
+        'login_file': {
+            'path': login_str,
+            'exists': login_after.get('exists'),
+            'changed_during_scan': login_changed,
+        },
+        'observed_at': {'start': observed_start, 'end': observed_end},
+        'scope': {
+            'agy_processes': 'all_users',
+            'token_holders': f'uid:{uid_self}',
+            'observation_only': True,
+        },
+        'gate': None,
+        'login_account': None,
+        'stale': None,
+    }
+
+
+# @beacon[
+#   id=opc@census.agy_processes,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=The machine's quiet reading: every process named agy, whoever started it, and the login file's holders; never from the host's records.,
+# ]
+def agy_processes(*, proc_root=None, login_path=None, host_uid=None):
+    """One pass over ``/proc/*/comm``, ``stat``, ``environ`` and host-user ``fd`` links (P2 §4.8.2 (a)).
+
+    Pure detector: signals nothing and never reads the host's records. Answers ``verdict == 'yes'``
+    (``quiet is True``) only when the scan is complete, no process of any user has exact program
+    name ``agy``, no process of the host user holds the Neon login file open, and the login file's
+    identity did not change during the scan.
+    """
+    return _agy_processes_scan(proc_root=proc_root, login_path=login_path, host_uid=host_uid,
+                               include_binding_hash=False)

@@ -1,0 +1,125 @@
+{
+  "commit": "d6e133976b009edb88c9db2db357518be097b392",
+  "tree": "49b782b6b618c131c42c56ba6b129f59077d28a5",
+  "base_commit": "59c396b968b98281ea70958a95223337ea817883",
+  "base_tree": "24b0ad9c03c11195d4a8c3c64b418f4c31c7f1b5",
+  "measurement": "M4",
+  "readings": {
+    "method": "Live scripts/lifecycle_probes/claude_probe.py run --assert L5 against a materialized .published-source.json snapshot at commit d6e13397 (base 59c396b9 + narrow collector seed-only readback fix) on an isolated scratch host with caller CLAUDE*/CC_CONTEXT_*/AGY_CONTEXT_* environment variables removed. Scratch state root meta['lifecycle.neon_gate'] was pre-seeded open read-only for the active enrolled login (neon:second, identity 7b2e9a4d1f6c8305) without touching the real login file or switching accounts, because 106 live Neon seats on the live host prevent a machine-wide neon_quiet==yes activation switch-open.",
+    "started_at": "2026-12-07T13:58:04.240259+00:00",
+    "finished_at": "2026-12-07T14:04:33.112206+00:00",
+    "sockets": {
+      "claude_first": "[ap:S1HHK1]",
+      "claude_resume": "[ap:20RBY3]",
+      "neon": "[ap:YUCJAY]"
+    },
+    "scratch_gate_bootstrap": {
+      "account": {
+        "identity": "7b2e9a4d1f6c8305",
+        "label": "neon:second"
+      },
+      "gate_state": "open",
+      "epoch": 2,
+      "real_login_modified": false,
+      "account_switched": false,
+      "fresh_root_activation_closed_separately_observed_in_m3": true
+    },
+    "host_incarnations": [
+      {
+        "incarnation": 1,
+        "pid": 1896418,
+        "commit": "d6e133976b009edb88c9db2db357518be097b392",
+        "tree": "49b782b6b618c131c42c56ba6b129f59077d28a5",
+        "departure": "SIGTERM (graceful)",
+        "exit_code": 0
+      },
+      {
+        "incarnation": 2,
+        "pid": 1917873,
+        "commit": "d6e133976b009edb88c9db2db357518be097b392",
+        "tree": "49b782b6b618c131c42c56ba6b129f59077d28a5",
+        "departure": "SIGKILL (abrupt during admitted Claude close)",
+        "exit_code": -9
+      },
+      {
+        "incarnation": 3,
+        "pid": 1943509,
+        "commit": "d6e133976b009edb88c9db2db357518be097b392",
+        "tree": "49b782b6b618c131c42c56ba6b129f59077d28a5",
+        "departure": "SIGTERM (final cleanup)",
+        "exit_code": 0
+      }
+    ],
+    "sessions": {
+      "claude": {
+        "execution_id": "cc-847bb3de-23b1-4668-8a8d-3a93d490f339",
+        "gen_1_pid": 1903930,
+        "gen_2_pid": 1930636,
+        "settled_span_wait_observations": 1,
+        "warm_restart_settled_since_before": 583527.675513328,
+        "warm_restart_settled_since_after": 583527.675513328,
+        "warm_restart_settled_since_preserved": true,
+        "abrupt_recovery_owner": "gone",
+        "final_cleanup_gone": true
+      },
+      "neon": {
+        "execution_id": "agy-e8ce9dfe-416f-4d4c-9926-bae9a2251c30",
+        "gen_1_pid": 1912585,
+        "gen_2_pid": 1938095,
+        "account_stamped": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "warm_restart_settled_since_before": {
+          "mono": 583602.42764854,
+          "boot_id": "f567f6e7-91f9-48e7-9dd6-132c25036afc",
+          "at": 1796652025.9191186
+        },
+        "warm_restart_settled_since_after": {
+          "mono": 583602.42764854,
+          "boot_id": "f567f6e7-91f9-48e7-9dd6-132c25036afc",
+          "at": 1796652025.9191186
+        },
+        "warm_restart_settled_since_preserved": true,
+        "abrupt_recovery_owner": "owned",
+        "final_cleanup_gone": true
+      }
+    },
+    "checks_passed": 21,
+    "checks_total": 21,
+    "errors": [],
+    "checks": [
+      {"name": "Only the throwaway host was replaced", "passed": true},
+      {"name": "Both isolated host incarnations ran the same published source", "passed": true},
+      {"name": "The native generation survived host departure: cc-847bb3de-23b1-4668-8a8d-3a93d490f339", "passed": true},
+      {"name": "Warm attachment did not replay semantic input: cc-847bb3de-23b1-4668-8a8d-3a93d490f339", "passed": true},
+      {"name": "The same generation is attached to the replacement host: cc-847bb3de-23b1-4668-8a8d-3a93d490f339", "passed": true},
+      {"name": "The native generation survived host departure: agy-e8ce9dfe-416f-4d4c-9926-bae9a2251c30", "passed": true},
+      {"name": "Warm attachment did not replay semantic input: agy-e8ce9dfe-416f-4d4c-9926-bae9a2251c30", "passed": true},
+      {"name": "The same generation is attached to the replacement host: agy-e8ce9dfe-416f-4d4c-9926-bae9a2251c30", "passed": true},
+      {"name": "Claude's monotonic settled span survives", "passed": true},
+      {"name": "Warm trial close: every recorded descendant is absent", "passed": true},
+      {"name": "Warm trial close: no defunct child belongs to the host", "passed": true},
+      {"name": "The abrupt trial resumed the same ID in a new generation: cc-847bb3de-23b1-4668-8a8d-3a93d490f339", "passed": true},
+      {"name": "The abrupt trial resumed the same ID in a new generation: agy-e8ce9dfe-416f-4d4c-9926-bae9a2251c30", "passed": true},
+      {"name": "The isolated host ended abruptly during an admitted close", "passed": true},
+      {"name": "Abrupt recovery used the same published host source", "passed": true},
+      {"name": "After the abrupt end the new host proves closed or alive: cc-847bb3de-23b1-4668-8a8d-3a93d490f339", "passed": true},
+      {"name": "Abrupt recovery replayed no semantic input: cc-847bb3de-23b1-4668-8a8d-3a93d490f339", "passed": true},
+      {"name": "After the abrupt end the new host proves closed or alive: agy-e8ce9dfe-416f-4d4c-9926-bae9a2251c30", "passed": true},
+      {"name": "Abrupt recovery replayed no semantic input: agy-e8ce9dfe-416f-4d4c-9926-bae9a2251c30", "passed": true},
+      {"name": "Final cleanup: every recorded descendant is absent", "passed": true},
+      {"name": "Final cleanup: no defunct child belongs to the host", "passed": true}
+    ],
+    "defect_uncovered_and_fixed": {
+      "run_1_commit": "59c396b968b98281ea70958a95223337ea817883",
+      "run_1_result": "20/21 passed; failed check #9 (Claude's monotonic settled span survives: before=null, after=582499.210200007)",
+      "root_cause": "Collector._judge_one (scripts/claude_headless/collector.py:902) gated the immediate Claude seed-only readback on code == 'work_unknown', whereas card_writer.claude_card maps background_level_unknown into work.advisories (may_close code == 'advisory') so operator closes waive it. Never-tasked Claude seats therefore never received their seed-only readback or settled_since span before warm restart.",
+      "fix_commit": "d6e133976b009edb88c9db2db357518be097b392",
+      "fix_summary": "Accepted code in ('advisory', 'work_unknown') with a per-(generation, work_revision) seed_attempted guard (no retry spin on skipped readback) and command_lock pacing, plus targeted regression test in scripts/test_collector.py (28/28 passed) and clean beacon.check (0 errors, 0 warnings)."
+    },
+    "inherited_env_names_removed_count": 26,
+    "host_running_after_cleanup": false
+  },
+  "pass": true
+}

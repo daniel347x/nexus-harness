@@ -210,7 +210,7 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
 #   id=opc@build,
 #   slice_labels=opc-claude-host-sessions,opc-claude-restart,
 #   kind=ast,
-#   comment=Rebuilds the exact channels generation at committed offsets without replay; a proved-live same-boot process can retain its valid monotonic settled span while gap work and blockers still reset it.,
+#   comment=Rebuild the exact channels generation without replay and retain a valid same-boot settled span; stdin_closed keeps its close for the shared task, while an authorization with no EOF restores readiness and records close_not_written.,
 # ]
 def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every other in-memory field
@@ -242,6 +242,7 @@ def build(host, record, alive):
                     session.settled_since = saved
             session.workflowy_invocations.restore(*invocation_facts(store, sid, generation))
             session.workflowy_bearer = workflowy_bearer(record)
+            session.adopted = True
             session.adopted_turn = alive and record.get('primary_turn_open') is not False
             if record.get('infrastructure_error'):
                 session.infrastructure_error = record['infrastructure_error']
@@ -249,10 +250,19 @@ def build(host, record, alive):
             closing = alive and store.db.execute("SELECT 1 FROM events WHERE sid=? AND generation=? "
                 "AND kind='stdin_closed' LIMIT 1", (sid, generation)).fetchone() is not None
             values = {'owner': 'host', 'state': restored_state(record, closing)}
+            if closing:
+                from session_card import _close
+                values['close'] = {**_close(record.get('close'), generation), 'state': 'closing',
+                                   'step': 'rpc', 'generation': generation}
             if alive:
                 values['observation_transition'] = None
                 if not closing:
                     values.update(close_reason=None, collected_settled_age_seconds=None, collection_proof=None)
+                    if ((record.get('close') or {}).get('state') == 'closing'
+                            or record.get('state') == 'input_closing'
+                            or record.get('state_before_infrastructure_error') == 'input_closing'):
+                        values['close'] = {'state': 'none', 'generation': generation}
+                        session.event('close_not_written', {'reason': 'no stdin_closed journal; nothing is reissued'})
                     if record.get('state_before_infrastructure_error') == 'input_closing':
                         # H1: a storage failure's release target is no close that never ended input either (147)
                         values['state_before_infrastructure_error'] = restored_state(
@@ -288,7 +298,7 @@ def build(host, record, alive):
 #   id=opc@adoption.start,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Starts what takeover built, from the top of Host.serve or an orphan recheck: a live generation's catch-up first, so it holds the Send gate before its readers run, then the session's ordinary writer, readers and exit tasks.,
+#   comment=Start the adopted generation's catch-up then ordinary I/O; a journaled stdin_closed re-enters the shared close task's wait without another end of input.,
 # ]
 def start(host):
     starting, host.adopted_starts = host.adopted_starts, []
@@ -298,6 +308,10 @@ def start(host):
             session.control_tasks.add(task)
             task.add_done_callback(session.control_tasks.discard)
         session.start()
+        if (session.record.get('close') or {}).get('state') == 'closing':
+            from . import close_task
+            session.input_ended.set()  # build proved this generation's stdin_closed; never a second EOF
+            close_task.start(host, session)
 
 
 def committed_frame(session, cursor):

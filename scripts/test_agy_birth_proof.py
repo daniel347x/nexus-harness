@@ -20,6 +20,9 @@ from claude_headless.antigravity import HOOK_EVENTS, Native, Runtime, _Watch
 from claude_headless.store import Store, private_dir
 
 
+_FIXTURE_ACCOUNT = {'identity': 'a1b2c3d4e5f60708', 'label': 'neon:personal'}
+
+
 def _birth_record(tmp_path: Path, **overrides):
     """A proved ready, never-turned Neon execution record with no transcript reference."""
     sid = str(uuid.uuid4())
@@ -51,6 +54,7 @@ def _birth_record(tmp_path: Path, **overrides):
         'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
         'labels': {'kind': 'seat'},
         'role': 'worker',
+        'account': dict(_FIXTURE_ACCOUNT),
     }
     record.update(overrides)
     return record
@@ -465,6 +469,7 @@ def test_nc1_live_native_send_refuses_birth_proof_and_keeps_work_unknown(tmp_pat
             record = _birth_record(tmp_path)
             store.agy_put('execution', record['host_uuid'], record)
             runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={}))
+            runtime.login_account_reader = lambda: dict(_FIXTURE_ACCOUNT)
             session = Native(runtime, store.agy_get('execution', record['host_uuid']), None, None)
             session.save()
             runtime.sessions[session.sid] = session
@@ -505,6 +510,7 @@ def test_nc2_birth_proof_frame_rejects_when_first_input_or_reference_lands_befor
             record = _birth_record(tmp_path, context_binding_hash=sha(binding.encode()))
             store.agy_put('execution', record['host_uuid'], record)
             runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={}))
+            runtime.login_account_reader = lambda: dict(_FIXTURE_ACCOUNT)
             runtime.OBSERVER_QUIET_S = 0
             session = Native(runtime, store.agy_get('execution', record['host_uuid']), binding, None)
             session.save()
@@ -643,6 +649,7 @@ def test_nc3_paused_birth_proof_nothing_voided_by_send_and_by_session_start_obse
             )
             store.agy_put('execution', record['host_uuid'], record)
             runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={}))
+            runtime.login_account_reader = lambda: dict(_FIXTURE_ACCOUNT)
             runtime.OBSERVER_QUIET_S = 0
             session = Native(runtime, store.agy_get('execution', record['host_uuid']), binding, None)
             session.save()

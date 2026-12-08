@@ -1,0 +1,425 @@
+{
+  "commit": "fdea35497969c06b63c4efa2126b9aca87fd5eb4",
+  "tree": "d89b0724104a55c23132a9328e8374cc11e15114",
+  "measurement": "M8",
+  "readings": {
+    "started_at_utc": "2026-12-07T12:35:57Z",
+    "scratch_root": "/tmp/opencode/2250HK/h2-5/m8/host",
+    "caller_context_stripped": true,
+    "one_scratch_seat_only": true,
+    "real_login_file_untouched_by_harness": true,
+    "intermediate_observations": [
+      {
+        "observed_at_utc": "2026-12-07T13:20:46Z",
+        "login_account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "identity_matches_before": true,
+        "login_meta": {
+          "mtime": 1796649646.4312184,
+          "mtime_utc": "2026-12-07T13:20:46Z",
+          "ino": 1316845,
+          "size": 588,
+          "top_keys": [
+            "auth_method",
+            "id_token_email",
+            "token"
+          ],
+          "token_keys": [
+            "access_token",
+            "expires_in",
+            "expiry",
+            "refresh_token",
+            "token_type"
+          ],
+          "expiry": "2026-12-07T09:20:45.43110969-05:00",
+          "expiry_epoch": 1796653245.431109,
+          "expires_in": 3599
+        }
+      },
+      {
+        "observed_at_utc": "2026-12-07T13:21:07Z",
+        "login_account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "identity_matches_before": true,
+        "login_meta": {
+          "mtime": 1796649667.0198069,
+          "mtime_utc": "2026-12-07T13:21:07Z",
+          "ino": 1316845,
+          "size": 588,
+          "top_keys": [
+            "auth_method",
+            "id_token_email",
+            "token"
+          ],
+          "token_keys": [
+            "access_token",
+            "expires_in",
+            "expiry",
+            "refresh_token",
+            "token_type"
+          ],
+          "expiry": "2026-12-07T09:21:06.02314634-05:00",
+          "expiry_epoch": 1796653266.023146,
+          "expires_in": 3599
+        }
+      },
+      {
+        "observed_at_utc": "2026-12-07T13:21:27Z",
+        "login_account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "identity_matches_before": true,
+        "login_meta": {
+          "mtime": 1796649679.7241695,
+          "mtime_utc": "2026-12-07T13:21:19Z",
+          "ino": 1316845,
+          "size": 589,
+          "top_keys": [
+            "auth_method",
+            "id_token_email",
+            "token"
+          ],
+          "token_keys": [
+            "access_token",
+            "expires_in",
+            "expiry",
+            "refresh_token",
+            "token_type"
+          ],
+          "expiry": "2026-12-07T09:21:18.729055154-05:00",
+          "expiry_epoch": 1796653278.729055,
+          "expires_in": 3599
+        }
+      },
+      {
+        "observed_at_utc": "2026-12-07T13:21:47Z",
+        "login_account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "identity_matches_before": true,
+        "login_meta": {
+          "mtime": 1796649706.8249428,
+          "mtime_utc": "2026-12-07T13:21:46Z",
+          "ino": 1316845,
+          "size": 589,
+          "top_keys": [
+            "auth_method",
+            "id_token_email",
+            "token"
+          ],
+          "token_keys": [
+            "access_token",
+            "expires_in",
+            "expiry",
+            "refresh_token",
+            "token_type"
+          ],
+          "expiry": "2026-12-07T09:21:45.827195027-05:00",
+          "expiry_epoch": 1796653305.827195,
+          "expires_in": 3599
+        }
+      },
+      {
+        "observed_at_utc": "2026-12-07T13:22:07Z",
+        "login_account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "identity_matches_before": true,
+        "login_meta": {
+          "mtime": 1796649725.117465,
+          "mtime_utc": "2026-12-07T13:22:05Z",
+          "ino": 1316845,
+          "size": 589,
+          "top_keys": [
+            "auth_method",
+            "id_token_email",
+            "token"
+          ],
+          "token_keys": [
+            "access_token",
+            "expires_in",
+            "expiry",
+            "refresh_token",
+            "token_type"
+          ],
+          "expiry": "2026-12-07T09:22:04.121924463-05:00",
+          "expiry_epoch": 1796653324.121924,
+          "expires_in": 3599
+        }
+      },
+      {
+        "observed_at_utc": "2026-12-07T13:22:27Z",
+        "login_account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "identity_matches_before": true,
+        "login_meta": {
+          "mtime": 1796649744.5020201,
+          "mtime_utc": "2026-12-07T13:22:24Z",
+          "ino": 1316845,
+          "size": 589,
+          "top_keys": [
+            "auth_method",
+            "id_token_email",
+            "token"
+          ],
+          "token_keys": [
+            "access_token",
+            "expires_in",
+            "expiry",
+            "refresh_token",
+            "token_type"
+          ],
+          "expiry": "2026-12-07T09:22:23.505297636-05:00",
+          "expiry_epoch": 1796653343.505297,
+          "expires_in": 3599
+        }
+      },
+      {
+        "observed_at_utc": "2026-12-07T13:22:47Z",
+        "login_account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "identity_matches_before": true,
+        "login_meta": {
+          "mtime": 1796649763.6705687,
+          "mtime_utc": "2026-12-07T13:22:43Z",
+          "ino": 1316845,
+          "size": 589,
+          "top_keys": [
+            "auth_method",
+            "id_token_email",
+            "token"
+          ],
+          "token_keys": [
+            "access_token",
+            "expires_in",
+            "expiry",
+            "refresh_token",
+            "token_type"
+          ],
+          "expiry": "2026-12-07T09:22:42.672251612-05:00",
+          "expiry_epoch": 1796653362.672251,
+          "expires_in": 3599
+        }
+      },
+      {
+        "observed_at_utc": "2026-12-07T13:23:07Z",
+        "login_account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "identity_matches_before": true,
+        "login_meta": {
+          "mtime": 1796649787.011242,
+          "mtime_utc": "2026-12-07T13:23:07Z",
+          "ino": 1316845,
+          "size": 589,
+          "top_keys": [
+            "auth_method",
+            "id_token_email",
+            "token"
+          ],
+          "token_keys": [
+            "access_token",
+            "expires_in",
+            "expiry",
+            "refresh_token",
+            "token_type"
+          ],
+          "expiry": "2026-12-07T09:23:06.011164516-05:00",
+          "expiry_epoch": 1796653386.011164,
+          "expires_in": 3599
+        }
+      },
+      {
+        "observed_at_utc": "2026-12-07T13:23:27Z",
+        "login_account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "identity_matches_before": true,
+        "login_meta": {
+          "mtime": 1796649801.347652,
+          "mtime_utc": "2026-12-07T13:23:21Z",
+          "ino": 1316845,
+          "size": 589,
+          "top_keys": [
+            "auth_method",
+            "id_token_email",
+            "token"
+          ],
+          "token_keys": [
+            "access_token",
+            "expires_in",
+            "expiry",
+            "refresh_token",
+            "token_type"
+          ],
+          "expiry": "2026-12-07T09:23:20.350807567-05:00",
+          "expiry_epoch": 1796653400.350807,
+          "expires_in": 3599
+        }
+      }
+    ],
+    "before_login_account": {
+      "identity": "7b2e9a4d1f6c8305",
+      "label": "neon:second"
+    },
+    "before_login_meta": {
+      "mtime": 1796646458.8399472,
+      "mtime_utc": "2026-12-07T12:27:38Z",
+      "ino": 1316845,
+      "size": 589,
+      "top_keys": [
+        "auth_method",
+        "id_token_email",
+        "token"
+      ],
+      "token_keys": [
+        "access_token",
+        "expires_in",
+        "expiry",
+        "refresh_token",
+        "token_type"
+      ],
+      "expiry": "2026-12-07T08:27:37.845840453-05:00",
+      "expiry_epoch": 1796650057.84584,
+      "expires_in": 3599
+    },
+    "scratch_host_pid": 1098069,
+    "execution_id": "agy-4d888eb2-e41d-4b13-a642-a8aebd7cf55c",
+    "native_session_id": "a633b46c-11c8-465d-abcb-fb94d0169a5a",
+    "generation": 1,
+    "record_account_at_spawn": {
+      "identity": "7b2e9a4d1f6c8305",
+      "label": "neon:second",
+      "read_at": 1796646959.2362201
+    },
+    "turn1_before_renewal": {
+      "message_uuid": "ee34cd01-05ae-4f53-8699-51e12e5a565b",
+      "sent_at": 1796646962.2681358,
+      "settled_at": 1796646966.806032,
+      "duration_s": 4.54,
+      "reply_present": true
+    },
+    "pre_turn2_login_meta": {
+      "mtime": 1796649801.347652,
+      "mtime_utc": "2026-12-07T13:23:21Z",
+      "ino": 1316845,
+      "size": 589,
+      "top_keys": [
+        "auth_method",
+        "id_token_email",
+        "token"
+      ],
+      "token_keys": [
+        "access_token",
+        "expires_in",
+        "expiry",
+        "refresh_token",
+        "token_type"
+      ],
+      "expiry": "2026-12-07T09:23:20.350807567-05:00",
+      "expiry_epoch": 1796653400.350807,
+      "expires_in": 3599
+    },
+    "pre_turn2_login_account": {
+      "identity": "7b2e9a4d1f6c8305",
+      "label": "neon:second"
+    },
+    "turn2_across_expiry": {
+      "message_uuid": "8a50052f-c4dc-4095-a391-4469f99e6658",
+      "sent_at": 1796650072.8532975,
+      "settled_at": 1796650079.9431312,
+      "duration_s": 7.09,
+      "reply_present": true
+    },
+    "after_login_meta": {
+      "mtime": 1796649801.347652,
+      "mtime_utc": "2026-12-07T13:23:21Z",
+      "ino": 1316845,
+      "size": 589,
+      "top_keys": [
+        "auth_method",
+        "id_token_email",
+        "token"
+      ],
+      "token_keys": [
+        "access_token",
+        "expires_in",
+        "expiry",
+        "refresh_token",
+        "token_type"
+      ],
+      "expiry": "2026-12-07T09:23:20.350807567-05:00",
+      "expiry_epoch": 1796653400.350807,
+      "expires_in": 3599
+    },
+    "after_login_account": {
+      "identity": "7b2e9a4d1f6c8305",
+      "label": "neon:second"
+    },
+    "turn3_post_renewal_admission": {
+      "message_uuid": "3602b29a-b85e-4bd5-98bb-398a17359fbb",
+      "sent_at": 1796650079.950397,
+      "settled_at": 1796650087.0019743,
+      "duration_s": 7.05,
+      "reply_present": true
+    },
+    "gate_status_after_renewal": {
+      "gate": {
+        "state": "open",
+        "epoch": 2,
+        "account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "at": 1796646957.9869711,
+        "decider": {
+          "kind": "dan",
+          "ref": "m8-scratch-host-seed",
+          "attested": false
+        },
+        "reason": "operator"
+      },
+      "login_account": {
+        "identity": "7b2e9a4d1f6c8305",
+        "label": "neon:second"
+      }
+    },
+    "secret_check": {
+      "login_account_keys": [
+        "identity",
+        "label"
+      ],
+      "secrets_checked_count": 4,
+      "zero_secrets_in_sqlite": true,
+      "zero_secrets_in_card": true,
+      "zero_secrets_in_login_account": true
+    },
+    "acp_log_indicators": {
+      "exists": true,
+      "line_count": 11,
+      "refresh_or_token_line_count": 0
+    },
+    "file_rewritten_overall": true,
+    "rewritten_during_scratch_seat_turn2": false,
+    "identity_identical_before_and_after": true,
+    "gate_remained_open": true,
+    "completed_at_utc": "2026-12-07T13:28:07Z",
+    "cleanup_close_ok": true,
+    "cleanup_close_finished_by": "sigterm",
+    "binding_processes_after_host_stop": 0
+  },
+  "pass": true
+}

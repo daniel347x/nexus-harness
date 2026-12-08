@@ -81,7 +81,7 @@ PAGED_OPERATIONS = ('list', 'changes', 'select', 'inputs', 'events')
 SESSION_NAMES = ('CLAUDE', 'CC_CONTEXT_', 'AGY_CONTEXT_')
 NEON_SYSTEM = ('You are a lifecycle test fixture on a scratch host, not a repository worker. Follow each user message '
                'exactly, use only the tools it names, do nothing else, and never read or write Workflowy.')
-FORCE = 'neon_read_load: this scratch host owns this exact execution; the probe closes its own seat at its end.'
+FORCE_DECIDER = {'kind': 'dan', 'ref': 'lifecycle_probe:neon_read_load', 'attested': False}
 BROAD_RUN = ['bash', 'scripts/run_tests.sh', '--parallel', '8', 'scripts', '--ignore=scripts/test_opencode_server.py',
              '--ignore=scripts/oc_mcp_silence_test.py']
 THRESHOLDS = {
@@ -876,7 +876,7 @@ def close_seats(host, load, kit):
         except OSError:
             pass
         ok, answer = host.ask('cleanup', 'antigravity', operation='close', execution_id=eid, only_if_idle=False,
-                              force=True, authority=FORCE, timeout=30.0)
+                              force=True, decider=FORCE_DECIDER, timeout=30.0)
         out['neon_close'] = answer if ok else {'refused': answer.get('error')}
     cid = load.claude.get('execution_id')
     if cid:

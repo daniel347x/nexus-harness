@@ -4189,7 +4189,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         agy_ops = health.get('antigravity_operations') or []
         forget = 'forget' in implemented
         forget_neon = 'forget_neon' in implemented
-        host_caps = {'forget': forget, 'forget_neon': forget_neon,
+        hold_advertised = 'hold' in implemented
+        host_caps = {'forget': forget, 'forget_neon': forget_neon, 'hold': hold_advertised,
                      'export_original': 'export_original' in agy_ops,
                      'antigravity_operations': list(agy_ops),
                      'state_root': health.get('state_root')}
@@ -4839,7 +4840,7 @@ def _moved_since_verified(con, sources, rows, removed):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions across Claude, OpenCode and Neon: serialize maintenance, not captures. Lock each removal closure through fresh verification, originals, deletion/forget (Claude and Neon route to Host.forget; Neon observes tombstone card forgotten without pending) and stamping; reread OpenCode time.updated just before DELETE. Pack a program's bookkeeping after all its conversations are observed trimmed.,
+#   comment=The ONE trim executor for prune/sweep/sessions across Claude, OpenCode and Neon: serialize maintenance, not captures. Lock each removal closure through fresh verification, originals, deletion/forget (Claude and Neon route to Host.forget passing History's typed decider('history', 'trim:<plan id>') when hold is advertised; Neon observes tombstone card forgotten without pending) and stamping; reread OpenCode time.updated just before DELETE. Pack a program's bookkeeping after all its conversations are observed trimmed.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
@@ -5005,7 +5006,11 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                             result['deleted'].extend(_mark_pruned(con, removed))
                     else:
                         try:
-                            answer = host.call('forget', execution_ids=[row['id']], wait=True)   # an explicit control
+                            forget_kwargs = {}
+                            if plan.get('host', {}).get('hold'):
+                                from session_card import decider as card_decider
+                                forget_kwargs['decider'] = card_decider('history', f'trim:{Path(path).stem}')
+                            answer = host.call('forget', execution_ids=[row['id']], wait=True, **forget_kwargs)   # an explicit control
                         except Exception as error:
                             from claude_headless.errors import UNKNOWN_METHOD, error_code
                             if error_code(error) != UNKNOWN_METHOD or getattr(error, 'lost', False):

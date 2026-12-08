@@ -93,6 +93,7 @@ native = str(uuid.uuid4())
         self.host = Host(self.tmp_path / 'host', self.tmp_path / 'host.sock',
                          launch_builder=lambda **kwargs: None, auth_check=lambda: {},
                          agy_launch_builder=self.builder)
+        self.host.antigravity.login_account_reader = lambda: {'identity': 'a' * 16, 'label': 'neon:fixture'}
         await self.start()
 
     async def finish(self):
