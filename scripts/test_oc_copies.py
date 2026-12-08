@@ -601,7 +601,7 @@ def test_history_pipeline_reports_all_late_failures_after_hit_cap(copies, monkey
     copies.con.execute('DELETE FROM bodies WHERE key=?', (keys[1],))
     assert run_search(monkeypatch, '--grep', 'uniquely', '--max-hits', '1') == 0
     out = capsys.readouterr().out
-    assert '1 hit(s) shown' in out and 'stopped at --max-hits 1' in out
+    assert '1 hit(s) shown' in out and '+2 more hits · --all' in out
     assert '2 conversation(s) could not be read' in out and out.index(keys[0]) < out.index(keys[1])
     assert 'body-corrupt' in out and 'body-missing' in out
     assert 'out of 2 session(s) searched: 0 live, 2 History, 0 full original' in out
