@@ -500,7 +500,7 @@ def publish_manager_prompt(text: str, path: Path | None = None) -> str:
 #   id=opc@compose_manager_prompt,
 #   slice_labels=opc-basic,opc-manager,opc-runtime-code,
 #   kind=ast,
-#   comment=Composes native Manager doctrine from agents/agent/manager.md (currently MANAGER_PATH in the caller process's startup snapshot, including in-process Manager App launches); a drifted anchor skips its override with a loud DOCTRINE DRIFT warning (never a refusal), surviving explicit opencode-only doctrine markers warn; strict mode rejects both.,
+#   comment=Composes native Manager doctrine from agents/agent/manager.md (startup-pinned MANAGER_PATH in the caller process's snapshot, including in-process Manager App launches, due to exact-anchor BODY_OVERRIDES and in-code NATIVE_RUNTIME coupling); a drifted anchor skips its override with a loud DOCTRINE DRIFT warning (never a refusal), surviving explicit opencode-only doctrine markers warn; strict mode rejects both.,
 # ]
 def compose_manager_prompt(*, strict: bool = False) -> dict:
     """Compose the body-only native Manager prompt; doctrine drift warns loudly, never refuses.
@@ -548,7 +548,7 @@ def compose_manager_prompt(*, strict: bool = False) -> dict:
 #   id=opc-manager@compose_agy_manager_prompt,
 #   slice_labels=opc-manager,opc-claude-seats,opc-runtime-code,
 #   kind=ast,
-#   comment=Compose the existing Manager doctrine from agents/agent/manager.md (currently MANAGER_PATH in the caller process's startup snapshot) for native systemPrompt.append using the shared exact-anchor override machinery; native tools, isolated absolute paths, script workers, self-fork and qualified advisory context replace runtime mechanics without another persona source.,
+#   comment=Compose the existing Manager doctrine from agents/agent/manager.md (startup-pinned MANAGER_PATH in the caller process's snapshot due to exact-anchor AGY_MANAGER_OVERRIDES and in-code AGY_MANAGER_RUNTIME coupling) for native systemPrompt.append using the shared exact-anchor override machinery; native tools, isolated absolute paths, script workers, self-fork and qualified advisory context replace runtime mechanics without another persona source.,
 # ]
 def compose_agy_manager_prompt(*, strict: bool = False, source: Path | None = None) -> dict:
     """Return the native Manager overlay and source hashes; no launch, account change or global install."""

@@ -218,6 +218,16 @@ def test_bound_snapshot_oc_ask_constant_and_claims_emit_canonical_while_ingest_s
     claims_mod._ingest("1,2")
     assert seen == [["bash", str(snap / "scripts" / "oc.sh"), "mem", "ingest", "--levels", "1,2", "--no-embed"]]
 
+    # engine/seats/batch.LAUNCHER resolves canonical scripts/oc.sh (Desk-411 Cause 1, EW9074).
+    import engine.seats.batch as real_batch
+    snap_batch = snap / "scripts" / "engine" / "seats" / "batch.py"
+    snap_batch.parent.mkdir(parents=True, exist_ok=True)
+    snap_batch.write_text((SCRIPTS_DIR / "engine" / "seats" / "batch.py").read_text(encoding="utf-8"), encoding="utf-8")
+    from published_source import stable_entry
+    assert str(stable_entry("scripts/oc.sh", origin=snap_batch)) == str(expected_oc)
+    assert str(snap) not in str(stable_entry("scripts/oc.sh", origin=snap_batch))
+    assert real_batch.LAUNCHER.endswith("/scripts/oc.sh")
+
 
 def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_path, monkeypatch, capsys):
     """Covers shlex.quote prompt builders, shlex.join command builders, receipt start_argv, and rearm writers."""
@@ -432,6 +442,7 @@ REQUIRED_STABLE_WRITERS: dict[str, tuple[str, ...]] = {
     "oc_archive_cut.py": ("print_next_calls",),
     "conductor_bookkeeping.py": ("_wait_target", "BookkeepingRuntime.__init__"),
     "oc_ask.py": ("<module>",),
+    "engine/seats/batch.py": ("<module>",),  # Desk offer launcher (EW9074)
 }
 
 # Explicit same-snapshot internal child subprocess allowlist (§6.4 / §14 Over-correction counterweight).
@@ -443,7 +454,6 @@ INTERNAL_SUBPROCESS_ALLOWLIST: dict[tuple[str, str], str] = {
     ("oc_desk.py", "cmd_finish"): 'REPO / "scripts/oc.sh"',
     ("oc_desk.py", "explain_door"): 'REPO / "scripts/oc.sh"',
     ("oc_switchboard.py", "run_verb"): 'Path(__file__).with_name("oc.sh")',
-    ("engine/seats/batch.py", "<module>"): 'parents[2] / "oc.sh"',
     ("memory/claims.py", "_ingest"): 'REPO / "scripts/oc.sh"',
     ("oc_relay.py", "spawn_owner"): 'Path(__file__).with_name("oc.sh")',
     ("oc_relay.py", "Runtime.ledger"): 'Path(__file__).with_name("oc.sh")',

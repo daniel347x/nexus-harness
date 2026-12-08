@@ -23,9 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from oc_export_git import Repo
 from memory import formats, quote, seats, store
 from memory.gitwriter import MemoryWriter, Queued, RequestFailed
-from published_source import stable_entry
+from published_source import latest_published_root, stable_entry
 
 REPO = Path(__file__).resolve().parents[2]
+_DEFAULT_REPO = REPO
 NY = ZoneInfo("America/New_York")
 KINDS = {"decision", "priority", "rule", "plan", "circumstance", "idea"}
 SCOPES = {"one-off", "time-bounded", "standing"}
@@ -715,7 +716,8 @@ def _start_run(args, cfg):
             (folder / "horizon.md").write_text(horizon, encoding="utf-8")
         for name in ("candidates", "drafts", "helpers"):
             (folder / name).mkdir()
-        extract = (REPO / "agents/memory/claim-extract.md").read_text(encoding="utf-8")
+        extract_root = REPO if REPO != _DEFAULT_REPO else latest_published_root(__file__)
+        extract = (extract_root / "agents/memory/claim-extract.md").read_text(encoding="utf-8")
         first_day = _instant(since).astimezone(NY).date()
         last_day = _instant(until - 1).astimezone(NY).date()
         digests = []

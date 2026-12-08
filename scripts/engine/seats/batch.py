@@ -100,6 +100,7 @@ import tempfile
 import time
 import uuid
 
+from published_source import stable_entry
 from workflowy_invocation import (ClaudeHostUnreachable, WorkflowyUnreachable, host_missed_since, missed_since,
                                   pass_host_mark, pass_mark)
 
@@ -121,7 +122,7 @@ DESK_CLAIM = DESK_TIMEOUT + 60.0   # an offering row with no `started` (or legac
 OFFER_UNIT_PREFIX = "oc-desk-offer-"
 OFFERS_DIR_NAME = "desk-offers"
 ORPHAN_OFFER_AGE = 86400.0         # hourly housekeeping removes unnamed offer folders older than one day
-LAUNCHER = str(Path(__file__).resolve().parents[2] / "oc.sh")
+LAUNCHER = str(stable_entry("scripts/oc.sh", origin=__file__))
 WRAPPER = str(Path(__file__).resolve().with_name("offer_wrapper.py"))
 REPO = Path(__file__).resolve().parents[3]
 DESK_FIELDS = ("sender", "sender_kind", "program", "reply", "sid", "verb", "under", "summary", "recommends", "asked")
@@ -1943,7 +1944,7 @@ def _desk_off(spawn) -> bool:
 #   id=engine-seats@_desk,
 #   slice_labels=opc-engine,opc-desk-delivery,opc-runtime-code,
 #   kind=ast,
-#   comment=Runs oc.sh desk run --batch-file F --json (with --offer-token/--offer-role/--offer-batch when offered) inside the detached offer wrapper child (offer_wrapper.py), never blocking the keeper's pass. Default LAUNCHER currently points inside the keeper's startup-pinned snapshot (<C0>/scripts/oc.sh), which bypasses source_entry.sh. Returns (exit code | None, stdout, stderr); exit None when OC_ENGINE_SENDS=off or the command could not start.,
+#   comment=Runs oc.sh desk run --batch-file F --json (with --offer-token/--offer-role/--offer-batch when offered) inside the detached offer wrapper child (offer_wrapper.py), never blocking the keeper's pass. Default LAUNCHER resolves via published_source.stable_entry('scripts/oc.sh', origin=__file__), re-entering source_entry.sh -> newest local origin/main. Returns (exit code | None, stdout, stderr); exit None when OC_ENGINE_SENDS=off or the command could not start.,
 # ]
 def _desk(path: str, *, offer_token: str | None = None, offer_role: str | None = None,
           offer_batch: str | None = None, launcher: str | None = None,
