@@ -20,10 +20,9 @@ The parsers (stage_entries, policy_entries, decision_references, curated_decisio
 session_lines reads only the usage database (read-only, two-second bound). The Workflowy reads: the StageConfiguration
 when the packet does not carry it whole (found as oc_preflight finds it), one batched headings-only title read
 (lightning_rod.render_nodes, archive-inclusive, scoped to the Workflowy root so an unresolved handle is listed rather
-than failing the batch; a bare 8-hex token a DECISION names is left out when it names a Git object in the program's
-working directory or the companion or NEXUS checkout and a node-only pre-check confirms no node, so commit hashes never
-reach the daemon) and, for a title the render marks 📦, one ancestry read to tell an archived node from a live title
-that begins with 📦.
+than failing the batch; unknown bare 8-hex tokens first use the cache-only node.resolve verb, so commit hashes and
+other confirmed non-node tokens never enter the render batch) and, for a title the render marks 📦, one ancestry
+read to tell an archived node from a live title that begins with 📦.
 """
 from __future__ import annotations
 
@@ -34,7 +33,6 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
 
 from oc_archive_inventory import HandleIndex
 from oc_common import quick_policy, registry_from_note
@@ -48,8 +46,6 @@ OTHER_LINES = 30           # and the newest 30 other sessions (a helper only whi
 LIVE_SECONDS = 24 * 3600   # "live" for the always-listed set: busy now, or active within a day of the build
 USAGE_DB_SECONDS = 2.0     # the usage database's read bound
 BATCH = 150                # symbols per batched title read
-GIT_SECONDS = 5.0          # one batched `git cat-file --batch-check` per repository, for the commit-hash filter
-GIT_OBJECT_TYPES = frozenset({"commit", "tree", "blob", "tag"})   # every object a bare hex prefix can name
 
 # One general line per field, printed only for the fields a program populates (the catalogue [ap:QZHOPS], as listed
 # in the sources check [ap:A7H46E] §2 and the specification §5.1).
@@ -666,47 +662,16 @@ def parse_render(text, symbols):
     return out
 
 
-def _git_repositories(base=None):
-    """The repositories a DECISION's commit hashes come from: the program's working directory and the companion
-    and NEXUS checkouts (published_source's canonical paths), each only when it exists."""
-    from published_source import DEFAULT_REPOSITORIES
-    paths = [base, Path(__file__).resolve().parents[1], DEFAULT_REPOSITORIES.get("opencode-companion"),
-             DEFAULT_REPOSITORIES.get("workflowy-nexus-mcp-tools")]
-    return [Path(path) for path in dict.fromkeys(paths) if path and Path(path).is_dir()]
-
-
-def _git_object_tokens(tokens, repos):
-    """The tokens that name a Git object (commit, tree, blob or tag) in any of `repos`: one batched
-    `git cat-file --batch-check` per repository. An absent, non-Git, failing or slow repository contributes nothing."""
-    wanted = [token for token in dict.fromkeys(tokens) if re.fullmatch(r"[0-9a-fA-F]{8}", token)]
-    found = set()
-    if not wanted:
-        return found
-    for repo in dict.fromkeys(str(path) for path in repos if path):
-        try:
-            reply = subprocess.run(["git", "-C", repo, "cat-file", "--batch-check"],
-                                   input="\n".join(wanted) + "\n", capture_output=True, text=True,
-                                   timeout=GIT_SECONDS)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if reply.returncode:
-            continue
-        for token, line in zip(wanted, reply.stdout.splitlines()):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] in GIT_OBJECT_TYPES:
-                found.add(token.lower())
-    return found
-
-
-async def _render_symbols(wf, symbols, known, repos):
+async def _render_symbols(wf, symbols, known):
     """The symbols a title read may ask for: every AP handle, UUID and short token, except a bare 8-hex string that
-    names a Git object in `repos` and is confirmed not to be a node. Known node handles need no check; a possible
-    collision uses the node-only resolve verb, never a render or code-symbol scan. Failed checks keep the token."""
-    unknown = [symbol for symbol in symbols
-               if re.fullmatch(r"[0-9a-fA-F]{8}", symbol) and symbol.lower() not in known]
+    is confirmed not to be a node. Known handles need no check; unknown tokens use the node-only resolve verb,
+    never code-symbol search. This covers Git objects and other hex noise without guessing from their spelling.
+    Unique and ambiguous real handles survive, including a node whose prefix also names a Git object.
+    Failed checks keep the token, so an unavailable daemon cannot silently hide a real handle."""
+    unknown = {symbol.lower() for symbol in symbols
+               if re.fullmatch(r"[0-9a-fA-F]{8}", symbol) and symbol.lower() not in known}
     if not unknown:
         return symbols
-    objects = await asyncio.to_thread(_git_object_tokens, unknown, repos)
 
     async def non_node(token):
         try:
@@ -717,7 +682,7 @@ async def _render_symbols(wf, symbols, known, repos):
             return token
         return None  # a unique/ambiguous node or an unavailable read must survive
 
-    absent = set(await asyncio.gather(*(non_node(token) for token in sorted(objects))))
+    absent = set(await asyncio.gather(*(non_node(token) for token in sorted(unknown))))
     return [symbol for symbol in symbols if symbol.lower() not in absent]
 
 
@@ -940,8 +905,8 @@ REFERENCES_INTRO = ("*Built by script from the program's own records, never inte
 async def _reference_parts(packet, wf, notes):
     """The reads and parses the references block shares with the other-sources index: Part A's source (the
     StageConfiguration as oc_preflight finds it, or a quick program's `policy:` block), one batched headings-only title
-    read of the outside handles Part A, the orientation and the DECISIONs name (less a bare 8-hex token that names a
-    Git object and is confirmed not to be a node: a DECISION's commit hash), Part A's rows and the curated DECISION
+    read of the outside handles Part A, the orientation and the DECISIONs name (less unknown bare 8-hex tokens
+    confirmed not to be nodes by the cache-only identity pre-check), Part A's rows and the curated DECISION
     entries. → {"parsed", "stageHandle", "partA", "decisions", "decisionCount", "resolved"}."""
     rows = _packet_rows(packet)
     index = HandleIndex(rows)
@@ -972,7 +937,7 @@ async def _reference_parts(packet, wf, notes):
             known.add(locator.lower())  # a packet row is a real node, whatever hex string spells its segment
         if row is None or row["id"] not in owned_rows:
             symbols.append(locator)
-    symbols = await _render_symbols(wf, list(dict.fromkeys(symbols)), known, _git_repositories(base))
+    symbols = await _render_symbols(wf, list(dict.fromkeys(symbols)), known)
     resolved = await _titles(wf, symbols, (packet or {}).get("program") or (packet or {}).get("handle"), notes)
     aps = {value["short"]: value["ap"] for value in resolved.values() if value.get("ap")}
 

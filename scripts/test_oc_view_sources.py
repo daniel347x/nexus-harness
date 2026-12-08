@@ -531,30 +531,20 @@ def absent_token(repo, *candidates):
     raise AssertionError("every candidate names a Git object")
 
 
-def test_git_object_tokens_find_commits_and_blobs_and_skip_missing_tokens_and_non_git_folders(tmp_path):
-    repo, commit = commit_repo(tmp_path)
-    blob = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD:one.txt"], check=True,
-                          capture_output=True, text=True).stdout.strip()
-    missing = absent_token(repo, "00000000", "deadbeef", "a909ab00")
-    assert V._git_object_tokens([commit[:8], blob[:8], missing], [repo]) == {commit[:8], blob[:8]}
-    assert V._git_object_tokens([commit[:8]], [tmp_path / "not-a-repository"]) == set()
-
-
-def test_render_symbols_drop_a_commit_hash_but_keep_a_known_handle_even_when_it_collides(tmp_path):
-    repo, commit = commit_repo(tmp_path)
+def test_render_symbols_drop_non_nodes_but_keep_a_known_handle_even_when_it_collides(tmp_path):
+    _repo, commit = commit_repo(tmp_path)
     short = commit[:8]
-    missing = absent_token(repo, "00000000", "deadbeef", "a909ab00")
-    symbols = [short, missing, "[ap:ABC123]"]
-    # A known node handle survives its collision with a commit hash; an unknown token that names no Git object stays.
-    assert asyncio.run(V._render_symbols(IndexWF(), symbols, {short.lower()}, [repo])) == symbols
-    assert asyncio.run(V._render_symbols(IndexWF(), symbols, set(), [repo])) == [missing, "[ap:ABC123]"]
+    symbols = [short, "034b939d", "a909ab00", "[ap:ABC123]"]
+    # A known node survives its collision with a commit; non-Git hex noise is filtered too.
+    assert asyncio.run(V._render_symbols(IndexWF(), symbols, {short.lower()})) == [short, "a909ab00", "[ap:ABC123]"]
+    assert asyncio.run(V._render_symbols(IndexWF(), symbols, set())) == ["a909ab00", "[ap:ABC123]"]
 
 
 def test_a_real_node_unknown_to_the_packet_survives_a_git_collision(tmp_path, monkeypatch):
     repo, commit = commit_repo(tmp_path)
     token = commit[:8]
     monkeypatch.setitem(SHORTS, token, "A real outside node")
-    assert asyncio.run(V._render_symbols(IndexWF(), [token], set(), [repo])) == [token]
+    assert asyncio.run(V._render_symbols(IndexWF(), [token], set())) == [token]
 
 
 def test_a_failed_collision_check_keeps_the_handle(tmp_path):
@@ -565,7 +555,15 @@ def test_a_failed_collision_check_keeps_the_handle(tmp_path):
         async def call(self, *_args):
             raise RuntimeError("Daemon unavailable")
 
-    assert asyncio.run(V._render_symbols(Unavailable(), [token], set(), [repo])) == [token]
+    assert asyncio.run(V._render_symbols(Unavailable(), [token], set())) == [token]
+
+
+def test_an_ambiguous_real_node_prefix_survives():
+    class Ambiguous:
+        async def call(self, *_args):
+            return {"success": True, "match_count": 2, "candidates": [{"uuid": "one"}, {"uuid": "two"}]}
+
+    assert asyncio.run(V._render_symbols(Ambiguous(), ["deadbeef"], set())) == ["deadbeef"]
 
 
 def test_a_decision_s_commit_hash_never_reaches_the_render_batch_and_a_real_short_handle_does(tmp_path, monkeypatch):
@@ -578,7 +576,6 @@ def test_a_decision_s_commit_hash_never_reaches_the_render_batch_and_a_real_shor
     packet["items"].append({"id": "dec-commit", "handle": "[ap:DEC900]", "class": "decision", "section": "history",
                             "title": "⚖️ DECISION · commit evidence",
                             "text": f"Commit {commit[:8]} on tree {tree[:8]}; the node {handle} is the reference."})
-    monkeypatch.setattr(V, "_git_repositories", lambda base=None: [repo])
     result, wf = build(packet=packet)
     batches = [params["symbols"] for family, verb, params in wf.calls
                if (family, verb) == ("lightning_rod", "render_nodes")]
