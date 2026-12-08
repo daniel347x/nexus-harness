@@ -581,7 +581,8 @@ class LaunchFlow(unittest.TestCase):
         self.assertEqual(len(launches), 1)
         # every Manager also carries its lifetime class (E7O4O0 §3.1, U05 Job 2)
         self.assertEqual(launches[0], build_launch_params('COMPOSED MANAGER PROMPT', native_uuid=NEW,
-            cwd=MANAGER_CWD, model='claude-opus-5-5', effort='high', labels={'lifetime_class': 'manager'}))
+            cwd=MANAGER_CWD, model='claude-opus-5-5', effort='high',
+            labels={'kind': 'manager', 'lifetime_class': 'manager', 'accounting_owner': 'manager'}))
         self.assertEqual((launches[0]['role'], launches[0]['resume']), ('Manager', False))
         self.assertEqual(seen[0]['name_at_launch'], 'Manager-Session-183')  # named before the launch
         self.assertEqual(result['executionId'], 'cc-' + NEW)
@@ -697,7 +698,8 @@ class LaunchRoutes(unittest.TestCase):
         self.assertEqual(body['managerSession'], '364')
         launch_params = next(args for method, args in self.host.calls if method == 'launch')
         # every Manager also carries its lifetime class (E7O4O0 §3.1, U05 Job 2)
-        self.assertEqual(launch_params['labels'], {'manager_session': '364', 'lifetime_class': 'manager'})
+        self.assertEqual(launch_params['labels'], {'kind': 'manager', 'manager_session': '364',
+                                                  'lifetime_class': 'manager', 'accounting_owner': 'manager'})
         self.assertEqual(self.names.manager_session(NEW), '364')
         self.assertEqual(self.seen[-1]['manager_session_at_launch'], '364')
         # Sidebar rename through /api/claude/rename preserves the typed stamp.

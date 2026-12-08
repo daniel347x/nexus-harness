@@ -289,7 +289,8 @@ def test_a_fork_inherits_no_relationship_key_of_its_base(runtime):
     (_, written), = runtime["stamps"]
     merged = {**base_md, **written}
     assert [name for name in names - {"program"} if str(merged[name]).startswith("base-")] == []
-    assert (merged["kind"], merged["socket"], merged["seat_base"]) == ("seat", "[ap:SOCKET]", "sb-test")
+    assert (merged["kind"], merged["socket"], merged["seat_base"]) == ("seat_fork", "[ap:SOCKET]", "sb-test")
+    assert merged["lifetime_class"] == "job" and merged["accounting_owner"] == "[ap:PROG]"
 
 
 def test_a_fork_overwrites_every_key_of_its_bases_stamp(runtime):

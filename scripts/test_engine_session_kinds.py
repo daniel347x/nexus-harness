@@ -225,6 +225,51 @@ def test_manager_fork_kinds_cover_all_three_launchers():
         assert output["forklift"] is True
 
 
+def test_manager_launch_labels_share_registered_birth_attribution():
+    import claude_manager_headless
+    labels = claude_manager_headless.launch_labels({"drifted": []}, "364")
+    assert labels["kind"] == "manager" and labels["lifetime_class"] == "manager"
+    assert labels["accounting_owner"] == "manager" and labels["manager_session"] == "364"
+
+
+def test_memory_seat_keeps_extra_labels_without_overwriting_registry_birth(tmp_path):
+    from memory.seats import start_seat
+    doctrine = tmp_path / "agents" / "memory"
+    doctrine.mkdir(parents=True)
+    (doctrine / "desk.md").write_text("Offline Desk doctrine.", encoding="utf-8")
+    seen = {}
+
+    def start(**kwargs):
+        seen.update(kwargs)
+        return {"execution_id": kwargs["execution_id"]}
+
+    receipt = start_seat(
+        "desk", tmp_path, "Do the offline fixture.", model="anthropic/claude-haiku-5-5", effort="high",
+        context_target=0.5, repo_root=tmp_path, start=start, new_execution_id=lambda: "cc-offline",
+        launch_choice=lambda **kw: {"model": "claude-haiku-5-5", "effort": "high"},
+        extra_labels={"run": "offline", "lifetime_class": "manager", "accounting_owner": "wrong"})
+    labels = seen["labels"]
+    assert receipt["execution_id"] == "cc-offline"
+    assert (labels["kind"], labels["lifetime_class"], labels["accounting_owner"]) == ("desk", "job", "desk")
+    assert labels["memory_role"] == "desk" and labels["run"] == "offline" and labels["row"] == "MGR_TOOL"
+
+
+def test_direct_utility_and_probe_launches_use_registered_vocab():
+    expected = {
+        "scripts/oc_cache_check.py": 'vocab.opencode(vocab.Start("probe"))',
+        "scripts/oc_usage_grok.py": 'vocab.opencode(vocab.Start("probe"))',
+        "scripts/oc_warm_handoff_check.py": 'vocab.opencode(vocab.Start("probe"))',
+        "scripts/lifecycle_probes/neon_probe.py": 'vocab.antigravity(vocab.Start("probe"',
+        "scripts/lifecycle_probes/neon_read_load.py": 'vocab.antigravity(vocab.Start("probe"))',
+    }
+    for relative, spelling in expected.items():
+        assert spelling in (ROOT / relative).read_text(encoding="utf-8"), relative
+    cache_check = (ROOT / "scripts/oc_cache_check.py").read_text(encoding="utf-8")
+    assert "c.oc_fork(" not in cache_check and "fid = fork_session(" in cache_check
+    assert 'vocab.claude(vocab.Start("probe"))' in (
+        ROOT / "scripts/lifecycle_probes/neon_read_load.py").read_text(encoding="utf-8")
+
+
 def test_return_fork_labels_have_conductor_class_without_becoming_holder():
     import conductor_fork_return
     from engine.meta import rules
