@@ -319,7 +319,12 @@ def test_s10_3_read_rulings_every_selection_uses_one_cat_file_batch_and_since_da
         files[rel] = _ruling_md(rid, outcome=outcome, state="active", at_iso=iso_at)
         paths.append(rel)
         rids.append(rid)
-    mw.commit(files, "Seed multi-day rulings.")
+    repo = Repo(Path(cfg["nexus_data"]))
+    with repo.foreground():
+        for rel, body in sorted(files.items()):
+            repo.write(rel, body)
+        repo.add(sorted(files))
+        repo.commit("Seed multi-day rulings.")
 
     orig_git = oc_desk.git
     calls: list[tuple[tuple, dict]] = []
@@ -407,13 +412,16 @@ def test_s10_3_cmd_finish_reads_only_own_run_rulings_without_full_history_scan(c
     run_id = "DK-20261202-120000"
     p_a = "memory/rulings/2026/12/02/DR-20261202-101--31RYU5--card-a.md"
     p_b = "memory/rulings/2026/12/02/DR-20261202-102--31RYU5--card-b.md"
-    mw.commit(
-        {
-            p_a: _ruling_md("DR-20261202-101", outcome="to-dan", state="active", run=run_id),
-            p_b: _ruling_md("DR-20261202-102", outcome="to-dan", state="active", run=run_id),
-        },
-        "Seed run rulings.",
-    )
+    repo = Repo(Path(cfg["nexus_data"]))
+    seed_files = {
+        p_a: _ruling_md("DR-20261202-101", outcome="to-dan", state="active", run=run_id),
+        p_b: _ruling_md("DR-20261202-102", outcome="to-dan", state="active", run=run_id),
+    }
+    with repo.foreground():
+        for rel, body in sorted(seed_files.items()):
+            repo.write(rel, body)
+        repo.add(sorted(seed_files))
+        repo.commit("Seed run rulings.")
     run_dir = oc_desk.run_dir(cfg, run_id)
     run_record = {
         "format": "desk-run/1",

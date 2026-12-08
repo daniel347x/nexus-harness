@@ -380,7 +380,7 @@ def bootstrap_open_cards_bytes(repo, *, git_fn=None) -> bytes | None:
 #   id=opc-memory@l5_bootstrap_open_cards,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=One-time backfill helper committing memory/rulings/open-cards.json from a full HEAD scan when absent; skips writer lock when already committed.,
+#   comment=One-time backfill helper submitting a durable seed request to commit memory/rulings/open-cards.json from a full HEAD scan when absent; skips writer lock when already committed.,
 # ]
 def bootstrap_open_cards(cfg, *, writer=None, git_fn=None) -> tuple[list[str], str | None]:
     """Commit memory/rulings/open-cards.json once from a full HEAD read when absent; no-op when present."""
@@ -388,21 +388,17 @@ def bootstrap_open_cards(cfg, *, writer=None, git_fn=None) -> tuple[list[str], s
     if existing is not None:
         return existing, None
     from memory.gitwriter import MemoryWriter
-    ids: list[str] = []
     message = (
         "memory · L5 · bootstrap open-cards.json\n\n"
         "Reason: S10.3 one-time open-cards.json backfill\n"
         "Level: 5\nWritten-By: desk open-cards bootstrap\n"
     )
-
-    def prepare(repo):
-        nonlocal ids
-        current = repo.show(OPEN_CARDS_PATH)
-        if current is not None:
-            ids = parse_open_cards(current)
-            return {}, message
-        ids = scan_open_card_ids(repo.path, git_fn=git_fn, errors=[])
-        return {OPEN_CARDS_PATH: render_open_cards(ids)}, message
-
-    sha = (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(prepare, message)
+    mw = writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    req = mw.submit("seed", "seed:open-cards", {"part": "open_cards", "message": message})
+    done = mw.complete(req["id"])
+    ids = (done.get("result") or {}).get("ids")
+    if ids is None:
+        ids = read_open_cards(cfg["nexus_data"], git_fn=git_fn) or []
+    commit = done.get("commit")
+    sha = None if commit in (None, "noop") else commit
     return ids, sha

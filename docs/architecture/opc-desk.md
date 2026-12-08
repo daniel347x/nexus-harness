@@ -2,12 +2,14 @@
 
 **Beacon tags:** `opc-desk-delivery` (the engine's side: the inbox batch, its offer to the Desk, the keeper's pass),
 `opc-memory` (the Desk's commands in `scripts/oc_desk.py`), with `opc-engine` for the keeper and its store, and
-`opc-export` for the writer lock every Desk write waits on ([diagram](opc-export.md)). The memory's stores:
+`opc-export` for the writer lock every Desk write takes a turn on ([diagram](opc-export.md)). The memory's stores:
 [opc-memory](opc-memory.md).
-**Drawn from:** `main` at `5d6ad841`. This is the architecture as it is, faults included; it draws no planned fix.
+**Drawn from:** `main` after P4 S10.1–S10.4 and S10.6 (before M1 and S10.5). This is the architecture as it is, faults
+included; it draws no planned fix.
 **Scope:** how a batch of inbox items reaches a Desk seat (the engine's Desk start), what the Desk's commands write
-and read (`desk rule`, `desk close` and the other fates, `desk finish`), where their writes wait, and the engine's
-retention, which runs in the same keeper pass. How the Desk rules: `docs/memory.md`, *The Desk acts as the Manager*.
+and read (`desk rule`, `desk close` and the other fates, `desk finish`, `desk cards --open`, `desk resolve-delivery`),
+where their writes queue, and the engine's retention, which runs in the same keeper pass. How the Desk rules:
+`docs/memory.md`, *The Desk acts as the Manager*.
 
 ## The engine's Desk start: detached child, reconciled across passes (P3 E3.1)
 
@@ -49,8 +51,9 @@ sequenceDiagram
   `start_seat(..., message_uuid=first_input_uuid)`, and promotes `claimed(T) → accepted(T)` on launch success or
   `released(T)` on `SeatError`. If the claim loses, no seat starts, `run.json` is marked `withdrawn`, and it exits 1.
   `batch.confirm_offer` is the single shared linearization point (`accepted` → `"ok"`, `claimed` → atomically
-  promoted to `accepted` and `"ok"`, else `"withdrawn"`) enforced by `oc_desk.cmd_rule` and `oc_desk.cmd_finish` (and
-  by P4 S10 `gitwriter.drain` before commit). Hand-started runs record `offer: null` and skip offer checks.
+  promoted to `accepted` and `"ok"`, else `"withdrawn"`) enforced by `oc_desk.cmd_rule`, `gitwriter.drain` before
+  committing any offered rule request, and `oc_desk.cmd_finish`. Hand-started runs record `offer: null` and skip offer
+  checks.
 - **Reconciliation and timeouts (`batch.reconcile_offers`):** runs first on every pass before composing or sending.
   `accepted` settles Desk items while preserving `desk["state"] == "accepted"`, `token` and `run` so later
   `confirm_offer` calls stay authorized. An `offering` child waits while alive up to `DESK_TIMEOUT` (120 s), or
@@ -66,11 +69,9 @@ sequenceDiagram
   is offered before the primary sees it; a batch with another urgent item sends its at-once copy first, and the offer
   follows on the sent batch (`_copy_first`, `_owe_note`, `_desk_note`). `OC_ENGINE_SENDS=off` starts no child. An
   `offering` batch never blocks an urgent batch, reply reads, or composing new work.
-- **What the start can touch: nexus-data's lock.** `cmd_run` itself takes no lock and writes no Git, but
-  `oc_desk.main` runs first, and for any command but the read-only ones (`run` included) whose caller category is
-  desk, manager or terminal it syncs every finished, unsynced run's receipts through `MemoryWriter` (`writer.lock`,
-  2 s polls up to 900 s) before `cmd_run` starts. Because the offer now runs in its own transient unit, an old
-  unsynced run can still stall that child (up to `DESK_TIMEOUT`), but it no longer stalls the keeper's pass.
+- **No `writer.lock` or run-folder scan at Desk start:** `oc_desk.main` runs zero repair preamble; `cmd_run` never
+  reads older run folders and never touches `writer.lock`. Any pre-S10 unsynced runs are migrated once into durable
+  `receipts` requests by `oc_export.cmd_run` (`migrate_unsynced_runs_once`).
 
 ## The engine's retention, in the same pass
 
@@ -81,62 +82,60 @@ sequenceDiagram
 ```mermaid
 flowchart TB
     SEAT["the Desk seat, started by desk run"]
-    MAIN["oc_desk.main<br/>before any writing command:<br/>reads every desk/runs/DK-*/run.json,<br/>syncs each finished, unsynced run<br/>through MemoryWriter"]
     RULE["desk rule"]
     FATE["desk close, confirm, overrule, wipe<br/>cmd_fate"]
     FIN["desk finish"]
     PROXY["desk ask-proxy, Grill Me"]
-    EV["desk_records.evaluate<br/>opens index.sqlite3 read-write"]
-    ID["allocate DR id<br/>counters flock, git ls-tree of the day folder"]
-    MW["MemoryWriter.commit<br/>writer.lock, 2 s polls up to 900 s"]
-    SEND["steer or the Manager:<br/>oc_steer, after the commit"]
-    RUNJ["run.json: outcome, receipt"]
-    L5["ingest_level5 child<br/>mem ingest --levels 5, waited up to 900 s"]
-    RFATE["read_rulings(ruling_id=…)<br/>one day folder, one file"]
-    RFIN["read_rulings(paths=run items)<br/>one cat-file --batch of this run's blobs"]
-    SYNC["sync_receipts<br/>MemoryWriter"]
-    CNOTE["card notice to the Manager,<br/>detached desk explain"]
+    EV["desk_records.evaluate<br/>opens index.sqlite3 (read-only after M1)"]
+    ID["the DR id, allocated once per run and item,<br/>recorded in run.json before any wait"]
+    REQ["MemoryWriter.submit: the request,<br/>persisted before any wait"]
+    TURN["Repo.foreground: at most one export apply ahead"]
+    DRAIN["gitwriter.drain: confirm_offer for offered rules; commit with Request trailer;<br/>non-delivering to requests/done/; delivering rules claim exclusively under requests.lock,<br/>bind target+message_id via on_dispatch, reconcile via Door adapters (or retain uncertain)"]
+    L5["level-5 ingest: a detached child, never awaited"]
+    ONE["read_rulings by ruling id: one day folder, one file,<br/>one cat-file --batch"]
+    OWN["this run's rulings, by the ids in its run.json"]
+    CARDS["open-cards.json, kept in the same commit"]
     SEAT --> PROXY
     SEAT --> RULE
     SEAT --> FIN
     SEAT -.-> FATE
-    RULE --> MAIN
-    FATE --> MAIN
-    FIN --> MAIN
-    RULE --> EV --> ID --> MW --> SEND --> RUNJ --> L5
-    FATE --> RFATE --> MW
-    FIN --> SYNC --> RFIN
-    RFIN --> CNOTE
+    RULE --> EV --> ID --> REQ --> TURN --> DRAIN --> L5
+    FATE --> ONE --> REQ
+    FIN --> OWN --> REQ
+    DRAIN --> CARDS
     PROXY --> EV
 ```
 
-`desk close` and the other fates are called by the Manager or Dan's own turn, not only by the seat.
+`desk close` and the other fates are called by the Manager or Dan's own turn, not only by the seat. `oc_desk.main`
+carries no preamble: no command reads another run's folder or takes `writer.lock` before its own work.
 
 | Command | Reads first | Writes | Waits on | When the wait runs out |
 |---|---|---|---|---|
-| any command but the read-only ones, `desk run` included, by a Desk, Manager or terminal caller (the keeper's child is terminal) (`oc_desk.main`) | every `desk/runs/DK-*/run.json` ever written | each finished, unsynced run's receipts | `writer.lock`, once per such run, before the command itself | the command fails before it starts |
-| `desk rule` | the run, its batch, the draft; `batch.confirm_offer` on offered runs; the index for the quotation check; the day's ruling folder at HEAD | one ruling file (`MemoryWriter`), then the message, `run.json` | SQLite up to 10 s; the counters `flock` (no limit); `writer.lock` up to 900 s; the delivery; the level-5 ingest child up to 900 s | `REFUSED: offer withdrawn` (exit 1, zero writes) when withdrawn; `FAILED: nexus-data busy` (exit 1): the DR id is spent, nothing is committed or sent |
-| `desk close`, `confirm`, `overrule`, `wipe` (`cmd_fate`) | one day folder and one file (`read_rulings(cfg, ruling_id=…)`) | the ruling's state and fate, re-read at HEAD under the lock | `writer.lock` up to 900 s | exit 1, the ruling keeps its old state |
-| `desk finish` | `batch.confirm_offer` on offered runs; only this run's rulings (`read_rulings(cfg, paths=…)` from `run.json`) | receipt fields of the run's rulings (`sync_receipts`), then `run.json` | `writer.lock` up to 900 s | `REFUSED: offer withdrawn` (exit 1, never marks finished) when withdrawn; on lock busy the run stays `finished` and unsynced; the next writing command syncs it |
+| `desk rule` | the run, its batch, the draft; `batch.confirm_offer` on offered runs; the index for the quotation check; the day's ruling folder at HEAD | allocates DR id once per `(run, item)` in `run.json` under `<run_dir>/run.lock`; submits durable `rule` request; `drain` commits ruling + `open-cards.json` (`Request:` trailer); delivers exclusively with `on_dispatch` target+`message_id`+`message_sha256`; spawns detached `oc-desk-ingest-*` | SQLite up to 10 s; counters `flock`; `Repo.foreground()` up to 900 s (at most one export apply ahead); steer delivery (never level-5 ingest) | `REFUSED: offer withdrawn` (exit 1, zero writes) when withdrawn; on lock timeout prints `queued · <identity>`, exit 4, with the request standing in `requests/active/` |
+| `desk close`, `confirm`, `overrule`, `wipe` (`cmd_fate`) | one day folder and one file (`read_rulings(cfg, ruling_id=…)`) | submits durable `fate` request; `drain` re-reads ruling at HEAD and updates ruling + `open-cards.json` in one commit | `Repo.foreground()` up to 900 s | prints `queued · <identity>`, exit 4, with the request standing in `requests/active/` |
+| `desk finish` | `batch.confirm_offer` on offered runs; only this run's rulings (`read_rulings(cfg, paths=… / ruling_ids=…)` from `run.json`) | submits durable `receipts` request (`drain` updates receipt fields at HEAD); marks `run.json` finished under `<run_dir>/run.lock`; card notice + detached `desk explain` | `Repo.foreground()` up to 900 s | `REFUSED: offer withdrawn` (exit 1, never marks finished) when withdrawn; on lock timeout prints `queued · <identity>`, exit 4, with the `receipts` request standing for the next drain |
+| `desk cards --open` | `HEAD:memory/rulings/open-cards.json`, then one `git cat-file --batch` of only those open card paths (bootstraps once if missing) | read-only | none | N/A |
+| `desk resolve-delivery` | the named `uncertain` request in `requests/active/` | `--confirmed` marks delivered + submits `receipts`; `--resend-to <sid>` resets claim and re-delivers pinned to `<sid>` | steer delivery (if `--resend-to`) | exit 1 on bad state or failed resend |
 | `desk run` | modes, Dan's recent turns; CAS `offering(T) → claimed(T)` when offered | the run folder (`offer`, `first_input_uuid`), `counters.json`, CAS `claimed(T) → accepted(T) \| released(T)` | the seat's start (`message_uuid=first_input_uuid`) | lost claim → exit 1, no seat started, `run.json` `withdrawn`; `SeatError` → exit 3, `released`, recorded in `run.json` |
 
-**Where the Desk's writes queue:** nowhere that outlives the command. A write waits inside its own process, in
-`MemoryWriter._lock`'s loop; its intent file is written only once the lock is held. If the command's wait runs out or
-its caller kills it, the request is gone; the run's `run.json` item simply has no ruling, and `desk finish` refuses
-until one is written again.
+**Where the Desk's writes queue:** in `<memory state dir>/requests/active/`, one file per active operation
+(single-file atomic publication serialized by `requests.lock`, deduped against `active/` + `run.json`), moved
+atomically to `requests/done/` once terminal (`done` or `failed`); `uncertain` deliveries remain in `active/` until
+reconciled via target-bound `engine.door` adapters (`look()` + UTF-8 `message_sha256`) or explicitly resolved through
+`oc.sh desk resolve-delivery`.
 
 ## Where it is fragile today
 
 - **Meta's hourly snapshot read still stalls one pass:** while E3.2 bounds every retention and record-carrier write transaction to <= 500 rows per pass, the once-hourly `records.read_snapshot` read of the ~260 MiB Workflowy JSON snapshot off `/mnt/c` still runs inside one keeper pass (~5–7 s).
-- **A one-line write waits for bulk work** on nexus-data's lock, with a 2 s poll and no turn ([diagram](opc-export.md)).
-- **A Desk write can be dropped.** Nothing is persisted before the wait; `Busy` after 900 s is an exit 1.
-- **Reads that grow with history:** `oc_desk.main` still reads every run folder before each write. (Ruling reads no longer spawn per-file `git show` subprocesses: `cmd_fate` uses `ruling_id=`, `cmd_finish` uses `run.json` item paths, `cmd_settled` uses `since_day=`, and general/filtered reads use `desk-rulings.sqlite3` keyed by `HEAD:memory/rulings` and blob SHAs with an uncached `ls-tree` + `git cat-file --batch` fallback.)
-- **`desk rule` returns only after derived indexing:** its level-5 ingest child, up to 900 s.
+- **The quotation check still opens `index.sqlite3` read-write (until M1):** `desk_records.evaluate` still uses `memory.store.open_index` rather than a read-only opener.
+- **Git commits still cross WSL's 9P bridge (until S10.5):** while foreground turns wait for at most one export apply and never drop requests, each commit on E: still pays 9P latency until S10.5 relocates `nexus-data` to Linux ext4.
 
 Code: `scripts/engine/keeper.py` (`Keeper`, `Keeper.run_pass`, `Keeper._housekeeping`),
 `scripts/engine/seats/batch.py` (`advance`, `_send`, `offer_to_desk`, `_offer`, `_desk`, `reconcile_offers`,
 `confirm_offer`, `claim_offer`, `accept_offer`, `release_offer`, `prune_offer_folders`, `DESK_TIMEOUT`,
 `DESK_CLAIM`), `scripts/engine/seats/offer_wrapper.py`, `scripts/engine/seats/__init__.py` (`Seats.housekeeping`,
-`Seats.prune_offers`), `scripts/engine/meta/index.py` (`prune`), `scripts/oc_desk.py` (`main`, `cmd_run`, `cmd_rule`, `cmd_fate`,
-`cmd_finish`, `sync_receipts`, `read_rulings`, `allocate`, `ingest_level5`), `scripts/memory/gitwriter.py`
-(`MemoryWriter`).
+`Seats.prune_offers`), `scripts/engine/meta/index.py` (`prune`), `scripts/oc_desk.py` (`main`, `cmd_run`, `cmd_rule`,
+`cmd_fate`, `cmd_finish`, `cmd_cards`, `cmd_resolve_delivery`, `deliver_rule_request`, `sync_receipts`, `read_rulings`,
+`allocate`, `steer`, `ingest_level5`), `scripts/memory/gitwriter.py` (`MemoryWriter`, `drain`, `claim_delivery`,
+`reconcile_delivery`, `resolve_delivery`, `advance_active`, `migrate_unsynced_runs_once`),
+`scripts/memory/l45_files.py`, `scripts/oc_steer.py` (`dispatch_hook`).

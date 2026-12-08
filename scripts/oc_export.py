@@ -426,27 +426,20 @@ class Exporter:
         if self.memory_state_dir is None:
             return []
         from memory import gitwriter
-        drain_fn = getattr(gitwriter, "drain", None)
-        if drain_fn is None:
-            return []
-        return drain_fn(self.repo, self.memory_state_dir, max_requests=max_requests, yield_to_waiters=True)
+        return gitwriter.drain(self.repo, self.memory_state_dir, max_requests=max_requests, yield_to_waiters=True)
 
     def drain_pending(self, *, max_requests: int = 20) -> list[dict]:
         """Drain pending foreground requests in bounded bulk holds, taking writer.lock only when pending exist."""
         if self.memory_state_dir is None:
             return []
         from memory import gitwriter
-        has_pending = getattr(gitwriter, "has_pending_requests", None)
-        drain_fn = getattr(gitwriter, "drain", None)
-        if has_pending is None or drain_fn is None:
-            return []
         total: list[dict] = []
-        while has_pending(self.memory_state_dir):
+        while gitwriter.has_pending_requests(self.memory_state_dir):
             started = time.perf_counter()
             with self.repo.bulk():
                 self.repo.ensure_ref_lock_timeouts()
-                batch = drain_fn(self.repo, self.memory_state_dir, max_requests=max_requests,
-                                 yield_to_waiters=True)
+                batch = gitwriter.drain(self.repo, self.memory_state_dir, max_requests=max_requests,
+                                        yield_to_waiters=True)
             if batch:
                 self._record_apply_time(time.perf_counter() - started)
                 total.extend(batch)
@@ -1599,6 +1592,10 @@ def _memory_state_for_repo(repo: Repo) -> Path | None:
     override = os.environ.get("OC_MEMORY_STATE_DIR")
     if override:
         return Path(override)
+    if os.environ.get("OC_EXPORT_SETTINGS"):
+        # Isolated export settings (tests or scratch repos) must never inherit the live user's
+        # ~/.local/state/opencode-companion/memory through memory.config.load()'s settings fallback.
+        return None
     try:
         from memory import config as mem_config
         cfg = mem_config.load()
@@ -1714,9 +1711,7 @@ def cmd_run(args) -> int:
     try:
         if mem_state is not None:
             from memory import gitwriter
-            migrate = getattr(gitwriter, "migrate_unsynced_runs_once", None)
-            if migrate is not None:
-                migrate(repo.path, mem_state)
+            gitwriter.migrate_unsynced_runs_once(repo.path, mem_state)
             Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
 
         async def body(exporter: Exporter):
@@ -1732,10 +1727,9 @@ def cmd_run(args) -> int:
         outcomes = asyncio.run(with_source(repo, settings, body))
         if mem_state is not None:
             from memory import gitwriter
-            advance = getattr(gitwriter, "advance_active", None)
-            if advance is not None:
-                advance(repo.path, mem_state)
+            gitwriter.advance_active(repo.path, mem_state)
             Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
+            gitwriter.advance_active(repo.path, mem_state, spawn_deliverers=False)
         print_outcomes(outcomes)
         failed = [o for o in outcomes if o.error]
         if failed:
