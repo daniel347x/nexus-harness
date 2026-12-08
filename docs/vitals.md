@@ -21,7 +21,8 @@ no alarms, no actions, never a session list through the Claude host.
 
 ## Reading
 
-    oc.sh vitals                  the last hour, one line a minute (New York time; --utc for UTC)
+    oc.sh vitals                  the last hour: min/p50/max summary, slow/failed minutes (with why), and last 5
+    oc.sh vitals --all            every minute in the window (no nominal collapse)
     oc.sh vitals --since 6h       any window: 30m, 6h, 2d or an ISO time (naive = New York); --until likewise
     oc.sh vitals --slow           only slow minutes and failed sources, each with why
     oc.sh vitals --hourly         one line an hour: median/worst of the main figures (default window 24h)

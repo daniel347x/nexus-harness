@@ -2680,7 +2680,7 @@ record a minute to `~/.local/state/opencode-companion/vitals/YYYY-MM-DD.jsonl`: 
 busiest), load, pressure, memory, disk, process counts, RSS and CPU by kind, the Claude host's answer time, loop lag
 and busy share over the minute, OpenCode's answer time, the Workflowy daemon's control and read times and its Windows
 CPU and memory, and session counts. It never lists sessions through the host, and it raises no alarm. Read it with
-`oc.sh vitals [--since 6h] [--slow] [--hourly] [--json]`. Every field, its unit and source, and the cost:
+`oc.sh vitals [--since 6h] [--all] [--slow] [--hourly] [--json]`. Every field, its unit and source, and the cost:
 [System vitals](vitals.md).
 
 ## What does NOT live here
