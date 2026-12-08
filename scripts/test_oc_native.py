@@ -56,7 +56,7 @@ def test_the_reading_has_exactly_the_locked_six_keys():
 
 
 def test_a_service_holding_only_accounted_names_has_no_item(monkeypatch):
-    accounted = {'HOME': '/h', 'PATH': '/usr/bin', 'TERM': 'xterm', 'UV_PROJECT_ENVIRONMENT': '.venv-fixture',
+    accounted = {'HOME': '/h', 'PATH': '/usr/bin', 'TERM': 'xterm', 'CLAUDE_HOST_READER_QUERIES': '1',
                  'PWD': '/', 'SHLVL': '1', '_': '/usr/bin/python3'}
     value = inject(monkeypatch, environ=accounted)
     assert value['items'] == []
@@ -64,7 +64,7 @@ def test_a_service_holding_only_accounted_names_has_no_item(monkeypatch):
 
 
 def test_a_service_item_counts_its_unaccounted_and_runtime_names(monkeypatch):
-    held = {'HOME': '/h', 'PATH': '/usr/bin', 'TERM': 'xterm', 'UV_PROJECT_ENVIRONMENT': '.venv-fixture',
+    held = {'HOME': '/h', 'PATH': '/usr/bin', 'TERM': 'xterm', 'CLAUDE_HOST_READER_QUERIES': '1',
             'HOSTTYPE': 'x86_64', 'NAME': 'box', 'CLAUDE_CODE_FUTURE': 'x', 'AI_AGENT': 'a', 'FOO': 'f'}
     value = inject(monkeypatch, environ=held)
     assert [item['key'] for item in value['items']] == ['service:claude-host']
@@ -82,6 +82,47 @@ def test_the_names_list_is_sorted_and_capped_without_a_sentinel(monkeypatch):
     names = value['items'][0]['names']
     assert names == sorted(names) and len(names) == 20 and '…' not in names
     assert value['items'][0]['unaccounted'] == 25
+
+
+# ------------------------------------------------ each running service is judged against its own declaration (F1)
+
+@pytest.mark.parametrize('service,leaked,agent_name', [
+    ('claude-host', 'OPENCODE_PTY_HANDOFF', True),      # opencode.own, and a runtime namespace
+    ('claude-host', 'CLAUDE_HISTORY_ROOT', True),       # manager-app.starter, and a runtime namespace
+    ('opencode', 'CLAUDE_HOST_READER_QUERIES', True),   # claude-host.starter
+    ('manager-app', 'UV_PROJECT_ENVIRONMENT', False),   # opencode.own, no runtime prefix at all
+])
+def test_a_name_declared_only_for_another_service_is_unaccounted(monkeypatch, service, leaked, agent_name):
+    """A union of all four declarations hides every one of these leaks; a service's own declaration does not."""
+    value = inject(monkeypatch, environ={'HOME': '/h', 'PATH': '/usr/bin', leaked: 'x'}, service=service)
+    assert [item['key'] for item in value['items']] == [f'service:{service}']
+    item = value['items'][0]
+    assert item['names'] == [leaked] and item['unaccounted'] == 1
+    assert item['agent_names'] == (1 if agent_name else 0)
+    assert (native_surface.env_runtime(leaked) is not None) is agent_name
+
+
+def test_a_service_own_declared_runtime_name_is_accounted_and_never_an_agent_name(monkeypatch):
+    """The positive control: `CLAUDE_HOST_READER_QUERIES` is claude-host's own declared name, so it is no item."""
+    value = inject(monkeypatch, environ={'HOME': '/h', 'PATH': '/usr/bin', 'CLAUDE_HOST_READER_QUERIES': '1'},
+                   service='claude-host')
+    assert value['items'] == []
+
+
+def test_a_service_the_inventory_does_not_declare_is_unread_not_judged(monkeypatch):
+    """A missing `[service.<name>]` makes the inventory unread for that look; the service is never judged against
+    the other three declarations."""
+    real = native_surface.service
+
+    def service(name):
+        if name == 'opencode':
+            raise KeyError(name)
+        return real(name)
+
+    monkeypatch.setattr(native_surface, 'service', service)
+    value = inject(monkeypatch, environ={'FOO': 'f'}, service='opencode')
+    assert 'inventory' in value['unread'] and 'service:opencode' not in value['unread']
+    assert value['items'] == []
 
 
 @pytest.mark.parametrize('service,display', [('claude-host', 'The Claude host'), ('opencode', 'The OpenCode service'),

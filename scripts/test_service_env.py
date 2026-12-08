@@ -407,9 +407,12 @@ def test_start_passes_the_built_environment_and_writes_the_names_only_summary():
 # ----------------------------------------------------------------------------------------------- NP3 and NP8
 
 SPAWNS = {'Popen', 'run', 'call', 'check_call', 'check_output', 'create_subprocess_exec',
-          'create_subprocess_shell', 'spawn', 'execve', 'execvpe'}
+          'create_subprocess_shell', 'spawn', 'popen', 'execve', 'execvpe'}
+DYNAMIC_SPAWN_TARGETS = (ast.BoolOp, ast.IfExp, ast.Call)  # the `(spawn or oc_usage_wake._SPAWN)(...)` form
 V1A_FILES = ('scripts/claude_host.py', 'scripts/opencode_server.py', 'scripts/oc_desk.py',
              'scripts/memory/gitwriter.py', 'scripts/engine/seats/batch.py')
+V1A_SPAWN_SITES = {'claude_host.py': 2, 'opencode_server.py': 4, 'oc_desk.py': 2,
+                   'memory/gitwriter.py': 1, 'engine/seats/batch.py': 1}
 HOST_LANE_APPROVED_PASSTHROUGHS = {
     ('accounts.py', 'auth_status'), ('accounts.py', 'enroll'),
     ('channels.py', 'spawn_pipes'), ('channels.py', 'spawn'),
@@ -418,9 +421,11 @@ HOST_LANE_APPROVED_PASSTHROUGHS = {
     ('login_flow.py', '_manual_exchange'), ('stdio_probe.py', 'probe'),
 }
 V1B_PENDING_HOST_LANE_SITES = {
-    ('antigravity.py', 'build_launch'), ('antigravity.py', 'quota_read'), ('census.py', '_run_in_child'),
+    ('antigravity.py', 'quota_read'), ('census.py', '_run_in_child'),
     ('agy_observer_worker.py', 'start'), ('projector.py', '_child_from_disk'),
 }
+# `build_launch` is not here: it builds an env dict for its caller and starts no child, so an `env=` spawn it ever
+# gains must fail NP3 rather than arrive pre-approved.
 APPROVED_CALLS = {'service_environment', 'service_built', 'child_environment'}
 
 
@@ -452,17 +457,24 @@ def _is_systemctl(call: ast.Call) -> bool:
 
 
 def _enclosing_functions(tree):
+    """Every node's innermost enclosing function (or `<module>`), so a nested def owns its own body."""
     enclosing = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for child in ast.walk(node):
-                enclosing.setdefault(id(child), node.name)
+
+    def walk(node, function):
+        for child in ast.iter_child_nodes(node):
+            inner = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
+            enclosing[id(child)] = inner
+            walk(child, inner)
+
+    enclosing[id(tree)] = '<module>'
+    walk(tree, '<module>')
     return enclosing
 
 
 def _approved(expr, names, functions):
     if isinstance(expr, ast.Dict):
-        return True
+        # `{**os.environ}` unpacks the caller's whole environment; only a literal dict display is reviewed here.
+        return None not in expr.keys
     if isinstance(expr, ast.Name):
         return expr.id in names
     if isinstance(expr, ast.Attribute):
@@ -476,29 +488,39 @@ def _approved(expr, names, functions):
 
 
 def _traced_names(tree):
-    """Every local name, and function, whose value or return traces to a built environment."""
-    names, functions = set(), set()
+    """Each local name whose **every** assignment in its own function traces to a built environment, by function,
+    and every function whose returns do. One flat module-wide name set would let another function's
+    `env = os.environ.copy()` (or one after an approved assignment) pass as built."""
+    enclosing = _enclosing_functions(tree)
+    assignments: dict[tuple[str, str], list] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        elif isinstance(node, ast.NamedExpr):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        scope = enclosing.get(id(node), '<module>')
+        for target in targets:
+            if isinstance(target, ast.Name):  # a subscript store (`env[STORE_DIR_ENV] = ...`) keeps a built env
+                assignments.setdefault((scope, target.id), []).append(value)
+    names: dict[str, set[str]] = {}
+    functions: set[str] = set()
     for _ in range(6):
         changed = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                targets, value = node.targets, node.value
-            elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                targets, value = [node.target], node.value
-            elif isinstance(node, ast.NamedExpr):
-                targets, value = [node.target], node.value
-            else:
-                continue
-            if not _approved(value, names, functions):
-                continue
-            for target in targets:
-                if isinstance(target, ast.Name) and target.id not in names:
-                    names.add(target.id)
-                    changed = True
+        for (scope, name), values in assignments.items():
+            held = names.setdefault(scope, set())
+            if name not in held and all(_approved(value, held, functions) for value in values):
+                held.add(name)
+                changed = True
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and node.name not in functions:
                 returns = [child for child in ast.walk(node) if isinstance(child, ast.Return) and child.value]
-                if returns and all(_approved(child.value, names, functions) for child in returns):
+                if returns and all(_approved(child.value,
+                                             names.get(enclosing.get(id(child), '<module>'), set()), functions)
+                                   for child in returns):
                     functions.add(node.name)
                     changed = True
         if not changed:
@@ -514,8 +536,9 @@ def _spawn_sites(path: Path):
         if not isinstance(node, ast.Call):
             continue
         name = _call_name(node)
-        callable_at_runtime = isinstance(node.func, ast.Call)  # `(spawn or ...)(...)`, the detached-child form
-        if name not in SPAWNS and not callable_at_runtime:
+        # The target may be picked at runtime: `(spawn or oc_usage_wake._SPAWN)(...)`, `popen(...)`.
+        dynamic = isinstance(node.func, DYNAMIC_SPAWN_TARGETS)
+        if name not in SPAWNS and not dynamic:
             continue
         env = _env_argument(node, name)
         if env is None:
@@ -524,26 +547,52 @@ def _spawn_sites(path: Path):
     return tree, sites
 
 
-def test_np3_every_spawn_environment_in_the_v1a_files_is_built_and_traced():
+def _unapproved_extras(tree):
+    """Every `service_environment(..., extra=)` that is not a literal dict display; `{**os.environ}` included."""
+    problems = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and _call_name(node) == 'service_environment'):
+            continue
+        extra = next((keyword.value for keyword in node.keywords if keyword.arg == 'extra'), None)
+        if extra is not None and not (isinstance(extra, ast.Dict) and None not in extra.keys):
+            problems.append(f'line {node.lineno}: service_environment(extra={ast.unparse(extra)[:80]}) '
+                            'is not a literal dict display')
+    return problems
+
+
+def _np3_failures(path: Path):
+    """Every unbuilt `env=` and every unapproved `extra=` in one file, exactly as the two NP3 tests judge them."""
+    tree, sites = _spawn_sites(path)
+    names, functions = _traced_names(tree)
     failures = []
-    checked = 0
+    for node, env, function, _name in sites:
+        if _is_systemctl(node):
+            continue  # a systemctl control call starts neither a service nor a child
+        if not _approved(env, names.get(function, set()), functions):
+            failures.append(f'{function}: env={ast.unparse(env)[:120]}')
+    return failures + _unapproved_extras(tree)
+
+
+def test_np3_every_spawn_environment_in_the_v1a_files_is_built_and_traced():
+    failures, counts = [], {}
     for relpath in V1A_FILES:
         path = REPO / relpath
         tree, sites = _spawn_sites(path)
         names, functions = _traced_names(tree)
-        for node, env, function, name in sites:
+        checked = 0
+        for node, env, function, _name in sites:
             if _is_systemctl(node):
                 continue  # a systemctl control call starts neither a service nor a child
             checked += 1
-            if not _approved(env, names, functions):
+            if not _approved(env, names.get(function, set()), functions):
                 failures.append(f'{relpath}::{function}: env={ast.unparse(env)[:120]}')
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and _call_name(node) == 'service_environment':
-                extra = next((keyword.value for keyword in node.keywords if keyword.arg == 'extra'), None)
-                if extra is not None and not isinstance(extra, ast.Dict):
-                    failures.append(f'{relpath}: service_environment(extra=) is not a literal dict display')
-    assert checked >= 5, 'the scan found fewer spawn sites than the five files hold'
+        counts[str(path.relative_to(HERE))] = checked
+        failures += [f'{relpath}: {problem}' for problem in _unapproved_extras(tree)]
     assert failures == []
+    # Every V1a file has at least one site, and the four detached-child starts are among them.
+    assert all(count >= 1 for count in counts.values()), counts
+    assert sum(counts.values()) >= 10
+    assert counts == V1A_SPAWN_SITES
 
 
 def test_np3_the_host_lane_sites_are_pinned_and_nothing_new_is_unapproved():
@@ -560,8 +609,57 @@ def test_np3_the_host_lane_sites_are_pinned_and_nothing_new_is_unapproved():
             if (path.name, function) not in allowed:
                 failures.append(f'{path.name}::{function}: env={ast.unparse(env)[:100]}')
     assert failures == []
+    assert ('antigravity.py', 'quota_read') in seen  # the lowercase `popen` target is scanned, not skipped
     # The pinned sets name today's sites; a renamed or deleted one is reported so V1b clears a real list.
     assert seen <= allowed
+
+
+@pytest.mark.parametrize('label,source,rejected', [
+    ('a dynamic spawn target with a hand-made environment',
+     'def start(cmd, spawn=None):\n'
+     '    (spawn or _SPAWN)(cmd, env=os.environ.copy())\n', True),
+    ('an unpacked os.environ as a literal dict',
+     'def start(cmd):\n'
+     '    subprocess.Popen(cmd, env={**os.environ})\n', True),
+    ('an unpacked extra= dict on a service build',
+     'def build():\n'
+     '    service_environment("opencode", extra={**os.environ})\n', True),
+    ('another function assigning the same local name',
+     'def good(cmd):\n'
+     '    env = child_environment()[0]\n'
+     '    subprocess.Popen(cmd, env=env)\n'
+     '\n'
+     '\n'
+     'def bad(cmd):\n'
+     '    env = os.environ.copy()\n'
+     '    subprocess.Popen(cmd, env=env)\n', True),
+    ('the same function overwriting an approved local',
+     'def shadowed(cmd):\n'
+     '    env = child_environment()[0]\n'
+     '    env = os.environ.copy()\n'
+     '    subprocess.Popen(cmd, env=env)\n', True),
+    ('a nested def reading the outer local (each function traces its own names)',
+     'def outer(cmd):\n'
+     '    env = child_environment()[0]\n'
+     '    def inner():\n'
+     '        subprocess.Popen(cmd, env=env)\n'
+     '    return inner\n', True),
+    ('a built environment reached through a local (the positive control)',
+     'def start(cmd):\n'
+     '    built = service_environment("opencode")\n'
+     '    subprocess.Popen(cmd, env=built.env)\n', False),
+    ('a subscript store on a built environment (the positive control)',
+     'def start(cmd, store_dir):\n'
+     '    env = child_environment()[0]\n'
+     '    env[STORE_DIR_ENV] = str(store_dir)\n'
+     '    (spawn or _SPAWN)(cmd, env=env)\n', False),
+])
+def test_np3_the_scanner_rejects_a_hand_built_environment(tmp_path, label, source, rejected):
+    """The five holes the audit found, each refused; the two built forms the production files use still pass."""
+    path = tmp_path / 'fixture.py'
+    path.write_text(source, encoding='utf-8')
+    failures = _np3_failures(path)
+    assert bool(failures) is rejected, f'{label}: {failures}'
 
 
 def test_np8_no_record_or_summary_line_carries_a_value(manager):

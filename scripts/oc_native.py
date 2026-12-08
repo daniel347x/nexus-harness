@@ -172,16 +172,14 @@ def reading(*, host_health: dict | None = None, now: float | None = None) -> dic
     except Exception:  # noqa: BLE001 — an unreadable manager means no service item is judged at this look
         unread.add("manager")
     if surface is not None and manager is not None:
-        accounted = set(manager) | set(MANAGER_BASE) | {"PATH"} | SHELL_BOOKKEEPING
+        base_accounted = set(manager) | set(MANAGER_BASE) | {"PATH"} | SHELL_BOOKKEEPING
+        pids = _service_pids(host_health)
         for name in SERVICES:
             try:
-                declaration = surface.service(name)
+                declaration = surface.service(name)  # this service's own declaration, never a union of all four
             except KeyError:
                 unread.add("inventory")
                 continue
-            accounted |= set(declaration["starter"]) | set(declaration["own"])
-        pids = _service_pids(host_health)
-        for name in SERVICES:
             pid = pids.get(name)
             if pid is None:
                 continue
@@ -190,6 +188,7 @@ def reading(*, host_health: dict | None = None, now: float | None = None) -> dic
             except OSError:
                 unread.add(f"service:{name}")
                 continue
+            accounted = base_accounted | set(declaration["starter"]) | set(declaration["own"])
             unaccounted = [held_name for held_name in held if held_name not in accounted]
             if not unaccounted:
                 continue
