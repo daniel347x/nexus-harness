@@ -50,7 +50,8 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
     return start(model=choice["model"], effort=choice["effort"], system_prompt=system,
                  prompt=prompt, role="worker", cwd=str(run_dir), execution_id=eid,
                  context_target=context_target,
-                 labels={"kind": kind, "memory_role": kind, **(extra_labels or {})},
+                 # Every memory/engine seat is a job unless its caller says otherwise, so the reaper never sees it as unknown.
+                 labels={"kind": kind, "memory_role": kind, "lifetime_class": "job", **(extra_labels or {})},
                  **({"message_uuid": message_uuid} if message_uuid is not None else {}))
 
 
