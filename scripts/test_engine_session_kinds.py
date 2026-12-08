@@ -427,6 +427,100 @@ def test_kimi_concurrency_does_not_promote_a_conductor_fork_to_holder():
     assert not oc_kimi_seats.conductor(session)
 
 
+@pytest.mark.parametrize("kind", ["manager_fork", "conductor_fork", "seat_fork"])
+def test_doorbell_window_keeps_registered_and_legacy_busy_forks(monkeypatch, kind):
+    import oc_doorbells
+    import oc_claude_view
+    asked = []
+    monkeypatch.setattr(oc_doorbells.oc_backend, "seat_busy", lambda r: r["busy"])
+    monkeypatch.setattr(oc_claude_view, "asked_rows",
+                        lambda call, by, values: asked.append((by, values)) or [])
+    for fork_kind in (kind, "fork"):
+        records = [
+            {"execution_id": "cc-busy", "labels": {"kind": fork_kind},
+             "busy": True, "first_launched_at": 100},
+            {"execution_id": "cc-idle", "labels": {"kind": fork_kind},
+             "busy": False, "first_launched_at": 1},
+        ]
+        assert oc_doorbells.window_records(None, records, now=10000) == records
+        assert asked[-1] == ("window", [9960])
+
+
+def test_doorbell_started_manager_forks_keep_rearm_and_label_scope():
+    import oc_doorbells
+    forks = [
+        {"id": f"ses_{kind}", "metadata": {"kind": kind, "forked_from": "ses_manager",
+                                          "manager_session": "226"}}
+        for kind in ("manager_fork", "fork")
+    ]
+    active = {s["id"] for s in forks}
+    for managers, label_scope in ((["ses_manager"], False), ([], True)):
+        found = oc_doorbells.started_sessions(
+            forks, managers, {"226"}, active, set(), label_scope=label_scope)
+        assert {item["session"]["id"] for item in found} == active
+        assert all(item["kind"] == "fork" for item in found)
+        assert {oc_doorbells.rearm(item) for item in found} == {
+            f"oc.sh seat wait --fork {sid} --max 3000" for sid in active}
+
+
+@pytest.mark.parametrize("kind", ["manager_fork", "conductor_fork", "seat_fork"])
+def test_doorbell_programs_do_not_promote_registered_forks(kind):
+    import oc_doorbells
+    launcher = {"id": "ses_launcher", "metadata": {"kind": "fork", "forked_from": "ses_manager"}}
+    holder = {"id": "ses_holder", "role": "conductor",
+              "metadata": {"kind": "conductor", "program": "[ap:PROG01]",
+                           "launched_by": "ses_launcher", "quick_program": True}}
+    fork = {"id": "ses_child", "role": "conductor",
+            "metadata": {"kind": kind, "program": "[ap:PROG01]", "launched_by": "ses_other"}}
+    sessions = [launcher, holder, fork]
+    assert oc_doorbells.launched_by(sessions) == {"ses_launcher"}
+    found = oc_doorbells.started_sessions(
+        sessions, ["ses_manager"], set(), {s["id"] for s in sessions}, set())
+    assert {item["session"]["id"]: item["kind"] for item in found} == {
+        "ses_launcher": "forklift", "ses_holder": "quick program"}
+    # A fork alone must not establish the program whose successors the listing follows.
+    fork["metadata"]["launched_by"] = "ses_launcher"
+    assert oc_doorbells.started_sessions(
+        [launcher, fork], ["ses_manager"], set(), {"ses_child"}, set()) == []
+
+
+def test_doorbell_related_records_do_not_follow_a_conductor_fork(monkeypatch):
+    import oc_doorbells
+    asked = []
+
+    def related(call, records, **selection):
+        asked.append(selection)
+        return records
+
+    monkeypatch.setattr(oc_doorbells, "related_records", related)
+    monkeypatch.setattr(oc_doorbells.oc_backend, "seat_busy", lambda r: True)
+    record = {"execution_id": "cc-child", "role": "conductor", "program": "[ap:PROG01]",
+              "labels": {"kind": "conductor_fork", "launched_by": "cc-launcher"}}
+    assert oc_doorbells.related_claude(None, [record], [], now=10000) == [record]
+    assert asked == [{"ids": []}, {"programs": []}, {"ids": []}]
+    asked.clear()
+    record["labels"]["kind"] = "conductor"
+    oc_doorbells.related_claude(None, [record], [], now=10000)
+    assert asked == [{"ids": []}, {"programs": ["[ap:PROG01]"]}, {"ids": ["cc-launcher"]}]
+
+
+@pytest.mark.parametrize("kind", ["manager_fork", "conductor_fork", "seat_fork", "fork"])
+def test_running_fork_kind_wins_over_inherited_agent_and_binding(kind):
+    import oc_running
+    session = {"id": "ses_fork", "agent": "conductor", "metadata": {"kind": kind}}
+    for bindings in ({}, {"ses_fork": 1}):
+        inventory = SimpleNamespace(owners=SimpleNamespace(bindings=bindings))
+        assert oc_running.session_role(inventory, "ses_fork", session) == kind
+
+
+def test_kimi_registered_forks_keep_legacy_holder_exclusion():
+    import oc_kimi_seats
+    for kind in ("manager_fork", "conductor_fork", "seat_fork", "fork"):
+        assert not oc_kimi_seats.conductor({"agent": "conductor", "metadata": {"kind": kind}})
+    assert oc_kimi_seats.conductor({"agent": "conductor", "metadata": {"kind": "conductor"}})
+    assert oc_kimi_seats.conductor({"agent": "conductor"})
+
+
 def test_every_literal_vocab_start_kind_is_registered_and_no_ambiguous_fork_remains():
     sk = registry()
     registered = {row.name for row in sk.list_kinds()}
