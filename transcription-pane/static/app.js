@@ -3470,14 +3470,14 @@ function claudeBusy(s) {
 //   id=opc-pane@claudeSteerBlock,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Send while a Claude Manager is busy is a host steer (Claude Code hands it to the Manager at its next tool step, a native retry in its turn included); Neon (Antigravity) Managers accept idle Send only and never silently steer while busy.,
+//   comment=Send while a Claude Manager is busy is a host steer (Claude Code hands it to the Manager at its next tool step, a native retry in its turn included); Neon (Antigravity) admission is decided at attempt time by the host's only_if_idle gate rather than blocked up front in the browser, while steer stays Claude-only.,
 // ]
 function claudeSteerBlock(s, t = state.claudeTarget) {
   if (!s) return 'the Manager’s state is not known yet';
-  if (s.backend === 'antigravity' || hostBackendOf(t) === 'antigravity')
-    return 'Neon Managers accept idle Send only (no mid-turn steering)';
-  // A native retry inside the Manager's turn is no blocker: Claude Code holds the steer through it.
-  // Neither is a scheduled recovery: the host decides (supersede, or "sending right now").
+  // Neon (Antigravity) admission is decided at attempt time by the host's only_if_idle gate;
+  // steer stays Claude-only. A native retry inside a Claude Manager's turn is no blocker:
+  // Claude Code holds the steer through it. Neither is a scheduled recovery: the host decides
+  // (supersede, or "sending right now").
   return '';
 }
 // @beacon[
@@ -3868,7 +3868,7 @@ async function awaitReconnectedManager(t, record, exact) {
 //   id=opc-pane@sendClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Manager Send journals the full original and one UUID before one POST; sleeping targets reconnect and busy turns steer. The Send press's origin ticket supplies both reconnect rebinds with its choice fence and expected revision, so a newer choice or publication ends the older rebind with the words kept. Bound Sends keep their Manager and any explicit Reply choice guard; existing transport and receipt witnesses distinguish non-send from unconfirmed delivery.,
+//   comment=Manager Send journals the full original and one UUID before one POST; sleeping targets reconnect, busy Claude turns steer, and the host's only_if_idle gate decides Neon admission at attempt time (never steer:true, displaying the host's refusal generically). The Send press's origin ticket supplies both reconnect rebinds with its choice fence and expected revision, so a newer choice or publication ends the older rebind with the words kept. Bound Sends keep their Manager and any explicit Reply choice guard; existing transport and receipt witnesses distinguish non-send from unconfirmed delivery.,
 // ]
 async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null, replyCurrent = null) {
   const ticket = choiceTicket(state.targetRevision);
@@ -3961,12 +3961,12 @@ async function sendClaude(id = drafts ? drafts.activeId() : null, origin = null,
     }
     const data = await claudeStateThroughGap(t, rebound ? reboundExact : original);
     if (!origin || selectedNow(origin)) state.claudeManager = data;
-    const busy = claudeBusy(data.liveState), blocked = busy && claudeSteerBlock(data.liveState, t);
-    if (blocked) return sendStopped(hostBackendOf(t) === 'antigravity'
-      ? 'This Neon Manager is busy ('+busy+'). Neon accepts idle Send only; your draft stays.'
-      : 'The Manager is busy: '+busy+'. Nothing was queued. Send again when it finishes, or press ■ Interrupt (next to Send) to stop it.');
-    // Busy with its own turn: for Claude the message goes now as a host steer; Neon is idle-Send only.
-    const steer = hostBackendOf(t) !== 'antigravity' && !!busy;
+    const isAgy = hostBackendOf(t) === 'antigravity';
+    const busy = claudeBusy(data.liveState), blocked = !isAgy && busy && claudeSteerBlock(data.liveState, t);
+    if (blocked) return sendStopped('The Manager is busy: '+busy+'. Nothing was queued. Send again when it finishes, or press ■ Interrupt (next to Send) to stop it.');
+    // Busy with its own turn: for Claude the message goes now as a host steer; for Neon, the host's
+    // attempt-time only_if_idle gate decides admission and steer stays Claude-only.
+    const steer = !isAgy && !!busy;
     if (!retainOriginal(full,'Claude Send')) return { reason: 'the original could not be saved to Recovery; see Status messages for details' };
     if (!globalThis.crypto?.randomUUID) throw new Error('secure message UUID unavailable');
     // A reconnected Send freezes the *rebound* authority last, so an exact ACK may clear

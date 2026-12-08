@@ -361,3 +361,249 @@ test('phone m.js: backendOf, writable/hasControls decoupling, and phoneLoadManag
   assert.equal(loaded[AGY_EXEC].backend, 'antigravity');
   assert.equal(loaded[CC_EXEC].backend, 'claude');
 });
+
+function setupDesktopNeon({liveState, onSend, onReconnect, onReceipt} = {}) {
+  const f = pane();
+  vm.runInContext(ORDER, f.ctx);
+  f.api.state.backend = 'claude';
+  const target = agyTarget();
+  f.api.state.claudeTarget = target;
+  const sends = [], calls = [];
+  const stateObj = {live: liveState || {
+    backend: 'antigravity', state: 'ready', own_turn: 'idle', phase: 'waiting',
+    fully_idle: false, wake_pending: false, active_response: false,
+    pending_message_uuids: ['prev-mid'],
+  }};
+  f.ctx.fetch = async (url, options) => {
+    const body = options?.body && JSON.parse(options.body);
+    calls.push({url, body});
+    if (url.startsWith('/api/claude/state?')) {
+      return response({
+        schemaVersion: 1, backend: 'antigravity', targetRef: target.targetRef,
+        executionId: target.executionId, generation: target.generation, uuid: target.uuid,
+        lifecycle: target.lifecycle, state: target.lifecycle === 'live' ? 'ready' : 'exited',
+        capabilities: target.capabilities, liveState: stateObj.live, targetInfo: target,
+      });
+    }
+    if (url === '/api/claude/send') {
+      sends.push(body);
+      if (onSend) return onSend(body, target);
+      return response({
+        schemaVersion: 1, backend: 'antigravity', targetRef: target.targetRef,
+        executionId: target.executionId, generation: target.generation, uuid: target.uuid,
+        status: 'accepted',
+        receipt: {
+          execution_id: target.executionId, generation: target.generation, message_uuid: body.messageUuid,
+          original: body.original, submitted: body.submitted, durable: true, accepted: true,
+          consumed: true, acknowledged: true,
+        },
+      });
+    }
+    if (url.startsWith('/api/claude/receipt?')) {
+      if (onReceipt) return onReceipt(url, target);
+      return response({
+        schemaVersion: 1, backend: 'antigravity', targetRef: target.targetRef,
+        executionId: target.executionId, generation: target.generation, uuid: target.uuid,
+        receipt: null,
+      });
+    }
+    if (url === '/api/claude/reconnect') {
+      if (onReconnect) return onReconnect(body, target);
+      throw new Error('unexpected reconnect');
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+  return {f, target, sends, calls, stateObj};
+}
+
+test('desktop app.js: parked-steerable Neon Send posts without steer, clears draft on exact ACK, and leaves no hold', async () => {
+  const parkedStates = [
+    {backend: 'antigravity', state: 'ready', own_turn: 'idle', phase: 'waiting',
+      fully_idle: false, wake_pending: false, active_response: false, pending_message_uuids: ['prev-mid']},
+    {backend: 'antigravity', state: 'ready', own_turn: 'idle', phase: 'waiting',
+      fully_idle: false, wake_pending: false, active_response: 'rpc-1', pending_message_uuids: ['prev-mid']},
+  ];
+  for (const liveState of parkedStates) {
+    const {f, target, sends} = setupDesktopNeon({liveState});
+    assert.equal(f.api.claudeSteerBlock(liveState, target), '', 'claudeSteerBlock must not block Neon up front');
+    assert.ok(f.api.claudeBusy(liveState), 'claudeBusy still reflects pending_message_uuids/active_response');
+    f.box.value = '  Reach waiting Neon Manager  ';
+    f.api.saveDraft();
+    await f.api.sendClaude();
+    assert.equal(sends.length, 1, 'parked-steerable Neon Send must reach /api/claude/send');
+    assert.equal('steer' in sends[0], false, 'Neon Send must never set steer:true');
+    assert.equal(sends[0].backend, 'antigravity');
+    assert.equal(sends[0].original, '  Reach waiting Neon Manager  ');
+    assert.equal(sends[0].submitted, 'Reach waiting Neon Manager');
+    assert.equal(f.box.value, '', 'unchanged draft clears on exact consumed/acknowledged receipt');
+    assert.equal(f.api.pendingConversationSend(), null);
+    assert.equal(f.el('claude-send-release').hidden, true);
+  }
+});
+
+test('desktop app.js: Neon 409 SendBusy displays every refusal code generically (including unseen codes), keeps draft with no hold, and allows retry', async () => {
+  const refusals = [
+    ['own_turn', 'busy: own_turn: the native session is working on its own turn'],
+    ['unknown', 'busy: unknown: the native session state is unknown; refusing send'],
+    ['bg_rpc_open', 'busy: bg_rpc_open: the native session is idle in a background wait, but its outer ACP prompt is still open; send cannot enter until fully idle'],
+    ['episode_open', 'busy: episode_open: the previous turn ended, but its prompt response has not closed yet'],
+    ['operator_force_closed', 'busy: operator_force_closed: this execution was force-closed by the operator; explicit reopen is required'],
+    ['future_unseen_gate_code', 'busy: future_unseen_gate_code: novel host gate explanation the App has never seen'],
+  ];
+  let currentRefusal = null;
+  const {f, target, sends} = setupDesktopNeon({
+    liveState: {backend: 'antigravity', state: 'running', own_turn: 'running', phase: 'running',
+      active_response: true, pending_message_uuids: ['prev-mid']},
+    onSend: (body, t) => currentRefusal
+      ? response({status: 'refused', errorCode: 'send_busy', error: currentRefusal}, 409)
+      : response({
+          schemaVersion: 1, backend: 'antigravity', targetRef: t.targetRef,
+          executionId: t.executionId, generation: t.generation, uuid: t.uuid, status: 'accepted',
+          receipt: {execution_id: t.executionId, generation: t.generation, message_uuid: body.messageUuid,
+            original: body.original, submitted: body.submitted, durable: true, accepted: true, consumed: true, acknowledged: true},
+        }),
+  });
+
+  for (const [code, message] of refusals) {
+    currentRefusal = message;
+    const before = sends.length;
+    const draft = 'Keep draft on ' + code;
+    f.box.value = draft;
+    f.api.saveDraft();
+    await f.api.sendClaude();
+    assert.equal(sends.length, before + 1, `must post once for ${code}`);
+    assert.equal('steer' in sends.at(-1), false, `must never send steer:true for ${code}`);
+    assert.equal(f.box.value, draft, `draft must stay on ${code}`);
+    assert.ok(f.el('status').textContent.includes(message), `status must display verbatim refusal for ${code}: ${f.el('status').textContent}`);
+    assert.equal(f.api.state.claudeSend.refused, true);
+    assert.equal(f.api.state.claudeSend.uncertain, false);
+    assert.equal(f.api.pendingConversationSend(), null, `409 ${code} must leave no hold`);
+    assert.equal(f.el('claude-send-release').hidden, true);
+    assert.equal(f.el('send-btn').disabled, false);
+    assert.equal(f.api.state.claudeTarget.executionId, target.executionId, 'target must remain selected');
+    assert.equal(f.api.state.claudeTargetError, null);
+  }
+
+  // Retry after 409 SendBusy succeeds cleanly with a fresh messageUuid and no hold release needed.
+  const refusedUuid = sends.at(-1).messageUuid;
+  currentRefusal = null;
+  f.box.value = 'Retry after refusal succeeds';
+  f.api.saveDraft();
+  await f.api.sendClaude();
+  assert.notEqual(sends.at(-1).messageUuid, refusedUuid);
+  assert.equal('steer' in sends.at(-1), false);
+  assert.equal(f.box.value, '');
+  assert.equal(f.api.pendingConversationSend(), null);
+
+  // Ended Neon target refused on /api/claude/reconnect with operator_force_closed also displays verbatim and keeps draft.
+  const endedMsg = 'cannot resume ' + AGY_EXEC + ': this execution was force-closed by the operator (dan); an explicit reopen is required';
+  const recon = setupDesktopNeon({
+    onReconnect: () => response({status: 'refused', errorCode: 'operator_force_closed', error: endedMsg}, 409),
+  });
+  recon.target.lifecycle = 'ended';
+  recon.target.capabilities = {nativeInput: false, controls: false, reconnect: true, subagents: false, inspect: false};
+  recon.f.box.value = 'Draft on force-closed reconnect';
+  recon.f.api.saveDraft();
+  await recon.f.api.sendClaude();
+  assert.equal(recon.sends.length, 0);
+  assert.equal(recon.f.box.value, 'Draft on force-closed reconnect');
+  assert.ok(recon.f.el('status').textContent.includes(endedMsg));
+  assert.equal(recon.f.api.pendingConversationSend(), null);
+  assert.equal(recon.f.api.state.claudeTarget.executionId, AGY_EXEC);
+});
+
+test('desktop app.js: Neon transport failure, 502 error, and consumption_unknown stay uncertain and never auto-resend', async () => {
+  const cases = [
+    ['transport error', () => { throw new Error('socket hang up'); }],
+    ['HTTP 502 read-failure', () => response({status: 'read-failure', error: 'host reply lost after write'}, 502)],
+    ['200 consumption_unknown receipt', (body, t) => response({
+      schemaVersion: 1, backend: 'antigravity', targetRef: t.targetRef,
+      executionId: t.executionId, generation: t.generation, uuid: t.uuid, status: 'accepted',
+      receipt: {execution_id: t.executionId, generation: t.generation, message_uuid: body.messageUuid,
+        original: body.original, submitted: body.submitted, durable: true, accepted: true,
+        consumed: false, acknowledged: false, status: 'consumption_unknown'},
+    })],
+  ];
+
+  for (const [label, onSend] of cases) {
+    const {f, sends, calls} = setupDesktopNeon({onSend});
+    const draft = 'Uncertain Neon draft: ' + label;
+    f.box.value = draft;
+    f.api.saveDraft();
+    await f.api.sendClaude();
+    assert.equal(sends.length, 1, `${label}: initial attempt posts once`);
+    assert.equal('steer' in sends[0], false, `${label}: never sends steer:true`);
+    const op = f.api.state.claudeSend;
+    assert.ok(op, `${label}: journal entry must exist`);
+    assert.notEqual(op.refused, true, `${label}: must NOT be treated as refused`);
+    assert.equal(op.uncertain, true, `${label}: must stay uncertain`);
+    assert.equal(f.box.value, draft, `${label}: draft stays`);
+    assert.equal(f.api.pendingConversationSend()?.messageUuid, op.messageUuid, `${label}: hold stays active`);
+    assert.equal(f.el('claude-send-release').hidden, false, `${label}: release way-out shown`);
+
+    // A second Send must NOT auto-resend or open a new UUID; it only queries the same receipt UUID.
+    await f.api.sendClaude();
+    assert.equal(sends.length, 1, `${label}: second Send must never post again`);
+    assert.ok(calls.some(c => c.url.includes('/api/claude/receipt?') && c.url.includes('messageUuid=' + op.messageUuid)),
+      `${label}: second Send must query exact receipt UUID`);
+    assert.equal(f.api.pendingConversationSend()?.messageUuid, op.messageUuid);
+    assert.equal(f.box.value, draft);
+  }
+});
+
+test('phone /m delivery: real m.js busy() with composer-delivery admits parked-steerable Neon Send without steer and surfaces generic 409 refusals', async () => {
+  const start = M_SOURCE.indexOf('  function busy(live) {');
+  const end = M_SOURCE.indexOf('  async function reconnect(', start);
+  assert.ok(start > 0 && end > start);
+  const mBusy = vm.runInNewContext(M_SOURCE.slice(start, end) + '\nbusy;', {});
+
+  const target = agyTarget();
+  const parkedLive = {backend: 'antigravity', state: 'ready', own_turn: 'idle', phase: 'waiting',
+    fully_idle: false, wake_pending: false, active_response: false, pending_message_uuids: ['prev-mid']};
+  assert.equal(mBusy(parkedLive), true);
+
+  const posts = [];
+  const okAdapter = delivery.create({
+    delay: async () => {},
+    busy: mBusy,
+    claudeReady: async to => ({...to, liveState: parkedLive}),
+    async claudeRequest(url, body) {
+      posts.push({url, body});
+      return {receipt: {execution_id: AGY_EXEC, generation: 1, message_uuid: body.messageUuid,
+        original: body.original, submitted: body.submitted, durable: true, accepted: true, consumed: true, acknowledged: true}};
+    },
+  });
+  const sendId = '00000000-0000-4000-8000-000000000020';
+  const res = await okAdapter.send({pill: 'p1', text: '  Phone parked Neon  ', sendId, to: target, job: {id: 'j1', kind: 'send'}});
+  assert.equal(res.acknowledged, true);
+  assert.equal(res.sendId, sendId);
+  assert.equal(posts.length, 1);
+  assert.equal('steer' in posts[0].body, false);
+
+  const runningLive = {backend: 'antigravity', state: 'running', own_turn: 'running', phase: 'running',
+    active_response: true, pending_message_uuids: ['prev-mid']};
+  for (const msg of [
+    'busy: own_turn: the native session is working on its own turn',
+    'busy: bg_rpc_open: the native session is idle in a background wait, but its outer ACP prompt is still open; send cannot enter until fully idle',
+    'busy: future_unseen_gate_code: novel host gate explanation',
+  ]) {
+    const refusedPosts = [];
+    const refuseAdapter = delivery.create({
+      delay: async () => {},
+      busy: mBusy,
+      claudeReady: async to => ({...to, liveState: runningLive}),
+      async claudeRequest(url, body) {
+        refusedPosts.push({url, body});
+        const err = new Error(msg);
+        err.status = 409;
+        throw err;
+      },
+    });
+    await assert.rejects(
+      refuseAdapter.send({pill: 'p2', text: 'Refused phone words', sendId, to: target, job: {id: 'j2', kind: 'send'}}),
+      err => err.message === msg
+    );
+    assert.equal(refusedPosts.length, 1);
+    assert.equal('steer' in refusedPosts[0].body, false);
+  }
+});

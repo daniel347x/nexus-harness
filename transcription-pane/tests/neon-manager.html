@@ -12,8 +12,9 @@
       (backend antigravity, executionId agy-<uuid>, generation 1, controls false);
     * the adopted Manager's actual sessions page renders its genuine conversation rows in wire order;
     * native runtime controls are absent/disabled while idle Send remains available (desktop and phone);
-    * a Send attempted while the Neon Manager is busy is refused before transport and the draft stays
-      (the phone additionally proves one idle Send's exact acknowledgement clears only its own words).
+    * desktop and phone Neon Send defer admission to the host's attempt-time only_if_idle gate (no steer):
+      a 409 SendBusy refusal shows the host's code/reason verbatim, keeps the draft, and leaves no held Send,
+      while a parked-steerable (background-waiting) or idle Send's exact acknowledgement clears only its own words.
 
   It is not native execution: there is no host process, no ACP, no provider call and no physical iPhone.
   Row facts are invented and typed like transcription-pane/tests/agy-manager.test.cjs and
@@ -52,11 +53,15 @@
       {seq:10,uuid:'event-10',recordRef:'record-10',kind:'user',status:'stored',scope:'main',text:USER_TEXT,calls:[],time:Math.round(nowSec())-90},
       {seq:11,uuid:'event-11',recordRef:'record-11',kind:'assistant',status:'stored',scope:'main',text:ANSWER_ONE,calls:[],time:Math.round(nowSec())-60},
       {seq:12,uuid:'event-12',recordRef:'record-12',kind:'assistant',status:'stored',scope:'main',text:ANSWER_TWO,calls:[],time:Math.round(nowSec())-30}];
-    const liveState=(row,busy)=>({backend:'antigravity',state:busy?'running':'ready',owner:'live',own_turn:busy?'running':'idle',
-      phase:busy?'running':'idle',ready:true,pending_message_uuids:busy?['busy-turn']:[],
-      choices:{verified:true,model:row.model,effort:row.effort},actual_model:row.model,actual_effort:row.effort,
-      model:row.model,effort:row.effort,settings_unverified:false,settings_mismatch:false,background_unsettled:false,
-      native_retry_active:false,pending_escalations:[],pending_recovery:null,last_activity_at:Math.round(nowSec())});
+    const liveState=(row,busy)=>{
+      const parked=busy==='parked',running=busy===true||busy==='busy';
+      return {backend:'antigravity',state:running?'running':'ready',owner:'live',own_turn:running?'running':'idle',
+        phase:running?'running':parked?'waiting':'idle',ready:true,fully_idle:!(running||parked),
+        wake_pending:false,active_response:running,pending_message_uuids:(running||parked)?['busy-turn']:[],
+        choices:{verified:true,model:row.model,effort:row.effort},actual_model:row.model,actual_effort:row.effort,
+        model:row.model,effort:row.effort,settings_unverified:false,settings_mismatch:false,background_unsettled:parked,
+        native_retry_active:false,pending_escalations:[],pending_recovery:null,last_activity_at:Math.round(nowSec())};
+    };
     const sourceRow=(uuid,name,model,effort)=>({schemaVersion:1,backend:'antigravity',source:'host',role:'Manager',displayRole:'manager',
       uuid,leafUuid:null,executionId:'agy-'+uuid,generation:1,sessionRef:ref('S'),targetRef:ref('T'),storeRef:ref('K'),scopeRef:ref('M'),
       leafRef:null,fileEpoch:null,contextIdentity:null,scope:'main',title:name,sessionLabel:name,createdAt:Math.round(nowSec()),
@@ -82,9 +87,39 @@
     // ---- The fixture's shared inert state -------------------------------------------------------------------------
     window.neon={stores:{editor:new Map(),sessions:new Map(),phone:new Map()},
       store(name){return this.stores[name];},copies:[],errors:[],requests:[],
-      desktop:{rows:[],launches:[],sendPosts:[],stateReads:0,busy:false},
-      phone:{row:sourceRow(UUID,TITLE,'gemini-4-neon','xhigh'),posts:[],stateReads:0,busy:false}};
+      desktop:{rows:[],launches:[],sendPosts:[],stateReads:0,busy:false,refusalError:'',cardRev:1,cardWaiters:[]},
+      phone:{row:sourceRow(UUID,TITLE,'gemini-4-neon','xhigh'),posts:[],stateReads:0,busy:false,cardRev:1,cardWaiters:[]}};
     const D=neon.desktop,P=neon.phone,response=out=>({status:out.status||200,body:out.body===undefined?{}:out.body});
+    const bumpCard=side=>{side.cardRev++;for(const wake of side.cardWaiters.splice(0))wake();};
+    const serveCards=async(side,rows,q,signal)=>{
+      const ids=(q.get('ids')||'').split(',').filter(Boolean),since=q.get('since'),hold=Number(q.get('hold')||0);
+      const token=()=>'inert.'+side.cardRev;
+      if(since===token()&&hold>0){
+        await new Promise((resolve,reject)=>{
+          if(signal?.aborted)return reject(new DOMException('Aborted','AbortError'));
+          const done=()=>{clearTimeout(t);signal?.removeEventListener('abort',onAbort);resolve();};
+          const onAbort=()=>{clearTimeout(t);const i=side.cardWaiters.indexOf(done);if(i>=0)side.cardWaiters.splice(i,1);reject(new DOMException('Aborted','AbortError'));};
+          const t=setTimeout(()=>{const i=side.cardWaiters.indexOf(done);if(i>=0)side.cardWaiters.splice(i,1);done();},hold*1000);
+          side.cardWaiters.push(done);
+          signal?.addEventListener('abort',onAbort,{once:true});
+        });
+        if(since===token())return response({body:{schemaVersion:1,version:token(),cards:{},states:{}}});
+      }
+      const cards={},states={};
+      for(const id of ids){
+        const r=rows.find(x=>x&&x.executionId===id);
+        if(!r)continue;
+        const live=liveState(r,side.busy);
+        cards[id]={format:'card/1',id,runtime:'neon',process:{state:'alive'},
+          turn:{state:live.own_turn==='running'?'in_progress':'idle'},
+          episode:{state:live.own_turn==='running'||live.phase==='waiting'?'open':'closed'}};
+        states[id]={generation:r.generation,role:'Manager',phase:live.phase,reasons:[],
+          closedResumable:false,gone:false,lifecycle:r.lifecycle,state:live.state,
+          liveState:live,capabilities:{...r.capabilities},openIncidents:[],
+          turnInProgress:live.own_turn==='running'};
+      }
+      return response({body:{schemaVersion:1,version:token(),cards,states}});
+    };
     // The editor and its sessions frame share one transport and one inventory, as they share the pane's origin in production.
     neon.transport=async(url,opts={})=>{
       const u=new URL(String(url),'http://inert'),q=u.searchParams,path=u.pathname,body=opts.body?JSON.parse(opts.body):null;
@@ -106,10 +141,18 @@
       if(path==='/api/claude/sessions')return response({body:{schemaVersion:1,backend:'claude',status:'complete',hasMore:false,
         listWindowDays:7,host:{state:'ok',rowsAsOf:nowSec()},sessions:D.rows.map(r=>({...r}))}});
       if(path==='/api/claude/target')return row?response({body:authorityBody(row)}):response({status:404,body:{status:'missing'}});
+      if(path==='/api/cards')return serveCards(D,D.rows,q,opts.signal);
       if(path==='/api/claude/events')return row?response({body:pageBody(row,D.busy)}):response({status:404,body:{status:'missing'}});
       if(path==='/api/claude/state'){if(!row)return response({status:404,body:{status:'missing'}});D.stateReads++;return response({body:stateBody(row,D.busy)});}
-      // A Neon Send while busy is refused before transport by the page; this route exists so a leak is visible, never accepted.
-      if(path==='/api/claude/send'){D.sendPosts.push(body);return response({status:409,body:{schemaVersion:1,backend:'antigravity',status:'busy',error:'the Neon Manager is working on its own turn'}});}
+      // Form (A) per-attempt gate: desktop posts to the host's only_if_idle gate with no steer; busy refuses 409 SendBusy, parked/idle admits 200 ACK.
+      if(path==='/api/claude/send'){
+        D.sendPosts.push(body);
+        if(D.busy===true||D.busy==='busy')return response({status:409,body:{schemaVersion:1,backend:'antigravity',status:'refused',errorCode:'send_busy',
+          error:D.refusalError||'busy: own_turn: the native session is working on its own turn'}});
+        return response({body:{schemaVersion:1,backend:'antigravity',targetRef:row.targetRef,executionId:row.executionId,generation:row.generation,uuid:row.uuid,
+          status:'accepted',receipt:{execution_id:row.executionId,generation:row.generation,message_uuid:body.messageUuid,
+            original:body.original,submitted:body.submitted,durable:true,accepted:true,consumed:true,acknowledged:true}}});
+      }
       if(path==='/api/claude/receipt')return response({body:{schemaVersion:1,backend:'antigravity',targetRef:q.get('targetRef'),
         executionId:q.get('executionId'),generation:Number(q.get('generation')),receipt:null}});
       if(path==='/api/claude/accounts')return response({body:{schemaVersion:1,backend:'claude',available:true,
@@ -145,6 +188,7 @@
       const row=P.row;P.requests||(P.requests=[]);P.requests.push({path,method:opts.method||'GET'});
       if(path==='/api/claude/sessions')return response({body:{schemaVersion:1,backend:'claude',status:'complete',hasMore:false,listWindowDays:7,
         host:{state:'ok',rowsAsOf:nowSec()},sessions:[{...row}]}});
+      if(path==='/api/cards')return serveCards(P,[row],q,opts.signal);
       if(path==='/api/claude/state'){P.stateReads++;return response({body:stateBody(row,P.busy)});}
       if(path==='/api/claude/events')return response({body:pageBody(row,P.busy)});
       if(path==='/api/claude/send'){
@@ -283,7 +327,8 @@
       neon.store('editor').get('pane_claude_launch_v1')==null);
 
     // 4 · the adopted Manager's own state paints the exact host identity and no native runtime controls, while idle Send is available.
-    await api.pollClaudeManager();
+    bumpCard(D);await api.pollClaudeManager();
+    await until(()=>el('claude-effective').textContent==='gemini-4-neon · thinking xhigh · applied · idle Send only','the applied Neon host identity from /api/cards');
     check('the actual desktop controls show the applied Neon host identity and no native runtime controls while idle Send stays available: '+JSON.stringify({
       effective:el('claude-effective').textContent,send:el('send-btn').disabled,model:el('claude-model').disabled,effort:el('claude-effort').disabled,
       modelApply:el('claude-model-apply').disabled,effortApply:el('claude-effort-apply').disabled,recheck:el('claude-settings-recheck').disabled,
@@ -314,17 +359,35 @@
       articles[0].classList.contains('turn-user')&&articles[2].classList.contains('turn-final'));
     check('the real inventory lists the adopted Manager as a live host Manager ready for Send',
       inventoryText().includes(TITLE)&&/host · live · Send ready/.test(inventoryText()));
+    await until(()=>!sess.state.targetAction&&!api.state.targetValidationAbort,'the browse target handshake settles');
 
-    // 6 · a busy Neon Manager refuses Send before transport; the draft is untouched and no steer exists.
-    D.busy=true;await api.pollClaudeManager();
+    // 6 · Form (A) per-attempt gate: desktop posts Neon Send with no steer; host 409 SendBusy refuses generically with draft kept and no hold; parked-steerable delivers and clears.
+    D.busy='busy';bumpCard(D);
+    D.refusalError='busy: bg_rpc_open: the native session is idle in a background wait, but its outer ACP prompt is still open; send cannot enter until fully idle';
+    await api.pollClaudeManager();
     const draft='Busy Neon draft stays here.';
     el('transcript').value=draft;el('transcript').dispatchEvent(new w.Event('input',{bubbles:true}));api.saveDraft();
     const postsBefore=D.sendPosts.length,stateBefore=D.stateReads;
     await api.sendClaude();
-    check('a Send to a busy Neon Manager is refused before any send POST, says idle Send only, and leaves the exact draft: '+el('status').textContent,
-      D.sendPosts.length===postsBefore&&D.stateReads>stateBefore&&el('transcript').value===draft&&
-      /Neon Manager is busy/.test(el('status').textContent)&&/idle Send only/.test(el('status').textContent));
-    D.busy=false;
+    check('a Send to a busy Neon Manager posts once without steer, displays the host 409 refusal verbatim, keeps the draft and leaves no held Send: '+el('status').textContent,
+      D.sendPosts.length===postsBefore+1&&!('steer' in D.sendPosts.at(-1))&&D.stateReads>stateBefore&&el('transcript').value===draft&&
+      el('status').textContent.includes(D.refusalError)&&api.state.claudeSend?.refused===true&&api.state.claudeSend?.uncertain===false&&
+      el('claude-send-release').hidden===true&&!el('send-btn').disabled);
+
+    D.refusalError='busy: future_unseen_gate_code: novel host gate explanation';
+    await api.sendClaude();
+    check('an unseen host refusal code displays verbatim without App changes, keeps the draft and leaves no held Send: '+el('status').textContent,
+      D.sendPosts.length===postsBefore+2&&!('steer' in D.sendPosts.at(-1))&&el('transcript').value===draft&&
+      el('status').textContent.includes(D.refusalError)&&el('claude-send-release').hidden===true);
+
+    D.busy='parked';D.refusalError='';bumpCard(D);await api.pollClaudeManager();
+    const parkedDraft='Parked Neon draft delivers.';
+    el('transcript').value=parkedDraft;el('transcript').dispatchEvent(new w.Event('input',{bubbles:true}));api.saveDraft();
+    await api.sendClaude();
+    check('a parked-steerable Neon Send (pending_message_uuids + phase waiting + own_turn idle) posts without steer, delivers and clears the unchanged draft: '+el('status').textContent,
+      D.sendPosts.length===postsBefore+3&&!('steer' in D.sendPosts.at(-1))&&D.sendPosts.at(-1).submitted===parkedDraft&&
+      el('transcript').value===''&&el('claude-send-release').hidden===true);
+    D.busy=false;bumpCard(D);
 
     // ---- Mount the actual phone page -----------------------------------------------------------------------------
     phoneFrame.srcdoc=phoneMarkup;await new Promise(r=>phoneFrame.onload=r);await sleep(60);
@@ -368,7 +431,7 @@
       phoneSent.submitted===words.trim()&&!('steer' in phoneSent)&&box.value==='');
 
     // 8 · while the Neon Manager is busy the phone's Send never steers: one refusal keeps the exact words in a failed pill.
-    P.busy=true;await phoneApi.poll();
+    P.busy=true;bumpCard(P);await phoneApi.poll();
     const busyWords='Busy Neon words stay in their pill.';
     box.value=busyWords;box.dispatchEvent(new pw.Event('input',{bubbles:true}));
     const busyPosts=P.posts.length;
@@ -379,7 +442,7 @@
     check('a busy Neon phone Send is refused once with no steer and keeps the exact words in their failed pill: '+JSON.stringify({posts:P.posts.length-busyPosts,status:pe('status').textContent,pill:failed[0]&&{phase:failed[0].phase,text:failed[0].text,sendId:!!failed[0].sendId}}),
       P.posts.length===busyPosts+1&&!('steer' in P.posts.at(-1))&&failed.length===1&&!!failed[0].sendId&&
       /Neon Manager is working/.test(pe('status').textContent));
-    P.busy=false;
+    P.busy=false;bumpCard(P);
 
     check('every actual page loaded with no script errors: '+JSON.stringify(neon.errors.slice(0,8)),neon.errors.length===0);
   }catch(e){checks.push({name:'fixture error: '+e.message,passed:false,stack:e.stack});}
