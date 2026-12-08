@@ -283,8 +283,8 @@ def test_no_such_socket_is_exit_1_and_a_handover_is_9():
 class FakeWorkflowy:
     answers = {}
 
-    def __init__(self, lightweight=False):
-        self.lightweight = lightweight
+    def __init__(self):
+        pass
 
     async def __aenter__(self):
         return self
@@ -301,7 +301,8 @@ class FakeWorkflowy:
 
 def test_the_socket_reads_are_one_call_each_and_tell_missing_from_failing(monkeypatch):
     import oc_common
-    monkeypatch.setattr(oc_common, "Workflowy", FakeWorkflowy)
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", FakeWorkflowy)
+    monkeypatch.setattr(oc_common, "Workflowy", lambda *a, **k: pytest.fail("socket reads must use stdlib WorkflowyHTTP, not SDK Workflowy"))
     missing = json.dumps({"success": False, "error": {"code": "not_found", "message": "handle missing"}})
     prose_miss = json.dumps({"success": False, "error": {"code": "operation_failed",
                              "message": "RuntimeError: handle '[ap:PROSE]' did not resolve; no node carries it"}})
@@ -324,6 +325,70 @@ def test_the_socket_reads_are_one_call_each_and_tell_missing_from_failing(monkey
         SOCKET_CREATED("[ap:GONE]")
     with pytest.raises(RuntimeError, match="did not resolve"):
         SOCKET_CREATED("[ap:PROSE]")
+
+
+def test_socket_reads_work_on_stdlib_python_without_mcp_or_fastmcp(tmp_path):
+    """read_socket and socket_created run cleanly on bare /usr/bin/python3 with mcp and fastmcp absent."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    class Peer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_DELETE(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+            method = req.get("method")
+            if method == "initialize":
+                reply = {"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-03-26", "capabilities": {}}}
+            elif method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            elif method == "tools/call":
+                verb = req["params"]["arguments"]["verb"]
+                text = ("[ap:SOCK] ⚡ QUICK · demo ▸0\ncreated 1792303002 · modified 1792303004 · 401073f5\n\n[note: lines 1-3]"
+                        if verb == "point.read" else RESULT)
+                reply = {"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": text}]}}
+            else:
+                raise AssertionError(f"unexpected method {method}")
+            body = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Mcp-Session-Id", "sess-stdlib")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), Peer)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        probe = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {str(W.__file__).rsplit('/', 1)[0]!r})\n"
+            "import oc_socket_wait as W\n"
+            "note = W.read_socket('[ap:SOCK]')\n"
+            "created = W.socket_created('[ap:SOCK]')\n"
+            "print(json.dumps({'landed': W.landed(note)[0], 'created': created, "
+            "'mcp_loaded': 'mcp' in sys.modules, 'fastmcp_loaded': 'fastmcp' in sys.modules}))\n"
+        )
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path),
+               "WORKFLOWY_MCP_URL": f"http://127.0.0.1:{port}/mcp",
+               "WORKFLOWY_BROKER_TOKEN": "test-stdlib-token"}
+        proc = subprocess.run(["/usr/bin/python3", "-X", "utf8", "-c", probe],
+                              env=env, capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, proc.stderr
+        data = json.loads(proc.stdout)
+        assert data == {"landed": "Result", "created": 1792303002.0, "mcp_loaded": False, "fastmcp_loaded": False}
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 # ------------------------------------------------------------------------------------ the CLI, end to end

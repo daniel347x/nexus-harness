@@ -1325,19 +1325,100 @@ def _weekly(report, result, config, now):
     return judged
 
 
-def _text(report):
-    lines = [report.get("line", f"Census at {report.get('at', 'unknown time')} · revision {report.get('revision')}")]
-    for row in report.get("lines", []):
-        value = json.dumps(row.get("value"), ensure_ascii=False)
-        lines.append(f"{row['id']}: {value} · line {json.dumps(row.get('line'))} · "
-                     f"{row.get('judgment', 'not judged')}" +
-                     (f" · {row['entry_count']} entries" if row.get("partial") and "entry_count" in row else "") +
-                     (f" · {row['missing']}" if row.get("missing") else ""))
-    for entry in report.get("entries", []):
-        lines.append(f"Entry {entry['path']}: {entry['value']} allocated bytes · "
-                     f"{', '.join(entry['classes']) or 'unclassed'}")
-    for item in report.get("items", []):
-        lines.append(f"Item {json.dumps(item['key'])}: {json.dumps(item['detail'], ensure_ascii=False)}")
+def _fmt_num(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value >= 1_000_000_000:
+        return f"{value / 1e9:.2f} GB"
+    if value >= 1_000_000:
+        return f"{value / 1e6:.1f} MB"
+    if value >= 10_000:
+        return f"{value / 1e3:.1f} KB"
+    return str(value)
+
+
+def _fmt_value(value):
+    if value is None:
+        return "null"
+    if (num := _fmt_num(value)) is not None:
+        return num
+    if isinstance(value, dict):
+        if "Result" in value and "ActiveState" in value:
+            dur = value.get("duration_seconds")
+            dur_txt = f", {dur:.0f}s" if isinstance(dur, (int, float)) else ""
+            return f"{value.get('Result')} ({value.get('ActiveState')}{dur_txt})"
+        text = json.dumps(value, ensure_ascii=False)
+        return text if len(text) <= 100 else text[:99] + "…"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _fmt_line(row):
+    parts = [f"{row['id']}: {_fmt_value(row.get('value'))}"]
+    if row.get("line") is not None:
+        parts.append(f"limit {_fmt_value(row.get('line'))}")
+    parts.append(row.get("judgment", "not judged"))
+    if row.get("partial") and "entry_count" in row:
+        parts.append(f"{row['entry_count']} entries")
+    if row.get("missing"):
+        parts.append(str(row["missing"]))
+    return "  " + " · ".join(parts)
+
+
+def _fmt_item(item):
+    key = item.get("key") or []
+    line_id = key[0] if key else "?"
+    reason = item.get("reason") or (key[2] if len(key) > 2 else "?")
+    detail = item.get("detail") or {}
+    parts = [f"Item {line_id} [{reason}]"]
+    if detail.get("owner"):
+        parts.append(f"owner: {detail['owner']}")
+    if detail.get("value") is not None:
+        v = _fmt_value(detail["value"])
+        lim = _fmt_value(detail["line"]) if detail.get("line") is not None else None
+        parts.append(f"{v} / {lim}" if lim else v)
+    if detail.get("tables_command"):
+        parts.append(str(detail["tables_command"]))
+    rec = detail.get("record")
+    if isinstance(rec, dict) and rec.get("line"):
+        parts.append(str(rec["line"])[:140])
+    return "  " + " · ".join(parts)
+
+
+def _text(report, *, show_all=False):
+    from oc_common import cap_line
+    head = report.get("line", f"Census at {report.get('at', 'unknown time')} · revision {report.get('revision')}")
+    if report.get("at") and report["at"] not in head:
+        head += f" · {report['at']}"
+    lines = [head]
+    rows = report.get("lines") or []
+    items = report.get("items") or []
+    entries = report.get("entries") or []
+    if rows or items or entries:
+        counts = {}
+        for row in rows:
+            j = row.get("judgment", "not judged")
+            counts[j] = counts.get(j, 0) + 1
+        order = ("crossed", "partial", "unknown", "pending activation", "not yet judged", "clear")
+        ordered = [f"{counts[k]} {k}" for k in order if counts.get(k)]
+        ordered += [f"{v} {k}" for k, v in sorted(counts.items()) if k not in order]
+        summary = f"Summary: {len(rows)} lines" + (f" ({', '.join(ordered)})" if ordered else "")
+        summary += f" · {len(items)} open item(s)"
+        if entries:
+            summary += f" · {len(entries)} filesystem entries (in --json)"
+        lines.append(summary)
+    if show_all:
+        for row in rows:
+            lines.append(_fmt_line(row))
+    else:
+        attention = ("crossed", "partial", "unknown")
+        shown = [row for row in rows if row.get("judgment") in attention]
+        for row in sorted(shown, key=lambda r: (attention.index(r.get("judgment")), r["id"])):
+            lines.append(_fmt_line(row))
+        omitted = len(rows) - len(shown)
+        if cap := cap_line(omitted, flag="--all", noun="clear/pending lines"):
+            lines.append("  " + cap)
+    for item in items:
+        lines.append(_fmt_item(item))
     return "\n".join(lines)
 
 
@@ -1345,11 +1426,12 @@ def _text(report):
 #   id=oc-census@main,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=oc.sh census: measure and judge once, use the standing-item intake when available, and atomically keep 60 daily reports. --status only reads; --tables only opens a temporary backup copy; --weekly measures slow 9P outside-root lines on Sundays outside the daily run; --report-only prints acceptance evidence without intake or report writes.,
+#   comment=oc.sh census: measure and judge once, use the standing-item intake when available, and atomically keep 60 daily reports. --status only reads; default text shows summary counts, crossed/partial/unknown lines (clear/pending capped via oc_common.cap_line; --all lists every line) and concise open items without raw filesystem entry dumps (--json keeps the full report); --tables only opens a temporary backup copy; --weekly measures slow 9P outside-root lines on Sundays outside the daily run; --report-only prints acceptance evidence without intake or report writes.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="oc.sh census", description=__doc__)
     parser.add_argument("--status", action="store_true", help="read the newest report without measuring")
+    parser.add_argument("--all", action="store_true", help="include clear and pending store lines in text output")
     parser.add_argument("--json", action="store_true", help="print the full report as JSON")
     parser.add_argument("--tables", metavar="LINE", help="table and index bytes on this line's newest backup copy")
     parser.add_argument("--weekly", action="store_true", help="measure slow 9P outside-root lines into the weekly store")
@@ -1357,7 +1439,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.status:
         report = status()
-        print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else _text(report))
+        print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else _text(report, show_all=args.all))
         return 0
     priority = idle_io()
     config, folder, now = load_table(), report_dir(), time.time()
@@ -1402,7 +1484,7 @@ def main(argv=None):
     else:
         publish_items(report, available=intake_available(), previous=previous)
         save_report(report)
-    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else _text(report))
+    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else _text(report, show_all=args.all))
     return 0
 
 

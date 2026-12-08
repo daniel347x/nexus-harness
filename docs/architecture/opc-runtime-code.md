@@ -299,14 +299,17 @@ flowchart TD
 | `scripts/oc.sh` | `wfsize`, and the `mem search` fast path (it needs `numpy`) |
 | `scripts/oc_map_refresh.sh`, `scripts/oc_self_resume.sh` | the same candidate list, inline |
 | `scripts/run_tests.sh` | third choice, after `$OC_PY` and the ext4 test venv `~/.local/share/opencode-companion/test-venv` |
-| `replay_box/box.sh`, `replay_box/box.py` | the replay box's own candidate list |
+| `replay_box/box.sh`, `replay_box/box.py` | the box's own candidate list (`$REPLAY_PY`, the ext4 test venv, then the NEXUS venv); `box.py` binds the venv read-only into the box at the same path |
 
-- **No unit names an interpreter.** Each `ExecStart` is the canonical `oc.sh ‹name›`, so a
-  unit reaches the venv exactly when its command is off the fast list: the keeper
+- **No unit names the venv.** Every unit that can reach it runs the canonical
+  `oc.sh ‹name›` and reaches it exactly when its command is off the fast list: the keeper
   (`engine run`), the engine's check and daily pass, the export, History's capture and
   sweep, the memory ingest and claims, the census, the archive, the optimizer, the base
   warmer, strands and the upgrade watch. The backups, vitals and the memory-cap watcher run
-  on the system `python3`.
+  `oc.sh` commands on the fast list, so the system `python3`. Two units do not go through
+  `oc.sh` and cannot reach the venv: `oc-tripwire.service` names `/usr/bin/python3 -I` on
+  its installed copy, and `oc-phone-links.service` runs `source_entry.sh --python-isolated`,
+  which starts `/usr/bin/python3 -I`.
 - **Not on the venv at all:** the Claude host (`claude_host.sh` runs `python3`; the host is
   standard-library only, and its context tool and reviewers take its `sys.executable`), the
   payload proxy, the Manager App server, `oc-phone-links` and the two root installs

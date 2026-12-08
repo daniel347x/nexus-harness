@@ -164,7 +164,7 @@ flowchart LR
         NOW["oc.sh view (NOW): window_inventory, program_rows"]
         RUNNING["oc.sh view --running: collect_running"]
         SENDERS["steer, ask, Desk rulings, Switchboard wakes: address resolved at delivery"]
-        HOLD["--queue hold: agy_queue follows the holder's card (seat_turn.follow), claude_queue polls the host each lap;<br/>both re-resolve the logical address while holding and before admission (U06-L2) and switch live on handover"]
+        HOLD["--queue hold: agy_queue follows the holder's card (seat_turn.follow), claude_queue polls the host each lap;<br/>claude_queue re-resolves the logical address each lap and before admission (U06-L2);<br/>agy_queue re-resolves before its first card read and after every hold (the hold observer that ends each seat_turn.changes call),<br/>and admits on that resolution with no hold in between (its separate pre-admission check runs only when no resolution is fresh: 5e7a6cd7);<br/>both switch live on handover"]
     end
 
     subgraph MISSED["Reads a conversation by its own prefix split (owner: engine U06-L5)"]
@@ -186,7 +186,7 @@ flowchart LR
 | Surface | On `main` | Owner of what remains |
 | --- | --- | --- |
 | `engage`, NOW view, `view --running` | Meta's 3-backend reading (U06-L1); Neon-only programs listed | none |
-| Sends and held sends across a handover | resolved at delivery; a hold re-resolves while holding and before it admits (Desk-408, U06-L2 `2db1fca7`); a cross-backend handover re-enters with the remaining `--max` | none |
+| Sends and held sends across a handover | resolved at delivery; a hold re-resolves after every hold, and admits with no hold since its last resolution (Desk-408, U06-L2 `2db1fca7`; `agy_queue` reuses a still-fresh resolution since `5e7a6cd7`); a cross-backend handover re-enters with the remaining `--max` | none |
 | `peek`, `search`, the boom's message readers, telemetry context growth, `seat info` turns | still split by prefix; Neon reads refused, empty or miskeyed | engine U06-L5, addendum `[ap:FEXCEZ]`, its Tower `[ap:JVDR20]` |
 | A held send to a Neon holder in a background wait | refused `own_turn` until the outer ACP prompt answers | P2 §3.3 rule 5 and §3.5 (see `opc-session-lifecycle.md`, *Send admission*) |
 | Splits outside U06-L5's named surfaces: `oc_common.children_of` (a Neon worker's `metadata.parent_seat` is not followed, so `pick_workers` misses it), `oc_telemetry.cache_sources` / `cache_source_removed` (OpenCode and Claude sources only) | two-backend | unowned |

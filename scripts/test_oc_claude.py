@@ -1055,36 +1055,104 @@ def test_status_and_info_views(tmp_path):
 
 # ------------------------------------------------------------------------------------ a real host
 
+_FIXTURE_HOST_MAIN = """
+import asyncio, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from claude_headless import reader
+from claude_headless.host import Host
+from test_claude_headless_host import auth, builder, teardown
+
+reader.fork_parent(mode='on')
+
+async def main():
+    root = pathlib.Path(sys.argv[2])
+    host = Host(root / 'state', root / 'h.sock', launch_builder=builder, auth_check=auth)
+    serving = asyncio.create_task(host.serve())
+    try:
+        await asyncio.to_thread(sys.stdin.read)
+    finally:
+        await teardown(host, serving)
+
+asyncio.run(main())
+"""
+
+
 class ThreadHost:
-    """A real Host (claude_headless) on a private socket and state root, with the inert fixture CLI, in a thread."""
+    """A real Host + Reader (claude_headless) on a private socket and state root, with the inert fixture CLI."""
 
     def __init__(self, root):
-        from test_claude_headless_host import auth, builder
-        self.root, self.auth, self.builder = root, auth, builder
-        self.loop = asyncio.new_event_loop()
-        self.started = threading.Event()
-        self.thread = threading.Thread(target=self.run, daemon=True)
-        self.thread.start()
-        assert self.started.wait(30)
-        t0 = time.time()
-        while not self.host.socket_path.exists():
-            assert time.time() - t0 < 30
-            time.sleep(0.01)
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+        from test_claude_reader_kit import health, serving
 
-    def run(self):
-        from claude_headless.host import Host
-        asyncio.set_event_loop(self.loop)
-        self.host = Host(self.root / "state", self.root / "h.sock", launch_builder=self.builder,
-                         auth_check=self.auth)
-        self.serving = self.loop.create_task(self.host.serve())
-        self.started.set()
-        self.loop.run_forever()
+        self.root = Path(root)
+        self.socket_path = self.root / "h.sock"
+        self.host = SimpleNamespace(socket_path=self.socket_path)
+        self._stderr_path = self.root / "fixture-host.stderr"
+        self._stderr_file = self._stderr_path.open("wb")
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("CLAUDE", "CC_CONTEXT_", "AGY_CONTEXT_"))
+            and k != "OC_CLAUDE_HOST_SOCKET"
+        }
+        env["CLAUDE_HOST_READER_QUERIES"] = "1"
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", _FIXTURE_HOST_MAIN, str(Path(__file__).resolve().parent), str(self.root)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self._stderr_file,
+            env=env, start_new_session=True,
+        )
+        t0 = time.time()
+        try:
+            while True:
+                if self.proc.poll() is not None:
+                    self._stderr_file.flush()
+                    raise AssertionError(
+                        f"fixture host exited early ({self.proc.returncode}): "
+                        f"{self._stderr_path.read_text(errors='replace')}"
+                    )
+                if self.socket_path.exists():
+                    try:
+                        info = health(self.socket_path)
+                        if serving(info.get("reader")):
+                            break
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                assert time.time() - t0 < 30, (
+                    f"fixture host did not serve within 30s: {self._stderr_path.read_text(errors='replace')}"
+                )
+                time.sleep(0.02)
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self):
-        from test_claude_headless_host import teardown
-        asyncio.run_coroutine_threadsafe(teardown(self.host, self.serving), self.loop).result(60)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(10)
+        import os
+        import signal
+        import subprocess
+        try:
+            if self.proc.stdin is not None:
+                try:
+                    self.proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                self.proc.wait(timeout=10)
+                raise
+        finally:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            self._stderr_file.close()
 
 
 def test_real_host_start_wait_follow_up_cancel_resume(tmp_path, monkeypatch, capsys):

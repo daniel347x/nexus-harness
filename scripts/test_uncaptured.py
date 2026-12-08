@@ -97,3 +97,35 @@ def test_databases_are_opened_read_only(tmp_path):
             assert False, "a read-only connection accepted a write"
         except sqlite3.OperationalError:
             pass
+
+
+def test_render_summarizes_by_backend_and_age_caps_older_and_keeps_recent_and_stale():
+    now = 1_800_000_000.0
+    rows = []
+    # 1 recent (<24h), 1 stale (old), 24 old opencode + 3 no-ts claude = 29 total
+    rows.append({"class": "never", "backend": "opencode", "id": "ses_recent", "program": "PRGREC", "program_name": "Recent",
+                 "role": "seat", "agent": "q", "model": None, "conductor": None, "first": now - 300, "last": now - 100,
+                 "history_as_of": None, "trimmed": False, "socket": None, "parent": None, "title": "live", "named_in": None})
+    rows.append({"class": "stale", "backend": "claude", "id": "cc_stale", "program": "PRGSTL", "program_name": "Stale",
+                 "role": "worker", "agent": "q", "model": None, "conductor": None, "first": now - 20 * 86400, "last": now - 10 * 86400,
+                 "history_as_of": now - 12 * 86400, "trimmed": False, "socket": None, "parent": None, "title": "s", "named_in": None})
+    for i in range(24):
+        rows.append({"class": "never", "backend": "opencode", "id": f"ses_old_{i:02d}", "program": "PRGOLD", "program_name": "Old",
+                     "role": "seat", "agent": "q", "model": None, "conductor": None,
+                     "first": now - (10 + i) * 86400, "last": now - (10 + i) * 86400,
+                     "history_as_of": None, "trimmed": False, "socket": None, "parent": None, "title": None, "named_in": None})
+    for i in range(3):
+        rows.append({"class": "never", "backend": "claude", "id": f"cc_nots_{i}", "program": None, "program_name": None,
+                     "role": "Manager", "agent": "m", "model": None, "conductor": None, "first": None, "last": None,
+                     "history_as_of": None, "trimmed": False, "socket": None, "parent": None, "title": None, "named_in": None})
+    report = {"ledger": "u", "history": "h", "horizons": {}, "rows": rows}
+    out = uc.render(report, now=now)
+    assert "29 uncaptured (claude 4 · opencode 25): 28 never · 1 stale · 0 named" in out
+    assert "by age: <24h 1 · 1–7d 0 · >7d 25 · no timestamp 3" in out
+    assert "ses_recent" in out and "cc_stale" in out
+    assert "ses_old_00" in out and "ses_old_17" in out and "ses_old_18" not in out and "cc_nots_0" not in out
+    assert "+9 more older sessions · --all" in out
+
+    all_out = uc.render(report, show_all=True, now=now)
+    assert "ses_old_23" in all_out and "cc_nots_2" in all_out and "+9 more" not in all_out
+

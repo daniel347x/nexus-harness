@@ -426,3 +426,57 @@ def test_program_facts_reads_journal_from_earlier_of_standing_release_and_earlie
     run(F.program_facts(daemon, "[ap:PROGRM]", program_rows(), ROOT))
     assert ("node", "activity", {"program": "[ap:PROGRM]", "since": "2026-11-21T16:00:00Z",
                                  "limit": F.ACTIVITY_LIMIT}) in daemon.calls
+
+
+def test_print_frozen_dedups_ap_id_caps_ripe_shows_anomalies_and_supports_all():
+    def mk(i, waited, *, contested=False):
+        ap = f"[ap:F{i:05d}]"
+        return {"root": f"r{i}", "handle": ap, "title": f"{ap} Steer page {i}", "marked": True, "registered": True,
+                "status": "frozen", "frozen_at": f"2026-12-01T00:{i:02d}:00.000Z", "basis": "write_once",
+                "basis_ref": ap, "by": "oc.sh steer", "contested": contested,
+                "contest": {"event": "hand_edit", "at": "2026-12-05", "verb": ""} if contested else None,
+                "waited": waited, "window": 2}
+
+    roots = ([mk(0, 1, contested=True)] + [mk(i, 3) for i in range(1, 26)] + [mk(i, 1) for i in range(30, 34)])
+    data = {"program": "[ap:PROGRM]", "title": "P", "root": ROOT,
+            "settings": {"day_zone": "America/New_York", "window_work_days": 2},
+            "roots": roots, "pins": [], "release": None,
+            "work": {"days": ["2026-12-06"], "lines": 10, "counted": 2, "excluded": {}}, "problems": []}
+    lines = []
+    F.print_frozen(data, out=lines.append)
+    out = "\n".join(lines)
+    assert "30 total · 25 ripe (≥2 work days) · 4 waiting (4 at 1/2) · 1 need attention" in out
+    assert "[ap:F00000] [ap:F00000]" not in out
+    assert "[ap:F00000] Steer page 0" in out and "contested (" in out
+    assert "ref [ap:F00001]" not in out  # self-ref omitted
+    assert "+5 more ripe roots · --all" in out
+    assert "+4 more waiting roots · --all" in out
+    assert "[ap:F00025]" not in out and "[ap:F00030]" not in out
+
+    all_lines = []
+    F.print_frozen(data, out=all_lines.append, show_all=True)
+    all_out = "\n".join(all_lines)
+    assert "[ap:F00025]" in all_out and "[ap:F00033]" in all_out and "+5 more ripe" not in all_out
+
+
+def test_read_rows_suppresses_scry_cleanup_and_keystone_id_noise_but_keeps_real_warnings(monkeypatch, capsys):
+    import oc_archive_cut
+    import oc_archive_inventory
+
+    async def fake_scry(wf, program):
+        print("WARN: keystone identification: 0 new byte-identical matches; nothing deleted")
+        print("KEYSTONE: /tmp/foo (reply: C:\\foo)")
+        print("CLEANUP: removed 39739338 B (scry 39739338 B; keystones 0 B)")
+        print("WARN: scry cleanup failed: /tmp/x: PermissionError")
+        return {"root": {"id": ROOT, "name": "P"}}, None, None
+
+    monkeypatch.setattr(oc_archive_cut, "scry_source", fake_scry)
+    monkeypatch.setattr(oc_archive_inventory, "inventory_from_scry",
+                        lambda reply, tags, terrain=None: {"root": {"id": ROOT}, "rows": []})
+    root, rows = run(F.read_rows(None, "[ap:PROGRM]"))
+    assert root == {"id": ROOT} and rows == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "keystone identification" not in captured.err and "CLEANUP:" not in captured.err
+    assert "WARN: scry cleanup failed: /tmp/x: PermissionError" in captured.err
+

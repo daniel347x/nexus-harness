@@ -1591,3 +1591,31 @@ def test_render_log_skips_record_only_and_return_clock_without_orphan_date_headi
     events.append({"at": T0 + 86400, "event": "start", "title": "Inbox-099", "agent": "quick-grok", "page": "[ap:P1]"})
     rendered = inbox.render_log(events)
     assert rendered.count("## ") == 1 and "▶ started Inbox-099 · quick-grok · page [ap:P1]" in rendered
+
+
+def test_render_watches_shows_active_only_by_default_and_caps_rang_and_finished(monkeypatch, capsys):
+    report = {
+        "keeper": {"live": True, "why": "the engine's keeper runs (pass 42)", "pid": 999},
+        "watches": [
+            {"program": "[ap:ACTIVE1]", "target": "cc-active", "state": "open", "waiting": True, "kind": None, "rang_at": None, "by": "oc.sh quick"},
+            {"program": "[ap:HALT01]", "target": "cc-halt", "state": "open", "waiting": True, "kind": "halt", "rang_at": T0, "last_item": 10, "by": "self-resume"},
+            {"program": "[ap:DONE01]", "target": "cc-done", "state": "open", "waiting": True, "kind": "result", "rang_at": T0 - 60, "last_item": 9, "by": "oc.sh quick"},
+            {"program": "[ap:RANG01]", "target": "cc-rang", "state": "rang", "waiting": False, "kind": "finished", "rang_at": T0 - 120, "last_item": 8, "by": "oc.sh quick"},
+        ],
+    }
+    monkeypatch.setattr(inbox, "watch_report", lambda: report)
+    assert inbox.main(["watches"]) == 0
+    out = capsys.readouterr().out
+    assert "2 active, 1 idle-open, 1 rang" in out
+    assert "[ap:ACTIVE1]" in out and "[ap:HALT01]" in out
+    assert "[ap:DONE01]" not in out and "[ap:RANG01]" not in out
+    assert "the keeper looks at it" not in out
+    assert "+2 more rang/finished watches · --all" in out
+
+    assert inbox.main(["watches", "--all"]) == 0
+    all_out = capsys.readouterr().out
+    assert "[ap:DONE01]" in all_out and "[ap:RANG01]" in all_out and "+2 more" not in all_out
+
+    assert inbox.main(["watches", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["watches"]) == 4
+

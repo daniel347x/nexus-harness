@@ -620,3 +620,40 @@ def test_finished_navigator_socket_closes_unfinished_prompt_only_and_untagged_do
     assert closures["navdone"]["lineage"] == ["navchild", "navdone"]
     # the unfinished prompt and the untagged socket are never S2; directly in Working notes, rev 5's S5 lists them
     assert swept_rules(rows) == {"[ap:NAVD1]": "S2", "[ap:NAVP1]": "S5", "[ap:NAVU1]": "S5"}
+
+
+def test_print_sweep_summarizes_held_caps_candidates_and_hides_ended_sessions():
+    def m(i, rule, gate):
+        return {"row": {"id": f"id{i}", "ap_id": f"[ap:M{i:05d}]", "name": f"Page {i}", "order": i},
+                "rule": rule, "ref": f"[ap:M{i:05d}]", "kind": "completed_result", "needs": 2, "gate": gate}
+
+    wf = [m(i, "S3", None) for i in range(30)]
+    held = [m(100, "S4", "pin"), m(101, "S3", "live socket")] + [m(200 + i, "S2", "already frozen") for i in range(5)] \
+        + [m(300 + i, "S3", "window 1/2 work days") for i in range(3)]
+    data = {
+        "program": "[ap:PROGRM]", "title": "P", "root": "r", "apply": False,
+        "matches": wf + held, "would_freeze": wf, "applied": [],
+        "live": {"readable": True, "notes": [], "sessions": [
+            {"id": "cc-live", "role": "worker", "socket": "[ap:LIVE01]", "live": True, "why": "turn running"},
+            {"id": "ses-dead", "role": "helper", "socket": "[ap:DEAD01]", "live": False, "why": "landed, nothing pending"},
+        ]},
+        "work": {"days": ["2026-12-06", "2026-12-07"]}, "problems": [], "settings": {"window_work_days": 2},
+    }
+    lines = []
+    S.print_sweep(data, out=lines.append)
+    out = "\n".join(lines)
+    assert "30 would freeze (S3 30)" in out and "10 held (5 already frozen, 3 window, 1 live socket, 1 pin)" in out
+    assert "[ap:M00000]" in out and "[ap:M00024]" in out and "[ap:M00025]" not in out
+    assert "+5 more candidates · --all" in out
+    assert "held: pin" in out and "held: live socket" in out
+    assert "+8 more held matches · --all" in out
+    assert "already frozen" in out and "[ap:M00200]" not in out
+    assert "cc-live worker · socket [ap:LIVE01] · live: turn running" in out
+    assert "ses-dead" not in out and "1 ended" in out
+
+    all_lines = []
+    S.print_sweep(data, out=all_lines.append, show_all=True)
+    all_out = "\n".join(all_lines)
+    assert "[ap:M00029]" in all_out and "[ap:M00204]" in all_out and "[ap:M00302]" in all_out
+    assert "+5 more candidates" not in all_out and "ses-dead" not in all_out
+

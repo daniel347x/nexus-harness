@@ -222,6 +222,117 @@ def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monke
         )
 
 
+def test_wo1_agy_queue_unknown_reresolve_holds_on_card_cursor_without_spinning():
+    """WO-1 ([ap:76SOQ9] <- [ap:V14H35]/F1): UNKNOWN logical re-resolution holds on the target card's current
+    store identity and version (never since=0 for a known card) and never re-resolves back to back."""
+    from test_turn_end_on_card import phase_card
+
+    base = {
+        "backend": "antigravity", "role": "worker", "owner": "owned", "occupied": True,
+        "durability": "verified", "state": "ready", "ready": True, "setup_complete": True,
+        "choices": {"verified": True, "native_model_id": "gemini-4-neon-xhigh"},
+        "generation": 1, "pending_inputs": [], "pending_message_uuids": [],
+        "wake_pending": False, "native_retry_active": False,
+        "tasks": {"coverage": "complete", "items": []},
+        "labels": {"standing_role": "conductor"},
+    }
+    idle_rec = {**base, "execution_id": AGY1, "own_turn": "idle", "active_response": None,
+                "fully_idle": True, "phase": "done", "busy": False}
+    busy_rec = {**base, "execution_id": AGY1, "own_turn": "running", "active_response": "resp-1",
+                "fully_idle": False, "phase": "running", "busy": True}
+
+    def make_host(rec, *, version=5):
+        now = [0.0]
+        holds = []
+        changes_calls = []
+
+        class QuietCardHost:
+            health = {"antigravity_operations": ["send_only_if_idle", "card", "changes", "select", "receipt"]}
+
+            def _stored(self):
+                c = phase_card(rec["phase"], "neon", AGY1)
+                c.update(generation=rec["generation"], version=version)
+                return {**rec, "card1": c, "version": version, "card_version": version}
+
+            def call(self, method, **params):
+                assert method == "antigravity"
+                op = params["operation"]
+                if op == "card":
+                    assert params["execution_id"] == AGY1
+                    return {"card": self._stored(), "store": "fixture", "version": version,
+                            "card_version": version, "writer": {"tick_age_ms": 1}}
+                if op == "changes":
+                    since = params["since"]
+                    hold_ms = params.get("hold_ms", 0)
+                    changes_calls.append((since, list(params.get("ids") or ()), hold_ms))
+                    if since < version:
+                        # Real Reader returns the existing card immediately without holding when since < version.
+                        return {"rows": [self._stored()], "store": "fixture", "version": version,
+                                "has_more": False, "writer": {"tick_age_ms": 1}}
+                    holds.append(hold_ms)
+                    now[0] += hold_ms / 1000.0
+                    return {"rows": [], "store": "fixture", "version": version,
+                            "has_more": False, "writer": {"tick_age_ms": 1}}
+                if op == "select":
+                    return {"rows": [rec] if params["value"] == AGY1 else [], "has_more": False}
+                if op == "receipt":
+                    return None
+                raise AssertionError(f"unexpected call {method} {params}")
+
+        return QuietCardHost(), now, holds, changes_calls
+
+    # Case 1: UNKNOWN for N=4 laps from entry, then LIVE against a quiet done card.
+    host, now, holds, changes_calls = make_host(idle_rec, version=5)
+    n_unknown = 4
+    reresolve_calls = 0
+
+    def reresolve_then_live():
+        nonlocal reresolve_calls
+        reresolve_calls += 1
+        assert reresolve_calls <= 20, "spun back-to-back without holding"
+        if reresolve_calls <= n_unknown:
+            return addr_mod.Resolved(f"program:{PROG}", "program", target=PROG,
+                                     status=ResolveStatus.UNKNOWN, reason="workflowy coverage silent")
+        return addr_mod.Resolved(f"program:{PROG}", "program", target=PROG,
+                                 status=ResolveStatus.LIVE, session=AGY1,
+                                 canonical=f"program:{PROG}", program=PROG)
+
+    lines = []
+    got = oc_steer.agy_queue(
+        host, AGY1, deadline=200.0, out=lines.append, clock=lambda: now[0], reresolve=reresolve_then_live,
+    )
+    assert got is not None and got[0] == "open" and got[2]["execution_id"] == AGY1
+    assert len(holds) == n_unknown
+    assert reresolve_calls <= len(holds) + 1
+    assert changes_calls and all(since == 5 for since, _ids, _ms in changes_calls)
+    assert sum("❓" in line and "workflowy coverage silent" in line for line in lines) == 1
+
+    # Case 2: LIVE -> follow holds -> mid-wait UNKNOWN -> holds on card until deadline, never spinning.
+    host2, now2, holds2, changes_calls2 = make_host(busy_rec, version=7)
+    reresolve_calls2 = 0
+
+    def live_then_unknown():
+        nonlocal reresolve_calls2
+        reresolve_calls2 += 1
+        assert reresolve_calls2 <= 20, "spun back-to-back without holding"
+        if reresolve_calls2 == 1:
+            return addr_mod.Resolved(f"program:{PROG}", "program", target=PROG,
+                                     status=ResolveStatus.LIVE, session=AGY1,
+                                     canonical=f"program:{PROG}", program=PROG)
+        return addr_mod.Resolved(f"program:{PROG}", "program", target=PROG,
+                                 status=ResolveStatus.UNKNOWN, reason="meta read silent")
+
+    lines2 = []
+    got2 = oc_steer.agy_queue(
+        host2, AGY1, deadline=75.0, out=lines2.append, clock=lambda: now2[0], reresolve=live_then_unknown,
+    )
+    assert got2 == ("unknown", "meta read silent", {})
+    assert len(holds2) == 3
+    assert reresolve_calls2 <= len(holds2) + 1
+    assert changes_calls2 and all(since == 7 for since, _ids, _ms in changes_calls2)
+    assert sum("❓" in line and "meta read silent" in line for line in lines2) == 1
+
+
 def test_u06_wiohdg_trimmed_receipt_keeps_canonical_address_and_omits_echo(capsys):
     """Keep-both invariant: WIOHDG W1 C2 trimmed receipt (no bars/echo/quota) AND U06-L2 canonical address."""
     oc_steer._print_steer_header(

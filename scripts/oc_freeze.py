@@ -11,7 +11,7 @@ fails the record and returns one line saying what was not done.
 
     oc.sh freeze "[ap:X]" … --basis accepted_final [--basis-ref "[ap:FINAL]"] [--by …]
     oc.sh unfreeze "[ap:X]" … --reason TEXT         oc.sh pin | unpin "[ap:X]" … --reason TEXT
-    oc.sh frozen "[ap:PROG]" [--json]               oc.sh release "[ap:PROG]" --by Dan --reason TEXT [--revoke] [--json]
+    oc.sh frozen "[ap:PROG]" [--all] [--json]       oc.sh release "[ap:PROG]" --by Dan --reason TEXT [--revoke] [--json]
 
 Every --reason also takes --reason-file FILE ('-' is stdin): use it, or a quoted heredoc, for long prose and
 for any text holding $, a backtick or a quote.
@@ -23,6 +23,7 @@ import asyncio
 from collections import Counter, defaultdict
 import contextlib
 from datetime import datetime, timezone
+import io
 import json
 import re
 import sys
@@ -30,7 +31,7 @@ from zoneinfo import ZoneInfo
 
 import oc_history_settings
 from oc_archive_inventory import DOCK_TAGS, WORKING, decode_record, inventory_row, leading_ap, title, unix_time
-from oc_common import prose_flag
+from oc_common import cap_line, cap_list, prose_flag
 from oc_registry import ARCHIVE_KEY
 
 UNKNOWN_VERB = "unknown_operation"  # NEXUS mcp_api_registry: a verb the running daemon does not know
@@ -785,8 +786,14 @@ async def read_rows(wf, program):
     """The program's inventory: one complete scry, read the way the cut reads it (ids, parents, names, tags, times)."""
     from oc_archive_cut import scry_source  # the cut owns the scry transport and its file cleanup
     from oc_archive_inventory import inventory_from_scry
-    with contextlib.redirect_stdout(sys.stderr):
-        reply, terrain, _output = await scry_source(wf, program)
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            reply, terrain, _output = await scry_source(wf, program)
+    finally:
+        for line in buf.getvalue().splitlines():
+            if line.startswith("WARN:") and not line.startswith("WARN: keystone identification"):
+                print(line, file=sys.stderr)
     inventory = inventory_from_scry(reply, DOCK_TAGS, terrain=terrain)
     return inventory["root"], inventory["rows"]
 
@@ -852,28 +859,89 @@ async def frozen_report(wf, program, *, now=None):
             "problems": facts["problems"]}
 
 
-def print_frozen(data, out=print):
+DEFAULT_FROZEN_RIPE_SHOW = 20
+DEFAULT_FROZEN_WAITING_SHOW = 10
+
+
+def _dedup_title(handle, raw_title, *, limit=90):
+    text = str(raw_title or "").strip()
+    if handle and text.startswith(str(handle)):
+        text = text[len(str(handle)):].lstrip()
+    if limit and len(text) > limit:
+        text = text[:limit - 1] + "…"
+    return text
+
+
+def _format_frozen_row(row, zone, need):
+    state = []
+    if row.get("unmarked"):
+        state.append("registered, mark missing")
+    elif not row.get("registered", True):
+        state.append("marked, not registered")
+    if row.get("contested"):
+        contest = row.get("contest") or {}
+        state.append(f"contested ({contest.get('event')} {contest.get('at')}: {contest.get('verb') or ''})")
+    handle = row.get("handle") or row.get("root")
+    label = _dedup_title(handle, row.get("title"))
+    waited_text = "unknown" if row.get("waited") is None else f"{row['waited']}/{need}"
+    ref = row.get("basis_ref")
+    ref_text = f", ref {ref}" if ref and ref != handle else ""
+    head = f"{handle} {label}" if label else str(handle)
+    return (f"   {head} · frozen {_when(row.get('frozen_at'), zone)}"
+            f" ({row.get('basis') or '—'}, by {row.get('by') or '—'}{ref_text}) · waited {waited_text} work days"
+            + (" · " + "; ".join(state) if state else ""))
+
+
+def print_frozen(data, out=print, *, show_all=False):
     zone, need = data["settings"]["day_zone"], data["settings"]["window_work_days"]
     out(f"❄️ Frozen · {data['title']} · {data['program']}")
     out(f"   window: {need} complete work days after the freeze day (zone {zone}; today never counts)")
-    if not data["roots"]:
+    roots = data["roots"]
+    if not roots:
         out("   no frozen roots")
-    for row in data["roots"]:
-        state = []
-        if row.get("unmarked"):
-            state.append("registered, mark missing")
-        elif not row.get("registered"):
-            state.append("marked, not registered")
-        if row.get("contested"):
-            contest = row.get("contest") or {}
-            state.append(f"contested ({contest.get('event')} {contest.get('at')}: {contest.get('verb') or ''})")
-        waited_text = "unknown" if row.get("waited") is None else f"{row['waited']}/{need}"
-        out(f"   {row.get('handle') or row.get('root')} {row.get('title') or ''} · frozen {_when(row.get('frozen_at'), zone)}"
-            f" ({row.get('basis') or '—'}, by {row.get('by') or '—'}"
-            + (f", ref {row['basis_ref']}" if row.get("basis_ref") else "") + f") · waited {waited_text} work days"
-            + (" · " + "; ".join(state) if state else ""))
+    else:
+        def _is_anomaly(r):
+            return bool(r.get("contested") or r.get("unmarked") or not r.get("registered", True)
+                        or r.get("waited") is None)
+
+        anomalies = [r for r in roots if _is_anomaly(r)]
+        normal = [r for r in roots if not _is_anomaly(r)]
+        ripe = sorted((r for r in normal if r["waited"] >= need),
+                      key=lambda r: (-r["waited"], str(r.get("frozen_at") or ""), str(r.get("handle") or r.get("root") or "")))
+        waiting = sorted((r for r in normal if r["waited"] < need),
+                         key=lambda r: (-r["waited"], str(r.get("frozen_at") or ""), str(r.get("handle") or r.get("root") or "")))
+        wait_bins = Counter(r["waited"] for r in waiting)
+        wait_detail = (" (" + ", ".join(f"{n} at {d}/{need}" for d, n in sorted(wait_bins.items(), reverse=True)) + ")"
+                       if wait_bins else "")
+        parts = [f"{len(roots)} total", f"{len(ripe)} ripe (≥{need} work days)", f"{len(waiting)} waiting{wait_detail}"]
+        if anomalies:
+            parts.append(f"{len(anomalies)} need attention")
+        out("   roots: " + " · ".join(parts))
+        if show_all:
+            for row in (*anomalies, *ripe, *waiting):
+                out(_format_frozen_row(row, zone, need))
+        else:
+            for row in anomalies:
+                out(_format_frozen_row(row, zone, need))
+            shown_ripe, ripe_cap = cap_list(ripe, DEFAULT_FROZEN_RIPE_SHOW, flag="--all", noun="ripe roots")
+            for row in shown_ripe:
+                out(_format_frozen_row(row, zone, need))
+            if ripe_cap:
+                out(f"   {ripe_cap}")
+            if waiting:
+                if ripe:
+                    out(f"   {cap_line(len(waiting), flag='--all', noun='waiting roots')}")
+                else:
+                    shown_wait, wait_cap = cap_list(waiting, DEFAULT_FROZEN_WAITING_SHOW,
+                                                    flag="--all", noun="waiting roots")
+                    for row in shown_wait:
+                        out(_format_frozen_row(row, zone, need))
+                    if wait_cap:
+                        out(f"   {wait_cap}")
     for row in data["pins"] or []:
-        out(f"   📌 {row.get('handle') or row.get('node')} {row.get('title') or ''}")
+        handle = row.get("handle") or row.get("node")
+        label = _dedup_title(handle, row.get("title"), limit=0)
+        out(f"   📌 {handle} {label}" if label else f"   📌 {handle}")
     release = data.get("release") or {}
     out("   release: " + (f"{'released' if release.get('released') else 'revoked'} {release.get('at')} by "
                          f"{release.get('by')} ({release.get('reason')})" if release else "none"))
@@ -937,8 +1005,9 @@ def parser():
         s.add_argument("handles", nargs="+")
         prose_flag(s, "--reason", required=True, help="why, in your own words")
         s.add_argument("--by", help="who (default: the calling session)")
-    fr = sub.add_parser("frozen", help="list a program's frozen roots with the work days each has waited")
+    fr = sub.add_parser("frozen", help="summarize a program's frozen roots (ripe vs waiting, top 20 ripe; --all for every root)")
     fr.add_argument("program")
+    fr.add_argument("--all", action="store_true", help="list every frozen root without capping")
     fr.add_argument("--json", action="store_true")
     r = sub.add_parser("release", help="Dan's word only: let a program that is not running empty after the grace")
     r.add_argument("program")
@@ -955,7 +1024,7 @@ def parser():
 #   id=oc-freeze@run,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The commands behind oc.sh freeze | unfreeze | frozen | pin | unpin | release: each prints what the daemon answered; release also accepts bare program cores, stamps its App device beside --by and uses the seal queue's JSON reply when requested. freeze refuses, before the call, a program's Working-notes or Doctrine-pointers placement (§4.1 rev 2); a daemon without the verbs is named and nothing is changed.,
+#   comment=The commands behind oc.sh freeze | unfreeze | frozen | pin | unpin | release: frozen prints group counts (ripe vs waiting), anomalies, and top 20 ripe roots via oc_common.cap_list (--all lists every root; --json keeps full data); release also accepts bare program cores, stamps its App device beside --by and uses the seal queue's JSON reply when requested. freeze refuses, before the call, a program's Working-notes or Doctrine-pointers placement (§4.1 rev 2); a daemon without the verbs is named and nothing is changed.,
 # ]
 async def run(args, wf):
     if args.command == "frozen":
@@ -963,7 +1032,7 @@ async def run(args, wf):
         if args.json:
             print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
         else:
-            print_frozen(data)
+            print_frozen(data, show_all=bool(getattr(args, "all", False)))
         return 0 if not data["problems"] else 1
     if args.command == "release":
         program = f"[ap:{args.program}]" if re.fullmatch(r"[A-Z0-9]{6}", args.program) else args.program

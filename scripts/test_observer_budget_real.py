@@ -423,9 +423,9 @@ class NativeConsumerObservations:
             started = time.monotonic()
             budget = I.ObservationBudget(started + .35)
 
-            class Peer(oc_view.Workflowy):
-                def __init__(self, **kwargs):
-                    super().__init__(lightweight=True)
+            class Peer(oc_common.WorkflowyHTTP):
+                def __init__(self):
+                    super().__init__()
 
                 async def _send_tool(self, family, arguments):
                     current = I.current_observation_budget()
@@ -438,7 +438,7 @@ class NativeConsumerObservations:
                 W.socket_created(self.handle)
 
             output = StringIO()
-            with patch.object(oc_common, 'Workflowy', Peer), I.observer_recovery_budget(budget):
+            with patch.object(oc_common, 'WorkflowyHTTP', Peer), I.observer_recovery_budget(budget):
                 if case == 'metadata':
                     with patch.object(oc_seat, '_socket_sessions', return_value=([], True, {}, 'Inert listing')):
                         with patch.object(oc_seat, '_socket_pick', return_value=None), redirect_stdout(output):

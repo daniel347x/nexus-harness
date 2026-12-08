@@ -169,8 +169,9 @@ History row (`never`) or whose History copy is older than their last call by mor
 than a minute (`stale`). `--scan PATH` (repeatable, with `--skip TEXT` and
 `--scan-newer WHEN`) adds OpenCode ids written in those files that neither database
 knows (`named`), dated by the creation time the id itself carries; after a loss this
-reaches past the ledger's last build. `--backend opencode|claude|all` (default
-`opencode`), `--since` / `--until`, `--json`. It opens both databases `mode=ro` and
+reaches past the ledger's last build. Default text output shows counts by backend and age,
+every `stale` or `<24h` session, and the newest 20 sessions (`+N more older sessions · --all`;
+`--all` prints every row). `--backend opencode|claude|all` (default `opencode`), `--since` / `--until`, `--all`, `--json`. It opens both databases `mode=ro` and
 writes nothing. First used for the 2026-11-23 deletion of the WSL home.
 
 ## Trimming: archive first, Dan's switch

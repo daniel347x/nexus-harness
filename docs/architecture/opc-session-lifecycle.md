@@ -15,7 +15,7 @@ and OpenCode admits every prompt into its native inbox.
 flowchart TD
   subgraph CALLERS["Senders"]
     STEER["oc_steer.run: resolves the address once (Seats.resolve), then run_claude / run_agy / run_opencode"]
-    QUEUE["--queue hold (claude_queue / agy_queue): follows the holder's card; re-resolves the logical address on every hold and before admission"]
+    QUEUE["--queue hold: claude_queue polls the host each lap; agy_queue follows the holder's card; each re-resolves the logical address after every hold and admits with no hold since its last resolution"]
     ASK["oc_ask.ask: same gates; --when-idle revalidates the target"]
     DOOR["engine Door.send: ClaudeAdapter / AgyAdapter (always only_if_idle) / OpenCodeAdapter"]
   end
@@ -34,7 +34,8 @@ flowchart TD
     NS["Native.send: idle_blocker again in the command lock; pending_inputs non-empty raises 'another exact input is unresolved' even without only_if_idle"]
     NP["Native.prompt: own_turn=running, active_response=rpc id; one ACP session/prompt"]
     STOP["Stop hook: own_turn=idle, fully_idle=payload.fullyIdle; active_response untouched"]
-    RESP["Native.prompt_response: active_response=None; receipt responded; pending_inputs cleared once consumed and responded"]
+    RESP["Native.prompt_response (the correlated reply only): active_response=None; receipt responded; pending_inputs cleared once consumed and responded"]
+    EXIT["Native.exited: owner=gone, so process.state=absent; pending RPC futures fail, and Native.prompt's error path clears active_response and sets terminal_error;<br/>the receipt is never marked responded; may_send rule 3 then answers resume"]
     INJ["PreInvocation hook: Delivery.prepare returns injectSteps userMessage (used today only for retained tool results)"]
   end
 
@@ -56,8 +57,9 @@ flowchart TD
   AG --> IB --> MS
   MS -->|"ok"| NS --> NP
   MS -->|"own_turn / pending_input: caller waits (--queue) or gives up"| QUEUE
-  NP -->|"agy acp holds the RPC open across Stop(fullyIdle=False) waits and wake turns"| STOP
-  STOP -->|"fullyIdle=True: the RPC answers"| RESP
+  NP -->|"per P2 §3.5 and one live record: the RPC stays open across Stop(fullyIdle=False) waits and wake turns"| STOP
+  STOP -->|"the correlated RPC reply (no earlier than fullyIdle=True, per the same records)"| RESP
+  STOP -.->|"or the process exits instead: no reply"| EXIT
   STOP -.->|"fullyIdle=False: episode stays open (active_response set)"| MS
   NP -.->|"each model step"| INJ
 ```
@@ -66,19 +68,29 @@ flowchart TD
 | --- | --- | --- | --- |
 | Who decides admission | `own_turn_busy` and the host's own checks in `NativeSession.send`; caller `claude_gate` | `session_card.may_send` over `neon_card`, through `idle_blocker`; caller `agy_gate` | OpenCode's server admits; `run_opencode`'s own refusals are policy (an idle worker), never turn state |
 | A mid-turn message | admitted as a steer (native queue, next tool step) | refused `own_turn` | admitted (`delivery: steer`, next step boundary) |
-| A background wait after the model's turn | admitted (`primary_turn_open` is false, so the episode is closed) | refused `own_turn`: `active_response` keeps `episode.state == 'open'` until the outer `session/prompt` answers, which is after `Stop(fullyIdle=True)` | admitted |
+| A background wait after the model's turn | admitted (`primary_turn_open` is false, so the episode is closed) | refused `own_turn`: `active_response` keeps `episode.state == 'open'` until the outer `session/prompt` answers or the process exits | admitted |
 | A second input while one is unanswered | a steer joins the turn | refused (`pending_input`, and `Native.send` raises) | queued |
 | The refusal's words | `own_turn` names the open turn | `own_turn`: "the native session is working on its own turn", also during a background wait | none |
 
 **The open Neon episode.** `card_writer.neon_card` opens `episode` while `active_response`
 is set or any input is pending (P2 §3.5); `Native.prompt` sets `active_response` and only
-`Native.prompt_response` clears it. Because `agy acp` answers the outer `session/prompt`
-only once the session is fully idle, a Neon session that waits on background work keeps
-its episode open, and `may_send` rule 5 refuses it `own_turn`, while P2 §3.3 rule 10
+`Native.prompt_response` clears it (so does a failed RPC in `Native.prompt`, and
+`Runtime.reconstruct` for an unwritten receipt; an exited process instead reads
+`process.state == 'absent'`, which `may_send` rule 3 answers with a resume before rule 5). When `agy acp` does not answer the outer `session/prompt` until the session is
+fully idle, a Neon session that waits on background work keeps its episode open, and `may_send` rule 5 refuses it `own_turn`, while P2 §3.3 rule 10
 says background tasks admit a Send. `agy_gate`'s `has_background_work` branch ("its own
 turn is closed, waiting in the background") is therefore reached only when the episode
-has already closed. `session_card.may_send`'s beacon ("background work admits a Send")
-holds for Claude and OpenCode cards, not for a Neon card in a background wait.
+has already closed. `session_card.may_send`'s beacon and docstring now say so ("background
+work admits a Send only when the episode is closed"); their former wording, "background work
+admits a Send", held for Claude and OpenCode cards but not for a Neon card in a background wait.
+
+**Evidence for the response timing:** no code or measurement in this repository; P2 §3.5
+(citing the Neon Conductor program `[ap:2TH7E9]` and RECON class 5, which adds that the RPC
+can stay open even after `Stop(fullyIdle=True)` when a reply is unanswered) and one live
+record in the engine addendum `[ap:G50516]` (a build Conductor with `active_response` and a
+pending input open while two background tasks ran, 12-07). The host's code proves only that
+`active_response` clears at the RPC's answer or failure (and at reconstruction for an unwritten
+receipt).
 
 **What is not measured on `main`:** whether `agy acp` accepts a second `session/prompt`
 while the first is open; the host never tries (`Native.send`'s `pending_inputs` check).
@@ -106,7 +118,7 @@ flowchart LR
   subgraph WRITERS["Writers (host core and observer)"]
     OBS["Transcript.observe at a hook boundary: path, offset, prefix, last_step"]
     UNAV["Transcript.unavailable: ok=False, prefix_ok=False, reason; keeps whatever path the stored row had"]
-    ATTACH["agy_lifecycle.reconcile_history_on_attach (resume, load): seeds generation N+1;<br/>no prior transcript reference -> a pathless ok=False row 'awaiting first new-generation hook';<br/>lost continuity, missing file or replaced file -> Transcript.unavailable"]
+    ATTACH["agy_lifecycle.reconcile_history_on_attach (resume, load) for generation N+1:<br/>verified prefix -> a row seeded at the prior frontier with the prior path (no prior rows copied);<br/>no prior transcript reference -> a pathless ok=False row 'awaiting first new-generation hook';<br/>lost continuity, missing file or replaced file -> Transcript.unavailable over the new generation's default, also pathless"]
     RT["Runtime reconcile_owned and observer frames: reconciled flag, observed increments"]
   end
   SRC["agy_records kind=source (execution, generation)"]
@@ -125,7 +137,9 @@ flowchart LR
 ```
 
 - **A pathless row is a normal state, not damage.** A generation attached with no prior
-  hook reference stays pathless until its first hook; a generation closed or superseded
+  hook reference, or whose attach found the prior transcript lost or replaced, starts
+  pathless (`Transcript.unavailable` copies the new generation's default row, which has no
+  `path`); one with no prior reference gains a path at its first hook; a generation closed or superseded
   before that hook keeps its pathless row for good.
 - **The readers disagree about it.** The card writer reads only the current generation's
   row and treats an unfinished observation as unknown work. The host owners read the rows

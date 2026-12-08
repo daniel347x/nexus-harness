@@ -38,7 +38,7 @@ flowchart TD
     Facts --> Census --> Watch
 ```
 
-A bare `oc.sh wfsize` is a dry measurement of the same cache with top-ten tables and
+A bare `oc.sh wfsize` prints a concise text dry measurement of the same cache (budget line, top programs, nodes and Manager Session blocks; `--all` expands, `--json` emits full JSON) and
 writes no state. A failure is isolated: `failure()` keeps the last budget line, adds
 "size check failed", and never changes the archive run's exit code.
 

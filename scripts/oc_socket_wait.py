@@ -75,13 +75,13 @@ def _gone(reply) -> bool:
 
 
 def read_socket(handle: str) -> str:
-    """The socket's whole note text by ONE node.read (the Workflowy client). SocketGone when no node carries the
-    handle; any other failure raises. Initialization/read recovery inherits the observer's absolute deadline."""
-    from oc_common import Workflowy
+    """The socket's whole note text by ONE node.read (the stdlib WorkflowyHTTP client). SocketGone when no node carries
+    the handle; any other failure raises. Initialization/read recovery inherits the observer's absolute deadline."""
+    from oc_common import WorkflowyHTTP
 
     async def _read() -> str:
         check_observation_budget()
-        async with Workflowy(lightweight=True) as wf:
+        async with WorkflowyHTTP() as wf:
             check_observation_budget()
             return await wf.read_note_text(handle)
     text = asyncio.run(_read())
@@ -210,14 +210,14 @@ def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="
 
 
 def socket_created(handle: str) -> float | None:
-    """When the socket node was created (epoch seconds), from one anchor.point.read size_only (a header, no note);
-    None when the header does not say. SocketGone when no node carries the handle. Once per wait call, never per poll;
-    setup recovery inherits the same observer deadline as the subsequent watch."""
-    from oc_common import Workflowy
+    """When the socket node was created (epoch seconds), from one anchor.point.read size_only (a header, no note) via
+    the stdlib WorkflowyHTTP client; None when the header does not say. SocketGone when no node carries the handle.
+    Once per wait call, never per poll; setup recovery inherits the same observer deadline as the subsequent watch."""
+    from oc_common import WorkflowyHTTP
 
     async def _read() -> str:
         check_observation_budget()
-        async with Workflowy(lightweight=True) as wf:
+        async with WorkflowyHTTP() as wf:
             check_observation_budget()
             return await wf.call("anchor", "point.read", {"node_handle": handle, "size_only": True})
     text = asyncio.run(_read())

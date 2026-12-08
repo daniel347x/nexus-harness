@@ -582,16 +582,65 @@ def deliver_notice(path):
         print(f"Workflowy size notice is waiting for the next Manager: {path}", file=sys.stderr)
 
 
+def dry_run_text(current, report, *, show_all=False):
+    """Compact human/agent summary of a dry-run cache measurement."""
+    from oc_common import cap_list
+
+    lines = [
+        budget_line(report),
+        (f"Nodes: {report['node_count']:,} total · {report['nodes_at_least_100_kib']} ≥ 100 KiB · "
+         f"{report['nodes_at_least_256_kib']} ≥ 256 KiB · cache {report['cache_file_bytes'] / MB:.1f} MB "
+         f"(epoch {report['epoch_number']})"),
+    ]
+    all_programs = sorted(current["programs"].values(), key=lambda r: (-r["bytes"], r["id"]))
+    shown_progs, prog_cap = cap_list(all_programs, None if show_all else 15, flag="--all", noun="programs")
+    if shown_progs:
+        lines.append(f"\nLargest programs ({len(shown_progs)} of {len(all_programs)}):")
+        for r in shown_progs:
+            lines.append(f"  {r['bytes'] / MB:6.1f} MB · {r['nodes']:5d} nodes · {r['handle']} {r['title'][:70]}")
+        if prog_cap:
+            lines.append("  " + prog_cap)
+
+    all_nodes = sorted(current["identities"].values(), key=lambda r: (-r["bytes"], r["id"]))
+    large_nodes = [r for r in all_nodes if r["bytes"] >= NODE_STEP] or all_nodes[:10]
+    shown_nodes, node_cap = cap_list(large_nodes if show_all else all_nodes, None if show_all else 10,
+                                     flag="--all", noun="nodes")
+    if shown_nodes:
+        lines.append(f"\nLargest nodes (top {len(shown_nodes)}):")
+        for r in shown_nodes:
+            prog = r.get("program") or "outside"
+            lines.append(f"  {r['bytes'] / KIB:7.1f} KiB · {r['handle']} {r['title'][:60]} · {prog}")
+        if not show_all and len(large_nodes) > len(shown_nodes):
+            from oc_common import cap_line
+            if cap := cap_line(len(large_nodes) - len(shown_nodes), flag="--all", noun="nodes ≥ 100 KiB"):
+                lines.append("  " + cap)
+        elif node_cap and show_all:
+            lines.append("  " + node_cap)
+
+    all_sessions = sorted(current["manager_sessions"], key=lambda r: (-r["bytes"], r["id"]))
+    shown_sess, sess_cap = cap_list(all_sessions, None if show_all else 5, flag="--all",
+                                    noun="Manager Session blocks")
+    if shown_sess:
+        lines.append(f"\nLargest Manager Session blocks ({len(shown_sess)} of {len(all_sessions)}):")
+        for r in shown_sess:
+            lines.append(f"  {r['bytes'] / MB:6.1f} MB · #{r['newest_session']} · {r['handle']} {r['title'][:60]}")
+        if sess_cap:
+            lines.append("  " + sess_cap)
+    return "\n".join(lines)
+
+
 # @beacon[
 #   id=oc-wfsize@main,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=oc.sh wfsize defaults to a read-only live-cache dry measurement with top-ten tables; optional output writes only the named file. The archive's scheduled child alone updates local state and delivers through the existing notice route.,
+#   comment=oc.sh wfsize defaults to a concise text dry-run measurement (budget line, node counts, top 15 programs, top 10 nodes, top 5 Manager Session blocks capped via oc_common.cap_list; --all expands; --json emits the full dry-run JSON schema; --output writes that JSON file). The archive's scheduled child alone updates local state and delivers through the existing notice route.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, help="write the small dry-run report here, not to live state")
+    parser.add_argument("--output", type=Path, help="write the dry-run JSON report here, not to live state")
     parser.add_argument("--runtime", type=Path, help="read a synthetic or explicitly named daemon runtime")
+    parser.add_argument("--all", action="store_true", help="expand all programs, ≥100 KiB nodes, and Manager Session blocks")
+    parser.add_argument("--json", action="store_true", help="print the full dry-run measurement as JSON")
     parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--notice-folder", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -600,10 +649,14 @@ def main(argv=None):
         return run_nightly(state_dir(), args.notice_folder or schedule_dir(), datetime.now(UTC),
                            runtime=args.runtime, deliver=deliver_notice)
     try:
-        report = first_report(measure(args.runtime))
+        current = measure(args.runtime)
+        report = first_report(current)
         if args.output:
             write_json(args.output, report)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(dry_run_text(current, report, show_all=args.all))
         return 0
     except Exception as error:
         print(f"Workflowy size dry run failed: {error}", file=sys.stderr)

@@ -411,7 +411,7 @@ def test_map_poll_and_sentinel_sleeps_are_clamped_to_original_deadline(clock, mo
 
 @pytest.mark.parametrize("reader", ["read_socket", "socket_created"])
 def test_socket_readers_bound_actual_initialization_and_restore_context(clock, monkeypatch, reader):
-    class Workflowy:
+    class WorkflowyHTTP:
         def __init__(self, **kwargs):
             pass
 
@@ -423,7 +423,7 @@ def test_socket_readers_bound_actual_initialization_and_restore_context(clock, m
         async def __aexit__(self, *args):
             pass
 
-    monkeypatch.setattr(oc_common, "Workflowy", Workflowy)
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", WorkflowyHTTP)
     with bounded(clock, .5), pytest.raises(I.ObservationBudgetExpired):
         getattr(W, reader)("[ap:TEST]")
     assert clock.now == .5 and I.current_observation_budget() is None

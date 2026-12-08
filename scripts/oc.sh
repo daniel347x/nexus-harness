@@ -7,7 +7,8 @@
 #   bash …/oc.sh                      # lists the scripts
 #
 # ‹name› is the script without its oc_ prefix and .py (oc_view.py → view); the full file name works too.
-# Workflowy-backed commands pick a Python with fastmcp and use the Windows daemon setup (_oc_wsl_env.sh).
+# Workflowy-backed commands select the SDK-equipped Python without probing fastmcp at startup (_oc_wsl_env.sh);
+# Python resolves the Windows daemon host and broker token lazily when a command calls Workflowy.
 # Database/telemetry/search, read-only mem/seat commands and unambiguous peek-by-id reads need no Workflowy setup. Scripts keep YOUR working directory, so relative paths
 # (--file steer.md) mean what you meant. On Windows, put wsl in front of this launcher.
 #
@@ -159,9 +160,9 @@ if [ "$_OC_NAME" = "mem" ]; then
   fi
 fi
 
-# Read-only seat queries, help, and non-Neon/non-socket/non-fork seat waits need no Workflowy SDK or fastmcp probe.
-# Neon waits (agy-*) and wait --socket/--fork can read Workflowy via Workflowy(lightweight=True) (mcp/fastmcp),
-# and start/fork/resume/report/control subcommands keep the full environment.
+# Read-only seat queries, help, and all seat waits (cc-/ses_/agy-, --socket, --fork/--forklift) need no Workflowy SDK
+# or fastmcp probe (socket reads use stdlib WorkflowyHTTP, self-discovering host and token).
+# Start/fork/resume/report/control subcommands keep the full environment.
 _OC_FAST_SEAT=0
 if [ "$_OC_NAME" = "seat" ] && (
   while [ "$#" -gt 0 ]; do
@@ -177,37 +178,7 @@ if [ "$_OC_NAME" = "seat" ] && (
   done
   [ "$#" -eq 0 ] && exit 0
   case "$1" in
-    -h|--help|info|state|socket|list|forks|fork-reads) exit 0 ;;
-    wait)
-      shift
-      if [ "$#" -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
-        exit 0
-      fi
-      sid=""
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          -h|--help) exit 0 ;;
-          --max|--tail)
-            [ "$#" -ge 2 ] || exit 1
-            shift 2 ;;
-          --max=*|--tail=*) shift ;;
-          --keep-others|--force|--all) shift ;;
-          --socket|--socket=*|--fork|--forklift|--doorbell|--doorbell=*|-*) exit 1 ;;
-          *)
-            [ -z "$sid" ] || exit 1
-            sid="$1"
-            shift ;;
-        esac
-      done
-      [ -n "$sid" ] || exit 1
-      _sid="${sid,,}"
-      while [[ "$_sid" == [[:space:]]* || "$_sid" == \"* || "$_sid" == \'* || "$_sid" == \`* ]]; do
-        _sid="${_sid#?}"
-      done
-      case "$_sid" in
-        agy-*) exit 1 ;;
-      esac
-      exit 0 ;;
+    -h|--help|info|state|wait|socket|list|forks|fork-reads) exit 0 ;;
     *)
       [ "$#" -eq 2 ] && [[ "$1" != -* ]] && { [ "$2" = "-h" ] || [ "$2" = "--help" ]; } && exit 0
       exit 1 ;;
@@ -232,6 +203,8 @@ if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = 
 fi
 
 _OC_CALLER_PWD="$PWD"
-source "$_OC_HERE/_oc_wsl_env.sh"   # sets PY and the Workflowy variables; it also cds to the repo root
+_OC_KEEP_PWD=1
+source "$_OC_HERE/_oc_wsl_env.sh"   # sets PY without fastmcp probe or unused repo-root cd
+unset _OC_KEEP_PWD
 cd "$_OC_CALLER_PWD"
 exec "$PY" -X utf8 "$_OC_SCRIPT" "$@"
