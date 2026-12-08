@@ -1146,27 +1146,48 @@ def test_claude_answer_reads_one_live_population_for_policy_and_busy_idle_facts(
         put_proc(tmp_path, pid)
     heard = oc_engine.answer(watchdog("claude-host"))
     assert heard["ok"] is True and (heard["processes"], heard["live"], heard["busy"]) == (23, 25, 2)
-    assert (heard["idle"], heard["overdue"]) == (23, 0)
+    assert (heard["idle"], heard["overdue"], heard["ineligible"], heard["ineligible_overdue"]) == (23, 0, 0, 0)
+    assert heard["ineligible_refusals"] == []
     assert (heard["gap_against_live"], heard["gap_against_busy"]) == (-2, 21)
     assert connection == [{"require_seats": False, "wait": False}]
     assert [params.get("cursor") for _, params in calls] == [None, "page two"]
     assert all(params["fields"] == "record" and not params.get("role") for _, params in calls)
     judged = oc_engine.judge_jobs(T, {"claude-host": {"answer": heard}}, None, {})["claude-host"]
-    assert judged["state"] == "ok" and "live excess -2; overdue 0; leaks 0" in judged["reason"]
+    assert judged["state"] == "ok" and "live excess -2; overdue 0; ineligible overdue 0 (0 ineligible); leaks 0" in judged["reason"]
     assert "busy/idle counts are not an alarm" in judged["reason"]
 
 
 @pytest.mark.parametrize("changes, expected", [
-    ({}, 0),
-    ({"settled_age_seconds": None}, 0),
-    ({"settled_age_seconds": 10979.9}, 0),  # give the existing collector one full cadence
-    ({"settled_age_seconds": 10980}, 1),
-    ({"settled_age_seconds": 50000, "collection_check_in_progress": True}, 0),
-    ({"settled_age_seconds": 50000, "collection_eligible": False}, 0),  # legacy refusal is not overdue policy work
-    ({"settled_age_seconds": 50000, "pending_recovery": {"id": "recovery"}}, 0),
-    ({"settled_age_seconds": 50000, "background_tasks": {"task": {}}}, 0),
-    ({"settled_age_seconds": 50000, "background_level_known": False}, 0),
-    ({"settled_age_seconds": 50000, "owner": "unknown"}, 0),
+    ({}, (0, 0, 0)),
+    ({"settled_age_seconds": None}, (0, 0, 0)),
+    ({"settled_age_seconds": 10979.9}, (0, 0, 0)),  # give the existing collector one full cadence
+    ({"settled_age_seconds": 10980}, (1, 0, 0)),
+    ({"settled_age_seconds": 50000, "collection_check_in_progress": True}, (0, 0, 0)),
+    ({"settled_age_seconds": 50000, "pending_recovery": {"id": "recovery"}}, (0, 0, 0)),
+    ({"settled_age_seconds": 50000, "background_tasks": {"task": {}}}, (0, 0, 0)),
+    ({"settled_age_seconds": 50000, "background_level_known": False}, (0, 0, 0)),
+    ({"settled_age_seconds": 50000, "owner": "unknown"}, (0, 0, 0)),
+    # Stranded ineligible sessions: counted once settled, unblocked and at or past threshold + cadence.
+    ({"settled_age_seconds": None, "collection_eligible": False, "collection_refusal": "no_settings_readback"}, (0, 1, 0)),
+    ({"settled_age_seconds": 10979.9, "collection_eligible": False, "collection_refusal": "no_settings_readback"}, (0, 1, 0)),
+    ({"settled_age_seconds": 10980, "collection_eligible": False,
+      "collection_refusal": "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"}, (0, 1, 1)),
+    ({"settled_age_seconds": 50000, "collection_eligible": False,
+      "collection_refusal": "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"}, (0, 1, 1)),
+    ({"settled_age_seconds": 50000, "collection_eligible": False, "collection_check_in_progress": True,
+      "collection_refusal": "no_settings_readback"}, (0, 1, 0)),
+    ({"settled_age_seconds": 50000, "collection_eligible": False, "pending_recovery": {"id": "recovery"},
+      "collection_refusal": "no_settings_readback"}, (0, 1, 0)),
+    ({"settled_age_seconds": 50000, "collection_eligible": False, "background_tasks": {"task": {}},
+      "collection_refusal": "no_settings_readback"}, (0, 1, 0)),
+    ({"settled_age_seconds": 50000, "collection_eligible": False, "background_level_known": False,
+      "collection_refusal": "no_settings_readback"}, (0, 1, 0)),
+    ({"settled_age_seconds": 50000, "collection_eligible": False, "owner": "unknown",
+      "collection_refusal": "no_settings_readback"}, (0, 1, 0)),
+    ({"settled_age_seconds": 50000, "collection_eligible": False, "native_session_state": "running",
+      "collection_refusal": "no_settings_readback"}, (0, 1, 0)),
+    ({"settled_age_seconds": 50000, "collection_eligible": False, "pending_message_uuids": ["m1"],
+      "collection_refusal": "no_settings_readback"}, (0, 1, 0)),
 ])
 def test_only_native_settlement_past_the_existing_collection_policy_is_overdue(monkeypatch, changes, expected):
     import oc_backend
@@ -1175,12 +1196,22 @@ def test_only_native_settlement_past_the_existing_collection_policy_is_overdue(m
     monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: [collection_record(**changes)])
     monkeypatch.setattr(oc_engine, "claude_processes", lambda: 1)
     heard = oc_engine.answer(watchdog("claude-host"))
-    assert heard["ok"] is True and heard["overdue"] == expected
+    assert heard["ok"] is True
+    assert (heard["overdue"], heard["ineligible"], heard["ineligible_overdue"]) == expected
+    if expected[2]:
+        reason = changes["collection_refusal"]
+        assert heard["ineligible_refusals"] == [{"reason": reason, "count": 1}]
+        assert f"{reason} ×1" in heard["said"]
+    else:
+        assert heard["ineligible_refusals"] == []
 
 
 @pytest.mark.parametrize("changes", [
     {"collection_eligible": None}, {"collection_threshold_seconds": None},
     {"collection_threshold_seconds": float("inf")}, {"settled_age_seconds": float("nan")},
+    {"collection_eligible": False, "collection_threshold_seconds": None},
+    {"collection_eligible": False, "settled_age_seconds": float("nan")},
+    {"collection_eligible": False, "collection_check_in_progress": None},
 ])
 def test_unreadable_collection_policy_is_not_a_zero_overdue_population(monkeypatch, changes):
     import oc_backend
@@ -1188,9 +1219,21 @@ def test_unreadable_collection_policy_is_not_a_zero_overdue_population(monkeypat
         call=lambda *a, **kw: None, health={"collection_cadence_seconds": 180}))
     monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: [collection_record(**changes)])
     heard = oc_engine.answer(watchdog("claude-host"))
-    assert heard["ok"] is False and "overdue" not in heard
+    assert heard["ok"] is False and "overdue" not in heard and "ineligible_overdue" not in heard
     judged = oc_engine.judge_jobs(T, {"claude-host": {"answer": heard}}, None, {})["claude-host"]
     assert judged["state"] == "watching" and judged["kind"] is None
+
+
+@pytest.mark.parametrize("bad", [
+    {"ineligible": None}, {"ineligible": -1}, {"ineligible": True},
+    {"ineligible_overdue": None}, {"ineligible_overdue": -1}, {"ineligible_overdue": True},
+])
+def test_unreadable_ineligible_counts_hold_the_episode_without_fabricating_zero(bad, monkeypatch):
+    job = watchdog("claude-host")
+    monkeypatch.setattr(oc_engine, "JOBS", (job,))
+    heard = {"ok": True, "said": "fake host answers", "processes": 8, "live": 8, "busy": 1, "overdue": 0, **bad}
+    judged = oc_engine.judge_jobs(T, {job.unit: {"answer": heard}}, None, {})[job.unit]
+    assert judged["state"] == "watching" and judged["kind"] is None and "count is unreadable" in judged["reason"]
 
 
 def test_a_failed_host_or_unreadable_count_is_not_zero_live_or_a_healthy_gap(monkeypatch):
@@ -1215,23 +1258,125 @@ def test_claude_excess_boundary_is_inclusive_and_not_an_immediate_ring(gap, stat
     assert verdict["state"] == state and verdict["kind"] is None
 
 
-@pytest.mark.parametrize("native, live, overdue, leaks", [
-    (348, 347, 0, 1),  # the reported incident: hundreds retained, almost no live excess
-    (350, 350, 20, 20),  # the host owns them, but its collector should have closed them
-    (340, 350, 20, 20),  # a negative live gap cannot cancel overdue owners
-    (360, 350, 10, 20),  # unowned processes and overdue owned processes are disjoint
+@pytest.mark.parametrize("native, live, overdue, ineligible_overdue, leaks", [
+    (348, 347, 0, 0, 1),   # the reported incident: hundreds retained, almost no live excess
+    (350, 350, 20, 0, 20),  # the host owns them, but its collector should have closed them
+    (340, 350, 20, 0, 20),  # a negative live gap cannot cancel overdue owners
+    (360, 350, 10, 0, 20),  # unowned processes and overdue owned processes are disjoint
+    (350, 350, 0, 19, 19),  # below CLAUDE_PROCESS_EXCESS: still ok
+    (350, 350, 0, 20, 20),  # stranded unblocked ineligible sessions alone trip the existing leak line
+    (340, 350, 0, 20, 20),  # a negative live gap cannot cancel stranded ineligible sessions
+    (355, 350, 5, 10, 20),  # live excess, eligible overdue and ineligible overdue are disjoint
 ])
 def test_leak_population_is_live_excess_plus_policy_overdue_not_busy_retention(
-        native, live, overdue, leaks, monkeypatch):
+        native, live, overdue, ineligible_overdue, leaks, monkeypatch):
     job = watchdog("claude-host")
     monkeypatch.setattr(oc_engine, "JOBS", (job,))
     heard = {"ok": True, "said": "fake host answers", "processes": native, "live": live, "busy": 17,
-             "overdue": overdue}
+             "overdue": overdue, "ineligible": ineligible_overdue, "ineligible_overdue": ineligible_overdue}
     first = oc_engine.judge_jobs(T, {job.unit: {"answer": heard}}, None, {})[job.unit]
     later = oc_engine.judge_jobs(T + oc_engine.FAILING_AFTER, {job.unit: {"answer": heard}}, None,
                                  {job.unit: first["carry"]})[job.unit]
     assert later["state"] == ("down" if leaks >= 20 else "ok")
     assert later["carry"]["claude_count"]["leaks"] == leaks
+
+
+def test_stranded_ineligible_sessions_count_as_leaks_and_name_top_refusal_reasons(world, monkeypatch):
+    """Incident fixture ([ap:TAISCC]): 276 ineligible live sessions (119 unblocked past threshold + cadence, 100
+    inside threshold, 57 blocked) count 119 as leaks, trip the existing alarm path and name why nothing collects them."""
+    import oc_backend
+    reason = "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"
+    rows = (
+        [collection_record(id=f"cc-s-{i}", collection_eligible=False, collection_refusal=reason,
+                           settled_age_seconds=12000) for i in range(119)]
+        + [collection_record(id=f"cc-f-{i}", collection_eligible=False,
+                             collection_refusal="no_settings_readback", settled_age_seconds=600)
+           for i in range(100)]
+        + [collection_record(id=f"cc-b-{i}", collection_eligible=False,
+                             collection_refusal="blocked_only_reason", settled_age_seconds=50000,
+                             background_tasks={"t": {}} if i % 2 == 0 else None,
+                             pending_recovery={"id": "r"} if i % 2 == 1 else None)
+           for i in range(57)]
+    )
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: SimpleNamespace(
+        call=lambda *a, **kw: None, health={"collection_cadence_seconds": 180}))
+    monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: rows)
+    monkeypatch.setattr(oc_engine, "claude_processes", lambda: 276)
+    heard = oc_engine.answer(watchdog("claude-host"))
+    assert heard["ok"] is True
+    assert (heard["live"], heard["overdue"], heard["ineligible"], heard["ineligible_overdue"]) == (276, 0, 276, 119)
+    assert heard["ineligible_refusals"] == [{"reason": reason, "count": 119}]
+    assert f"276 ineligible (119 overdue: {reason} ×119)" in heard["said"]
+    assert "no_settings_readback" not in heard["said"] and "blocked_only_reason" not in heard["said"]
+    world.jobs = {"claude-host": {"answer": heard}, HEALTH: {"answer": heard}}
+    for minute in range(15):
+        result = watch(world, T + minute * M)
+        assert result["jobs"]["claude-host"] == "watching" and result["jobs_told"] == []
+    result = watch(world, T + 15 * M)
+    assert result["jobs"]["claude-host"] == "down" and result["jobs_told"] == [("claude-host", "alarm")]
+    assert result["jobs"][HEALTH] == "ok"
+    message = world.sent[-1][1]
+    assert f"{reason} ×119" in message and message.count(f"{reason} ×119") == 1
+    assert "ineligible overdue 119 (276 ineligible); leaks 119" in message
+
+
+def test_ineligible_refusal_ranking_keeps_top_two_reasons_and_handles_missing_refusal(monkeypatch):
+    import oc_backend
+    rows = (
+        [collection_record(id=f"cc-a-{i}", collection_eligible=False, collection_refusal="cron_gate_open",
+                           settled_age_seconds=20000) for i in range(10)]
+        + [collection_record(id=f"cc-b-{i}", collection_eligible=False, collection_refusal="state_push_missing",
+                             settled_age_seconds=20000) for i in range(6)]
+        + [collection_record(id=f"cc-c-{i}", collection_eligible=False, collection_refusal="unknown_subtype: x",
+                             settled_age_seconds=20000) for i in range(2)]
+        + [collection_record(id="cc-none", collection_eligible=False, collection_refusal=None,
+                             settled_age_seconds=20000)]
+    )
+    monkeypatch.setattr(oc_backend, "connect", lambda **kw: SimpleNamespace(
+        call=lambda *a, **kw: None, health={"collection_cadence_seconds": 180}))
+    monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: rows)
+    monkeypatch.setattr(oc_engine, "claude_processes", lambda: len(rows))
+    heard = oc_engine.answer(watchdog("claude-host"))
+    assert heard["ineligible"] == 19 and heard["ineligible_overdue"] == 19
+    assert heard["ineligible_refusals"] == [
+        {"reason": "cron_gate_open", "count": 10},
+        {"reason": "state_push_missing", "count": 6},
+    ]
+    assert "19 ineligible (19 overdue: cron_gate_open ×10, state_push_missing ×6 (+3 other))" in heard["said"]
+    # Missing refusal text alone still names an explicit fallback reason.
+    monkeypatch.setattr(oc_backend, "question_pages", lambda *a, **kw: [
+        collection_record(id="cc-missing", collection_eligible=False, settled_age_seconds=20000)])
+    monkeypatch.setattr(oc_engine, "claude_processes", lambda: 1)
+    only_missing = oc_engine.answer(watchdog("claude-host"))
+    assert only_missing["ineligible_refusals"] == [{"reason": "unspecified refusal", "count": 1}]
+    assert "1 ineligible (1 overdue: unspecified refusal ×1)" in only_missing["said"]
+
+
+def test_ineligible_overdue_growth_feeds_climb_retelling_and_recovery(world):
+    reason = "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"
+    for minute, stranded in enumerate((20, 21, 22)):
+        world.jobs = host(300, live=300, busy=4, ineligible=276, ineligible_overdue=stranded,
+                          ineligible_refusals=[{"reason": reason, "count": stranded}])
+        watch(world, T + minute * M)
+    reason_text = oc_engine.recall()["jobs"]["claude-host"]["reason"]
+    assert "rising across 3 consecutive minute looks" in reason_text
+    assert f"ineligible overdue 22 (276 ineligible: {reason} ×22); leaks 22" in reason_text
+    for minute in range(3, 15):
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    first = watch(world, T + 15 * M)
+    assert first["jobs_told"] == [("claude-host", "alarm")]
+    assert f"{reason} ×22" in world.sent[-1][1]
+    world.jobs = host(300, live=300, busy=4, ineligible=276, ineligible_overdue=42,
+                      ineligible_refusals=[{"reason": reason, "count": 42}])
+    again = watch(world, T + 16 * M)
+    assert again["jobs_told"] == [("claude-host", "alarm")]
+    assert "42 Claude leaks now, 20 above the 22" in world.sent[-1][1]
+    assert f"{reason} ×42" in world.sent[-1][1]
+    world.jobs = host(300, live=300, busy=4, ineligible=0, ineligible_overdue=0)
+    for minute in range(17, 31):
+        assert watch(world, T + minute * M)["jobs_told"] == []
+    recovered = watch(world, T + 31 * M)
+    assert recovered["jobs_told"] == [("claude-host", "recovery")]
 
 
 def test_normal_launch_growth_is_neither_a_climb_nor_a_retelling(world):
@@ -1365,7 +1510,7 @@ def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_an
     engine.main(["status"])
     shown = capsys.readouterr().out
     assert "opencode: ok · fake API answer; CPU:" in shown
-    assert "claude-host: ok · fake host answers; live excess 0; overdue 0; leaks 0" in shown
+    assert "claude-host: ok · fake host answers; live excess 0; overdue 0; ineligible overdue 0 (0 ineligible); leaks 0" in shown
     assert "nexus-daemon: ok · fake control answer" in shown
 
 
@@ -1568,11 +1713,17 @@ def test_watchdog_thresholds_are_the_managers_recorded_package():
 # unowned processes plus policy-overdue owners), which, while its alarm stands told, tells again at 20 above the leaks last
 # told to the primary.
 
-def host(native=8, busy=8, *, live=8, overdue=0, ok=True):
+def host(native=8, busy=8, *, live=8, overdue=0, ineligible=None, ineligible_overdue=0,
+         ineligible_refusals=None, ok=True):
     """The Claude host's one answer at a look, as job_readings hands it to both of its rows: answered in time with its
     counts, or (ok=False) no answer within the deadline and so no count."""
+    if ineligible is None:
+        ineligible = ineligible_overdue
     heard = ({"ok": True, "elapsed_s": 0.2, "said": "fake host answers", "processes": native, "live": live,
-              "busy": busy, "overdue": overdue} if ok else {
+              "busy": busy, "overdue": overdue, "ineligible": ineligible,
+              "ineligible_overdue": ineligible_overdue,
+              "ineligible_refusals": list(ineligible_refusals or ()),
+              } if ok else {
                   "ok": False, "elapsed_s": 5.0, "said": "no real answer within 5 s"})
     return {"claude-host": {"answer": heard}, HEALTH: {"answer": heard}}
 
@@ -1669,7 +1820,8 @@ def test_the_count_is_told_again_at_twenty_above_the_count_last_told_and_never_f
     assert world.sent[1][1].startswith(
         "Engine check writes: BACKGROUND JOB DOWN, RISEN AGAIN: claude-host (the Claude processes not host-owned or "
         f"overdue for collection, every minute): 40 Claude leaks now, 20 above the 20 it told you at "
-        f"{hhmm(T + 15 * M)}; unhealthy since {hhmm(T)}: fake host answers; live excess 40; overdue 0; leaks 40")
+        f"{hhmm(T + 15 * M)}; unhealthy since {hhmm(T)}: fake host answers; live excess 40; overdue 0; "
+        "ineligible overdue 0 (0 ineligible); leaks 40")
     assert "The engine check tells you again if the leak count rises 20 above 40, and once more" in world.sent[1][1]
     assert oc_engine.recall()["jobs"]["claude-host"]["count_told"] == {
         "count": 40, "basis": "leaks", "at": T + 23 * M, "told": True}

@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-engine` (13 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
 
-**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 34 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
+**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 34 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
 
 For how published `origin/main` code reaches scripts, timers, startup-pinned daemons, and commit-addressed root installs (`/usr/local/lib/oc-tripwire/commits/<C>`, `/usr/local/lib/oc-memory-cap/commits/<C>`), see `docs/architecture/opc-runtime-code.md`. For program cards and `Owed` lines (`oc.sh card`, `oc.sh starred`), see `docs/program-cards.md`.
 
@@ -108,13 +108,33 @@ flowchart TB
 | System systemd services | 3 | `oc-tripwire`, `oc-memory-cap-watch`, `cloudflared` (vendor) | `unit_state` (service active + `NRestarts`) |
 | User systemd timers | 6 | `usage-db-sample`, `usage-db-build`, `usage-db-backup`, `oc-strands`, `oc-upgrade-watch`, `oc-base-warm` | `unit_state(user=True)` (`XDG_RUNTIME_DIR`), `job_runs(user=True)` |
 | User systemd services | 1 | `oc-phone-links` | `unit_state(user=True)` |
-| Real-answer watchdogs (`WATCHDOG_ANSWERS`) | 5 | `opencode`, `claude-host`, `claude-host-health`, `nexus-daemon`, `workflowy-tab` | `answer()` within `REAL_ANSWER_WAIT` (5 s), `FAILING_AFTER`/`CALM_AFTER` (15 m); `claude-host` and `claude-host-health` share one call; `workflowy-tab` triggers one `replace_workspace_tab()` per episode |
+| Real-answer watchdogs (`WATCHDOG_ANSWERS`) | 5 | `opencode`, `claude-host`, `claude-host-health`, `nexus-daemon`, `workflowy-tab` | `answer()` within `REAL_ANSWER_WAIT` (5 s), `FAILING_AFTER`/`CALM_AFTER` (15 m); `claude-host` and `claude-host-health` share one call (`claude-host-health` judges latency; `claude-host` judges `leaks = max(0, processes - live) + overdue + ineligible_overdue` with top 1–2 `collection_refusal` reasons); `workflowy-tab` triggers one `replace_workspace_tab()` per episode |
 | Connection-only ports | 2 | `payload-proxy` (`127.0.0.1:4097`), `manager-app` (`127.0.0.1:9911`) | TCP connect (`ANSWER_WAIT` 3 s), `STALE_AFTER` (5 m) |
 | Windows task files (`file:`) | 2 | `oc-tripwire-e`, `wsl-backup-watchdog` | File mtime `<= 2 * every + 60s`, `STALE_AFTER` (5 m); missing parent dir returns silent `off` |
 
 **Not in `JOBS`:** `wsl-backup-library.service`, the Library job split out of `wsl-backup-daily.service` on 2026-12-07
 (`1893df7e`). It has no timer: the daily unit's `OnSuccess=` starts it, under a 3-hour limit. The minute check reads no
 result of it; `oc.sh backup status` (its `Library run` line) and the hourly Library catch-up do.
+
+### `claude-host` leak verdict (`answer()` + `_job_verdict()`)
+
+`job_readings()` queries the Claude host once per minute (`ask_live(..., fields="record")` plus `claude_processes()`). `claude-host-health` judges only whether that answer arrived within `REAL_ANSWER_WAIT` (5 s); `claude-host` judges leaks on the same answer, folding settled unblocked collector-ineligible sessions into the existing leak count instead of opening a second threshold or exemption list (any session meant to be kept is marked a settlement blocker at its source):
+
+```mermaid
+flowchart LR
+    Inv["One paged ask_live() + claude_processes(): validate cadence, eligibility, age, threshold, check flag"]
+    Inv --> Split{"row.collection_eligible"}
+    Inv -- "missing / unreadable field" --> Hold["watching: count unreadable (holds standing episode)"]
+    Split -- "True" --> PastE{"settled_age >= threshold + cadence, not checking, no settlement_blockers(require_native=True)"}
+    Split -- "False (ineligible += 1)" --> PastI{"settled_age >= threshold + cadence, not checking, no settlement_blockers(require_native=True)"}
+    PastE -- "yes" --> Ov["overdue += 1"]
+    PastI -- "yes" --> InOv["ineligible_overdue += 1; count top 1-2 collection_refusal reasons"]
+    PastE -- "no" --> Keep["not a leak (within grace, active, or blocked)"]
+    PastI -- "no" --> Keep
+    Ov --> Leaks["leaks = max(0, processes - live) + overdue + ineligible_overdue (expose ineligible, ineligible_overdue and top refusals)"]
+    InOv --> Leaks
+    Leaks --> Alarm["existing alarm path: CLAUDE_PROCESS_EXCESS (20), FAILING_AFTER/CALM_AFTER (15m), 3-look climb, retelling at +20"]
+```
 
 ## 4. Install and off/uninstall paths across `JOBS`
 

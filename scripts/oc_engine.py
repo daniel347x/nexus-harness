@@ -34,8 +34,9 @@
                                      installed (LoadState=not-found), a service stays down, or
                                      the exporter's bookmark stands still, and once when it runs well again (a unit
                                      installed and deliberately switched off stays quiet); the Claude
-                                     host's unowned processes and policy-overdue owners are a row of their own,
-                                     told again at each 20 more leaks than last told. With no Workflowy
+                                     host's unowned processes, policy-overdue owners and stranded ineligible
+                                     sessions are a row of their own, told again at each 20 more leaks than
+                                     last told. With no Workflowy
                                      page registered it opens one replacement tab, once while that lasts (stray pages
                                      count as a tab: Dan's accepted limitation). --dry-run looks and prints what it would
                                      send, changing nothing; --drill KIND (hung, stopped, restarting, frozen,
@@ -383,7 +384,8 @@ CLAUDE_HEALTH = "claude-host-health"
 # one left out, the sign-in task agent-ecosystem-start-after-reboot, runs once at sign-in, and whether it is switched on
 # only Task Scheduler can say, through Windows: the daily pass looks at it. The Claude host's answer is judged twice:
 # CLAUDE_HEALTH, whether the host answers in time (its row of ✅ A HEALTHY SYSTEM), and claude-host, its native
-# processes against its live sessions, plus owners overdue under its collection policy ([ap:827QN4]).
+# processes against its live sessions, plus owners overdue under its collection policy — both eligible and settled,
+# unblocked ineligible ones ([ap:827QN4], [ap:TAISCC]).
 JOBS = (
     Job("oc-export", "nexus-data, every program in Git, every minute", MINUTE, bookmark=True),
     Job("oc-vitals", "the once-a-minute system vitals log, every minute", MINUTE),   # oc.sh vitals --install
@@ -434,9 +436,12 @@ POSITIONS_WAIT = 20.0         # seconds the exporter's two positions may take (i
 ANSWER_WAIT = 3.0             # seconds a part with no systemd unit has to answer (start_after_reboot.sh gives 3 s)
 # Manager-Session-357's reading under Dan's approval, [ap:D21SGS]; not Dan's own numbers.
 REAL_ANSWER_WAIT = 5.0        # total seconds for a real answer, not merely a connection or response headers
-CLAUDE_PROCESS_EXCESS = 20   # unowned processes plus policy-overdue owners ([ap:827QN4], restored by [ap:T2NC4O]);
-#                              while that alarm stands told, also how far above the count it last told it tells again
+CLAUDE_PROCESS_EXCESS = 20   # unowned processes plus policy-overdue owners (eligible and stranded ineligible:
+#                              [ap:827QN4], [ap:T2NC4O], [ap:TAISCC]); while that alarm stands told, also how far above
+#                              the count it last told it tells again
 CLAUDE_CLIMB_LOOKS = 3       # consecutive minute looks with rising counts, already above the excess line
+CLAUDE_REFUSAL_TOP = 2       # top collection_refusal reasons named beside stranded ineligible sessions
+CLAUDE_REFUSAL_CHARS = 120   # max characters per refusal reason so alarms stay comfortably under MANAGER_CAP
 WORKSPACE_TAB = "workflowy-tab"   # Dan's workspace tab ([ap:CJAZVV]): the broker's pages through the workspace seam
 WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host", WORKSPACE_TAB)
 PROC = Path("/proc")
@@ -518,7 +523,7 @@ def export_positions() -> dict:
 #   id=oc-engine@answer,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Observe component answers for the external minute check: OpenCode info, daemon control, broker pages, and host health with one paged live Claude inventory for separate latency and leak verdicts. The two Claude rows share this answer; no per-Neon state scan is requested here. job_readings bounds the whole answer through its read thread. Other ports stay connection-only and task files use mtimes; this reader never closes or restarts execution.,
+#   comment=Observe component answers for the external minute check: OpenCode info, daemon control, broker pages, and host health with one paged live Claude inventory counting live excess, policy-overdue eligible owners, and settled unblocked ineligible sessions past threshold plus cadence (with top collection_refusal reasons) for separate latency and leak verdicts. The two Claude rows share this answer; no per-Neon state scan is requested here. job_readings bounds the whole answer through its read thread. Other ports stay connection-only and task files use mtimes; this reader never closes or restarts execution.,
 # ]
 def answer(job: Job) -> dict:
     """Read a real cheap answer for the four watchdog parts, including full-body latency and count facts (the Claude
@@ -526,12 +531,14 @@ def answer(job: Job) -> dict:
 
     job_readings imposes REAL_ANSWER_WAIT over this whole read, not an idle socket timeout. The daemon control GET
     only observes its snapshot: never POST, drain or restart. Other ports and Windows files retain their old checks.
-    Claude's alarm population is live excess plus collector-eligible owners settled beyond the host's threshold
-    and one collection cadence, with no shared collection hold or readback in progress. These are native settlement
-    facts, not assignment-completion judgments. Refused envelopes and normal idle retention are not leaks. One live
-    record selection supplies both counts and policy facts; no second busy inventory is needed. The workspace tab reads the
-    broker's roster (system.broker.status, oc_workflowy_tab's reader) and only the workspace seam says which registered
-    page is Dan's workspace tab; this read opens nothing (replace_workspace_tab acts, from check).
+    Claude's alarm population is live excess plus settled, unblocked owners past the host's threshold and one
+    collection cadence (with no shared collection hold or readback in progress), both collector-eligible (`overdue`)
+    and collector-ineligible (`ineligible_overdue`, with the top one or two `collection_refusal` reasons). These are
+    native settlement facts, not assignment-completion judgments: a session meant to be kept is marked a settlement
+    blocker at its source, and normal idle retention within threshold is not a leak. One live record selection supplies
+    both counts and policy facts; no second busy inventory is needed. The workspace tab reads the broker's roster
+    (system.broker.status, oc_workflowy_tab's reader) and only the workspace seam says which registered page is Dan's
+    workspace tab; this read opens nothing (replace_workspace_tab acts, from check).
     """
     where = job.answers
     started = time.monotonic()
@@ -584,31 +591,45 @@ def answer(job: Job) -> dict:
             cadence = (host.health or {}).get("collection_cadence_seconds")
             if type(cadence) not in (int, float) or not math.isfinite(cadence) or cadence <= 0:
                 raise ValueError("the host returned no collection cadence")
-            overdue = 0
+            overdue = ineligible = ineligible_overdue = 0
+            refusals: Counter[str] = Counter()
             for row in rows:
                 eligible = row.get("collection_eligible")
                 if type(eligible) is not bool:
                     raise ValueError("the host returned no collection eligibility")
-                if not eligible:
-                    continue
                 age, threshold = row.get("settled_age_seconds"), row.get("collection_threshold_seconds")
                 if ("settled_age_seconds" not in row or type(row.get("collection_check_in_progress")) is not bool
                         or type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold < 0
                         or (age is not None and
                             (type(age) not in (int, float) or not math.isfinite(age) or age < 0))):
                     raise ValueError("the host returned an unreadable collection age or threshold")
-                if (age is not None and age >= threshold + cadence
+                past = (age is not None and age >= threshold + cadence
                         and not row.get("collection_check_in_progress")
-                        and not settlement_blockers(row, require_native=True)):
-                    overdue += 1
+                        and not settlement_blockers(row, require_native=True))
+                if eligible:
+                    if past:
+                        overdue += 1
+                else:
+                    ineligible += 1
+                    if past:
+                        ineligible_overdue += 1
+                        refusals[_refusal_reason(row)] += 1
+            top_refusals = [{"reason": reason, "count": n}
+                            for reason, n in sorted(refusals.items(), key=lambda item: (-item[1], item[0]))
+                            [:CLAUDE_REFUSAL_TOP]]
+            refusal_text = _format_refusals(top_refusals, ineligible_overdue)
+            ineligible_said = (f"{ineligible} ineligible ({ineligible_overdue} overdue"
+                               + (f": {refusal_text}" if refusal_text else "") + ")")
             count = claude_processes()
             elapsed = time.monotonic() - started
             return {"ok": elapsed < REAL_ANSWER_WAIT, "elapsed_s": elapsed, "processes": count, "live": live,
-                    "busy": busy, "idle": live - busy, "overdue": overdue,
+                    "busy": busy, "idle": live - busy, "overdue": overdue, "ineligible": ineligible,
+                    "ineligible_overdue": ineligible_overdue, "ineligible_refusals": top_refusals,
                     "gap_against_live": count - live, "gap_against_busy": count - busy,
                     "said": f"its health and session counts answered in {elapsed:.3f} s; "
                             f"{count} Claude processes; {live} host-live sessions "
-                            f"({busy} busy/active, {live - busy} idle); {overdue} overdue for collection"}
+                            f"({busy} busy/active, {live - busy} idle); {overdue} overdue for collection; "
+                            f"{ineligible_said}"}
         if where == "opencode":
             from oc_client import oc_get
             info = oc_get("/api/info", timeout=REAL_ANSWER_WAIT)
@@ -652,6 +673,44 @@ def _page_name(url) -> str:
         return f"{parts.hostname}{parts.path or '/'}"[:60] if parts and parts.hostname else "a page with no URL"
     except ValueError:
         return "a page with an unreadable URL"
+
+
+def _clip_refusal(text: str) -> str:
+    cleaned = " ".join(text.split())
+    return cleaned if len(cleaned) <= CLAUDE_REFUSAL_CHARS else cleaned[:CLAUDE_REFUSAL_CHARS - 1] + "…"
+
+
+def _refusal_reason(row: dict) -> str:
+    """One ineligible session's collection_refusal text, single-line and bounded for status and alarm lines."""
+    raw = row.get("collection_refusal")
+    if isinstance(raw, dict):
+        raw = raw.get("text") or raw.get("code")
+    text = _clip_refusal(raw) if isinstance(raw, str) else ""
+    return text or "unspecified refusal"
+
+
+def _format_refusals(raw, total: int = 0) -> str:
+    """Top one or two collection_refusal reasons and their counts (e.g. ``unknown_env_names: FOO ×119``)."""
+    items: list[tuple[str, int]] = []
+    if isinstance(raw, dict):
+        for reason, n in raw.items():
+            if isinstance(reason, str) and reason.strip() and type(n) is int and n > 0:
+                items.append((_clip_refusal(reason), n))
+    elif isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict):
+                reason, n = entry.get("reason"), entry.get("count")
+                if isinstance(reason, str) and reason.strip() and type(n) is int and n > 0:
+                    items.append((_clip_refusal(reason), n))
+            elif (isinstance(entry, (list, tuple)) and len(entry) == 2
+                  and isinstance(entry[0], str) and entry[0].strip() and type(entry[1]) is int and entry[1] > 0):
+                items.append((_clip_refusal(entry[0]), entry[1]))
+    if not items:
+        return ""
+    top = sorted(items, key=lambda item: (-item[1], item[0]))[:CLAUDE_REFUSAL_TOP]
+    shown = ", ".join(f"{reason} ×{n}" for reason, n in top)
+    rest = max(0, total - sum(n for _, n in top)) if total else 0
+    return f"{shown} (+{rest} other)" if rest else shown
 
 
 # @beacon[
@@ -873,7 +932,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; for systemd-backed JOBS, separates positive absence (installed is False on timer or service, raising uninstalled after STALE_AFTER), omitted partial readings (installed is None -> silent off), and installed-and-disabled (active != active and enabled not in ENABLED -> silent off), while unreadable/stopped/down/restarted alert after STALE_AFTER and active timers judge journalctl runs (falling back to unit_last_run when journal is empty) plus oc-export bookmark lag. For answers rows, Claude health judges answer latency; claude-host judges live excess plus policy-overdue owners (CLAUDE_PROCESS_EXCESS, three-look climb and retelling; missing counts hold the episode), workflowy-tab requests one episode replacement, and ports/Windows task files judge connection or mtime freshness.,
+#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; for systemd-backed JOBS, separates positive absence (installed is False on timer or service, raising uninstalled after STALE_AFTER), omitted partial readings (installed is None -> silent off), and installed-and-disabled (active != active and enabled not in ENABLED -> silent off), while unreadable/stopped/down/restarted alert after STALE_AFTER and active timers judge journalctl runs (falling back to unit_last_run when journal is empty) plus oc-export bookmark lag. For answers rows, Claude health judges answer latency; claude-host judges live excess plus eligible overdue and stranded ineligible overdue owners (naming top collection_refusal reasons; CLAUDE_PROCESS_EXCESS, three-look climb and retelling; missing counts hold the episode), workflowy-tab requests one episode replacement, and ports/Windows task files judge connection or mtime freshness.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict at this look (judge_jobs, the rules)."""
@@ -925,19 +984,24 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
         again, counted = False, {}
         if count_row:
             count, live, overdue = heard.get("processes"), heard.get("live"), heard.get("overdue")
+            ineligible_overdue = heard.get("ineligible_overdue", 0)
+            ineligible = heard.get("ineligible",
+                                   ineligible_overdue if type(ineligible_overdue) is int and ineligible_overdue >= 0
+                                   else 0)
             previous = memory.get("claude_count") or {}
             carry["claude_count"] = None
-            if not all(type(value) is int and value >= 0 for value in (count, live, overdue)):
+            if not all(type(value) is int and value >= 0
+                       for value in (count, live, overdue, ineligible, ineligible_overdue)):
                 # No count at this look: the host did not answer (CLAUDE_HEALTH tells that) or answered without one. No
                 # outage begins or ends here: an episode stands as it was, its quiet minutes waiting for a count seen
                 # below the line again.
                 carry["trouble_since"] = memory.get("trouble_since")
                 if memory.get("outage") or memory.get("trouble_since") or memory.get("probe_bad_at"):
                     carry.update(probe_bad_at=now, probe_good_since=None)
-                return said("watching", f"{fact}; the process, live-session or overdue count is unreadable at "
-                                        f"this look (whether the host answers is {CLAUDE_HEALTH}'s to tell)",
+                return said("watching", f"{fact}; the process, live-session, overdue or ineligible count is unreadable "
+                                        f"at this look (whether the host answers is {CLAUDE_HEALTH}'s to tell)",
                             answer=fact)
-            leaks = max(0, count - live) + overdue
+            leaks = max(0, count - live) + overdue + ineligible_overdue
             above = leaks >= CLAUDE_PROCESS_EXCESS
             minute = int(now // MINUTE)
             consecutive = previous.get("minute") == minute - 1 and "leaks" in previous
@@ -947,7 +1011,13 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
                 rises = previous.get("rising_looks", 0) if above and previous.get("above") else int(above)
             carry["claude_count"] = {"minute": minute, "leaks": leaks, "above": above, "rising_looks": rises}
             fresh = not above   # its count alone: an answer that came late but counted is CLAUDE_HEALTH's fault
-            fact += (f"; live excess {count - live}; overdue {overdue}; leaks {leaks} "
+            refusal_text = (_format_refusals(heard.get("ineligible_refusals"), ineligible_overdue)
+                            if ineligible_overdue else "")
+            ineligible_part = f"ineligible overdue {ineligible_overdue} ({ineligible} ineligible"
+            if refusal_text and refusal_text not in fact:
+                ineligible_part += f": {refusal_text}"
+            ineligible_part += ")"
+            fact += (f"; live excess {count - live}; overdue {overdue}; {ineligible_part}; leaks {leaks} "
                      f"(alarm line {CLAUDE_PROCESS_EXCESS}; busy/idle counts are not an alarm)")
             if rises >= CLAUDE_CLIMB_LOOKS:
                 fact += f"; leak count rising across {rises} consecutive minute looks above that line"
@@ -960,7 +1030,9 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
             if told and not base:
                 base = carry["count_told"] = {"count": leaks, "basis": "leaks", "at": now, "told": False}
             again = bool(base) and above and leaks >= base["count"] + CLAUDE_PROCESS_EXCESS
-            counted = {"leaks": leaks, "processes": count, "baseline": base}
+            counted = {"leaks": leaks, "processes": count, "baseline": base, "ineligible": ineligible,
+                       "ineligible_overdue": ineligible_overdue,
+                       "ineligible_refusals": heard.get("ineligible_refusals") or None}
         if job.answers == WORKSPACE_TAB:
             # One replacement per episode: from the first look with no workspace tab until the row is ok again (a
             # workspace tab back for CALM_AFTER). A broker read that failed is no absence and opens nothing.
@@ -1432,7 +1504,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms (including uninstalled JOBS units after STALE_AFTER) and one recovery through the primary's at-once path. Real replies and broker pages reuse FAILING_AFTER and CALM_AFTER; Claude health judges latency and its count row judges live excess plus policy-overdue owners, retelling only for additional leaks. Workspace replacement, other jobs and OpenCode CPU retain their existing machinery. Only engine-check.json is written; no restart or store mutation. Dry-run changes and opens nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms (including uninstalled JOBS units after STALE_AFTER) and one recovery through the primary's at-once path. Real replies and broker pages reuse FAILING_AFTER and CALM_AFTER; Claude health judges latency and its count row judges live excess plus eligible and stranded ineligible overdue owners (naming top refusal reasons), retelling only for additional leaks. Workspace replacement, other jobs and OpenCode CPU retain their existing machinery. Only engine-check.json is written; no restart or store mutation. Dry-run changes and opens nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
