@@ -82,10 +82,10 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   fleet halt, and no atomic guarantee for prepared requests or idle/new Locations. Details: [account switching](claude-headless-manager.md#one-weekly-watch-every-subscription).
 - **Every subscription in one call:** `bash scripts/oc.sh usage` prints every enabled account in adapter order:
   Claude Max, ChatGPT, Kimi Code, z.ai, Grok and OpenRouter (nine accounts on Dan's machine), then any ledger
-  estimates. `--json` preserves
-  today's raw `claude`, `chatgpt`, `claude_accounts` and provider keys and adds `subscriptions`, the normalized
-  snapshot with registry metadata, per-provider active ids and one reading per account. `bash scripts/oc.sh
-  subscriptions snapshot [--provider P] [--refresh-only]` prints that same snapshot object. A focused read uses
+  estimates. `--json` prints `subscriptions`, the full normalized
+  snapshot with registry metadata, per-provider active ids and one reading per account (focused `--provider`/`--account`
+  calls keep legacy raw keys). `bash scripts/oc.sh subscriptions snapshot [--provider P] [--refresh-only] [--all]`
+  prints a concise, actionable JSON view of enabled accounts (`--all` includes disabled accounts). A focused read uses
   `--account P:LABEL`, or `--provider P --account LABEL`, and adds `subscription`; a bare `--account LABEL` still
   means Claude. The private `~/.config/opencode-companion/subscriptions.json` holds labels, order, settings and
   credential references only; `oc.sh subscriptions list` and `check` inspect it without reading quota.

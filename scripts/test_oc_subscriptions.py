@@ -596,10 +596,207 @@ def test_cli_snapshot_prints_json_and_uses_reading_exit_status(tmp_path, monkeyp
     assert subs.main(["snapshot"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["schemaVersion"] == 1 and [a["id"] for a in output["accounts"]] == ["kimi:main", "neon:host"]
+    assert "registry" not in output and "omitted_disabled" not in output
     assert subs.main(["snapshot", "--provider", "kimi", "--refresh-only"]) == 0
-    assert json.loads(capsys.readouterr().out)["providers"][0]["provider"] == "kimi"
+    kimi_out = json.loads(capsys.readouterr().out)
+    assert kimi_out["providers"] == [{"provider": "kimi"}]
     assert sorted(seen[:2]) == [("kimi", False, "auto"), ("neon", False, "auto")]
     assert seen[-1] == ("kimi", True, "never")
+
+
+def test_cli_snapshot_omits_disabled_unless_all_and_drops_diagnostic_bloat(tmp_path, monkeypatch, capsys):
+    doc = {"schemaVersion": 1, "accounts": [
+        document("kimi", "main")["accounts"][0],
+        document("openrouter", "main")["accounts"][0],
+        {"provider": "ledger", "label": "go", "enabled": False, "credentials": [{"kind": "local"}],
+         "settings": {"opencode_providers": ["opencode-go"], "windows": {"5h": 100}}},
+    ]}
+    path = write_registry(tmp_path, doc)
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(path))
+    fake_readings = [
+        {
+            "schemaVersion": 1, "id": "kimi:main", "provider": "kimi",
+            "account": {"label": "main", "identity": "cred_kimi", "active": True,
+                        "binding": "OpenCode active credential", "plan": "Ultra", "origin": "file"},
+            "ok": True, "status": "ok", "source": "coding/v1/usages", "observed_at": NOW,
+            "age_seconds": 12.4, "stale": False, "error": None, "retry_at": None,
+            "windows": [{
+                "id": "5h", "label": "five-hour", "kind": "rolling_5h", "seconds": 18000, "unit": "percent",
+                "used": 25.0, "limit": 100, "remaining": 75.0, "percent_used": 25.0, "percent_resolution": 1,
+                "resets_at": NOW + 3600.4, "reset_semantics": "timestamp", "scope": "account", "model": None,
+                "pace": {
+                    "burn_per_hour": {
+                        "h1": {"rate": 10.0, "measured_over_hours": 1.0},
+                        "h6": {"rate": 5.5, "measured_over_hours": 5.0},
+                        "h24": {"rate": 4.25, "measured_over_hours": 12.0},
+                    },
+                    "hours_left": 1.0, "line_per_hour": 60.0,
+                    "projected_percent_at_reset": {"h1": 35.0, "h6": 30.5, "h24": 29.25},
+                    "state": "cold", "estimated": False,
+                },
+            }],
+            "balances": [{"id": "wallet", "label": "wallet", "kind": "wallet", "currency": "USD",
+                          "total": 100.0, "used": 0.0, "remaining": 100.0, "enabled": False, "pace": None}],
+            "banked_resets": [{"count": 1, "title": "unused banked reset prose"}],
+            "models": {"m1": {"available": True, "available_at": None}},
+            "capabilities": {"read_usage": True, "quota_kind": "both"},
+            "provider_data": {"windows_ratio": {"5h": 0.25}, "login": {"warning": "sign-in expires soon"},
+                              "native_overage": {"state": "allowed"}, "extra_usage": {"is_enabled": False}},
+            "notes": ["verbose explanatory note"], "peak": None,
+        },
+        {
+            "schemaVersion": 1, "id": "openrouter:main", "provider": "openrouter",
+            "account": {"label": "main", "identity": "cred_or", "active": True, "binding": "OpenRouter",
+                        "plan": None, "origin": "file"},
+            "ok": True, "status": "ok", "source": "api/v1/credits", "observed_at": NOW,
+            "age_seconds": 0, "stale": False, "error": None, "retry_at": None,
+            "windows": [],
+            "balances": [{"id": "credits", "label": "prepaid credit", "kind": "prepaid", "currency": "USD",
+                          "total": 100.0, "used": 80.0, "remaining": 20.0, "enabled": None,
+                          "warn_below": 50.0, "low": True,
+                          "pace": {"burn_per_day": {"d1": {"rate": 3.19, "measured_over_hours": 24.0},
+                                                    "d7": {"rate": 12.5, "measured_over_hours": 168.0}},
+                                   "estimated": False}}],
+            "banked_resets": None, "models": None, "capabilities": {"read_usage": True},
+            "provider_data": {"keys": [{"name": "current", "usage": 80.0}], "credits_endpoint": "ok"},
+            "notes": [], "peak": None,
+        },
+        {
+            "schemaVersion": 1, "id": "ledger:go", "provider": "ledger",
+            "account": {"label": "go", "identity": None, "active": None, "binding": "configured",
+                        "plan": "Go Plus", "origin": "file"},
+            "ok": False, "status": "disabled", "source": "ledger", "observed_at": None,
+            "age_seconds": None, "stale": False, "error": None, "retry_at": None,
+            "windows": [], "balances": [], "banked_resets": None, "models": None,
+            "capabilities": {"read_usage": False}, "provider_data": {}, "notes": [], "peak": None,
+        },
+    ]
+    full_envelope = {
+        "schemaVersion": 1, "generated_at": NOW + 0.4,
+        "registry": {"source": "file", "path": str(path), "error": None, "warnings": []},
+        "providers": [
+            {"provider": "kimi", "title": "Kimi Code", "quota_kind": "both",
+             "active": "kimi:main", "accounts": ["kimi:main"]},
+            {"provider": "openrouter", "title": "OpenRouter", "quota_kind": "balance",
+             "active": "openrouter:main", "accounts": ["openrouter:main"]},
+            {"provider": "ledger", "title": "Usage ledger", "quota_kind": "windows",
+             "active": None, "accounts": ["ledger:go"]},
+        ],
+        "accounts": fake_readings,
+    }
+    monkeypatch.setattr(subs, "snapshot", lambda provider=None, force=False: full_envelope)
+
+    assert subs.main(["snapshot"]) == 0
+    raw_out = capsys.readouterr().out
+    assert ": " not in raw_out.split('"login_warning"')[0]  # compact JSON separators
+    out = json.loads(raw_out)
+    assert out["schemaVersion"] == 1 and out["generated_at"] == int(NOW)
+    assert "registry" not in out
+    assert out["omitted_disabled"] == 1
+    assert out["providers"] == [{"provider": "kimi", "active": "kimi:main"},
+                                {"provider": "openrouter", "active": "openrouter:main"}]
+    assert [a["id"] for a in out["accounts"]] == ["kimi:main", "openrouter:main"]
+    kimi = out["accounts"][0]
+    for dropped in ("schemaVersion", "account", "ok", "stale", "source", "observed_at", "error", "retry_at",
+                    "balances", "banked_resets", "models", "capabilities", "provider_data", "notes", "peak"):
+        assert dropped not in kimi
+    assert kimi["active"] is True and kimi["age_seconds"] == 12
+    assert kimi["login_warning"] == "sign-in expires soon" and kimi["overage"] == "allowed"
+    assert kimi["windows"] == [{
+        "id": "5h", "percent_used": 25, "remaining": 75, "resets_at": int(NOW + 3600),
+        "pace": {"state": "cold", "hours_left": 1, "line_per_hour": 60,
+                 "burn_per_hour": 4.25, "projected_pct": 29.2},
+    }]
+    or_acct = out["accounts"][1]
+    assert or_acct["balances"] == [{
+        "id": "credits", "currency": "USD", "remaining": 20, "total": 100,
+        "low": True, "warn_below": 50, "burn_per_day": {"d1": 3.19, "d7": 12.5},
+    }]
+
+    assert subs.main(["snapshot", "--all"]) == 0
+    out_all = json.loads(capsys.readouterr().out)
+    assert "omitted_disabled" not in out_all
+    assert [a["id"] for a in out_all["accounts"]] == ["kimi:main", "openrouter:main", "ledger:go"]
+    assert out_all["accounts"][-1] == {"id": "ledger:go", "provider": "ledger", "status": "disabled"}
+
+    # No dump flags behind --verbose or --compact per output contract rules 1 & 2.
+    for forbidden in ("--verbose", "--compact", "--max-lines"):
+        with pytest.raises(SystemExit) as caught:
+            subs.main(["snapshot", forbidden])
+        assert caught.value.code == 2
+        capsys.readouterr()
+
+
+def test_cli_snapshot_preserves_actionable_nonpercent_windows_alerts_and_help_budget(monkeypatch, capsys):
+    envelope = {
+        "schemaVersion": 1, "generated_at": NOW,
+        "registry": {"source": "compat", "path": "/tmp/sub.json", "error": "bad json", "warnings": ["w1"]},
+        "providers": [{"provider": "ollama", "active": "ollama:main"},
+                      {"provider": "neon", "active": None},
+                      {"provider": "openrouter", "active": None}],
+        "accounts": [
+            {
+                "id": "ollama:main", "provider": "ollama", "account": {"active": True},
+                "ok": True, "status": "ok", "age_seconds": 0, "stale": False,
+                "windows": [{"id": "monthly", "model": "deepseek", "unit": "usd",
+                             "used": 172.2262, "limit": 300.0, "remaining": 127.7738,
+                             "percent_used": 57.41, "resets_at": NOW + 1000,
+                             "pace": {"state": "on_line", "estimated": True}}],
+                "balances": [],
+                "peak": {"now": False, "next_start": NOW + 500.4, "next_end": NOW + 900.2, "multiplier": 2},
+                "models": {"ok-model": {"available": True, "available_at": None},
+                           "blocked": {"available": False, "available_at": NOW + 300.2}},
+                "provider_data": {"limit_reached": True, "eligible": False, "model_covered": False,
+                                  "unpriced_calls": 3},
+            },
+            {
+                "id": "neon:second", "provider": "neon", "account": {"active": False},
+                "ok": False, "status": "auth_needed", "stale": True, "age_seconds": 900,
+                "error": "verify account", "retry_at": NOW + 60.4,
+                "windows": [{"id": "5h", "unit": "percent", "percent_used": None, "remaining": None,
+                             "resets_at": NOW - 10}],
+                "balances": [],
+                "provider_data": {"validation_required": True, "last_read_error": "Bearer SECRET-TOK"},
+            },
+            {
+                "id": "openrouter:main", "provider": "openrouter", "account": {"active": None},
+                "ok": True, "status": "ok", "age_seconds": 0, "stale": False,
+                "windows": [],
+                "balances": [{"id": "credits", "currency": "USD", "total": None, "used": 12.5,
+                              "remaining": None, "enabled": None}],
+                "provider_data": {},
+            },
+        ],
+    }
+    monkeypatch.setattr(subs, "snapshot", lambda provider=None, force=False: envelope)
+    assert subs.main(["snapshot"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["registry"] == {"error": "bad json", "warnings": ["w1"]}
+    ollama = out["accounts"][0]
+    assert ollama["windows"] == [{
+        "id": "monthly", "model": "deepseek", "unit": "usd",
+        "used": 172.23, "limit": 300, "remaining": 127.77, "percent_used": 57.4,
+        "resets_at": int(NOW + 1000), "pace": {"state": "on_line", "estimated": True},
+    }]
+    assert ollama["peak"] == {"now": False, "next_start": int(NOW + 500), "next_end": int(NOW + 900), "multiplier": 2}
+    assert ollama["models"] == {"blocked": {"available": False, "available_at": int(NOW + 300)}}
+    assert ollama["limit_reached"] is True and ollama["eligible"] is False
+    assert ollama["model_covered"] is False and ollama["unpriced_calls"] == 3
+    neon = out["accounts"][1]
+    assert neon["stale"] is True and neon["retry_at"] == int(NOW + 60)
+    assert neon["validation_required"] is True
+    assert "SECRET-TOK" not in neon["last_read_error"] and "Bearer <redacted>" in neon["last_read_error"]
+    assert neon["windows"] == [{"id": "5h", "percent_used": None, "resets_at": int(NOW - 10)}]
+    assert out["accounts"][2]["balances"] == [{"id": "credits", "currency": "USD", "used": 12.5}]
+
+    for argv in (["--help"], ["snapshot", "--help"]):
+        with pytest.raises(SystemExit) as caught:
+            subs.main(argv)
+        assert caught.value.code == 0
+        help_text = capsys.readouterr().out
+        assert len(help_text.encode("utf-8")) <= 2048
+        if argv[0] == "snapshot":
+            assert "--all" in help_text and "usage --json" in help_text
 
 
 def test_public_adapter_order_switch_constants_and_sections(tmp_path, monkeypatch):

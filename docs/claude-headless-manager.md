@@ -394,7 +394,8 @@ Check any enrolled account's room without selecting it: `oc.sh usage --account â
 (for example, `third`). A bare label still means Claude; any provider accepts `--account P:LABEL`, or
 `--provider P --account LABEL`. The focused JSON keeps today's raw reading and adds the normalized
 `subscription`. Plain `oc.sh usage` shows every enabled subscription account in adapter order, and its
-`--json` adds `subscriptions`: the same normalized snapshot printed by `oc.sh subscriptions snapshot`.
+`--json` prints `subscriptions`, the full normalized snapshot (`oc.sh subscriptions snapshot [--provider P] [--all]`
+prints a concise CLI JSON view of enabled accounts).
 One `oc.sh usage --json` call, reading `subscriptions.accounts`, therefore replaces the watch's per-account
 `--account` reads; its judgment is unchanged. The raw `claude`, `chatgpt`, `claude_accounts` and provider keys
 remain for existing consumers. Claude's raw, census and normalized readings share one provider read per account.

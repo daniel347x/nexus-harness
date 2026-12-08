@@ -1754,15 +1754,247 @@ def _use_command(args: argparse.Namespace) -> int:
 # ================================== END UNIT 7 ================================
 
 
+def _compact_number(value: Any, digits: int = 2) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    rounded = round(float(value), digits)
+    if rounded == 0:
+        return 0
+    return int(rounded) if rounded.is_integer() else rounded
+
+
+def _epoch_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return int(round(value))
+
+
+def _compact_pace(pace: Any) -> dict | None:
+    if not isinstance(pace, dict):
+        return None
+    out: dict[str, Any] = {}
+    state = pace.get("state")
+    if isinstance(state, str) and state:
+        out["state"] = state
+    hours_left = _compact_number(pace.get("hours_left"), 1)
+    if hours_left is not None:
+        out["hours_left"] = hours_left
+    line_per_hour = _compact_number(pace.get("line_per_hour"), 2)
+    if line_per_hour is not None:
+        out["line_per_hour"] = line_per_hour
+    burn = pace.get("burn_per_hour")
+    if isinstance(burn, dict):
+        for key in ("h24", "h6", "h1"):
+            entry = burn.get(key)
+            rate = _compact_number(entry.get("rate") if isinstance(entry, dict) else entry, 2)
+            if rate is not None:
+                out["burn_per_hour"] = rate
+                break
+    else:
+        rate = _compact_number(burn, 2)
+        if rate is not None:
+            out["burn_per_hour"] = rate
+    projected = pace.get("projected_percent_at_reset")
+    if isinstance(projected, dict):
+        for key in ("h24", "h6", "h1"):
+            val = _compact_number(projected.get(key), 1)
+            if val is not None:
+                out["projected_pct"] = val
+                break
+    if pace.get("estimated") is True:
+        out["estimated"] = True
+    return out or None
+
+
+def _compact_window(window: dict) -> dict:
+    out: dict[str, Any] = {"id": window.get("id")}
+    if window.get("model"):
+        out["model"] = window["model"]
+    unit = window.get("unit")
+    pct = _compact_number(window.get("percent_used"), 1)
+    if unit and unit != "percent":
+        out["unit"] = unit
+        used = _compact_number(window.get("used"), 2)
+        limit = _compact_number(window.get("limit"), 2)
+        remaining = _compact_number(window.get("remaining"), 2)
+        if used is not None:
+            out["used"] = used
+        if limit is not None:
+            out["limit"] = limit
+        if remaining is not None:
+            out["remaining"] = remaining
+        if pct is not None:
+            out["percent_used"] = pct
+        elif used is None and limit is None and remaining is None:
+            out["percent_used"] = None
+    else:
+        out["percent_used"] = pct
+        remaining = _compact_number(window.get("remaining"), 1)
+        if remaining is not None:
+            out["remaining"] = remaining
+    resets_at = _epoch_int(window.get("resets_at"))
+    if resets_at is not None:
+        out["resets_at"] = resets_at
+    pace = _compact_pace(window.get("pace"))
+    if pace:
+        out["pace"] = pace
+    return out
+
+
+def _compact_balance(balance: dict) -> dict | None:
+    if balance.get("enabled") is False:
+        return None
+    out: dict[str, Any] = {"id": balance.get("id")}
+    if balance.get("currency"):
+        out["currency"] = balance["currency"]
+    remaining = _compact_number(balance.get("remaining"), 2)
+    total = _compact_number(balance.get("total"), 2)
+    used = _compact_number(balance.get("used"), 2)
+    if remaining is not None:
+        out["remaining"] = remaining
+    if total is not None:
+        out["total"] = total
+    if remaining is None and used is not None:
+        out["used"] = used
+    if balance.get("low") is True:
+        out["low"] = True
+        warn = _compact_number(balance.get("warn_below"), 2)
+        if warn is not None:
+            out["warn_below"] = warn
+    resets_at = _epoch_int(balance.get("resets_at"))
+    if resets_at is not None:
+        out["resets_at"] = resets_at
+    pace = balance.get("pace")
+    if isinstance(pace, dict) and isinstance(pace.get("burn_per_day"), dict):
+        burn_per_day: dict[str, int | float] = {}
+        for key in ("d1", "d7"):
+            entry = pace["burn_per_day"].get(key)
+            rate = _compact_number(entry.get("rate") if isinstance(entry, dict) else entry, 2)
+            if rate is not None:
+                burn_per_day[key] = rate
+        if burn_per_day:
+            out["burn_per_day"] = burn_per_day
+    return out
+
+
+def _compact_account(reading: dict) -> dict:
+    acct = reading.get("account") if isinstance(reading.get("account"), dict) else {}
+    out: dict[str, Any] = {"id": reading.get("id"), "provider": reading.get("provider"),
+                           "status": reading.get("status")}
+    if acct.get("active") is True:
+        out["active"] = True
+    if reading.get("stale") is True and reading.get("status") != "stale":
+        out["stale"] = True
+    age = _epoch_int(reading.get("age_seconds"))
+    if age is not None:
+        out["age_seconds"] = age
+    if reading.get("error"):
+        out["error"] = reading["error"]
+    retry_at = _epoch_int(reading.get("retry_at"))
+    if retry_at is not None:
+        out["retry_at"] = retry_at
+    windows = [_compact_window(w) for w in (reading.get("windows") or []) if isinstance(w, dict)]
+    if windows:
+        out["windows"] = windows
+    balances = [cb for b in (reading.get("balances") or [])
+                if isinstance(b, dict) and (cb := _compact_balance(b)) is not None]
+    if balances:
+        out["balances"] = balances
+    if isinstance(reading.get("peak"), dict):
+        peak: dict[str, Any] = {}
+        for key, value in reading["peak"].items():
+            if value is None:
+                continue
+            peak[key] = _epoch_int(value) if key in ("next_start", "next_end", "ends_at") else value
+        if peak:
+            out["peak"] = peak
+    if isinstance(reading.get("models"), dict):
+        unavailable: dict[str, dict[str, Any]] = {}
+        for name, fact in reading["models"].items():
+            if isinstance(fact, dict) and fact.get("available") is False:
+                entry: dict[str, Any] = {"available": False}
+                avail_at = _epoch_int(fact.get("available_at"))
+                if avail_at is not None:
+                    entry["available_at"] = avail_at
+                unavailable[name] = entry
+        if unavailable:
+            out["models"] = unavailable
+    pd = reading.get("provider_data") if isinstance(reading.get("provider_data"), dict) else {}
+    login = pd.get("login") if isinstance(pd.get("login"), dict) else None
+    if login and login.get("warning"):
+        warning = _clean_text(login["warning"])
+        if warning:
+            out["login_warning"] = warning
+    overage = pd.get("native_overage") if isinstance(pd.get("native_overage"), dict) else None
+    if overage and overage.get("state") == "allowed":
+        out["overage"] = "allowed"
+    if pd.get("limit_reached") is True:
+        out["limit_reached"] = True
+    if pd.get("validation_required") is True:
+        out["validation_required"] = True
+    if pd.get("last_read_error") and pd["last_read_error"] != reading.get("error"):
+        err = _clean_text(pd["last_read_error"])
+        if err:
+            out["last_read_error"] = err
+    if pd.get("eligible") is False:
+        out["eligible"] = False
+    if pd.get("model_covered") is False:
+        out["model_covered"] = False
+    unpriced = pd.get("unpriced_calls")
+    if isinstance(unpriced, int) and not isinstance(unpriced, bool) and unpriced > 0:
+        out["unpriced_calls"] = unpriced
+    return out
+
+
+def _compact_snapshot(result: dict, *, include_all: bool = False) -> dict:
+    """Project the full normalized snapshot into a concise CLI JSON view."""
+    accounts: list[dict] = []
+    omitted_disabled = 0
+    for reading in result.get("accounts") or []:
+        if not include_all and reading.get("status") == "disabled":
+            omitted_disabled += 1
+            continue
+        accounts.append(_compact_account(reading))
+    raw_providers = result.get("providers") or []
+    present = {acct["provider"] for acct in accounts}
+    providers: list[dict[str, Any]] = []
+    for row in raw_providers:
+        name = row.get("provider")
+        if name not in present and len(raw_providers) > 1:
+            continue
+        entry: dict[str, Any] = {"provider": name}
+        if row.get("active"):
+            entry["active"] = row["active"]
+        providers.append(entry)
+    out: dict[str, Any] = {"schemaVersion": result.get("schemaVersion", 1)}
+    generated_at = _epoch_int(result.get("generated_at"))
+    if generated_at is not None:
+        out["generated_at"] = generated_at
+    reg = result.get("registry") if isinstance(result.get("registry"), dict) else {}
+    reg_out: dict[str, Any] = {}
+    if reg.get("error"):
+        reg_out["error"] = reg["error"]
+    if reg.get("warnings"):
+        reg_out["warnings"] = list(reg["warnings"])
+    if reg_out:
+        out["registry"] = reg_out
+    out["providers"] = providers
+    if omitted_disabled:
+        out["omitted_disabled"] = omitted_disabled
+    out["accounts"] = accounts
+    return out
+
+
 # @beacon[
 #   id=oc-subscriptions@snapshot_command,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Print the normalized snapshot as exactly one JSON object; exit zero when any selected account reading is ok, otherwise one.,
+#   comment=Print concise actionable subscription snapshot JSON (omitting disabled accounts unless --all, dropping static/diagnostic bloat); exit zero when any selected account reading is ok, otherwise one.,
 # ]
 def _snapshot_command(args: argparse.Namespace) -> int:
     result = snapshot(provider=args.provider, force=args.refresh_only)
-    print(json.dumps(result, ensure_ascii=False))
+    view = _compact_snapshot(result, include_all=bool(getattr(args, "all", False)))
+    print(json.dumps(view, ensure_ascii=False, separators=(",", ":")))
     return 0 if any(reading.get("ok") is True for reading in result["accounts"]) else 1
 
 
@@ -1937,9 +2169,15 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("list", "check"):
         command = sub.add_parser(name)
         command.add_argument("--json", action="store_true")
-    snap = sub.add_parser("snapshot")
-    snap.add_argument("--provider", choices=PROVIDERS)
-    snap.add_argument("--refresh-only", action="store_true")
+    snap = sub.add_parser(
+        "snapshot",
+        help="print concise subscription quota JSON (use `oc.sh usage --json` for the full normalized envelope)",
+        description="Print concise, actionable subscription quota JSON (disabled accounts omitted unless --all). "
+                    "For the full raw normalized envelope, use `oc.sh usage --json`.",
+    )
+    snap.add_argument("--provider", choices=PROVIDERS, help="read only this provider")
+    snap.add_argument("--refresh-only", action="store_true", help="force provider reads without renewing logins")
+    snap.add_argument("--all", action="store_true", help="include disabled accounts")
     use = sub.add_parser("use")
     use.add_argument("ref")
     use.add_argument("--mode")
