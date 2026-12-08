@@ -1009,7 +1009,9 @@ coverage qualifies counts/groups as observed only, never known zero-running, idl
 
 `oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
 positively identified Manager conversations, grouped by
-program/Manager ownership with task, agent and model/thinking. Each running row carries the session's pool
+program/Manager ownership with task, agent and model/thinking (deduplicating redundant `conductor/conductor`,
+parent program/job title, duplicate socket and routine busy phase prose, with no `Peek a session:` or pure-read
+doorbell footer). Each running row carries the session's pool
 beside its model: `claude:‹login›` (the login the host record for that process carries), `chatgpt:‹active›`
 (a running ChatGPT session follows the active account at its next credential resolution), `kimi:main`,
 `zai:main`, `grok:main`, `go`, `openrouter`; an unknown pool shows `pool ?`. It reads no conversation histories
@@ -1025,7 +1027,8 @@ omitting them with its one count line) and counted in `managers_active`, beside 
 and `chatgpt_active`. Unknown stays null with the reason in `notes`; `status` is `partial` when a source was
 down (an absent usage-ledger row is normal enrichment, not degradation); an unreadable active list is the
 explicit error envelope with exit 2. No model call.
-`oc.sh view --recent 10` (or `--r 10`) selects **ten logical entries by latest observed update/activity,
+`oc.sh view --recent [N]` (or `--r [N]`, default 15, ending with `+M more older entries · --recent N` when more exist)
+selects **N logical entries by latest observed update/activity,
 not creation**: all observed conductors and owned workers/helpers of one program count once; each
 independent Manager-direct job counts separately, with its lead worker's messages and its own helpers.
 Manager conversations are excluded **before selecting N**, so they consume no recent slots; Manager labels
@@ -1075,7 +1078,6 @@ the copy read, and `--sid` also takes History's `claude:cc-…` / `opencode:ses_
 in the header, never read as "no Claude sessions".
 Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
-A named program's compact view ends with its newest implementer telemetry rows (below).
 
 ## One program's For-the-human pages
 
@@ -1322,7 +1324,7 @@ a background wait the caller started itself wakes it. So every script that leave
 (`oc_doorbell.wake_line`): a start with `--no-wait` (`seat dispatch|quick|fork|resume`, `oc.sh claude start|follow-up`),
 `oc.sh quick` and `oc.sh launch` (on the Conductor), a wait that returns at 2 or 5 (`seat wait`, a start's own wait,
 `oc.sh claude wait`, `ask`; a Manager's normal wait notification exits 0), a delivered `steer`, and a look at a live session (`seat info`, `seat socket`,
-`claude info|socket`, `view --running`, `doorbells` with an unwatched start; compact `oc.sh view` omits it as a pure read):
+`claude info|socket`, `doorbells` with an unwatched start; pure reads `oc.sh view` and `view --running` omit it):
 
 The example below is the worker/internal numeric form; a Manager notification replaces that legend with the plain
 outcome instructions above.

@@ -260,6 +260,7 @@ CLOSE_GRACE = 12.0   # seconds a keeper pass's client may take to close its sess
                      # and then cancels; a clean SDK close takes well under one); past it the close is cancelled
 RULE = "=" * 96
 THIN = "-" * 96
+RECENT_DEFAULT = 15
 
 
 # ----------------------------------------------------------------------------- OpenCode
@@ -1539,7 +1540,7 @@ def classic_claude_selection(args, program_infos) -> dict:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One inventory and selector pass, the Claude half asked for what it shows (classic_claude_selection). Named programs show active + last 3 registry rows (cap line --all) and reports without server totals, telemetry or 96-char bars; lean recent rows retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
+#   comment=One inventory and selector pass, the Claude half asked for what it shows (classic_claude_selection). Named programs show active + last 3 registry rows (cap line --all) and reports without server totals, telemetry or 96-char bars; lean recent rows (default 15, cap line --recent N) retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
@@ -1804,9 +1805,10 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     for idx, (key, why) in enumerate(selected.items()):
         e = inventory.groups.get(key)
         info = info_by_key.get(key)
-        if idx > 0:
+        lean_recent = bool(e and why == "recent activity" and not args.full and not getattr(args, "detail", False))
+        if idx > 0 and not lean_recent:
             print()
-        if e and why == "recent activity" and not args.full and not getattr(args, "detail", False):
+        if lean_recent:
             from oc_running import render_lean_entry
             lines = render_lean_entry(inventory, e, status_ok, status, proxy=proxy)
             lean_lines.extend(lines)
@@ -1898,6 +1900,9 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             emit_session(sid, by_id[sid], "explicit --sid")
         else:
             print(f"explicit --sid {sid}: already shown above")
+    if args.recent and len(inventory.job_recent) > args.recent:
+        from oc_common import cap_line
+        print(cap_line(len(inventory.job_recent) - args.recent, flag="--recent N", noun="older entries"))
     if proxy is not None:
         from oc_relay_marker import relay_footer
         for line in relay_footer(lean_lines, proxy):
@@ -2069,8 +2074,8 @@ def main(argv: list[str] | None = None) -> None:
     from oc_view_summary import DEFAULT_MODEL, TOOL_COMBINER_MODEL
     from oc_common import prose_flag
     ap = argparse.ArgumentParser(
-        usage="oc.sh view [program ...] [-v] [--running | --recent N | --find Q | --asked | --answer RUN | --usage] [options]",
-        description="One boom: NOW (48h), -v rich/accounts, --running, --recent N, named, --usage.",
+        usage="oc.sh view [program ...] [-v] [--running | --recent [N] | --find Q | --asked | --answer RUN | --usage] [options]",
+        description="One boom: NOW (48h), -v rich/accounts, --running, --recent [N], named, --usage.",
         epilog="Docs: docs/REFERENCE.md (The boom).",
     )
     ap.add_argument("--since", metavar="SPAN", help="NOW/--asked/--find window (default 48h)")
@@ -2130,8 +2135,8 @@ def main(argv: list[str] | None = None) -> None:
     prose_flag(ap, "--title", action="append", help="select sessions matching title (repeatable)")
     ap.add_argument("--sid", action="append", help="select explicit session ses_… or cc-… (repeatable)")
     # --r was the unambiguous abbreviation for --recent before --running existed.
-    ap.add_argument("--recent", "--r", metavar="N", type=int, default=0,
-                    help="lean N logical entries by recent activity")
+    ap.add_argument("--recent", "--r", metavar="N", nargs="?", const=RECENT_DEFAULT, type=int, default=0,
+                    help=f"lean N logical entries by recent activity (def {RECENT_DEFAULT})")
     ap.add_argument("--bytes", metavar="N", type=int, default=5000,
                     help="--full: tail budget per session (default 5000)")
     ap.add_argument("--full", action="store_true", help="exhaustive --bytes tail for every owned session")

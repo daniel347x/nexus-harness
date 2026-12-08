@@ -105,10 +105,14 @@ def eastern_stamp(ms) -> str | None:
         return None
 
 
-def activity_text(first, last, *, compact=False) -> str:
+def activity_text(first, last, *, compact=False, short=False) -> str:
     start, end = eastern_stamp(first), eastern_stamp(last)
     if not start and not end:
         return "dates unknown"
+    if short and start and end and start[:4] == end[:4]:
+        if start[:10] == end[:10]:
+            return f"{start[5:16]}→{end[11:16]}"
+        return f"{start[5:10]}→{end[5:16]}"
     if compact and start and end and start[:4] == end[:4]:
         return f"{start[:-3]} → {end[5:]}"
     return f"{start or '?'} → {end or '?'}"
@@ -951,13 +955,12 @@ def reach_text(row: Row) -> str | None:
 
 
 def row_line(row: Row, status: dict, now_ms: float) -> str:
-    """The shared compact and verbose header: who/when, kind, agent count and Eastern activity range."""
+    """The shared compact and verbose header: who/when, short kind and compact Eastern activity range."""
     glyph = GLYPH[row.group]
     if row.kind == "program":
         parts = [f"{glyph} {row.handle} {brief(row.title, 72)}"]
         others = [s for s in row.busy if not row.lead or s["id"] != row.lead["id"]]
-        facts = [f"{row.program_kind} program" if row.program_kind else "program kind unknown",
-                 reach_text(row), activity_text(row.first, row.updated, compact=True)]
+        facts = [row.program_kind or "kind ?", activity_text(row.first, row.updated, compact=True, short=True)]
         facts = [part for part in facts if part]
         if row.group == "running":
             parts.append(lead_text(row, status, now_ms) + (f" +{len(others)} busy" if others else ""))
@@ -979,18 +982,23 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
                 parts.append(brief(row.owed[0], 120) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         else:
             state = ("done" if ((row.card or {}).get("result") or {}).get("state") == "done" else row.reason)
-            parts += [state, f"last active {age(row.updated, now_ms)}"] + ([TRIMMED] if row.trimmed else [])
+            age_s = age(row.updated, now_ms)
+            parts += [state, age_s if age_s in ("now", "?") else f"{age_s} ago"] + ([TRIMMED] if row.trimmed else [])
             parts += facts
             if row.owed:
                 parts.append("owed: " + brief(row.owed[0], 80) + (f" (+{len(row.owed) - 1})" if len(row.owed) > 1 else ""))
         return " · ".join(parts)
-    title = re.sub(r"^Quick job · ", "", row.title)
-    parts = [f"{glyph} {row.program_kind or 'session'} {brief(title, 100)}", lead_text(row, status, now_ms)]
+    title = re.sub(r"^(?:Quick job · |Session · )+", "", row.title)
+    if row.program_kind == "quick worker":
+        title = re.sub(r"^▸\s*⚡\s*quick worker\s*·\s*", "", title)
+    title = title.replace(" (metadata stamp)", "").strip()
+    label = f"{row.program_kind or 'session'} {brief(title, 100)}" if title else (row.program_kind or "session")
+    parts = [f"{glyph} {label}", lead_text(row, status, now_ms)]
     others = [s for s in row.busy if not row.lead or s["id"] != row.lead["id"]]
     if others:
         parts.append(f"+{len(others)} busy")
     if row.kind == "job":
-        parts.append(activity_text(row.first, row.updated, compact=True))
+        parts.append(activity_text(row.first, row.updated, compact=True, short=True))
     return " · ".join(parts)
 
 
@@ -1024,7 +1032,7 @@ def select_rows(rows: list[Row], *, show_all=False, expanded=()) -> Selection:
 #   id=oc-view-now@render_compact,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Text projection of the shared NOW selection: Eastern as-of clock, compact rows and optional expanded blocks, shared oc_common.cap_line omission footers (including all-program -v expansion caps), and visible UNKNOWN coverage.,
+#   comment=Text projection of the shared NOW selection: Eastern as-of clock, compact rows (short kind/time, no agent count in text) and optional expanded blocks, shared oc_common.cap_line omission footers (finished, idle jobs/sessions, all-program -v expansion caps), no More: help footer, and visible UNKNOWN coverage.,
 # ]
 def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False, records=None, now_ms=None,
                    beyond=(), expanded=None, title=None, selection=None, omitted_expanded: int = 0) -> list[str]:
@@ -1056,16 +1064,18 @@ def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False
     if omitted_expanded:
         lines.append("  " + cap_line(omitted_expanded, flag="--all", noun="running expanded"))
     if omitted["finishedPrograms"]:
-        lines.append(f"  +{omitted['finishedPrograms']} more finished programs in the window (--all lists them)")
-    if omitted["idleJobs"] or omitted["otherSessions"]:
-        lines.append(f"  +{omitted['idleJobs']} idle Manager jobs (forks, quick jobs)"
-                     + (f" and {omitted['otherSessions']} other sessions" if omitted["otherSessions"] else "")
-                     + " in the window (--all lists them)")
+        lines.append("  " + cap_line(omitted["finishedPrograms"], flag="--all", noun="finished"))
+    idle_jobs, other_sessions = omitted["idleJobs"], omitted["otherSessions"]
+    if idle_jobs and other_sessions:
+        lines.append("  " + cap_line(idle_jobs + other_sessions, flag="--all",
+                                     noun=f"idle ({idle_jobs} jobs, {other_sessions} sessions)"))
+    elif idle_jobs:
+        lines.append("  " + cap_line(idle_jobs, flag="--all", noun="idle jobs"))
+    elif other_sessions:
+        lines.append("  " + cap_line(other_sessions, flag="--all", noun="other sessions"))
     if beyond:
         lines.append(f"  ⭐ {len(beyond)} starred program(s) halted or stuck, last active before the window: "
                      + " ".join(beyond[:8]) + (" …" if len(beyond) > 8 else "") + " (oc.sh starred)")
-    lines.append('More: oc.sh view -v (card, Conductors\' latest words and a summary per running/needs-you program) · '
-                 'oc.sh view "[ap:X]" -v (one program) · --since 6h · --records (pointer line per program)')
     return lines
 
 

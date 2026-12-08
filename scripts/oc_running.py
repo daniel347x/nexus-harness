@@ -187,7 +187,53 @@ def session_role(inventory, sid, session):
     return role
 
 
-def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=None, pool=None):
+def _lean_role_agent(role: str, agent: str | None) -> str:
+    """Compact role/agent token: drops redundant conductor/conductor, ? agents, and quick-worker/quick-* doubling."""
+    ag = str(agent or "").strip()
+    if not ag or ag in ("?", role):
+        return brief(role, 45)
+    if role == "quick-worker" and ag.startswith("quick-"):
+        return brief(ag, 45)
+    return brief(f"{role}/{ag}", 45)
+
+
+def _lean_title(entry, role: str, session: dict, *, single: bool = False) -> str | None:
+    """Row title without repeating the parent Program/Quick job header already printed above it."""
+    raw = str(session.get("title") or "").strip()
+    if not raw:
+        return "(session details unavailable)"
+    if entry is not None and entry.key[0] == "program":
+        prog = entry.key[1]
+        if role == "conductor":
+            match = re.match(rf"^{re.escape(prog)}-(\d+)\b", raw)
+            if match:
+                return f"-{int(match.group(1)):03d}"
+        else:
+            match = re.match(rf"^{re.escape(prog)}-(\d+)\s*[▸>]\s*(.*)$", raw)
+            if match:
+                tail = re.sub(r"^⚡\s*quick worker\s*·\s*", "", match.group(2).strip())
+                return brief(f"-{int(match.group(1)):03d} ▸ {tail}" if tail else f"-{int(match.group(1)):03d}")
+    if entry is not None and entry.key[0] == "job" and single:
+        if brief(raw, 80).rstrip("…") in entry.label:
+            return None
+    return brief(raw)
+
+
+def _lean_phase(phase: str | None, st: str) -> str:
+    """Drop tautological busy prose ('accepted input awaiting its result; native turn running') on busy rows."""
+    text = str(phase or "").strip()
+    if not text:
+        return ""
+    if st in ("busy", "running") and text.startswith("claude: "):
+        kept = [part.strip() for part in text[8:].split(";")
+                if part.strip() and part.strip() not in (
+                    "accepted input awaiting its result", "native turn running")]
+        return ("claude: " + "; ".join(kept)) if kept else ""
+    return text
+
+
+def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=None, pool=None, *,
+             entry=None, single: bool = False):
     """The shared running/recent row: sid · status · role/agent · model#variant · title + socket + active child/helper.
 
     Running passes the active API's own status values; recent passes oc_status, where absence is idle.
@@ -204,13 +250,20 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
     model = s.get("model") or md.get("model")
     if not s.get("model") and isinstance(model, str) and "#" not in model and md.get("variant"):
         model += "#" + str(md["variant"])
-    parts = [ids.get(sid, sid[:12]), brief(st, 20), brief(f"{role}/{s.get('agent') or md.get('agent') or '?'}", 45),
+    parts = [ids.get(sid, sid[:12]), brief(st, 20), _lean_role_agent(role, s.get("agent") or md.get("agent")),
              brief(model_ref_str(model), 70)]
     if pool:
         parts.append(brief(pool, 24))
-    parts.append(brief(s.get("title") or "(session details unavailable)"))
-    if md.get("socket"):
-        parts.append("socket " + brief(md["socket"], 48))
+    title = _lean_title(entry, role, s, single=single)
+    if title is not None:
+        parts.append(title)
+    sock = md.get("socket")
+    if sock:
+        sock_s = brief(sock, 48)
+        in_title = title is not None and sock_s in title
+        in_job_head = single and entry is not None and entry.key[0] == "job" and sock_s in entry.label
+        if not in_title and not in_job_head:
+            parts.append("socket " + sock_s)
     if children.get(sid):
         parts.append(f"+{len(children[sid])} active child/helper")
     from engine.meta.rules import backend_of
@@ -220,8 +273,9 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
         marker = relay_marker(proxy, sid) if st not in ("idle", "idle?") else None
         parts.extend(text for text in (note, marker) if text)
     from oc_claude_view import phase_note
-    if phase_note(s):
-        parts.append(brief(phase_note(s), 100))
+    pnote = _lean_phase(phase_note(s), st)
+    if pnote:
+        parts.append(brief(pnote, 100))
     problem = inventory.owners.owner(sid).problem
     if problem:
         parts.append("! " + brief(problem, 100))
@@ -232,7 +286,7 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
 #   id=oc-running@render_lean_entry,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared lean running/recent rows, one line per session with at most one relay marker from one proxy status batch; live sessions or newest conductor/lead plus two workers, never histories.,
+#   comment=Shared lean running/recent rows, one line per session (deduped role/agent, parent program/job title, socket and routine busy phase note) with at most one relay marker from one proxy status batch; live sessions or newest conductor/lead plus two workers, never histories.,
 # ]
 def render_lean_entry(inventory, entry, status_ok, status, proxy=None, active_only=False, pools=None):
     """The entry's header followed by its session rows, shared by running and recent.
@@ -264,8 +318,9 @@ def render_lean_entry(inventory, entry, status_ok, status, proxy=None, active_on
                              key=lambda s: (-((s.get("time") or {}).get("updated") or 0), s["id"]))
             chosen = ([head] if head else []) + workers[:2]
     children = live_children(inventory, active_ids)
+    single = len(chosen) == 1
     return [entry.label] + [lean_row(inventory, s["id"], s, status, status_ok, ids, children, proxy,
-                                     pools.get(s["id"]) if pools else None) for s in chosen]
+                                     pools.get(s["id"]) if pools else None, entry=entry, single=single) for s in chosen]
 
 
 def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=None):
@@ -306,7 +361,6 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
     else:
         from oc_relay_marker import relay_footer
         lines.extend(relay_footer(lines, proxy))
-        lines.append("Peek a session: oc.sh peek --sid <sid> --turns 3")
     return "\n".join(lines)
 
 
@@ -415,7 +469,7 @@ def running_pool_labels(sessions):
 #   id=oc-running@run_running,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Server-wide one-line running jobs from collect_running's shared observation: omit identified Manager conversations only (the one count line stays), each row gains the pool beside its model; bounded optional ownership verification, no histories or modal push. Anything running ends with the one wake line.,
+#   comment=Server-wide one-line running jobs from collect_running's shared observation: omit identified Manager conversations only (the one count line stays), each row gains the pool beside its model; bounded optional ownership verification, no histories, modal push, or pure-read doorbell footer.,
 # ]
 async def run_running(no_workflowy=False, verify_programs=False):
     data = await collect_running(no_workflowy=no_workflowy, verify_programs=verify_programs)
@@ -428,8 +482,6 @@ async def run_running(no_workflowy=False, verify_programs=False):
         return data["exit"]
     print(render_running(data["active"], data["sessions"], data["roots"], data["proxy"], data["notes"],
                          running_pool_labels(data["sessions"])))
-    from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
-    print(wake_line("one of these stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))
     return data["exit"]
 
 

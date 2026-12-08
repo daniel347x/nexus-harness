@@ -225,8 +225,8 @@ def test_text_projection_preserves_pinned_verbose_layout(world, capsys):
     code = asyncio.run(N.run_now(args(json=False, program=["AAAAAA"], verbose=True, summary=False, no_workflowy=True)))
     expected = [
         "PROGRAM VIEW · [ap:AAAAAA] · 0 running · 1 need you · 0 finished · 0 Manager jobs/sessions (0 running) · 2027-01-15 03:00 ET",
-        "", "═" * 96,
-        "✋ [ap:AAAAAA] Alpha · halted · C-002 idle 60m · full program · 2 agents · 2027-01-14 21:00 → 01-15 02:00 ET · Dan: choose",
+        "",
+        "✋ [ap:AAAAAA] Alpha · halted · C-002 idle 60m · full · 01-14→01-15 02:00 · Dan: choose",
         "📇 Purpose · 12-31 19:00 · M", "   Purpose text.",
         "📇 Result · 12-31 19:00 · C · halted", "   Result text.",
         "📇 Owed · 12-31 19:00 · C", "   - Dan: choose",
@@ -234,8 +234,6 @@ def test_text_projection_preserves_pinned_verbose_layout(world, capsys):
         "   [01-15 02:00] Current words.", "   latest tool call [01-15 02:00]: bash · completed · ls",
         "Conductor -001 (previous) · ses_old · idle · its last 1 assistant messages, ending with its handoff-turn final:",
         "   [01-15 00:59] The handoff.",
-        'More: oc.sh view -v (card, Conductors\' latest words and a summary per running/needs-you program) · '
-        'oc.sh view "[ap:X]" -v (one program) · --since 6h · --records (pointer line per program)',
     ]
     assert code == 0 and capsys.readouterr().out == "\n".join(expected) + "\n"
 
@@ -1288,7 +1286,7 @@ def test_trimmed_programs_keep_their_rows_and_real_names_in_any_window(world):
     handles = [e["handle"] for e in wire["entries"]]
     assert handles.index("[ap:DDDDDD]") < handles.index("[ap:GGGGGG]")   # newest activity first among the finished
     line = next(l for l in N.render_now(snapshot) if "[ap:DDDDDD]" in l)
-    assert line.startswith("✓ [ap:DDDDDD] Delta: the whole root title · sealed completed · last active 10d · " + N.TRIMMED)
+    assert line.startswith("✓ [ap:DDDDDD] Delta: the whole root title · sealed completed · 10d ago · " + N.TRIMMED)
 
 
 def test_a_busy_or_resumed_program_is_never_marked_trimmed(world):
