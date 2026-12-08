@@ -347,7 +347,7 @@ def _with_engine_store(engine_store, fn):
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=desk run, the Desk's start (run inside the detached offer wrapper oc-desk-offer-<token>, P3 rev 2.6 §E3.1): validates a batch, accepts offered allocator own notices (sender_kind allocator, role:allocator) while keeping non-allocator role targets unaccepted, reads modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat with CAS offer tracking. Explicit dry run prints the first message and writes nothing.,
+#   comment=desk run, the Desk's start (run inside the detached offer wrapper oc-desk-offer-<token>, P3 rev 2.6 §E3.1): validates a batch, accepts offered allocator own notices (sender_kind allocator, role:allocator) while keeping non-allocator role targets unaccepted, reads modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat with CAS offer tracking and lifetime_class job. Explicit dry run prints the first message and writes nothing.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
             engine_store=None, new_execution_id=None):
@@ -434,7 +434,7 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
         update_run(path, lambda cur: cur.update(session=seat_eid, desk_session=seat_eid))
         return first_message(batch, run, label, path, cfg, modes, seat_eid, feed)
 
-    launch_kwargs = {**cfg["seats"]["desk"], "extra_labels": {"run": run, "desk": label}}
+    launch_kwargs = {**cfg["seats"]["desk"], "extra_labels": {"run": run, "desk": label, "lifetime_class": "job"}}
     if offer is not None:
         launch_kwargs["new_execution_id"] = lambda: eid
         launch_kwargs["message_uuid"] = first_input_uuid

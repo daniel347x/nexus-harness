@@ -271,6 +271,7 @@ async def _drain_collector_tasks(col: Collector, runtime: Runtime) -> None:
 
 @pytest.mark.parametrize('cls,labels,role,grace_s', [
     ('job', {'kind': 'seat'}, 'worker', 10),
+    ('job', {'kind': 'desk', 'memory_role': 'desk'}, 'worker', 10),
     ('base', {'kind': 'warm'}, 'worker', 12),
     ('conductor', {'kind': 'conductor'}, 'worker', 20),
     ('manager', {}, 'Manager', 25),
@@ -303,6 +304,8 @@ def test_every_class_closes_at_its_grace_and_not_before(tmp_path, monkeypatch, c
                 # K1: class_unknown raised once on first settled judgement
                 items = [i for i in rec.get('items', []) if i['reason'] == 'class_unknown']
                 assert len(items) == 1
+            else:
+                assert not any(i['reason'] == 'class_unknown' for i in rec.get('items', []))
             clk.advance(grace_s - 0.5)
             col.tick()
             await _drain_collector_tasks(col, runtime)
@@ -319,6 +322,28 @@ def test_every_class_closes_at_its_grace_and_not_before(tmp_path, monkeypatch, c
             eid, gen, dec, mode = closed[0]
             assert eid == rec['execution_id'] and gen == 1 and mode == 'automatic'
             assert dec == {'kind': 'collector', 'ref': f'grace:{cls}:{grace_s}', 'attested': True}
+        finally:
+            host_obj.store.db.close()
+    asyncio.run(scenario())
+
+
+def test_legacy_desk_card_is_a_job_and_clears_its_class_unknown_item(tmp_path):
+    """A pre-stamp Claude Desk run uses the job grace and ends its old classification cause on judgement."""
+    async def scenario():
+        host_obj, runtime, col, clk = _make_harness(tmp_path)
+        session, rec = _make_claude_session(
+            host_obj, tmp_path, labels={'kind': 'desk', 'memory_role': 'desk'}, settled_since_mono=clk.mono)
+        collector_mod.write_item(rec, 'class_unknown', raised_at=clk.wall - 60)
+        try:
+            card = col._load_candidate(rec['execution_id'])[-1]
+            assert card['class'] == 'job'
+            gate = col.check_automatic(card, clk.mono)
+            assert gate['code'] == 'grace' and gate['eligible_at'] == clk.mono + GRACE['job']
+            assert GRACE['job'] == 900
+            col.tick()
+            assert len(rec['items']) == 1
+            assert rec['items'][0]['disposed'] == {
+                'by': decider('collector', 'cause_gone', attested=True), 'how': 'cause_gone', 'at': clk.wall}
         finally:
             host_obj.store.db.close()
     asyncio.run(scenario())
