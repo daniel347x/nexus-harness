@@ -5,9 +5,12 @@ answers ``oc.sh standing health``, ``oc.sh managers``, the App's Standing agents
 
 States: ``covering`` · ``starting`` (a new held tenure within the role's grace) · ``overdue`` (with the one reason: an
 item left new past the role's ``nudge`` time, a batch due and not out, a ``wake`` duty not done ten minutes after it was
-due, a holder its backend calls gone) · ``stopped`` (stood down, or nobody holds the role) · ``unknown`` (the keeper's
-last pass is over five minutes old, or an adopted role never read). A store the keeper never ran on has no heartbeat:
-its readings stand, and ``keeper()`` says so for the listings.
+due, a holder its backend calls gone or its index calls ended) · ``stopped`` (stood down, or nobody holds the role) ·
+``unknown`` (the keeper never ran on this store or its last pass is over five minutes old, a ``wake`` duty's due time is
+missing past its initial period, or the holder's liveness is unread). Coverage is the check-in, not the queue: a
+``nudge`` duty declared ``gates_coverage = false`` (the watch's items) keeps its backlog out of the reading. Holder
+liveness arrives through the injected ``holder_live`` (the index's read-only reading, never a host call): an ended
+holder reads ``overdue`` and an unread one ``unknown`` on the first reading, with no debounce.
 
 **The watch's coverage notices** (§16): the watch covers while its check-in is not late and the keeper runs. When that
 changes, ``coverage_step`` (the keeper's) sends ONE notice to the primary at once, under a new revision (the text of the
@@ -82,15 +85,19 @@ def keeper(store) -> dict | None:
 #   id=engine-seats@health,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Read one role's tenure, queue and duty health, qualifying every role as unknown when the keeper heartbeat is stale. Explicit check_host reads that holder's shared lifecycle even while idle; separate roles can observe the same elected holder again. The keeper coverage step disables host checks. Return covering, starting, overdue, stopped or unknown for standing displays and routing.,
+#   comment=Read one role's tenure, queue and duty health, fail-closed: never-run or stale keeper heartbeat, a missing wake due time past its initial period, or an injected holder-liveness reading of ended (overdue) or unread (unknown) all stop coverage on the first reading. Explicit check_host reads that holder's shared lifecycle even while idle, and an unread host reading is unknown; the keeper coverage step disables host checks. A nudge duty declared gates_coverage false keeps its backlog out of the reading. Return covering, starting, overdue, stopped or unknown for standing displays and routing.,
 # ]
-def health(seats, role: str, *, now: float | None = None, check_host: bool = True, alive=None) -> Health:
-    """The role's one reading. ``alive(session) → (bool | None, why)`` replaces the backend read (tests)."""
+def health(seats, role: str, *, now: float | None = None, check_host: bool = True, alive=None,
+           holder_live=None) -> Health:
+    """The role's one reading. ``alive(session) → (bool | None, why)`` replaces the backend read (tests);
+    ``holder_live(session) → bool | None`` is the injected read-only index reading (never a host call)."""
     decl = seats.roles.role(role)
     now = time.time() if now is None else now
     holder = seats.holder(role)
     beat = keeper(seats.store)
-    if beat is not None and now - beat["at"] > STALE_AFTER:
+    if beat is None:
+        return Health(role, "unknown", "the engine's keeper has not recorded a heartbeat yet", holder, {})
+    if now - beat["at"] > STALE_AFTER:
         return Health(role, "unknown", f"the engine's keeper has not run since {_hhmm(beat['at'])} UTC: nothing "
                                        f"wakes the {role}'s duties", holder, {"keeper_at": beat["at"]})
     if holder is None:
@@ -105,6 +112,18 @@ def health(seats, role: str, *, now: float | None = None, check_host: bool = Tru
             return Health(role, "stopped", f"{last[0]['title']} stood down {_hhmm(last[0]['ended_at'])} UTC")
         return Health(role, "stopped", f"nobody holds the {role}")
     facts: dict = {}
+    if holder.role != role:
+        facts["through"] = holder.role   # an elected role held through its fallback (the watch through the inbox)
+    if holder_live is not None:
+        try:
+            live = holder_live(holder.session)
+        except Exception:  # noqa: BLE001 — unreadable callback fails closed
+            live = None
+        facts["alive"] = live
+        if live is False:
+            return Health(role, "overdue", "holder session has ended", holder, facts)
+        if live is None:
+            return Health(role, "unknown", "holder liveness unread or unindexed", holder, facts)
     late = None
     kinds = {d.kind: d for d in decl.duties}
     if "nudge" in kinds or "batch" in kinds:
@@ -115,7 +134,7 @@ def health(seats, role: str, *, now: float | None = None, check_host: bool = Tru
         facts.update(open=len([i for i in items if i["state"] != "new"]),
                      unhandled=len([i for i in items if i["state"] == "new"]), due_at=due, out=out[0] if out else None)
         nudge = kinds.get("nudge")
-        if nudge is not None and nudge.after:
+        if nudge is not None and nudge.after and nudge.gates_coverage:
             stale = [i for i in items if i["state"] == "new" and now - float(i.get("at") or now) > nudge.after]
             if stale:
                 first = stale[0]
@@ -123,18 +142,22 @@ def health(seats, role: str, *, now: float | None = None, check_host: bool = Tru
                         f"{_hhmm(first['at'])} UTC")
         if late is None and "batch" in kinds and due is not None and now > due + LATE_AFTER and not out:
             late = f"a batch due {_hhmm(due)} UTC has not gone out"
+    missing_wake = None
     for duty in decl.duties:
         if duty.kind != "wake":
             continue
         row = clock.duty(seats.store, role, duty.name) or {}
         facts.update(last_done_at=row.get("last_done_at"), next_due_at=row.get("due_at"), duty=duty.name)
         due = row.get("due_at")
-        if late is None and due is not None and now > due + LATE_AFTER and (row.get("last_done_at") or 0) < due:
+        if due is None:
+            if missing_wake is None and duty.every and now > float(holder.started_at) + duty.every + LATE_AFTER:
+                missing_wake = f"duty {duty.name} due_at missing past initial period"
+        elif late is None and now > due + LATE_AFTER and (row.get("last_done_at") or 0) < due:
             late = f"its {duty.name} due {_hhmm(due)} UTC was missed by {(now - due) / 60:.0f} minutes"
-    if holder.role != role:
-        facts["through"] = holder.role   # an elected role held through its fallback (the watch through the inbox)
     if late is not None:
         state, reason = "overdue", late
+    elif missing_wake is not None:
+        state, reason = "unknown", missing_wake
     elif decl.how == "held" and now - holder.started_at <= (decl.grace or 0):
         state, reason = "starting", f"{holder.title} started {_hhmm(holder.started_at)} UTC"
     else:
@@ -151,6 +174,8 @@ def health(seats, role: str, *, now: float | None = None, check_host: bool = Tru
         facts.update(host=why, alive=live)
         if live is False and state != "overdue":
             state, reason = "overdue", f"{why}: the keeper recovers a holder proved gone"
+        elif live is None and state not in ("overdue", "unknown"):
+            state, reason = "unknown", f"{why}: holder liveness unreadable"
     return Health(role, state, reason, holder, facts)
 
 
@@ -175,14 +200,14 @@ def coverage(store, role: str = COVERAGE_ROLE) -> dict | None:
 #   id=engine-seats@coverage_step,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The keeper's coverage step (§16): the watch covers while its check-in is not late and the keeper runs; when that changes it opens a new revision and sends ONE notice to holder(primary) at once (WATCH COVERAGE NOTICE, the host's old text), owed until the primary acknowledges it (oc.sh standing ack REV), a new primary included. A handover that keeps the watch covering sends nothing.,
+#   comment=The keeper's coverage step (§16, Amendment B): the watch covers while its check-in is not late, the keeper runs, and the holder's injected index liveness reads live; an ended holder reads overdue and an unread one unknown on the first pass. When coverage changes it opens a new revision and sends ONE notice to holder(primary) at once (WATCH COVERAGE NOTICE, the host's old text), owed until the primary acknowledges it (oc.sh standing ack REV), a new primary included. A handover that keeps the watch covering sends nothing. The check-in, never the item queue, is the coverage signal; zero host RPC on this path.,
 # ]
-def coverage_step(seats, *, now: float, role: str = COVERAGE_ROLE) -> str | None:
+def coverage_step(seats, *, now: float, role: str = COVERAGE_ROLE, holder_live=None) -> str | None:
     """One look at the role's coverage → what it recorded or sent, or None."""
     if role not in seats.roles.roles:
         return None
     store = seats.store
-    reading = health(seats, role, now=now, check_host=False)
+    reading = health(seats, role, now=now, check_host=False, holder_live=holder_live)
     covering = reading.state == "covering"
     row = coverage(store, role)
     did = None
