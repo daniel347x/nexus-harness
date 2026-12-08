@@ -501,3 +501,38 @@ def test_a_host_that_accepts_but_never_answers_cannot_stall_the_status_read(monk
         assert result['default_for_new_work'] == 'personal'
     finally:
         silent.close()
+
+
+def test_status_prints_compact_text_by_default_and_full_json_with_flag(monkeypatch, capsys):
+    import oc_claude_accounts as cli
+    sample = {
+        'active': {'label': 'personal', 'epoch': 19},
+        'default_for_new_work': {'label': 'personal', 'epoch': 19},
+        'running_accounts_available': True,
+        'running_accounts': [{'label': 'personal', 'count': 24}, {'label': 'third', 'count': 3}],
+        'accounts': [
+            {'label': 'personal', 'email': 'p@example.test',
+             'login': {'state': 'ready', 'window_start_at': '2026-12-30T21:12:32Z', 'warning': None},
+             'annual_enrollment': {'phase': 'stored', 'deadline': '2027-12-06T04:45:08Z'}},
+            {'label': 'third', 'email': 't@example.test',
+             'login': {'state': 'expiring', 'window_start_at': '2026-12-09T00:00:00Z',
+                       'warning': 'Claude third: renew soon'},
+             'annual_enrollment': {'phase': 'revoked', 'warning': 'Claude third: annual token revoked'}},
+        ],
+    }
+    monkeypatch.setattr(cli, 'status', lambda: sample)
+    assert cli.main(['status']) == 0
+    out = capsys.readouterr().out
+    assert out.startswith('Claude accounts · default for new work: personal (epoch 19) · running: personal (24), third (3)')
+    assert '* personal   p@example.test' in out and 'cutoff 2026-12-30' in out and 'annual stored (→2027-12-06)' in out
+    assert '  third      t@example.test' in out and '3 running' in out
+    assert '⚠️ Claude third: renew soon' in out and '⚠️ Claude third: annual token revoked' in out
+    assert '{' not in out and len(out.encode('utf-8')) < 600
+
+    assert cli.main(['status', '--json']) == 0
+    assert json.loads(capsys.readouterr().out) == sample
+
+    # Unavailable running accounts stay explicitly unavailable, never empty
+    monkeypatch.setattr(cli, 'status', lambda: {**sample, 'running_accounts_available': False, 'running_accounts': []})
+    assert cli.main(['list']) == 0
+    assert 'running: unavailable' in capsys.readouterr().out

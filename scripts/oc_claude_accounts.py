@@ -120,11 +120,59 @@ async def _expiry_notice(label, key):
     return await run_manager(args, text, args.manager, who={'kind': 'session', 'label': 'Claude login monitor'})
 
 
+def format_status(result):
+    """Compact human/agent status table; full objects remain under --json."""
+    default = result.get('default_for_new_work') or result.get('active')
+    default_label = default.get('label') if isinstance(default, dict) else (str(default) if default else 'none')
+    epoch = default.get('epoch') if isinstance(default, dict) else None
+    epoch_text = f" (epoch {epoch})" if epoch is not None else ''
+    running_by_label = {}
+    if result.get('running_accounts_available'):
+        running_rows = result.get('running_accounts') or []
+        parts = []
+        for r in running_rows:
+            lbl = r.get('label') or r.get('identity') or '?'
+            cnt = r.get('count')
+            running_by_label[lbl] = running_by_label.get(lbl, 0) + (cnt if isinstance(cnt, int) else 0)
+            parts.append(f"{lbl} ({cnt})" if cnt is not None else str(lbl))
+        running_text = ', '.join(parts) if parts else 'none'
+    else:
+        running_text = 'unavailable'
+    lines = [f"Claude accounts · default for new work: {default_label}{epoch_text} · running: {running_text}"]
+    accounts_list = result.get('accounts') or []
+    if not accounts_list:
+        lines.append('  (no enrolled accounts)')
+        return '\n'.join(lines)
+    for row in accounts_list:
+        label = str(row.get('label') or '?')
+        mark = '*' if label == default_label else ' '
+        email = row.get('email') or '—'
+        login = row.get('login') or {}
+        auth = row.get('auth') or {}
+        state = login.get('state') or ('ready' if auth.get('loggedIn') is True else
+                                       'signed_out' if auth.get('loggedIn') is False else 'unknown')
+        cutoff = str(login.get('window_start_at') or login.get('expires_at') or '')[:10]
+        login_text = f"login {state} (cutoff {cutoff})" if cutoff else f"login {state}"
+        annual = row.get('annual_enrollment') or {}
+        phase = annual.get('phase')
+        deadline = str(annual.get('deadline') or '')[:10]
+        annual_text = (f"annual {phase} (→{deadline})" if (phase and deadline) else
+                       f"annual {phase}" if phase else 'annual none')
+        run_cnt = running_by_label.get(label)
+        run_text = f" · {run_cnt} running" if run_cnt else ''
+        lines.append(f"{mark} {label:<10} {email:<26} · {login_text} · {annual_text}{run_text}")
+        if login.get('warning'):
+            lines.append(f"  ⚠️ {login['warning']}")
+        if annual.get('warning'):
+            lines.append(f"  ⚠️ {annual['warning']}")
+    return '\n'.join(lines)
+
+
 # @beacon[
 #   id=opc@claude_accounts_main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=oc.sh claude_accounts enroll/list/status/login/setup-token/use: show each sign-in window and separate annual enrollment reading, renew a monthly folder or capture one annual token by private native paste, or select a default for new work. Annual capture does not select or activate the token.,
+#   comment=oc.sh claude_accounts enroll/list/status/login/setup-token/use: print a compact text table by default for status/list (default for new work, running account counts or honest unavailable, monthly cutoff and annual status, plus any actionable warnings) and full JSON under --json; renew a monthly folder or capture one annual token by private native paste, or select a default for new work. Annual capture does not select or activate the token.,
 # ]
 def main(argv=None):
     """Dispatch the account commands and reuse the hidden terminal paste for both native flows."""
@@ -170,7 +218,10 @@ def main(argv=None):
             return 1
         result = (accounts.enroll(args.label, args.email) if args.verb == 'enroll' else
                   use(args.label) if args.verb == 'use' else status())
-        print(json.dumps(result, indent=2))
+        if args.verb in ('list', 'status') and not args.json:
+            print(format_status(result))
+        else:
+            print(json.dumps(result, indent=2))
         return 0
     except (ValueError, OSError, RuntimeError, SeatError) as error:
         if args.verb == 'use' and args.json:
