@@ -423,7 +423,7 @@ JOBS = (
     Job("manager-app", "the Manager App, desktop and phone, 127.0.0.1:9911, continuous", answers="127.0.0.1:9911"),
     Job("tailscale", "Windows Tailscale service, backend and health, every minute", answers="tailscale"),
     *(Job(f"tailscale-{port}", f"Tailscale Serve HTTPS on {port}, every minute", answers="tailscale")
-      for port in ("443", "8501", "8503", "8505")),
+      for port in ("443", "8501", "8505")),
     Job("claude-host", "the Claude processes not host-owned or overdue for collection, every minute",
         answers="claude-host"),
     Job(CLAUDE_HEALTH, "the Claude Code host, which supervises the native sessions, continuous", answers="claude-host"),
@@ -455,7 +455,7 @@ TAILSCALE = "/mnt/c/Program Files/Tailscale/tailscale.exe"
 WINDOWS_POWERSHELL = "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe"
 WINDOWS_CURL = "/mnt/c/WINDOWS/System32/curl.exe"
 TAILSCALE_HOST = "workstation1.tailnet42a.ts.net"
-TAILSCALE_SERVE = {"443": 9911, "8501": 8501, "8503": 8503, "8505": 8505}
+TAILSCALE_SERVE = {"443": 9911, "8501": 8501, "8505": 8505}
 TAILSCALE_WAIT = 12.0          # one shared, parallel Windows reading; each subprocess also has its own deadline
 TAILSCALE_PAUSE = 3.0          # recheck before a repair, and after it, rather than resetting a passing service
 PROC = Path("/proc")
@@ -555,7 +555,7 @@ def _tailscale_command(argv: list[str], *, timeout: float = 8.0) -> dict:
 #   id=oc-engine@tailscale_read,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The minute check's one shared Windows Tailscale snapshot: service state, backend and health, persistent Serve handlers, and complete HTTPS GETs through all four tailnet addresses. Windows curl verifies TLS and finishes each body within five seconds; a separate loopback /m GET distinguishes an App failure. Independent JOBS rows keep one broken dashboard from hiding a later Manager App outage. Reads only; never copies authentication or peer data into check memory.,
+#   comment=The minute check's one shared Windows Tailscale snapshot: service state, backend and health, persistent Serve handlers, and complete HTTPS GETs through all three watched tailnet addresses. Windows curl verifies TLS and finishes each body within five seconds; a separate loopback /m GET distinguishes an App failure. Independent JOBS rows keep one broken dashboard from hiding a later Manager App outage. Reads only; never copies authentication or peer data into check memory.,
 # ]
 def tailscale_read() -> dict:
     """Read the desktop's Tailscale and Serve path, not just listening ports. No request or body goes to a model."""
@@ -929,7 +929,7 @@ def process_cpu(pid: int, expected: dict | None = None) -> dict:
 #   id=oc-engine@job_readings,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Read each JOBS service and its own or parent schedule timer, reading journal runs only while that timer is active. Answer rows share one bounded probe per address, including all five Tailscale rows sharing one parallel Windows service/backend/Serve snapshot within TAILSCALE_WAIT. OpenCode CPU uses the answering or remembered PID. No invented child timer or continuous-service requirement for a chained job.,
+#   comment=Read each JOBS service and its own or parent schedule timer, reading journal runs only while that timer is active. Answer rows share one bounded probe per address, including all four Tailscale rows sharing one parallel Windows service/backend/Serve snapshot within TAILSCALE_WAIT. OpenCode CPU uses the answering or remembered PID. No invented child timer or continuous-service requirement for a chained job.,
 # ]
 def job_readings(memory: dict | None = None) -> dict:
     """What systemd says of every job of JOBS → {unit: {service, timer, runs, positions}}: each unit's one reading
@@ -938,7 +938,7 @@ def job_readings(memory: dict | None = None) -> dict:
     watchdog rows → {answer}, a real answer within REAL_ANSWER_WAIT across the complete call. OpenCode CPU comes from
     proc using the answering PID, or the previous identity if its API is hung. Other parts retain twice ANSWER_WAIT.
     Rows that answer at one place share its one answer: the Claude host is asked once a look, and claude-host and
-    CLAUDE_HEALTH each judge that answer. The five Tailscale rows share one TAILSCALE_WAIT reading."""
+    CLAUDE_HEALTH each judge that answer. The four Tailscale rows share one TAILSCALE_WAIT reading."""
     memory = memory or {}
     readings, heard_at = {}, {}
     for job in JOBS:
@@ -1106,7 +1106,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, and port or task-file freshness. Tailscale service and four HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
+#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, and port or task-file freshness. Tailscale service and three HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict; Tailscale's independent service and HTTPS rows share a reading, never an outage episode."""
@@ -1688,7 +1688,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its five independent rows are judged. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its four independent rows are judged. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:

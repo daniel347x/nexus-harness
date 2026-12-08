@@ -1760,10 +1760,10 @@ answered for five minutes is down, told once. Answering is not health: their own
 read. `oc.sh engine status` lists every job not ok.
 
 The same minute check reads **Windows Tailscale and the actual Serve pages**: the Windows service, `BackendState`,
-health warnings, desktop online state, the four expected Serve mappings, and complete HTTPS GETs of the Manager
-App's `/m` and ports 8501, 8503 and 8505. Windows curl verifies TLS and finishes each body within five seconds.
-One shared parallel reading supplies five independent rows (`tailscale`, `tailscale-443`, `tailscale-8501`,
-`tailscale-8503`, `tailscale-8505`), so a broken dashboard never hides a later App outage. The 443 row also reports
+health warnings, desktop online state, the three expected Serve mappings, and complete HTTPS GETs of the Manager
+App's `/m` and ports 8501 and 8505. Windows curl verifies TLS and finishes each body within five seconds.
+One shared parallel reading supplies four independent rows (`tailscale`, `tailscale-443`, `tailscale-8501`,
+`tailscale-8505`), so a broken dashboard never hides a later App outage. The 443 row also reports
 a Windows loopback `/m` GET, to distinguish an App failure from the Serve path. These rows reuse the existing
 five-minute sustained-outage rule and one recovery, not the other real-answer watchdogs' fifteen-minute window.
 A failure is retried after three seconds; a still-non-running Windows service gets `Restart-Service Tailscale`, and a

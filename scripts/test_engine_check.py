@@ -962,7 +962,7 @@ def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_p
     rows = {job.unit: job.answers for job in oc_engine.JOBS if job.answers}
     assert rows == {"opencode": "opencode", "payload-proxy": "127.0.0.1:4097", "manager-app": "127.0.0.1:9911",
                     "tailscale": "tailscale", "tailscale-443": "tailscale", "tailscale-8501": "tailscale",
-                    "tailscale-8503": "tailscale", "tailscale-8505": "tailscale",
+                    "tailscale-8505": "tailscale",
                     "claude-host": "claude-host", HEALTH: "claude-host", "nexus-daemon": "workflowy",
                     "workflowy-tab": "workflowy-tab",
                     "oc-tripwire-e": "file:/mnt/c/ProgramData/oc-tripwire/state.json",

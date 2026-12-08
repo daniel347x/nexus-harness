@@ -58,15 +58,15 @@ def windows(monkeypatch):
     return w
 
 
-def test_one_snapshot_checks_windows_state_and_all_four_real_https_bodies(windows):
+def test_one_snapshot_checks_windows_state_and_all_three_real_https_bodies(windows):
     seen = windows.read()
     assert seen["ok"] and seen["missing"] == [] and all(row["ok"] for row in seen["urls"].values())
-    assert len(windows.calls) == 8
+    assert len(windows.calls) == 7
     calls = [argv for argv, _ in windows.calls if argv[0] == engine.WINDOWS_CURL]
-    assert len(calls) == 5
+    assert len(calls) == 4
     assert {argv[-1] for argv in calls} == {
         f"https://{engine.TAILSCALE_HOST}/m",
-        *(f"https://{engine.TAILSCALE_HOST}:{port}/" for port in ("8501", "8503", "8505")),
+        *(f"https://{engine.TAILSCALE_HOST}:{port}/" for port in ("8501", "8505")),
         "http://127.0.0.1:9911/m",
     }
     assert all("--max-time" in argv and argv[argv.index("--max-time") + 1] == "5" and
@@ -87,7 +87,7 @@ def test_core_health_is_not_inferred_from_http_success(windows, attribute, value
     assert all(row["ok"] for row in seen["urls"].values())
 
 
-@pytest.mark.parametrize("port", ["443", "8501", "8503", "8505"])
+@pytest.mark.parametrize("port", ["443", "8501", "8505"])
 def test_each_http_failure_is_independent_of_a_healthy_tailscale_service(windows, port):
     url = f"https://{engine.TAILSCALE_HOST}" + ("/m" if port == "443" else f":{port}/")
     windows.http[url] = 502
@@ -134,11 +134,6 @@ def test_missing_config_is_restored_but_a_different_existing_target_is_only_repo
     log = capsys.readouterr().out
     assert '"outcome": "attempting"' in log and '"outcome": "completed"' in log and "repair readback" in log
     assert "secret" not in log
-
-
-def test_a_missing_tcp_listener_is_also_restored(windows):
-    del windows.config["TCP"]["8503"]
-    assert windows.read()["missing"] == ["8503"]
 
 
 def test_a_healthy_system_never_pauses_or_repairs(windows):
@@ -209,18 +204,18 @@ def test_command_has_a_real_timeout_and_supplies_system_timer_interop(monkeypatc
         "code": None, "text": "", "error": "TimeoutExpired"}
 
 
-def test_five_rows_share_one_read_and_a_retired_dashboard_cannot_hide_an_app_outage(windows, monkeypatch):
+def test_four_rows_share_one_read_and_a_dashboard_failure_cannot_hide_an_app_outage(windows, monkeypatch):
     jobs = tuple(job for job in engine.JOBS if job.answers == "tailscale")
-    assert len(jobs) == 5
+    assert {job.unit for job in jobs} == {"tailscale", "tailscale-443", "tailscale-8501", "tailscale-8505"}
     monkeypatch.setattr(engine, "JOBS", jobs)
-    windows.http[f"https://{engine.TAILSCALE_HOST}:8503/"] = 502
+    windows.http[f"https://{engine.TAILSCALE_HOST}:8501/"] = 502
     readings = engine.job_readings()
-    assert len(windows.calls) == 8
+    assert len(windows.calls) == 7
     assert all(row["answer"] is readings["tailscale"]["answer"] for row in readings.values())
     first = engine.judge_jobs(T, readings, None, {})
     memory = {unit: engine.advance(T, verdict, {})[0] for unit, verdict in first.items()}
     down = engine.judge_jobs(T + 5 * M, readings, None, memory)
-    assert down["tailscale-8503"]["kind"] == "down" and down["tailscale-443"]["state"] == "ok"
+    assert down["tailscale-8501"]["kind"] == "down" and down["tailscale-443"]["state"] == "ok"
     memory = {unit: engine.advance(T + 5 * M, verdict, memory[unit])[0] for unit, verdict in down.items()}
     windows.http[f"https://{engine.TAILSCALE_HOST}/m"] = 502
     readings = engine.job_readings()
@@ -238,6 +233,42 @@ def test_a_combined_tailscale_outage_keeps_the_backup_address_inside_the_notice_
             for port in engine.TAILSCALE_SERVE]
     compact = engine._within_cap("long alarm text " * MANAGER_CAP, owed, T)
     assert len(compact) <= MANAGER_CAP and "https://mgr.example-app.test/m" in compact
+
+
+@pytest.mark.parametrize("retired_episode", ["outage", "recovery"])
+def test_removing_the_retired_row_clears_its_persisted_episode_without_touching_live_episodes(
+        windows, monkeypatch, retired_episode):
+    jobs = tuple(job for job in engine.JOBS if job.answers == "tailscale")
+    monkeypatch.setattr(engine, "JOBS", jobs)
+    monkeypatch.setattr(engine, "unit_state", lambda *args, **kwargs: {
+        "installed": True, "enabled": "enabled", "active": "active", "since": T - 3600})
+    monkeypatch.setattr(engine, "keeper_reading", lambda **kwargs: {"at": T + 6 * M - 30, "pass": 1, "errors": {}})
+    monkeypatch.setattr(engine, "_halt", lambda: None)
+    monkeypatch.setattr(engine, "send", lambda *args, **kwargs: pytest.fail("no new alarm or ghost recovery is owed"))
+    windows.http[f"https://{engine.TAILSCALE_HOST}:8501/"] = 502
+    readings = engine.job_readings()
+    first = engine.judge_jobs(T, readings, None, {})
+    memory = {unit: engine.advance(T, verdict, {})[0] for unit, verdict in first.items()}
+    down = engine.judge_jobs(T + 5 * M, readings, None, memory)
+    memory = {unit: engine.advance(T + 5 * M, verdict, memory[unit])[0] for unit, verdict in down.items()}
+    live = memory["tailscale-8501"]
+    engine._settle(live, {"what": "alarm", "outage": live["outage"]},
+                   {"outcome": "delivered", "to": "fake primary", "code": 0}, T + 5 * M)
+    original_alarm = deepcopy(live["outage"])
+    old = {"kind": "down", "since": T - 20 * M,
+           "facts": {"answer": "retired 8503 returned HTTP 502"}, "told": {"at": T - 14 * M}}
+    memory["tailscale-8503"] = {"state": "down", retired_episode: old, "last_alarm": old}
+    engine.remember({"jobs": memory})
+    assert "tailscale-8503" in engine.recall()["jobs"]
+
+    result = engine.check(T + 6 * M)
+    saved = engine.recall()
+    assert set(result["jobs"]) == set(memory) - {"tailscale-8503"}
+    assert "8503" not in json.dumps(saved)
+    assert saved["jobs"]["tailscale-8501"]["outage"] == original_alarm
+    assert result["jobs_told"] == []
+    assert saved["jobs"]["tailscale"]["state"] == saved["jobs"]["tailscale-443"]["state"] == \
+        saved["jobs"]["tailscale-8505"]["state"] == "ok"
 
 
 def test_check_uses_existing_alarm_delivery_and_recovery_and_halt_does_not_heal(windows, monkeypatch):
