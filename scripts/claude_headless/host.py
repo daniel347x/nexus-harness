@@ -30,8 +30,8 @@ import uuid
 from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS, EXECUTION_NOT_FOUND,
                      FORK_UNAVAILABLE, INPUT_PENDING, INVALID_LIST_CURSOR, NATIVE_NOT_READY, OPERATION_FAILED,
                      OWN_TURN_BUSY, QUESTIONS_NOT_READY, RECOVERY_ACTIVE, REPLY_CHANNEL_CLOSED, RETRY_ACTIVE,
-                     SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, LIMIT_TOO_LARGE, coded, error_object,
-                     failure_envelope)
+                     SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, LIMIT_TOO_LARGE, INVALID_REQUEST, coded,
+                     error_object, failure_envelope)
 from . import agy_reads
 from .store import (AGY_KINDS, FORGET_TABLES, INVENTORY_DUPLICATES_FLOOR, JUNK_TABLES, LEGACY_CHILD_TABLES,
                     NEON_FORGET_TABLES, Store,
@@ -2647,6 +2647,22 @@ class NativeSession:
             else:
                 self.update(workflowy_ready=False, workflowy_readiness_error=type(error).__name__)
                 self.event('workflowy_readiness_attention', {'failure': type(error).__name__})
+
+
+def _log_invalid_method(packet, peer_pid=None, *, where='connection'):
+    """One stderr warning for a packet whose ``method`` is not a string: who sent it, what type, from which peer."""
+    caller = packet.get('caller') if isinstance(packet, dict) else None
+    method = packet.get('method') if isinstance(packet, dict) else None
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} claude host {where}: invalid method caller={caller!r} "
+          f"method_type={type(method).__name__} peer_pid={peer_pid!r}", file=sys.stderr, flush=True)
+
+
+def _invalid_method_error(packet):
+    """The typed ``invalid_request`` envelope for a non-string ``method`` (the front door builds the same one)."""
+    method = packet.get('method') if isinstance(packet, dict) else None
+    return {'ok': False, 'error': 'ValueError',
+            'message': f"invalid request: 'method' must be a string, got {type(method).__name__}",
+            'code': INVALID_REQUEST}
 
 
 # @beacon[
@@ -6345,6 +6361,11 @@ class Host:
     async def dispatch(self, packet, reply=None):
         """Dispatch each runtime to its owner; native stored reads including events and tool_step remain available during a stop."""
         method, params = packet.get('method'), packet.get('params', {})
+        if not isinstance(method, str):
+            # A packet read off the wire is only checked for being a JSON object: a dict/list/number method used to
+            # reach a membership test and raise TypeError. Log once and answer the same typed refusal as the door.
+            _log_invalid_method(packet, None, where='dispatch')
+            raise coded(ValueError(_invalid_method_error(packet)['message']), INVALID_REQUEST)
         if not isinstance(params, dict):
             raise ValueError('params must be object')
         if method == 'antigravity':
@@ -6779,7 +6800,7 @@ class Host:
     #   id=opc@Host.connection,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Authenticates local framed IPC, offers the first packet to Reader routing, then times core dispatch through reply drain, counted by verb, operation and caller label with the peer pid (SO_PEERCRED) kept for slow steps (P1 section 5.2); serialization is synchronous and handed-off reads never enter these verb counters.,
+    #   comment=Authenticates local framed IPC, offers the first packet to Reader routing, answers a packet whose 'method' is not a string with the typed invalid_request (logged with the caller and peer pid, never a TypeError), then times core dispatch through reply drain, counted by verb, operation and caller label with the peer pid (SO_PEERCRED) kept for slow steps (P1 section 5.2); serialization is synchronous and handed-off reads never enter these verb counters.,
     # ]
     async def connection(self, reader, writer, first=None):
         oversize = {'ok': False, 'error': 'oversize_response',
@@ -6802,6 +6823,15 @@ class Host:
                 packet, first = (first, None) if first is not None else (await read_packet(reader), None)
                 if self.frontdoor is not None and self.frontdoor.take(packet, reader, writer):
                     return  # the front door took it: handed to the Reader, or answered (contract rev 1 §6)
+                if not isinstance(packet.get('method'), str):
+                    # Never let an unhashable method reach the metrics key or a verb comparison: answer the typed
+                    # invalid_request here, log who and what, and close this connection's one request unanswered.
+                    _log_invalid_method(packet, peer_pid)
+                    try:
+                        await write_packet(writer, _invalid_method_error(packet))
+                    except (ValueError, OSError):
+                        pass
+                    return
                 # P1 §5.2: counted by verb, operation and caller label; the peer pid names a slow step's caller only
                 timing = self.metrics.begin(packet, peer_pid) if self.metrics is not None else None
                 # Line R2 (clarification 125(b)): under group sync a Send's or steer's reply is written by its barrier's

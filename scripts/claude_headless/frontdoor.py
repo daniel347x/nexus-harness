@@ -58,9 +58,11 @@ import os
 import selectors
 import socket
 import struct
+import sys
 import time
 
 from . import reader as _reader
+from .errors import INVALID_REQUEST
 from .wire import IPC_LIMIT
 
 PEEK_MAX = 1 << 20       # a first packet up to this size is read in the accept's own pass when it is all there
@@ -101,11 +103,27 @@ def _drop(conn):
     conn.close()
 
 
+def _invalid_method_reply(packet, peer_pid=None):
+    """One warning line and the typed refusal of a first packet whose ``method`` is not a string.
+
+    A packet read off the wire is only checked for being a JSON object; a ``method`` that is a dict, a list, a number
+    or None used to reach a membership test (``method in READER_VERBS``) and raise ``TypeError: unhashable type``.
+    The door, the core's one-pass accept and the core's slow path all answer this typed ``invalid_request`` instead."""
+    caller = packet.get('caller') if isinstance(packet, dict) else None
+    method = packet.get('method') if isinstance(packet, dict) else None
+    method_type = type(method).__name__
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} front door: invalid method caller={caller!r} "
+          f"method_type={method_type} peer_pid={peer_pid!r}", file=sys.stderr, flush=True)
+    return _reader.reply_bytes({'ok': False, 'error': 'ValueError',
+        'message': f"invalid request: 'method' must be a string, got {method_type}",
+        'code': INVALID_REQUEST})
+
+
 # @beacon[
 #   id=opc@frontdoor.first_packet,
 #   slice_labels=opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=The admission the core's one-pass accept and the door share (DECISION [ap:QEPPTB]), never waiting: the peer's uid checked as Host.connection checks it, then the first packet read exactly when it is all there (what follows stays in the socket for its own answer, and whether anything follows is said); else how much is there; what read_packet refuses (a foreign uid, an oversize length, a packet that is not a JSON object) is dropped unanswered, as today.,
+#   comment=The admission the core's one-pass accept and the door share (DECISION [ap:QEPPTB]), never waiting: the peer's pid and uid read as Host.connection reads them and a foreign uid dropped, then the first packet read exactly when it is all there (what follows stays in the socket for its own answer, and whether anything follows is said); else how much is there; what read_packet refuses (a foreign uid, an oversize length, a packet that is not a JSON object) is dropped unanswered, as today; a packet whose 'method' is not a string is its own 'invalid_method' answer carrying the packet and peer pid, never a TypeError in a caller's membership test.,
 # ]
 def first_packet(conn, peek_max=PEEK_MAX, check_uid=True):
     """One accepted connection's admission, never waiting (the core's one-pass accept and the door both call it).
@@ -118,8 +136,9 @@ def first_packet(conn, peek_max=PEEK_MAX, check_uid=True):
     read took off the socket; ``'drop'`` for what ``read_packet`` refuses (a foreign uid, an oversize length, a packet
     that is not a JSON object: closed unanswered, as today); ``'closed'`` for a hang-up before a byte."""
     conn.setblocking(False)
+    peer_pid = None
     if check_uid:
-        _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        peer_pid, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if uid != os.getuid():
             return 'drop', None
     try:
@@ -146,6 +165,8 @@ def first_packet(conn, peek_max=PEEK_MAX, check_uid=True):
         packet = None
     if not isinstance(packet, dict):
         return 'drop', None
+    if not isinstance(packet.get('method'), str):
+        return 'invalid_method', (packet, peer_pid)
     return 'packet', (packet, data[8:], len(head) > 8 + length)
 
 
@@ -168,6 +189,9 @@ class FrontDoor:
     # ]
     def take(self, packet, reader, writer):
         took = time.monotonic()  # the request's first stamp in the core (reader.STAGES: door, flush, total)
+        if not isinstance(packet.get('method'), str):
+            writer.write(_invalid_method_reply(packet))
+            return True  # answered here: never a membership test on an unhashable method
         answer = self.route(packet, bool(reader._buffer), writer.get_extra_info('socket').fileno(), took)
         if answer is None:
             return False
@@ -179,13 +203,15 @@ class FrontDoor:
     #   id=opc@FrontDoor.route,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Chooses Reader handoff by reader.reader_bound (the Reader verbs, and antigravity's stored reads: part 1 R4) and Catalog readiness, answers the Reader switch locally, and leaves all other requests (Neon mutations and native boundaries included) on the core; unavailable handoffs are refused rather than executed here.,
+    #   comment=Chooses Reader handoff by reader.reader_bound (the Reader verbs, and antigravity's stored reads: part 1 R4) and Catalog readiness, answers the Reader switch locally, answers a first packet whose 'method' is not a string with the typed invalid_request (never a TypeError), and leaves all other requests (Neon mutations and native boundaries included) on the core; unavailable handoffs are refused rather than executed here.,
     # ]
     def route(self, packet, trailing, fd, took):
         """The front door's one decision for a connection's first packet (``trailing``: bytes already sent after it;
         ``fd``: the connection; ``took``: when the decision began): None to let the core dispatch it, ``b''`` once it
         was handed off, else the reply to write at once (``reader_switch``'s, or a refusal)."""
         method = packet.get('method')
+        if not isinstance(method, str):
+            return _invalid_method_reply(packet)
         if method == 'reader_switch':
             return _reader.reply_bytes(self.switch(packet))
         link = self.host.reader
@@ -324,6 +350,10 @@ class FrontDoor:
             _drop(conn)
         elif kind == 'closed':
             conn.close()
+        elif kind == 'invalid_method':
+            if count:
+                self.accepted['in_pass'] += 1  # its packet was read in this pass; it is answered, never a TypeError
+            self._reply(conn, _invalid_method_reply(*value))
         elif kind in ('later', 'partial'):
             if count:
                 self.accepted['read_later'] += 1
@@ -613,6 +643,8 @@ class _Door:
         if kind == 'packet':
             packet, raw, trailing = value
             self._route(conn, packet, raw, trailing, time.monotonic())
+        elif kind == 'invalid_method':
+            self._answer(conn, _invalid_method_reply(*value))
         elif kind in ('later', 'partial'):
             self._to_core(conn, prefix=value if kind == 'partial' else b'')
         else:
@@ -649,6 +681,9 @@ class _Door:
         (a Reader verb, or a stored Neon read) to the front (a Catalog verb only while the core's Catalog serves),
         everything else, and anything while it has no channel to the front, to the core with its packet read."""
         method = packet.get('method')
+        if not isinstance(method, str):
+            self._answer(conn, _invalid_method_reply(packet))
+            return
         catalog = method in _reader.CATALOG_VERBS
         if (not _reader.reader_bound(packet) or self.front is None
                 or (catalog and not (self.serving and self.context is not None))):

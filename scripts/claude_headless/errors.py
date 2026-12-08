@@ -40,6 +40,7 @@ VALIDATION_REQUIRED = 'validation_required'
 QUOTA_UNREAD = 'quota_unread'
 FORGOTTEN = 'forgotten'  # a resume, load or fork of a forgotten execution's tombstone (P4 rev 2.8 §6.1 N1.2)
 FORCE_CLOSED = 'force_closed'  # a resume, load or fork of an execution the operator force-closed; explicit reopen required
+INVALID_REQUEST = 'invalid_request'  # a first packet whose shape cannot be a request (e.g. 'method' is not a string)
 
 BUSY_CODES = frozenset((
     SEND_BUSY,

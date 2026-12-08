@@ -104,13 +104,15 @@ NEON_READER_OPERATIONS = frozenset((
 #   id=opc-host-core@reader.reader_bound,
 #   slice_labels=opc-host-core,
 #   kind=ast,
-#   comment=The one routing predicate of the front door, the door and the Reader's admission: a Reader verb, or an antigravity stored read (NEON_READER_OPERATIONS, or context without a binding); every mutation and native boundary stays on the core.,
+#   comment=The one routing predicate of the front door, the door and the Reader's admission: a Reader verb, or an antigravity stored read (NEON_READER_OPERATIONS, or context without a binding); every mutation and native boundary stays on the core, and a 'method' that is not a string (a dict, a list, a number, None) is never any verb and answers False without a membership test that could raise.,
 # ]
 def reader_bound(packet):
     """Whether ``packet`` is the Reader's to answer (P1 [ap:NQ6Z23] §6 R4): a Reader verb (``READER_VERBS``), or
     ``antigravity`` with a stored ``operation`` (``NEON_READER_OPERATIONS``) or ``context`` without a ``binding``.
     ``FrontDoor.route``, the door's ``_route`` and the Reader's ``_admit`` ask this and nothing else."""
     method = packet.get('method') if isinstance(packet, dict) else None
+    if not isinstance(method, str):
+        return False  # never a membership test on an unhashable method: a dict method is no verb at all
     if method in READER_VERBS:
         return True
     params = packet.get('params') if method == 'antigravity' else None
