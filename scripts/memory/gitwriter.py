@@ -1222,9 +1222,10 @@ def mark_uncertain(state_dir: Path, request_id: str, *, at: str, output: str) ->
 
 
 def _default_standing_call(verb: str, payload: list) -> bool:
+    from published_source import stable_entry
     try:
         done = subprocess.run(
-            ["/bin/bash", str(REPO_ROOT / "scripts/oc.sh"), "standing", "item", verb, "--json", "-"],
+            ["/bin/bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "standing", "item", verb, "--json", "-"],
             input=json.dumps(payload, ensure_ascii=False),
             capture_output=True, text=True, timeout=60,
         )
@@ -1542,8 +1543,9 @@ def resolve_delivery(nexus_path: Path, state_dir: Path, request_id: str, *,
 def _spawn_delivery_unit(req_id: str, *, spawn=None) -> str:
     import oc_usage_wake
     import service_env
+    from published_source import stable_entry
     unit = f"{DELIVER_UNIT_PREFIX}{req_id}"
-    cmd = ["bash", str(REPO_ROOT / "scripts/oc.sh"), "desk", "deliver-request", req_id]
+    cmd = ["bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "desk", "deliver-request", req_id]
     (spawn or oc_usage_wake._SPAWN)(
         cmd,
         env=service_env.clean_env()[0],
