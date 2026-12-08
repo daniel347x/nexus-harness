@@ -5,12 +5,11 @@ oc_peek answers *what exactly happened here?*
     oc.sh peek ("[ap:PROG]" [--worker current|all|N] | --sid SID)     # Conductor by default; ses_… or cc-…
         --index [--all]                one line per message (newest 40 by default; --all for whole history):
                                        '#126 13:48 219.6s assistant [thinking, wf.node×2, shell] "first ~90 chars"'
-        --grep TEXT [--regex]          search EVERYTHING — reasoning, text, tool inputs, tool outputs —
-                                       hits as '#idx [role/part-type] …snippet with the »match« marked…'
-        --at IDX [--before 3 --after 5]   the window: full thinking + text + tool input/output for IDX-3..IDX+5
+        --grep TEXT [--regex] [--all]  search reasoning, text, tool inputs and outputs (first 40 hits; --all for all)
+        --at IDX [--before 3 --after 5]   the window: thinking + text + tool input/output for IDX-3..IDX+5
         --turns N | --since 10m        the 'recent' shortcuts when an index is not needed (units s/m/h/d)
         --tools none|names|io          how tool parts render inside a window (default io for --at; names otherwise)
-        --crop N (default 4000) | --full   per-part crop in windows
+        --all | --full | --crop N      default guards huge parts head+tail; --all/--full prints whole; --crop N crops chars
     oc.sh peek "[ap:PROG]" --wait-steer "[ap:STEER]" --deadline 2026-11-22T12:50:00Z
                                        exact recorded relay: wait in the foreground for its reply and live disposition
 
@@ -82,8 +81,16 @@ from oc_common import (
     who,
 )
 
-THIN = "-" * 96
 DEFAULT_INDEX_LIMIT = 40
+DEFAULT_GREP_LIMIT = 40
+DEFAULT_PART_CHARS = 2000
+DEFAULT_PART_LINES = 36
+GUARD_HEAD_LINES = 18
+GUARD_TAIL_LINES = 12
+GUARD_HEAD_CHARS = 1200
+GUARD_TAIL_CHARS = 800
+GREP_CONTEXT_CHARS = 60
+MAX_GREP_MATCH_CHARS = 160
 WS = re.compile(r"\s+")
 STEER_HEADER = re.compile(r"(?m)^\*Sent by oc_steer\.py · steer to the Conductor · session "
                           r"`(?P<sid>(?:ses_|cc-|agy-)[\w-]+)` · status at send: \*\*[^\n]*?\*\* · (?P<delivery>[^\n]+)\*$")
@@ -425,7 +432,63 @@ def snippet(s: str, n: int = 90) -> str:
 def crop(s: str, n: int | None) -> str:
     if n is None or len(s) <= n:
         return s
-    return s[:n] + f"\n…[+{len(s) - n} chars; --full to uncrop]"
+    return s[:n] + f"\n…[+{len(s) - n} chars; --all to uncrop]"
+
+
+def guard_part(
+    s: str,
+    *,
+    max_chars: int = DEFAULT_PART_CHARS,
+    max_lines: int = DEFAULT_PART_LINES,
+    flag: str = "--all",
+) -> str:
+    """Head-and-tail guard for huge single window parts (lines or chars); leaves normal parts untouched."""
+    if not s:
+        return ""
+    lines = s.splitlines()
+    if len(s) <= max_chars and len(lines) <= max_lines:
+        return s
+    if len(lines) == 1:
+        head_s = s[:GUARD_HEAD_CHARS]
+        tail_s = s[-GUARD_TAIL_CHARS:]
+        omitted_chars = len(s) - len(head_s) - len(tail_s)
+        if omitted_chars <= 0:
+            return s
+        return f"{head_s}\n… [+{omitted_chars:,} more chars · {flag}]\n{tail_s}"
+    head: list[str] = []
+    head_chars = 0
+    for ln in lines[:GUARD_HEAD_LINES]:
+        if head and head_chars + len(ln) + 1 > GUARD_HEAD_CHARS:
+            break
+        if not head and len(ln) > GUARD_HEAD_CHARS:
+            head.append(ln[:GUARD_HEAD_CHARS])
+            head_chars = GUARD_HEAD_CHARS
+            break
+        head.append(ln)
+        head_chars += len(ln) + 1
+    rest = lines[len(head):]
+    tail_rev: list[str] = []
+    tail_chars = 0
+    for ln in reversed(rest):
+        if len(tail_rev) >= GUARD_TAIL_LINES:
+            break
+        if tail_rev and tail_chars + len(ln) + 1 > GUARD_TAIL_CHARS:
+            break
+        if not tail_rev and len(ln) > GUARD_TAIL_CHARS:
+            tail_rev.append(ln[-GUARD_TAIL_CHARS:])
+            tail_chars = GUARD_TAIL_CHARS
+            break
+        tail_rev.append(ln)
+        tail_chars += len(ln) + 1
+    tail = list(reversed(tail_rev))
+    omitted_lines = max(0, len(lines) - len(head) - len(tail))
+    shown_chars = sum(len(x) for x in head) + sum(len(x) for x in tail)
+    omitted_chars = max(0, len(s) - shown_chars)
+    if omitted_lines == 0 and omitted_chars == 0:
+        return s
+    elision = (f"… [+{omitted_lines} more lines ({omitted_chars:,} chars) · {flag}]"
+               if omitted_lines > 0 else f"… [+{omitted_chars:,} more chars · {flag}]")
+    return "\n".join([*head, elision, *tail])
 
 
 def items(m: dict) -> list[dict]:
@@ -545,55 +608,94 @@ def render_index(msgs: list[dict], *, limit: int | None = None, agent: str | Non
 
 # @beacon[
 #   id=auto-beacon@render_grep-np6r,
-#   role=render_grep,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Grep reasoning, text and tool I/O with compact short tool labels, regex-match span guarding, and oc_common.cap_list default capping (--all for every hit).,
 # ]
-def render_grep(msgs: list[dict], needle: str, regex: bool, max_per_part: int = 3) -> int:
+def render_grep(
+    msgs: list[dict],
+    needle: str,
+    regex: bool,
+    max_per_part: int = 3,
+    *,
+    limit: int | None = None,
+    agent: str | None = None,
+) -> int:
     pat = re.compile(needle if regex else re.escape(needle), re.I)
-    hits = 0
+    same_agent = f"assistant ({agent})" if agent else None
+    rows: list[str] = []
     for idx, m in enumerate(msgs):
+        role = who(m)
+        if same_agent and role == same_agent:
+            role = "assistant"
         for p in items(m):
             fields: list[tuple[str, str]] = []
             if p.get("type") == "tool":
                 _st, inp_s, out_s = tool_io(p)
-                fields.append((f"tool:{p.get('name', '?')}/input", inp_s))
-                fields.append((f"tool:{p.get('name', '?')}/output", out_s))
+                tname = short_tool_name(p.get("name"))
+                fields.append((f"{tname}/in", inp_s))
+                fields.append((f"{tname}/out", out_s))
             else:
                 fields.append((piece_kind(p), p.get("text", "")))
             for label, hay in fields:
                 shown = 0
                 for mt in pat.finditer(hay or ""):
                     a, b = mt.start(), mt.end()
-                    pre = WS.sub(" ", hay[max(0, a - 70): a])
+                    pre = WS.sub(" ", hay[max(0, a - GREP_CONTEXT_CHARS): a])
                     mid = WS.sub(" ", hay[a:b])
-                    post = WS.sub(" ", hay[b: b + 70])
-                    print(f"#{idx:<4} [{who(m)}/{label}] …{pre}»{mid}«{post}…")
-                    hits += 1
+                    if len(mid) > MAX_GREP_MATCH_CHARS:
+                        mid = mid[:100] + f"…[+{len(mid) - 140} chars]…" + mid[-40:]
+                    post = WS.sub(" ", hay[b: b + GREP_CONTEXT_CHARS])
+                    line = f"#{idx:<4} [{role}/{label}] …{pre}»{mid}«{post}…"
                     shown += 1
                     if shown >= max_per_part:
-                        more = len(list(pat.finditer(hay))) - shown
-                        if more > 0:
-                            print(f"      (+{more} more in this part)")
+                        more_in_part = sum(1 for _ in pat.finditer(hay)) - shown
+                        if more_in_part > 0:
+                            line += f" (+{more_in_part} in part)"
+                        rows.append(line)
                         break
-    print(THIN)
-    print(f"{hits} hit(s) in {len(msgs)} messages · window one with: --at IDX [--before B --after A]")
-    return hits
+                    rows.append(line)
+    visible, more = cap_list(rows, limit, flag="--all", noun="hits")
+    for line in visible:
+        print(line)
+    if more:
+        print(more)
+    print(f"{len(rows)} hit(s) in {len(msgs)} messages · --at IDX [--before B --after A]")
+    return len(rows)
 
 
 # @beacon[
 #   id=auto-beacon@render_window-ots6,
-#   role=render_window,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render one copy's message window: show only stored token/cost fields, preserve raw input previews, and show finish on any message that carries it.,
+#   comment=Render one copy's message window without 96-char divider walls: shorten tool names, guard huge single parts head+tail by default (--all/--full for whole, --crop N for explicit char crop), preserve stored token/cost/finish fields.,
 # ]
-def render_window(msgs: list[dict], indices: list[int], tools: str, crop_n: int | None) -> None:
+def render_window(
+    msgs: list[dict],
+    indices: list[int],
+    tools: str,
+    crop_n: int | None,
+    *,
+    guard: bool = False,
+    agent: str | None = None,
+) -> None:
+    same_agent = f"assistant ({agent})" if agent else None
+
+    def _fit(text: str) -> str:
+        if crop_n is not None:
+            return crop(text, crop_n)
+        if guard:
+            return guard_part(text)
+        return text
+
     for idx in indices:
         if idx < 0 or idx >= len(msgs):
             continue
         m = msgs[idx]
-        head = f"#{idx} {hms(msg_created(m), seconds=True)} {who(m)}"
+        role = who(m)
+        if same_agent and role == same_agent:
+            role = "assistant"
+        head = f"#{idx} {hms(msg_created(m), seconds=True)} {role}"
         if msg_type(m) == "assistant":
             head += f"  {model_ref_str(m.get('model'))}"
             if 'tokens' in m:
@@ -606,31 +708,30 @@ def render_window(msgs: list[dict], indices: list[int], tools: str, crop_n: int 
             head += f"  finish={m['finish']}"
         if m.get("error"):
             head += f"  ⚠️ error={json.dumps(m['error'], default=str)[:200]}"
-        print(THIN)
-        print(head)
+        print(f"── {head}")
         for p in items(m):
             kind = p.get("type")
             if kind == "reasoning":
                 print("  ┃ thinking:")
-                for ln in crop((p.get("text") or "").rstrip(), crop_n).splitlines():
+                for ln in _fit((p.get("text") or "").rstrip()).splitlines():
                     print(f"  ┃ {ln}")
             elif kind == "tool":
                 if tools == "none":
                     continue
                 st, inp_s, out_s = tool_io(p)
-                print(f"  ▸ tool {p.get('name', '?')} [{st}]")
+                print(f"  ▸ tool {short_tool_name(p.get('name'))} [{st}]")
                 if tools == "io":
                     if inp_s:
                         print("    input:")
-                        for ln in crop(inp_s, crop_n).splitlines():
+                        for ln in _fit(inp_s).splitlines():
                             print(f"      {ln}")
                     if out_s:
                         print("    output:")
-                        for ln in crop(out_s, crop_n).splitlines():
+                        for ln in _fit(out_s).splitlines():
                             print(f"      {ln}")
             else:
                 print("  text:" if piece_kind(p) == "text" else f"  ({kind}):")
-                for ln in crop((p.get("text") or "").rstrip(), crop_n).splitlines():
+                for ln in _fit((p.get("text") or "").rstrip()).splitlines():
                     print(f"    {ln}")
 
 
@@ -660,10 +761,9 @@ def window_tools(msgs: list[dict], indices: list[int]) -> list[dict]:
 
 # @beacon[
 #   id=auto-beacon@run-8u1a,
-#   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Peek selected live or archived conversations across OpenCode, Claude and Antigravity/Neon through conversation with every copy and limit named; --index caps to the newest DEFAULT_INDEX_LIMIT messages unless --all is passed, and Neon tool_step bodies hydrate only for --grep or --tools io windows. Exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. An agy- id skips OpenCode and Claude walks via oc_agy.resolve_id + select('execution_id'); a ses_ id skips Claude/Neon walks and a cc- id skips OpenCode/Neon walks; program peeks include bounded Neon sessions via oc_view_now.agy_inventory. Unavailable backends and unreadable selections do not hide readable copies; under --json emit one trailing Contract C receipt with tools[].state for window modes.,
+#   comment=Peek selected live or archived conversations across OpenCode, Claude and Antigravity/Neon through conversation with every copy and limit named; --index caps to newest DEFAULT_INDEX_LIMIT messages, --grep caps to DEFAULT_GREP_LIMIT hits, and windows guard huge parts head+tail unless --all/--full or explicit --crop is passed; Neon tool_step bodies hydrate only for --grep or --tools io windows. Exact History ids avoid full metadata hydration while live-first, prefix ambiguity and program/worker resolution remain unchanged. An agy- id skips OpenCode and Claude walks via oc_agy.resolve_id + select('execution_id'); a ses_ id skips Claude/Neon walks and a cc- id skips OpenCode/Neon walks; program peeks include bounded Neon sessions via oc_view_now.agy_inventory. Unavailable backends and unreadable selections do not hide readable copies; under --json emit one trailing Contract C receipt with tools[].state for window modes.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
@@ -672,7 +772,10 @@ async def run(args: argparse.Namespace) -> int:
     if sum(modes) == 0:
         args.index = True
     tools = args.tools or ("io" if args.at is not None else "names")
-    crop_n = None if args.full else args.crop
+    uncapped = bool(getattr(args, "all", False) or getattr(args, "full", False))
+    crop_n = None if uncapped else getattr(args, "crop", None)
+    use_guard = not uncapped and crop_n is None
+    window_fit = "all" if uncapped else f"crop={crop_n}" if crop_n is not None else "guarded"
     is_window_mode = args.at is not None or args.turns is not None or args.since is not None
     need_tool_bodies = args.grep is not None or (is_window_mode and tools == "io")
     observed_tools: list[dict] | None = None
@@ -789,7 +892,13 @@ async def run(args: argparse.Namespace) -> int:
                 agent=s.get("agent"),
             )
         elif args.grep is not None:
-            render_grep(msgs, args.grep, args.regex)
+            render_grep(
+                msgs,
+                args.grep,
+                args.regex,
+                limit=None if getattr(args, "all", False) else DEFAULT_GREP_LIMIT,
+                agent=s.get("agent"),
+            )
         elif args.at is not None:
             if observed_tools is None:
                 observed_tools = []
@@ -797,18 +906,18 @@ async def run(args: argparse.Namespace) -> int:
             if args.at >= len(msgs):
                 print(f"#{args.at} is beyond the last message (#{len(msgs) - 1})")
                 continue
-            print(f"window #{lo}..#{hi} around #{args.at}  (tools={tools}, crop={'off' if crop_n is None else crop_n})")
+            print(f"window #{lo}..#{hi} around #{args.at}  (tools={tools}, {window_fit})")
             idxs = list(range(lo, hi + 1))
             observed_tools.extend(window_tools(msgs, idxs))
-            render_window(msgs, idxs, tools, crop_n)
+            render_window(msgs, idxs, tools, crop_n, guard=use_guard, agent=s.get("agent"))
         elif args.turns is not None:
             if observed_tools is None:
                 observed_tools = []
             n = max(1, args.turns)
             idxs = list(range(max(0, len(msgs) - n), len(msgs)))
-            print(f"last {len(idxs)} message(s) #{idxs[0]}..#{idxs[-1]}  (tools={tools}, crop={'off' if crop_n is None else crop_n})")
+            print(f"last {len(idxs)} message(s) #{idxs[0]}..#{idxs[-1]}  (tools={tools}, {window_fit})")
             observed_tools.extend(window_tools(msgs, idxs))
-            render_window(msgs, idxs, tools, crop_n)
+            render_window(msgs, idxs, tools, crop_n, guard=use_guard, agent=s.get("agent"))
         elif args.since is not None:
             if observed_tools is None:
                 observed_tools = []
@@ -817,9 +926,9 @@ async def run(args: argparse.Namespace) -> int:
             if not idxs:
                 print(f"no messages in the last {args.since}")
                 continue
-            print(f"{len(idxs)} message(s) in the last {args.since}: #{idxs[0]}..#{idxs[-1]}  (tools={tools}, crop={'off' if crop_n is None else crop_n})")
+            print(f"{len(idxs)} message(s) in the last {args.since}: #{idxs[0]}..#{idxs[-1]}  (tools={tools}, {window_fit})")
             observed_tools.extend(window_tools(msgs, idxs))
-            render_window(msgs, idxs, tools, crop_n)
+            render_window(msgs, idxs, tools, crop_n, guard=use_guard, agent=s.get("agent"))
     if getattr(args, "json", False):
         subject_sid = targets[0]["id"] if len(targets) == 1 else None
         subject_agent = targets[0].get("agent") if len(targets) == 1 else None
@@ -844,8 +953,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--index", action="store_true",
                     help=f"one line per message, newest {DEFAULT_INDEX_LIMIT} by default (--all for whole history; default mode)")
     ap.add_argument("--all", action="store_true",
-                    help=f"with --index: show every message instead of the newest {DEFAULT_INDEX_LIMIT}")
-    ap.add_argument("--grep", help="search reasoning, text, tool inputs and tool outputs")
+                    help=f"uncap output: every --index message (default {DEFAULT_INDEX_LIMIT}), every --grep hit "
+                         f"(default {DEFAULT_GREP_LIMIT}), and unguarded window parts")
+    ap.add_argument("--grep", help=f"search reasoning, text, tool inputs and tool outputs (first {DEFAULT_GREP_LIMIT} hits; --all for all)")
     ap.add_argument("--regex", action="store_true", help="treat --grep as a regular expression")
     ap.add_argument("--at", type=int, help="window around message index IDX")
     ap.add_argument("--before", type=int, default=3, help="messages before --at (default 3)")
@@ -853,8 +963,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--turns", type=int, help="the last N messages as a window")
     ap.add_argument("--since", help="messages created in the last 10m / 2h / 1d as a window")
     ap.add_argument("--tools", choices=["none", "names", "io"], help="tool parts in windows (default: io for --at, names otherwise)")
-    ap.add_argument("--crop", type=int, default=4000, help="per-part crop in windows (default 4000 chars)")
-    ap.add_argument("--full", action="store_true", help="no cropping")
+    ap.add_argument("--crop", type=int, default=None, help="explicit per-part char crop in windows (overrides head+tail guard)")
+    ap.add_argument("--full", action="store_true", help="no guarding or cropping in windows (same as --all for windows)")
     ap.add_argument("--wait-steer", metavar="STEER_AP", help="foreground wait for the reply to this recorded Conductor steer "
                     "and its live DECISION or quick_state.record (give its program and --deadline); never sends")
     ap.add_argument("--deadline", type=utc_deadline, help="with --wait-steer: the original absolute UTC deadline")

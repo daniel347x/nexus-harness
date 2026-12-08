@@ -394,3 +394,96 @@ def test_peek_agy_sid_skips_opencode_claude_hydrates_lazily_and_supports_wait_st
         oc_peek.main(["--sid", AGY_SID, "--index"])
     assert "host offline" in str(err.value)
 
+
+# -------------------------------------------------------------------- peek --at / --turns / --grep guard (WIOHDG W3)
+
+def test_guard_part_leaves_normal_text_and_guards_huge_multiline_and_single_line():
+    normal = "\n".join(f"line {i}" for i in range(20))
+    assert oc_peek.guard_part(normal) == normal
+
+    many_lines = "\n".join(f"row-{i:03d}: payload text" for i in range(120))
+    guarded = oc_peek.guard_part(many_lines)
+    assert "row-000: payload text" in guarded
+    assert "row-119: payload text" in guarded
+    assert "row-060: payload text" not in guarded
+    assert "more lines" in guarded and "· --all]" in guarded
+
+    giant_line = "HEAD_MARKER_" + ("x" * 10_000) + "_TAIL_MARKER"
+    guarded_one = oc_peek.guard_part(giant_line)
+    assert guarded_one.startswith("HEAD_MARKER_")
+    assert guarded_one.endswith("_TAIL_MARKER")
+    assert "more chars · --all]" in guarded_one
+    assert len(guarded_one) < 2300
+
+
+def test_peek_window_guards_huge_part_by_default_and_all_or_full_prints_whole(monkeypatch, capsys):
+    huge_out = "\n".join(f"out-{i:03d} " + ("z" * 40) for i in range(150))
+    msgs = [
+        {"id": "m0", "type": "user", "time": {"created": 1_700_000_000_000}, "text": "check huge output"},
+        {"id": "m1", "type": "assistant", "agent": "build", "time": {"created": 1_700_000_001_000},
+         "content": [
+             {"type": "tool", "name": "mcp__workflowy__node",
+              "state": {"status": "completed", "input": {"verb": "read"},
+                        "content": [{"type": "text", "text": huge_out}]}},
+             {"type": "text", "text": "Short answer."},
+         ]},
+    ]
+    monkeypatch.setattr(oc_peek, "oc_sessions", lambda: [{"id": OC_SID, "title": "demo", "agent": "build"}])
+    monkeypatch.setattr(oc_peek, "oc_status", lambda: (True, {OC_SID: "idle"}))
+    monkeypatch.setattr(oc_peek, "conversation", lambda sid, original=False: {
+        "messages": msgs, "copy": "live", "label": "live", "row": None})
+
+    with pytest.raises(SystemExit) as ok:
+        oc_peek.main(["--sid", OC_SID, "--at", "1", "--before", "0", "--after", "0"])
+    assert ok.value.code == 0
+    out = capsys.readouterr().out
+    assert "out-000" in out and "out-149" in out and "out-075" not in out
+    assert "more lines" in out and "· --all]" in out
+    assert "▸ tool wf.node [completed]" in out and "mcp__workflowy__" not in out
+    assert "-" * 20 not in out
+    assert "Short answer." in out
+
+    # --all unguards window parts (alias for --full)
+    with pytest.raises(SystemExit) as ok_all:
+        oc_peek.main(["--sid", OC_SID, "--at", "1", "--before", "0", "--after", "0", "--all"])
+    assert ok_all.value.code == 0
+    out_all = capsys.readouterr().out
+    assert "out-075" in out_all and "· --all]" not in out_all
+
+    # explicit --crop N still uses head char crop (for callers like stallwatch --crop 80)
+    with pytest.raises(SystemExit) as ok_crop:
+        oc_peek.main(["--sid", OC_SID, "--at", "1", "--before", "0", "--after", "0", "--crop", "80"])
+    assert ok_crop.value.code == 0
+    out_crop = capsys.readouterr().out
+    assert "out-000" in out_crop and "out-149" not in out_crop and "chars; --all to uncrop]" in out_crop
+
+
+def test_peek_grep_caps_hits_with_shared_cap_line_and_shortens_tools(monkeypatch, capsys):
+    msgs = [
+        {"id": f"m{i}", "type": "assistant", "agent": "build", "time": {"created": 1_700_000_000_000 + i * 1000},
+         "content": [{"type": "tool", "name": "mcp__workflowy__node",
+                      "state": {"status": "completed",
+                                "content": [{"type": "text", "text": f"needle hit number {i}"}]}}]}
+        for i in range(55)
+    ]
+    monkeypatch.setattr(oc_peek, "oc_sessions", lambda: [{"id": OC_SID, "title": "demo", "agent": "build"}])
+    monkeypatch.setattr(oc_peek, "oc_status", lambda: (True, {OC_SID: "idle"}))
+    monkeypatch.setattr(oc_peek, "conversation", lambda sid, original=False: {
+        "messages": msgs, "copy": "live", "label": "live", "row": None})
+
+    with pytest.raises(SystemExit) as ok:
+        oc_peek.main(["--sid", OC_SID, "--grep", "needle"])
+    assert ok.value.code == 0
+    out = capsys.readouterr().out
+    assert "+15 more hits · --all" in out
+    assert "55 hit(s) in 55 messages" in out
+    assert "[assistant/wf.node/out]" in out
+    assert "mcp__workflowy__" not in out and "-" * 20 not in out
+
+    with pytest.raises(SystemExit) as ok_all:
+        oc_peek.main(["--sid", OC_SID, "--grep", "needle", "--all"])
+    assert ok_all.value.code == 0
+    out_all = capsys.readouterr().out
+    assert "+15 more hits" not in out_all and "#54" in out_all
+
+
