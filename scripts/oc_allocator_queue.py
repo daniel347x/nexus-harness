@@ -353,6 +353,56 @@ async def check(wf, entries):
     return findings
 
 
+def _clip(text, limit: int) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= limit else clean[: max(limit - 1, 1)].rstrip() + "…"
+
+
+def render_show(note: str, queue: dict, *, program: str | None = None, verbose: bool = False) -> str:
+    """Render `oc.sh allocator_queue show`: one line per entry by default; full YAML for one program or --verbose."""
+    if program:
+        matches = [raw.rstrip() for raw, data, _ in sections(note, "allocator_queue")[2]
+                   if (data or {}).get("program") == program]
+        return "\n".join(matches) if matches else f"No allocator_queue entry for {program}"
+    if verbose:
+        raw_entries = "\n".join(raw for raw, _, _ in sections(note, "allocator_queue")[2])
+        raw_spikes = "\n".join(f"spike {n}:\n{raw}" for n, (raw, _, _) in
+                               enumerate(sections(note, "spikes")[2], 1))
+        return raw_entries + ("\n" + raw_spikes if raw_spikes else "")
+    entries = queue.get("entries") or []
+    spikes = queue.get("spikes") or []
+    if not entries and not spikes:
+        return "Allocator queue is empty."
+    lines = []
+    if entries:
+        lines.append(f'Allocator queue ({len(entries)} entries · show "[ap:X]" or --verbose for full notes/holds):')
+        rank_w = len(str(max(int(e.get("rank") or i) for i, e in enumerate(entries, 1))))
+        for i, entry in enumerate(entries, 1):
+            handle = entry["program"]
+            rank = int(entry.get("rank") or i)
+            cls_care = f"{entry.get('class') or 'important'}/{entry.get('care') or 'flexible'}"
+            if entry.get("held"):
+                rel = entry.get("release") or "resume"
+                why = _clip(entry.get("hold"), 56) if entry.get("hold") else "no reason"
+                state = f"held ({rel}: {why})"
+            elif entry.get("unlined"):
+                state = "unlined"
+            else:
+                state = "active"
+            note_mark = " · note" if entry.get("note") else ""
+            raw_words = str(entry.get("words") or "").strip()
+            tail = "" if (not raw_words or raw_words == handle) else f" — {_clip(raw_words, 56)}"
+            lines.append(f"  #{rank:<{rank_w}} {handle} {cls_care} · {state}{note_mark}{tail}")
+    if spikes:
+        lines.append(f"Spikes ({len(spikes)}):")
+        for n, spike in enumerate(spikes, 1):
+            target = ", ".join(map(str, spike.get("for") or [])) or "?"
+            why = _clip(spike.get("why"), 56) if spike.get("why") else ""
+            lines.append(f"  spike {n}: for {target} · from {spike.get('from')} · pace {spike.get('pace')} · "
+                         f"release_by {spike.get('release_by')}" + (f" — {why}" if why else ""))
+    return "\n".join(lines)
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--page", default=QUEUE_PAGE, help="status page handle; use a scratch copy for tests")
@@ -360,6 +410,8 @@ def parser():
     show = sub.add_parser("show")
     show.add_argument("program", nargs="?")
     show.add_argument("--json", action="store_true")
+    show.add_argument("-v", "--verbose", action="store_true",
+                      help="print the full raw YAML entries including complete notes and holds")
     sub.add_parser("check")
     sub.add_parser("normalize", help="one-time conversion of hold: true comments to hold strings")
     for name in ("add", "set", "hold", "lift", "remove", "move"):
@@ -400,10 +452,7 @@ async def run(args):
         if args.command == "show":
             entries = [e for e in queue["entries"] if not args.program or e["program"] == args.program]
             print(json.dumps({**queue, "entries": entries}, ensure_ascii=False, indent=2, default=str) if args.json
-                  else "\n".join(raw for raw, data, _ in sections(note, "allocator_queue")[2]
-                                 if not args.program or (data or {}).get("program") == args.program)
-                  + "\n" + "\n".join(f"spike {n}:\n{raw}" for n, (raw, _, _) in
-                                     enumerate(sections(note, "spikes")[2], 1)))
+                  else render_show(note, queue, program=args.program, verbose=args.verbose))
         elif args.command == "check":
             print("\n".join(await check(wf, queue["entries"])) or "No notes lag a recorded Dan rules session.")
         elif args.command == "normalize":
@@ -443,7 +492,7 @@ async def run(args):
 #   id=oc-allocator-queue@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Run the allocator overlay verbs through oc.sh with a scratch-page override for tests; read-only show/check and targeted entry edits share the posture parser. Prose flags (words, care, note, why) also take a --X-file PATH, or - for stdin, read literally. Failures warn and never block a lifecycle caller.,
+#   comment=Run the allocator overlay verbs through oc.sh with a scratch-page override for tests; read-only show (one line per program by default, full YAML for one named program or --verbose), check and targeted entry edits share the posture parser. Prose flags (words, care, note, why) also take a --X-file PATH, or - for stdin, read literally. Failures warn and never block a lifecycle caller.,
 # ]
 def main(argv=None):
     try:

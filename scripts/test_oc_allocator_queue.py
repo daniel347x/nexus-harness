@@ -346,3 +346,35 @@ def test_quiet_drift_skips_an_unlined_entry_but_not_an_ordinary_one(tmp_path):
     unlined = next(p for p in report["programs"] if p["program"] == "[ap:UNLIN1]")
     assert unlined["governance"] == "not governed"
     conn.close()
+
+
+def test_show_default_is_one_line_per_program_and_single_program_or_verbose_keeps_full_yaml(page, capsys):
+    long_note = "Dan, 338: " + ("long standing instruction about seats " * 8)
+    run(page, "set", "[ap:MDQ6N8]", "--note", long_note)
+    run(page, "spike", "add", "--for", "[ap:MDQ6N8]", "--from", "2026-11-28 01:00 UTC",
+        "--pace", "0.3", "--release-by", "2026-11-29 01:00 UTC", "--why", "Dan: tomorrow")
+    capsys.readouterr()
+
+    assert run(page, "show") == 0
+    compact = capsys.readouterr().out
+    assert "Allocator queue (3 entries" in compact
+    assert "[ap:MDQ6N8] critical/flexible · active · note — seat allocator" in compact
+    assert "[ap:ZN65YR] important/open · held (resume: halted for Claude quota" in compact
+    assert "[ap:6MU3WV] important/flexible · held (resume: until the new allocator" in compact
+    assert "Spikes (1):" in compact and "spike 1: for [ap:MDQ6N8]" in compact
+    assert long_note not in compact
+
+    assert run(page, "show", "[ap:MDQ6N8]") == 0
+    single = capsys.readouterr().out
+    assert long_note in single and "[ap:ZN65YR]" not in single
+
+    assert run(page, "show", "[ap:NOSUCH]") == 0
+    assert "No allocator_queue entry for [ap:NOSUCH]" in capsys.readouterr().out
+
+    assert run(page, "show", "--verbose") == 0
+    verbose = capsys.readouterr().out
+    assert long_note in verbose and "spike 1:" in verbose and "[ap:6MU3WV]" in verbose
+
+    assert run(page, "show", "--json") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert len(data["entries"]) == 3 and data["entries"][0]["note"] == long_note

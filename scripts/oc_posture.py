@@ -40,8 +40,10 @@ from oc_subscriptions import read_all as subscription_readings  # noqa: E402
 from oc_backend import native_quick_workers  # noqa: E402
 from engine.meta.rules import program_of_row  # noqa: E402  (one rule for a ledger row's program, spec VXED27 §5 M10)
 from engine.meta import rules as meta_rules  # noqa: E402  (one table for a codebook row's role group, §5 role)
+from oc_common import cap_line  # noqa: E402
 
 QUEUE_PAGE = "[ap:153CP4]"
+DEFAULT_PROGRAM_LIMIT = 15       # top burning programs kept beside active and held ones in text output
 AIM = 95.0
 BUFFER_POINTS_A_DAY = 10.0       # claude_reserve_points_a_day on the ladders page [ap:UM3CSW]
 NEXT_WAKE_MINUTES = 50.0
@@ -1112,8 +1114,35 @@ def _f(value, digits=1) -> str:
     return "—" if value is None else f"{value:.{digits}f}"
 
 
-def render(report: dict) -> str:
-    """Print account-aware bands with explicit Neon enrollment, attribution and pooled diagnostics."""
+def _clip(text: str | None, limit: int) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= limit else clean[: max(limit - 1, 1)].rstrip() + "…"
+
+
+def _program_burn(program: dict) -> tuple[float, float]:
+    fams = ((program.get("spend") or {}).get("families") or {}).values()
+    return (sum(f.get("points") or 0.0 for f in fams), sum(f.get("usd") or 0.0 for f in fams))
+
+
+def _select_programs(programs: list[dict], *, show_all: bool,
+                     limit: int = DEFAULT_PROGRAM_LIMIT) -> tuple[list[dict], int]:
+    """Keep every running, governed or held program plus the top `limit` 6 h burners; cap the rest."""
+    if show_all:
+        return list(programs), 0
+    scored = [(i, _program_burn(p)) for i, p in enumerate(programs)]
+    top_burners = {i for i, score in sorted((x for x in scored if x[1] > (0.0, 0.0)),
+                                            key=lambda x: x[1], reverse=True)[:limit]}
+    shown = [p for i, p in enumerate(programs)
+             if p.get("running") or p.get("governed") or p.get("held") or p.get("hold_released")
+             or i in top_burners]
+    return shown, len(programs) - len(shown)
+
+
+def render(report: dict, *, show_all: bool = False) -> str:
+    """Print account-aware bands with explicit Neon enrollment, attribution and pooled diagnostics.
+
+    Default text keeps every running, governed and held program plus the top 15 six-hour burners and ends
+    omitted quiet/low-burn rows with oc_common.cap_line; pass show_all=True (--all) for the full list."""
     out = [f"Posture · {report['at']} ({'replay: nothing after this moment is read' if report['replay'] else 'live'})"
            f" · aim {report['aim']:.0f}% · Claude buffer {report['buffer_points_a_day']:.0f} points a day"]
     out.append("FAMILY / login       USED   RESETS (h left)       LINE  LOWERED  BURN 1h · 6h   RATIO 6h · 1h  BAND")
@@ -1173,26 +1202,40 @@ def render(report: dict) -> str:
         out.append(f"  for {', '.join(map(str, spike['for']))} · from {spike['from']} · pace {spike['pace']} · "
                    f"release_by {spike['release_by']} · {spike['state']}")
     out.append("Programs (six hours: points by family; role groups, landed = no call in 15 min):")
-    for program in report["programs"]:
-        tags = []
-        if program.get("listed"):
-            tags.append(f"#{program['rank']} {program['class']}/{program['care']}")
-            if program.get("held"):
-                tags.append(f"held: {program.get('hold') or 'no reason'}")
-        else:
-            tags.append("important/flexible")
-        tags.append(program["governance"])
-        if program.get("unlined"):
-            tags.append("unlined")
-        if program.get("held"):
-            tags.append(f"release {program.get('release')} · {program['release_status']}"
-                        + (" · RELEASE MET" if program["hold_released"] else ""))
+    shown_programs, omitted_programs = _select_programs(report["programs"], show_all=show_all)
+    for program in shown_programs:
         live = program["view"] if isinstance(program["view"], dict) else None
         state = "running" if program["running"] else "done, dormant" if program["dormant"] else "idle"
         if program["running"]:
             state += " (live busy session)" if live and live.get("busy_sessions") else " (recent call)"
         elif live and live.get("reason"):
             state += f" ({live['reason']})"
+        tags = []
+        if program.get("listed"):
+            tags.append(f"#{program['rank']} {program['class']}/{program['care']}")
+            if program.get("held"):
+                hold_raw = program.get("hold")
+                hold_text = (hold_raw or "no reason") if show_all else (_clip(hold_raw, 72) if hold_raw else "no reason")
+                tags.append(f"held: {hold_text}")
+        elif show_all:
+            tags.append("important/flexible")
+        if not (program["governance"] == "done, dormant" and state.startswith("done, dormant")):
+            tags.append(program["governance"])
+        if program.get("unlined"):
+            tags.append("unlined")
+        if program.get("held"):
+            rel = program.get("release")
+            rel_status = str(program.get("release_status") or "")
+            if show_all:
+                tags.append(f"release {rel} · {rel_status}"
+                            + (" · RELEASE MET" if program["hold_released"] else ""))
+            else:
+                rel_tag = f"release {rel}"
+                if program.get("hold_released"):
+                    rel_tag += " · RELEASE MET"
+                elif any(k in rel_status for k in ("no held_at", "unreadable", "unknown")):
+                    rel_tag += f" ({rel_status.split(':', 1)[0].strip()})"
+                tags.append(rel_tag)
         spends = []
         for family, fam in sorted(((program.get("spend") or {}).get("families") or {}).items()):
             groups = " · ".join(f"{g} {_f(v['points']) if v['points'] is not None else '$' + _f(v['usd'], 2)}"
@@ -1201,9 +1244,15 @@ def render(report: dict) -> str:
             total = _f(fam["points"]) if fam["points"] is not None else "$" + _f(fam["usd"], 2)
             spends.append(f"{family} {total} ({groups})")
         last = program["last_call"]
-        out.append(f"  {program['words']} {program['program']} · {' · '.join(tags)} · {state}"
+        raw_words = str(program.get("words") or "").strip()
+        handle = program["program"]
+        label = handle if (not raw_words or raw_words == handle) else (
+            f"{raw_words if show_all else _clip(raw_words, 60)} {handle}")
+        out.append(f"  {label} · {' · '.join(tags)} · {state}"
                    f"{'' if last is None else ' · last call ' + hm(last)}"
                    f"{' · ' + '; '.join(spends) if spends else ' · no spend'}")
+    if tail := cap_line(omitted_programs, flag="--all", noun="programs"):
+        out.append(f"  {tail}")
     for family, lanes in report["outside_programs"].items():
         parts = " · ".join(f"{lane} {_f(v['points']) if v['points'] is not None else '$' + _f(v['usd'], 2)}"
                            for lane, v in lanes.items())
@@ -1226,12 +1275,14 @@ def render(report: dict) -> str:
 #   id=oc-posture@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Read measured posture with current cards and positively observed live busy sessions, never aggregate view counts, plus hold releases and runaway contributors. Keep separate monthly and annual login evidence; replay imports none of today's cards bindings sign-ins or liveness.,
+#   comment=Read measured posture with current cards and positively observed live busy sessions, never aggregate view counts, plus hold releases and runaway contributors. Default text keeps every running, governed and held program plus the top 15 six-hour burners and caps quiet/low-burn rows via oc_common.cap_line (--all prints the full list). Keep separate monthly and annual login evidence; replay imports none of today's cards bindings sign-ins or liveness.,
 # ]
 def main(argv=None) -> int:
     """Read one ledger snapshot with live session evidence, or replay calls without live reads."""
     parser = argparse.ArgumentParser(prog="oc.sh posture", description=__doc__.split("\n\n")[0])
     parser.add_argument("--json", action="store_true", help="print JSON")
+    parser.add_argument("--all", action="store_true",
+                        help="show every program in the six-hour list (including quiet and dormant)")
     parser.add_argument("--at", help="replay this past UTC moment (ISO); nothing after it is read")
     parser.add_argument("--db", default=str(quota.default_db()), help="the usage database")
     parser.add_argument("--queue", default=QUEUE_PAGE, help="the status page handle")
@@ -1286,7 +1337,7 @@ def main(argv=None) -> int:
     if args.json:
         print(json.dumps(_clean(report), ensure_ascii=False, separators=(",", ":"), default=str))
     else:
-        sys.stdout.write(render(report))
+        sys.stdout.write(render(report, show_all=args.all))
     return 0
 
 

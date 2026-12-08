@@ -4,8 +4,8 @@
 `opc-memory` (the Desk's commands in `scripts/oc_desk.py`), with `opc-engine` for the keeper and its store, and
 `opc-export` for the writer lock every Desk write takes a turn on ([diagram](opc-export.md)). The memory's stores:
 [opc-memory](opc-memory.md).
-**Drawn from:** `main` after P4 S10.1–S10.4 and S10.6 (before M1 and S10.5). This is the architecture as it is, faults
-included; it draws no planned fix.
+**Drawn from:** `main` after P4 S10 (S10.1–S10.6 landed, before M1; live move via `oc.sh export relocate --apply`).
+This is the architecture as it is, faults included; it draws no planned fix.
 **Scope:** how a batch of inbox items reaches a Desk seat (the engine's Desk start), what the Desk's commands write
 and read (`desk rule`, `desk close` and the other fates, `desk finish`, `desk cards --open`, `desk resolve-delivery`),
 where their writes queue, and the engine's retention, which runs in the same keeper pass. How the Desk rules:
@@ -128,7 +128,7 @@ reconciled via target-bound `engine.door` adapters (`look()` + UTF-8 `message_sh
 
 - **Meta's hourly snapshot read still stalls one pass:** while E3.2 bounds every retention and record-carrier write transaction to <= 500 rows per pass, the once-hourly `records.read_snapshot` read of the ~260 MiB Workflowy JSON snapshot off `/mnt/c` still runs inside one keeper pass (~5–7 s).
 - **The quotation check still opens `index.sqlite3` read-write (until M1):** `desk_records.evaluate` still uses `memory.store.open_index` rather than a read-only opener.
-- **Git commits still cross WSL's 9P bridge (until S10.5):** while foreground turns wait for at most one export apply and never drop requests, each commit on E: still pays 9P latency until S10.5 relocates `nexus-data` to Linux ext4.
+- **Live Git commits cross WSL's 9P bridge until the Manager runs `oc.sh export relocate --to ~/nexus-data --apply`:** S10.5 is landed on `main`; foreground turns already wait for at most one export apply and never drop requests, and commit latency drops to ext4 speed once that one quiet-moment move completes.
 
 Code: `scripts/engine/keeper.py` (`Keeper`, `Keeper.run_pass`, `Keeper._housekeeping`),
 `scripts/engine/seats/batch.py` (`advance`, `_send`, `offer_to_desk`, `_offer`, `_desk`, `reconcile_offers`,

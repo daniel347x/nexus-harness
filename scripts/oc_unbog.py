@@ -34,6 +34,8 @@ from claude_headless.settlement import owner_proved_gone  # noqa: E402
 
 AUTHORITY = ('Dan explicit operator interrupt (oc.sh unbog): ending a stuck turn so the guarded host restart '
              'can run')
+DEFAULT_BLOCKER_LIMIT = 20
+DEFAULT_MANAGER_LIMIT = 5
 
 
 def short(value, limit=160):
@@ -48,32 +50,82 @@ def ago(stamp):
     return f'{seconds // 3600}h{(seconds % 3600) // 60:02d}m ago'
 
 
-def describe(record, reasons):
-    labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+def _blocker_priority(item):
+    """Order active/stuck blockers before pure idle unknown-task-level sessions so caps keep the actionable ones."""
+    record, reasons = item
+    idle_unknown_only = (reasons == ['native background task level is unknown']
+                         and not record.get('primary_turn_open')
+                         and record.get('native_session_state') == 'idle'
+                         and not (record.get('pending_message_uuids') or [])
+                         and not (record.get('background_tasks') or {})
+                         and not record.get('pending_recovery')
+                         and not record.get('pending_escalations')
+                         and not record.get('last_retry'))
+    is_manager = record.get('role') == 'Manager'
+    active_turn = bool(record.get('primary_turn_open') or record.get('native_session_state') == 'running')
+    stamp = record.get('last_input_at') or record.get('first_launched_at') or 0
+    return (1 if idle_unknown_only else 0, 0 if is_manager else 1, 0 if active_turn else 1, -stamp)
+
+
+def describe(record, reasons, *, verbose=False):
+    if verbose:
+        labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+        retry = record.get('last_retry') or {}
+        rate = record.get('last_rate_limit_info') or {}
+        lines = [
+            f"● {session_name(record)}",
+            f"    blockers : {'; '.join(reasons)}",
+            f"    state    : state={record.get('state')} owner={record.get('owner')} pid={record.get('pid')} "
+            f"native={record.get('native_session_state')} turn_open={record.get('primary_turn_open')}",
+            f"    work     : pending_inputs={len(record.get('pending_message_uuids') or [])} "
+            f"background_tasks={len(record.get('background_tasks') or {})} "
+            f"recovery={bool(record.get('pending_recovery'))} escalations={bool(record.get('pending_escalations'))}",
+        ]
+        if retry:
+            lines.append(f"    retry    : attempt {retry.get('attempt')}/{retry.get('max_retries')} "
+                         f"status={retry.get('error_status')} delay_ms={retry.get('retry_delay_ms')} "
+                         f"error={short(retry.get('error'))}")
+        if rate:
+            lines.append(f"    ratelimit: {short(rate)} (seen {ago(record.get('last_rate_limit_at'))})")
+        extra = {k: labels.get(k) for k in ('kind', 'program', 'program_core', 'registry_n') if labels.get(k)}
+        for key in ('parent', 'program', 'owning_conductor', 'socket'):
+            if record.get(key):
+                extra[key] = record.get(key)
+        if extra:
+            lines.append(f"    belongs  : {short(extra, 240)}")
+        lines.append(f"    last input {ago(record.get('last_input_at'))}; model {record.get('last_assistant_model')}")
+        return '\n'.join(lines)
+
     retry = record.get('last_retry') or {}
     rate = record.get('last_rate_limit_info') or {}
+    pending = len(record.get('pending_message_uuids') or [])
+    bg = len(record.get('background_tasks') or {})
+    work = []
+    if pending:
+        work.append(f"pending={pending}")
+    if bg:
+        work.append(f"bg={bg}")
+    if record.get('pending_recovery'):
+        work.append("recovery")
+    if record.get('pending_escalations'):
+        work.append("escalations")
+    state_bits = [f"state={record.get('state')}", f"owner={record.get('owner')}",
+                  f"pid={record.get('pid')}", f"native={record.get('native_session_state')}"]
+    if record.get('primary_turn_open'):
+        state_bits.append("turn_open=True")
+    head = short(session_name(record), 120)
     lines = [
-        f"● {session_name(record)}",
-        f"    blockers : {'; '.join(reasons)}",
-        f"    state    : state={record.get('state')} owner={record.get('owner')} pid={record.get('pid')} "
-        f"native={record.get('native_session_state')} turn_open={record.get('primary_turn_open')}",
-        f"    work     : pending_inputs={len(record.get('pending_message_uuids') or [])} "
-        f"background_tasks={len(record.get('background_tasks') or {})} "
-        f"recovery={bool(record.get('pending_recovery'))} escalations={bool(record.get('pending_escalations'))}",
+        f"● {head}",
+        f"    blockers: {'; '.join(reasons)}",
+        f"    {' '.join(state_bits)}" + (f" · {' '.join(work)}" if work else "")
+        + f" · last input {ago(record.get('last_input_at'))}",
     ]
     if retry:
-        lines.append(f"    retry    : attempt {retry.get('attempt')}/{retry.get('max_retries')} "
-                     f"status={retry.get('error_status')} delay_ms={retry.get('retry_delay_ms')} "
-                     f"error={short(retry.get('error'))}")
-    if rate:
-        lines.append(f"    ratelimit: {short(rate)} (seen {ago(record.get('last_rate_limit_at'))})")
-    extra = {k: labels.get(k) for k in ('kind', 'program', 'program_core', 'registry_n') if labels.get(k)}
-    for key in ('parent', 'program', 'owning_conductor', 'socket'):
-        if record.get(key):
-            extra[key] = record.get(key)
-    if extra:
-        lines.append(f"    belongs  : {short(extra, 240)}")
-    lines.append(f"    last input {ago(record.get('last_input_at'))}; model {record.get('last_assistant_model')}")
+        lines.append(f"    retry: {retry.get('attempt')}/{retry.get('max_retries')} "
+                     f"status={retry.get('error_status')} error={short(retry.get('error'), 100)}")
+    if isinstance(rate, dict) and rate.get('status') not in (None, 'allowed', 'allowed_warning'):
+        lines.append(f"    ratelimit: status={rate.get('status')} type={rate.get('rateLimitType')} "
+                     f"(seen {ago(record.get('last_rate_limit_at'))})")
     return '\n'.join(lines)
 
 
@@ -96,9 +148,9 @@ def blocking_now(client):
 #   id=oc-unbog@show,
 #   slice_labels=opc-pane,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The operator's restart report retains its all-record census. Its read-only JSON view instead pages the existing live host list and counts each execution not proved gone once, including idle and unknown-owner sessions; it exposes only public names and process identity, never raw records, and a failed reading is unavailable rather than zero.,
+#   comment=The operator's restart report retains its all-record census while printing compact blockers (capped at 20 with active/Manager turns first and oc_common.cap_list footer; --all shows every blocker and Manager, --verbose adds raw ratelimit/belongs/model fields). Its read-only JSON view pages the existing live host list and counts each execution not proved gone once, exposing only public names and process identity, with failed readings unavailable rather than zero.,
 # ]
-def show(client, *, json_output=False):
+def show(client, *, json_output=False, show_all=False, verbose=False):
     """Report restart blockers, or the existing live inventory's open-session count without a history walk."""
     if json_output:
         try:
@@ -119,22 +171,35 @@ def show(client, *, json_output=False):
                        'error': f'Claude session count unavailable ({type(error).__name__})'}
         print(json.dumps(reading, ensure_ascii=False))
         return reading
+    from oc_common import cap_list
+
     rows, blocking, historical = snapshot(client)
     health = client.call('health')
     print(f"host pid {health.get('host_pid') or health.get('pid')} · {len(rows)} sessions known · "
           f"{len(blocking)} blocking the restart · {len(historical)} proved-dead (reported only)\n")
-    for record, reasons in blocking:
-        print(describe(record, reasons) + '\n')
+    ordered_blocking = blocking if show_all else sorted(blocking, key=_blocker_priority)
+    shown_blocking, blocking_tail = cap_list(
+        ordered_blocking, None if show_all else DEFAULT_BLOCKER_LIMIT, flag='--all', noun='blockers'
+    )
+    for record, reasons in shown_blocking:
+        print(describe(record, reasons, verbose=verbose))
+    if blocking_tail:
+        print(blocking_tail)
     if not blocking:
         print('Nothing blocks. Run the guarded restart now.')
     managers = [r for r in rows if r.get('role') == 'Manager' and not (r.get('owner') == 'gone'
                 and r.get('state') in ('exited', 'launch_failed') and r.get('generation', 0) == 0)]
     managers.sort(key=lambda r: r.get('last_input_at') or r.get('first_launched_at') or 0, reverse=True)
     if managers:
-        print('Manager conversations, newest input first (for `claude_restart.sh --resume UUID`):')
-        for r in managers[:5]:
+        shown_managers, mgr_tail = cap_list(
+            managers, None if show_all else DEFAULT_MANAGER_LIMIT, flag='--all', noun='managers'
+        )
+        print('\nManager conversations, newest input first (for `claude_restart.sh --resume UUID`):')
+        for r in shown_managers:
             print(f"    {r.get('native_uuid')}  {session_name(r)}  state={r.get('state')} owner={r.get('owner')} "
                   f"native={r.get('native_session_state')} last input {ago(r.get('last_input_at'))}")
+        if mgr_tail:
+            print(f"    {mgr_tail}")
     return blocking
 
 
@@ -293,9 +358,14 @@ def main(argv):
         return 2
     client = Client(os.environ['OC_CLAUDE_HOST_SOCKET']) if os.environ.get('OC_CLAUDE_HOST_SOCKET') else Client()
     if argv[0] == 'show':
-        if argv == ['show', '--json']:
+        rest = argv[1:]
+        unknown = [a for a in rest if a not in ('--json', '--all', '-v', '--verbose')]
+        if unknown:
+            print(f"usage: oc.sh unbog show [--json] [--all] [-v|--verbose] (unknown: {' '.join(unknown)})")
+            return 2
+        if '--json' in rest:
             return 0 if show(client, json_output=True)['ok'] else 1
-        show(client)
+        show(client, show_all='--all' in rest, verbose=('-v' in rest or '--verbose' in rest))
     elif argv[0] == 'interrupt':
         if len(argv) < 2:
             print('name the exact cc-… execution ids to interrupt (from `show`)')

@@ -13,18 +13,29 @@ their grill notes in `memory/rulings/`, plus `memory/horizon.md` and `memory/des
 
 ## Where
 
-- **Repository:** `nexus-data` under the repositories folder the daily Git backup reads (`config/backup.json`
-  `groups.K.roots`), so `/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data`. No remote. The daily backup (group K)
-  picks it up with no setting. Never mapped by Cartographer (its `.nexusignore` holds `*`).
-- **Settings:** `~/.config/opencode-companion/export.json` (`repository`, `cap_bytes` 262144, `quiet_seconds` 120,
-  `max_wait_seconds` 900), written when the first `oc.sh export run` creates the repository. Without it the export
-  is **not set up**.
-- **Code:** `scripts/oc_export.py` (verbs, engine, the daemon seam), `scripts/oc_export_layout.py` (names, the file
-  rule, the header, `CARD.md`, the index), `scripts/oc_export_git.py` (the committer), `scripts/phone_links_server.py`
-  (a report's address); units `scripts/systemd/oc-export.{service,timer}`; tests `scripts/test_oc_export.py`,
-  `scripts/test_phone_links_server.py`. Slice Catalog tags `opc-export`, `opc-html-report`.
-- **Local bookkeeping:** `.git/nexus-export/` in the repository (the cursor between commits, the known programs and
-  Docks, the last sweep, the render scratch). Never committed.
+- **Repository:** `~/nexus-data` on WSL ext4 is the one writable copy (`export.json`'s `repository` names it;
+  `memory.config`'s `nexus_data`, `oc.sh export dir`, `oc.sh html`, and the phone-links server read it). No remote.
+  Never mapped by Cartographer (its `.nexusignore` holds `*`).
+- **Read-only E: view & backup source:** `/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data` (`export.json`'s
+  `view_repository`) is a read-only clone of `~/nexus-data` (`commit.gpgsign=true`, `gpg.program=/bin/false`),
+  fast-forwarded (`git fetch --no-tags` of the exact commit + `git merge --ff-only`) at the end of every export run
+  without locking `~/nexus-data` (about a minute behind, or the sweep's length at 03:00 Eastern). Dan reads it in
+  Obsidian/VS Code, and the daily backup (group K) and Library nexus-data capsule read it as before. `publish_view`
+  never overwrites, unlinks, or restores dirty E: files: on any dirty/untracked E: artifact or merge collision it stops
+  unchanged, records `view_blocked` in `export/status.json`, and raises `nexus:view` once until publication resumes.
+- **Settings:** `~/.config/opencode-companion/export.json` (`repository`, `view_repository`, `view_paused`,
+  `cap_bytes` 262144, `quiet_seconds` 120, `max_wait_seconds` 900), written when the first `oc.sh export run` creates
+  the repository and updated atomically by `oc.sh export relocate --apply`. Without it the export is **not set up**.
+- **Code:** `scripts/oc_export.py` (verbs, engine, the daemon seam), `scripts/oc_export_relocate.py` (crash-safe
+  relocation and read-only E: publication), `scripts/oc_export_layout.py` (names, the file rule, the header, `CARD.md`,
+  the index), `scripts/oc_export_git.py` (the committer), `scripts/phone_links_server.py` (a report's address); units
+  `scripts/systemd/oc-export.{service,timer}`; tests `scripts/test_oc_export.py`, `scripts/test_s10_export_locks.py`,
+  `scripts/test_s10_relocate.py`, `scripts/test_phone_links_server.py`. Slice Catalog tags `opc-export`,
+  `opc-html-report`.
+- **Local bookkeeping:** `.git/nexus-export/` in `~/nexus-data` (the cursor between commits, the known programs and
+  Docks, the last sweep, the render scratch, `view-state.json`). After relocation, `E:/.git/nexus-export` is a
+  `RETIRED` regular file pointing to `~/nexus-data`. Status record and relocation lock live in
+  `~/.local/state/opencode-companion/export/{status.json,relocate.lock}`. Never committed.
 
 ## Layout
 
@@ -66,10 +77,12 @@ nexus-data/
 All through the launcher, `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh export …`.
 
 ```
-oc.sh export run [--sweep]               the timer's tick; creates the repository the first time (and only sets the cursor)
+oc.sh export run [--sweep]               the timer's tick; creates the repository the first time (and only sets the cursor), publishes the E: clone
 oc.sh export now "[ap:X]" --reason-file F  export everything at, above or beneath X now, one commit per program
 oc.sh export dir "[ap:X]"                the artifacts folder for X (found by its name, else created), else reports/‹yyyy›/‹mm›/‹AP›/
-oc.sh export status [--json]             set up?, the last commit, how far the journal is covered, the timer
+oc.sh export status [--json]             set up?, the last commit, how far the journal is covered, the timer, E: view status
+oc.sh export relocate [--to ~/nexus-data] [--apply] [--allow-dirty-view] [--pause-view | --unpause-view]
+                                         crash-safe move of the writable copy to Linux ext4 (dry run by default); pauses/resumes E: view publication
 oc.sh export timer --install | --on | --off | --status
 ```
 
@@ -79,16 +92,28 @@ oc.sh export timer --install | --on | --off | --status
   README index, `CARD.md` and the artifacts every time. Once a night (the first tick at or after 03:00 Eastern) and on
   `--sweep`: **the sweep** renders every live program found from the Library (`oc_seal_status.known_cores`: History's
   units, stars, cards), skipping roots tagged `#git--none`, plus every exported Dock; rebuilds `STARRED.md` from the
-  App's ★ and 📌 files; runs `git -c gc.auto=6700 -c gc.autoDetach=false gc --auto --quiet` in the foreground
-  under the export's writer lock. Git decides: an unchanged file makes no commit.
+  App's ★ and 📌 files; and spawns idle-priority `git gc --auto --quiet` after releasing `run.lock` (outside both
+  `run.lock` and `writer.lock`). At the end of each run, when `view_repository` is configured and not paused,
+  `publish_view` fast-forwards the read-only E: clone and writes `view_head`, `view_behind_s`, and `view_blocked` into
+  `~/.local/state/opencode-companion/export/status.json`. Git decides: an unchanged file makes no commit.
 - **`now`** is the checkpoint: it exports the program (or tagged Dock) that holds X, or every one beneath X, in full,
   and fails (exit 1) if any of them fails. With the export not set up it refuses with exit 2 and changes nothing.
-- **`dir`** answers by AP-ID, so a promotion breaks nothing: write a report about a page into
-  `‹folder›/artifacts/‹AP›/`, name it in the page by a line relative to the program's folder, and the program's next
-  commit carries it. A folder of that name that already exists is the answer, wherever the page now sits (outside its
-  program, archived): so `dir` on a report's own page prints the folder its report was written into. Files over 5 MB
-  are not committed (keep them in the Library and write a pointer).
-- **`status`** also names any folder written to after it moved out of `quick/` (a stored path that went stale).
+- **`dir`** answers by AP-ID inside the configured writable repository (`~/nexus-data` after relocation), so a
+  promotion breaks nothing: write a report about a page into `‹folder›/artifacts/‹AP›/`, name it in the page by a line
+  relative to the program's folder, and the program's next commit carries it. A folder of that name that already exists
+  is the answer, wherever the page now sits (outside its program, archived): so `dir` on a report's own page prints the
+  folder its report was written into. Files over 5 MB are not committed (keep them in the Library and write a pointer).
+- **`relocate`** moves the writable repository from E: to Linux ext4 (`~/nexus-data`) at a quiet moment (dry run by
+  default; `--apply` executes). Under exclusive `export/relocate.lock`, it refuses while `git-intent.json` stands or
+  while any dirty/untracked E: artifact file or unlanded pre-move report stands (`--allow-dirty-view` proceeds with E:
+  publication paused via `--pause-view`, leaving E: untouched and reported via `nexus:view`), clones to a staging folder
+  carrying `state.json`, fences E: (`gpg.program=/bin/false`, then `commit.gpgsign=true`), retires `E:/.git/nexus-export`
+  to a `RETIRED` regular file pointing to Linux, verifies zero unverified `/proc/<pid>/fd` holders to `I_old` while
+  holding both `I_old` and `I_linux` (aborting cleanly via 4a–4c with zero Linux commits if any holder remains), updates
+  `export.json`, configures E:'s `origin`, restarts `oc-phone-links`, and restarts `oc-export.timer`. Interrupted runs
+  re-classify deterministically into Classes 1–4 with a universal `is_ancestor` commit-preservation guard.
+- **`status`** also names any folder written to after it moved out of `quick/` (a stored path that went stale), and
+  reports the E: view clone's `view_head`, lag, pause state, and any blocking files.
 
 ## Before anything leaves Workflowy: the checkpoint
 

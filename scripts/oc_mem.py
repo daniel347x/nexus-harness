@@ -347,7 +347,6 @@ def status_data(db, cfg):
                 last.append(json.loads(line))
             except ValueError:
                 pass
-    intent = state / "git-intent.json"
     timers = {"state": "not built yet (piece E)"}
     fn = lazy("units", "status")
     if fn:
@@ -361,7 +360,7 @@ def status_data(db, cfg):
     from memory import retention
     return {"levels": levels, "watermarks": dict(db.execute("SELECT key,value FROM meta")),
             "retention_days": retention.window_summary(cfg),
-            "last_runs": last, "pending_intent": json.loads(intent.read_text()) if intent.is_file() else None,
+            "last_runs": last,
             "timers": timers, "embed_mode": store.get_meta(db, "embed_mode", "not built yet"),
             "embed_space": space.name, "embed_dimensions": space.dimensions}
 
@@ -567,7 +566,6 @@ def cmd_status(args, cfg):
         print(_summarize_last_run(data))
         print(_summarize_watermarks(data["watermarks"]))
         print(_summarize_retention(data.get("retention_days")))
-        print("pending intent: " + json.dumps(data["pending_intent"], ensure_ascii=False))
         print(_summarize_timers(data["timers"]))
         print(f"embed mode: {data['embed_mode']} · {data['embed_space']} · "
               f"{data['embed_dimensions']} dimensions")

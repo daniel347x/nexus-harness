@@ -255,7 +255,7 @@ It deletes those documents whole, refreshes the L2 `vectors/` cache, and checks
   the index daily only at 05:15 by SQLite online backup and `quick_check`: one local copy and the newest three in
   `‹library_dir›/system-backup/memory/`. Restore steps: [backup](backup.md#what-is-copied-and-how-often). Other derived
   caches rebuild. Without an index copy, `oc.sh mem ingest` then `oc.sh mem embed` rebuilds it and pays for embeddings again.
-- Small state, run folders, intents and logs: `~/.local/state/opencode-companion/memory/`.
+- Small state, run folders, durable requests and logs: `~/.local/state/opencode-companion/memory/`.
 - Claims, compiled `horizon.md`, rulings and `desk-modes.yaml`: `nexus-data/memory/`.
 - Settings: `config/memory.json`, overlaid by `~/.config/opencode-companion/memory.json`.
 
@@ -339,9 +339,9 @@ Piece F turns them on from the main checkout after the first fill (spec §12).
 ## A second nexus-data writer
 
 The export still owns its program, Dock and report paths. The memory writes only
-`memory/` (plus the agreed root README line), under the export's existing lock
-through `memory.gitwriter.MemoryWriter`. It stages exact paths, commits as
-`nexus-data memory`, recovers an interrupted intent, and never pushes.
-Claim additions prepare their topic files and allocate IDs inside `commit`,
-under that same lock after intent recovery.
-See spec [ap:UPUFQU] §6 and nexus-data's `memory/README.md`.
+`memory/` (plus the agreed root README line), under the export's writer lock
+through `memory.gitwriter.MemoryWriter` and `gitwriter.drain`. Callers persist a
+durable request under `~/.local/state/opencode-companion/memory/requests/active/`
+before waiting on `writer.lock`; `drain` stages exact paths from current `HEAD`,
+commits as `nexus-data memory` with a `Request:` trailer, and never pushes.
+See spec [ap:UPUFQU] §6, P4 §11c [ap:4DPUFC], and nexus-data's `memory/README.md`.

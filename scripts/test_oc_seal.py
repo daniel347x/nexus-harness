@@ -1162,3 +1162,44 @@ def test_quiet_verdict_treats_not_offered_non_blocking_and_antigravity_silent_as
     })
     clear2, _notes2, blockers2 = oc_seal.quiet_verdict([], view_agy_silent, {})
     assert clear2 is False and any('Antigravity (native seats)' in b for b in blockers2)
+
+
+def test_unsealed_text_caps_finished_and_keeps_actionable_groups_and_all_flag(env, capsys, monkeypatch):
+    def row(core, word, *, archived=False, finish=False, title=None):
+        return {'core': core, 'root': f'[ap:{core}]', 'title': title or f'Title {core}',
+                'word': word, 'archived': archived, 'finish': finish}
+
+    programs = [
+        row('RUN001', oc_seal_status.RUNNING),
+        row('PAU001', oc_seal_status.PAUSED),
+        row('FINPTR', oc_seal_status.FINISHED, archived=True, finish=True),
+        row('FINLIV', oc_seal_status.FINISHED, archived=False),
+        *(row(f'OLD{i:03d}', oc_seal_status.FINISHED, archived=True) for i in range(25)),
+    ]
+    cards = {f'OLD{i:03d}': {'result': {'at': 100.0 + i}} for i in range(25)}
+    cards['OLD000'] = {'result': {'at': 10.0}}
+
+    async def listing(wf, under, seals_dock=None):
+        return {'schema': 1, 'action': 'list', 'ok': True, 'as_of': 1, 'programs': programs, 'warnings': []}
+
+    monkeypatch.setattr(oc_seal.oc_seal_status, 'unsealed', listing)
+    import program_cards
+    monkeypatch.setattr(program_cards.ProgramCards, 'all', lambda self, cores=None: cards)
+
+    assert env.guarded(oc_seal.parser().parse_args(['--unsealed'])) == 0
+    compact = capsys.readouterr().out
+    assert 'Unsealed programs: 29 (Running 1 · Paused 1 · Finished 27)' in compact
+    assert '[ap:RUN001]' in compact and '[ap:PAU001]' in compact
+    assert '[ap:FINPTR]' in compact and '· Finish' in compact
+    assert '[ap:FINLIV]' in compact
+    assert '[ap:OLD024]' in compact    # newest archived comes before OLD000
+    assert '[ap:OLD000]' not in compact
+    assert '+7 more finished · --all' in compact
+
+    assert env.guarded(oc_seal.parser().parse_args(['--unsealed', '--all'])) == 0
+    full = capsys.readouterr().out
+    assert '[ap:OLD000]' in full and 'more finished · --all' not in full
+
+    assert env.guarded(oc_seal.parser().parse_args(['--unsealed', '--json'])) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data['ok'] is True and len(data['programs']) == 29

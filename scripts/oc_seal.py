@@ -1276,11 +1276,78 @@ async def run_reopen(args, reply: Reply) -> int:
 # ----------------------------------------------------------------------------- the listing
 
 
+UNSEALED_FINISHED_LIMIT = 20
+UNSEALED_WORD_ORDER = (
+    oc_seal_status.RUNNING,
+    oc_seal_status.STOPPED_MIDWAY,
+    oc_seal_status.HALTED,
+    oc_seal_status.PAUSED,
+    oc_seal_status.NO_RESULT,
+    oc_seal_status.UNKNOWN,
+    oc_seal_status.UNREADABLE,
+    oc_seal_status.FINISHED,
+)
+
+
+def _clip_title(text: str, limit: int = 90) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= limit else clean[: max(limit - 1, 1)].rstrip() + "…"
+
+
+def _card_recency(card: dict | None) -> float:
+    if not isinstance(card, dict):
+        return 0.0
+    result = card.get("result") if isinstance(card.get("result"), dict) else {}
+    stamps = [v for v in (result.get("at"), card.get("resumed_at"), card.get("updated_at"),
+                          card.get("from_workflowy_at")) if isinstance(v, (int, float))]
+    return float(max(stamps)) if stamps else 0.0
+
+
+def render_unsealed(data: dict, *, under=(), show_all: bool = False, cards: dict | None = None) -> str:
+    """Format `oc.sh seal --unsealed` text: group counts, every non-finished program, and newest/live finished capped."""
+    from oc_common import cap_list
+
+    rows = data["programs"]
+    cards = cards or {}
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(row["word"], []).append(row)
+    ordered_words = list(UNSEALED_WORD_ORDER) + [w for w in groups if w not in UNSEALED_WORD_ORDER]
+    counts = " · ".join(f"{word} {len(groups[word])}" for word in ordered_words if groups.get(word))
+    head = f"Unsealed programs{' under ' + ', '.join(under) if under else ''}: {len(rows)}"
+    if counts:
+        head += f" ({counts})"
+    out = [head]
+    for word in ordered_words:
+        group = groups.get(word)
+        if not group:
+            continue
+        out.append(f"\n{word} ({len(group)})" + ("  ← ask Dan before export: archived, these can never resume"
+                                                 if word != oc_seal_status.FINISHED else ""))
+        if word == oc_seal_status.FINISHED and not show_all:
+            ordered = sorted(group, key=lambda r: (
+                not r.get("finish"), bool(r.get("archived")), -_card_recency(cards.get(r["core"])), r["core"]
+            ))
+            shown, tail = cap_list(ordered, UNSEALED_FINISHED_LIMIT, flag="--all", noun="finished")
+        else:
+            shown, tail = group, None
+        for r in shown:
+            title = r["title"] if show_all else _clip_title(r["title"], 90)
+            marks = (" 🗄️" if r["archived"] else "") + (" · Finish" if r["finish"] else "")
+            out.append(f"  {r['root']} · {title}{marks}")
+        if tail:
+            out.append(f"  {tail}")
+    out.extend(data["warnings"])
+    if 'changed_since' in data:
+        out.append(f"\nChanged since: {data['changed_since'] if data['changed_since'] is not None else 'unavailable (full scan)'}")
+    return "\n".join(out)
+
+
 # @beacon[
 #   id=oc-seal@run_unsealed,
 #   slice_labels=opc-history,opc-programs,
 #   kind=ast,
-#   comment=The unsealed CLI scan: optional --changed-since and --root-cache let the child retain Workflowy root reads by each program's version while every status and local input is recomputed. Forward only supplied new flags, preserving the legacy listing envelope, text and exit codes without them; seal notes still ride on the same client. A failed scan keeps the existing ok false and programs null answer.,
+#   comment=The unsealed CLI scan: optional --changed-since and --root-cache let the child retain Workflowy root reads by each program's version while every status and local input is recomputed. Forward only supplied new flags, preserving the legacy listing JSON envelope and exit codes; default text prints group counts, every non-finished program and the newest/live 20 finished rows capped via oc_common.cap_list (--all shows every finished row). A failed scan keeps the existing ok false and programs null answer.,
 # ]
 async def run_unsealed(args, out=None) -> int:
     """The listing. A failure answers ok: false, programs: null and the reason in warnings (exit 1), never a crash:
@@ -1307,22 +1374,17 @@ async def run_unsealed(args, out=None) -> int:
     if args.json:
         print(json.dumps(data, ensure_ascii=False), file=out or sys.stdout)
         return 0
-    rows = data["programs"]
-    print(f"Unsealed programs{' under ' + ', '.join(args.under) if args.under else ''}: {len(rows)}")
-    for word in (oc_seal_status.RUNNING, oc_seal_status.STOPPED_MIDWAY, oc_seal_status.HALTED,
-                 oc_seal_status.NO_RESULT, oc_seal_status.UNKNOWN, oc_seal_status.UNREADABLE,
-                 oc_seal_status.FINISHED):
-        group = [r for r in rows if r["word"] == word]
-        if group:
-            print(f"\n{word} ({len(group)})" + ("  ← ask Dan before export: archived, these can never resume"
-                                                  if word != oc_seal_status.FINISHED else ""))
-            for r in group:
-                marks = (" 🗄️" if r["archived"] else "") + (" · Finish" if r["finish"] else "")
-                print(f"  {r['root']} · {r['title']}{marks}")
-    for w in data["warnings"]:
-        print(w)
-    if 'changed_since' in data:
-        print(f"\nChanged since: {data['changed_since'] if data['changed_since'] is not None else 'unavailable (full scan)'}")
+    show_all = bool(getattr(args, "all", False))
+    cards = {}
+    if not show_all:
+        finished_cores = [r["core"] for r in data["programs"] if r.get("word") == oc_seal_status.FINISHED]
+        if finished_cores:
+            try:
+                from program_cards import ProgramCards
+                cards = ProgramCards().all(finished_cores)
+            except Exception:  # noqa: BLE001 — card recency is advisory ordering only
+                cards = {}
+    print(render_unsealed(data, under=args.under or (), show_all=show_all, cards=cards), file=out or sys.stdout)
     return 0
 
 
@@ -1408,6 +1470,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--keep-hold", action="store_true", help="keep a quick program's allocator hold when reopening")
     ap.add_argument("--root-missing", action="store_true", help="Manager only: the root is in no store")
     ap.add_argument("--unsealed", action="store_true", help="list unsealed programs (read-only)")
+    ap.add_argument("--all", action="store_true", help="with --unsealed: list every finished program without capping")
     ap.add_argument("--changed-since", metavar="MARK",
                     help="with --unsealed: reuse unchanged root reads since the previous answer's opaque MARK")
     ap.add_argument("--root-cache", metavar="PATH",

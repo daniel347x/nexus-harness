@@ -535,7 +535,7 @@ def test_a_manager_launch_form_refuses_a_missing_row_before_anything_starts(quic
         run(**flags)
     text = str(refused.value)
     assert text.startswith("❌ --row is required here") and where in text and "Nothing started." in text
-    assert "\n  IMPL.primary " in text and "\n  RESEARCH.measure " in text and "UNCLEAR" not in text   # the options
+    assert "\nIMPL: .primary," in text and "\nRESEARCH: .measure," in text and "UNCLEAR" not in text   # the options
     assert calls == []
 
 

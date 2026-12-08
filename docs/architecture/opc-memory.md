@@ -3,8 +3,8 @@
 **Beacon tags:** `opc-memory` (this page), with `opc-memory-time` for event dates and current reads
 ([diagram](opc-memory-time.md)), `opc-export` for the writer lock the memory shares ([diagram](opc-export.md)), and
 the Desk's own paths ([diagram](opc-desk.md)).
-**Drawn from:** `main` after P4 S10.1–S10.4 and S10.6 (before M1 and S10.5). This is the architecture as it is, faults
-included; it draws no planned fix.
+**Drawn from:** `main` after P4 S10 (S10.1–S10.6 landed, before M1; live move via `oc.sh export relocate --apply`).
+This is the architecture as it is, faults included; it draws no planned fix.
 **Scope:** where the memory keeps what it writes, who writes each store and under which lock, what the index's read
 entry does when it opens, and which reads or stores still grow with history. How search ranks and dates:
 `docs/memory.md` and `opc-memory-time.md`.
@@ -13,7 +13,7 @@ entry does when it opens, and which reads or stores still grow with history. How
 
 ```mermaid
 flowchart TB
-    subgraph NX["nexus-data/memory/ (Git; Windows disk via 9P until S10.5)"]
+    subgraph NX["nexus-data/memory/ (Git; ~/nexus-data on ext4 after live relocate)"]
         RUL["rulings/YYYY/MM/DD/DR-*.md + open-cards.json<br/>level 5, one file per ruling + kept open-card list"]
         CLM["claims topic files, horizon.md<br/>level 4"]
         MOD["desk-modes.yaml, README.md"]
@@ -66,7 +66,7 @@ flowchart TB
 | Store | Writers | Lock | Retention today |
 |---|---|---|---|
 | `nexus-data/memory/` (rulings, `open-cards.json`, claims, horizon, modes, README) | `gitwriter.drain` (invoked by `MemoryWriter.complete` and `oc_export` runs) for `oc_desk`, `claims`, `units`, and `oc_html` | `Repo.foreground()` blocking `writer.lock` with waiting mark (or export `Repo.bulk()`) | none: Git keeps every version |
-| `requests/active/` and `requests/done/` | `MemoryWriter.submit`, `gitwriter.drain`, `claim_delivery`, `record_dispatched`, `reconcile_delivery`, `resolve_delivery`, `advance_active` | `requests.lock` (never spans Git I/O or steer sends; strict order `run.lock → writer.lock → requests.lock`) | `done` pruned after 24 h; `failed` pruned after 7 days; `uncertain` retained in `active/` until reconciled or explicitly resolved (legacy `git-intent.json` read-only recovery remains until S10.5) |
+| `requests/active/` and `requests/done/` | `MemoryWriter.submit`, `gitwriter.drain`, `claim_delivery`, `record_dispatched`, `reconcile_delivery`, `resolve_delivery`, `advance_active` | `requests.lock` (never spans Git I/O or steer sends; strict order `run.lock → writer.lock → requests.lock`) | `done` pruned after 24 h; `failed` pruned after 7 days; `uncertain` retained in `active/` until reconciled or explicitly resolved |
 | `index.sqlite3` | `cmd_ingest` (all six levels, then embed), `mem embed`, `vectors.maintain`, `compact.run`; and every reader's open (below) | `ingest.lock` for ingest only (non-blocking: a second ingest skips); SQLite's own write lock, `timeout=10` s, for everyone | deletes only for corrections; nothing leaves by age |
 | `vectors/*.npy` | whichever process first scores a level whose cached matrix no longer matches: `search.search` (through `vectors.source`), or `vectors.maintain` (an explicit rebuild of all six) | none: temporary files, then `os.replace` | rebuilt whole on each generation change |
 | `desk-rulings.sqlite3` | `oc_desk.read_rulings` on `HEAD:memory/rulings` tree changes | SQLite WAL, `timeout=2` s (read-only WAL snapshot on warm hit; `BEGIN IMMEDIATE` tree-pinned reconciliation on miss; falls back to uncached batch read) | rebuildable cache synced incrementally by pinned tree and blob SHA; deleted rulings are removed atomically on sync |
@@ -131,11 +131,12 @@ detached ingest skips behind an active ingest lock.
   to the filesystem, and a read that grows with the level.
 - **Run folders and `ingest.log` still grow (until M1's trim).** `oc_desk.main` no longer scans run folders before
   writes, so historical folders no longer slow Desk commands, but they are not yet packed or trimmed by age.
-- **The Git working copy is still on E: behind 9P (until S10.5).** Commits through `gitwriter.drain` pay 9P latency
-  until S10.5 relocates `nexus-data` onto Linux ext4.
+- **The live Git working copy stays on E: behind 9P until the Manager runs `oc.sh export relocate --to ~/nexus-data --apply`.**
+  S10.5 is landed on `main` (with `gitwriter.recover` / `git-intent.json` deleted); commits move onto Linux ext4 once
+  that one quiet-moment move completes.
 
 Code: `scripts/memory/gitwriter.py` (`MemoryWriter`, `drain`, `claim_delivery`, `record_dispatched`,
-`reconcile_delivery`, `resolve_delivery`, `advance_active`, `migrate_unsynced_runs_once`, `recover`),
+`reconcile_delivery`, `resolve_delivery`, `advance_active`, `migrate_unsynced_runs_once`),
 `scripts/memory/l45_files.py` (`OPEN_CARDS_PATH`, `parse_open_cards`, `update_open_cards_bytes`,
 `bootstrap_open_cards_bytes`, `bootstrap_open_cards`), `scripts/memory/store.py` (`open_index`, `Index.commit`,
 `upsert_doc`), `scripts/memory/vectors.py` (`source`, `level_matrix`, `build_matrix`, `maintain`), `scripts/oc_mem.py`
