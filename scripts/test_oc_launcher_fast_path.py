@@ -145,6 +145,7 @@ def test_mem_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], e
         ("seat", ["list", "--program", "[ap:WIOHDG]"], False),
         ("seat", ["forks", "[ap:WIOHDG]"], False),
         ("seat", ["forks", "[ap:WIOHDG]", "--live"], False),
+        ("seat", ["forks", "[ap:WIOHDG]", "--all"], False),
         ("seat", ["fork-reads"], False),
         ("seat", ["fork-reads", "--group", "routing", "--fork", "cc-11111111", "--max", "30"], False),
         ("seat", ["--session", "375", "info", "agy-fe35dd39"], False),

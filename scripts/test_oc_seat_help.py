@@ -35,7 +35,7 @@ EXPECTED_FLAGS: dict[str, set[str]] = {
     "fork": {"--base", "--return-action", "--self", "--socket", "--return", "--note", "--max", "--allow-high-context",
              "--parent-seat", "--title", "--title-file", "--no-wait", "--timeout", "--force", "--variant", "--target",
              "--model", "--row", "--line", "--line-file", "--allow-gpt62", "--then-start", "--json"},
-    "forks": {"--live"},
+    "forks": {"--live", "--all"},
     "quick": {"--agent", "--socket", "--fork-self", "--forklift", "--doorbell", "--max", "--allow-high-context",
               "--login", "--fork-from", "--before", "--map", "--no-map", "--map-levels", "--program", "--parent-seat",
               "--helper", "--model", "--variant", "--target", "--title", "--title-file", "--no-wait", "--timeout",

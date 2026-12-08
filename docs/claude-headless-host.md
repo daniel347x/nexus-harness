@@ -2324,7 +2324,7 @@ Opus). Its first message is §9.6's text (`conductor_fork_prompt`; the quick var
 in `check_launch`); the quota applies. Refused in plain words: a Manager, worker, helper, base or fork; a Conductor
 the registry does not bind live; an unproved call; a host without `conductor_fork` (exit 8); an OpenCode Conductor
 only while `CONDUCTOR_FORK_OPENCODE_RELEASED` is False (released with the return doors: U3 P2, spec [ap:1AJIEE]
-§6.3). `oc_seat forks "[ap:ROOT]" [--live]` lists a program's Conductor forks;
+§6.3). `oc_seat forks "[ap:ROOT]" [--live] [--all]` lists a program's Conductor forks (live plus newest 10 finished by default);
 `fork --base` still refuses a Conductor base. When the base's current wake input is a lane-2 return of a program that
 has adopted the return loop (its policy's `return_loop: adopted` with stage 2 live), the same validated call instead
 transfers those delivered returns into the engine's serial handling action and, at that action's turn, launches its

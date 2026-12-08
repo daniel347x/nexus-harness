@@ -646,6 +646,50 @@ def test_forks_lists_a_programs_conductor_forks_and_live_keeps_the_running_ones(
     assert opencode == ["PROGRM", "PROGRM", "PROGRM"]
 
 
+def test_forks_caps_finished_to_newest_10_while_keeping_every_live_fork_and_all_flag(monkeypatch, capsys):
+    import oc_claude_view
+    import oc_manager_fork
+    members = {}
+    # One older live fork plus 12 finished forks
+    members["cc-live-old"] = {
+        "execution_id": "cc-live-old", "role": "worker", "owner": "host", "state": "ready",
+        "native_session_state": "running", "first_launched_at": NOW - 9000,
+        "labels": {"fork_source": "conductor", "returns": RET, "conductor_n": 7, "conductor_id": CON},
+    }
+    for i in range(12):
+        cid = f"cc-done-{i:02d}"
+        members[cid] = {
+            "execution_id": cid, "role": "worker", "owner": "gone", "state": "exited",
+            "first_launched_at": NOW - 5000 + i * 60,
+            "labels": {"fork_source": "conductor", "returns": RET, "conductor_n": 7, "conductor_id": CON},
+        }
+    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: object())
+    monkeypatch.setattr(oc_claude_view, "observer_call", lambda host: "call")
+    monkeypatch.setattr(oc_claude_view, "program_members", lambda call, core, known=(): members)
+    monkeypatch.setattr(oc_manager_fork, "program_forks", lambda core: [])
+
+    assert oc_seat.cmd_forks(SimpleNamespace(root=PROGRAM, live=False, all=False)) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 12  # 1 live + 10 newest finished + 1 cap line
+    assert lines[0].startswith("🍴 cc-live-old ") and lines[0].endswith("· live")
+    assert lines[1].startswith("🍴 cc-done-02 ") and lines[10].startswith("🍴 cc-done-11 ")
+    assert lines[-1] == "+2 more finished · --all"
+
+    # Exact cap boundary: 10 finished -> no cap line
+    members_10 = {k: v for k, v in members.items() if k not in ("cc-done-00", "cc-done-01")}
+    monkeypatch.setattr(oc_claude_view, "program_members", lambda call, core, known=(): members_10)
+    assert oc_seat.cmd_forks(SimpleNamespace(root=PROGRAM, live=False, all=False)) == 0
+    lines_10 = capsys.readouterr().out.splitlines()
+    assert len(lines_10) == 11 and not any("--all" in ln for ln in lines_10)
+
+    # --all shows all 13 with no cap line
+    monkeypatch.setattr(oc_claude_view, "program_members", lambda call, core, known=(): members)
+    assert oc_seat.cmd_forks(SimpleNamespace(root=PROGRAM, live=False, all=True)) == 0
+    lines_all = capsys.readouterr().out.splitlines()
+    assert len(lines_all) == 13 and lines_all[1].startswith("🍴 cc-done-00 ")
+    assert not any("--all" in ln for ln in lines_all)
+
+
 def cli(monkeypatch, *argv):
     monkeypatch.setattr(oc_seat.sys, "argv", ["oc_seat.py", *argv])
     out = io.StringIO()

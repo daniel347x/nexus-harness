@@ -5396,11 +5396,14 @@ def cmd_fork_return(a) -> int:
     return 0
 
 
+FORKS_LIMIT = 10
+
+
 # @beacon[
 #   id=oc-seat@cmd_forks,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat forks "[ap:ROOT]" [--live]`: a program's Conductor forks (labels fork_source conductor) across Claude members (oc_claude_view.program_members), Antigravity members (stored cards by indexed select on program; a host without select is refused, never listed whole), and once CONDUCTOR_FORK_OPENCODE_RELEASED its OpenCode sessions: id, base and number, returns, started, live or its state; --live keeps the busy ones. What a successor reads at its start (§10).,
+#   comment=`oc_seat forks "[ap:ROOT]" [--live] [--all]`: a program's Conductor forks (labels fork_source conductor) across Claude members (oc_claude_view.program_members), Antigravity members (stored cards by indexed select on program; a host without select is refused, never listed whole), and once CONDUCTOR_FORK_OPENCODE_RELEASED its OpenCode sessions: id, base and number, returns, started, live or its state; default keeps all live forks plus newest 10 finished via oc_common.cap_list (--all shows every historical fork; --live keeps only running ones). What a successor reads at its start (§10).,
 # ]
 def cmd_forks(a) -> int:
     """List the Conductor forks of one program, oldest first (contract [ap:CCKOJZ] §9.2's companion read)."""
@@ -5438,12 +5441,21 @@ def cmd_forks(a) -> int:
 
     def busy(r: dict) -> bool:
         return r["live"] if "live" in r else oc_backend.seat_busy(r)
+    ordered = sorted(rows, key=lambda r: r.get("first_launched_at") or 0)
+    footer = None
     if getattr(a, "live", False):
-        rows = [r for r in rows if busy(r)]
-    if not rows:
+        shown = [r for r in ordered if busy(r)]
+    elif getattr(a, "all", False):
+        shown = ordered
+    else:
+        live_rows = [r for r in ordered if busy(r)]
+        finished_rows = [r for r in ordered if not busy(r)]
+        shown_finished, footer = cap_list(finished_rows, FORKS_LIMIT, flag="--all", noun="finished", tail=True)
+        shown = sorted(live_rows + shown_finished, key=lambda r: r.get("first_launched_at") or 0)
+    if not shown:
         print(f"no {'live ' if getattr(a, 'live', False) else ''}Conductor forks of [ap:{core}]", flush=True)
         return 0
-    for r in sorted(rows, key=lambda r: r.get("first_launched_at") or 0):
+    for r in shown:
         labels = r.get("labels") or {}
         n, at = labels.get("conductor_n"), r.get("first_launched_at")
         started = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(at)) if isinstance(at, (int, float)) else "?"
@@ -5451,6 +5463,8 @@ def cmd_forks(a) -> int:
               + (f" (Conductor -{n:03d})" if type(n) is int else "")
               + f" · returns: {_fork_returns(r)} · started {started} · "
               + ("live" if busy(r) else str(r.get("state") or "ended")), flush=True)
+    if footer:
+        print(footer, flush=True)
     return 0
 
 
@@ -7955,10 +7969,11 @@ def parser() -> argparse.ArgumentParser:
     f.add_argument("--json", action="store_true", help="emit trailing Contract C JSON receipt")
     f.set_defaults(fn=cmd_fork)
     fo = sub.add_parser("forks", help="list a program's Conductor forks",
-                        description="List a program's Conductor forks (id, base, returns, started, state).",
+                        description="List a program's Conductor forks (live + newest 10 finished by default; --live, --all).",
                         epilog="Docs: docs/claude-headless-host.md · docs/conductor-forks.md.")
     fo.add_argument("root", help="program root handle (\"[ap:ROOT]\")")
     fo.add_argument("--live", action="store_true", help="only forks still running")
+    fo.add_argument("--all", action="store_true", help="show every historical fork")
     fo.set_defaults(fn=cmd_forks)
     q = sub.add_parser("quick", help="start a quick worker/helper or --fork-self",
                        description="Start a quick worker/helper (--agent --socket), --fork-from worker, or Manager --fork-self.",
