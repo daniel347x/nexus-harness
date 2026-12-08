@@ -63,7 +63,7 @@ flowchart TB
     N --> M
     M --> NR
     NR --> A
-    A --> V["Browser assets at /src/companion/C/... and /src/nexus/N/...<br/>retained tabs still get immutable materialized C1/N1; unknown commit 404"]
+    A --> V["Browser assets at /src/companion/C/... and /src/nexus/N/...<br/>a pruned commit on main's history is materialized again; any other is 404"]
 
     NG["GitHub NEXUS refs/heads/main"]
     ND["Existing Windows NEXUS daemon deployment D<br/>unchanged; independent package_commit"]
@@ -106,7 +106,7 @@ flowchart TB
 | `scripts/source_entry.sh --prepare` | Creates user-owned `/var/lib/opencode-companion/runtime` and `blobs/` before any Git lookup | Idempotent directory ownership (`0755`); zero runtime `sudo` afterwards |
 | `oc.sh claude_restart` / `claude_restart.sh` | Refreshes companion `origin/main` on physical restart; binds `recipe['target_source']` once before any stop (`--status`/`--operations`/`--recover` stay local) | `Host.__init__`, `host-start-receipt.json` and `health` attest `source`; `service_evidence` rejects missing or mismatched commits; `--recover` materializes recorded target commit; warm adoption preserves native `launch.json` snapshots |
 | `claude_host.sh`, `oc_seat.sh`, `oc_measure.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`, `start_after_reboot.sh` | Local `origin/main` (zero per-tick network coupling); seat/measure/self-resume/map wrappers keep canonical checkout cwd while execing absolute bound `$_BOUND_SCRIPTS/oc_*.py` | `start_after_reboot.sh` calls canonical NEXUS `Start-WorkflowyNexusDaemon.ps1`; `seat_prompt.py` emits canonical `stable_entry` paths |
-| `transcription-pane/start.sh restart` | Refreshes both companion (`C`) and NEXUS (`N`) `origin/main` before quiet wait or stop; passes `--nexus-commit N`. Required for server-executing Python changes (and any browser/NEXUS change paired with them) and to fetch GitHub-side merges; pure browser-only companion changes (`transcription-pane/static/*`, shared watcher JS, Help content) and local NEXUS renderer updates go live on reload without restarting the server | `GET /api/pane-quiet` attests startup `companion_source` (`C0`) and `nexus_source` (`N0`) plus additive `page_source` (`served_*`, `latest_*`, `restart_required`, `changed_server_files`); `pane_quiet.py --expect-companion --expect-nexus` verifies startup commits; HTML routes select newest compatible `(C1, N1)` or hold paired `(C0, N0)` with a compact expandable amber title-bar notice (`page-source.js`); retained tabs fetch already-materialized commits immutably (404 for unknown commits) |
+| `transcription-pane/start.sh restart` | Refreshes both companion (`C`) and NEXUS (`N`) `origin/main` before quiet wait or stop; passes `--nexus-commit N`. Required for server-executing Python changes (and any browser/NEXUS change paired with them) and to fetch GitHub-side merges; pure browser-only companion changes (`transcription-pane/static/*`, shared watcher JS, Help content) and local NEXUS renderer updates go live on reload without restarting the server | `GET /api/pane-quiet` attests startup `companion_source` (`C0`) and `nexus_source` (`N0`) plus additive `page_source` (`served_*`, `latest_*`, `restart_required`, `changed_server_files`); `pane_quiet.py --expect-companion --expect-nexus` verifies startup commits; HTML routes select newest compatible `(C1, N1)` or hold paired `(C0, N0)` with a compact expandable amber title-bar notice (`page-source.js`); retained tabs fetch commit-addressed assets immutably (a pruned commit on `main`'s history is materialized again; any other is 404) |
 | `restart_oc_server.sh` (`--activate`, `--warm`, guarded) & `oc_upgrade.sh` (real upgrade / `--rollback`) | Refreshes companion `origin/main` (`--check` stays checkout-local with zero tracked writes; `oc_upgrade.sh --check` stays local); renders manager agents in memory; removes the 11 legacy copied companion plugins; configures `<C>/plugins` directory package in `opencode.json` | Throwaway probe and live activation/replacement verify `POST /api/rpc/opencode-companion.source/status` (all 11 plugins, `plugin_dir`, `companion_source.commit`, plus honest `mcp_fetch_wrapper_source` lag reporting) |
 | `proxy/oc_payload_proxy.sh restart` | Refreshes companion `origin/main` before SO_REUSEPORT handoff; cross-commit `owned()` recognizes prior commit and legacy paths | `GET http://127.0.0.1:4097/_proxy/status` attests successor `source.commit`; draining predecessors retain their startup source |
 | `oc.sh engine restart` & keeper (`oc-engine.service`) | Refreshes companion `origin/main` before capture and `systemctl restart`; all 13 systemd unit generators emit canonical `stable_entry` `oc.sh` | Keeper heartbeat `steps` JSON and `oc.sh engine status --json` report `source` cross-checked against `/proc/<MainPID>/cmdline` |
@@ -163,7 +163,7 @@ flowchart TB
         AStart["main(): pins startup httpd.companion_source=C0<br/>httpd.nexus_source=N0, httpd.source_store"]
         APlan["Handler._dispatch -> _page_source_plan (HTML_ROUTE_MAP)<br/>compares server Python closure (transcription-pane/*.py + transitive scripts/**/*.py + sys.modules) C0 vs C1<br/>unchanged -> serve (C1, N1) | server+UI/NEXUS changed -> hold (C0, N0) + meta notice<br/>honors materialized compatible ?_c=&_n= for post-activation iframe coherence"]
         ANotice["page-source.js (desktop title bar / /m warning stack)<br/>compact amber restart notice on meta mismatch; frameUrl() pins iframes"]
-        AAsset["_companion_asset_file & _nexus_md_file<br/>_resolve_commit_root serves C1/N1 and retained C0/N0 immutably"]
+        AAsset["_companion_asset_file & _nexus_md_file<br/>_resolve_commit_root: a pruned commit on main's history is materialized again; any other is 404"]
         AQuiet["/api/pane-quiet: reports startup C0/N0 + additive page_source"]
         APinnedApp["Pinned to C0: in-process manager.py (+ New Manager)<br/>& child CLI bridges"]
     end
@@ -196,8 +196,8 @@ flowchart TB
 | Resident service / caller | Snapshot file(s) read | Owning symbol / path | Disposition | Mechanism / reason |
 |---|---|---|---|---|
 | **Manager App** (`server.py`) | `transcription-pane/static/{index,m,m-programs,sessions,tokens,glimpse}.html` | `Handler._dispatch` via `_page_source_plan` | **Covered** | Resolves `(C1, N1)` via `source_store.latest_published`; serves `(C1, N1)` when running `C0`'s server-executing Python closure is unchanged, or holds paired `(C0, N0)` with `<meta>` notice when server and browser/NEXUS assets both changed; honors compatible materialized `?_c=&_n=` iframe pins |
-| **Manager App** (`server.py`) | `transcription-pane/static/*` (incl. `help-content.js`, `page-source.js`, CSS/JS, `dictation-worklet.js`, `m.webmanifest`) & shared watcher JS (`tool-record-text.js`, `tool-preview-core.js`) | `Handler._companion_asset_file` via `_resolve_commit_root` | **Covered** | Follows HTML's stamped `/src/companion/<C>/` commit; `_resolve_commit_root` serves any materialized commit immutably with zero Git I/O |
-| **Manager App** (`server.py`) | `workflowy-glimpse-cache/*` (allowlisted `NEXUS_MD_FILES` + `katex/fonts/*`) | `Handler._nexus_md_file` via `_resolve_commit_root` | **Covered** | Follows HTML's stamped `/src/nexus/<N>/` commit from `latest_published("workflowy-nexus-mcp-tools")`, paired with companion on server mismatch (`NEXUS_MD_FILES` allowlist stays in `server.py`, so adding an allowlist entry triggers the server-closure gate) |
+| **Manager App** (`server.py`) | `transcription-pane/static/*` (incl. `help-content.js`, `page-source.js`, CSS/JS, `dictation-worklet.js`, `m.webmanifest`) & shared watcher JS (`tool-record-text.js`, `tool-preview-core.js`) | `Handler._companion_asset_file` via `_resolve_commit_root` | **Covered** | Follows HTML's stamped `/src/companion/<C>/` commit; `_resolve_commit_root` serves materialized commits immutably and rematerializes pruned commits on local `origin/main`'s history (404 otherwise) |
+| **Manager App** (`server.py`) | `workflowy-glimpse-cache/*` (allowlisted `NEXUS_MD_FILES` + `katex/fonts/*`) | `Handler._nexus_md_file` via `_resolve_commit_root` | **Covered** | Follows HTML's stamped `/src/nexus/<N>/` commit from `latest_published("workflowy-nexus-mcp-tools")`, paired with companion on server mismatch (`_resolve_commit_root` rematerializes pruned `origin/main` commits; `NEXUS_MD_FILES` allowlist stays in `server.py`, so adding an allowlist entry triggers the server-closure gate) |
 | **Engine keeper → Desk offer** | `scripts/oc.sh` → `oc_desk.py` | `scripts/engine/seats/batch.py::LAUNCHER` (`_desk`) | **Covered** | Uses `published_source.stable_entry("scripts/oc.sh", origin=__file__)` so detached Desk offers re-enter `source_entry.sh` → newest local `origin/main` (`C1`) |
 | **Memory / Engine seats** | `agents/memory/<kind>.md` (`desk`, `proxy`, `claim-writer`, `engine-daily`) | `scripts/memory/seats.py::start_seat` | **Covered** | Resolves via `published_source.latest_published_root(__file__)` when `repo_root` is omitted |
 | **Claim writer** | `agents/memory/claim-extract.md` | `scripts/memory/claims.py::_start_run` | **Covered** | Resolves via `published_source.latest_published_root(__file__)` (honoring test-monkeypatched `REPO`) |
@@ -217,61 +217,72 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    Mat["SourceStore.materialize<br/>a cache miss for one published commit"]
-    subgraph Store["/var/lib/opencode-companion/runtime, ext4, owned by the user"]
-        Blobs[("blobs/‹2 hex›/‹oid›.‹mode›<br/>one file per Git blob and mode")]
-        Staging[(".staging-‹commit›-‹pid›-‹token›/<br/>while one materialize runs")]
-        Tree[("opencode-companion/‹commit›/<br/>every tracked file a hard link into blobs/<br/>.published-source.json, two live-data symlinks,<br/>and the __pycache__ files of whatever runs from it")]
-        NTree[("workflowy-nexus-mcp-tools/‹commit›/<br/>the workflowy-glimpse-cache subtree only")]
+    Mat["SourceStore.materialize<br/>a vanished blob is fetched again, once"]
+    Res["every resolver sets the tree's manifest time before it returns a root:<br/>materialize, materialized_root, select_published, latest_published"]
+    subgraph Store["/var/lib/opencode-companion/runtime"]
+        Blobs[("blobs/")]
+        Tree[("‹repository›/‹commit›/")]
+        Pruning[(".pruning-‹commit›-‹pid›/ and .staging-…")]
     end
-    subgraph Pins["What still reads a tree after it was made"]
-        Proc["processes started from it: the Claude host, the App,<br/>the proxy, the keeper, every running oc.sh command<br/>and background wait (command line, working folder, lazy imports)"]
-        OCfg["~/.config/opencode/opencode.json:<br/>‹commit›/plugins is OpenCode's plugin folder,<br/>and the delete guard's bridge runs from that tree"]
-        Mcp["every Claude generation's run folder: mcp.json names<br/>‹commit›/scripts/claude_context_mcp.py; a resume or fork<br/>reuses those bytes with only the Workflowy endpoint migrated"]
-        Tabs["retained browser tabs: /src/companion/‹commit›/<br/>and /src/nexus/‹commit›/ (an absent commit answers 404)"]
-        Recipe["a restart recipe's target commit<br/>(recovery materializes it again)"]
+    subgraph Holds["What keeps a tree"]
+        Stamp["resolved within 24 hours: its manifest time"]
+        Proc["a live process: its command line or its working folder names the tree"]
+        OCfg["opencode.json: ‹commit›/plugins"]
     end
-    Rm["Removal today: materialize deletes its own<br/>staging folder, nothing else"]
+    subgraph Heals["What makes one again on a miss"]
+        Entry["every oc.sh call and unit tick"]
+        Resume["a Claude resume or fork:<br/>mcp.json names the running host's tree"]
+        App["the App: a tab's asset of a pruned commit on main's history"]
+        Recipe["a restart recipe's target"]
+    end
+    Gate{"the host advertises context_tool_rebind<br/>and the App's loaded commit holds S11.4?"}
+    Prune["SourceStore.prune, daily, in oc-census.service<br/>one rename; the manifest time read again on the renamed folder;<br/>then delete, or rename back; blobs with one link, a day old"]
+    Rec[("runtime-prune/status.json, read as runtime:prune")]
     Mat --> Blobs
-    Mat --> Staging -->|"os.rename, atomic"| Tree
-    Mat --> NTree
-    Staging --> Rm
+    Mat --> Tree
+    Res --> Tree
+    Tree --> Stamp
     Tree --> Proc
     Tree --> OCfg
-    Tree --> Mcp
-    Tree --> Tabs
-    Tree --> Recipe
+    Holds -->|"kept"| Prune
+    Gate -->|"not yet: nothing removed, waiting: host or app"| Rec
+    Gate -->|"yes, and latched"| Prune
+    Prune -->|"every other tree"| Pruning
+    Prune --> Rec
+    Heals --> Mat
 ```
 
-- **One tree per published commit that anything loads.** Every `oc.sh` call and every unit
-  tick resolves the local `origin/main` and materializes it on a miss, so on a busy day the
-  store gains a tree for nearly every commit that reaches `main`.
-- **A tree's tracked files cost directory entries only;** its bytes are in the shared
-  `blobs/` pool. What a tree owns alone is its bytecode: Python writes `__pycache__/*.pyc`
-  into the tree it runs from, and no other tree shares those files. Most units set
-  `PYTHONDONTWRITEBYTECODE=1`; `oc-vitals.service` deliberately does not (its comment: the
-  cached bytecode keeps each minute's run fast), and an agent's own `oc.sh` calls do not, so
-  nearly every tree ends up with a full set.
-- **Nothing prunes.** No code removes a commit tree, its bytecode, or a blob no tree links
-  any more. The census maps the store as `store:runtime-source`; its walk stops at the
-  200,000-entry ceiling, so the line reads partial and understates the store.
-- **A tree is not dead when its commit is old.** The pins in the diagram outlive the commit:
-  a resident process keeps importing from its startup tree; OpenCode keeps its plugin folder
-  until its next activation; a Claude conversation's context tool is started from the tree
-  its generation was launched on for as long as that conversation can be resumed; a retained
-  browser tab keeps fetching its commit's assets. `launch.json`'s `companion_source.root`
-  records the tree for attestation and is not read back to load code.
-- **A blob is not dead when one tree drops it.** `materialize` decides which blobs it still
-  needs by checking the pool, then links them; a blob removed between that check and the
-  link fails the materialization of a new commit.
+- **One tree per published commit that anything loads, bounded daily by `SourceStore.prune`.**
+  Every `oc.sh` call and every unit tick resolves local `origin/main` and materializes it on a
+  miss, and every resolver (`materialize`, `materialized_root`, `select_published`,
+  `latest_published`) stamps the tree's `.published-source.json` manifest mtime to now before
+  returning a root.
+- **A tree's tracked files cost directory entries only;** its bytes live in the shared `blobs/`
+  pool, while each tree owns its own Python `__pycache__/*.pyc` bytecode. `SourceStore.prune`
+  runs daily in `oc-census.service` (`oc.sh source prune --worktrees`, non-blocking `flock` on
+  `runtime/.prune.lock`), keeping every tree resolved within 24 hours, every companion or NEXUS
+  tree named in any live process's `/proc/<pid>/cmdline` or `cwd` (this user), and the tree
+  named in `~/.config/opencode/opencode.json`'s `plugins`.
+- **Partner-gated before first prune:** `SourceStore.prune` removes no published tree until the
+  Claude host's `health.implemented` advertises `context_tool_rebind` (S11.3, so Claude resumes
+  and forks rebind `mcp.json` to the running host's tree) AND the Manager App's
+  `/api/pane-quiet` `companion_source.commit` contains S11.4 commit `1d0394b2` (so retained
+  tabs rematerialize pruned `origin/main` commits on demand). Until both are observed it
+  records `waiting: "host"` / `"app"` / `"host,app"` in `runtime-prune/status.json`; once both
+  are seen, readiness latches.
+- **Race-safe removal and blob retry:** Every unkept tree is renamed to
+  `.pruning-<commit>-<pid>`, its manifest mtime is re-read on the renamed inode (renamed back
+  if a concurrent resolver touched it unless a fresh materialization took its name), and only
+  otherwise deleted; dead-PID `.pruning-`/`.staging-` folders older than 1 hour are reaped;
+  single-link (`st_nlink == 1`) blobs with `ctime` > 24 hours are pruned last. In
+  `SourceStore.materialize` (S11.2), a `FileNotFoundError` on `os.link` refetches that blob
+  from Git and retries once.
+- **Census coverage:** `store:runtime-source` runs with its own 2,000,000-entry walk ceiling
+  (4 GB windowed line, judged a week after S11), paired with status line `runtime:prune`
+  reading `~/.local/state/opencode-companion/runtime-prune/status.json`.
 - **Root installs** keep one folder per installed commit under
   `/usr/local/lib/oc-tripwire/commits/` and `/usr/local/lib/oc-memory-cap/commits/`. They
   grow only at an install, and nothing removes an old one.
-
-Measured on 2026-12-08, about 09:50 UTC, 2.3 days after the store's first tree: 278
-companion trees (109, 140 and 29 by day) and 4 NEXUS trees; `blobs/` 240 MB; three sampled
-trees each held 9.4 to 12.6 MB of bytecode of their own (170 to 223 files); 273 of 278 trees
-held bytecode; live processes named 11 distinct trees.
 
 ## Which Python runs it
 

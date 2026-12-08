@@ -164,10 +164,15 @@ def _journal_usage():
     return out
 
 
-class _Trees:
-    """One metadata walk per outer root, bounded by walk_ceiling entries per folder budget."""
+def _line_ceiling(line, default=WALK_ENTRY_CEILING):
+    value = line.get("ceiling")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else default
 
-    def __init__(self, roots, targets, *, walk_ceiling=WALK_ENTRY_CEILING):
+
+class _Trees:
+    """One metadata walk per outer root, bounded by per-line or default walk_ceiling entries per folder budget."""
+
+    def __init__(self, roots, targets, *, walk_ceiling=WALK_ENTRY_CEILING, path_ceilings=None):
         self.sizes = {}
         self.counts = {}
         self.errors = {}
@@ -175,6 +180,7 @@ class _Trees:
         self.top_children = {}
         self.entries = []
         self.walk_ceiling = walk_ceiling
+        self.path_ceilings = dict(path_ceilings or {})
         root_set = set(roots)
         target_set = set(targets)
         wanted = root_set | target_set
@@ -183,7 +189,7 @@ class _Trees:
             if not any(_under(path, parent) for parent in outer):
                 outer.append(path)
 
-        def walk(path, *, top_root=None, budget=None, budget_owner=None, seen=None):
+        def walk(path, *, top_root=None, budget=None, budget_owner=None, budget_limit=None, seen=None):
             if seen is None:
                 seen = set()
             is_container_root = path in root_set and path not in target_set
@@ -192,6 +198,7 @@ class _Trees:
             if starts_budget:
                 budget = [0, False]
                 budget_owner = path
+                budget_limit = self.path_ceilings.get(path, walk_ceiling)
             try:
                 st = path.lstat()
                 is_link = path.is_symlink()
@@ -215,7 +222,7 @@ class _Trees:
                         sub = Path(child.path)
                         sub_own_budget = is_container_root or sub in target_set
                         if not sub_own_budget:
-                            if budget[0] >= walk_ceiling:
+                            if budget[0] >= budget_limit:
                                 budget[1] = True
                                 self.truncated.add(budget_owner)
                                 break
@@ -225,6 +232,7 @@ class _Trees:
                             top_root=path if path in root_set else None,
                             budget=None if sub_own_budget else budget,
                             budget_owner=None if sub_own_budget else budget_owner,
+                            budget_limit=None if sub_own_budget else budget_limit,
                             seen=seen,
                         )
                         count += 1 + sub_count
@@ -547,7 +555,7 @@ def _workflowy_primary():
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure the one P4 rev 2.8 limits table at idle priority: SQLite headers (incl. store:neon-index with saved .db count and health.antigravity.native), 200k-entry-bounded hardlink-deduped folder walks (incl. ~/oc-worktrees, store:runtime-source, store:claude-side, memory vectors/state), process RSS, journalctl disk usage, owners' records (S1/S4/S8/M1/S10/C11.1/S6), backup units and vitals. Slow 9P outside-root lines report cached weekly figures with their dates instead of stalling the daily run.,
+#   comment=Measure the one P4 limits table at idle priority: SQLite headers (incl. store:neon-index with saved .db count and health.antigravity.native), hardlink-deduped folder walks bounded by default 200k or per-line ceiling (e.g. store:runtime-source at 2M, incl. ~/oc-worktrees, store:claude-side, memory vectors/state), process RSS, journalctl disk usage, owners' records (S1/S4/S8/M1/S10/S11 runtime:prune/C11.1/S6), backup units and vitals. Slow 9P outside-root lines report cached weekly figures with their dates instead of stalling the daily run.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None,
             walk_ceiling=WALK_ENTRY_CEILING):
@@ -583,19 +591,28 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
             if repo_path is not None:
                 class_paths[line["id"]] = [repo_path]
     targets = []
+    path_ceilings = {}
     for line in lines:
         if line["kind"] != "tree":
             continue
         spec_type = (line.get("source") or {}).get("type")
         if spec_type == "weekly_tree":
             continue
+        line_ceiling = line.get("ceiling")
+        has_custom_ceiling = isinstance(line_ceiling, int) and not isinstance(line_ceiling, bool) and line_ceiling > 0
         if spec_type == "nexus_data":
             repo_path = nexus_paths.get(line["id"])
             if repo_path is not None and not _is_slow_9p(repo_path):
                 targets.append(repo_path)
+                if has_custom_ceiling:
+                    path_ceilings[repo_path] = max(path_ceilings.get(repo_path, 0), line_ceiling)
             continue
-        targets.extend([*_paths(line, home), *_paths(line, home, "exclude")])
-    trees = _Trees(roots, targets, walk_ceiling=walk_ceiling)
+        line_paths = _paths(line, home)
+        targets.extend([*line_paths, *_paths(line, home, "exclude")])
+        if has_custom_ceiling:
+            for p in line_paths:
+                path_ceilings[p] = max(path_ceilings.get(p, 0), line_ceiling)
+    trees = _Trees(roots, targets, walk_ceiling=walk_ceiling, path_ceilings=path_ceilings)
     activations = dict(previous.get("activations") or {})
     activations.update(cache.get("activations") or {})
     activation_names = {(line.get("judged_from") or {}).get("activation") for line in lines
@@ -625,7 +642,7 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
     for line in lines:
         spec = line.get("source") or {}
         spec_type = spec.get("type")
-        if spec.get("path") and spec_type in {"daily_record", "map", "workflowy", "nexus_write", "nexus_view"}:
+        if spec.get("path") and spec_type in {"daily_record", "runtime_prune", "map", "workflowy", "nexus_write", "nexus_view"}:
             record = _json(_path(spec["path"], home))
             records[line["id"]] = record
             if record and epoch(record.get("at")) is not None:
@@ -659,7 +676,8 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                                    missing="no weekly outside-root reading yet")
             elif kind == "hybrid_tree":
                 excludes = _paths(line, home, "exclude")
-                daily = _tree_reading(trees, paths, excludes, walk_ceiling=walk_ceiling, include_largest=True)
+                line_ceiling = _line_ceiling(line, walk_ceiling)
+                daily = _tree_reading(trees, paths, excludes, walk_ceiling=line_ceiling, include_largest=True)
                 weekly = (previous.get("weekly") or {}).get(line["id"])
                 weekly_paths = [str(p) for p in _paths(line, home, "weekly_paths")]
                 daily_bytes = daily.get("value")
@@ -680,7 +698,7 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                         reading["largest_folders"] = sorted(dedup.values(), key=lambda r: (-r["bytes"], r["name"]))[:10]
                     if weekly.get("partial"):
                         reading["partial"] = True
-                        reading["walk_ceiling"] = weekly.get("walk_ceiling", walk_ceiling)
+                        reading["walk_ceiling"] = weekly.get("walk_ceiling", line_ceiling)
                     if weekly.get("entry_count") is not None:
                         reading["weekly_entry_count"] = weekly["entry_count"]
                 else:
@@ -691,7 +709,7 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 if status_record and "churn_7d" in status_record:
                     reading["churn_7d"] = status_record["churn_7d"]
                 if repo_path is not None and not _is_slow_9p(repo_path):
-                    reading.update(_tree_reading(trees, [repo_path], walk_ceiling=walk_ceiling))
+                    reading.update(_tree_reading(trees, [repo_path], walk_ceiling=_line_ceiling(line, walk_ceiling)))
                     reading["measured_mode"] = "daily"
                 else:
                     weekly = (previous.get("weekly") or {}).get(line["id"])
@@ -744,6 +762,24 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                                rule={**(record or {}), "daily": True})
                 if record is None:
                     reading["missing"] = "owner has not published its status record"
+            elif kind == "runtime_prune":
+                record = records.get(line["id"])
+                reading.update(value=epoch((record or {}).get("at")), record=record,
+                               rule={**(record or {}), "daily": True})
+                if record is None:
+                    reading["missing"] = "owner has not published its status record"
+                else:
+                    unknown_wt = record.get("worktrees_unknown")
+                    if isinstance(unknown_wt, int) and unknown_wt > 0:
+                        prev_line = next((r for r in (previous.get("lines") or []) if r.get("id") == line["id"]), None)
+                        prev_since = (prev_line or {}).get("worktrees_unknown_since")
+                        reading["worktrees_unknown_since"] = prev_since if epoch(prev_since) is not None else stamp(now)
+                        reading["worktrees_unknown"] = unknown_wt
+                    else:
+                        reading["worktrees_unknown_since"] = None
+                        reading["worktrees_unknown"] = unknown_wt if isinstance(unknown_wt, int) else 0
+                    if record.get("worktrees_unknown_largest"):
+                        reading["largest_folders"] = record["worktrees_unknown_largest"]
             elif kind == "workflowy":
                 record = records.get(line["id"])
                 reading.update(value=(record or {}).get("text_bytes"), record=record)
@@ -854,7 +890,7 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
             elif line["kind"] == "tree":
                 excludes = _paths(line, home, "exclude")
                 reading.update(_tree_reading(
-                    trees, paths, excludes, walk_ceiling=walk_ceiling,
+                    trees, paths, excludes, walk_ceiling=_line_ceiling(line, walk_ceiling),
                     include_largest=line["id"].startswith("scratch:") or line["id"] == "store:runtime-source",
                 ))
             elif line["kind"] == "file":
@@ -936,15 +972,27 @@ def _causes(line, now, baseline):
                 "matches", "unknown", "primary", "wal_bytes", "page_count", "live_pages",
                 "freelist_count", "free_bytes", "saved_conversations", "native", "partial",
                 "entry_count", "walk_ceiling", "churn_7d", "largest_folders", "daily_bytes",
-                "weekly_bytes", "weekly_measured_at", "measured_mode", "system_bytes", "user_bytes"):
+                "weekly_bytes", "weekly_measured_at", "measured_mode", "system_bytes", "user_bytes",
+                "worktrees_unknown", "worktrees_unknown_since"):
         if key in line:
             detail[key] = line[key]
     spec = line.get("source") or {}
     kind = spec.get("type")
     if line.get("partial"):
         found.append("walk_ceiling")
-    if kind == "daily_record":
+    if kind in {"daily_record", "runtime_prune"}:
         found += _rule_reasons(line.get("rule"), now)
+    if kind == "runtime_prune":
+        rec = line.get("record") or {}
+        unknown_wt = rec.get("worktrees_unknown")
+        if isinstance(unknown_wt, int) and unknown_wt > 0:
+            since = epoch(line.get("worktrees_unknown_since"))
+            limit_days = limit.get("worktrees_unknown_days", 7) if isinstance(limit, dict) else 7
+            if since is not None and now - since >= limit_days * DAY:
+                found.append("over_line")
+                detail["worktrees_unknown"] = unknown_wt
+                if rec.get("worktrees_unknown_largest"):
+                    detail["largest_folders"] = rec["worktrees_unknown_largest"]
     elif kind == "nexus_write":
         record = line.get("record") or {}
         if record.get("ok") is False:
@@ -1023,15 +1071,16 @@ def _causes(line, now, baseline):
 #   id=oc-census@judge,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Judge each limits line by its way and observed activation clock, retaining keyed causes in the report; unobserved legs read pending activation. Folders past the 200,000-entry walk ceiling read partial and raise walk_ceiling once; S10 lines check nexus:write/nexus:view and temporary_in_git. Windowed stores check their rule, slow stores alone check growth and projection; unknown never clears an open cause. Only a literal after_arrival true on the line enters item detail.,
+#   comment=Judge each limits line by its way and observed activation clock, retaining keyed causes in the report; unobserved legs read pending activation. Folders past their walk ceiling (default 200,000 or per-line ceiling) read partial and raise walk_ceiling once; S10 lines check nexus:write/nexus:view and temporary_in_git; S11 runtime:prune checks staleness, failure and week-long worktrees_unknown. Windowed stores check their rule, slow stores alone check growth and projection; unknown never clears an open cause. Only a literal after_arrival true on the line enters item detail.,
 # ]
 def judge(config, measured, *, previous=None, history=(), now=None):
     """Derive keyed causes and the intake detail, including only an explicitly declared arrival flag."""
     now = time.time() if now is None else now
     previous = previous or {}
     old_items = {tuple(item["key"]): item for item in previous.get("items", [])}
+    sorted_history = sorted(history, key=lambda r: epoch(r["at"]) or 0)
     past = {}
-    for report in sorted(history, key=lambda r: epoch(r["at"]) or 0):
+    for report in sorted_history:
         at = epoch(report["at"])
         if at is not None and at <= now - 7 * DAY:
             for line in report["lines"]:
@@ -1040,6 +1089,26 @@ def judge(config, measured, *, previous=None, history=(), now=None):
     items, lines = [], []
     for raw in measured["lines"]:
         line = dict(raw)
+        if (line.get("source") or {}).get("type") == "runtime_prune":
+            rec = line.get("record") or {}
+            unknown_wt = rec.get("worktrees_unknown")
+            if isinstance(unknown_wt, int) and unknown_wt > 0 and epoch(line.get("worktrees_unknown_since")) is None:
+                prev_row = next((r for r in (previous.get("lines") or []) if r.get("id") == line["id"]), None)
+                inferred = (prev_row or {}).get("worktrees_unknown_since")
+                if epoch(inferred) is None:
+                    for h_report in reversed(sorted_history):
+                        h_at = epoch(h_report.get("at"))
+                        if h_at is None or h_at > now:
+                            continue
+                        h_row = next((r for r in (h_report.get("lines") or []) if r.get("id") == line["id"]), None)
+                        if h_row is None:
+                            continue
+                        h_unknown = (h_row.get("record") or {}).get("worktrees_unknown")
+                        if isinstance(h_unknown, int) and h_unknown > 0:
+                            inferred = h_row.get("worktrees_unknown_since") or h_report.get("at")
+                        else:
+                            break
+                line["worktrees_unknown_since"] = inferred if epoch(inferred) is not None else stamp(now)
         start = _judged_at(line, measured.get("activations") or {})
         line["judged_at"] = stamp(start) if start else None
         if start is None:
@@ -1259,8 +1328,9 @@ def weekly_outside(config, *, home=None, now=None, walk_ceiling=WALK_ENTRY_CEILI
         if not paths:
             continue
         excludes = _paths(line, home, "exclude")
-        trees = _Trees([], [*paths, *excludes], walk_ceiling=walk_ceiling)
-        reading = _tree_reading(trees, paths, excludes, walk_ceiling=walk_ceiling, include_largest=True)
+        line_ceiling = _line_ceiling(line, walk_ceiling)
+        trees = _Trees([], [*paths, *excludes], walk_ceiling=line_ceiling)
+        reading = _tree_reading(trees, paths, excludes, walk_ceiling=line_ceiling, include_largest=True)
         reading["measured_at"] = measured_at
         results[line["id"]] = reading
     return results

@@ -95,6 +95,9 @@ case "$_OC_NAME" in
   freeze|unfreeze|frozen|pin|unpin|release) set -- "$_OC_NAME" "$@"; _OC_NAME=freeze ;;
 esac
 _OC_SCRIPT="$_OC_HERE/oc_${_OC_NAME}.py"
+if [ "$_OC_NAME" = "source" ]; then
+  _OC_SCRIPT="$_OC_HERE/published_source.py"
+fi
 [ -f "$_OC_SCRIPT" ] || { echo "oc.sh: no script oc_${_OC_NAME}.py in $_OC_HERE (run oc.sh with no arguments for the list)" >&2; exit 2; }
 
 # Recognise only complete, known peek options with exactly one --sid and no positional program.
@@ -181,7 +184,8 @@ fi
 # net_sysctl is a setup step: it must run on a machine with nothing else installed yet.
 # venv builds and inspects the companion venv itself, so it must run on system python3 with no venv present.
 # vitals runs every minute: its stdlib Workflowy client finds the token and daemon itself.
-if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_NAME" = "prose_probe" ] || [ "$_OC_NAME" = "backup" ] || [ "$_OC_NAME" = "tripwire" ] || [ "$_OC_NAME" = "delete_guard" ] || [ "$_OC_NAME" = "net_sysctl" ] || [ "$_OC_NAME" = "venv" ] || [ "$_OC_NAME" = "vitals" ] || [ "$_OC_NAME" = "neon_switch" ] || [ "$_OC_FAST_PEEK" -eq 1 ] || [ "$_OC_FAST_MEM" -eq 1 ] || [ "$_OC_FAST_SEAT" -eq 1 ] || [ "$_OC_ARCHIVE_LOCAL" -eq 1 ] || [ "$_OC_MEMORY_LOCAL" -eq 1 ]; then
+# source (published_source.py) is stdlib-only and prunes runtime trees/worktrees without needing the venv.
+if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_NAME" = "prose_probe" ] || [ "$_OC_NAME" = "backup" ] || [ "$_OC_NAME" = "tripwire" ] || [ "$_OC_NAME" = "delete_guard" ] || [ "$_OC_NAME" = "net_sysctl" ] || [ "$_OC_NAME" = "venv" ] || [ "$_OC_NAME" = "vitals" ] || [ "$_OC_NAME" = "neon_switch" ] || [ "$_OC_NAME" = "source" ] || [ "$_OC_FAST_PEEK" -eq 1 ] || [ "$_OC_FAST_MEM" -eq 1 ] || [ "$_OC_FAST_SEAT" -eq 1 ] || [ "$_OC_ARCHIVE_LOCAL" -eq 1 ] || [ "$_OC_MEMORY_LOCAL" -eq 1 ]; then
   _OC_FAST_PY="${OC_PY:-python3}"
   if [ "$_OC_NAME" = "allocator" ] && [ -z "${OC_PY:-}" ] && [ -x "$HOME/.local/share/opencode-companion/allocator-venv/bin/python" ]; then
     _OC_FAST_PY="$HOME/.local/share/opencode-companion/allocator-venv/bin/python"

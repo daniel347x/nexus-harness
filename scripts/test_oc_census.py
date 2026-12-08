@@ -394,7 +394,7 @@ def test_table_failure_also_removes_its_copy(census, tmp_path):
 def test_locked_table_has_every_explicit_line_and_the_right_lines():
     config = json.loads((ROOT / "config/census.json").read_text())
     lines = {r["id"]: r for r in config["lines"]}
-    assert len(config["roots"]) == 10 and config["revision"] == "P4-2.8-1"
+    assert len(config["roots"]) == 10 and config["revision"] == "P4-2.9-s11"
     assert "~/oc-worktrees" in config["roots"]
     assert "/var/lib/opencode-companion/runtime" in config["roots"]
     expected = {"store:host", "store:host-wal", "store:host:neon", "store:rows", "store:rows-wal",
@@ -407,7 +407,7 @@ def test_locked_table_has_every_explicit_line_and_the_right_lines():
                 "memory:keeper", "memory:proxy", "pty", "loop", "workflowy", "workflowy:finished",
                 "workflowy:manager-sessions", "workflowy:held", "map:behind", "store:neon-index",
                 "store:first-inputs", "store:nexus-data", "nexus:write", "nexus:view",
-                "store:runtime-source", "scratch:oc-scratch", "scratch:worktrees", "scratch:c-tmp",
+                "store:runtime-source", "runtime:prune", "scratch:oc-scratch", "scratch:worktrees", "scratch:c-tmp",
                 "store:workflowy-daemon", "store:claude-side", "log:journal"}
     assert expected <= set(lines)
     assert lines["pty"]["line"] == 4 * (1 << 30)
@@ -418,7 +418,11 @@ def test_locked_table_has_every_explicit_line_and_the_right_lines():
     assert lines["store:neon-index"]["line"] == 2_000_000_000
     assert lines["store:first-inputs"]["line"] == 300_000_000
     assert lines["store:nexus-data"]["line"] == 40_000_000_000
-    assert lines["store:runtime-source"]["line"] == 2_000_000_000
+    assert lines["store:runtime-source"]["line"] == 4_000_000_000
+    assert lines["store:runtime-source"]["ceiling"] == 2_000_000
+    assert lines["store:runtime-source"]["way"] == "windowed"
+    assert lines["store:runtime-source"]["rule"] == "runtime:prune"
+    assert lines["runtime:prune"]["source"]["type"] == "runtime_prune"
     assert lines["store:workflowy-daemon"]["line"] == 6_000_000_000
     assert lines["store:claude-side"]["line"] == 1_000_000_000
     for line in lines.values():
@@ -534,9 +538,12 @@ def test_census_units_run_pack_then_census_then_the_separate_sunday_step():
     timer = (ROOT / "scripts/systemd/oc-census.timer").read_text()
     commands = [line for line in service.splitlines() if line.startswith("ExecStart=")]
     assert commands[0] == 'ExecStart=-/usr/bin/timeout 1800 /bin/bash "@OC_SH@" step --pack'
-    assert commands[1] == 'ExecStart=/bin/bash "@OC_SH@" census'
-    assert len(commands) == 3 and "--tables store:host:neon" in commands[2] and "--weekly" in commands[2]
-    assert "%%u" in commands[2] and "7" in commands[2]
+    assert commands[1] == 'ExecStart=-/usr/bin/timeout 600 /bin/bash "@OC_SH@" source prune --worktrees'
+    assert commands[2] == 'ExecStart=/bin/bash "@OC_SH@" census'
+    assert len(commands) == 4
+    assert "source prune --e-worktrees" in commands[3]
+    assert "--tables store:host:neon" in commands[3] and "--weekly" in commands[3]
+    assert "%%u" in commands[3] and "7" in commands[3]
     assert "IOSchedulingClass=idle" in service and "Type=oneshot" in service
     assert "OnCalendar=*-*-* 19:30:00 UTC\n" in timer and "Persistent=true" in timer
 
@@ -1085,4 +1092,107 @@ def test_census_status_text_shows_crossed_partial_unknown_and_items_without_entr
     assert census.main(["--status", "--json"]) == 0
     parsed = json.loads(capsys.readouterr().out)
     assert len(parsed["entries"]) == 50 and len(parsed["lines"]) == 5
+
+
+def test_per_line_walk_ceiling_walks_past_default_and_reads_whole(census, tmp_path):
+    """P4 §4.1 & §4.3 rev 2.9: a line with its own ceiling walks past the default ceiling and reads whole,
+    while a default line stops partial at walk_ceiling; exceeding the custom ceiling still reads partial."""
+    root = tmp_path / "root"
+    custom = root / "runtime"
+    default = root / "other"
+    overflow = root / "overflow"
+    for folder, n in ((custom, 20), (default, 20), (overflow, 35)):
+        folder.mkdir(parents=True)
+        for i in range(n):
+            (folder / f"f{i:03d}").write_bytes(b"a" * 4096)
+
+    custom_line = {**row(id="store:runtime-source", way="windowed", line=10**9), "paths": [str(custom)], "ceiling": 30}
+    default_line = {**row(id="store:other", way="alarm", line=10**9), "paths": [str(default)]}
+    overflow_line = {**row(id="store:overflow", way="alarm", line=10**9), "paths": [str(overflow)], "ceiling": 30}
+    config = {**table(custom_line, default_line, overflow_line), "roots": [str(root), str(custom)]}
+
+    data = census.measure(config, home=tmp_path, sources={}, now=NOW, walk_ceiling=10)
+    report = census.judge(config, data, now=NOW)
+    by_id = {r["id"]: r for r in report["lines"]}
+    assert by_id["store:runtime-source"].get("partial") is None
+    assert by_id["store:runtime-source"]["entry_count"] == 20
+    assert by_id["store:runtime-source"]["judgment"] == "clear"
+    assert by_id["store:other"]["partial"] is True
+    assert by_id["store:other"]["entry_count"] == 10
+    assert by_id["store:other"]["judgment"] == "partial"
+    assert by_id["store:overflow"]["partial"] is True
+    assert by_id["store:overflow"]["entry_count"] == 30
+    assert by_id["store:overflow"]["walk_ceiling"] == 30
+    assert {i["key"][0] for i in report["items"]} == {"store:other", "store:overflow"}
+
+
+def test_runtime_prune_status_line_raises_stale_failed_and_unknown_worktrees(census, tmp_path):
+    """P4 §4.1–§4.3 & §11d: runtime:prune reads runtime-prune/status.json, activates S11, raises rule_stale (>36h),
+    rule_failed (ok=False), and over_line when worktrees_unknown > 0 persists for a week (naming largest folders)."""
+    status_path = tmp_path / ".local/state/opencode-companion/runtime-prune/status.json"
+    config = census.load_table()
+    selected = {**config, "roots": [], "lines": [r for r in config["lines"]
+                if r["id"] in {"runtime:prune", "store:runtime-source"}]}
+
+    # 1. Before any status record: both pending activation.
+    pending = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, now=NOW), now=NOW)
+    assert {r["id"]: r["judgment"] for r in pending["lines"]} == {
+        "store:runtime-source": "pending activation",
+        "runtime:prune": "pending activation",
+    }
+
+    # 2. Fresh ok record with unknown worktrees -> S11 activates; runtime:prune clear on day 0 and day 6;
+    #    raises over_line on day 7 with largest_folders in detail.
+    status_path.parent.mkdir(parents=True)
+    largest = [{"name": "plain-big", "path": "/home/u/oc-worktrees/plain-big", "bytes": 50_000_000, "reason": "not a git worktree"}]
+    status_path.write_text(json.dumps({
+        "at": census.stamp(NOW), "ok": True, "trees": 10, "kept_resolved": 5, "kept_running": 2,
+        "kept_config": 1, "waiting": None, "pruned": 2, "blobs_removed": 4, "staging_removed": 0,
+        "worktrees_removed": 1, "worktrees_kept": 2, "worktrees_unknown": 1,
+        "worktrees_unknown_largest": largest, "error": "",
+    }))
+    day0 = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, now=NOW), now=NOW)
+    assert day0["activations"]["S11"] == census.stamp(NOW)
+    d0 = {r["id"]: r for r in day0["lines"]}
+    assert d0["runtime:prune"]["judgment"] == "clear"
+    assert d0["store:runtime-source"]["judgment"] == "not yet judged"
+    assert not day0["items"]
+
+    # Day 6: still under 7 days -> clear.
+    day6_now = NOW + 6 * DAY
+    status_path.write_text(json.dumps({
+        "at": census.stamp(day6_now), "ok": True, "trees": 10, "kept_resolved": 5, "kept_running": 2,
+        "kept_config": 1, "waiting": None, "pruned": 0, "blobs_removed": 0, "staging_removed": 0,
+        "worktrees_removed": 0, "worktrees_kept": 2, "worktrees_unknown": 1,
+        "worktrees_unknown_largest": largest, "error": "",
+    }))
+    day6 = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, previous=day0, now=day6_now),
+                        previous=day0, now=day6_now)
+    assert not day6["items"]
+
+    # Day 7: worktrees_unknown persisted >= 7 days -> raises over_line naming largest folder.
+    day7_now = NOW + 7 * DAY
+    status_path.write_text(json.dumps({
+        "at": census.stamp(day7_now), "ok": True, "trees": 10, "kept_resolved": 5, "kept_running": 2,
+        "kept_config": 1, "waiting": None, "pruned": 0, "blobs_removed": 0, "staging_removed": 0,
+        "worktrees_removed": 0, "worktrees_kept": 2, "worktrees_unknown": 1,
+        "worktrees_unknown_largest": largest, "error": "",
+    }))
+    day7 = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, previous=day6, now=day7_now),
+                        previous=day6, now=day7_now)
+    assert {(i["key"][0], i["reason"]) for i in day7["items"]} == {("runtime:prune", "over_line")}
+    assert day7["items"][0]["detail"]["largest_folders"] == largest
+    assert day7["items"][0]["detail"]["worktrees_unknown"] == 1
+
+    # 3. Stale (>36 h) raises rule_stale, and ok=False raises rule_failed.
+    status_path.write_text(json.dumps({
+        "at": census.stamp(day7_now - 37 * 3600), "ok": False, "trees": 0, "kept_resolved": 0,
+        "kept_running": 0, "kept_config": 0, "waiting": None, "pruned": 0, "blobs_removed": 0,
+        "staging_removed": 0, "worktrees_removed": 0, "worktrees_kept": 0, "worktrees_unknown": 0,
+        "error": "fixture prune failure",
+    }))
+    bad = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, previous=day7, now=day7_now),
+                       previous=day7, now=day7_now)
+    prune_reasons = {i["reason"] for i in bad["items"] if i["key"][0] == "runtime:prune"}
+    assert prune_reasons == {"rule_stale", "rule_failed"}
 

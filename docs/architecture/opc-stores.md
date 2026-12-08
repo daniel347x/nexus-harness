@@ -112,9 +112,9 @@ flowchart LR
 | `~/.local/state/opencode-companion/conductor-bookkeeping/‹program›/` | `conductor_bookkeeping.OperationJournal` (one folder per operation) | the bookkeeping runtime; finished repeats read `journal.json` first | final receipt cuts input to identity; `pack_finished` repairs old cuts, abandons sealed unfinished operations and packs folders after 14 days or History's completed program trim into verified monthly Library files; unsealed unfinished inputs and whole return projections stay | `execute_step`, `execute_handoff` at the finish; `oc-census.service` daily pack before census; `oc_history.prune` at the completed trim; `pack-status.json` feeds `bookkeeping:cut` | A; monthly packs live in the Library |
 | `~/.local/state/opencode-companion/view-summaries/v2/` | `oc_view_cache` | `oc.sh view`, the boom's history | `oc_view_cache` drops entries idle 7 days (`IDLE_SECONDS`); `questions/*.json` permanent by contract (the boom's history, never swept) | on use | not checked here |
 | `~/.local/state/opencode-companion/telemetry/` | `oc_telemetry` (parsed-message cache per session) | `oc.sh telemetry`, the App's program views | `oc_telemetry.cache_sweep`: entries idle 7 days, superseded or with removed sources, every six hours | on use | not checked here |
-| `/var/lib/opencode-companion/runtime` (`store:runtime-source`) | `published_source.py` (`select_published` / `materialize`: per-commit trees hardlinked to `blobs/`); every Python run from a tree adds that tree's own `__pycache__/*.pyc`, which no other tree shares | `scripts/oc.sh`, `source_entry.sh`, every unit and service; what pins a tree is in [the runtime store](opc-runtime-code.md) | none (`materialize` removes its own staging folder only; old commit trees, their `__pycache__` files and unreferenced blobs stay); mapped in census as `store:runtime-source` (2 GB alarm), whose walk stops at the 200,000-entry ceiling and so reads partial | — | not backed up (re-materialized from Git) |
+| `/var/lib/opencode-companion/runtime` (`store:runtime-source`) | `published_source.py` (`select_published` / `materialize`: per-commit trees hardlinked to `blobs/`); every Python run from a tree adds that tree's own `__pycache__/*.pyc`, which no other tree shares | `scripts/oc.sh`, `source_entry.sh`, every unit and service; what pins a tree is in [the runtime store](opc-runtime-code.md) | `SourceStore.prune`, daily, in the census's unit: a tree nothing resolved for 24 hours, no live process runs from and `opencode.json` does not name (gated on host `context_tool_rebind` and App S11.4 `1d0394b2`, then latched), plus >1 h dead-PID `.pruning-`/`.staging-` folders and >24 h single-link blobs; mapped as `store:runtime-source` (windowed, 4 GB, 2,000,000-entry walk ceiling) and `runtime:prune` | `oc-census.service` (`oc.sh source prune --worktrees`; `runtime-prune/status.json`) | not backed up (re-materialized from Git) |
 | `~/.local/state/opencode-companion/first-inputs/‹id›.json` | `oc_seat.record_first_input`, one file a quick start, all three runtimes | `finish_first_input`, the seat's socket lookup | the same writer: at each new record it removes files older than 7 days by file age (`FIRST_INPUT_DAYS`); not a member of any full original | every quick start | not checked here |
-| `~/oc-worktrees` and `E:\__daniel347x\__Dan_Root\__repos\oc-worktrees` (`scratch:worktrees`) | workers and Conductors (`git worktree add`) | active worker sessions | each worker/integrator removes its own worktree after landing (`git worktree remove`); no automatic pruner; mapped in census as `scratch:worktrees` (`~/oc-worktrees` daily on ext4; E: `oc-worktrees` weekly on 9P) | manual / worker cleanup | not backed up (scratch) |
+| `~/oc-worktrees` and `E:\__daniel347x\__Dan_Root\__repos\oc-worktrees` (`scratch:worktrees`) | workers and Conductors (`git worktree add`) | active worker sessions | the same pass (`SourceStore.prune_worktrees`, daily for `~/oc-worktrees`, Sunday census step for E: `oc-worktrees`): the merged, clean (`__pycache__`/`.pytest_cache`-only) worktree of a program sealed seven days, by unforced `git worktree remove` and `git branch -d`; unsealed, unmerged, dirty and unknown folders are kept and counted (`worktrees_kept`, `worktrees_unknown`) | `oc-census.service` (daily `~/oc-worktrees`; Sunday E: `oc-worktrees`) | not backed up (scratch) |
 | `E:\WSL-Backup\` and the Library set | `oc_backup.run_snapshot`, `run_library` | `oc.sh backup status`, verify, restore | `plan_thinning` and `plan_library_thinning` (ladder counts; stopped by a latched shrink alarm) | `wsl-backup-*` timers | — |
 | Workflowy itself | every agent and Dan | everyone | the daily archive and `carry_forward` only | `oc-archive-daily.timer` | G (nodes cache, hourly) |
 
@@ -124,8 +124,6 @@ flowchart LR
   `brain/` folder and the shared summaries index: no deleter at all, see
   [the trim](opc-trim.md)), History's archive,
   `~/.local/state/opencode-companion/memory/` (`store:memory-state`, awaiting M1 rev 2.8 trim),
-  `/var/lib/opencode-companion/runtime` (`store:runtime-source`, no old-tree pruner),
-  `~/oc-worktrees` and E: `oc-worktrees` (`scratch:worktrees`, manual cleanup),
   the Workflowy archive files, OpenCode's `snapshot/`, and `view-summaries/v2/questions/`
   (permanent by contract).
 - Bounded by History's rule (R1–R7, daily, on its own timer): OpenCode's sessions, the
@@ -148,16 +146,17 @@ flowchart LR
 flowchart TD
     T["oc-census.timer, daily 19:30 UTC<br/>oc-census.service"]
     Pack["oc.sh step --pack<br/>(the bookkeeping folder's daily pack; its failure is ignored)"]
+    Prune["oc.sh source prune --worktrees<br/>(its failure is ignored)"]
     Table["config/census.json: the limits table<br/>one entry a line: id, kind, paths or source, way, line,<br/>judged_from, owner, basis; plus the measured roots and a revision"]
-    Measure["oc_census.measure, read-only, idle I/O priority<br/>SQLite: the file's 100-byte header, never an open<br/>folders: one walk, hardlinks counted once,<br/>stopped at 200,000 entries (partial)<br/>processes: resident set from /proc<br/>owners: their status records, the backup units, vitals"]
+    Measure["oc_census.measure, read-only, idle I/O priority<br/>SQLite: the file's 100-byte header, never an open<br/>folders: one walk, hardlinks counted once,<br/>stopped at 200,000 entries, or at a line's own ceiling<br/>processes: resident set from /proc<br/>owners: their status records, the backup units, vitals"]
     Roots["every top-level entry under the measured roots<br/>is an implicit line, listed or not"]
     Judge["oc_census.judge, by each line's way<br/>windowed: over its line, and its rule's last run<br/>slow: 7-day growth; archive: reported<br/>alarm: its threshold; before judged_from: nothing raised"]
     Report["census/‹date›.json, 60 days kept"]
     Intake["oc.sh standing item raise / clear<br/>one item per crossed line, to the line's owner"]
     Mgr["oc.sh managers: the Stores line<br/>(oc_managers.stores_health reads the newest report)"]
-    Weekly["Sundays, outside the daily run:<br/>census --tables store:host:neon (a backup copy, dbstat)<br/>census --weekly (the folders behind 9P)"]
+    Weekly["Sundays, outside the daily run:<br/>source prune --e-worktrees (E: worktrees)<br/>census --tables store:host:neon (a backup copy, dbstat)<br/>census --weekly (the folders behind 9P)"]
 
-    T --> Pack --> Measure
+    T --> Pack --> Prune --> Measure
     Table --> Measure
     Measure --> Roots --> Judge
     Measure --> Judge --> Report
@@ -168,7 +167,6 @@ flowchart TD
 
 The census measures and reports; it deletes nothing but its own old reports. A store is
 mapped when it has an entry in `config/census.json` or sits under a measured root; it is
-bounded only when some owner in the table above deletes from it. Two places are mapped
-and have no deleter today: Antigravity's native store (inside `store:neon`, and the whole
-of `store:neon-index`) and `store:runtime-source`, whose reading is partial because its
-walk meets the entry ceiling.
+bounded only when some owner in the table above deletes from it. One place mapped here still
+has no deleter today: Antigravity's native store (inside `store:neon`, and the whole of
+`store:neon-index`).

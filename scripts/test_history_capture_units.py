@@ -185,3 +185,15 @@ def test_history_status_reports_timer_separately_from_last_capture(systemd, monk
     check('inactive')
     systemd.enabled = False
     check('disabled')
+
+
+def test_render_census_unit_includes_s11_source_prune_step(systemd, tmp_path):
+    rendered = units._render_units()
+    census_service = rendered['oc-census.service']
+    canonical = units.stable_entry('scripts/oc.sh', origin=units.__file__)
+    exec_lines = [line for line in census_service.splitlines() if line.startswith('ExecStart=')]
+    assert exec_lines[0] == f'ExecStart=-/usr/bin/timeout 1800 /bin/bash "{canonical}" step --pack'
+    assert exec_lines[1] == f'ExecStart=-/usr/bin/timeout 600 /bin/bash "{canonical}" source prune --worktrees'
+    assert exec_lines[2] == f'ExecStart=/bin/bash "{canonical}" census'
+    assert 'source prune --e-worktrees' in exec_lines[3]
+    assert '/var/lib/opencode-companion/runtime' not in census_service
