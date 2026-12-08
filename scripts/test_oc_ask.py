@@ -61,10 +61,10 @@ def test_the_answered_qa_is_frozen_after_its_fill_and_never_at_send(monkeypatch,
     entry = oc_ask.open_qa("cc-x", "m1", "what is 17 times 23?", "idle", None, "[ap:SOCK01]", None, None, "rewait", "x")
     assert entry["qa"] == "[ap:QA0002]" and frozen_records == []
     kept = oc_ask.record_qa("[ap:SOCK01]", "cc-x", "what is 17 times 23?", "391", "idle", "3s", qa="[ap:QA0002]")
-    assert kept == "💬 Q&A recorded under [ap:SOCK01] → [ap:QA0002]"
+    assert kept == "💬 Q&A [ap:SOCK01] → [ap:QA0002]"
     assert frozen_records == [("[ap:QA0002]", "oc.sh ask")]
     kept = oc_ask.record_qa("[ap:SOCK01]", "cc-x", "what is 17 times 23?", "391", "idle", "3s")
-    assert kept == "💬 Q&A recorded under [ap:SOCK01] → [ap:QA0002]" and len(frozen_records) == 2
+    assert kept == "💬 Q&A [ap:SOCK01] → [ap:QA0002]" and len(frozen_records) == 2
 
 
 def test_a_daemon_without_node_freeze_keeps_the_answered_qa_and_says_so(monkeypatch):
@@ -86,7 +86,7 @@ def test_a_daemon_without_node_freeze_keeps_the_answered_qa_and_says_so(monkeypa
                 "describe_hint": {"tool": "node", "verb": "describe", "detail": "index"}}})
     monkeypatch.setattr(oc_steer, "Workflowy", Daemon)
     kept = oc_ask.record_qa("[ap:SOCK01]", "cc-x", "what is 17 times 23?", "391", "idle", "3s", qa="[ap:QA0002]")
-    assert kept == ("💬 Q&A recorded under [ap:SOCK01] → [ap:QA0002] "
+    assert kept == ("💬 Q&A [ap:SOCK01] → [ap:QA0002] "
                     "(not frozen: the daemon has no node.freeze yet)")
     assert calls == [("node", "freeze", {"handles": ["[ap:QA0002]"], "basis": "write_once",
                                          "basis_ref": "[ap:QA0002]", "by": "oc.sh ask"})]
@@ -166,18 +166,20 @@ def run(capsys, *argv):
 def test_own_turn_answer_is_the_receipt_result_and_is_recorded(claude, capsys):
     claude.receipts["m1"] = done("17 × 23 = 391.")
     code, out = run(capsys, "cc-1", "--file", claude.question)
-    assert code == 0 and "17 × 23 = 391." in out and "was idle" in out and "context: 9,000" in out
+    assert code == 0 and "17 × 23 = 391." in out and "(idle)" in out and "ctx 1%" in out
     assert [kind for kind, _ in claude.sent] == ["follow_up"]
     assert claude.sent[0][1].startswith("Dan's question (relayed by Manager-Session-250). A question only:")
-    lines = out.splitlines()   # sent → its one line first: the receipt and the exact re-attach command
-    assert lines[0] == f"📨 sent to cc-1 · was idle · receipt m1 · re-attach: {oc_ask.OC_ASK} cc-1 --wait-on m1 --max 540"
+    lines = out.splitlines()   # sent → compact line first, no long re-attach path echoed on happy path
+    assert lines[0] == "📨 sent → cc-1 (idle) · receipt m1"
+    assert "re-attach:" not in out and oc_ask.OC_ASK not in out
     pending = claude.recorded[0]   # the Q&A is written at send, waiting, then filled in with the answer
     assert len(claude.recorded) == 1 and pending["worker_socket"] == "[ap:SOCK1]" and pending["name"].startswith("💬 Q&A · ")
     assert "⏳ waiting for the answer" in pending["body"] and "--wait-on m1" in pending["body"]
     assert "17 × 23 = 391." not in pending["body"]
     handle, body = claude.edits[-1]
     assert handle == "[ap:QA0001]" and "17 × 23 = 391." in body and "[ap:QA0001]" in out
-    assert next(line for line in lines if line.startswith("💬 cc-1")).endswith(' · live') and ' · live · ' in body
+    assert next(line for line in lines if line.startswith("💬 ")).endswith("· live)") and " · live · " in body
+    assert lines[-1] == "── 💬 Q&A [ap:SOCK1] → [ap:QA0001]"
 
 
 def test_a_busy_claude_target_is_refused_before_anything_is_sent_with_its_three_ways_forward(claude, capsys,
@@ -231,7 +233,7 @@ def test_background_tasks_are_askable_and_the_only_if_idle_send_goes_only_to_a_h
                      "background_tasks": {"wait": {"task_id": "wait"}}, "background_unsettled": True}
     claude.receipts["m1"] = done("Reading B.")
     code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
-    assert code == 0 and [kind for kind, _ in claude.sent] == ["claude_send"] and "was waiting in background" in out
+    assert code == 0 and [kind for kind, _ in claude.sent] == ["claude_send"] and "(waiting in background)" in out
     assert "only_if_idle" not in claude.kwargs[0]                 # an older host: the ordinary Send, behind the gate
     claude.host.health["send_only_if_idle"] = 1
     code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
@@ -270,7 +272,7 @@ def test_the_ledger_keeps_opened_turn_when_idle_and_check(claude, capsys):
     entry = oc_ask.ledger_entry("cc-1", "m1")
     assert code == 0 and entry["opened_turn"] is True and entry["whenIdle"] == 300
     assert entry["check"] == {"model": "claude-haiku-5-5", "effort": "xhigh"}
-    assert out.splitlines()[0].endswith("--wait-on m1 --max 540 --check-answer")
+    assert "--wait-on m1 --max 540 --check-answer" in claude.recorded[0]["body"]
     claude.receipts["m1"] = done("391.")                # an older host's receipt never carries it: null
     run(capsys, "cc-1", "--file", claude.question, "--no-record")
     assert oc_ask.ledger_entry("cc-1", "m1")["opened_turn"] is None and oc_ask.ledger_read("cc-1", "m1") is None
@@ -348,13 +350,14 @@ def test_not_yet_rewaits_on_the_same_receipt_and_never_resends(claude, capsys):
     claude.receipts["m1"] = {"status": "acknowledged", "acknowledged": True, "completed": False, "results": []}
     code, out = run(capsys, "cc-1", "--file", claude.question, "--max", 0)
     assert code == 2 and "--wait-on m1" in out and len(claude.sent) == 1
-    assert "Its 💬 Q&A [ap:QA0001] waits for the answer." in out and not claude.edits
+    assert out.count("--wait-on m1") == 1   # re-wait command printed once (in the 🛎️ wake line), never repeated 4×
+    assert "💬 Q&A [ap:QA0001] waiting" in out and not claude.edits
     claude.receipts["m1"] = done("17 × 23 = 391.")
     code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0)
     assert code == 0 and "17 × 23 = 391." in out and len(claude.sent) == 1   # the question was sent once only
     assert "📨" not in out and len(claude.recorded) == 1   # a re-wait sends nothing and fills the same Q&A in
     handle, body = claude.edits[-1]   # the question read back off the receipt, without the fixed wording
-    assert handle == "[ap:QA0001]" and "Q&A recorded under [ap:SOCK1] → [ap:QA0001]" in out
+    assert handle == "[ap:QA0001]" and "💬 Q&A [ap:SOCK1] → [ap:QA0001]" in out and "receipt m1" in out
     assert "was idle" in body   # the state at send, kept in the ledger
     assert "**Question:**\n\nwhat is 17 times 23?\n\n**Answer:**" in body and "Dan's question" not in body
 
@@ -365,9 +368,9 @@ def test_only_a_manager_gets_clean_not_yet_notifications_on_the_same_receipt(cla
     claude.asker.update(kind=kind, fork=fork, label="The asking session")
     claude.receipts["m1"] = {"status": "acknowledged", "acknowledged": True, "completed": False, "results": []}
     code, out = run(capsys, "cc-1", "--file", claude.question, "--max", 0, "--no-record")
-    assert code == expected and len(claude.sent) == 1 and out.startswith("📨 sent to ")
+    assert code == expected and len(claude.sent) == 1 and out.startswith("📨 sent → ")
     code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0, "--no-record")
-    assert code == expected and len(claude.sent) == 1 and out.startswith("⏳ answer still running:")
+    assert code == expected and len(claude.sent) == 1 and out.startswith("⏳ answer still running")
     assert "--wait-on m1" in out and "failed" not in out and "failure" not in out
 
 
@@ -443,9 +446,9 @@ def test_opencode_queues_under_its_own_id_and_its_window_runs_from_the_question_
     code, out = run(capsys, "ses_w", "--file", claude.question)
     sent = claude.prompts[0]
     assert code == 0 and len(claude.prompts) == 1 and sent["delivery"] == "queue" and sent["id"].startswith("msg_")
-    assert sent["metadata"]["stamp"]["kind"] == "question" and "was idle" in out
+    assert sent["metadata"]["stamp"]["kind"] == "question" and "(idle)" in out
     assert "*assistant message 0*\n\nLooking it up.\n\n*assistant message final*\n\n17 × 23 = 391." in out
-    assert "The running turn's own" not in out and "Back to the job." not in out and "context 31,010 tokens" in out
+    assert "The running turn's own" not in out and "Back to the job." not in out and "ctx 31k" in out
     assert claude.recorded[0]["worker_socket"] == "[ap:SOCK2]" and oc_ask.ledger_entry("ses_w", sent["id"])[
         "opened_turn"] is True
 
@@ -575,7 +578,7 @@ def test_a_workers_question_is_labelled_as_its_own_and_kept_under_its_socket(cla
     assert code == 0 and claude.sent[0][1].startswith("Question from worker on [ap:ASKER1] (not Dan).")
     kept = claude.recorded[0]
     assert kept["worker_socket"] == "[ap:ASKER1]" and "by worker on [ap:ASKER1]" in kept["body"]
-    assert "Q&A recorded under [ap:ASKER1] (the asker's socket)" in out
+    assert "💬 Q&A [ap:ASKER1] (asker's socket)" in out
 
 
 def test_a_question_to_a_program_root_with_no_socket_is_kept_in_its_working_notes(claude, capsys, monkeypatch):
@@ -588,7 +591,7 @@ def test_a_question_to_a_program_root_with_no_socket_is_kept_in_its_working_note
     monkeypatch.setattr(oc_steer, "program_record_home", home)
     code, out = run(capsys, "[ap:PROG1]", "--file", claude.question)
     assert code == 0 and claude.recorded[0]["worker_socket"] == "wn-uuid"
-    assert "Q&A recorded under 📁 Working notes of [ap:PROG1] → [ap:QA0001]" in out
+    assert "💬 Q&A 📁 Working notes of [ap:PROG1] → [ap:QA0001]" in out
 
 
 @pytest.mark.parametrize("kind", ["conductor", "session"])
@@ -611,7 +614,7 @@ def test_a_conductor_or_its_fork_asking_the_launcher_keeps_qa_in_its_own_program
     code, out = run(capsys, "cc-1", "--file", claude.question)
     assert code == 0 and homes == ["[ap:PROG1]"]
     assert claude.recorded[0]["worker_socket"] == home_handle
-    assert f"Q&A recorded under {home_handle} → [ap:QA0001]" in out
+    assert f"💬 Q&A {home_handle} → [ap:QA0001]" in out
     assert not claude.pointers
 
 
@@ -650,7 +653,7 @@ def test_t10_rewait_after_trim_finds_native_id_and_records_the_copy(copies, clau
     monkeypatch.setattr(oc_ask, 'oc_session', lambda sid: (_ for _ in ()).throw(oc_error(404)))
     code, out = run(capsys, EID if backend == 'claude' else SID, '--wait-on', mid, '--max', 0)
     assert code == 0 and expected in out and not claude.sent
-    assert out.splitlines()[0].endswith(" · History's reduced copy (trimmed 2026-10-01)")
+    assert out.splitlines()[0].endswith("· History's reduced copy (trimmed 2026-10-01))")
     kept = claude.recorded[0]
     assert kept['worker_socket'] == '[ap:ASKER1]' and "History's reduced copy (trimmed 2026-10-01)" in kept['body']
     assert '**Question:**' in kept['body'] and 'uniquely' in kept['body']
@@ -706,15 +709,15 @@ def test_a_waiter_stopped_after_the_send_leaves_its_waiting_qa_and_the_rewait_fi
         with pytest.raises(KeyboardInterrupt):
             oc_ask.main(["cc-1", "--file", str(claude.question)])
     out = capsys.readouterr().out
-    assert out.startswith("📨 sent to cc-1 · was idle · receipt m1 · re-attach: ") and "--wait-on m1" in out
+    assert out.startswith("📨 sent → cc-1 (idle) · receipt m1")
     assert len(claude.recorded) == 1 and "⏳" in claude.recorded[0]["body"] and not claude.edits
     claude.asker = dict(WORKER)   # collected later by someone else: the Q&A keeps its asker and its home
     claude.receipts["m1"] = done("391.")
     code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0)
     assert code == 0 and len(claude.recorded) == 1 and claude.edits[-1][0] == "[ap:QA0001]"
-    assert "Q&A recorded under [ap:SOCK1] → [ap:QA0001]" in out and "by worker" not in claude.edits[-1][1]
+    assert "💬 Q&A [ap:SOCK1] → [ap:QA0001]" in out and "by worker" not in claude.edits[-1][1]
     code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0)   # collected again: reported, never rewritten
-    assert code == 0 and len(claude.edits) == 1 and "Q&A recorded under [ap:SOCK1] → [ap:QA0001]" in out
+    assert code == 0 and len(claude.edits) == 1 and "💬 Q&A [ap:SOCK1] → [ap:QA0001]" in out
 
 
 def test_a_manager_asking_a_socketless_session_files_it_in_its_session_dock(claude, capsys, docks):
@@ -723,7 +726,7 @@ def test_a_manager_asking_a_socketless_session_files_it_in_its_session_dock(clau
     claude.receipts["m1"] = done("391.")
     code, out = run(capsys, "cc-1", "--file", claude.question)
     assert code == 0 and [r["parent"] for r in claude.recorded] == ["dock-250"]   # no pointer: it is in the Dock
-    assert docks == [("250", False)] and "Q&A recorded under Manager-Session-250's Dock → [ap:QA0001]" in out
+    assert docks == [("250", False)] and "💬 Q&A Manager-Session-250's Dock → [ap:QA0001]" in out
 
 
 def test_no_certain_session_dock_still_answers_and_records_nothing(claude, capsys, docks, monkeypatch):
@@ -733,7 +736,7 @@ def test_no_certain_session_dock_still_answers_and_records_nothing(claude, capsy
     monkeypatch.setattr(oc_ask, "load_config", lambda: {"manager_session": "249"})   # stale: not the newest Dock
     code, out = run(capsys, "cc-1", "--file", claude.question)
     assert code == 0 and "391." in out and not claude.recorded
-    assert "Q&A not recorded (no socket, and no certain Manager-Session-249 Dock)" in out
+    assert "no Q&A (no socket, and no certain Manager-Session-249 Dock)" in out
 
 
 def test_a_fork_files_its_question_in_its_own_result_else_its_managers_dock(claude, capsys, docks):
@@ -746,7 +749,7 @@ def test_a_fork_files_its_question_in_its_own_result_else_its_managers_dock(clau
     claude.receipts["m1"] = done("391.")
     code, out = run(capsys, "cc-1", "--file", claude.question)
     assert code == 0 and claude.recorded[0]["parent"] == "[ap:RES001]" and not docks
-    assert "Q&A recorded under [ap:RES001] (the asking fork's result)" in out
+    assert "💬 Q&A [ap:RES001] (fork's result)" in out
     claude.asker, claude.record, claude.recorded = fork_of("248"), {**IDLE, "socket": None}, []
     code, out = run(capsys, "cc-1", "--file", claude.question)
     assert code == 0 and claude.recorded[0]["parent"] == "dock-248" and docks == [("248", True)]
@@ -773,7 +776,7 @@ def test_no_record_writes_nothing_at_send(claude, capsys, docks):
     claude.record = {**IDLE, "program": "[ap:U3GPQ3]"}
     claude.receipts["m1"] = done("391.")
     code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
-    assert code == 0 and out.startswith("📨 sent") and out.splitlines()[0].endswith("--no-record")
+    assert code == 0 and out.startswith("📨 sent → cc-1") and out.splitlines()[-1] == "── no Q&A (--no-record)"
     assert not claude.recorded and not claude.edits and not docks and oc_ask.ledger_read("cc-1", "m1") is None
 
 
@@ -798,9 +801,9 @@ def test_a_forks_question_to_a_program_is_kept_in_that_program_with_one_pointer_
     assert code == 0 and [r["parent"] for r in claude.recorded] == ["wn-uuid"]   # in the program, not the Result
     assert claude.pointers == [("[ap:RES001]", '💬 Q&A [ap:QA0001] · asked [ap:PROG1] · "what is 17 times 23?"')]
     footer = out.splitlines()[-1]   # the handle the fork's TAKE line cites, where it can copy it
-    assert footer.endswith("Q&A recorded under 📁 Working notes of [ap:PROG1] → [ap:QA0001] · pointer line in [ap:RES001]")
+    assert footer.endswith("💬 Q&A 📁 Working notes of [ap:PROG1] → [ap:QA0001] · pointer in [ap:RES001]")
     code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0)   # collected again later: no second pointer
-    assert code == 0 and len(claude.pointers) == 1 and "· pointer line in [ap:RES001]" in out
+    assert code == 0 and len(claude.pointers) == 1 and "· pointer in [ap:RES001]" in out
 
 
 def test_a_worker_asking_another_programs_worker_files_it_under_that_workers_socket(claude, capsys):
@@ -810,7 +813,7 @@ def test_a_worker_asking_another_programs_worker_files_it_under_that_workers_soc
     code, out = run(capsys, "cc-1", "--file", claude.question)
     assert code == 0 and [r["parent"] for r in claude.recorded] == ["[ap:OTHER1]"]
     assert claude.pointers == [("[ap:ASKER1]", '💬 Q&A [ap:QA0001] · asked [ap:PROG2] · "what is 17 times 23?"')]
-    assert "Q&A recorded under [ap:OTHER1] (the asked session's socket, in [ap:PROG2]) → [ap:QA0001]" in out
+    assert "💬 Q&A [ap:OTHER1] (asked socket in [ap:PROG2]) → [ap:QA0001]" in out
 
 
 def test_inside_its_own_program_a_helpers_lead_and_no_record_are_as_before(claude, capsys, monkeypatch):
@@ -827,7 +830,7 @@ def test_inside_its_own_program_a_helpers_lead_and_no_record_are_as_before(claud
     assert [r["parent"] for r in claude.recorded] == ["[ap:HELP01]"] and not claude.pointers
     claude.asker, claude.recorded = fork_of("248", "[ap:RES001]"), []   # --no-record: nothing, no pointer
     code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
-    assert code == 0 and not claude.recorded and not claude.pointers and "Q&A not recorded (--no-record)" in out
+    assert code == 0 and not claude.recorded and not claude.pointers and "no Q&A (--no-record)" in out
 
 
 def test_a_failed_pointer_warns_once_and_never_fails_the_ask(claude, capsys, monkeypatch):
@@ -862,13 +865,13 @@ def test_a_qa_recorded_only_when_the_answer_lands_gets_its_pointer_then(claude, 
     code, out = run(capsys, "[ap:PROG1]", "--file", claude.question)
     assert code == 0 and calls == ["wn-uuid", "wn-uuid"]
     assert claude.pointers == [("[ap:RES001]", '💬 Q&A [ap:QA0001] · asked [ap:PROG1] · "what is 17 times 23?"')]
-    assert out.splitlines()[-1].endswith("→ [ap:QA0001] · pointer line in [ap:RES001]")
+    assert out.splitlines()[-1].endswith("→ [ap:QA0001] · pointer in [ap:RES001]")
 
 
 def test_no_reply_marks_the_waiting_qa(claude, capsys):
     claude.receipts["m1"] = {"status": "cancelled", "acknowledged": True, "completed": False, "results": []}
     code, out = run(capsys, "cc-1", "--file", claude.question)
-    assert code == 4 and "Its 💬 Q&A [ap:QA0001] says so." in out
+    assert code == 4 and "💬 Q&A [ap:QA0001] updated" in out
     handle, body = claude.edits[-1]
     assert handle == "[ap:QA0001]" and "⚠️ No answer: the question's receipt is cancelled" in body
 
@@ -963,7 +966,7 @@ def test_opencode_own_turn_answer_is_every_reply_once_the_turn_closes(claude, ca
                oc_say("msg_c", "Done.", streamed=4, completed=5), {"id": "msg_i", "type": "idle"}]
     opencode_idle(monkeypatch, claude, history)   # idle at send: the question starts its own turn
     code, out = run(capsys, "ses_w", "--file", claude.question)
-    assert code == 0 and "was idle" in out and "Earlier work." not in out and claude.sent == [("prompt", "queue")]
+    assert code == 0 and "(idle)" in out and "Earlier work." not in out and claude.sent == [("prompt", "queue")]
     assert out.index("17 × 23 = 391, worked out in full.") < out.index("*assistant message final*") < out.index("Done.")
 
 

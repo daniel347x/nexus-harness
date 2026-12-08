@@ -47,10 +47,9 @@
            notification arrived inside the window, a small sealed model (check_answer: --check-model,
            OC_ASK_CHECK_MODEL, default claude-haiku-5-5:xhigh) says whether the agent has finished answering; if so,
            exactly the replies it names are the answer, with a line pointing at the --wait-on for its later messages.
-  print    the moment the question is sent, one flushed line: `📨 sent`, its receipt (msg_ id) and the exact
-           `--wait-on` re-attach command. When the answer lands: one header line (who answered, its state, how long it
-           took), the answer whole, one footer line. Above SPILL_BYTES the answer goes to a file under oc-scratch/ and
-           the call prints its start and the path.
+  print    the moment the question is sent, one flushed compact line (`📨 sent → ‹sid› (‹state›) · receipt|message ‹id›`).
+           When the answer lands: one compact header line, the answer whole, one compact footer line (`── 💬 Q&A …`).
+           Above SPILL_BYTES the answer goes to a file under oc-scratch/ and the call prints its start and the path.
   exit     0 answered · 2 not yet (one re-wait line, `--wait-on ‹receipt | msg_…›`: the same question, never resent) ·
             4 refused or needs attention · 5 UNKNOWN. A stalled OpenCode session is reported, never resent or interrupted.
             A proven Manager caller instead gets exit 0 for not yet or a typed mid-turn deferral (nothing sent);
@@ -1342,14 +1341,14 @@ def qa_home(who: dict | None, target_socket: str | None, program: str | None, *,
     asked = asked or program
     if asked_from_outside(who, asked, target_sid):
         if target_socket and program_key(target_socket) != program_key(asked):
-            return target_socket, f"{target_socket} (the asked session's socket, in {asked})"
+            return target_socket, f"{target_socket} (asked socket in {asked})"
         return asyncio.run(oc_steer.program_record_home(asked))
     mine = (who or {}).get("socket")
     if mine:
-        return mine, f"{mine} (the asker's socket)"
+        return mine, f"{mine} (asker's socket)"
     result = (who or {}).get("result")
     if result:
-        return result, f"{result} (the asking fork's result)"
+        return result, f"{result} (fork's result)"
     if target_socket:
         return target_socket, target_socket
     if program:
@@ -1485,7 +1484,7 @@ def write_pointer(who: dict | None, asked: str, qa: str | None, question: str) -
         print(f"⚠️ the 💬 Q&A pointer line could not be appended to {home} ({str(e)[:160]}); the Q&A is {qa}",
               flush=True)
         return ""
-    return f" · pointer line in {home}"
+    return f" · pointer in {home}"
 
 
 def recorded_handle(kept: str) -> str | None:
@@ -1560,7 +1559,7 @@ def record_qa(socket: str | None, sid: str, question: str, answer: str, state: s
     if qa:
         try:
             edit_note(qa, body)
-            return f"💬 Q&A recorded under {where or socket} → {qa}" + freeze_qa(qa)
+            return f"💬 Q&A {where or socket} → {qa}" + freeze_qa(qa)
         except Exception as e:  # noqa: BLE001
             unfilled = f" (the waiting {qa} could not be filled in: {str(e)[:120]})"
             if not socket:
@@ -1569,7 +1568,7 @@ def record_qa(socket: str | None, sid: str, question: str, answer: str, state: s
         handle = capture(socket, sid, name, body)
     except Exception as e:  # noqa: BLE001
         return f"⚠️ the Q&A record failed ({str(e)[:160]}){unfilled}; the answer above is whole"
-    return (f"💬 Q&A recorded under {where or socket}" + (f" → {handle}" if handle else "") + unfilled
+    return (f"💬 Q&A {where or socket}" + (f" → {handle}" if handle else "") + unfilled
             + (freeze_qa(handle) if handle else ""))
 
 
@@ -1641,11 +1640,33 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
         f"   or read its history instead: {OC_SH} peek --sid {sid} --index"])
 
 
+def _compact_who(sid: str, title: str, fallback: str, *, include_sid: bool) -> str:
+    """Short target label for ask receipts; avoids repeating sid when the sent line already printed it."""
+    label = (title or "").strip()[:48] or (fallback or "").strip()
+    if include_sid:
+        return f"{sid} · {label}" if label else sid
+    return label or sid
+
+
+def _compact_context(raw: str) -> str:
+    """Compact context token reading for the ask header (e.g. 'ctx 18%' or 'ctx 31k')."""
+    if not raw:
+        return ""
+    m = re.search(r"\((\d+%)\)", raw)
+    if m:
+        return f"ctx {m.group(1)}"
+    m2 = re.search(r"(\d[\d,]*)\s+tokens", raw)
+    if m2:
+        n = int(m2.group(1).replace(",", ""))
+        return f"ctx {n // 1000}k" if n >= 1000 else f"ctx {n}"
+    return raw
+
+
 # @beacon[
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Send one question once across Claude, Antigravity (only_if_idle + oc_agy.turn_reply + Neon context guard) and OpenCode via unified Seats.resolve: checks --wait-on BEFORE resolve so receipt re-attach never redirects retired owners, prints redirects, revalidates targets before --when-idle admission across handover, and preserves Manager-conversation refusal, digest attachment, Q&A records and History rules.,
+#   comment=Send one question once across Claude, Antigravity (only_if_idle + oc_agy.turn_reply + Neon context guard) and OpenCode via unified Seats.resolve: checks --wait-on BEFORE resolve so receipt re-attach never redirects retired owners, prints compact sent/header/footer receipts without duplicating re-attach commands, revalidates targets before --when-idle admission across handover, and preserves Manager-conversation refusal, digest attachment, Q&A records and History rules.,
 # ]
 def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -1713,8 +1734,7 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
         and its Q&A."""
         nonlocal entry, known
         id_kind = "receipt" if sid.startswith(("cc-", "agy-")) else "message"
-        print(f"📨 sent to {sid} · was {state} · {id_kind} {mid} · "
-              f"re-attach: {rewait_of(mid)}", flush=True)
+        print(f"📨 sent → {sid} ({state}) · {id_kind} {mid}", flush=True)
         extra = {"opened_turn": opened, "whenIdle": when_idle,
                  "check": {"model": model, "effort": effort} if a.check_answer else None}
         if attaching is not None and (att := attaching.record()) is not None:
@@ -1777,7 +1797,7 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
                     sent(mid, state, named_socket or record.get("socket"), record.get("program"), opened=True)
                     verdict, text = wait_agy(host, sid, mid, deadline=deadline)
                 title = str((record.get("labels") or {}).get("title") or "")
-                who = f"{sid} · {agy_describe(record)}" + (f" · {title[:60]}" if title else "")
+                who = _compact_who(sid, title, record.get("role") or record.get("agent") or "", include_sid=bool(a.wait_on))
                 socket = named_socket or record.get("socket")
                 target_program = record.get("program")
                 context = (lambda: agy_context_line(host, sid, record)) if copy == 'live' else lambda: ''
@@ -1818,7 +1838,7 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
                     sent(mid, state, named_socket or record.get("socket"), record.get("program"))
                     verdict, text = wait_claude(host, sid, mid, deadline=deadline, check=checker(mid), on_opened=heard)
                 title = str((record.get("labels") or {}).get("title") or "")
-                who = f"{sid} · {oc_claude.describe(record)}" + (f" · {title[:60]}" if title else "")
+                who = _compact_who(sid, title, record.get("role") or record.get("agent") or "", include_sid=bool(a.wait_on))
                 socket = named_socket or record.get("socket")
                 target_program = record.get("program")
                 context = (lambda: oc_claude.context_of(sid, host=host)["line"].split(" · measured")[0]) if copy == 'live' else lambda: ''
@@ -1861,8 +1881,8 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
                     # delivery "queue": OpenCode never takes it inside a running turn, so it opens a turn of its own.
                     sent(mid, state, named_socket or oc_steer.seat_socket(session), md.get("program"), opened=True)
                     verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline, check=checker(mid), opened=True)
-                who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
-                                                      (session.get("title") or "")[:60]) if bit)
+                who = _compact_who(sid, str(session.get("title") or ""), str(session.get("agent") or ""),
+                                   include_sid=bool(a.wait_on))
                 socket = named_socket or oc_steer.seat_socket(session)
                 target_program = (session.get("metadata") if isinstance(session.get("metadata"), dict) else {}).get("program")
                 tokens = msg_tokens(answer_msg) if answer_msg else {}
@@ -1883,14 +1903,14 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
             if note.lstrip().startswith(("⚠️", "⛔")):
                 print(note)
         try:
-            ctx = context()
+            ctx = _compact_context(context())
         except (SeatError, KeyError):
             ctx = ""
-        print(f"💬 {who} answered · was {state} · {took}" + (f" · {ctx}" if ctx else "")
-              + (f" · {how}" if how else "") + f' · {copy}')
+        meta = [took] + ([ctx] if ctx else []) + ([f"was {state}"] if a.wait_on or "--when-idle" in state else []) + [copy]
+        print(f"💬 {who} answered ({' · '.join(meta)})")
         print_answer(text, sid)
         if qa and entry.get("answered"):   # an earlier collector filled it in: report it, never rewrite it
-            kept = f"💬 Q&A recorded under {entry.get('where')} → {qa}"
+            kept = f"💬 Q&A {entry.get('where')} → {qa}"
         elif qa:
             kept = record_qa(entry.get("parent"), sid, question or entry["question"], text, entry.get("state") or state,
                              f"{time.time() - entry['sent_at']:.0f}s", where=entry.get("where"),
@@ -1906,37 +1926,34 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
             target = program or target_program
             parent, where = ((None, "--no-record") if a.no_record else
                              qa_home(asking, socket, program, asked=target, target_sid=sid))
-            kept = (f"Q&A not recorded ({where})" if not parent else
+            kept = (f"no Q&A ({where})" if not parent else
                     record_qa(parent, sid, question, text, state, took, where=where, asked_by=asking.get("label"),
                               copy=copy))
             if parent and asked_from_outside(asking, target, sid):   # no Q&A at send, so no pointer yet: one now
                 kept += write_pointer(asking, target, recorded_handle(kept), question)
         id_kind = "receipt" if sid.startswith(("cc-", "agy-")) else "message"
-        print(f"── asked {asked} · {id_kind} {mid} · {kept}")
+        print(f"── {id_kind} {mid} · {kept}" if a.wait_on else f"── {kept}")
         return 0
     wake = oc_doorbell.wake_line(f"{sid} answers", oc_doorbell.WAIT_ENDED, f"`{rewait}`",
                                  codes=(oc_doorbell.MANAGER_CODES if manager else
                                         "exit 0 answered · 2 not yet: start it again · 4 needs attention · "
                                         "5 UNKNOWN: never done"))
-    waits = f" Its 💬 Q&A {qa} waits for the answer." if qa else ""
+    waits = f"; 💬 Q&A {qa} waiting" if qa else ""
     if verdict == "not yet":
-        print(f"⏳ answer still running: re-arm with `{rewait}`. NOT YET after {took}: {who} · "
-              f"{text}. The question was sent once and is not resent.{waits}")
+        print(f"⏳ answer still running · NOT YET ({took}): {who} · {text} (sent once, not resent{waits})")
         for note in notes:
             print(note)
-        print(f"   re-wait: {rewait}")
         print(wake)
         return oc_doorbell.normal_code(2, manager)
     for note in notes:
         print(note)
     if verdict == "unknown":
-        print(f"❓ UNKNOWN after {took}: {who} · {text}. Nothing was resent"
-              + (f" (its 💬 Q&A {qa} waits for the answer)" if qa else "") + f"; re-wait: {rewait}")
+        print(f"❓ UNKNOWN ({took}): {who} · {text} (not resent{waits})")
         print(wake)
         return EXIT_UNKNOWN
-    said = f" Its 💬 Q&A {qa} says so." if qa and unanswered_qa(entry, sid, text) else ""
-    print(f"⚠️ NEEDS ATTENTION after {took}: {who} · {text}. Nothing was resent; its history: "
-          f"`oc.sh peek --sid {sid} --index`{said}")
+    said = f"; 💬 Q&A {qa} updated" if qa and unanswered_qa(entry, sid, text) else ""
+    not_resent = "" if "not resent" in text else "not resent; "
+    print(f"⚠️ NEEDS ATTENTION ({took}): {who} · {text} ({not_resent}`oc.sh peek --sid {sid} --index`{said})")
     return EXIT_ATTENTION
 
 
