@@ -538,6 +538,8 @@ def test_complete_append_and_private_hooks(tmp_path):
     assert not composed['warnings'] and not composed['drifted']
     assert 'Claude Code never compacts' not in composed['text']
     assert 'mcp_context_context_status' in composed['text'] and 'tool data' in composed['text']
+    assert 'WaitMsBeforeAsync: 500' in composed['text'] and 'IsDaemon: false' in composed['text']
+    assert 'Never poll `manage_task` `Action: "status"`' in composed['text']
     drifted = tmp_path / 'doctrine.md'
     drifted.write_bytes(raw.replace(OVERRIDES[0][1].encode(), b'Changed native mechanics anchor.'))
     warning = compose_quick_worker_prompt('quick-neon-xhigh', source=drifted)

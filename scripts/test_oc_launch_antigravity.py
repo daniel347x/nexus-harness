@@ -308,6 +308,8 @@ def test_b1_agy_conductor_prompt_composes_strictly_with_doctrine_and_persona_ove
     assert "mcp_workflowy_node" in text
     assert "mcp_context_context_status" in text
     assert "run_command" in text
+    assert "WaitMsBeforeAsync: 500" in text and "IsDaemon: false" in text
+    assert 'Never\n  poll `manage_task` `Action: "status"`' in text
     assert "oc_self_resume.sh" in text
     assert "BEGIN TOOL RESULT DATA" in text
     # No unadapted Claude or OpenCode tool assumptions

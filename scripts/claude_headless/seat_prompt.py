@@ -98,12 +98,14 @@ _SEAT_TOOLS_BASH_WAIT = """\
   `cd /absolute/path && …` in the same command. Give every command that may run long an explicit
   `timeout`.
 """ + ROOT_SEARCH_ENFORCEMENT + """
-- **Waiting on a script:** one `oc_seat.sh wait … --max 540` fits a foreground Bash call with
-  `timeout: 600000`. To wait on several sessions at once, run each `wait` with Bash
-  `run_in_background: true`; its completion notification wakes you, with the path of its output.
-  A session you start sends you no completion notice of its own, so never end your turn while one
-  runs with no wait of yours running (the scripts' 🛎️ line names the exact background command).
-  There is no Monitor tool and no sleep loop: `oc_seat.sh wait` is the way to wait.
+- **Waiting on a script:** run `oc_seat.sh wait ‹id› --max 3000` in the background with Bash
+  `run_in_background: true` and `timeout: 3600000`, then keep working or end your turn: its
+  completion notification wakes you with the path of its output, and while your turn is closed Dan
+  or your Conductor can steer you at once (a foreground wait blocks steers until it ends). This
+  works for one session or several at once. A session you start sends you no completion notice of
+  its own, so never end your turn while one runs with no background wait of yours running (the
+  scripts' 🛎️ line names the exact background command). There is no Monitor tool and no sleep
+  loop: `oc_seat.sh wait` is the way to wait.
   **Never `cmd &`, `nohup`, `setsid` or any other detached process:** the host cannot see it, and
   your session may be closed while it runs.
 """
@@ -196,16 +198,16 @@ QUICK_OVERRIDES = (
     (
         'native-helper-wait',
         "3. **Collect it:** a helper sends you no completion notice; only a wait you started wakes you. "
-        "`bash …/oc_seat.sh wait ‹helper session id› --max 540` (exit 2 = still running: call it again), or, "
-        "to keep working or end your turn meanwhile, the same `wait` with `--max 3000` run with the shell "
-        "tool's `background: true` (its end wakes you; exit 2: start it again). Never end your turn while a "
-        "helper runs with no wait of yours running. Then read its socket's `## Result`.",
+        "Start `bash …/oc_seat.sh wait ‹helper session id› --max 3000` with the shell tool's "
+        "`background: true` (its end wakes you; exit 2 = still running: start it again), then keep "
+        "working or end your turn. Never end your turn while a helper runs with no wait of yours "
+        "running. Then read its socket's `## Result`.",
         "3. **Collect it:** a helper sends you no completion notice; only a wait you started wakes you. "
-        "`bash …/oc_seat.sh wait ‹helper session id› --max 540` in Bash with `timeout: 600000` (exit 2 = "
-        "still running: call it again; for a `cc-…` helper, 4 = needs attention and 5 = UNKNOWN: read what it "
-        "printed, and never treat either as done), or, to keep working or end your turn meanwhile, the same "
-        "`wait` with `--max 3000` in Bash with `run_in_background: true` (its completion notification wakes "
-        "you; exit 2: start it again). Never end your turn while a helper runs with no wait of yours running. "
+        "Start `bash …/oc_seat.sh wait ‹helper session id› --max 3000` in Bash with "
+        "`run_in_background: true` and `timeout: 3600000` (its completion notification wakes you; exit 2 = "
+        "still running: start the same background wait again; for a `cc-…` or `agy-…` helper, 4 = needs "
+        "attention and 5 = UNKNOWN: read what it printed, and never treat either as done), then keep "
+        "working or end your turn. Never end your turn while a helper runs with no wait of yours running. "
         "Then read its socket's `## Result`.",
     ),
     (
@@ -383,8 +385,9 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
      worker 4 needs attention and 5 UNKNOWN (read what it printed; never treat either as done).
   Why: while you wait in the background, Dan's or the Manager's message reaches you at once, and
   context is spent only on wake-ups. A foreground wait is one long-running command: a message for you
-  waits until it ends, so use one only for a short `--max 540` whose result you act on at once (Bash
-  `timeout: 600000`). **Never `cmd &`, `nohup`, `setsid` or any
+  waits until it ends, so keep every long wait in the background — `oc_seat.sh wait`, `oc.sh relay wait`,
+  `oc.sh step --max …`, `oc.sh timer`, `oc.sh view … --wait`/`--wait-on`, `oc.sh steer --queue`,
+  `oc_map_refresh.sh`, and long test runs. **Never `cmd &`, `nohup`, `setsid` or any
   other detached process**: the host cannot see it, nothing wakes you when it ends, and your session
   may be closed while it runs. There is no Monitor tool and no sleep loop: a pause your instructions
   ask for (a retry backoff) is a background `sleep N` whose completion wakes you. TaskStop ends a
@@ -466,21 +469,25 @@ applies unchanged; this section adapts the harness and overrides the built-in co
 {_CONDUCTOR_DISPATCH_COMMANDS}- **Waiting: in the background, then end your turn.**
   1. Record the dispatch first, as your instructions require (ConductorState `in_flight`, or a
      quick program's `quick_state`): write-ahead, before you wait.
-  2. For each in-flight worker, start `bash {OC_SEAT} wait ‹id› --max 3000` through `run_command`
-     using its native non-daemon background task behavior (`IsDaemon: false`, short
-     `WaitMsBeforeAsync` so it backgrounds cleanly). A tracked background task's completion wakes
-     this native agent automatically.
+  2. For every long wait — `bash {OC_SEAT} wait ‹id› --max 3000`, `oc.sh relay wait --max 6900`,
+     `oc.sh step --max 3000|6900`, `oc.sh timer`, `oc.sh view … --wait`/`--wait-on`,
+     `oc.sh ask --when-idle`/`--wait-on`, `oc.sh steer --queue`, `oc_map_refresh.sh`, and long test
+     runs — call `run_command` with **`WaitMsBeforeAsync: 500` and `IsDaemon: false`**. Antigravity
+     promotes it into a tracked non-daemon background task (`task-…`) whose completion wakes you
+     automatically.
   3. **Before ending a turn, confirm that a tracked background waiter exists for every in-flight
-     worker** (check with `manage_task` `Action: "list"` against your `in_flight` list) and start
-     any that is missing. A worker with no waiter is a doorbell that never rings.
-  4. End your turn (call no more tools). A waiter's completion notification wakes you with its
-     output: exit 0 done, 2 still running (start the next background wait and end the turn again),
-     4 needs attention and 5 UNKNOWN (read what it printed; never treat either as done).
-  Why: while you wait in the background, incoming steers and asks from Dan or the Manager can reach
-  you when idle, and context is spent only on wake-ups. **Never `cmd &`, `nohup`, `setsid` or any
-  other detached process** and never poll in a shell `sleep` loop: the host cannot track a detached
-  process and nothing wakes you when it ends. Use `manage_task` `Action: "kill"` to cancel a waiter
-  you no longer need; it never stops the worker itself.
+     worker** (check `manage_task` `Action: "list"` once against your `in_flight` list if unsure)
+     and start any that is missing. A worker with no waiter is a doorbell that never rings.
+  4. **End your turn immediately (call no more tools).** A waiter's completion notification wakes
+     you with its output: exit 0 done, 2 still running (arm the next background wait and end your
+     turn again), 4 needs attention and 5 UNKNOWN (read what it printed; never treat either as done).
+  Why: ending your turn while background `task-…` waiters run closes your turn so Dan and the
+  Manager can steer or ask you immediately, and context is spent only on real wake-ups. **Never
+  poll `manage_task` `Action: "status"` in a loop** while waiting: every poll keeps your turn open
+  and blocks steers. **Never `IsDaemon: true`, `cmd &`, `nohup`, `setsid` or any other detached
+  process** and never poll in a shell `sleep` loop: the host cannot track a detached process and
+  nothing wakes you when it ends. Use `manage_task` `Action: "kill"` to cancel a waiter you no
+  longer need; it never stops the worker itself.
 {_CONDUCTOR_MESSAGE_LABELS}  Incoming steers and `oc.sh ask` questions reach your session through the host when idle; treat
   each steer exactly as your instructions say: a brief by other means.
 - **Context, Workflowy delivery, and handoff (the baton).** Call `mcp_context_context_status` with
@@ -514,8 +521,10 @@ _AGY_CONDUCTOR_REPLACEMENTS = {
     ),
     'native-conductor-wait': (
         "So before you end a turn with work in flight, a native non-daemon background `run_command` "
-        "waiter must be running for each in-flight worker, exactly as the runtime section's *Waiting* "
-        "says; a turn that ends \"waiting\" with no such wait running is never woken."
+        "waiter (`WaitMsBeforeAsync: 500`, `IsDaemon: false`) must be running for each in-flight "
+        "worker, then end your turn without polling `manage_task` `Action: \"status\"`, exactly as the "
+        "runtime section's *Waiting* says; a turn that ends \"waiting\" with no such wait running is "
+        "never woken."
     ),
 }
 

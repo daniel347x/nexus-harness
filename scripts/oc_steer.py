@@ -140,6 +140,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -1450,8 +1451,9 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
               "will wait on it again.")
         return 1
     if verdict == "wait" and not args.queue:
-        print(f"NOT SENT: the {'Manager' if manager else 'Conductor'} is {reason}. Re-run with --queue: the command then "
-              f"watches and sends the moment this clears, printing as it waits (up to --max {args.max:.0f}s).")
+        bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
+        print(f"NOT SENT: the {'Manager' if manager else 'Conductor'} is {reason}. Re-run with --queue {bg}: the command "
+              f"then watches and sends the moment this clears, printing as it waits (up to --max {args.max:.0f}s).")
         if reason == CLAUDE_STARTING:
             print(STILL_STARTING)
         return 1
@@ -1479,13 +1481,13 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                 qkw["reresolve"] = reresolve
             got = claude_queue(host, eid, deadline=deadline, **qkw)
             if got is None:
+                bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
                 headline = (f"⏳ steer still waiting: {eid} is still mid-turn after {args.max:.0f} s. Nothing sent; "
-                            "re-arm with the same command in the background (or a longer --max).")
+                            f"re-arm with the same command {bg} (or a longer --max).")
                 print(headline)
-                from oc_doorbell import Outcome, normal_code
                 import oc_managers
                 notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
-                return Outcome(normal_code(2, notifying), headline)
+                return oc_doorbell.Outcome(oc_doorbell.normal_code(2, notifying), headline)
             if got[0] == "unknown":
                 print(f"❓ UNKNOWN after {args.max:.0f}s: the Claude host is unavailable at the deadline, so its current turn could not be "
                       f"read ({got[1]}). NOTHING SENT: the message was never handed to the host. Run the same command "
@@ -2001,8 +2003,9 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
               "instead, or pass --force if you know its Conductor will wait on it again.")
         return 1
     if verdict == "wait" and not args.queue:
-        print(f"NOT SENT: the {'Manager' if manager else 'Conductor'} is {reason}. Re-run with --queue: the command then "
-              f"watches and sends the moment this clears, printing as it waits (up to --max {args.max:.0f}s).")
+        bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
+        print(f"NOT SENT: the {'Manager' if manager else 'Conductor'} is {reason}. Re-run with --queue {bg}: the command "
+              f"then watches and sends the moment this clears, printing as it waits (up to --max {args.max:.0f}s).")
         return 1
 
     if args.dry_run:
@@ -2031,12 +2034,12 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
                 qkw["reresolve"] = reresolve
             got = agy_queue(host, eid, deadline=deadline, **qkw)
             if got is None:
+                bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
                 headline = (f"⏳ steer still waiting: {eid} is still mid-turn after {args.max:.0f} s. Nothing sent; "
-                            "re-arm with the same command in the background (or a longer --max).")
+                            f"re-arm with the same command {bg} (or a longer --max).")
                 print(headline)
-                from oc_doorbell import Outcome, normal_code
                 notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
-                return Outcome(normal_code(2, notifying), headline)
+                return oc_doorbell.Outcome(oc_doorbell.normal_code(2, notifying), headline)
             if got[0] == "unknown":
                 print(f"❓ UNKNOWN after {args.max:.0f}s: the Antigravity host is unavailable at the deadline, so its "
                       f"current turn could not be read ({got[1]}). NOTHING SENT: the message was never handed to the "

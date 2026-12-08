@@ -1633,11 +1633,13 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
              f"   or ask its Conductor to relay it (the Conductor decides whether to pause {sid}): {OC_ASK} "
              f"\"{program or '[ap:PROG]'}\" --max {RETRY_MAX} --when-idle {WHEN_IDLE_RETRY}, naming {sid} and the "
              "question")
+    bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
     return (BusyRefused if busy.turn else Refused)(head, after=[
         f"   wait for its turn to end (up to {WHEN_IDLE_RETRY} s, then the answer, {retry_max(a):g} s in all), ready to "
         f"run: {retry_command(a, question)}",
         relay,
-        f"   or read its history instead: {OC_SH} peek --sid {sid} --index"])
+        f"   or read its history instead: {OC_SH} peek --sid {sid} --index",
+        f"   (run --when-idle {bg} so your turn stays steerable while waiting)"])
 
 
 def _compact_who(sid: str, title: str, fallback: str, *, include_sid: bool) -> str:

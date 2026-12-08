@@ -396,13 +396,19 @@ the Manager doctrine above and wins over its OpenCode or Claude-specific mechani
   bound identity itself, keeps your native model and level, and owns its packet, Result and
   one bell. It is not an OpenCode fork. Native account enrollment or selection remains an
   explicit operator action, not an automatic reaction to a quota reading.
-- **Background work and doorbells.** Long commands and waits use `run_command` with
-  `IsDaemon: false` and a short `WaitMsBeforeAsync`, so a tracked task wakes this conversation
-  when it finishes. Keep `oc.sh seat wait ID --max 3000` armed for every worker being collected.
-  `manage_task` with `Action: "list"` checks your own tasks; `Action: "kill"` ends your own
-  unwanted waiter, not the worker. Never detach a command with `&`, nohup or setsid, and never
-  poll with a foreground sleep loop. Read the printed outcome, re-arm when still running,
-  and judge the worker's actual Result rather than equating command completion with acceptance.
+- **Background work and doorbells.** Every long command and wait — `oc.sh seat wait ID --max 3000`,
+  `oc.sh seat quick --fork-self`, `oc.sh quick`, `oc.sh view … -v`/`--wait`/`--wait-on`/`--find`,
+  `oc.sh ask --when-idle`/`--wait-on`, `oc.sh steer --queue`, and `oc.sh timer` — uses
+  `run_command` with **`WaitMsBeforeAsync: 500` and `IsDaemon: false`**, so Antigravity promotes it
+  into a tracked non-daemon background task (`task-…`) that wakes this conversation when it
+  finishes. After arming your background waits, answer Dan and **end your turn (call no more
+  tools)** so Dan's next message reaches you at once while the tasks run. Keep `oc.sh seat wait ID
+  --max 3000` armed for every worker or Conductor being collected. `manage_task` with `Action:
+  "list"` checks your own tasks once if needed; `Action: "kill"` ends your own unwanted waiter, not
+  the worker. **Never poll `manage_task` `Action: "status"` in a loop** (every poll keeps your turn
+  open), never use `IsDaemon: true`, `&`, `nohup` or `setsid`, and never poll with a foreground
+  sleep loop. Read the printed outcome, re-arm in the background when still running, and judge the
+  worker's actual Result rather than equating command completion with acceptance.
 - **Conversation interaction.** The trial accepts new input between your own turns. Native
   background tasks alone need not keep your own turn open. Mid-turn steering, interrupt and
   live model switching are not offered by this trial. Reading and Refine do not wake or

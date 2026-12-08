@@ -1164,13 +1164,14 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         print(f"❌ the seat did not start (exit {code}); the socket {socket} is written. Start it by hand:\n   "
               + " ".join(seat_command(seat["agent"], socket, program)) + f"\n{tail}")
         return 1
+    import oc_doorbell
+    bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
     if tower:
         entry = {"at": now, "session": sid, "socket": socket, "agent": seat["agent"]}
         st["tower_history"] = ([entry] + list(st.get("tower_history") or []))[:20]
         save_state(program, st)
         print(f"🚀 Tower started: {sid} · {seat['agent']} · socket {socket}")
-        print(f"🛎️ Collect it beside your wait, in the background (Claude Code Bash run_in_background: true; OpenCode "
-              f"background: true); exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
+        print(f"🛎️ Collect it beside your wait, {bg}; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
         print(f"   Record it as support (quick_state.support, or ConductorState in_flight): the Tower · "
               f"{socket} · {sid}. Its Result carries its clearance ruling (cleared or not cleared); "
               "it leaves the clock-mode hot list and `oc.sh optimizer done` untouched.")
@@ -1182,8 +1183,7 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
     st.pop("reminders", None)
     save_state(program, st)
     print(f"🚀 pass started: {sid} · {seat['agent']} · socket {socket}")
-    print(f"🛎️ Collect it beside your wait, in the background (Claude Code Bash run_in_background: true; OpenCode "
-          f"background: true); exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
+    print(f"🛎️ Collect it beside your wait, {bg}; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
     print(f"   Record it as support (quick_state.support, or ConductorState in_flight): wall-clock optimizer · "
           f"{socket} · {sid}. Its Result's Act-now items are yours to adopt, adapt or decline, one line each.")
     return 0

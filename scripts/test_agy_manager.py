@@ -372,7 +372,8 @@ def test_manager_prompt_uses_shared_doctrine_and_native_mechanics():
     assert 'mcp_context_context_status' in text and 'mcp_workflowy_node' in text
     assert 'mcp__workflowy__' not in text and 'mcp__context__' not in text
     assert 'BEGIN TOOL RESULT DATA' in text
-    assert 'IsDaemon: false' in text and 'WaitMsBeforeAsync' in text
+    assert 'IsDaemon: false' in text and 'WaitMsBeforeAsync: 500' in text
+    assert 'Never poll `manage_task` `Action: "status"`' in text
     assert 'isolated launch workspace' in text and '--fork-self' in text
     assert 'model: openai/' not in text and 'permissions:' not in text
     assert 'never launch, Send or fork cutoffs' in text

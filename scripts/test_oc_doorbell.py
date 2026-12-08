@@ -336,12 +336,13 @@ def test_the_wake_line_says_nothing_will_wake_you_and_names_the_background_form_
         assert line.startswith("🛎️ No doorbell (no auto-notice): ")
         assert f"`{D.SEAT} wait ses_W --max 3000`" in line and "\n" not in line
         assert line.endswith("exit 0 done · 2 running: re-arm · 4 attn · 5 UNKNOWN · 9 handed over")
-        assert len(line.encode("utf-8")) < 300
+        assert len(line.encode("utf-8")) < 320
     assert all(len(x.encode("utf-8")) < 275 for x in (claude, opencode, agy))
     assert "Bash run_in_background: true, timeout: 3600000" in claude and "shell" not in claude
     assert "shell background: true" in opencode and "run_in_background" not in opencode
-    assert "run_command non-daemon" in agy
-    assert "Claude run_in_background/3600000" in terminal and "OpenCode background: true" in terminal
+    assert "run_command non-daemon, WaitMsBeforeAsync: 500" in agy
+    assert ("Claude run_in_background/3600000" in terminal and "OpenCode background: true" in terminal
+            and "Neon run_command/500" in terminal)
     assert D.SEAT.endswith("/opencode-companion/scripts/oc_seat.sh") and D.SEAT == oc_seat.SEAT_HINT
     socket = D.seat_wake_line("the job on [ap:S]", D.ONLY_LOOKS, wait='--socket "[ap:S]" --max 3000', runtime=None)
     assert "(read-only)" in socket and 'wait --socket "[ap:S]" --max 3000`' in socket

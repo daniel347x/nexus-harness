@@ -843,7 +843,9 @@ def summary_lines(result: dict) -> list[str]:
             lines.append(f"   Update failed: {update['error']} · next automatic eligibility {retry}; --refresh retries now.")
         doorbell = update.get("doorbell")
         if doorbell and update.get("state") not in ("ready", "failed"):
-            lines.append(f"🛎️ To be notified, arm `oc.sh seat wait --socket \"{doorbell['target']}\" --max 3000` in your own background shell. "
+            import oc_doorbell
+            bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
+            lines.append(f"🛎️ To be notified, arm `oc.sh seat wait --socket \"{doorbell['target']}\" --max 3000` {bg}. "
                          "Exit 2: re-arm; then rerun this view without --refresh. This descriptor is not an armed wait.")
         elif update.get("state") not in ("ready", "failed"):
             lines.append("   Rerun the same view to poll local readiness; do not add --refresh to polls.")

@@ -144,24 +144,24 @@ ONLY_LOOKS = "read-only"
 def background_how(runtime: str | None) -> str:
     """How the caller's own runtime runs a command whose completion wakes it."""
     if runtime == "antigravity":
-        return "in bg (run_command non-daemon)"
+        return "in bg (run_command non-daemon, WaitMsBeforeAsync: 500)"
     if runtime == "claude":
         return "in bg (Bash run_in_background: true, timeout: 3600000)"
     if runtime == "opencode":
         return "in bg (shell background: true)"
-    return "in bg (Claude run_in_background/3600000; OpenCode background: true)"
+    return "in bg (Claude run_in_background/3600000; OpenCode background: true; Neon run_command/500)"
 
 
 # @beacon[
 #   id=oc-doorbell@wake_line,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The ONE concise 🛎️ No doorbell line, printed wherever a start, a wait's return or a steer leaves a session running: reason, exact background command for the caller's own runtime (nearest ancestor; both forms when unknown) and compact exit-code meanings. Informational, one line; never a refusal or a wait.,
+#   comment=The ONE concise 🛎️ No doorbell line, printed wherever a start, a wait's return or a steer leaves a session running: reason, exact background command for the caller's own runtime (nearest ancestor; all three forms when unknown) and compact exit-code meanings. Informational, one line; never a refusal or a wait.,
 # ]
 def wake_line(when: str, why: str, run: str, *, codes: str = WAIT_CODES, runtime: str | None = "auto",
               env: dict | None = None) -> str:
     """Concise one-line reminder carrying the exact command, runtime bg form and exit codes.
-    runtime 'auto' asks nearest_runtime; None (a human at a terminal) names both runtimes' forms."""
+    runtime 'auto' asks nearest_runtime; None (a human at a terminal) names all three runtimes' forms."""
     rt = nearest_runtime(os.environ if env is None else env) if runtime == "auto" else runtime
     lead = f"🛎️ No doorbell ({why}):" if run.startswith("`") else f"🛎️ No doorbell when {when} ({why}):"
     return f"{lead} {run} {background_how(rt)} · {codes}"

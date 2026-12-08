@@ -6,7 +6,8 @@
     bash …/oc.sh timer 1h --label-file note.md    # long text or any $, backtick or quote (- for stdin)
 
 Run it as a BACKGROUND shell command (Claude Code: Bash run_in_background: true with a timeout above the duration;
-OpenCode: the shell tool's background mode): its exit wakes the conversation, a doorbell that rings on time rather than
+OpenCode: the shell tool's background: true; Antigravity/Neon: run_command with WaitMsBeforeAsync: 500, IsDaemon: false,
+then end your turn without polling manage_task): its exit wakes the conversation, a doorbell that rings on time rather than
 on a session stopping (that one is `oc_seat.sh wait`). One shot: the caller re-arms it after each ring. A standing role's
 duties are never a timer: the engine's keeper wakes the holder (`oc.sh standing done ROLE DUTY` ends one).
 Durations: 90s, 30m, 1h, 1h30m, 2h, or plain seconds (90). Anything over 2h, the background-task ceiling, is refused.

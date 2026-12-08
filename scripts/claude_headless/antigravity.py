@@ -544,10 +544,16 @@ your task permits helpers, as parent-seat. Never send it or a bare native conver
 OpenCode's fuzzy resolver. Public native resume/load/fork is not implemented in this first release;
 an interrupted native history is retained, not silently replaced or replayed.
 
-For a long command, use run_command's native non-daemon background task behavior. A tracked task's
-completion can wake this native agent. Keep the caller's ordinary seat wait armed for any helper.
-Use the native task tools to observe your own work; a prompt response is not proof that tasks or
-wakes have finished. There is no host turn deadline or silence-triggered action.
+For every wait or long command (`oc_seat.sh wait ‹id› --max 3000`, `oc.sh ask --when-idle`,
+`oc.sh view --wait`, `oc.sh timer`, `oc_map_refresh.sh`, long test runs), call `run_command` with
+`WaitMsBeforeAsync: 500` and `IsDaemon: false` (never `IsDaemon: true`, `&`, `nohup`, or `setsid`),
+then keep working on independent steps or end your turn (call no more tools). A tracked non-daemon
+task's completion wakes this native agent automatically, and closing your turn lets Dan or your
+Conductor reach you while the task runs. Never poll `manage_task` `Action: "status"` in a loop:
+polling keeps your own turn open and delays steers (check `manage_task` `Action: "list"` once before
+ending a turn if needed, and keep the caller's ordinary seat wait armed for any helper). A prompt
+response is not proof that tasks or wakes have finished. There is no host turn deadline or
+silence-triggered action.
 
 The context_status tool is mcp_context_context_status, called with no arguments; on a lazy MCP
 surface use call_mcp_tool, ServerName context, ToolName context_status, Arguments {}. Its private
@@ -584,9 +590,13 @@ _REPLACEMENTS = {
         "using rg. Preserve the root-search restrictions above; do not assume OpenCode grep or glob schemas."),
     'native-helper-wait': (
         "3. **Collect it:** a helper sends you no completion notice; only a wait you started wakes you. "
-        "Run the ordinary oc_seat.sh wait for its exact id, using native non-daemon run_command background "
-        "behavior when the wait is long. Re-arm a still-running wait. Never end while a helper runs with "
-        "no wait of yours running. Then read its socket's ## Result."),
+        "Start `bash …/oc_seat.sh wait ‹helper session id› --max 3000` via `run_command` with "
+        "`WaitMsBeforeAsync: 500` and `IsDaemon: false`, then keep working or end your turn without "
+        "polling `manage_task` `Action: \"status\"` (its completion notification wakes you; exit 2 = "
+        "still running: re-arm the same background wait; exit 4 = needs attention, 5 = UNKNOWN: read "
+        "what it printed, never treat either as done). Never end your turn while a helper runs with no "
+        "wait of yours running. Then read its socket's `## Result`."
+    ),
     'native-context': (
         "The bound native context_status tool, with no arguments, gives the qualified previous-invocation "
         "input, reported window, measured planning reference, advisory target and delivery report."),

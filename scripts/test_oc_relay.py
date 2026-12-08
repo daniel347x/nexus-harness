@@ -3243,7 +3243,8 @@ def test_r3_interim_wait_returns_audit_running_once_while_owner_continues_then_f
             returns.append(R.wait(args))
             assert capsys.readouterr().out.startswith("audit_running:")
             returns.append(R.wait(args))
-            assert "Still running:" in capsys.readouterr().out
+            still_out = capsys.readouterr().out
+            assert "Still running:" in still_out and "🛎️ Re-arm that wait in bg (" in still_out
     runtime.on_audit_wait = wait
     assert R.start(audit_args("--overlap"), runtime=runtime) == 0
     capsys.readouterr()

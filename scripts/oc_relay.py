@@ -2988,7 +2988,7 @@ def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, pay
 #   id=oc-relay@start,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Validates and arms one locked series, registers its scratch for the receiving program's seal without gating on that write, then detaches its owner or runs it in the test foreground and prints the canonical stable_entry wait line.,
+#   comment=Validates and arms one locked series, registers its scratch for the receiving program's seal without gating on that write, then detaches its owner or runs it in the test foreground and prints the canonical stable_entry wait line with a runtime-specific background hint.,
 # ]
 def start(args, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
@@ -3006,7 +3006,11 @@ def start(args, *, runtime: Runtime | None = None) -> int:
             store._save(lock, state)
     if args.foreground:
         return owner(store, runtime=runtime)
-    print(f'Relay armed: {store.series}\nbash {stable_entry("scripts/oc.sh", origin=__file__)} relay wait --series "{store.series}" --max 6900',
+    import oc_doorbell
+    bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ)).replace("3600000", "7200000")
+    print(f'Relay armed: {store.series}\n'
+          f'bash {stable_entry("scripts/oc.sh", origin=__file__)} relay wait --series "{store.series}" --max 6900\n'
+          f'🛎️ Run that wait {bg}, then end your turn.',
           flush=True)
     return 0
 
@@ -4439,7 +4443,7 @@ def rearm_line(series: str, maximum: float = 6900) -> str:
 #   id=oc-relay@wait,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Reattaches under the series lock to consume audit_running once then returns the final report or the ordinary still-running rearm.,
+#   comment=Reattaches under the series lock to consume audit_running once then returns the final report or the ordinary still-running rearm with a runtime-specific background hint.,
 # ]
 def wait(args, *, clock=time.monotonic, sleep=time.sleep) -> int:
     store = SeriesStore(args.series)
@@ -4463,8 +4467,11 @@ def wait(args, *, clock=time.monotonic, sleep=time.sleep) -> int:
             print_report_head(state)
             return state["outcome"]["code"]
         if clock() >= deadline:
+            import oc_doorbell
+            bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ)).replace("3600000", "7200000")
             print(f"Still running: {store.series} · owner alive: {owner_alive(state)}", flush=True)
             print(rearm_line(store.series, args.max), flush=True)
+            print(f"🛎️ Re-arm that wait {bg}, then end your turn.", flush=True)
             return 2
         sleep(min(1, max(0, deadline - clock())))
 
