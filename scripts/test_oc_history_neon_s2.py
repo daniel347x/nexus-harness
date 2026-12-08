@@ -1,4 +1,5 @@
 """P4 rev 2.7 §6.2 S2: Neon trim adapter, 3-part full original from export_original, eligibility, forget and paged reinstate."""
+import asyncio
 import copy
 import hashlib
 import io
@@ -135,6 +136,9 @@ class NeonHostFixture:
         self.reinstated_commit = None
         self.export_cut_bumps = 0
         self.reinstate_resumable = None
+        self.restart_before_page = None
+        self.page_reply_override = None
+        self._reinstate_part_pages = {'records': 0, 'events': 0}
 
     def publish(self, updated_at=None):
         publish_cards(self.runtime)
@@ -187,14 +191,34 @@ class NeonHostFixture:
             if tomb.get('pending'):
                 raise ValueError('forget is still pending')
             if 'part' in params:
-                if params['part'] == 'records':
-                    self.reinstated_records.extend(copy.deepcopy(params['rows']))
-                elif params['part'] == 'events':
-                    self.reinstated_events.extend(copy.deepcopy(params['rows']))
-                else:
+                part = params['part']
+                if part not in ('records', 'events'):
                     raise ValueError('bad reinstate part')
+                self._reinstate_part_pages[part] += 1
+                if self.restart_before_page == (part, self._reinstate_part_pages[part]):
+                    # Simulate a host restart + startup deleter clearing earlier staged pages and reinstating mark.
+                    self.restart_before_page = None
+                    self.reinstated_records.clear()
+                    self.reinstated_events.clear()
+                    tomb.pop('reinstating', None)
+                if part == 'records':
+                    self.reinstated_records.extend(copy.deepcopy(params['rows']))
+                else:
+                    self.reinstated_events.extend(copy.deepcopy(params['rows']))
                 tomb['reinstating'] = True
-                return {'staged': len(params['rows']), 'part': params['part']}
+                if self.page_reply_override is not None:
+                    return copy.deepcopy(self.page_reply_override)
+                return {
+                    'reinstated': False,
+                    'reinstating': True,
+                    'from': 'tombstone',
+                    'part': part,
+                    'rows': len(params['rows']),
+                    'restored': {
+                        'records': len(self.reinstated_records),
+                        'events': len(self.reinstated_events),
+                    },
+                }
             if 'commit' in params:
                 self.reinstated_commit = copy.deepcopy(params['commit']['record'])
                 self.forgotten_map.pop(eid, None)
@@ -582,6 +606,187 @@ def test_neon_restore_waits_for_host_restart_without_forget_neon(tmp_path):
         res = h.restore(con, settings, key, sources=sources, host=neon)
         assert res['conversations'][0]['outcome'] == 'waiting-for-host-restart'
         assert neon.reinstate_calls == []
+    finally:
+        con.close()
+        neon.close()
+
+
+@pytest.mark.parametrize('restart_at', [('records', 2), ('events', 1), ('events', 2)])
+def test_neon_restore_refuses_commit_on_mid_restore_restart_totals_mismatch(tmp_path, restart_at):
+    """Desk-414 item 1: if the host restarts between reinstate pages and drops earlier staged rows, its returned
+    cumulative ``restored`` totals drop below what History sent; History must refuse to send ``commit`` and leave the
+    tombstone and original recoverable for retry."""
+    import shutil
+
+    neon = NeonHostFixture(tmp_path, closed=True)
+    neon.store.agy_put('receipt', neon.host_uuid, {'message_uuid': 'rcpt-big', 'accepted_at': OLD_SEC, 'big': 'r' * MIB2}, 'rcpt-big')
+    for n in range(205):
+        neon.store.agy_event(neon.host_uuid, 2, 'acp_frame', {'seq_tag': n})
+    neon.publish()
+    con, settings, sources, pins, wf = archive_neon(tmp_path, neon, sealed=True)
+    try:
+        key = 'antigravity:' + neon.eid
+        h.prune(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
+        neon.forgotten_map[neon.eid]['pending'] = False
+        h.prune(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
+        assert con.execute('SELECT pruned_at FROM sessions WHERE key=?', (key,)).fetchone()['pruned_at'] is not None
+
+        orig_path = h.original_path(settings, dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()))
+        orig = h.read_original(orig_path)
+        expected_records = sum(1 for r in orig['records'] if not (r['kind'] == 'execution' and r['record_key'] == ''))
+        expected_events = len(orig['events'])
+
+        shutil.rmtree(neon.exec_root)
+        neon.restart_before_page = restart_at
+
+        res = h.restore(con, settings, key, sources=sources, host=neon)
+        item = res['conversations'][0]
+        assert item['outcome'] == 'failed', item
+        assert 'running totals mismatch' in item['detail'] and 'commit not sent' in item['detail']
+        assert not any('commit' in c for c in neon.reinstate_calls), 'commit must never be sent after a totals mismatch'
+        assert neon.reinstated_commit is None
+        assert neon.eid in neon.forgotten_map  # tombstone still in place
+        assert res['history_cleared'] == []
+        assert con.execute('SELECT pruned_at FROM sessions WHERE key=?', (key,)).fetchone()['pruned_at'] is not None
+
+        # Retry after the host's deleter clears the half-restored rows commits the full original cleanly.
+        neon.reinstated_records.clear()
+        neon.reinstated_events.clear()
+        neon.forgotten_map[neon.eid].pop('reinstating', None)
+        neon._reinstate_part_pages = {'records': 0, 'events': 0}
+        retry = h.restore(con, settings, key, sources=sources, host=neon)
+        assert retry['conversations'][0]['outcome'] == 'restored', retry
+        assert retry['history_cleared'] == [key]
+        assert neon.reinstated_commit['execution_id'] == neon.eid
+        assert len(neon.reinstated_records) == expected_records
+        assert len(neon.reinstated_events) == expected_events
+        row = con.execute('SELECT pruned_at, restored_at FROM sessions WHERE key=?', (key,)).fetchone()
+        assert row['pruned_at'] is None and row['restored_at'] is not None
+    finally:
+        con.close()
+        neon.close()
+
+
+def test_neon_restore_refuses_commit_against_real_host_restart_between_pages(tmp_path, monkeypatch):
+    """End-to-end against real ``Host.reinstate`` (N1.3): a host restart + startup deleter completing between the
+    records page and the events page clears ``forgotten.reinstating``, so the restarted host accepts the events page as a
+    fresh restore with ``restored.records == 0``. History must catch the mismatch, refuse ``commit``, keep the tombstone,
+    and succeed on retry after cleanup."""
+    from test_neon_forget import EID, UID, closed_record, host_for, native_store
+    from test_neon_reinstate import original as export_orig, restored_rows, seed as seed_real
+
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: home))
+
+    store = Store(tmp_path / 'state')
+    native = native_store(tmp_path)
+    record = closed_record(store)
+    seed_real(store, record)
+    run_file = Path(record['run_dir']) / 'capture.jsonl'
+    member = 'run/' + run_file.relative_to(store.root / 'antigravity').as_posix()
+    data = run_file.read_bytes()
+    exported, records, events = export_orig(store)
+    host = host_for(store, native)
+
+    async def forget_first():
+        assert (await host.forget({'execution_ids': [EID]}))['accepted'] == [EID]
+        await host.forget_task
+        assert not run_file.exists()
+
+    asyncio.run(forget_first())
+
+    state_holder = {'store': store, 'host': host, 'restarted': False}
+    reinstate_calls = []
+
+    async def restart_and_clean():
+        state_holder['store'].db.close()
+        reopened = Store(tmp_path / 'state')
+        restarted = host_for(reopened, native)
+        restarted.cards_where = lambda condition: []
+        restarted.resume_forgets()
+        await restarted.forget_task
+        assert restored_rows(reopened) == ([], [])
+        assert 'reinstating' not in reopened.agy_get('execution', UID)['forgotten']
+        state_holder['store'] = reopened
+        state_holder['host'] = restarted
+        state_holder['restarted'] = True
+
+    class Door:
+        def call(self, method, wait=False, **params):
+            if method == 'health':
+                return {'implemented': ['forget', 'forget_neon', 'reinstate'],
+                        'state_root': str(state_holder['store'].root),
+                        'antigravity_operations': ['card', 'state']}
+            if method == 'antigravity':
+                return agy_reads.answer(state_holder['store'].db, **params)
+            assert method == 'reinstate'
+            if params.get('part') == 'events' and not state_holder['restarted']:
+                asyncio.run(restart_and_clean())
+            reinstate_calls.append(copy.deepcopy(params))
+            return state_holder['host'].reinstate(params)
+
+    the_original = {
+        'manifest': {'id': EID, 'witnesses': ['antigravity:' + EID]},
+        'members': {member: data},
+        'mtimes': {member: time.time()},
+        'record': exported,
+        'records': [{'kind': 'execution', 'record_key': '', 'body': exported}, *records],
+        'events': events,
+        'run_folder': True,
+        'native_files': [],
+    }
+    try:
+        item = {}
+        verified = h._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), item)
+        assert verified == []
+        assert item['outcome'] == 'failed', item
+        assert 'running totals mismatch' in item['detail'] and 'commit not sent' in item['detail']
+        assert not any('commit' in c for c in reinstate_calls), 'real host must never receive commit after restart drop'
+        assert 'forgotten' in state_holder['store'].agy_get('execution', UID)
+
+        # Retry 1 meets the half-restored events page: host queues deleter and refuses; after deleter finishes, retry 2 succeeds.
+        async def recover_via_retries():
+            with pytest.raises(ValueError, match='stopped before its commit'):
+                h._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), {})
+            await state_holder['host'].forget_task
+            assert restored_rows(state_holder['store']) == ([], [])
+
+            final_item = {}
+            ok = h._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), final_item)
+            assert ok == ['antigravity:' + EID]
+            assert final_item['outcome'] == 'restored', final_item
+            got_records, got_events = restored_rows(state_holder['store'])
+            assert len(got_records) == len(records) and len(got_events) == len(events)
+            assert state_holder['store'].agy_get('execution', UID) == exported
+
+        asyncio.run(recover_via_retries())
+    finally:
+        state_holder['store'].db.close()
+
+
+@pytest.mark.parametrize('bad_reply', [
+    {'staged': 1, 'part': 'records'},
+    {'reinstated': False, 'reinstating': True, 'restored': None},
+    {'reinstated': False, 'reinstating': True, 'restored': {'records': True, 'events': 0}},
+    {'reinstated': False, 'reinstating': True, 'restored': {'records': 999, 'events': 0}},
+])
+def test_neon_restore_refuses_commit_when_page_reply_lacks_valid_restored_totals(tmp_path, bad_reply):
+    neon = NeonHostFixture(tmp_path, closed=True)
+    con, settings, sources, pins, wf = archive_neon(tmp_path, neon, sealed=True)
+    try:
+        key = 'antigravity:' + neon.eid
+        row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
+        h.write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        neon.forgotten_map[neon.eid] = {'at': MS, 'decider': {'kind': 'history', 'ref': 'trim', 'attested': False}, 'pending': False}
+        neon.page_reply_override = bad_reply
+        res = h.restore(con, settings, key, sources=sources, host=neon)
+        item = res['conversations'][0]
+        assert item['outcome'] == 'failed', item
+        assert 'commit not sent' in item['detail']
+        assert not any('commit' in c for c in neon.reinstate_calls)
+        assert neon.reinstated_commit is None
+        assert neon.eid in neon.forgotten_map
     finally:
         con.close()
         neon.close()
