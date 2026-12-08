@@ -246,9 +246,9 @@ def status() -> int:
 
 # @beacon[
 #   id=opc@upgrade_watch_main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Weekly upgrade watch: installed vs newest downloadable OpenCode and Claude Code; a read-only oc_upgrade.sh --check on a newer OpenCode; Pocock's skills fetched and checked, never adopted (oc_pocock.weekly); tells the Manager on duty only when something is behind, changed or unreadable; --install sets the weekly systemd user timer.,
+#   comment=Weekly upgrade watch: installed vs newest downloadable OpenCode and Claude Code; a read-only oc_upgrade.sh --check on a newer OpenCode; Pocock's skills fetched and checked, never adopted (oc_pocock.weekly); tells the Manager on duty only when something is behind, changed or unreadable; --install sets the weekly systemd user timer. It does not look at Antigravity.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])

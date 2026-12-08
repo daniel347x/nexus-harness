@@ -174,7 +174,7 @@ def wait_for(what: str, test, timeout: float, step: float = 0.5):
 
 # @beacon[
 #   id=oc-warm-handoff-check@main,
-#   slice_labels=opc-pty,
+#   slice_labels=opc-pty,opc-runtime-compat,
 #   kind=ast,
 #   comment=Live proof on a throwaway OpenCode service (own homes, port and password; the live service is never touched): a fake model starts one background shell, the restart runs replace_service and report_handoff, and the check passes only if the shell survives and its completion notice wakes the idle owner (with --fallback, only if the shell ends). Also checks the new server's environment carries no caller session identity. Prints PASS or FAIL.,
 # ]

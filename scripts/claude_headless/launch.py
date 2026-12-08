@@ -296,9 +296,9 @@ def _is_removed_env(name: str) -> bool:
 
 # @beacon[
 #   id=claude-headless@sanitize_environment,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Copies a Max-only child's environment without the host starter's session identity or child notes directory, memory adapter binding, auth or secure-storage overrides. Records dropped names only; independent launches, resumes and forks keep no parent notes binding.,
+#   comment=Copies the host's environment for a Max-only Claude child, dropping only the names it has been taught: the starter's Claude or OpenCode session context and child notes directory (_PARENT_SESSION_ENV_NAMES), the memory adapter binding, and auth, secure-storage, provider and budget overrides (_REMOVED_ENV_NAMES and its prefixes). Every other inherited name is kept, an Antigravity session's included. Records dropped names only; independent launches, resumes and forks keep no parent notes binding.,
 # ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy an independent subscription-only child's environment, not the caller's session context.
@@ -506,9 +506,9 @@ def _requests_auxiliary(profile: dict, argv: list, env: dict, needle: str) -> li
 
 # @beacon[
 #   id=claude-headless@collector_envelope,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Qualifies or refuses one launch for the settled-process collector from the actual profile, role policy and environment; unknown enablement is ineligible, never collectible.,
+#   comment=Qualifies one launch for the settled-process collector from the actual profile, role policy, argv and effective environment. Each failed idle-proof fact adds a reason and leaves the launch uncollectable. An unreviewed settings key, or an unreviewed name in a feature-gate namespace (CLAUDE_, ANTHROPIC_, ENABLE_, DISABLE_), is recorded as unknown_profile_keys or unknown_env_names; rules.collection_refusal no longer refuses on those two, and the collector raises one envelope_unreviewed item per name instead.,
 # ]
 def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> dict:
     """Qualify one launch for the host's settled-process collector — fail-closed.
@@ -1010,9 +1010,9 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 
 # @beacon[
 #   id=claude-headless@build_launch,
-#   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,
+#   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and role policy; resumes retain primary snapshots with URL-only MCP migration, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance.,
+#   comment=Builds fixed native launches from bound settings and role policy; resumes retain primary snapshots with URL-only MCP migration, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment, then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
 # ]
 def build_launch(
     run_dir: Path,

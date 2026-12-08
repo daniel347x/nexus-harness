@@ -1934,7 +1934,7 @@ def run(packages: Path, repo: Path) -> Report:
 
 # @beacon[
 #   id=auto-beacon@oc_upgrade_checks-main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
 #   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions model effort plugin hooks Workflowy invocation managed boot continuity ChatGPT catalog readiness and the loaded-location debug list; each row names its locus and live limit and feeds the existing exit-4/--force policy.,
 # ]

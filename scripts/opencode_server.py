@@ -447,9 +447,9 @@ def move_aside_foreign_plugins(problem: str) -> list[Path]:
 
 # @beacon[
 #   id=oc-server@probe_candidate_config,
-#   slice_labels=opc-basic,opc-runtime-code,
+#   slice_labels=opc-basic,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Probes staged config and agents on the throwaway server, verifying agent inventory diagnostics and plugin source RPC identity. With snapshots disabled, a private Git location and two native capture attempts around a file edit must write no snapshot and leave their session readable. No live service or tracked file is changed.,
+#   comment=Probes staged config and agents on the throwaway server, verifying agent inventory diagnostics and plugin source RPC identity. With snapshots disabled, a private Git location and two native capture attempts around a file edit must write no snapshot and leave their session readable. No live service or tracked file is changed. After an upgrade this is the first run of the new binary: a config or plugin it rejects refuses the restart, and the old service keeps running.,
 # ]
 def probe_candidate_config() -> str | None:
     """Check candidate loading and the disabled snapshot capture path on the existing private server."""
@@ -962,7 +962,7 @@ def maintain_stopped_store(cfg: dict, *, compact_store: bool = False) -> None:
 
 # @beacon[
 #   id=oc-server@replace_service,
-#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-pty,
+#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-pty,opc-runtime-compat,
 #   kind=ast,
 #   comment=Replace the service in proxy-before-handoff exact-stop settings offline-maintenance ticket-publication and start order, stripping caller identity. Snapshot removal or a requested VACUUM gets a stopped interval even without a handoff; a maintenance failure is reported but never leaves the service down. Warm keeps the proxy and native boot resumes turns.,
 # ]

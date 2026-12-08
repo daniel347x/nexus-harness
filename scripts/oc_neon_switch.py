@@ -411,9 +411,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 # @beacon[
 #   id=opc@oc_neon_switch.main,
-#   slice_labels=opc-session-lifecycle,
+#   slice_labels=opc-session-lifecycle,opc-runtime-compat,
 #   kind=ast,
-#   comment=The Neon account switch's one command: quiet (yes or no, from the machine), drain, and the start gate.,
+#   comment=The Neon account switch's one command: quiet (yes or no, from the machine), check (the login file's key names, the enrolled account and the agy binary's program name: the one look taken after an Antigravity update), drain, and the start gate.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()

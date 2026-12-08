@@ -216,7 +216,7 @@ def unreviewed_envelope_names(record):
 
 # @beacon[
 #   id=opc@rules.collection_refusal,
-#   slice_labels=opc-basic,opc-claude-host-sessions,
+#   slice_labels=opc-basic,opc-claude-host-sessions,opc-runtime-compat,
 #   kind=ast,
 #   comment=Version-independent collector admission returning typed {code, text} or None; the unreviewed-name envelope reasons (unknown_profile_keys, unknown_env_names) stop refusing and are re-judged against today's reviewed and parent-stripped lists (including stripped starter env names), while every idle-proof check keeps refusing with its typed code.,
 # ]

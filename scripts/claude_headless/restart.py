@@ -390,9 +390,9 @@ def poll_until(predicate, *, timeout, clock, sleep, interval, error, message):
 
 # @beacon[
 #   id=opc@start_host_fresh,
-#   slice_labels=opc-runtime-code,
+#   slice_labels=opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Starts the explicitly bound commit snapshot's claude_host.py with the current Python and retained root, socket and operation token; parses start_requested rather than readiness.,
+#   comment=Starts the explicitly bound commit snapshot's claude_host.py with the current Python and retained root, socket and operation token; parses start_requested rather than readiness. The start inherits the restart engine's environment unchanged.,
 # ]
 def start_host_fresh(socket_path=None, state_root=None, *, operation_id=None, start_token=None,
                      python=None, host_script=None,

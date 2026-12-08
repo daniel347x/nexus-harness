@@ -41,6 +41,12 @@ SESSION_IDENTITY_ENV = (
 """The caller's session identity, never passed to the OpenCode service or the payload proxy."""
 
 
+# @beacon[
+#   id=service-env@clean_env,
+#   slice_labels=opc-runtime-compat,
+#   kind=ast,
+#   comment=The one environment rule a service start has today: a copy of the caller's environment minus the names in SESSION_IDENTITY_ENV (a Claude session's own context, the host's CC_CONTEXT binding, AI_AGENT, OPENCODE_SESSION_ID). Every other name is kept. The OpenCode service, the payload proxy, the Manager App and the Desk's detached children start through it, in code or as the command-line wrapper; the Claude host does not.,
+# ]
 def clean_env(environ: Mapping[str, str] | None = None) -> tuple[dict[str, str], list[str]]:
     """→ (a copy of `environ` (default os.environ) without SESSION_IDENTITY_ENV, the names it dropped, in order)."""
     environ = os.environ if environ is None else environ

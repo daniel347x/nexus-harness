@@ -231,7 +231,7 @@ def update_state(paths: Paths, environ=None) -> dict:
 
 # @beacon[
 #   id=opc@claude_version.cmd_status,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
 #   comment=claude_version status: launcher target, versions on disk (running/kept/known-good), the known-good record and who governs automatic updates.,
 # ]
@@ -312,7 +312,7 @@ def keep_copy(paths: Paths, version: str, *, dry_run: bool) -> Path:
 
 # @beacon[
 #   id=opc@claude_version.cmd_mark_good,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
 #   comment=Records a version as known-good and keeps a hard link of its binary so the installer's pruning cannot take it away.,
 # ]
@@ -425,7 +425,7 @@ def set_freeze(paths: Paths, frozen: bool, *, dry_run=False, out=print) -> bool:
 
 # @beacon[
 #   id=opc@claude_version.cmd_freeze,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
 #   comment=freeze/unfreeze: the one reversible key (settings.json env DISABLE_AUTOUPDATER) that stops or restarts Claude Code's background updates; backs the file up first.,
 # ]
@@ -503,7 +503,7 @@ def launcher_reports(paths: Paths) -> str | None:
 
 # @beacon[
 #   id=opc@claude_version.cmd_rollback,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
 #   comment=rollback: freeze, then point ~/.local/bin/claude at the known-good (or named) version, restoring it from the kept copy or claude install when pruned; prints the restart step.,
 # ]
@@ -567,9 +567,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 # @beacon[
 #   id=opc@claude_version.main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Entry point of scripts/claude_version.sh (status · mark-good · unmark · rollback · freeze · unfreeze); every path from $HOME.,
+#   comment=Entry point of scripts/claude_version.sh (status · mark-good · unmark · rollback · freeze · unfreeze); every path from $HOME. There is no install or check verb: an update is a bare claude install outside this script.,
 # ]
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)

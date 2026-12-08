@@ -216,9 +216,9 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
 
 # @beacon[
 #   id=opc@queued_claude_restart_main,
-#   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,
+#   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Dispatches queued Claude restarts from the bound published snapshot refreshed at entry; validates warm grammar, allocates the operation ID and detaches the pinned worker while keeping status and operations foreground reads.,
+#   comment=Dispatches queued Claude restarts from the bound published snapshot refreshed at entry; validates warm grammar, allocates the operation ID and detaches the pinned worker while keeping status and operations foreground reads. The detached worker is given a copy of the caller's whole environment, and the restarted host keeps it.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

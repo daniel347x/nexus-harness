@@ -30,9 +30,9 @@ STATUS_METHODS = frozenset({
 
 # @beacon[
 #   id=opc@claude_host_main,
-#   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,
+#   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn. Serve forks the Reader parent before Host so children retain that bound commit's modules; failure receipts record startup source.,
+#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn. Serve forks the Reader parent before Host so children retain that bound commit's modules; failure receipts record startup source. Start passes no environment of its own: the detached host inherits its starter's whole environment and holds it until the next restart.,
 # ]
 def main(*, fork_parent=False):
     """``fork_parent``: only the program's own entry (``python claude_host.py serve``) forks the Reader's fork parent;
