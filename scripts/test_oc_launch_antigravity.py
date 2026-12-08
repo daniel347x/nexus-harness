@@ -384,10 +384,8 @@ def test_b2_full_launch_flow_enforces_mou3w0_label_contract_and_binds_execution(
 
     code, out = run_launch(seeded=True, resume=False, quick=True, target=0.80, json=True)
     assert code == 0, out
-    assert f"CREATED {AGY_2}" in out
     assert f"sid: {AGY_2}" in out
-    assert "✅ bound: row -001.execution {backend: antigravity} = " + AGY_2 in out
-    assert "backend: Antigravity" in out
+    assert "Antigravity" in out and "row -001 (" in out and "bound" in out
     import oc_receipt
     receipt = oc_receipt.read_receipt(out)
     assert receipt is not None
@@ -482,7 +480,7 @@ def test_b2_adopts_earlier_unbound_agy_conductor_and_refuses_bad_one(agy_env):
     )
     code, out = run_launch()
     assert code == 0, out
-    assert f"ADOPTED {AGY_2}" in out
+    assert "adopted session" in out and f"sid: {AGY_2}" in out
     assert not any(op in ("launch", "send") for op, _ in agy_env.host.calls)
     _, rows = oc_common.registry_from_note(agy_env.wf.note, history=False)
     row2 = next(r for r in rows if r["number"] == 2)
@@ -515,8 +513,7 @@ def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_ove
 
     code, out = run_launch(self_resume=True, resume=True, authority=None, model=None, variant=None, target=None)
     assert code == 0, out
-    assert f"SELF-RESUME: predecessor row -001 ({AGY_1})" in out
-    assert f"CREATED {AGY_2}" in out
+    assert "predecessor row -001 stopped" in out
     assert f"sid: {AGY_2}" in out
     # Successor inherited model, variant and context_target from the agy- predecessor
     launch_call = next(p for op, p in agy_env.host.calls if op == "launch")

@@ -133,8 +133,8 @@ def dry_run(**kw) -> str:
 
 
 def printed_ignition(out: str) -> str:
-    start = out.index("ignition (fixed sentence):\n  ") + len("ignition (fixed sentence):\n  ")
-    return out[start:out.index("\n" + "-" * 96, start)]
+    start = out.index("  ignition: ") + len("  ignition: ")
+    return out[start:out.index("\nDRY RUN — ", start)]
 
 
 def write_facts(tmp_path, payload: dict) -> str:

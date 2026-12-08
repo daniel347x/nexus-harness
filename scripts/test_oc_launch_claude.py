@@ -390,7 +390,8 @@ def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(en
     assert before_old_row.rstrip("\n") in env.wf.notes[env.wf.archive_handle]["note"]   # the old row, byte for byte
     assert before_old_row not in env.wf.note                                            # and it left the live root
     assert oc_quick.launch_result(out)[0] == eid and f"sid: {eid}" in out
-    assert "VERIFY title ok" in out and "ignition acknowledged" in out and "Claude Code on Max" in out
+    assert "LAUNCHED ·" in out and "ignition acknowledged" in out and "Claude Code on Max" in out
+    assert "=" * 40 not in out and "system prompt:" not in out and "authority:" not in out
     assert "1 closed registry row(s)" in out
     writes = env.wf.writes
     assert writes[0] == ("edit", PROG) and "reserved by oc_launch.py" in env.wf.edits[0]["note_replace"]
@@ -449,7 +450,7 @@ def test_quick_program_reservation_is_adopted_and_bound_by_a_claude_conductor(en
         record=None, now="2026-10-15 12:00", day="2026-10-15")
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
-    assert "ADOPTING reserved row -001 (unbound; hand-reserved at seeding)" in out
+    assert "row -001 (seeded · adopted reservation" in out
     assert len(env.wf.edits) == 1               # no new row: only the bind
     assert env.host.sent[0].startswith("You are the CONDUCTOR. Read [ap:XUWU84] and follow it. Quick program at")
     rows = rows_of(env.wf.note)
@@ -639,7 +640,7 @@ def test_oc_quicks_worker_carrying_001_before_its_conductor_is_never_a_clash(env
                                                   "quick": True, "conductor_n": 1})
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
-    assert "ADOPTING reserved row -001" in out and oc_binding.row_backend(rows_of(env.wf.note)[1]) == "claude"
+    assert "adopted reservation" in out and oc_binding.row_backend(rows_of(env.wf.note)[1]) == "claude"
     quick_root(env)                                                                    # the same with an OpenCode worker
     env.host.records.clear()
     env.host.sent.clear()
@@ -647,7 +648,7 @@ def test_oc_quicks_worker_carrying_001_before_its_conductor_is_never_a_clash(env
                      "metadata": {"kind": "seat", "quick": True, "program": PROG, "conductor_n": 1}}]
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
-    assert "ADOPTING reserved row -001" in out and "already carries" not in out
+    assert "adopted reservation" in out and "already carries" not in out
 
 
 @pytest.mark.parametrize("where", ["claude", "opencode", "claude-retitled"])
@@ -805,14 +806,16 @@ def test_job_seed_adopts_the_brief_reservation_and_never_stars_or_cards(env, mon
     before = env.wf.note
     kw = launch_backend(env, monkeypatch, backend)
     code, out = launch(seeded=True, resume=False, brief=["[ap:BRIEF1]"], dry_run=dry, **kw)
-    assert code == 0 and "ADOPTING reserved row -001" in out
-    assert oc_launch.compose_ignition(PROG, False, 1, False, ["[ap:BRIEF1]"],
-                                     kw.get("model", "anthropic/claude-opus-5-5"),
-                                     kw.get("variant", "xhigh")) in out
+    assert code == 0
     assert not env.cards and not env.pins.path.exists() and "★" not in out and "📇 Card" not in out
     if dry:
+        assert "ADOPTING reserved row -001" in out
+        assert oc_launch.compose_ignition(PROG, False, 1, False, ["[ap:BRIEF1]"],
+                                          kw.get("model", "anthropic/claude-opus-5-5"),
+                                          kw.get("variant", "xhigh")) in out
         assert env.wf.note == before and not env.wf.edits and not env.host.records and not env.created
     else:
+        assert "row -001 (seeded · adopted reservation" in out
         assert oc_binding.row_backend(rows_of(env.wf.note)[1]) == backend
         rec = next(iter(env.host.records.values())) if backend == "claude" else env.created[0]
         labels = rec["labels"] if backend == "claude" else rec["metadata"]
@@ -1197,7 +1200,7 @@ def test_a_bind_that_keeps_failing_names_the_one_way_to_finish_and_the_rerun_bin
     env.host.calls.clear()
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
-    assert f"ADOPTING {eid}" in out and f"ADOPTED {eid}" in out and f"sid: {eid}" in out
+    assert "adopted session" in out and f"sid: {eid}" in out and "LAUNCHED ·" in out
     assert "launch" not in env.host.methods() and "send" not in env.host.methods()
     assert len(env.host.records) == 1 and len(env.host.sent) == 1
     assert oc_binding.row_binding(rows_of(wf.note)[1]) == ("claude", eid)

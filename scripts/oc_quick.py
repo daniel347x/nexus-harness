@@ -531,13 +531,11 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
         root_uuid = ((j.get("detail") or {}).get("root_node_ids") or [None])[0]
         if not root_uuid:
             raise SystemExit(f"❌ dock.create returned no node id: {json.dumps(j)[:300]}")
-        print(f"✅ root Dock created: {root_uuid}", flush=True)
         j = await wf_call(wf, "anchor", "point.assign_id", {"node_handle": root_uuid, "ap_id": "auto",
                                                          "record_kind": "program"})
         root = reply_ap(j)
         if not root:
             raise SystemExit(f"❌ assigning the root's AP-ID returned none (root {root_uuid}): {json.dumps(j)[:300]}")
-        print(f"✅ root AP-ID: {root}", flush=True)
         await write_birth(wf, root, purpose=a.purpose, owed=a.owed, by=a.card_by, kind='full' if full else 'quick')
         j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid,
                       "name": f"{'📋 Job' if full else '⚡ QUICK'} · {a.title}", "content": job_text, "ap_id": "auto",
@@ -546,7 +544,6 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
         job = reply_ap(j)
         if not job:
             raise SystemExit(f"❌ capturing the job returned no AP-ID (root {root}): {json.dumps(j)[:300]}")
-        print(f"✅ job captured: {job}", flush=True)
         if full and a.brief_text is not None:
             j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid,
                       "name": f"📨 Brief · {a.title} · shape · for -001 · rev 1", "content": a.brief_text,
@@ -554,7 +551,6 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
             a.brief_handle = reply_ap(j)
             if not a.brief_handle:
                 raise SystemExit(f"❌ capturing the Brief returned no AP-ID (root {root}): {json.dumps(j)[:300]}")
-            print(f"✅ Brief captured: {a.brief_handle}", flush=True)
     return root, root_uuid, job
 
 
@@ -562,7 +558,6 @@ async def write_root(root: str, note: str, *, full: bool = False):
     """Write the machine root note; this launcher writes no Board row for either kind of program."""
     async with Workflowy() as wf:
         await wf_call(wf, "node", "edit", {"node_handle": root, "note": note, "return_diff": False})
-        print("✅ root note written: program_interface · policy" + ("" if full else " · quick_state"), flush=True)
 
 
 # ----------------------------------------------------------------------------- main
@@ -572,7 +567,7 @@ async def write_root(root: str, note: str, *, full: bool = False):
 #   id=oc-quick@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker, without starring new programs. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, consume oc_launch's --json receipt rather than parsing printed sid/CREATED lines, carry the same Contract C receipt and root fact through under --json, and preserve root/card/job order and the final wake line.,
+#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker, without starring new programs. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, consume oc_launch's --json receipt rather than parsing printed sid/CREATED lines, print a concise launch receipt without echoing authority prose, bars or child oc_launch chatter on success, carry the same Contract C receipt and root fact through under --json, and preserve root/card/job order and the final wake line.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Launch one quick or job-seeded full program, including a registered native quick worker.
@@ -775,26 +770,25 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
 
     launcher = oc_managers.caller_identity() if a.full else None
     day, now = today(), datetime.now().strftime("%Y-%m-%d %H:%M")
-    print(RULE)
-    print(f"{'FULL' if a.full else 'QUICK'} PROGRAM · {a.title}")
-    if a.full:
-        print(f"  row {a.row} · maps {', '.join(map_handles) or 'null'} · no worker starts at launch")
-    else:
-        print(f"  route {a.route} · worker {a.worker if a.route != 'fork' else f'fork of {fork_from} before {before}'} · "
-              f"row {a.row} · maps {', '.join(map_handles) or 'null'}")
-    if a.route == "fork":
-        print(f"  fork inherits the Manager's model/thinking; fresh fallback only: {a.worker}")
-    print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Manager-Session-{session}")
-    print(f"  authority: {a.authority}")
     from oc_seat_posture import model_of_agent, posture_lines
     seats = [("conductor", "Conductor", f"{a.model}#{a.variant}")]
     if not a.full and a.route != "fork":
         seats.append(("implementers", "worker", model_of_agent(a.worker)))
-    for line in posture_lines(seats, flag="--worker"):
-        print(f"  {line}", flush=True)
+    actionable_posture = [line for line in posture_lines(seats, flag="--worker")
+                          if line.lstrip().startswith(("⚠️", "❌", "🔴"))]
     if a.dry_run:
-        print('📇 Card · ' + a.title + '\n' + render_note(card_plan))
-        print("-" * 96)
+        print(f"DRY RUN · {'FULL' if a.full else 'QUICK'} PROGRAM · {a.title}")
+        if a.full:
+            print(f"  row {a.row} · maps {', '.join(map_handles) or 'null'} · no worker starts at launch")
+        else:
+            print(f"  route {a.route} · worker {a.worker if a.route != 'fork' else f'fork of {fork_from} before {before}'} · "
+                  f"row {a.row} · maps {', '.join(map_handles) or 'null'}")
+        if a.route == "fork":
+            print(f"  fork inherits the Manager's model/thinking; fresh fallback only: {a.worker}")
+        print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Manager-Session-{session}")
+        for line in actionable_posture:
+            print(f"  {line}", flush=True)
+        print(f"📇 Card · {a.title} ({len(render_note(card_plan).encode('utf-8'))} B)")
         print(root_note_text(root="[ap:‹ROOT›]", job="[ap:‹JOB›]", parent=parent, route=a.route, map_handles=map_handles,
                              worker=a.worker, fork_from=fork_from, before=before, authority=a.authority, state="running" if a.route != "scouted" else "seeded",
                              worker_sid="ses_‹worker›" if a.route != "scouted" else None, record=None, now=now, day=day,
@@ -802,17 +796,18 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
                              **({"full": True, "brief": "[ap:‹BRIEF›]" if a.brief_text is not None else None,
                                  "launcher": launcher} if a.full else {})))
         if a.full:
-            print(f"📋 Job · {a.title}\n{job_text}")
+            print(f"📋 Job · {a.title} ({len(job_text.encode('utf-8'))} B)")
             if a.brief_text is not None:
-                print(f"📨 Brief · {a.title} · shape · for -001 · rev 1\n{a.brief_text}")
+                print(f"📨 Brief · {a.title} · shape · for -001 · rev 1 ({len(a.brief_text.encode('utf-8'))} B)")
             from oc_launch import compose_ignition
             print("  ignition: " + compose_ignition("[ap:‹ROOT›]", False, 1, False,
                   ["[ap:‹BRIEF›]"] if a.brief_text is not None else [], a.model, a.variant))
             print("Board row: the Manager adds it (a full program)")
         print("DRY RUN — nothing written, no session created.")
-        print(RULE)
         rec["outcome"] = "dry_run"
         return 0
+    for line in actionable_posture:
+        print(line, flush=True)
 
     # ---- 1–2. the home and the job
     root, root_uuid, job = asyncio.run(create_home(a, job_text))
@@ -866,21 +861,29 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
         cmd += ["--brief", a.brief_handle]
     if a.allow_gpt62:
         cmd.append("--allow-gpt62")
-    print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded{' --quick' if not a.full else ''} "
-          f"--model {a.model} --variant {a.variant}" + (f" --brief {a.brief_handle}" if a.brief_handle else ""), flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     conductor, created, launch_stdout, child_receipt = launch_result(proc.stdout or "")
     out = launch_stdout + (proc.stderr or "")
     shown, watched = launch_output(out)
-    print(shown)
+    if proc.returncode != 0 or not conductor:
+        if shown:
+            print(shown)
+    else:
+        for line in shown.splitlines():
+            if line.lstrip().startswith(("⚠️", "❌")):
+                print(line)
 
-    print(RULE)
     print(f"{'FULL' if a.full else 'QUICK'} PROGRAM LAUNCHED · {a.title}" if proc.returncode == 0 and conductor else
           f"{'FULL' if a.full else 'QUICK'} PROGRAM CREATED, CONDUCTOR NOT CONFIRMED · {a.title}")
     print(f"  root {root} ({root_uuid}) · job {job}" + (f" · Brief {a.brief_handle or 'none'}" if a.full else f" · route {a.route}") +
           f" · maps {', '.join(map_handles) or 'null'}")
-    print(("  Conductor " if a.full else f"  worker {worker_sid or '— (the Conductor starts it)'} · Conductor ")
-          + (conductor or (f"{created} (created, not bound)" if created else '— (see oc_launch above)')))
+    cond_s = (f"{conductor} ({a.model}#{a.variant})" if conductor else
+              f"{created} (created, not bound)" if created else "— (see oc_launch above)")
+    if a.full:
+        print(f"  Conductor {cond_s}")
+    else:
+        worker_s = f"{worker_sid} ({a.worker})" if worker_sid else "— (the Conductor starts it)"
+        print(f"  worker {worker_s} · Conductor {cond_s}")
     print(f"  look: oc.sh view \"{root}\"")
     if a.full:
         print("Board row: the Manager adds it (a full program)")
@@ -894,7 +897,6 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
         print(f"     {again}")
     if conductor or created:
         print(watched or oc_doorbell.seat_wake_line(conductor or created, oc_doorbell.NO_NOTICE))
-    print(RULE)
     if isinstance(child_receipt, dict):
         rec.update(
             session=child_receipt.get("session"),

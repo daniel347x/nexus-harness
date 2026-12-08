@@ -813,7 +813,7 @@ async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat any Conductor backend (OpenCode, Claude Code, or Antigravity) with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Preserve quick reservation output archived rows seals inbox wakes the fixed ignition and its optional handoff facts and Switchboard digest; under --json emit one trailing Contract C receipt on every controlled return path.,
+#   comment=Seat any Conductor backend (OpenCode, Claude Code, or Antigravity) with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Print a concise launch receipt on live runs (and compact plan preview on --dry-run) without echoing authority prose, divider bars or YAML rows; preserve failure recovery, archived-row notices, inbox wakes, optional handoff facts and Switchboard digest; under --json emit one trailing Contract C receipt on every controlled return path.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -1263,57 +1263,37 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         else:
             labels = None
 
-        print(RULE)
-        print(f"LAUNCH · {title}")
-        print(f"  program: {program}  ({short})   entry_action={entry_action}   registry rows so far: {len(rows)} → "
-               + (f"ADOPTING reserved row -{n:03d} (unbound{'; hand-reserved at seeding' if qp else ''})"
-                  if adopt else f"new number {n:03d}"))
-        print(f"  agent: {CONDUCTOR_AGENT}   model: {provider}/{model_id}" + (f"  variant={args.variant}" if args.variant else "") + f"   human_present={'true' if args.human_present else 'false'}")
-        if backend == "claude":
-            print(f"  backend: CLAUDE CODE on Max (host {host.socket_path}) · role conductor (prompt replaces Claude Code's) · "
-                  f"cwd {CONDUCTOR_CWD}" + (f" · context target {args.target}" if args.target is not None else ""))
-            print(f"  system prompt: {composed['kind']} composer · {composed['bytes']:,} bytes · sha256 "
-                  f"{composed['prompt_sha256'][:16]} · sources " + ", ".join(Path(s['path']).name for s in composed['sources']))
-        elif backend == "antigravity":
-            print(f"  backend: ANTIGRAVITY (host {agy_host.socket_path}) · role worker "
-                  "(standing_role conductor, result_required false, systemPrompt.append)"
-                  + (f" · context target {args.target}" if args.target is not None else ""))
-            print(f"  system prompt: {composed['kind']} composer · {composed['bytes']:,} bytes · sha256 "
-                  f"{composed['prompt_sha256'][:16]} · sources " + ", ".join(Path(s['path']).name for s in composed['sources']))
-        if me is not None:
-            print(f"  SELF-RESUME: predecessor row -{int(me.get('number') or 0):03d} ({me_id}) is the caller; it will be marked stopped · handed off after the bind")
-        if adopting is not None:
-            print(f"  ADOPTING {adopting['execution_id']}: an earlier attempt created and ignited row -{n:03d}'s Conductor "
-                  f"(host labels: this program, row {n}; model {model_id}, level {args.variant}) and never bound it — "
-                  "nothing is created or sent; this run only binds it")
-        if qp:
-            print(f"  authority: {args.authority}   QUICK PROGRAM: the Conductor follows {QUICK_PAGE}; job {quick_job or '(not named in policy.job)'}")
-        else:
-            print(f"  authority: {args.authority}   briefs: {briefs if briefs else '[] (⚠️ none — the conductor will read no brief)'}")
-        print(THIN)
-        if adopt is None:
-            print("registry row to reserve (node.edit on the root note):")
-            print(new_row.rstrip("\n"))
-        else:
-            print(f"registry row -{n:03d} already reserved — no new row is written; the sid will be bound into it after the title is verified")
-        print(THIN)
-        print("ignition (fixed sentence" + (", quick program" if qp else "") + "):")
-        print(f"  {ignition}")
-        print(THIN)
-        if backend == "claude":
-            print(f"title: {title!r}   host launch: role conductor · labels {json.dumps(labels, ensure_ascii=False)}")
-        elif backend == "antigravity":
-            print(f"title: {title!r}   host launch: antigravity role worker · labels {json.dumps(labels, ensure_ascii=False)}")
-        else:
-            print(f"title: {title!r}   POST /api/session body: {json.dumps(create_body)}")
-        anchor_lines = to_replace.splitlines()
-        if adopt is None:
-            print(f"note edit: append after the {len(anchor_lines)}-line `sessions:` block ending "
-                  f"{anchor_lines[-1].strip()!r} (unique in the root note: {'yes' if root_note.count(to_replace) == 1 else 'NO'})")
-        print(THIN)
         if args.dry_run:
+            print(f"DRY RUN · LAUNCH · {title}")
+            print(f"  program: {program} ({short}) · {entry_action} · "
+                  + (f"ADOPTING reserved row -{n:03d} (unbound{'; hand-reserved at seeding' if qp else ''})"
+                     if adopt else f"new row -{n:03d}")
+                  + f" · model {provider}/{model_id}" + (f"#{args.variant}" if args.variant else "")
+                  + f" · human_present={'true' if args.human_present else 'false'}")
+            if backend == "claude":
+                print(f"  backend: CLAUDE CODE on Max · role conductor"
+                      + (f" · context target {args.target}" if args.target is not None else ""))
+                print(f"  system prompt: {composed['kind']} composer · {composed['bytes']:,} bytes · sha256 "
+                      f"{composed['prompt_sha256'][:16]} · sources " + ", ".join(Path(s['path']).name for s in composed['sources']))
+                print(f"  labels: {json.dumps(labels, ensure_ascii=False)}")
+            elif backend == "antigravity":
+                print(f"  backend: ANTIGRAVITY · role worker (standing_role conductor, result_required false)"
+                      + (f" · context target {args.target}" if args.target is not None else ""))
+                print(f"  system prompt: {composed['kind']} composer · {composed['bytes']:,} bytes · sha256 "
+                      f"{composed['prompt_sha256'][:16]} · sources " + ", ".join(Path(s['path']).name for s in composed['sources']))
+                print(f"  labels: {json.dumps(labels, ensure_ascii=False)}")
+            else:
+                print(f"  POST /api/session body: {json.dumps(create_body)}")
+            if me is not None:
+                print(f"  SELF-RESUME: predecessor row -{int(me.get('number') or 0):03d} ({me_id}) will be closed after bind")
+            if adopting is not None:
+                print(f"  ADOPTING {adopting['execution_id']}: created and ignited earlier; this run only binds it")
+            if not qp and not briefs:
+                print("  briefs: [] (⚠️ none — the conductor will read no brief)")
+            elif briefs:
+                print(f"  briefs: {briefs}")
+            print(f"  ignition: {ignition}")
             print("DRY RUN — nothing written to Workflowy, no session created, nothing sent.")
-            print(RULE)
             rec["outcome"] = "dry_run"
             return 0
 
@@ -1330,13 +1310,14 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             raise SystemExit(f"❌ row {n} not found on readback — inspect the root note before retrying; no session created")
         if row_binding(mine):
             raise SystemExit(f"❌ row -{n:03d} is already bound to {row_binding(mine)[1]} — someone else wrote it; no session created")
-        print(f"✅ registry row -{n:03d} {'adopted' if adopt else 'reserved'} (readback ok: state={mine.get('state')}, sid={mine.get('opencode_session_id')})")
         compacted = await move_closed_rows(wf, program)
         if compacted["moved"]:
             print(f"✅ archived {len(compacted['moved'])} closed registry row(s) at {compacted['archive']}")
         if not qp:
-            # MasterSpec §9.2: the root points at its one ConductorState; one line, never a failed launch.
-            print(await write_state_pointer(wf, program))
+            # MasterSpec §9.2: the root points at its one ConductorState; one line when changed or refused.
+            state_line = await write_state_pointer(wf, program)
+            if state_line and "(unchanged)" not in state_line:
+                print(state_line)
 
         # The reading session closes here: nothing below holds a Workflowy connection across the create-and-ignite
         # wait, and the bind opens a fresh one (bind_row).
@@ -1356,7 +1337,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 st = oc_claude.status(sid, host=host)["phase"]
             except oc_backend.SeatError:
                 st = "unknown"
-            print(f"ADOPTED {sid}: created and ignited by an earlier attempt · status: {st}")
         elif backend == "claude":
             # ---- 3–4 (Claude Code). The id is preallocated; the host launches role `conductor` with immutable labels;
             # the launch record is verified (title, role, model, level, program) BEFORE the ignition is sent, as the
@@ -1370,7 +1350,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 launched["record"] = record
                 rec.update(session=execution_id, allocation="created", ignited=False)
                 lab = record.get("labels") or {}
-                print(f"CREATED {execution_id}  title label: {lab.get('title')!r} · Claude Code on Max", flush=True)
                 wrong = [what for what, ok in (
                     ("title", lab.get("title") == title), ("role", record.get("role") == "conductor"),
                     ("model", record.get("requested_model") == model_id),
@@ -1382,8 +1361,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                         f"not igniting. Row -{n:03d} reserved with no session bound; the session exists, unignited: "
                         f"`oc.sh claude info {execution_id}`, then `oc.sh claude cancel {execution_id} --note …`.",
                         oc_backend.EXIT_ATTENTION)
-                print(f"✅ VERIFY title ok: {title!r} · role ok: conductor · model ok: {provider}/{model_id}#{args.variant} "
-                      "(the host reads model and level back before the send)", flush=True)
 
             try:
                 started = oc_claude.start(model=model_id, effort=args.variant, system_prompt=composed["text"],
@@ -1416,7 +1393,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 st = oc_claude.status(eid, host=host)["phase"]
             except oc_backend.SeatError:
                 st = "unknown"
-            print(f"ignition {delivery}: {mid} · status: {st}")
         elif backend == "antigravity" and adopting is not None:
             # ---- 3–4 already done by an earlier attempt (earlier_conductor verified MOU3W0's launch-label contract,
             # model, level and accepted ignition); only the binding is owed.
@@ -1430,7 +1406,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 st = (rec_now or {}).get("phase") or "unknown"
             except (oc_backend.SeatError, OSError):
                 st = "unknown"
-            print(f"ADOPTED {sid}: created and ignited by an earlier attempt · status: {st}")
         elif backend == "antigravity":
             # ---- 3–4 (Antigravity). Preallocate agy- host id + ignition UUID; launch with role='worker' and MOU3W0's
             # immutable labels (standing_role='conductor', result_required='false', never labels.kind); verify the
@@ -1462,7 +1437,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                         oc_backend.EXIT_UNKNOWN, lost=True)
                 rec.update(session=eid, allocation="created", ignited=False)
                 lab = launched_rec.get("labels") or {}
-                print(f"CREATED {eid}  title label: {lab.get('title')!r} · Antigravity", flush=True)
                 wrong = [what for what, ok in (
                     ("title", lab.get("title") == title),
                     ("role", launched_rec.get("role") == "worker"),
@@ -1479,8 +1453,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                         f"not igniting. Row -{n:03d} reserved with no session bound; the session exists, unignited: "
                         f"`oc.sh seat info {eid}`.",
                         oc_backend.EXIT_ATTENTION)
-                print(f"✅ VERIFY title ok: {title!r} · role ok: worker (standing_role=conductor, "
-                      f"result_required=false) · model ok: {provider}/{model_id}#{args.variant}", flush=True)
                 try:
                     ready = oc_agy.wait_ready(agy_host, eid)
                 except oc_agy.McpPreloadFailed as error:
@@ -1524,7 +1496,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 st = (rec_now or {}).get("phase") or "unknown"
             except (oc_backend.SeatError, OSError):
                 st = "unknown"
-            print(f"ignition {delivery}: {mid} ({rstate}) · status: {st}")
         else:
             # ---- 3. create → verify title and model
             code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref,
@@ -1540,7 +1511,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 return 1
             sid = created["id"]
             rec.update(session=sid, allocation="created", ignited=False)
-            print(f"CREATED {sid}  title: {created.get('title')!r}")
 
             def readback() -> tuple[bool, bool, dict]:
                 c, g = oc_request("GET", f"/api/session/{sid}")
@@ -1553,9 +1523,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
 
             title_ok, model_ok, got = readback()
             if not title_ok and got:
-                print(f"VERIFY: title={got.get('title')!r} ≠ intended → PATCH once")
                 code, _p = oc_update_session(sid, title=title)
-                print(f"PATCH → {code}")
                 title_ok, model_ok, got = readback()
             if not (title_ok and model_ok):
                 msg = (f"NOT VERIFIED for {sid} (title {'ok' if title_ok else 'WRONG'}, agent {got.get('agent')!r}, "
@@ -1564,12 +1532,10 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                       f"igniting. Row -{n:03d} reserved with sid null; the session exists, unignited.")
                 rec.update(outcome="failed", bound=False, error=oc_receipt.make_error("operation_failed", msg))
                 return 2
-            print(f"✅ VERIFY title ok: {title!r} · agent ok: {CONDUCTOR_AGENT} · model ok: {provider}/{model_id}" + (f"#{args.variant}" if args.variant else ""))
 
             # ---- 4. ignite → confirm → bind
             code, item = oc_prompt(sid, ignition, metadata={"stamp": ignition_stamp()})
             mid = item.get("id") if isinstance(item, dict) else None
-            print(f"IGNITION prompt → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
             if code != 200 or not mid:
                 msg = f"ignition not accepted (HTTP {code})"
                 print(f"❌ ignition not accepted. Session {sid} exists with the verified title; row -{n:03d} has sid null. Inspect before retrying.")
@@ -1582,7 +1548,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             take_digest(delivery, mid)            # delivered or pending: taken; missing: still queued
             _ok, st_now = oc_status()
             st = st_now.get(sid, "idle")
-            print(f"ignition {delivery}: {detail} · status: {st}")
 
         # ---- the bind: a fresh Workflowy session, read first, one more fresh attempt on a dropped connection (bind_row)
         def compose(row_indent: str) -> str:
@@ -1621,7 +1586,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                       "   (a re-run refuses as OUT OF SYNC: this session already carries the row's title)")
             return 1
         rec["bound"] = True
-        print(f"✅ bound: row -{n:03d}.{bind_field} = {sid}")
         if args.resume and not args.self_resume:
             resume_card(f'[ap:{core.upper()}]')
         from oc_allocator_queue import event
@@ -1647,21 +1611,24 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                       f"{transport_problem(error)}; finish with oc.sh registry close {shlex.quote(program)} "
                       f"--number {me_n}; do not launch another successor")
 
-    print(RULE)
+    backend_label = ("Claude Code on Max" if backend == "claude" else
+                     "Antigravity" if backend == "antigravity" else "OpenCode")
+    row_tags = [entry_action]
+    if adopting is not None:
+        row_tags.append("adopted session")
+    elif adopt is not None:
+        row_tags.append("adopted reservation")
+    row_tags += ["bound", f"ignition {delivery}" + ("" if landed else " ⚠️ NOT confirmed"), st]
+    model_s = f"{provider}/{model_id}" + (f"#{args.variant}" if args.variant else "")
     print(f"LAUNCHED · {title}")
-    print(f"  sid: {sid}   title and model verified: yes   model: {provider}/{model_id}" + (f" variant={args.variant}" if args.variant else ""))
-    print(f"  registry row: -{n:03d} · {entry_action} · human_present={'true' if args.human_present else 'false'} · authority {args.authority} · briefs {briefs}")
-    print(f"  ignition: {ignition}")
-    print(f"  ignition {mid}: {delivery}" + ("" if landed else " ⚠️ NOT confirmed") + f" · status: {st}")
-    if backend == "claude":
-        print(f"  backend: Claude Code on Max · id {sid} · look: oc.sh seat info {sid}")
-    elif backend == "antigravity":
-        print(f"  backend: Antigravity · id {sid} · look: oc.sh seat info {sid}")
-    print(f"  bound: {bind_field} written {today()}")
+    print(f"  sid: {sid} · {model_s} ({backend_label}) · row -{n:03d} ({' · '.join(row_tags)})")
+    if briefs:
+        print(f"  briefs: {', '.join(briefs)}")
+    if backend in ("claude", "antigravity"):
+        print(f"  look: oc.sh seat info {sid}")
     from oc_doorbell import NO_NOTICE, handoff_line, seat_wake_line
     watched = inbox_watch(sid, program, args)   # while the inbox agent covers, its bell rings for this program
     print(handoff_line(f"-{n:03d} ({sid})") if args.self_resume else watched or seat_wake_line(sid, NO_NOTICE))
-    print(RULE)
     rec["outcome"] = "failed" if handoff_incomplete else "ok"
     return 2 if handoff_incomplete else 0
 

@@ -351,7 +351,8 @@ def test_full_launch_writes_records_in_order_and_starts_only_the_init_conductor(
     out = capsys.readouterr().out
     assert "FULL PROGRAM LAUNCHED · full test" in out
     assert "Board row: the Manager adds it (a full program)" in out
-    assert out.rstrip().splitlines()[-2].startswith("🛎️")
+    assert out.rstrip().splitlines()[-1].startswith("🛎️")
+    assert "=" * 40 not in out and "authority:" not in out and len(out.encode("utf-8")) < 800
 
 
 def test_full_dry_run_prints_job_brief_card_stub_and_existing_ignition_without_writes(full_launch, capsys):
@@ -359,10 +360,11 @@ def test_full_dry_run_prints_job_brief_card_stub_and_existing_ignition_without_w
     assert f.run("--brief-file", str(f.brief), "--dry-run") == 0
     assert f.events == ["caller"] and not f.commands
     out = capsys.readouterr().out
-    for text in ("📇 Card · full test", "📋 Job · full test", f.job.read_text(), f.brief.read_text(),
-                 "📨 Brief · full test · shape · for -001 · rev 1", "    kind: job", "  profile: minimal",
+    for text in ("📇 Card · full test", "📋 Job · full test (",
+                 "📨 Brief · full test · shape · for -001 · rev 1 (", "    kind: job", "  profile: minimal",
                  "no worker starts at launch", "DRY RUN — nothing written"):
         assert text in out
+    assert f.job.read_text() not in out and f.brief.read_text() not in out
     assert oc_launch.compose_ignition("[ap:‹ROOT›]", False, 1, False, ["[ap:‹BRIEF›]"],
                                       oc_quick.DEFAULT_MODEL, oc_quick.DEFAULT_VARIANT) in out
 
