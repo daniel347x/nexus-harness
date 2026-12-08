@@ -662,8 +662,8 @@ runtime, program, own}`: `kind` is `oc_managers.caller_identity` on the receipt'
 `--prompt-author`; `own` when the asker's program is this one. Entries stored before the history are backfilled once,
 on a program's first history read and by every sweep before an entry can go (legacy asker: `prompt_author` when
 marked, else `manager`). `Cache.questions(since, limit)` reads them, newest first. Looking is free (no build, no model,
-no Workflowy write): **`oc.sh view "[ap:PROG]" --asked [--since 7d|ISO] [--limit N] [--json]`** lists them, 30 by
-default, one row each: `‹run› · ‹YYYY-MM-DD HH:MM›Z · ‹kind›[ own] ‹session, 12› · "‹question, 160›" · ‹size› ·
+no Workflowy write): **`oc.sh view "[ap:PROG]" --asked [--since 7d|ISO] [--limit N | --all] [--json]`** lists them, 10 by
+default (`--all` or `--limit 0` for every one; `+N more older · --all` when capped), one row each: `‹run› · ‹YYYY-MM-DD HH:MM›Z · ‹kind›[ own] · "‹question, 100›" · ‹size› ·
 ‹[ap:node] | no node›` (`--json`: the records without their answers); **`oc.sh view --answer RUN [--json]`** prints one
 word for word (a header, `Question:`, `Answer:`; over 400 lines, its head and tail and where the whole text is; an
 unknown run: exit 1, one line). **The answer node** `🧾 Answer · ‹run› · ‹the question's first words›` (its note: the
@@ -1009,7 +1009,9 @@ coverage qualifies counts/groups as observed only, never known zero-running, idl
 
 `oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
 positively identified Manager conversations, grouped by
-program/Manager ownership with task, agent and model/thinking. Each running row carries the session's pool
+program/Manager ownership with task, agent and model/thinking (deduplicating redundant `conductor/conductor`,
+parent program/job title, duplicate socket and routine busy phase prose, with no `Peek a session:` or pure-read
+doorbell footer). Each running row carries the session's pool
 beside its model: `claude:‹login›` (the login the host record for that process carries), `chatgpt:‹active›`
 (a running ChatGPT session follows the active account at its next credential resolution), `kimi:main`,
 `zai:main`, `grok:main`, `go`, `openrouter`; an unknown pool shows `pool ?`. It reads no conversation histories
@@ -1025,7 +1027,8 @@ omitting them with its one count line) and counted in `managers_active`, beside 
 and `chatgpt_active`. Unknown stays null with the reason in `notes`; `status` is `partial` when a source was
 down (an absent usage-ledger row is normal enrichment, not degradation); an unreadable active list is the
 explicit error envelope with exit 2. No model call.
-`oc.sh view --recent 10` (or `--r 10`) selects **ten logical entries by latest observed update/activity,
+`oc.sh view --recent [N]` (or `--r [N]`, default 15, ending with `+M more older entries · --recent N` when more exist)
+selects **N logical entries by latest observed update/activity,
 not creation**: all observed conductors and owned workers/helpers of one program count once; each
 independent Manager-direct job counts separately, with its lead worker's messages and its own helpers.
 Manager conversations are excluded **before selecting N**, so they consume no recent slots; Manager labels
@@ -1075,7 +1078,6 @@ the copy read, and `--sid` also takes History's `claude:cc-…` / `opencode:ses_
 in the header, never read as "no Claude sessions".
 Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
-A named program's compact view ends with its newest implementer telemetry rows (below).
 
 ## One program's For-the-human pages
 
@@ -1195,17 +1197,17 @@ own judgment, as the Manager for each (a full program only when Dan's words ask 
 asked for a program: the fork reads its launch group in its first batch, its row defaults to `FORKLIFT.seed_launch`,
 and it keeps the forklift's title and labels.
 
-**One look at a program: `oc.sh engage "[ap:A]" ["[ap:B]" …] [--json]`** (`oc_engage.py`; [ap:NO3P6I] §2.8, the
+**One look at a program: `oc.sh engage "[ap:A]" ["[ap:B]" …] [--all] [--json]`** (`oc_engage.py`; [ap:NO3P6I] §2.8, the
 fork's guide PROGRAM ENGAGEMENT [ap:FWSV8B] §2). Seconds, read by code: no model, no write, nothing sent. Per program:
 `[ap:ROOT] · ‹title› · quick|full`, then `state:` (running · waiting on Dan: ‹question› · done · sealed · archived),
-`conductor:` (the newest registry row's session · -NNN · mid-turn | background | idle | gone | unknown · room),
-`workers:` (id · socket · askable now yes|no (why) · room), `card:` (Purpose, Result, Owed), `asked:` (the newest five
-`--asked` rows), `company-facing:`, and `You can, now:` with one line per move (read · ask · boom · tell · follow-up ·
-offer · resume · reopen · new): open with its exact command, or `closed · ‹move› · ‹what would open it›`. A source it
-cannot read shows `unknown` and why. `--json` gives one object per program (`handle`, `uuid`, `title`, `kind`, `root`,
-`sealed`, `state`, `conductor`, `workers`, `workers_more`, `card`, `asked`, `company_facing`, `moves`); an
-unreadable handle prints one line (`resolved: false`, `error`). Exit 0 all printed · 1 a handle could not be read ·
-2 bad use.
+`conductor:` (the newest registry row's session · -NNN · mid-turn | background | idle | gone | unknown · compact room `used%/land-by%`),
+`workers:` (newest 5 in text, `--all` for every one, `+N more workers · --all` when capped: id · socket · askable|mid-turn|over · room),
+`card:` (one-line Purpose, Result, and non-empty Owed), `asked:` (newest 3 `--asked` rows, `+N more asked · --all`),
+`company-facing:`, and `You can, now:` with one line naming `oc.sh = …` followed by only the open moves (each once, in
+short `oc.sh …` form). A source it cannot read shows `unknown` and why. `--json` keeps the full schema untouched (`handle`,
+`uuid`, `title`, `kind`, `root`, `sealed`, `state`, `conductor`, `workers`, `workers_more`, `card`, `asked`,
+`company_facing`, `moves`); an unreadable handle prints one line (`resolved: false`, `error`). Exit 0 all printed · 1 a
+handle could not be read · 2 bad use.
 
 A fork's `oc.sh ask` of a program, like any asker's from outside the program it asks, records its 💬 Q&A in that
 program (the target's socket, else its 📁 Working notes) and appends one line, `💬 Q&A [ap:…] · asked [ap:PROG] · "…"`,
@@ -1322,7 +1324,7 @@ a background wait the caller started itself wakes it. So every script that leave
 (`oc_doorbell.wake_line`): a start with `--no-wait` (`seat dispatch|quick|fork|resume`, `oc.sh claude start|follow-up`),
 `oc.sh quick` and `oc.sh launch` (on the Conductor), a wait that returns at 2 or 5 (`seat wait`, a start's own wait,
 `oc.sh claude wait`, `ask`; a Manager's normal wait notification exits 0), a delivered `steer`, and a look at a live session (`seat info`, `seat socket`,
-`claude info|socket`, `view --running`, `doorbells` with an unwatched start; compact `oc.sh view` omits it as a pure read):
+`claude info|socket`, `doorbells` with an unwatched start; pure reads `oc.sh view` and `view --running` omit it):
 
 The example below is the worker/internal numeric form; a Manager notification replaces that legend with the plain
 outcome instructions above.

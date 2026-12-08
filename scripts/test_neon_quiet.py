@@ -33,6 +33,7 @@ def _write_proc_entry(
     threads: int = 1,
     uid: int | None = None,
     environ: dict[str, str] | None = None,
+    cmdline: bytes | None = None,
     fds: dict[str, str] | None = None,
     comm_unreadable: bool = False,
     fd_unreadable: bool = False,
@@ -50,6 +51,8 @@ def _write_proc_entry(
         f"Name:\t{comm}\nUid:\t{uid_val}\t{uid_val}\t{uid_val}\t{uid_val}\n",
         encoding="utf-8",
     )
+    if cmdline is not None:
+        (entry / "cmdline").write_bytes(cmdline)
     if environ is not None:
         raw = b"\0".join(f"{k}={v}".encode("utf-8") for k, v in environ.items()) + b"\0"
         (entry / "environ").write_bytes(raw)
@@ -68,6 +71,34 @@ def _init_proc(tmp_path: Path, *, mounts: str = "proc /proc proc rw,nosuid,nodev
     (root / "mounts").write_text(mounts, encoding="utf-8")
     _write_proc_entry(root, 1, comm="init", ppid=0, uid=0)
     return root
+
+
+def _write_user_manager_pair(proc_root):
+    # Child first: the exemption must not depend on the process enumeration order.
+    child = _write_proc_entry(
+        proc_root, 908, comm="(sd-pam)", ppid=892, fds={"7": "anon_inode:[eventpoll]"})
+    manager = _write_proc_entry(
+        proc_root, 892, comm="systemd", cmdline=b"/usr/lib/systemd/systemd\0--user\0",
+        fds={"7": "anon_inode:[eventpoll]"})
+    return manager, child
+
+
+def _deny_proc_fds(monkeypatch, entries, failure):
+    fd_dirs = {entry / "fd" for entry in entries}
+    real_iterdir, real_readlink = Path.iterdir, os.readlink
+
+    def denied_list(path):
+        if path in fd_dirs and failure == "listdir":
+            raise PermissionError("fixture fd list denied")
+        return real_iterdir(path)
+
+    def denied_link(path, *args, **kwargs):
+        if Path(path).parent in fd_dirs and failure == "readlink":
+            raise PermissionError("fixture fd link denied")
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", denied_list)
+    monkeypatch.setattr(os, "readlink", denied_link)
 
 
 # ------------------------------------------------------------------ fake /proc table cases
@@ -213,6 +244,147 @@ def test_same_uid_fd_eacces_is_unknown_only_for_the_login_holder_claim(tmp_path,
     (entry / "comm").write_text("agy\n", encoding="utf-8")
     busy = census._agy_processes_scan(proc_root=proc, login_path=login, include_login=False)
     assert busy["verdict"] == "no" and busy["processes"][0]["pid"] == 892
+
+
+@pytest.mark.parametrize("failure", ["listdir", "readlink"])
+@pytest.mark.parametrize("third", [None, "unreadable", "holder", "agy"])
+def test_full_quiet_exempts_only_the_exact_manager_pair(tmp_path, monkeypatch, failure, third):
+    proc = _init_proc(tmp_path)
+    login = tmp_path / "antigravity-oauth-token"
+    login.write_text("{}", encoding="utf-8")
+    manager, child = _write_user_manager_pair(proc)
+    denied = [manager, child]
+    if third is not None:
+        outsider = _write_proc_entry(
+            proc, 999, comm="agy" if third == "agy" else "python3",
+            uid=os.geteuid() + 1 if third == "agy" else os.geteuid(),
+            fds={"7": str(login) if third == "holder" else "anon_inode:[eventpoll]"})
+        if third == "unreadable":
+            denied.append(outsider)
+    _deny_proc_fds(monkeypatch, denied, failure)
+
+    result = census.agy_processes(proc_root=proc, login_path=login)
+    by_pid = {row["pid"]: row for row in result["login_fd_exemptions"]}
+    assert set(by_pid) == {892, 908}
+    assert by_pid[892]["reason"] == "host_user_manager" and by_pid[892]["parent_pid"] == 1
+    assert by_pid[908]["reason"] == "host_user_manager_sd_pam" and by_pid[908]["parent_pid"] == 892
+    if third == "unreadable":
+        assert result["verdict"] == "unknown" and result["reason"] == "fd_unreadable"
+        assert result["host_fd_unread"] == 1 and result["complete"] is False
+    elif third == "holder":
+        assert result["verdict"] == "no" and result["token_holders"][0]["pid"] == 999
+    elif third == "agy":
+        assert result["verdict"] == "no" and result["processes"][0]["pid"] == 999
+    else:
+        assert result["verdict"] == "yes" and result["quiet"] is True and result["complete"] is True
+        assert result["host_fd_unread"] == 0
+        assert result["processes"] == result["token_holders"] == []
+
+    process_only = census._agy_processes_scan(proc_root=proc, login_path=login, include_login=False)
+    assert process_only["login_fd_exemptions"] == []
+    assert process_only["verdict"] == ("no" if third == "agy" else "yes")
+
+
+@pytest.mark.parametrize("impostor", [
+    "wrong cmdline", "extra argument", "wrong executable", "wrong manager uid",
+    "wrong manager parent", "wrong child parent", "wrong manager name", "wrong child name",
+])
+def test_manager_pair_impostors_keep_unreadable_host_tables_unknown(tmp_path, monkeypatch, impostor):
+    proc = _init_proc(tmp_path)
+    login = tmp_path / "antigravity-oauth-token"
+    exact_cmdline = b"/usr/lib/systemd/systemd\0--user\0"
+    cmdline = {
+        "wrong cmdline": b"/usr/lib/systemd/systemd\0--system\0",
+        "extra argument": exact_cmdline + b"--test\0",
+        "wrong executable": b"/tmp/systemd\0--user\0",
+    }.get(impostor, exact_cmdline)
+    child = _write_proc_entry(
+        proc, 908, comm="sd-pam" if impostor == "wrong child name" else "(sd-pam)",
+        ppid=891 if impostor == "wrong child parent" else 892,
+        fds={"7": "anon_inode:[eventpoll]"})
+    manager = _write_proc_entry(
+        proc, 892, comm="systemd-helper" if impostor == "wrong manager name" else "systemd",
+        ppid=2 if impostor == "wrong manager parent" else 1,
+        uid=os.geteuid() + 1 if impostor == "wrong manager uid" else os.geteuid(),
+        cmdline=cmdline, fds={"7": "anon_inode:[eventpoll]"})
+    _deny_proc_fds(monkeypatch, [manager, child], "listdir")
+    result = census.agy_processes(proc_root=proc, login_path=login)
+    assert result["verdict"] == "unknown" and result["reason"] == "fd_unreadable"
+    expected = {892} if impostor in ("wrong child parent", "wrong child name") else set()
+    assert {row["pid"] for row in result["login_fd_exemptions"]} == expected
+    # A different uid is outside the holder claim, but cannot exempt this host user's child.
+    assert result["host_fd_unread"] >= 1
+
+
+@pytest.mark.parametrize("unreadable", ["cmdline", "stat"])
+def test_unreadable_manager_identity_grants_no_fd_exemption(tmp_path, monkeypatch, unreadable):
+    proc = _init_proc(tmp_path)
+    manager, child = _write_user_manager_pair(proc)
+    _deny_proc_fds(monkeypatch, [manager, child], "listdir")
+    real_bytes, real_text = Path.read_bytes, Path.read_text
+
+    def denied_bytes(path):
+        if path == manager / unreadable:
+            raise PermissionError("fixture manager identity denied")
+        return real_bytes(path)
+
+    def denied_text(path, *args, **kwargs):
+        if path == manager / unreadable:
+            raise PermissionError("fixture manager identity denied")
+        return real_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", denied_bytes)
+    monkeypatch.setattr(Path, "read_text", denied_text)
+    result = census.agy_processes(proc_root=proc, login_path=tmp_path / "no-login")
+    assert result["verdict"] == "unknown" and result["reason"] == "fd_unreadable"
+    assert result["host_fd_unread"] == 2 and result["login_fd_exemptions"] == []
+
+
+@pytest.mark.parametrize("holder_pid", [892, 908])
+def test_even_an_exact_manager_shape_with_a_readable_login_holder_answers_no(tmp_path, holder_pid):
+    proc = _init_proc(tmp_path)
+    login = tmp_path / "antigravity-oauth-token"
+    login.write_text("{}", encoding="utf-8")
+    _write_user_manager_pair(proc)
+    fd = proc / str(holder_pid) / "fd" / "7"
+    fd.unlink()
+    fd.symlink_to(login)
+    result = census.agy_processes(proc_root=proc, login_path=login)
+    assert result["verdict"] == "no" and result["reason"] == "login_file_held"
+    assert result["token_holders"][0]["pid"] == holder_pid
+    assert result["login_fd_exemptions"] == []
+
+
+def test_another_users_sd_pam_is_not_a_host_user_fd_exemption(tmp_path, monkeypatch):
+    proc = _init_proc(tmp_path)
+    manager, child = _write_user_manager_pair(proc)
+    other_uid = os.geteuid() + 1
+    (child / "status").write_text(f"Uid:\t{other_uid}\t{other_uid}\t{other_uid}\t{other_uid}\n")
+    _deny_proc_fds(monkeypatch, [manager, child], "listdir")
+    result = census.agy_processes(proc_root=proc, login_path=tmp_path / "no-login")
+    assert result["verdict"] == "yes"
+    assert [row["pid"] for row in result["login_fd_exemptions"]] == [892]
+    assert sum(result["not_inspected"].values()) == 2  # root and the other user's child
+
+
+def test_full_host_health_and_cli_print_the_fd_exemptions(tmp_path, monkeypatch):
+    async def scenario():
+        rig = AccountHarness(tmp_path, monkeypatch)
+        await rig.start()
+        try:
+            manager, child = _write_user_manager_pair(rig.proc_dir)
+            _deny_proc_fds(monkeypatch, [manager, child], "listdir")
+            health = await rig.client.acall("health", neon_quiet=True)
+            quiet = health["neon_quiet"]
+            assert quiet["verdict"] == "yes" and quiet["complete"] is True
+            assert {row["pid"] for row in quiet["login_fd_exemptions"]} == {892, 908}
+            printed = oc_neon_switch._format_quiet(quiet)
+            assert "login fd exemption: pid=892 comm=systemd" in printed
+            assert "login fd exemption: pid=908 comm=(sd-pam)" in printed
+        finally:
+            await rig.finish()
+
+    asyncio.run(scenario())
 
 
 def test_zombie_has_no_fds_but_an_agy_zombie_still_answers_no(tmp_path, monkeypatch):

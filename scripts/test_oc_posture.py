@@ -680,3 +680,69 @@ def test_the_command_replays_a_moment_as_json(tmp_path, capsys):
 def test_the_command_refuses_a_future_moment(capsys):
     assert posture.main(["--at", "2099-01-01T00:00:00Z", "--no-queue", "--no-view"]) == 2
     assert "past moment" in capsys.readouterr().err
+
+
+def test_render_caps_quiet_and_low_burn_programs_but_keeps_active_held_and_top_burners():
+    def prog(n, *, running=False, held=False, hold=None, hold_released=False, dormant=False,
+             listed=False, pts=0.0, words=None):
+        spend = ({"families": {"claude": {"points": pts, "usd": pts, "groups": {
+            "doing": {"points": pts, "usd": pts, "landed": not running}}}}} if pts > 0 else None)
+        return {
+            "program": f"[ap:P{n:05d}]", "words": words or f"Program {n}", "listed": listed,
+            "rank": n, "class": "important", "care": "flexible", "held": held, "hold": hold,
+            "release": "dan" if held else None, "release_status": "Dan lifts this hold with allocator_queue lift",
+            "hold_released": hold_released, "unlined": False, "running": running, "governed": running and not held,
+            "dormant": dormant, "governance": "governed" if running else ("done, dormant" if dormant else "not governed"),
+            "view": None, "last_call": M1 - 60 if running else None, "spend": spend,
+        }
+
+    long_hold = "Dan, 361: " + ("very long hold explanation " * 12)
+    programs = [
+        prog(1, listed=True, held=True, hold=long_hold, hold_released=True),
+        prog(2, listed=True, running=True, pts=0.1, words="[ap:P00002]"),
+        *(prog(10 + i, pts=20.0 - i) for i in range(18)),   # 18 non-running burners: top 15 kept (indices 0..14)
+        *(prog(40 + i, dormant=True) for i in range(10)),   # 10 zero-spend dormant: omitted
+    ]
+    report = {
+        "at": "2026-12-08T00:00:00Z", "replay": True, "aim": 95.0, "buffer_points_a_day": 10.0,
+        "families": [], "balances": [], "logins": [], "claude_logins": [], "spikes": [],
+        "programs": programs, "outside_programs": {}, "drift": [], "released_holds": [],
+        "runaways": [], "warnings": [],
+    }
+    compact = posture.render(report)
+    assert "[ap:P00001]" in compact and "RELEASE MET" in compact
+    assert long_hold not in compact  # long hold prose clipped in default output
+    assert "[ap:P00002] [ap:P00002]" not in compact and "[ap:P00002]" in compact
+    assert "[ap:P00010]" in compact and "[ap:P00024]" in compact   # top 15 burners (#1..#15)
+    assert "[ap:P00025]" not in compact                            # #16 low burner omitted
+    assert "[ap:P00040]" not in compact                            # zero-spend dormant omitted
+    assert "+13 more programs · --all" in compact
+
+    full = posture.render(report, show_all=True)
+    assert long_hold in full
+    assert "[ap:P00025]" in full and "[ap:P00040]" in full
+    assert "more programs · --all" not in full
+    assert "done, dormant · done, dormant" not in full
+
+
+def test_main_all_flag_expands_program_list_and_json_stays_unchanged(tmp_path, capsys):
+    conn = f3_ledger(tmp_path / "usage.sqlite")
+    for i in range(20):
+        handle = f"[ap:DORM{i:02d}]"
+        seed_session(conn, f"ses_d{i}", handle, role="quick worker", stamp="IMPL.primary",
+                     name=f"Dormant {i}", first=M1 - 2 * HOUR)
+        seed_calls(conn, f"ses_d{i}", "openai", "personal", [(M1 - HOUR, 0.5 + i * 0.1)])
+    conn.commit()
+    conn.close()
+    queue = tmp_path / "queue.md"
+    queue.write_text(QUEUE, encoding="utf-8")
+    base = ["--db", str(tmp_path / "usage.sqlite"), "--queue-file", str(queue), "--at", "2026-11-18T05:00:19Z"]
+    assert posture.main(base) == 0
+    default_out = capsys.readouterr().out
+    assert "more programs · --all" in default_out
+    assert posture.main([*base, "--all"]) == 0
+    all_out = capsys.readouterr().out
+    assert "more programs · --all" not in all_out and "[ap:DORM00]" in all_out
+    assert posture.main([*base, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["schema"] == "oc-posture/1" and len(data["programs"]) >= 20

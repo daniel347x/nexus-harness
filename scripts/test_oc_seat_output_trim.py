@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import oc_agy
 import oc_claude
 import oc_seat
+import seat_turn
 from seat_turn import TurnEnd
+from test_turn_end_on_card import phase_card
 
 
 EID_AGY = "agy-44444444-4444-4444-8444-444444444444"
@@ -20,7 +22,7 @@ class FakeAgyHost:
     health = {
         "protocol_version": 1,
         "antigravity_interface": 1,
-        "antigravity_operations": ["state", "turn_reply", "context"],
+        "antigravity_operations": ["state", "card", "select", "changes", "turn_reply", "context"],
     }
 
     def __init__(self, record: dict, reply: dict | None = None):
@@ -28,10 +30,31 @@ class FakeAgyHost:
         self.reply = reply
         self.calls: list[tuple[str, dict]] = []
 
+    def _stored_card(self):
+        phase = self.record.get("phase", "done")
+        card = phase_card(phase, "neon", self.record["execution_id"])
+        card.update(generation=self.record.get("generation", 1), native_id=self.record.get("native_session_id"),
+                    version=1)
+        card["episode"]["input"] = self.record.get("last_input_uuid")
+        if phase == "attention" and self.record.get("reasons"):
+            card["episode"]["outcome"] = "succeeded"
+            card["faults"] = [{"code": r} for r in self.record["reasons"]]
+        return {**self.record, "card1": card, "version": 1, "card_version": 1}
+
     def call(self, method: str, **params):
         self.calls.append((method, dict(params)))
         assert method == "antigravity"
         op = params["operation"]
+        if op == "card":
+            return {"card": self._stored_card(), "store": "fixture", "version": 1,
+                    "card_version": 1, "writer": {"tick_age_ms": 1}}
+        if op == "select":
+            return {"rows": [self.record], "has_more": False}
+        if op == "receipt":
+            return None
+        if op == "changes":
+            return {"rows": [self._stored_card()], "store": "fixture", "version": 1,
+                    "has_more": False, "writer": {"tick_age_ms": 1}}
         if op == "state":
             return self.record
         if op == "turn_reply":
@@ -98,6 +121,7 @@ def test_seat_info_neon_dedupes_reasons_omits_diagnostics_and_supports_tail(monk
     rec = _agy_record()
     host = FakeAgyHost(rec, reply={"completed": True, "text": "PREFIX " + "Final Neon answer."})
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: host)
 
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -113,7 +137,7 @@ def test_seat_info_neon_dedupes_reasons_omits_diagnostics_and_supports_tail(monk
     assert "120,000 / 498,303" in out
     assert "⚠️ delivery: incomplete (6/6: compacted=6) · --diagnostics" in out
     assert "Final Neon answer." not in out
-    assert [p["operation"] for _, p in host.calls] == ["state"]
+    assert [p["operation"] for _, p in host.calls] == ["card", "select", "receipt"]
 
     # --tail N fetches committed turn_reply for Neon (fixes audit §5 / D6)
     host.calls.clear()
@@ -123,7 +147,7 @@ def test_seat_info_neon_dedupes_reasons_omits_diagnostics_and_supports_tail(monk
     out2 = buf2.getvalue()
     assert "---\nFinal Neon answer." in out2
     assert "PREFIX" not in out2
-    assert [p["operation"] for _, p in host.calls] == ["state", "turn_reply"]
+    assert [p["operation"] for _, p in host.calls] == ["card", "select", "receipt", "turn_reply"]
 
     # --diagnostics includes raw host records
     host.calls.clear()
@@ -140,6 +164,7 @@ def test_seat_info_neon_healthy_running_omits_doorbell_and_delivery_warning(monk
     rec["tasks"] = {"coverage": "complete", "items": [{"id": "t1", "state": "running"}]}
     host = FakeAgyHost(rec, reply={"completed": False, "text": None})
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: host)
 
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -245,9 +270,11 @@ def test_seat_wait_opencode_caps_turns_to_last_three_and_all_shows_every_turn(mo
     ]
     msgs = turns + [{"type": "idle", "outcome": "succeeded"}]
     session = {"id": "ses_w1", "metadata": {"kind": "seat"}, "time": {"created": 500}}
-    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
     monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("done", msgs, "", session))
+    card = phase_card("done", "opencode", "ses_w1")
+    monkeypatch.setattr(seat_turn, "follow", lambda sid, *, deadline: iter([card]))
+    monkeypatch.setattr(seat_turn, "turn_end", lambda sid, **kw: TurnEnd(
+        "done", reasons=(), evidence={"session": session, "messages": msgs, "card": card}))
     monkeypatch.setattr(oc_seat, "oc_request", lambda m, p, *a: (200, session))
 
     buf = io.StringIO()

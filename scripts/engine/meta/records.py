@@ -78,7 +78,7 @@ def put(tx, rows, *, findings=None) -> int:
 #   id=engine-meta-records@birth_rows,
 #   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Project accepted journal birth metadata by AP and destination ancestry; known words or derivative source kinds retain birth provenance and unlisted words become unknown, without treating a socket birth as a later Result receipt.,
+#   comment=Project accepted journal birth metadata by AP and destination ancestry; known words or derivative source kinds retain birth provenance and unlisted words become unknown, without treating a socket birth as a later Result receipt. Its caller, Meta.step, hands it the whole parsed snapshot as nodes, read again on every pass that carries a birth.,
 # ]
 def birth_rows(store, lines, *, nodes, now, findings) -> list[dict]:
     """Project birth facts only, with no source writes or Workflowy calls."""
@@ -247,9 +247,9 @@ def _read_export(path):
 
 # @beacon[
 #   id=engine-meta-records@read_snapshot,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Read the explicit or daemon manifest-named nodes snapshot once without a daemon call or a source write; return its path and nodes so hourly typing and carrier reconciliation share the same observation.,
+#   comment=Read the explicit or daemon manifest-named nodes snapshot without a daemon call or a source write and return its path and nodes. Every call parses the whole file (about 275 MiB) with no unchanged-file check: once at each hourly kinds cycle's start, where typing and carrier reconciliation share the one observation, and once on every Meta.step pass whose journal carries a birth.,
 # ]
 def read_snapshot(snapshot=None) -> tuple[Path, list]:
     """Return ``(path, nodes)`` using the existing runtime and manifest lookup."""

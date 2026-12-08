@@ -65,7 +65,6 @@ def test_exact_paths_reset_leftovers_and_memory_author(repo, tmp_path):
     assert f"Request: {req['id']}" in repo.git("show", "-s", "--format=%B", sha)
     assert not repo.staged()
     assert (repo.path / "programs/leftover.md").read_bytes() == b"not ours"
-    assert not (tmp_path / "state/git-intent.json").exists()
 
 
 def test_unchanged_bytes_make_no_commit(repo, tmp_path):
@@ -75,40 +74,6 @@ def test_unchanged_bytes_make_no_commit(repo, tmp_path):
     second = mw.complete(_mode_req(mw, message="second")["id"])
     assert second["commit"] == "noop"
     assert repo.head() == first["commit"]
-    assert not (tmp_path / "state/git-intent.json").exists()
-
-
-def test_legacy_interrupted_git_intent_is_recovered_before_next_commit(repo, tmp_path):
-    state = tmp_path / "state"
-    state.mkdir(parents=True, exist_ok=True)
-    repo.write("memory/lost.md", b"kept")
-    (state / "git-intent.json").write_text(json.dumps({
-        "paths": ["memory/lost.md"], "message": "lost message", "at": 0,
-    }))
-    repo.write("programs/staged.md", b"not recovery")
-    repo.add(["programs/staged.md"])
-    mw = writer(repo, tmp_path)
-    done = mw.complete(_mode_req(mw, message="next message")["id"])
-    sha = done["commit"]
-    assert names(repo, sha) == ["memory/desk-modes.yaml"]
-    recovered = repo.git("rev-parse", "HEAD^").strip()
-    assert names(repo, recovered) == ["memory/lost.md"]
-    assert repo.git("show", "-s", "--format=%s", recovered).strip() == "memory · recovered · 1 files"
-    assert repo.git("show", "-s", "--format=%an", recovered).strip() == "nexus-data memory"
-    assert not (state / "git-intent.json").exists()
-
-
-def test_legacy_recovery_skips_deleted_paths_and_handles_already_committed_intent(repo, tmp_path):
-    mw = writer(repo, tmp_path)
-    first = mw.complete(_mode_req(mw, message="first")["id"])
-    sha = first["commit"]
-    state = tmp_path / "state"
-    (state / "git-intent.json").write_text(json.dumps({
-        "paths": ["memory/desk-modes.yaml", "memory/missing.md"], "message": "interrupted", "at": 0}))
-    second = mw.complete(_mode_req(mw, message="next")["id"])
-    assert second["commit"] == "noop"
-    assert repo.head() == sha
-    assert not (state / "git-intent.json").exists()
 
 
 @pytest.mark.parametrize("path", ["programs/a.md", "../outside", "/tmp/outside", "memory/../../outside"])

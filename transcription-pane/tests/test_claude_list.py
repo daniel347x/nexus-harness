@@ -15,6 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from claude_live import ClaudeFacade, LiveIndex, _ListRows
 from claude_reader import ClaudeReader, ReaderError
+from claude_headless import card_writer
 from claude_headless.catalog.rules import in_window, program_of
 from oc_history_settings import load
 from universe import UniverseEvidence
@@ -34,16 +35,31 @@ def row(number, *, manager=False, age=60, **fields):
 
 
 class Host:
-    METHODS = frozenset(('list', 'changes', 'health', 'program_activity'))
+    METHODS = frozenset(('list', 'session', 'changes', 'health', 'program_activity'))
 
     def __init__(self, rows):
         self.rows = {r['execution_id']: deepcopy(r) for r in rows}
         self.version, self.store, self.process = 1, 'fixture', 1
+        self.row_versions = {r['execution_id']: 1 for r in rows}
         self.changed, self.calls, self.offline = [], [], False
+
+    def _card_row(self, record, version):
+        rec = deepcopy(record)
+        if rec.get('label'):
+            rec['labels'] = {**(rec.get('labels') or {}), 'title': rec['label']}
+        resident = 1 if rec.get('owner') == 'host' else 0
+        c1 = card_writer.claude_card(rec, live=(resident, NOW - 30))
+        return {
+            'id': rec['execution_id'], 'native_uuid': rec['native_uuid'], 'generation': rec['generation'],
+            'role': rec.get('role'), 'labels': deepcopy(rec.get('labels') or {}), 'card1': c1,
+            'version': version, 'record_rowid': version, 'session_rowid': version,
+            'resident': resident, 'settled_at': NOW - 30, 'writer': {'tick_age_ms': 10, 'stalled': False},
+        }
 
     def put(self, record):
         self.version += 1
         self.rows[record['execution_id']] = deepcopy(record)
+        self.row_versions[record['execution_id']] = self.version
         self.changed.append((self.version, deepcopy(record)))
 
     def call(self, method, **params):
@@ -55,11 +71,22 @@ class Host:
                     'implemented': ['program_activity'], 'load': {'rows_behind_sets': 0}}
         if method == 'program_activity':
             return {'programs': [], 'as_of': NOW * 1000}
+        if method == 'session':
+            rec = self.rows.get(params['id'])
+            row_body = (self._card_row(rec, self.row_versions.get(params['id'], self.version))
+                        if rec is not None else None)
+            return {'store': self.store, 'version': self.version, 'row': row_body,
+                    'writer': {'tick_age_ms': 10, 'stalled': False}}
         if method == 'changes':
-            changed = [(n, r) for n, r in self.changed if n > params['since']]
+            wanted = set(params['ids']) if params.get('ids') is not None else None
+            changed = [(n, r) for n, r in self.changed
+                       if n > params['since'] and (wanted is None or r['execution_id'] in wanted)]
             part = changed[:params.get('limit', 100)]
+            out_rows = ([self._card_row(r, n) for n, r in part] if params.get('fields') == 'card'
+                        else deepcopy([r for _, r in part]))
             return {'store': self.store, 'version': part[-1][0] if len(part) < len(changed) else self.version,
-                    'rows': deepcopy([r for _, r in part]), 'has_more': len(part) < len(changed)}
+                    'rows': out_rows, 'has_more': len(part) < len(changed),
+                    'writer': {'tick_age_ms': 10, 'stalled': False}}
         if method == 'list':
             rows = list(self.rows.values())
             if params.get('role'):
@@ -358,8 +385,8 @@ def test_wake_waits_for_one_follow_and_one_row_reads_are_indexed(setup):
         answer = facade.sessions(executionId=hidden['execution_id'], view='all')
         assert [r['executionId'] for r in answer['sessions']] == [hidden['execution_id']]
         assert not answer['hasMore'] and answer['version']
-        indexed = [p for m, p in host.calls[before:] if m == 'list']
-        assert len(indexed) == 1 and indexed[0]['execution_ids'] == [hidden['execution_id']]
+        indexed = [p for m, p in host.calls[before:] if m == 'session']
+        assert len(indexed) == 1 and indexed[0]['id'] == hidden['execution_id'] and indexed[0]['fields'] == 'card'
         assert 'all' not in store.asked
         missing = str(uuid.UUID(int=99999))
         assert facade.sessions(uuid=missing)['sessions'] == []

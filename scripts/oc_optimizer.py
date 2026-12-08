@@ -1334,7 +1334,12 @@ def hot_list_text(timing: dict) -> str | None:
     return None
 
 
-def render_status(row: dict, now: float) -> list[str]:
+def _clip_line(text: str, limit: int = 160) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= limit else clean[: max(limit - 1, 1)].rstrip() + "…"
+
+
+def render_status(row: dict, now: float, *, compact: bool = False) -> list[str]:
     t, last = row["timing"], row["timing"].get("last") or {}
     when = {"due": lambda: f"DUE since {_iso(t['due_at'])} ({_span(now - t['due_at'])} ago)",
             "later": lambda: f"next due {_iso(t['due_at'])} (in {_span(t['due_at'] - now)})",
@@ -1346,9 +1351,10 @@ def render_status(row: dict, now: float) -> list[str]:
     if row.get("declared") in FINISHED and row.get("declared") != status:
         status = f"{row['declared']} by its record (Program Core reads {status})"
     hot = f" · {text}" if (text := hot_list_text(t)) else ""
+    why = _clip_line(t["why"], 160) if compact else t["why"]
     out = [f"{row['program']} · {(_title(row.get('name') or '') or '—')[:70]} · {row.get('kind') or '?'} · "
            f"{status} · {when}",
-           f"   why: {t['why']}",
+           f"   why: {why}",
            "   last pass: " + (f"{last.get('session') or '—'} started {_iso(last.get('started')) or '—'}"
                                f" · ended {_iso(last.get('ended')) or '—'}" + hot
                                + (" (from Program Core: no state file)" if last.get("source") == "program core" else "")
@@ -1371,9 +1377,9 @@ def render_status(row: dict, now: float) -> list[str]:
 #   id=oc-optimizer@cmd_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--json]: for one program, or every program Program Core reads as running plus every program with a state file: its last pass (the state file's, else its newest ANALYST.wallclock session) with the newest finished pass's hot list (labelled with its done when a newer start never finished), when the next is due (pass_timing; Program Core's paused status keeps the schedule without reporting DUE; a program done, halted or sealed by its own record reads finished, never DUE, with Program Core's reading beside it), any skip, reminders sent, a running pass and each released one with why (never ran, or the operator's release: its time and reason); then the fleet once-over's newest run and report. Writes nothing.,
+#   comment=oc.sh optimizer status ["[ap:ROOT]"] [--all] [--json]: for one program (always full), or every active/due/paused/skipped program across the fleet with finished/done/sealed programs collapsed to one oc_common.cap_line count unless --all is passed. Reports last pass, newest finished hot list, next due, skips, reminders, running/released passes and the fleet once-over. Writes nothing.,
 # ]
-def cmd_status(program: str | None, as_json: bool = False) -> int:
+def cmd_status(program: str | None, as_json: bool = False, show_all: bool = False) -> int:
     now = _now()
     if program:
         programs, why = [program], None
@@ -1388,10 +1394,22 @@ def cmd_status(program: str | None, as_json: bool = False) -> int:
         print(json.dumps({"at": _iso(now), "programs": rows, "fleet": fleet, "unread": why}, ensure_ascii=False))
         return 0
     print(f"🏎️ Wall-clock optimizer status · {_iso(now)}" + (f" · ⚠️ running programs unread: {why}" if why else ""))
-    for row in rows:
-        print("\n".join(render_status(row, now)))
+    if program or show_all:
+        shown, omitted = rows, 0
+    else:
+        shown = [r for r in rows if r["timing"]["state"] != "finished"]
+        omitted = len(rows) - len(shown)
+    compact = (not program) and (not show_all)
+    for row in shown:
+        print("\n".join(render_status(row, now, compact=compact)))
     if not rows:
         print("   no running program and no state file")
+    elif not shown and omitted:
+        print("   no active program")
+    if omitted:
+        from oc_common import cap_line
+        if tail := cap_line(omitted, flag="--all", noun="finished"):
+            print(tail)
     print("Fleet once-over: " + (f"newest {fleet['run']} · report {fleet['report'] or 'not written'}" if fleet
                                  else "none yet"))
     return 0
@@ -1957,8 +1975,9 @@ def main(argv: list[str] | None = None) -> int:
     rl.add_argument("program")
     rl.add_argument("--session", required=True, help="the pass's session id, as status prints it")
     rl.add_argument("--why-file", help="the reason, which status shows; - reads stdin")
-    st = sub.add_parser("status", help="each program's last pass, next due, skip and reminders; the fleet's newest run")
+    st = sub.add_parser("status", help="each active/due program's last pass, next due, skip and reminders; the fleet's newest run")
     st.add_argument("program", nargs="?")
+    st.add_argument("--all", action="store_true", help="include finished, done and sealed programs")
     st.add_argument("--json", action="store_true")
     sw = sub.add_parser("sweep", help="the timer's job: ring an overdue pass's Conductor (two unanswered: the inbox), "
                                       "start the once-over every six hours while two or more programs run")
@@ -1992,7 +2011,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.verb == "release":
         return cmd_release(_handle(args.program), args.session, _read_text(args.why_file))
     if args.verb == "status":
-        return cmd_status(_handle(args.program) if args.program else None, args.json)
+        return cmd_status(_handle(args.program) if args.program else None, args.json, show_all=args.all)
     if args.verb == "sweep":
         return cmd_sweep(dry_run=args.dry_run, as_json=args.json, no_fleet=args.no_fleet)
     if args.verb == "fleet":

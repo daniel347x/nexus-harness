@@ -8,6 +8,7 @@ import pytest
 import oc_agy
 import oc_backend
 from seat_turn import TurnEnd
+from test_turn_end_on_card import phase_card
 
 
 EID = "agy-44444444-4444-4444-8444-444444444444"
@@ -51,15 +52,32 @@ def today_record():
 
 
 class TodayHost:
-    """The resident host: answers `state` whole and has no `delivery` operation."""
+    """The resident host: answers `card`/`select` (or `state`) whole and has no `delivery` operation."""
     health = {"protocol_version": 1, "antigravity_interface": 1, "antigravity_operations": TODAY_OPS}
 
     def __init__(self, record):
         self.record, self.calls = record, []
 
+    def _stored_card(self):
+        card = phase_card(self.record.get("phase", "attention"), "neon", EID)
+        card.update(generation=self.record.get("generation", 3), native_id=NATIVE, version=1)
+        card["episode"]["input"] = MID
+        card["episode"]["outcome"] = "succeeded"
+        card["faults"] = [{"code": r} for r in self.record.get("reasons") or ()]
+        return {**self.record, "card1": card, "version": 1, "card_version": 1}
+
     def call(self, method, **params):
         self.calls.append((method, dict(params)))
-        assert method == "antigravity" and params == {"operation": "state", "execution_id": EID}, params
+        assert method == "antigravity"
+        op = params["operation"]
+        if op == "card":
+            return {"card": self._stored_card(), "store": "fixture", "version": 1,
+                    "card_version": 1, "writer": {"tick_age_ms": 1}}
+        if op == "select":
+            return {"rows": [self.record], "has_more": False}
+        if op == "receipt":
+            return None
+        assert params == {"operation": "state", "execution_id": EID}, params
         return self.record
 
 
@@ -126,10 +144,26 @@ class H1Host:
     def __init__(self, record, results, page=100):
         self.record, self.results, self.page, self.calls = record, results, page, []
 
+    def _stored_card(self):
+        card = phase_card(self.record.get("phase", "attention"), "neon", EID)
+        card.update(generation=self.record.get("generation", 3), native_id=NATIVE, version=77)
+        card["episode"]["input"] = MID
+        card["episode"]["outcome"] = "succeeded"
+        card["faults"] = [{"code": r} for r in self.record.get("reasons") or ()]
+        return {**self.record, "card1": card, "version": 77, "card_version": 77}
+
     def call(self, method, **params):
         self.calls.append((method, dict(params)))
         assert method == "antigravity"
         op = params.pop("operation")
+        if op == "card":
+            assert params == {"execution_id": EID}
+            return {"card": self._stored_card(), "store": "fixture", "version": 77,
+                    "card_version": 77, "writer": {"tick_age_ms": 1}}
+        if op == "select":
+            return {"rows": [self.record], "has_more": False}
+        if op == "receipt":
+            return None
         if op == "state":
             assert params == {"execution_id": EID}
             return self.record
@@ -159,12 +193,12 @@ def test_without_delivery_info_is_concise_by_default_and_diagnostics_keeps_golde
     assert out[0] == GOLDEN_INFO[0] and out[1] == GOLDEN_INFO[1]
     assert "--- diagnostics ---" not in out and not any(line.startswith("delivery: {") for line in out)
     assert any("delivery: incomplete (1/5: delivered=4, retained=1)" in line for line in out)
-    assert [p["operation"] for _, p in host.calls] == ["state"]
+    assert [p["operation"] for _, p in host.calls] == ["card", "select", "receipt"]
 
     host2, diag = TodayHost(row), []
     assert oc_agy.info(EID, host=host2, out=diag.append, diagnostics=True) is row
     assert diag[diag.index("--- diagnostics ---"):] == GOLDEN_INFO[GOLDEN_INFO.index("--- diagnostics ---"):]
-    assert [p["operation"] for _, p in host2.calls] == ["state"]
+    assert [p["operation"] for _, p in host2.calls] == ["card", "select", "receipt"]
 
 
 def test_info_from_a_held_turn_opens_no_connection_for_todays_whole_report(monkeypatch):
@@ -203,7 +237,7 @@ def test_with_delivery_a_wait_is_concise_and_decides_on_the_scalars():
     text = "\n".join(out)
     assert "NEEDS ATTENTION" in text and "delivery: incomplete (250/450)" in text
     assert f"info {EID} --diagnostics" in text and "native settlement:" not in text
-    assert [p["operation"] for _, p in host.calls] == ["state"]
+    assert [p["operation"] for _, p in host.calls] == ["card", "select", "receipt"]
 
 
 def test_with_delivery_info_shows_every_result_and_the_counts():

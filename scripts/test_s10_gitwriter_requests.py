@@ -162,6 +162,7 @@ def test_s10_2_pin_repo_lock_and_no_memory_writer_commit_prepare():
     MemoryWriter.commit, passes prepare to MemoryWriter, or calls oc_export.acquire."""
     assert not hasattr(MemoryWriter, "commit"), "MemoryWriter.commit must be deleted"
     assert not hasattr(MemoryWriter, "_lock"), "MemoryWriter._lock must be deleted"
+    assert not hasattr(gitwriter, "recover"), "gitwriter.recover must be deleted (P4 S10.5)"
     assert not hasattr(oc_export, "acquire"), "oc_export.acquire must be deleted"
 
     scripts_dir = Path(__file__).resolve().parent

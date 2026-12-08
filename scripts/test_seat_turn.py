@@ -46,14 +46,36 @@ def run(fn, *args, **kw):
 
 # ------------------------------------------------------------------------------- the OpenCode server, at its edge
 
-def server(monkeypatch, messages, *, active=(), inbox=(), shells=(), fail=None):
+def server(monkeypatch, messages, *, active=(), inbox=(), shells=(), fail=None, session=None, sid=SES):
+    """Publish fixture card1 into Meta; native messages remain a separate terminal evidence read."""
+    import time
+    import oc_client
+    from engine.meta import index
+    from engine.meta.opencode import observe
+    from engine.store import Store
+    from test_turn_end_on_card import phase_card
+    session = session or {"id": sid, "location": {"directory": "/work"}}
+    phase = ("gone" if getattr(fail, "status", None) == 404 else "unknown") if fail else observe(
+        session, active=sid in active, inbox=lambda: list(inbox), messages=lambda: list(messages),
+        shells=lambda: [{"id": "sh_1"}] if shells else []).phase
+    error = oc_seat._turn_error(messages) if phase == "done" else None
+    card = phase_card("attention" if error else phase, "opencode", sid)
+    if phase == "unknown":
+        card["process"]["state"] = "unknown"
+    if error:
+        card["faults"] = [{"code": "terminal_error", "detail": error}]
+    with Store.open() as store:
+        index.ensure(store)
+        with store.write("meta") as tx:
+            index.put_sessions(tx, [{"id": sid, "backend": "opencode", "facts": {**session, "card1": card}}])
+            index.set_cursor(tx, "opencode", 1, now=time.time())
     def get(path, timeout=60):
         if fail:
             raise fail
         if path == "/api/session/active":
             return {sid: {} for sid in active}
         if path.startswith("/api/session/"):
-            return {"id": SES, "location": {"directory": "/work"}}
+            return session
         if path == "/api/debug/location":
             return [{"directory": "/work"}]
         if path.startswith("/api/shell?"):
@@ -63,6 +85,7 @@ def server(monkeypatch, messages, *, active=(), inbox=(), shells=(), fail=None):
     monkeypatch.setattr(oc_seat, "oc_get", get)
     monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: list(inbox))
     monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [dict(m) for m in messages])
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: [dict(m) for m in messages])
 
 
 def turn(*, error=None, outcome=None, idle_error=None, assistant=True):
@@ -107,14 +130,16 @@ def test_an_opencode_turn_that_ended_on_an_error_is_attention(monkeypatch, kw, c
     server(monkeypatch, turn(**kw))
     got = seat_turn.turn_end(SES)
     assert (got.phase, got.error) == ("attention", {"category": category, "text": text})
-    assert got.reasons == (f"its turn ended on an error: {text}",) and got.evidence["idle"]["id"] == "i2"
+    import session_card
+    assert got.reasons == tuple(session_card.phase_reasons(got.evidence["card"]))
+    assert got.evidence["idle"]["id"] == "i2"
 
 
-def test_an_interrupted_outcome_with_no_error_is_a_clean_end_and_opencode_refuses_claude_facts(monkeypatch):
+def test_an_interrupted_outcome_with_no_error_is_a_clean_end_and_supplied_card_is_reused(monkeypatch):
     server(monkeypatch, turn(outcome="interrupted"))
     assert seat_turn.turn_end(SES).phase == "done"                            # the error decides, never the outcome alone
-    with pytest.raises(TypeError, match="Claude session"):
-        seat_turn.turn_end(SES, record={})
+    supplied = seat_turn.card(SES)
+    assert seat_turn.turn_end(SES, record=supplied).phase == "done"
 
 
 # ------------------------------------------------------------------------------- the Claude host, at its edge
@@ -126,9 +151,30 @@ class Host:
     def __init__(self, record=None, receipts=None, recoveries=(), state_error=None):
         self.record, self.receipts, self.recoveries, self.state_error = record, receipts or {}, list(recoveries), state_error
         self.calls = []
+        self.version = 1
 
     def call(self, method, **params):
         self.calls.append(method)
+        if method == "session":
+            from test_oc_claude import fixture_claude_row
+            if self.state_error and getattr(self.state_error, "code", None) != "execution_not_found":
+                raise self.state_error
+            row = self.record
+            if self.state_error or row is None:
+                return {"row": None, "store": "fixture", "version": self.version, "writer": {"tick_age_ms": 1}}
+            receipt = self.receipts.get(row.get("last_input_uuid"))
+            recovery = next((r for r in self.recoveries if r.get("recovery_id") == row.get("pending_recovery")), None)
+            if params.get("fields") == "card":
+                raw = None if isinstance(receipt, Exception) else receipt
+                row = fixture_claude_row(row, receipt=raw, recovery=recovery, version=self.version)
+            elif isinstance(receipt, Exception):
+                raise receipt
+            return {"row": row, "store": "fixture", "version": self.version, "writer": {"tick_age_ms": 1},
+                    "last_receipt": receipt, "recovery": recovery}
+        if method == "changes":
+            self.version += 1
+            answer = self.call("session", id=params["ids"][0], fields="card")
+            return {**answer, "rows": [answer["row"]] if answer["row"] else [], "has_more": False}
         if method == "state":
             if self.state_error:
                 raise self.state_error
@@ -185,22 +231,33 @@ def test_claude_phases_through_its_adapter(host, phase, live):
      ["its turn ended on an error (interrupted · aborted_streaming)"]),
 ], ids=["on the receipt", "on a wake-up turn", "with a host escalation", "an authorized interrupt"])
 def test_a_claude_turn_that_ended_on_an_error_is_attention(host, category, reasons):
+    import session_card
     got = seat_turn.turn_end(EID, host=host)
-    assert (got.phase, got.error["category"], list(got.reasons)) == ("attention", category, reasons)
+    assert (got.phase, got.error["category"]) == ("attention", category)
+    assert got.reasons == tuple(session_card.phase_reasons(got.evidence["card"]))
 
 
-def test_an_unreadable_receipt_is_unknown_never_done_and_no_receipt_lets_the_record_decide():
+def test_an_unreadable_receipt_keeps_card_phase_and_no_receipt_lets_the_card_decide():
     unreadable = Host(record(), {"u2": ConnectionError("the host is restarting")})
     got = seat_turn.turn_end(EID, host=unreadable)
-    assert (got.phase, got.error) == ("unknown", None)                       # [ap:NQMFIO], locked: never a clean end
+    # P3 section 4.1 and Conductor -003: phase stays on the card; collection failure is separate.
+    assert (got.phase, got.error) == ("done", None)
+    assert "unavailable" in got.evidence
     assert seat_turn.turn_end(EID, host=Host(record(), {"u2": None})).phase == "done"
 
 
 def test_what_a_caller_holds_is_not_read_again():
+    from test_turn_end_on_card import phase_card
     quiet = Host(record())
-    held = seat_turn.turn_end(EID, record=record(background_tasks={"b1": {}}))        # a list row: nothing read
-    asked = seat_turn.turn_end(EID, record=record(), host=quiet)                         # the record given: no state
-    assert (held.phase, asked.phase, quiet.calls) == ("waiting", "done", ["receipt"])
+    seen_fields = []
+    real_call = quiet.call
+    def spy(method, **params):
+        seen_fields.append((method, params.get("fields")))
+        return real_call(method, **params)
+    quiet.call = spy
+    held = seat_turn.turn_end(EID, record=phase_card("waiting", "claude", EID))         # a held card/1: card not reread
+    asked = seat_turn.turn_end(EID, record=phase_card("done", "claude", EID), host=quiet)
+    assert (held.phase, asked.phase, seen_fields) == ("waiting", "done", [("session", "record")])
     question = receipt(PROMPT_TOO_LONG, mid="q1")                                        # an input's own turn
     got = seat_turn.turn_end(EID, receipt=question)
     assert (got.phase, got.error["category"]) == ("attention", "context")
@@ -224,8 +281,8 @@ def test_the_shape_is_one_frozen_answer():
 
 def test_oc_seat_wait_reads_an_error_turn_as_attention_and_names_it(monkeypatch):
     messages = turn(error=INPUT_TOO_LARGE)
+    server(monkeypatch, messages)
     monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("done", messages, ""))
     monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
     monkeypatch.setattr(oc_seat, "oc_request", lambda method, path, *a: (200, {"id": SES, "metadata": {"kind": "seat"},
                                                                                "time": {"created": 0}}))
@@ -234,12 +291,13 @@ def test_oc_seat_wait_reads_an_error_turn_as_attention_and_names_it(monkeypatch)
     assert code == 4 and f"❌ {SES} idle on provider.invalid-request: gRPC error" in out and f"⚠️  {SES} idle" in out
 
 
-def test_oc_seat_info_and_the_fork_base_read_the_idle_markers_own_error(native):
+def test_oc_seat_info_and_the_fork_base_read_the_idle_markers_own_error(native, monkeypatch):
     from test_oc_seat_prepass import BASE, fork_args
     native.messages[BASE][-1] = {"type": "idle", "outcome": "failed", "error": {"message": "Prompt is too long"}}
+    server(monkeypatch, native.messages[BASE], session=native.sessions[BASE], sid=BASE)
     _, out = run(oc_seat.cmd_info, SimpleNamespace(sid=BASE, tail=100))
     assert "❌ last turn ended on error: Prompt is too long" in out
-    with pytest.raises(SystemExit, match="is attention, not completed: its turn ended on an error: error: Prompt is too"):
+    with pytest.raises(SystemExit, match="is attention, not completed"):
         run(oc_seat.cmd_fork, fork_args())                                   # was forked: the error went unread
 
 
@@ -251,14 +309,17 @@ def test_oc_claude_wait_and_status_read_an_unescalated_error_as_attention(tmp_pa
                  handler="continuation_needed")
     lines = []
     assert oc_claude.wait(eid, host=host, out=lines.append, sleep=nosleep, clock=Clock()) == 4   # was 0, "done"
-    assert "NEEDS ATTENTION" in lines[0] and "its turn ended on an error (context): Prompt is too long" in "\n".join(lines)
+    assert "NEEDS ATTENTION" in lines[0] and "Prompt is too long" in "\n".join(lines)
     s = oc_claude.status(eid, host=host)
     assert s["phase"] == "attention" and s["last_result"]["result"] == "Prompt is too long"
     def restarting(**p):    # the host answers its record, never the receipt: how the turn ended is unknown
         raise oc_claude.SeatError("❌ Claude host receipt: restarting", 5)
+    done_receipt(host, eid, text="A clean completed reply.")
     host.m_receipt = restarting
+    assert seat_turn.turn_end(eid, host=host).phase == "done"
     lines = []
-    assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 5   # UNKNOWN
+    assert oc_claude.wait(eid, host=host, out=lines.append, max_s=3, sleep=nosleep, clock=Clock()) == 5   # collection UNKNOWN
+    assert "reply was not collected" in lines[-1]
 
 
 def test_oc_ask_reads_the_questions_own_turn_through_the_one_call():
@@ -268,15 +329,18 @@ def test_oc_ask_reads_the_questions_own_turn_through_the_one_call():
     assert got == ("attention", "its turn ended on an error (context): Prompt is too long")
 
 
-def test_the_doorbells_and_the_view_read_a_held_record_as_before():
+def test_the_doorbells_and_the_view_read_a_held_record_as_before(tmp_path, monkeypatch):
+    from test_oc_claude import FakeHost
     from test_oc_doorbells import FORK, M, scopes
     from test_oc_doorbells import record as bell_record
     r = bell_record(FORK, "worker", forked_from=M, labels={"kind": "fork"}, background_tasks={"b1": {}})
+    rows = [record(execution_id=EID, background_tasks={"b1": {}}), record(execution_id=EID[:-1] + "3", archived={"at": 1}),
+            record(execution_id=EID[:-1] + "4", pending_escalations=["i1"])]
+    reader = FakeHost(tmp_path, r, *rows)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: reader)
     ss = oc_doorbells.sessions_from([r], [])
     found = oc_doorbells.started_sessions(ss, [M], set(), {FORK}, set())
     assert "· waiting" in oc_doorbells.render([M], scopes(bell_record()), [], found, ss, [], 165)   # P22: waiting preserved
-    rows = [record(execution_id=EID, background_tasks={"b1": {}}), record(execution_id=EID[:-1] + "3", archived={"at": 1}),
-            record(execution_id=EID[:-1] + "4", pending_escalations=["i1"])]
     listed = oc_claude_view.inventory(SimpleNamespace(call=lambda method, **p: rows))
     notes = {s["id"]: oc_claude_view.phase_note(s) for s in listed["sessions"]}
     assert listed["status"] == {EID: "bg-wait"} and notes[EID[:-1] + "3"] == ""              # gone is quiet
@@ -295,7 +359,7 @@ def test_one_public_call_and_the_readers_private_to_their_adapter():
     for gone in ("seat_phase", "_seat_phase", "last_result", "wake_result", "turn_error"):
         assert not hasattr(oc_claude, gone), gone
     assert not hasattr(oc_seat, "last_api_error")
-    assert callable(oc_seat.wait_phase) and callable(oc_seat.outcome_of)   # the cost plan reads these: kept public
+    assert not hasattr(oc_seat, "wait_phase") and callable(oc_seat.outcome_of)
     found = []
     for path in sorted(SCRIPTS.rglob("*.py")):
         if path.name in ADAPTERS or path.name.startswith("test_") or "claude_headless" in path.parts:
@@ -315,12 +379,40 @@ def test_the_live_event_rings_through_a_real_keeper_and_the_one_call(monkeypatch
     the fix's ring (seat.failed, the batch, nobody waiting). P3 E2.1: the turn end comes from the session's card/1 (the
     one call is now phase(card) through rules' table), so Meta never calls seat_turn.turn_end."""
     import test_engine_keeper as K
+    from engine.meta.feeds import ServerOpenCode
+    from test_oc_claude import fixture_claude_row
+    from test_turn_end_on_card import phase_card
     asked = []
     real = seat_turn.turn_end
     monkeypatch.setattr(seat_turn, "turn_end", lambda sid, **kw: asked.append(sid) or real(sid, **kw))
+    # Pre-E2.1 branch shim: while Meta still calls feeds.*.phase, supply the stored card1 seams without editing E2.1 files.
+    if hasattr(ServerOpenCode, "phase"):
+        real_scripted = K.scripted_host
+        def card_scripted(rec, receipts=None):
+            sh = real_scripted(rec, receipts)
+            orig = sh.host._call
+            def call(verb, **kw):
+                if verb == "session":
+                    full = {**rec, "execution_id": rec.get("execution_id") or kw["id"]}
+                    mid = full.get("last_input_uuid")
+                    rcpt = (receipts or {}).get(mid)
+                    row = fixture_claude_row(full, receipt=rcpt, version=1) if kw.get("fields") == "card" else full
+                    return {"row": row, "store": "fixture", "version": 1, "writer": {"tick_age_ms": 1},
+                            "last_receipt": rcpt, "recovery": None}
+                return orig(verb, **kw)
+            sh.host._call = call
+            return sh
+        monkeypatch.setattr(K, "scripted_host", card_scripted)
     for target, ends in ((K.OC, K.transcript(K.T0, K.INPUT_TOO_LARGE)),
                          (K.COND, {"record": K.ENDED_ON_U2, "card": {"phase": "failed", "error": "Prompt is too long"}})):
         asked.clear()
+        if hasattr(ServerOpenCode, "phase") and target == K.OC:
+            err = oc_seat._turn_error(ends)
+            oc_card = phase_card("attention" if err else "done", "opencode", K.OC)
+            if err:
+                oc_card["faults"] = [{"code": "terminal_error", "detail": err}]
+            monkeypatch.setattr(ServerOpenCode, "card", lambda self, sid, _c=oc_card: _c, raising=False)
+            seat_turn._fresh_cards.clear()
         s, rings = K.a_conductor_after_a_peers_message(monkeypatch, K.T0, target=target, ends=ends)
         ended, verdicts = K.told(s)
         assert [p for p, _ in ended] == ["failed"] and verdicts == [("seat.failed", "peer", "batch")]
@@ -397,58 +489,42 @@ def test_p22_opencode_fail_closed_shells_0msg_grace_archived_and_do_wait_honesty
     import time
 
     # own_shells exception -> fail-closed unknown (NEVER done), exit 5 on seat state
-    def fail_shell(path, timeout=60):
-        if path == "/api/session/active":
-            return {}
-        if path.startswith("/api/session/"):
-            return {"id": SES, "location": {"directory": "/work"}, "time": {"created": int(time.time() * 1000)}}
-        if path == "/api/debug/location":
-            return [{"directory": "/work"}]
-        if path.startswith("/api/shell"):
-            raise ConnectionError("shell registry unavailable")
-        raise AssertionError(path)
-
-    monkeypatch.setattr(oc_seat, "oc_get", fail_shell)
-    monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [])
-    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: turn())
+    server(monkeypatch, turn(), fail=ConnectionError("shell registry unavailable"))
     got = seat_turn.turn_end(SES)
-    assert got.phase == "unknown" and "never assuming done" in got.reasons[0]
+    assert got.phase == "unknown"
 
     # Archived session -> a fact beside its phase, never gone (E7O4O0 §2.3 item 10, U05): settled here, so done
-    monkeypatch.setattr(oc_seat, "oc_get", lambda path, timeout=60: (
-        {"id": SES, "time": {"created": 1000, "archived": 2000}} if path.startswith("/api/session/") and path != "/api/session/active" else {}))
+    server(monkeypatch, turn(), session={"id": SES, "time": {"created": 1000, "archived": 2000}})
     got = seat_turn.turn_end(SES)
     assert got.phase == "done" and got.evidence["session"]["time"]["archived"] == 2000
 
     # 0-message never-ignited: within UNSENT_GRACE -> starting; past UNSENT_GRACE -> attention
     now_ms = int(time.time() * 1000)
-    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [])
-    monkeypatch.setattr(oc_seat, "oc_get", lambda path, timeout=60: (
-        {"id": SES, "time": {"created": now_ms - 5000}} if path.startswith("/api/session/") and path != "/api/session/active" else {}))
+    server(monkeypatch, [], session={"id": SES, "time": {"created": now_ms - 5000}})
     assert seat_turn.turn_end(SES).phase == "starting"
-    monkeypatch.setattr(oc_seat, "oc_get", lambda path, timeout=60: (
-        {"id": SES, "time": {"created": now_ms - int((oc_seat.UNSENT_GRACE + 30) * 1000)}}
-        if path.startswith("/api/session/") and path != "/api/session/active" else {}))
+    server(monkeypatch, [], session={"id": SES, "time": {
+        "created": now_ms - int((oc_seat.UNSENT_GRACE + 30) * 1000)}})
     stale = seat_turn.turn_end(SES)
-    assert stale.phase == "attention" and "no input was ever sent" in stale.reasons[0]
+    assert stale.phase == "attention"
 
     # do_wait timeout on waiting prints "still waiting" honestly (not "still running")
     monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
     monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("waiting", turn(), "idle, waiting on shell sh_1", {"id": SES}))
+    server(monkeypatch, turn(), shells=True)
     code, out = run(oc_seat.do_wait, SES, 0)
     assert code == 2 and f"still waiting" in out and "still running" not in out
 
 
 def test_p22_cmd_info_single_read_on_claude_and_opencode_running_evidence(monkeypatch, capsys):
-    # Claude cmd_info calls _read_turn exactly once
+    # Claude cmd_info calls the central verdict exactly once.
     calls = []
-    real_read = oc_claude._read_turn
+    real_read = seat_turn.turn_end
     fake_host = Host(record(native_wake_pending=True, native_session_state="idle"), {"u2": receipt(CLEAN)})
     monkeypatch.setattr(oc_claude, "connect", lambda **kw: fake_host)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: fake_host)
     monkeypatch.setattr(oc_claude, "_quota", lambda *a, **kw: "🔋 Max quota: unknown")
     monkeypatch.setattr(oc_claude, "context_report", lambda *a, **kw: {"ok": False, "reason": "fixture"})
-    monkeypatch.setattr(oc_claude, "_read_turn", lambda eid, **kw: calls.append(eid) or real_read(eid, host=fake_host))
+    monkeypatch.setattr(seat_turn, "turn_end", lambda eid, **kw: calls.append(eid) or real_read(eid, **{**kw, "host": fake_host}))
     assert oc_seat.main(["info", EID]) == 0
     out = capsys.readouterr().out
     assert calls == [EID]

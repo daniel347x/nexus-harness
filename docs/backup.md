@@ -78,11 +78,15 @@ heal missing objects from a remote. A clone that disappears still trips the miss
 
 **The whole nexus-data repository** also gets its own daily Library recovery copy, including `memory/` (rulings,
 claims, `horizon.md`, `desk-modes.yaml`) and all program records/artifacts. `library_repository.source` selects only
-that repository; no other K repository enters the Library. The shared Git capture saves every ref, object, reflog,
-index and working change, including ignored/untracked files for this item. It repacks only the private staged Git
-store, then compresses it; it never repacks or changes the source. The receipt and recovery manifest record the
-capture window and whether source metadata/working-file stamps changed during it. A changing source is reported,
-not described as an atomic current checkout; later edits need the next copy.
+that repository (`/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data`, which after S10.5 is the read-only E: clone
+fast-forwarded from `~/nexus-data` at the end of every export run — about a minute behind, or the sweep's length at
+03:00 Eastern, watched by `nexus:view` so a blocked fast-forward never silently stalls backups; both group K and the
+Library capsule keep reading that E: clone as before, and its `commit.gpgsign=true` / `gpg.program=/bin/false` fence
+does not affect group K capture or offline `git fsck --full`); no other K repository enters the Library. The shared Git
+capture saves every ref, object, reflog, index and working change, including ignored/untracked files for this item. It
+repacks only the private staged Git store, then compresses it; it never repacks or changes the source. The receipt and
+recovery manifest record the capture window and whether source metadata/working-file stamps changed during it. A
+changing source is reported, not described as an atomic current checkout; later edits need the next copy.
 
 ## Where it goes
 

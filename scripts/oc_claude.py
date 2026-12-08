@@ -209,12 +209,11 @@ def undelivered_line(record: dict, receipt: dict) -> str:
 #   id=oc-claude@_seat_phase_typed,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core Claude host-record phase decision tree: unknown on host fault or lost ownership, attention on quota_halt/launch failure/stuck inputs/escalations/unsent past grace, recovering on pending recovery, running on _busy_items or draining, else done.,
+#   comment=Retained Claude host-record comparison tree for explicit comparison tooling and legacy case fixtures; lifecycle reads never call it. The live caller verdict belongs to seat_turn and session_card, not this historical decision tree.,
 # ]
 def _seat_phase_typed(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
                       now: float | None = None, stuck: list[dict] | None = None) -> tuple[str, list[str], tuple[str, ...]]:
-    """The record's phase, plain reasons, and typed busy kinds (first half of a turn end; ``_read_turn`` adds waiting
-    and turn-end errors)."""
+    """Historical record comparison only; no lifecycle read calls this tree."""
     owner, state = record.get("owner"), record.get("state")
     if has_fault(record):  # catalog.rules.has_fault: the one copy, the card's fault column ([ap:BQKQDF] 51)
         return "unknown", [f"host durability failure ({record.get('infrastructure_error') or 'incident unpersisted'}); "
@@ -362,67 +361,12 @@ def _input_turn(receipt: dict):
 #   id=oc-claude@_read_turn,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Full Claude turn-end oracle for seat_turn, status, and wait: maps archived records to gone, reads recovery/undelivered/receipt, runs _seat_phase_typed, promotes idle BACKGROUND_BUSY_KINDS (background_tasks, wake_pending, watches) to waiting, populates owner and resumable, and escalates recorded result errors via _turn_error to attention.,
+#   comment=Thin Claude compatibility read for status and existing callers: delegate to seat_turn's stored-card verdict and retained evidence. Never call the old host-record phase decision tree or observe native state.,
 # ]
 def _read_turn(execution_id: str, *, host=None, record: dict | None = None, wait: bool | None = None):
-    """How the session's newest turn ended, as a ``seat_turn.TurnEnd``. ``record``: the host record the caller holds
-    (else read through ``host``); through ``host`` the rest is read (``wait`` its policy, None the connection's own);
-    with a record and no host nothing is read. Raises whatever the host raises: a caller that must never raise asks
-    ``_turn_end``."""
-    from seat_turn import TurnEnd
-    w = {} if wait is None else {"wait": wait}
-    if record is None:
-        record = host.call("state", execution_id=execution_id, **w)
-        if not isinstance(record, dict):
-            return TurnEnd("unknown", None, ("the host returned no session record",))
-    owner = record.get("owner")
-    if record.get("archived"):
-        return TurnEnd("gone", None, ("its Claude session is archived",), {"record": record},
-                       owner=owner, resumable=False)
-    busy, recovery, receipt, stuck = seat_busy(record), None, None, []
-    if host is not None:
-        recovery = _recovery(host, execution_id, record, wait=wait)
-        stuck = undelivered(host, execution_id, record, wait=wait) if busy else []
-        receipt = None if busy else _receipt(host, execution_id, record, wait=wait)
-    phase, reasons, busy_kinds = _seat_phase_typed(record, recovery=recovery, receipt=receipt, stuck=stuck)
-    if (phase == "running" and not record.get("pending_message_uuids")
-            and busy_kinds and set(busy_kinds) <= BACKGROUND_BUSY_KINDS
-            and (record.get("native_session_state") == "idle" or set(busy_kinds) == {"watches"})):
-        phase = "waiting"   # its turn ended on background tasks, a due wake, or owned watches: each wakes it
-    result = _wake_result(record) or _last_result(receipt)
-    error = None
-    if phase in ("done", "attention"):
-        found = _turn_error(result)
-        if found:   # the host's own attention reading (a halt, an escalation) stays first
-            error, phase, reasons = found[0], "attention", [*reasons, found[1]]
-    resumable = bool(owner == "gone" and record.get("last_input_uuid")
-                     and record.get("state") not in ("launch_failed", "launch_blocked"))
-    return TurnEnd(phase, error, tuple(reasons),
-                   {"record": record, "receipt": receipt, "recovery": recovery, "result": result,
-                    "busy_kinds": busy_kinds},
-                   owner=owner, resumable=resumable)
-
-
-# @beacon[
-#   id=oc-claude@_turn_end,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=seat_turn.turn_end for a Claude session, never raising: a given receipt is that input's turn (_input_turn: nothing read); else _read_turn over the given record and host, or through a new connection's one fast attempt when nothing is given. A host that cannot be read is unknown (never done); an id the host does not know is gone.,
-# ]
-def _turn_end(execution_id: str, *, host=None, record: dict | None = None, receipt: dict | None = None):
-    """``seat_turn.turn_end`` for a Claude session (see that module): never raises."""
-    from seat_turn import TurnEnd
-    if receipt is not None:
-        return _input_turn(receipt)
-    try:
-        if record is None and host is None:
-            host = connect(require_seats=False, wait=False)
-        return _read_turn(execution_id, host=host, record=record)
-    except Exception as error:  # noqa: BLE001 — a host that cannot be read decides nothing
-        from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
-        if error_code(error) == EXECUTION_NOT_FOUND and not getattr(error, "lost", False):
-            return TurnEnd("gone", None, ("its Claude session is gone",))
-        return TurnEnd("unknown", None, (f"the Claude host is unreachable: {' '.join(str(error).split())[:200]}",))
+    """The shared card verdict; ``wait`` remains a compatibility parameter, not a state poll."""
+    import seat_turn
+    return seat_turn.turn_end(execution_id, host=host, record=record)
 
 
 def _recovery(host: HostConnection, eid: str, record: dict, *, wait: bool | None = None) -> dict | None:
@@ -452,7 +396,7 @@ def _resolve(handle: str, host: HostConnection | None, *, wait: bool = False) ->
 #   id=oc-claude@status,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Exposes the Claude turn phase and reasons from _read_turn alongside the host busy predicate and retained diagnostics; waiting remains a distinct phase even when busy is true.,
+#   comment=Expose the stored-card phase and reasons through the thin _read_turn delegate, alongside retained diagnostics and the separate host busy predicate. Waiting remains distinct; no host-record phase inference runs here.,
 # ]
 def status(execution_id: str, *, host: HostConnection | None = None, wait: bool = False) -> dict:
     host, eid = _resolve(execution_id, host, wait=wait)
@@ -1477,16 +1421,16 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Observe Claude lifecycle through state and conditional recovery, receipt or input reads with 5 s sleeps; prints concise outcome and final message on done (no quota banner except while recovering) and deduplicated reasons on attention; preserves 0/2/4/5/9 exits and never closes the process.,
+#   comment=Follow Claude's stored card versions through the one card verdict, printing concise outcome and final message on done (no quota banner except while recovering) and deduplicated reasons on attention. A done card whose final receipt read fails stays done; uncollected reply evidence returns an unknown collection outcome at the existing deadline. No state observation or timer remains; Manager doorbells retain exits 0, 2, 4, 5 and 9.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
           superseded: Callable[[], str | None] | None = None, result_text: list[str] | None = None) -> int:
-    """Observe until done / attention, or until max_s; exit codes as above. A host that cannot be reached is UNKNOWN,
-    observed again until max_s (a restarting host reconciles its records), never "done". `superseded` (a Manager's
-    doorbell, oc_doorbell) returns the handed-over line once a newer Manager has taken it: printed, exit 9.
+    """Follow until done, attention or the observer deadline; never close the process.
+    A failed final receipt read is an unknown collection outcome, not another phase.
     Quota lines print only while recovering on this generation's account.
-    Typed end facts are available through seat_turn.turn_end, not a prompt-bound side channel."""
+    Existing poll and sleep arguments remain compatible but do not drive a second loop."""
+    import seat_turn
     h = (execution_id or "").strip().strip("`'\"")
     body = (h[3:] if h.startswith("cc-") else h).lower()
     if _CANONICAL.fullmatch(body):
@@ -1494,73 +1438,85 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
     else:
         host, eid = _resolve(execution_id, host)
     t0, seen, channel_notice = clock(), None, None
-    while True:
-        gone = superseded() if superseded else None
-        if gone:
-            out(gone)
-            return EXIT_HANDED_OVER
-        record = receipt = recovery = None
-        try:
-            host = host or connect(require_seats=False, wait=False)
-            turn = _read_turn(eid, host=host, wait=False)
-            record, receipt, recovery = (turn.evidence.get(k) for k in ("record", "receipt", "recovery"))
-            phase, reasons = turn.phase, list(turn.reasons)
-        except SeatError as e:
-            from claude_headless.errors import EXECUTION_NOT_FOUND
-            if e.code == EXECUTION_NOT_FOUND and not e.lost:
-                raise SeatError(f"❌ no Claude session {eid} on the host. Copy the id from the tool output.",
-                                code=EXECUTION_NOT_FOUND) from None
-            phase, reasons = "unknown", [f"the Claude host is unreachable: {str(e).splitlines()[0][:200]}"]
-            if e.exit_code == EXIT_NO_HOST:
-                host = None
-        if phase == "gone":   # archived: trimmed into History, as OpenCode's deleted session ends its wait
-            raise SeatError(f"❌ {eid}: {'; '.join(reasons)}; nothing more will happen there")
-        notice = channels_warning_line(record) if record else None
-        if notice and notice != channel_notice:
-            out("   " + notice)
-            channel_notice = notice
-        if phase == "done":
-            result = _last_result(receipt)
-            final = str((turn.evidence.get("result") or {}).get("result") or "").strip()
-            if result_text is not None:
-                result_text.append(final)
-            if (record.get("labels") or {}).get("fork_source") in ("manager", "conductor") and not final:
-                out(f"⚠️ needs attention: {eid} ended without a final Result.")
-                return EXIT_ATTENTION
-            sock = f" · socket {record['socket']}" if record.get("socket") else ""
-            out((f"✅ {eid} done" if result_text is None else f"· {eid} turn ended")
-                + f" · {describe(record)}{sock}")
-            if fork := fork_cache(record):
-                out("   " + fork["line"])
-            if notice := fork_notice_line(record):
-                out("   " + notice)
-            for line in _escalation_lines(host, eid, record) + _result_lines(result, tail, record):
-                out(line)
-            return EXIT_DONE
-        if phase == "attention":
-            out(f"⚠️  {eid} NEEDS ATTENTION · {describe(record)} · socket {record.get('socket') or '—'}")
-            for reason in _dedupe_reasons(reasons):
-                out(f"   - {reason}")
-            if record.get("pending_recovery") and (recovery or {}).get("status") == "blocked":
-                out(f"   after inspecting: `{HINT} resolve {eid} --recovery {record['pending_recovery']} --note-file ‹file›`")
-            for line in _escalation_lines(host, eid, record) + _result_lines(_last_result(receipt), tail, record):
-                out(line)
-            return EXIT_ATTENTION
-        key = (phase, reasons[0] if phase in ("recovering", "unknown") else None)
-        if key != seen:
-            seen = key
-            icon = {"starting": "🛫", "running": "⚙️ ", "waiting": "⏳", "recovering": "⏸️ ", "unknown": "❓"}.get(phase, "·")
-            out(f"{icon} {eid} {phase}: {'; '.join(reasons)}")
-            if phase == "recovering" and host is not None:
-                out("   " + _quota(host, record))
-        if clock() - t0 >= max_s:
-            if phase == "unknown":
-                out(f"❓ {eid} UNKNOWN after {max_s:.0f}s: {'; '.join(reasons)}. Never treat it as done; read its socket "
-                    f"for landed work, and call `{HINT} wait {eid} --max {max_s:.0f}` again.")
-                return EXIT_UNKNOWN
-            out(f"⏳ {eid} still {phase} after {max_s:.0f}s — call `{HINT} wait {eid} --max {max_s:.0f}` again")
-            return EXIT_RUNNING
-        sleep(max(0.0, min(poll, max_s - (clock() - t0))))
+    collection_gap = None
+    try:
+        if host is None:
+            try:
+                host = connect(require_seats=False, wait=False)
+            except SeatError:
+                pass
+        with seat_turn._watch_holds(superseded, host=host, clock=clock):
+            for current in seat_turn.follow(eid, deadline=t0 + max_s):
+                seat_turn._check_handover(superseded)
+                turn = seat_turn.turn_end(eid, host=host, record=current)
+                record, receipt, recovery = (turn.evidence.get(k) for k in ("record", "receipt", "recovery"))
+                record = record or {}
+                phase, reasons = turn.phase, list(turn.reasons)
+                collection_gap = (str(turn.evidence["unavailable"])
+                                  if phase == "done" and "unavailable" in turn.evidence else None)
+                if phase == "gone":
+                    if "not_found" in (current.get("unknown") or ()):
+                        from claude_headless.errors import EXECUTION_NOT_FOUND
+                        raise SeatError(f"❌ no Claude session {eid} on the host. Copy the id from the tool output.",
+                                        code=EXECUTION_NOT_FOUND)
+                    raise SeatError(f"❌ {eid}: {'; '.join(reasons)}; nothing more will happen there")
+                notice = channels_warning_line(record) if record else None
+                if notice and notice != channel_notice:
+                    out("   " + notice)
+                    channel_notice = notice
+                if phase == "done" and collection_gap is not None:
+                    continue
+                if phase == "done":
+                    result = _last_result(receipt)
+                    final = str((turn.evidence.get("result") or {}).get("result") or "").strip()
+                    if result_text is not None:
+                        result_text.append(final)
+                    if (record.get("labels") or {}).get("fork_source") in ("manager", "conductor") and not final:
+                        out(f"⚠️ needs attention: {eid} ended without a final Result.")
+                        return EXIT_ATTENTION
+                    sock = f" · socket {record['socket']}" if record.get("socket") else ""
+                    out((f"✅ {eid} done" if result_text is None else f"· {eid} turn ended")
+                        + f" · {describe(record)}{sock}")
+                    if fork := fork_cache(record):
+                        out("   " + fork["line"])
+                    if notice := fork_notice_line(record):
+                        out("   " + notice)
+                    for line in (_escalation_lines(host, eid, record) if host is not None else []) + _result_lines(result, tail, record):
+                        out(line)
+                    return EXIT_DONE
+                if phase == "attention":
+                    out(f"⚠️  {eid} NEEDS ATTENTION · {describe(record)} · socket {record.get('socket') or '—'}")
+                    for reason in _dedupe_reasons(reasons):
+                        out(f"   - {reason}")
+                    if record.get("pending_recovery") and (recovery or {}).get("status") == "blocked":
+                        out(f"   after inspecting: `{HINT} resolve {eid} --recovery {record['pending_recovery']} --note-file ‹file›`")
+                    for line in (_escalation_lines(host, eid, record) if host is not None else []) + _result_lines(_last_result(receipt), tail, record):
+                        out(line)
+                    return EXIT_ATTENTION
+                key = (phase, reasons[0] if phase in ("recovering", "unknown") else None)
+                if key != seen:
+                    seen = key
+                    icon = {"starting": "🛫", "running": "⚙️ ", "waiting": "⏳", "recovering": "⏸️ ", "unknown": "❓"}.get(phase, "·")
+                    out(f"{icon} {eid} {phase}: {'; '.join(reasons)}")
+                    if phase == "recovering" and host is not None:
+                        out("   " + _quota(host, record))
+    except seat_turn._HandedOver as error:
+        out(str(error))
+        return EXIT_HANDED_OVER
+    turn = seat_turn._card_turn(current, evidence=turn.evidence, watched=seat_turn._watched(eid))
+    phase, reasons = turn.phase, list(turn.reasons)
+    if phase == "done" and collection_gap is not None:
+        detail = " ".join(collection_gap.split())[:200] or "the stored final receipt could not be read"
+        why = f"its card says done, but the reply was not collected ({detail})"
+        out(f"❓ {eid} UNKNOWN after {max_s:.0f}s: {why}. Never treat it as done; read its socket "
+            f"for landed work, and call `{HINT} wait {eid} --max {max_s:.0f}` again.")
+        return EXIT_UNKNOWN
+    if phase == "unknown":
+        out(f"❓ {eid} UNKNOWN after {max_s:.0f}s: {'; '.join(reasons)}. Never treat it as done; read its socket "
+            f"for landed work, and call `{HINT} wait {eid} --max {max_s:.0f}` again.")
+        return EXIT_UNKNOWN
+    out(f"⏳ {eid} still {phase} after {max_s:.0f}s — call `{HINT} wait {eid} --max {max_s:.0f}` again")
+    return EXIT_RUNNING
 
 
 def _context_line(report_: dict) -> str:

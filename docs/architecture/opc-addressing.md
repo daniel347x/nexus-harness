@@ -144,3 +144,52 @@ flowchart LR
 | 6 sibling 2-backend splits (`oc_managers._inbox_entry`, `oc_optimizer.ring_conductor`, `observer_recovery._route`/`ConductorNotices`, `allocator_actuation._steer_receipt`, `oc_registry.register`, `meta.calling_session`/`oc_switchboard._caller`) | `rules.backend_of` 3-backend dispatch + `AGY_CONTEXT_EXECUTION_ID` |
 | Snapshot-pinned `HERE`/`__file__`/`REPO` paths in 15 prompt/command writers + hardcoded checkout literals | `published_source.stable_entry(..., origin=__file__)` + static guard test |
 | **Proposed `oc_seat` dispatch `{handle, revision}` check (CUT under deletion test)** | **Not built.** Scraping free-form prose `{handle, revision}` + Workflowy reads on every seat start adds fragile parsing and launch latency over live `node.read`, "that text wins", and Docket's typed revisions. |
+
+---
+
+## 5. Where a live Neon session is still missed or not reached (ground truth on `main` after U06 L1-L4)
+
+U06 L1 to L4 made one resolver (`engine.seats.address.resolve`) and one liveness authority
+(Meta) serve every sender and the program-level readers. Three kinds of lookup remain outside
+that seam. This section records today's behavior; it is not a target design.
+
+```mermaid
+flowchart LR
+    subgraph FOUND["Finds the live holder through Meta / address.resolve"]
+        ENG["oc.sh engage: conductor_card, build_card"]
+        NOW["oc.sh view (NOW): window_inventory, program_rows"]
+        RUNNING["oc.sh view --running: collect_running"]
+        SENDERS["steer, ask, Desk rulings, Switchboard wakes: address resolved at delivery"]
+        HOLD["--queue hold: agy_queue follows the holder's card (seat_turn.follow), claude_queue polls the host each lap;<br/>both re-resolve the logical address while holding and before admission (U06-L2) and switch live on handover"]
+    end
+
+    subgraph MISSED["Reads a conversation by its own prefix split (owner: engine U06-L5)"]
+        PEEK["oc.sh peek: oc_common.resolve_session_id refuses agy-; --wait-steer's STEER_HEADER and RELAY_FROM match ses_ and cc- only"]
+        SEARCH["oc.sh search: a Neon History key is read as opencode:"]
+        BOOM["boom readers: oc_view_now.newest_messages returns no messages for antigravity; story, history, report and answer readers send agy- to OpenCode"]
+        TEL["telemetry context growth and seat info turns: partial for agy-"]
+    end
+
+    subgraph UNREACHED["Found, but a held send cannot reach it"]
+        BG["a Neon holder waiting on native background work (Stop fullyIdle=False):<br/>session_card.may_send answers own_turn (episode open), so --queue waits until fullyIdle or its deadline and sends nothing"]
+    end
+
+    META["Meta (sole 3-backend holder and liveness authority) + address.resolve"] --> FOUND
+    HOSTREADER["host stored reads: agy_reads events, turn_reply, tool_step (oc_agy)"] -.->|"not yet called by"| MISSED
+    HOLD -->|"verdict wait"| BG
+```
+
+| Surface | On `main` | Owner of what remains |
+| --- | --- | --- |
+| `engage`, NOW view, `view --running` | Meta's 3-backend reading (U06-L1); Neon-only programs listed | none |
+| Sends and held sends across a handover | resolved at delivery; a hold re-resolves while holding and before it admits (Desk-408, U06-L2 `2db1fca7`); a cross-backend handover re-enters with the remaining `--max` | none |
+| `peek`, `search`, the boom's message readers, telemetry context growth, `seat info` turns | still split by prefix; Neon reads refused, empty or miskeyed | engine U06-L5, addendum `[ap:FEXCEZ]`, its Tower `[ap:JVDR20]` |
+| A held send to a Neon holder in a background wait | refused `own_turn` until the outer ACP prompt answers | P2 §3.3 rule 5 and §3.5 (see `opc-session-lifecycle.md`, *Send admission*) |
+| Splits outside U06-L5's named surfaces: `oc_common.children_of` (a Neon worker's `metadata.parent_seat` is not followed, so `pick_workers` misses it), `oc_telemetry.cache_sources` / `cache_source_removed` (OpenCode and Claude sources only) | two-backend | unowned |
+| A new prefix split elsewhere | nothing forbids it: no negative postcondition or grep check, and no arrival line covers lookup | unowned |
+
+Sources: `scripts/oc_engage.py:conductor_card,build_card`; `scripts/oc_view_now.py:window_inventory,program_rows,newest_messages`;
+`scripts/oc_running.py:collect_running`; `scripts/oc_steer.py:run,agy_queue,claude_queue`; `scripts/seat_turn.py:follow`;
+`scripts/oc_common.py:resolve_session_id`; `scripts/oc_peek.py:STEER_HEADER,RELAY_FROM,select_sessions`;
+`scripts/oc_search.py:messages`; `scripts/oc_claude_view.py:conversation`; `scripts/oc_common.py:children_of`;
+`scripts/oc_telemetry.py:cache_sources`; `scripts/session_card.py:may_send`.
