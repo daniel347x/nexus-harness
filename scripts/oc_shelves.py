@@ -23,13 +23,14 @@ Subshelves (Manager-Session-076): a shelf may hold child Docks that are shelves 
 the shelf snapshot nests each subshelf's derivative copy beneath its shelf's copy.
 
 Usage (Windows, from the repo root):
-    oc.sh shelves                     # every shelf, previews for the first N
-    oc.sh shelves --list              # just the shelf table
-    oc.sh shelves --shelf clauses     # one shelf (fuzzy name match)
-    oc.sh shelves --all               # previews for EVERY child
-    oc.sh shelves --full              # full notes instead of 2-line previews
-    oc.sh shelves --limit 20          # more previews per shelf (default 8)
-    oc.sh shelves --modal             # + push the shelves into the Markdown modal
+    oc.sh shelves                     # print the shelf table (fast, no Workflowy fetch)
+    oc.sh shelves --list              # same shelf table
+    oc.sh shelves clauses             # one shelf by key (or --shelf clauses)
+    oc.sh shelves clauses --all       # previews for EVERY child of that shelf
+    oc.sh shelves --all               # preview every shelf (first --limit children each)
+    oc.sh shelves clauses --full      # full notes instead of 2-line previews
+    oc.sh shelves clauses --limit 20  # more previews per shelf (default 8; 0 = all)
+    oc.sh shelves --modal             # push every shelf into the Markdown modal (no console fetch)
 
 TWO SURFACES, TWO DEFAULTS (Dan, Manager-Session-075) — a run can serve both at once, and each surface
 has its own independent default, so no flag combinations ever need thinking about:
@@ -47,7 +48,7 @@ Read-only, observation-only — like the boom. Never sends anything anywhere.
   id=oc_shelves@main,
   slice_labels=opc-basic,
   kind=ast,
-  comment=THE shelves command: one call inventories Brief Templates, Worker Clauses (both shelves), Role Manuals (both Docks), Conductor Guidance and the Bars — recursive names + note previews, AP-IDs on every row. To-do [ap:NX5RRW],
+  comment=THE shelves command: bare prints the shelf table without fetching Workflowy; positional KEY or --shelf KEY inventories one shelf (capped via oc_common.cap_list, --all for every child); --all inventories every shelf; --modal pushes full shelves to the Markdown modal.,
 ]
 """
 from __future__ import annotations
@@ -65,9 +66,8 @@ for _stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252 (
         pass
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+from oc_common import cap_list  # noqa: E402
 from oc_view import (  # noqa: E402  — the boom is the reference plumbing
-    RULE,
-    THIN,
     AP_RE,
     Workflowy,
 )
@@ -118,10 +118,13 @@ def ap_core(handle: str) -> str | None:
 
 
 def pick_shelves(want: str | None) -> list[tuple[str, str, str]]:
-    """--shelf KEY: fuzzy, case-insensitive substring match on key or label. Zero or many hits → say which."""
+    """--shelf KEY: exact key match first, then fuzzy case-insensitive substring on key or label."""
     if not want:
         return SHELVES
     w = want.strip().lower()
+    exact = [s for s in SHELVES if s[0].lower() == w]
+    if exact:
+        return exact
     hits = [s for s in SHELVES if w in s[0].lower() or w in s[1].lower()]
     if not hits:
         listing = "\n".join(f"  {k:<12} {label}" for k, label, _ in SHELVES)
@@ -152,34 +155,40 @@ def preview_lines(note: str, max_lines: int, full: bool) -> list[str]:
     return out
 
 
-async def run_shelf(wf: Workflowy, key: str, label: str, handle: str, *, limit: int, show_all: bool, full: bool) -> None:
-    print(RULE)
-    print(f"{label}  ·  {handle}")
-    print(THIN)
+def print_shelf_list(out=print) -> None:
+    out("SHELVES (oc.sh shelves KEY for one · --all for every shelf · --modal for full modal):")
+    for k, label, handle in SHELVES:
+        out(f"  {k:<12} {label} · {handle}")
+
+
+async def run_shelf(wf: Workflowy, key: str, label: str, handle: str, *, limit: int,
+                    show_all: bool, full: bool, cap_flag: str = "--all") -> None:
     try:
         kids = await wf.children(handle)
     except Exception as e:  # noqa: BLE001
+        print(f"{label} · {handle}")
         print(f"  (shelf unreadable: {str(e)[:200]})")
         return
+    print(f"{label} · {handle} ({len(kids)} children)")
     if not kids:
         print("  (empty)")
         return
-    print(f"  {len(kids)} children" + ("" if show_all or len(kids) <= limit else f" — previewing the first {limit} (--all for every child)"))
-    print(THIN)
-    preview_n = len(kids) if (show_all or full) else min(limit, len(kids))
-    for kid in kids[:preview_n]:
+    eff_limit = None if (show_all or full or limit == 0) else limit
+    shown, cap = cap_list(kids, eff_limit, flag=cap_flag, noun="children")
+    for kid in shown:
         name = clean_name(kid.get("name", ""))
         cid = ap_core(name) or kid.get("uuid") or "?"
-        print(f"  {cid}  {name}")
+        if name.startswith(f"[ap:{cid}]"):
+            print(f"  {name}")
+        else:
+            print(f"  {cid}  {name}")
         if full:
             try:
                 _, note = await wf.read_note(str(kid.get("uuid") or cid))
                 body = (note or "").strip()
                 if body:
-                    print("      " + "-" * 90)
                     for ln in body.splitlines():
                         print("      " + (ln if len(ln) <= 170 else ln[:169] + "…"))
-                    print("      " + "-" * 90)
                 else:
                     print("      (no note)")
             except Exception as e:  # noqa: BLE001
@@ -192,9 +201,8 @@ async def run_shelf(wf: Workflowy, key: str, label: str, handle: str, *, limit: 
                     print(f"      › {ln}" if not ln.startswith("…") else f"      {ln}")
             except Exception as e:  # noqa: BLE001
                 print(f"      (note unreadable: {str(e)[:160]})")
-    if len(kids) > preview_n:
-        print(f"  ··· {len(kids) - preview_n} more not previewed (--all shows every child"
-              + (", --full shows whole notes" if not full else "") + ")")
+    if cap:
+        print(f"  {cap}")
 
 
 async def push_modal(wf: Workflowy, shelves: list[tuple[str, str, str]], tab: str, preview: bool) -> str:
@@ -224,39 +232,44 @@ async def push_modal(wf: Workflowy, shelves: list[tuple[str, str, str]], tab: st
 
 
 async def main_async(args: argparse.Namespace) -> None:
-    if args.list:
-        print(RULE)
-        print("SHELVES (use --shelf KEY for one; no argument = every shelf)")
-        print(THIN)
-        for k, label, handle in SHELVES:
-            print(f"  {k:<12} {label}  ·  {handle}")
+    target = args.shelf_pos or args.shelf
+    if args.list or (not target and not args.all and not args.full and not args.modal):
+        print_shelf_list()
         return
-    shelves = pick_shelves(args.shelf)
+    shelves = pick_shelves(target)
     async with Workflowy() as wf:
-        for i, (key, label, handle) in enumerate(shelves):
-            if i:
-                print()
-            await run_shelf(wf, key, label, handle, limit=args.limit, show_all=args.all, full=args.full)
+        if target or args.all or args.full:
+            expand_children = bool(args.all) if target else False
+            for i, (key, label, handle) in enumerate(shelves):
+                if i:
+                    print()
+                cap_flag = "--all" if target else f"--shelf {key} --all"
+                await run_shelf(wf, key, label, handle, limit=args.limit,
+                                show_all=expand_children, full=args.full, cap_flag=cap_flag)
+        else:
+            print_shelf_list()
         if args.modal:
             print()
             print(await push_modal(wf, shelves, args.tab, args.modal_preview))
-    print(RULE)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Inventory the Program Conductor Toolkit / Manager Sessions shelves (read-only).")
-    p.add_argument("--shelf", help="one shelf, fuzzy-matched (briefs · clauses · clauses-tk · manuals · manuals-a · guidance · bars)")
-    p.add_argument("--all", action="store_true", help="preview EVERY child, not just the first --limit")
+    p.add_argument("shelf_pos", nargs="?", metavar="KEY",
+                   help="one shelf key, fuzzy-matched (briefs · clauses · clauses-tk · manuals · manuals-a · guidance · bars · guidance-wc); omit to list shelves")
+    p.add_argument("--shelf", help="one shelf, fuzzy-matched (same as positional KEY)")
+    p.add_argument("--all", action="store_true",
+                   help="with a shelf KEY: preview every child; without KEY: preview every shelf")
     p.add_argument("--full", action="store_true", help="print each displayed child's FULL note (overrides previews)")
-    p.add_argument("--limit", type=int, default=DEFAULT_CHILD_LIMIT, help=f"children previewed per shelf (default {DEFAULT_CHILD_LIMIT})")
-    p.add_argument("--list", action="store_true", help="print the shelf table and exit")
+    p.add_argument("--limit", type=int, default=DEFAULT_CHILD_LIMIT,
+                   help=f"children previewed per shelf (default {DEFAULT_CHILD_LIMIT}; 0 = all)")
+    p.add_argument("--list", action="store_true", help="print the shelf table and exit (same as bare shelves)")
     p.add_argument("--modal", action="store_true",
-                   help="ALSO push the selected shelves into the Markdown modal — FULL content by default (a live "
-                        "render of the shelf subtrees); the console output stays preview-frugal for agents")
+                   help="push the selected shelves into the Markdown modal — FULL content by default")
     p.add_argument("--modal-preview", action="store_true",
-                   help="with --modal: push NAMES only (headings-only) instead of full content (the never-used shrink)")
+                   help="with --modal: push NAMES only (headings-only) instead of full content")
     p.add_argument("--tab", default="SHELVES", help="target tab for the modal push (default SHELVES)")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     asyncio.run(main_async(args))
 
 
