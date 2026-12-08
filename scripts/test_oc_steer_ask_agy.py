@@ -988,3 +988,173 @@ def test_door_and_steer_surface_bg_rpc_open_and_episode_open(monkeypatch):
     assert adapter_retry.look(EID, mid_retry) is None
     res = adapter_retry.send(EID, "retry me", message_id=mid_retry, stamp=None, when="idle")
     assert res.state == "pending" and len(host_retry.sent) == 1 and host_retry.sent[0]["message_uuid"] == mid_retry
+
+
+def test_parked_stored_state_mirror_parity_and_activation_window_against_65369afb(monkeypatch):
+    """[ap:OA9HAW] + activation window (new clients with NEON_BG_PROMPT_SUPPORTED=True vs old host 65369afb):
+    1. Real H4.1 stored_state mirrors pending_inputs into pending_message_uuids; with unconsumed_inputs=[],
+       oc_steer.agy_gate, oc_ask.send_agy, and AgyAdapter.send all admit the parked wait cleanly.
+    2. Unmirrored extra pending_message_uuids or non-empty unconsumed_inputs still fail closed (pending_input).
+    3. Against pre-H4 live host 65369afb (stored_state lacks unconsumed_inputs/active_responses; card/1 lacks
+       episode.consumed/work.unconsumed_inputs), every client surface fails closed with pending_input, zero
+       sends, zero spin, and zero blind resend; oc_ask.agy_answer stays unchanged on receipts without CF-32.
+    """
+    import session_card
+    from engine.door import AgyAdapter
+
+    assert session_card.NEON_BG_PROMPT_SUPPORTED is True
+    mid1 = str(uuid.uuid4())
+
+    # 1. Real H4.1 stored_state shape (agy_reads.py:1367 sets pending_message_uuids = list(pending_inputs)).
+    h41_parked_state = make_record(
+        own_turn="idle",
+        fully_idle=False,
+        wake_pending=None,
+        active_response="rpc-h41-1",
+        active_responses={"rpc-h41-1": {"message_uuid": mid1, "seq": 1}},
+        pending_inputs=[mid1],
+        unconsumed_inputs=[],
+        pending_message_uuids=[mid1],
+        tasks={"coverage": "complete", "items": [{"id": "task-1", "generation": 1, "state": "running"}]},
+    )
+    verdict, why = oc_steer.agy_gate(h41_parked_state)
+    assert verdict == "open" and "background" in why, (verdict, why)
+
+    # Explicit bg_prompt_supported=False still refuses bg_rpc_open even with the mirror.
+    from claude_headless import antigravity
+    assert antigravity.idle_blocker(h41_parked_state, bg_prompt_supported=False)[0] == "bg_rpc_open"
+    assert antigravity.idle_blocker(h41_parked_state, include_tasks=True)[0] == "own_turn"
+
+    # Unmirrored extra pending_message_uuids or non-empty unconsumed_inputs stay fail-closed (pending_input).
+    extra_pmu = copy.deepcopy(h41_parked_state)
+    extra_pmu["pending_message_uuids"] = [mid1, str(uuid.uuid4())]
+    assert oc_steer.agy_gate(extra_pmu)[0] == "wait" and oc_steer.agy_gate(extra_pmu)[1].startswith("pending_input:")
+    still_unc = copy.deepcopy(h41_parked_state)
+    still_unc["unconsumed_inputs"] = [mid1]
+    assert oc_steer.agy_gate(still_unc)[0] == "wait" and oc_steer.agy_gate(still_unc)[1].startswith("pending_input:")
+
+    # send_agy and AgyAdapter admit the real H4.1 parked stored_state cleanly.
+    host_new = FakeAgyHost(copy.deepcopy(h41_parked_state))
+    sent_mid, state_note, _rec, _notes = oc_ask.send_agy(
+        host_new, EID, "status check", deadline=100.0, when_idle=0.0, clock=lambda: 0.0,
+    )
+    assert sent_mid and "waiting in background" in state_note and len(host_new.sent) == 1
+
+    host_door = FakeAgyHost(copy.deepcopy(h41_parked_state))
+    monkeypatch.setattr(oc_backend, "connect", lambda *a, _h=host_door, **kw: _h)
+    door_out = AgyAdapter().send(EID, "hello parked", message_id=str(uuid.uuid4()), stamp=None, when="idle")
+    assert door_out.state == "pending" and len(host_door.sent) == 1
+
+    # 2. Activation window: NEW client (NEON_BG_PROMPT_SUPPORTED=True) vs OLD host 65369afb (pre-H4.1).
+    # Exact 65369afb stored_state omits unconsumed_inputs and active_responses.
+    old_host_state = make_record(
+        own_turn="idle",
+        fully_idle=False,
+        wake_pending=None,
+        active_response="rpc-65369afb",
+        pending_inputs=[mid1],
+        pending_message_uuids=[mid1],
+        tasks={"coverage": "complete", "items": [{"id": "task-1", "generation": 1, "state": "running"}]},
+    )
+    old_host_state.pop("unconsumed_inputs", None)
+    old_host_state.pop("active_responses", None)
+
+    v_old, why_old = oc_steer.agy_gate(old_host_state)
+    assert v_old == "wait" and why_old.startswith("pending_input:"), (v_old, why_old)
+
+    host_old = FakeAgyHost(copy.deepcopy(old_host_state))
+    with pytest.raises(oc_ask.Busy) as ask_exc:
+        oc_ask.send_agy(host_old, EID, "during old host wait", deadline=100.0, when_idle=0.0, clock=lambda: 0.0)
+    assert "pending_input" in ask_exc.value.why
+    assert host_old.sent == [], "new client must not send to parked old host 65369afb"
+
+    monkeypatch.setattr(oc_backend, "connect", lambda *a, _h=host_old, **kw: _h)
+    old_door = AgyAdapter().send(EID, "door to old host", message_id=str(uuid.uuid4()), stamp=None, when="idle")
+    assert old_door.state == "refused" and old_door.code == SEND_BUSY and "pending_input" in old_door.detail
+    assert host_old.sent == []
+
+    # Old host 65369afb receipt (no own_turn_stopped) keeps agy_answer waiting until completed=True.
+    old_receipt = {
+        "execution_id": EID, "message_uuid": mid1, "generation": 1,
+        "status": "consumed", "consumed": True, "responded": False, "completed": False,
+    }
+    assert oc_ask.agy_answer(host_old, EID, old_receipt, mid1, record=old_host_state) is None
+
+    # Exact 65369afb card/1 (omits episode.consumed and work.unconsumed_inputs) fails closed in session_card.may_send.
+    old_card = session_card.card(
+        id=EID, runtime="neon", native_id="native-65369afb", generation=1, lifetime_class="conductor",
+        process={"state": "alive", "ready": True},
+        turn={"state": "idle", "started_by": "input"},
+        episode={"state": "open", "input": mid1, "outcome": None},
+        work={"coverage": "complete", "running": 1, "wake": "none", "pending_inputs": 1,
+              "retry": False, "recovery": False, "native_idle": False},
+        schedule={"coverage": "complete"},
+        store={"kind": "host_neon", "identity": None},
+    )
+    old_card["episode"].pop("consumed", None)
+    old_card["work"].pop("unconsumed_inputs", None)
+    assert session_card.may_send(old_card, only_if_idle=True) == {
+        "ok": False, "code": "pending_input", "resume": False}
+
+
+def test_cf32_agy_answer_returns_at_own_turn_stopped_and_bounds_wake_turn():
+    """CF-32 ([ap:OA9HAW] 2(iv)): oc_ask.agy_answer returns at Stop(fullyIdle=False) once own_turn_stopped is
+    stamped on a positively consumed receipt, bounds steps at < own_turn_stop_step + 1 even after wire completion
+    with a later wake step, fails closed on missing/unconsumed/error states, and leaves legacy receipts unchanged.
+    """
+    mid = str(uuid.uuid4())
+    host = FakeAgyHost(make_record(own_turn="idle", fully_idle=False))
+
+    # 1. Stop(fullyIdle=False) stamped receipt with open wire RPC (completed=False, responded=False).
+    stopped_receipt = {
+        "execution_id": EID, "message_uuid": mid, "generation": 1,
+        "status": "consumed", "consumed": True, "consumption_step": 4,
+        "responded": False, "completed": False,
+        "own_turn_stopped": True, "own_turn_stop_step": 5,
+    }
+    host.replies[(EID, mid)] = {
+        "execution_id": EID, "generation": 1, "message_uuid": mid,
+        "completed": False, "own_turn_stopped": True, "own_turn_stop_step": 5,
+        "consumption_step": 4, "end_step": 5,
+        "text": "M9_PONG", "texts": ["M9_PONG"],
+        "steps": [{"step_index": 5, "cursor": "1:5", "model": "gemini-4-neon-xhigh", "texts": ["M9_PONG"]}],
+    }
+    assert oc_ask.agy_answer(host, EID, stopped_receipt, mid) == ("answered", "M9_PONG")
+
+    # 2. After wire completion with a later wake step (step 7) present in reply.steps, step_index < stop_step + 1
+    # keeps the answer strictly bounded to step 5 without concatenating BG_DONE.
+    done_receipt = {**stopped_receipt, "status": "completed", "responded": True, "completed": True}
+    host.replies[(EID, mid)] = {
+        "execution_id": EID, "generation": 1, "message_uuid": mid,
+        "completed": True, "own_turn_stopped": True, "own_turn_stop_step": 5,
+        "consumption_step": 4, "end_step": 7,
+        "text": "BG_DONE", "texts": ["M9_PONG", "BG_DONE"],
+        "steps": [
+            {"step_index": 5, "cursor": "1:5", "model": "gemini-4-neon-xhigh", "texts": ["M9_PONG"]},
+            {"step_index": 7, "cursor": "1:7", "model": "gemini-4-neon-xhigh", "texts": ["BG_DONE"]},
+        ],
+    }
+    assert oc_ask.agy_answer(host, EID, done_receipt, mid) == ("answered", "M9_PONG")
+
+    # 3. Fail-closed checks: unconsumed, non-int stop_step, or unstopped reply must not answer prematurely.
+    assert oc_ask.agy_answer(host, EID, {**stopped_receipt, "consumed": False}, mid) is None
+    assert oc_ask.agy_answer(host, EID, {**stopped_receipt, "own_turn_stop_step": True}, mid) is None
+    host.replies[(EID, mid)] = {"completed": False, "text": None, "texts": [], "steps": []}
+    assert oc_ask.agy_answer(host, EID, stopped_receipt, mid) is None
+
+    # 4. Ended receipt status still produces attention even if own_turn_stopped were present.
+    bad = oc_ask.agy_answer(host, EID, {**stopped_receipt, "consumption_unknown": "ambiguous"}, mid)
+    assert bad is not None and bad[0] == "attention"
+
+    # 5. Legacy receipt without own_turn_stop_step behaves identically to today.
+    legacy_open = {
+        "execution_id": EID, "message_uuid": mid, "generation": 1,
+        "status": "consumed", "consumed": True, "responded": False, "completed": False,
+    }
+    assert oc_ask.agy_answer(host, EID, legacy_open, mid) is None
+    legacy_done = {**legacy_open, "status": "completed", "responded": True, "completed": True}
+    host.replies[(EID, mid)] = {
+        "completed": True, "text": "LEGACY_OK", "texts": ["LEGACY_OK"],
+        "steps": [{"step_index": 2, "cursor": "1:2", "texts": ["LEGACY_OK"]}],
+    }
+    assert oc_ask.agy_answer(host, EID, legacy_done, mid) == ("answered", "LEGACY_OK")

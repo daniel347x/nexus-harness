@@ -915,6 +915,10 @@ def test_may_send_bg_wait_m9a_and_m9b(monkeypatch):
         work={'running': 1, 'native_idle': False, 'pending_inputs': 1, 'unconsumed_inputs': 0,
               'wake': 'none', 'retry': False, 'coverage': 'complete'},
     )
+    # Default module flag is now True per [ap:OA9HAW] decisions 1-2; explicit False still refuses bg_rpc_open.
+    assert sc.NEON_BG_PROMPT_SUPPORTED is True
+    assert sc.may_send(bg_open, only_if_idle=True) == {
+        'ok': True, 'code': None, 'resume': False}
     # M9-A admits idle-turn Neon background waits while may_close and phase remain conservative.
     assert sc.may_send(bg_open, only_if_idle=True, bg_prompt_supported=True) == {
         'ok': True, 'code': None, 'resume': False}
@@ -922,15 +926,15 @@ def test_may_send_bg_wait_m9a_and_m9b(monkeypatch):
     assert sc.phase(bg_open) == 'waiting'
     assert sc.settled(bg_open) is False
 
-    # M9-B refuses truthfully with bg_rpc_open (never own_turn).
+    # Explicit bg_prompt_supported=False refuses truthfully with bg_rpc_open (never own_turn).
     assert sc.may_send(bg_open, only_if_idle=True, bg_prompt_supported=False) == {
         'ok': False, 'code': 'bg_rpc_open', 'resume': False}
 
     # Dynamic lookup of module-level NEON_BG_PROMPT_SUPPORTED when bg_prompt_supported is omitted.
-    monkeypatch.setattr(sc, 'NEON_BG_PROMPT_SUPPORTED', True)
-    assert sc.may_send(bg_open, only_if_idle=True)['ok'] is True
     monkeypatch.setattr(sc, 'NEON_BG_PROMPT_SUPPORTED', False)
     assert sc.may_send(bg_open, only_if_idle=True)['code'] == 'bg_rpc_open'
+    monkeypatch.setattr(sc, 'NEON_BG_PROMPT_SUPPORTED', True)
+    assert sc.may_send(bg_open, only_if_idle=True)['ok'] is True
 
     # Open episode with native_idle=False alone (running=0) still counts as background wait.
     bg_non_idle = neon_card(
@@ -1000,6 +1004,9 @@ def test_legacy_card_without_unconsumed_inputs_fails_closed():
     )
     legacy_card['episode'].pop('consumed', None)
     legacy_card['work'].pop('unconsumed_inputs', None)
+    assert sc.NEON_BG_PROMPT_SUPPORTED is True
+    assert sc.may_send(legacy_card, only_if_idle=True) == {
+        'ok': False, 'code': 'pending_input', 'resume': False}
     assert sc.may_send(legacy_card, only_if_idle=True, bg_prompt_supported=True) == {
         'ok': False, 'code': 'pending_input', 'resume': False}
     assert sc.may_send(legacy_card, only_if_idle=True, bg_prompt_supported=False) == {
@@ -1015,4 +1022,5 @@ def test_legacy_card_without_unconsumed_inputs_fails_closed():
     built = card_writer.neon_card(legacy_rec, source={'prefix_ok': True, 'reconciled': True})
     assert built['work']['unconsumed_inputs'] == 1
     assert built['episode']['consumed'] is False
+    assert sc.may_send(built, only_if_idle=True)['code'] == 'pending_input'
     assert sc.may_send(built, only_if_idle=True, bg_prompt_supported=True)['code'] == 'pending_input'
