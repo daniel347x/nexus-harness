@@ -267,7 +267,7 @@ def sockets(meta, plan, now: float, report: dict) -> None:
         previous = pending.get(sid) or {}
         if not core and not previous:
             continue
-        socket = f"[ap:{core}]" if core else previous.get("socket")
+        socket = (core if core.startswith("[ap:") else f"[ap:{core}]") if core else previous.get("socket")
         if not _live(row) or not core:
             reconcile(meta.store, sid, [], source="program_core", at=now, reasons=("socket_unresolved",))
             record_finding(meta.store, SOCKET + sid, None, at=now)

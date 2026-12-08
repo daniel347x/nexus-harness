@@ -322,14 +322,14 @@ def test_meta_index_only_does_zero_feed_io_and_default_cold_adopts_unindexed():
     feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
     meta.step(T0)
 
-    # Replace every feed method with a failing spy (local seal remains pure in-memory dict).
+    # Every external feed fails; the local seal ledger remains allowed by the index-only contract.
     class SpyFeed:
         def __init__(self, name):
             self.name = name
 
         def __getattr__(self, attr):
             if self.name == "records" and attr == "seal":
-                return lambda h: None
+                return lambda handle: None
             raise AssertionError(f"index_only=True touched feed {self.name}.{attr}")
 
     spy_meta = Meta(
@@ -364,6 +364,221 @@ def test_meta_index_only_does_zero_feed_io_and_default_cold_adopts_unindexed():
     feeds["claude"].put(claude_card(NEW_SID, program=PROG, socket=NEW_SOCK, created=300.0))
     cold_sv = meta.socket(NEW_SOCK)
     assert [s.id for s in cold_sv.sessions] == [NEW_SID]
+
+
+def test_w1_resolved_holder_fields_are_additive_defaults():
+    resolved = addr_mod.Resolved("literal", "session")
+    assert resolved.holder_state is resolved.holder_phase is resolved.holder_state_at is None
+    assert resolved.holder_state_source is resolved.end_reason is None
+    assert resolved.status == addr_mod.ResolveStatus.UNRESOLVED
+
+
+def wo1_sealed_env(monkeypatch, *, state, outcome):
+    """An indexed last Conductor and the production local seal adapter; every external read is a failing spy."""
+    import oc_seal_ledger
+    from engine.meta.feeds import WorkflowyRecords
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    c = make_card1(COND1, program=PROG, role="conductor", lifetime_class="conductor",
+                   owner_gone=state == "closed")
+    store = make_meta_store(sessions=[c], programs=[
+        {"handle": PROG, "name": "Sealed program", "kind": "full", "records": {"seal": "[ap:SEAL01]"}}],
+        tenures=[{"program": PROG, "number": 1, "session": COND1}], now=T0, heartbeat_at=T0)
+    assert index.session(store, COND1)["state"] == state
+    seals = {"PROG01": {"outcome": outcome, "seal": "[ap:SEAL01]", "sealed_at": T0 * 1000}}
+    monkeypatch.setattr(oc_seal_ledger, "latest", lambda: seals)
+    external = []
+
+    class NoExternalIO:
+        def __init__(self, name):
+            self.name = name
+
+        def __getattr__(self, method):
+            external.append(f"{self.name}.{method}")
+            raise AssertionError(f"unexpected external read: {self.name}.{method}")
+
+    records = NoExternalIO("records")
+    records.seal = WorkflowyRecords().seal
+    feeds = {name: NoExternalIO(name) for name in (
+        "claude", "opencode", "antigravity", "journal", "history")}
+    seats = Seats(store)
+    meta = Meta(store, seats, feeds={**feeds, "records": records}, clock=lambda: T0)
+    return store, seats, meta, seals, external
+
+
+@pytest.mark.parametrize("state", ["open", "closed"])
+@pytest.mark.parametrize("outcome", ["completed", "stopped"])
+def test_wo1_index_only_resolver_keeps_sealed_and_observes_local_reopen(monkeypatch, state, outcome):
+    store, seats, meta, seals, external = wo1_sealed_env(monkeypatch, state=state, outcome=outcome)
+    sealed = seats.resolve(f"program:{PROG}", meta=meta, index_only=True)
+    assert sealed.status == addr_mod.ResolveStatus.SEALED and sealed.session is None
+    seals["PROG01"]["state"] = "reopened"
+    reopened = seats.resolve(f"program:{PROG}", meta=meta, index_only=True)
+    assert reopened.status == addr_mod.ResolveStatus.LIVE and reopened.session == COND1
+    assert reopened.holder_state == state
+    assert index.session(store, COND1)["state"] == state
+    assert external == []
+
+
+@pytest.mark.parametrize("phase,forgotten,want", [("starting", False, "starting"),
+                                                ("running", False, "open"), ("done", False, "closed"),
+                                                ("attention", False, "closed"), ("done", True, "ended")])
+def test_w1_program_and_session_resolution_carry_newest_holder_evidence(phase, forgotten, want):
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    sid = WORK_B
+    c = make_card1(sid, phase=phase, owner_gone=phase in ("done", "attention"), forgotten=forgotten,
+                   lifetime_class="conductor", role="conductor", program=PROG)
+    old = make_card1(COND1, phase="running", lifetime_class="conductor", program=PROG)
+    store = make_meta_store(sessions=[old, c], programs=[{"handle": PROG, "name": "Demo", "kind": "full"}],
+                           tenures=[{"program": PROG, "number": 1, "session": COND1},
+                                    {"program": PROG, "number": 3, "session": sid}])
+    seats, meta = Seats(store), Meta(store, feeds={})
+    for target in (f"program:{PROG}", sid, f"session:{COND1}"):
+        res = seats.resolve(target, meta=meta, index_only=True)
+        assert res.holder_state == want
+        assert res.holder_phase == ("gone" if forgotten else phase)
+        assert res.holder_state_at is not None and res.holder_state_source["card_version"] == 1
+        assert res.session == (None if forgotten else sid)
+        assert res.status == (addr_mod.ResolveStatus.NOT_LIVE if forgotten else addr_mod.ResolveStatus.LIVE)
+        assert res.end_reason == ("forgotten" if forgotten else None)
+
+
+@pytest.mark.parametrize("fault", ["silent", "missing_card", "unknown_card"])
+def test_w1_unknown_resolver_has_no_holder_lifecycle(fault):
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    session = {"id": WORK_B, "program": PROG} if fault == "missing_card" else make_card1(
+        WORK_B, phase="unknown" if fault == "unknown_card" else "running", program=PROG)
+    store = make_meta_store(sessions=[session], programs=[{"handle": PROG, "name": "Demo"}],
+                           tenures=[{"program": PROG, "number": 3, "session": WORK_B}],
+                           silent_feeds=["antigravity"] if fault == "silent" else [])
+    result = Seats(store).resolve(f"program:{PROG}", meta=Meta(store, feeds={}), index_only=True)
+    assert result.status == addr_mod.ResolveStatus.UNKNOWN and result.session is None
+    assert result.holder_state is None and result.holder_phase is None
+
+
+def test_w1_closed_socket_and_standalone_resolution_use_lifecycle_not_legacy_reading():
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    store = make_meta_store(sessions=[make_card1(WORK_B, owner_gone=True, socket=SOCK),
+                                      make_card1(COND1, owner_gone=True)])
+    meta, seats = Meta(store, feeds={}), Seats(store)
+    for target in (f"socket:{SOCK}", f"session:{WORK_B}", f"session:{COND1}"):
+        res = seats.resolve(target, meta=meta, index_only=True)
+        assert res.status == addr_mod.ResolveStatus.LIVE and res.holder_state == "closed"
+        assert res.holder_phase == "done"
+
+
+def test_w1_quiet_v5_backfill_resolves_closed_conductor_without_backend_io():
+    from fixtures.w1_fixtures import make_card1
+    store, seats, meta, feeds, _ = make_env()
+    store.schema(index.SCHEMA_NAME, index.SCHEMA[:5])
+    card1 = make_card1(COND1, owner_gone=True, lifetime_class="conductor", program=PROG)
+    with store.write("meta") as tx:
+        tx.execute("INSERT INTO meta_sessions(id,backend,program,phase_at,updated_at,facts) VALUES (?,?,?,?,?,?)",
+                   (COND1, "claude", PROG, T0 - 10, T0 - 5, index.dump({"card1": card1})))
+        index.put_program(tx, {"handle": PROG, "name": "Quiet program", "kind": "full"})
+        index.put_tenures(tx, PROG, [{"number": 3, "session": COND1}])
+    assert meta.step(T0)["errors"] == []
+    assert index.session(store, COND1)["state_source"]["stale"] is True
+    class NoFeed:
+        def __getattr__(self, name):
+            raise AssertionError(f"index-only read touched {name}")
+    meta._feeds = {k: NoFeed() for k in feeds}
+    meta._feeds["records"].seal = feeds["records"].seal  # The local ledger is part of an index-only read.
+    result = seats.resolve(f"program:{PROG}", meta=meta, index_only=True)
+    assert result.status == addr_mod.ResolveStatus.LIVE and result.session == COND1
+    assert result.holder_state == "closed" and result.holder_state_at == T0 - 10
+
+
+def test_w1_fresh_program_resolution_carries_current_lifecycle():
+    store, seats, meta, feeds, host = make_env()
+    feeds["records"].roots[PROG] = {"name": "Demo", "note": "",
+                                   "registry": [reg_row(3, WORK_B, backend="antigravity")]}
+    host.put(WORK_B, program=PROG, role="conductor", phase="running", owner="owned", occupied=True,
+             labels={"kind": "conductor", "program": PROG})
+    result = seats.resolve(f"program:{PROG}", meta=meta, fresh=True)
+    assert result.status == addr_mod.ResolveStatus.LIVE and result.session == WORK_B
+    assert result.holder_state == "open" and result.holder_phase == "running"
+    assert result.holder_state_source["card_version"] is not None
+    assert index.session(store, WORK_B) is None
+
+
+def test_w1_history_pruned_unindexed_conductor_is_ended_and_trimmed():
+    store, seats, meta, feeds, _ = make_env()
+    feeds["records"].roots[PROG] = {"name": "Demo", "note": "", "registry": [reg_row(3, COND2)]}
+    feeds["history"].rows[PROG] = [{"id": COND2, "backend": "claude", "kind": "conductor",
+                                   "created": T0 - 50, "pruned_at": T0 * 1000}]
+    result = seats.resolve(f"program:{PROG}", meta=meta)
+    assert result.status == addr_mod.ResolveStatus.NOT_LIVE and result.session is None
+    assert result.holder_state == "ended" and result.end_reason == "trimmed"
+    assert result.holder_phase == "gone" and result.holder_state_source is not None
+    assert index.session(store, COND2) is None
+
+
+def k1_neon_env(monkeypatch, *, kind, owner_gone):
+    """The real Neon writer behind the existing stored-feed adapter, with older live holders as controls."""
+    from claude_headless.card_writer import neon_card
+    from session_card import decider
+    from test_agy_feed import execution, delivery
+    store, seats, meta, feeds, host = make_env()
+
+    def stored_row(raw):
+        return {**raw, "card1": neon_card(raw, source={}, delivery=delivery()),
+                "card_version": raw["version"], "card_pending": False}
+
+    monkeypatch.setattr(host, "_row", stored_row)
+    feeds["records"].roots[PROG] = {
+        "name": "K1 program", "note": "", "id": "k1-program",
+        "registry": [reg_row(1, COND1), reg_row(3, WORK_B, backend="antigravity")]}
+    feeds["records"].roots[SOCK] = {"name": "K1 socket", "note": "session_role: IMPLEMENTER", "id": "k1-socket"}
+    feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
+    feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
+    latch = {"decider": decider(kind, "operator request", attested=True),
+             "generation": 1, "mode": "forced", "at": T0 - 1}
+    witness = {"pid": 424242, "start_ticks": 12345, "boot_id": "fixture boot"}
+    record = execution(
+        execution_id=WORK_B, program=PROG, socket=SOCK, role="conductor", created=200.0,
+        labels={"program": PROG, "socket": SOCK, "kind": "conductor", "lifetime_class": "conductor"},
+        phase="done", owner="gone" if owner_gone else "owned", occupied=False,
+        own_turn="idle", unconsumed_inputs=[], account={"identity": "fixture identity", "label": "neon:fixture"},
+        operator_force_closed=latch, close={"state": "none", "decider": decider("manager" if kind == "dan" else "dan")},
+        process_witness=witness, run_dir="/fixture/generation-1",
+        owner_evidence={"process_witness": witness, "generation": 1, "run_dir": "/fixture/generation-1",
+                        "process_checked": True, "process_absent": True, "lock_held": False})
+    host.put(WORK_B, **{k: v for k, v in record.items() if k != "execution_id"})
+    return store, seats, meta, feeds, host, latch
+
+
+@pytest.mark.parametrize("kind", ["dan", "manager"])
+@pytest.mark.parametrize("owner_gone", [False, True])
+def test_k1_force_closed_resolver_and_explicit_reopen_never_revive_predecessors(monkeypatch, kind, owner_gone):
+    from claude_headless.card_writer import neon_card
+    from session_card import may_send
+    store, seats, meta, feeds, host, latch = k1_neon_env(monkeypatch, kind=kind, owner_gone=owner_gone)
+    assert meta.step(T0)["errors"] == []
+    assert meta.holder_live(WORK_B) is False
+    for mode in ({"index_only": True}, {"fresh": True}):
+        for target in (f"program:{PROG}", f"session:{COND1}", f"socket:{SOCK}", WORK_B):
+            result = seats.resolve(target, meta=meta, **mode)
+            assert result.status == addr_mod.ResolveStatus.NOT_LIVE
+            assert result.session is None and result.holder_state == "ended"
+            assert result.end_reason == "force_closed"
+    # The same transition the explicit host reopen performs: archive then pop the latch and reset close.
+    raw = host.cards[WORK_B]
+    history = [{"generation": 1, "operator_force_closed": raw.pop("operator_force_closed")}]
+    host.put(WORK_B, close=None, generation_history=history)
+    reopened = neon_card(host.cards[WORK_B], source={})
+    assert "operator_force_closed" not in reopened and history[-1]["operator_force_closed"] == latch
+    assert may_send(reopened) == {"ok": True, "code": None, "resume": owner_gone}
+    assert meta.step(T0 + 1)["errors"] == []
+    assert meta.holder_live(WORK_B) is True
+    for mode in ({"index_only": True}, {"fresh": True}):
+        for target in (f"program:{PROG}", f"socket:{SOCK}"):
+            result = seats.resolve(target, meta=meta, **mode)
+            assert result.status == addr_mod.ResolveStatus.LIVE and result.session == WORK_B
+            assert result.holder_state == ("closed" if owner_gone else "open")
+            assert result.end_reason is None
+    view = meta.session(WORK_B, index_only=True)
+    assert view.ended_at is view.end_reason is None
+    assert view.decider == ({"kind": "unknown", "ref": None, "attested": False} if owner_gone else None)
 
 
 # ------------------------------------------------------------------ 5. Switchboard._resolve, _wake, _deferred_wakes + real os._exit(99)

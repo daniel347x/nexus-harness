@@ -176,6 +176,12 @@ class SocketSession:
     kind: str | None
     state: str
     started: float | None
+    lifecycle_state: str | None = None
+    lifetime_class: str = "unknown"
+    phase: str = "unknown"
+    state_at: float | None = None
+    state_source: dict | None = None
+    end_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -201,6 +207,18 @@ class SessionView:
     # its lifetime class ([ap:E7O4O0] §3.1, ``vocab.class_of``): job · conductor · manager · standing · base, as its start
     # stamped it; ``unknown`` for a session born before the stamp or by a creator that passes none (held, never reaped)
     lifetime_class: str = "unknown"
+    lifecycle_state: str | None = None
+    state_at: float | None = None
+    state_source: dict | None = None
+    closed_at: float | None = None
+    ended_at: float | None = None
+    end_reason: str | None = None
+    decider: dict | None = None
+    phase: str = "unknown"
+    parent: str | None = None
+    kind: str | None = None
+    recency: float | None = None
+    title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -272,6 +290,8 @@ class ProgramView:
     # at}}, times in epoch seconds; while in force status reads paused and it adds underlying, the status the same
     # facts give unpaused (a halted one keeps its question in view). Read, never stored
     pause: dict | None = None
+    # Optional same-snapshot member details for program(sessions=True); members keeps its legacy session-ID tuple.
+    session_views: tuple[SessionView, ...] = ()
 
 
 @dataclass(frozen=True)
