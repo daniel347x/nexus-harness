@@ -69,6 +69,7 @@ def keeper(s, **world) -> Keeper:
     seats = world.setdefault("seats", {})
     seats["recover"] = {"alive": lambda session: (True, "alive", None), "wall": lambda *a: None,
                         **seats.get("recover", {})}
+    seats.setdefault("holder_live", lambda session: True)   # a fake world's holders are live: no unknown notices
     return Keeper(s.store, s, boot_at=None, world=world)
 
 
@@ -142,7 +143,8 @@ def test_the_capture_context_names_the_pass_its_step_and_its_workflowy_deadline_
 def test_a_keeper_silent_five_minutes_makes_every_role_unknown_and_programs_reach_the_primary():
     s, _ = wired()
     s.hand_over("inbox", to=A, now=T0)
-    assert s.health("inbox", now=T0 + M).state == "starting"                  # never ran: the readings stand
+    assert s.health("inbox", now=T0 + M).state == "unknown" and "not recorded a heartbeat" in s.health(
+        "inbox", now=T0 + M).reason                                     # W5: an absent beat reads unknown, never starting
     keeper(s).run_pass(T0 + 2 * M)
     assert s.health("inbox", now=T0 + 6 * M).state == "starting"
     late = s.health("inbox", now=T0 + 8 * M)
