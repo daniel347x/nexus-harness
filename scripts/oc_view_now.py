@@ -942,7 +942,9 @@ def lead_text(row: Row, status: dict, now_ms: float) -> str:
     if lead.get("_conductor_gone"):
         return f"{who} gone (no live Conductor)"
     state = status.get(sid)
-    if _busy(state):
+    if state in ("UNKNOWN", "unknown"):
+        return f"{who} UNKNOWN"
+    if _busy(state) or state not in (None, "idle", "idle?"):
         return f"{who} {state}"
     return f"{who} idle {age((lead.get('time') or {}).get('updated'), now_ms)}"
 
@@ -1545,7 +1547,7 @@ def history_rows(rows: list[Row], cut_ms: float | None, window: Window, *, cards
 #   id=oc-view-now@program_reach,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Each listed program's count and first activity from all-age sessions on both backends (parked seat bases excluded) and History, and its quick or full (fill_kinds: the card's, else Meta's). One all-age database read per hundred programs and no Workflowy call. Unreadable sources qualify the count as a lower bound (≥).,
+#   comment=Each listed program's count and first activity from all-age sessions across all three backends (parked seat bases excluded) and History, and its quick or full (fill_kinds: the card's, else Meta's). One all-age database read per hundred programs and no Workflowy call. Unreadable sources qualify the count as a lower bound (≥) and name each unavailable backend.,
 # ]
 def program_reach(rows: list[Row], window: Window) -> None:
     """Set count, count coverage and earliest activity, and each program's kind (``fill_kinds``)."""
@@ -1573,8 +1575,14 @@ def program_reach(rows: list[Row], window: Window) -> None:
         r.agents_partial = partial and r.agents is not None
     fill_kinds(programs)
     if partial:
-        note = "agent counts are lower bounds (≥): " + ("OpenCode all-age program sessions unavailable" if failed
-                                                         else "Claude sessions unavailable")
+        reasons = []
+        if failed:
+            reasons.append("OpenCode all-age program sessions unavailable")
+        if window.source_status.get("claude") != "ok":
+            reasons.append("Claude sessions unavailable")
+        if window.source_status.get("antigravity") == "unavailable":
+            reasons.append("Antigravity sessions unavailable")
+        note = "agent counts are lower bounds (≥): " + "; ".join(reasons)
         if note not in window.notes:
             window.notes.append(note)
 

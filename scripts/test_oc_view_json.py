@@ -47,6 +47,7 @@ def world(monkeypatch, tmp_path):
     import program_cards
 
     data = SimpleNamespace(sessions=[], status={}, status_ok=True, claude=[], claude_status={}, claude_ok=True,
+                           agy=[], agy_status={}, agy_ok=True,
                            cards={}, pins={}, seals={}, histories={}, records=[], reads=[], writer_calls=[],
                            completed_accounts={}, summary_notes=[], summary_status=None, observations=[],
                            tool_observations=[], tool_prompts=[], history={}, roots={}, history_note=None, shells={})
@@ -115,6 +116,11 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: {"ok": data.claude_ok, "sessions": copy.deepcopy(data.claude),
                                                            "status": dict(data.claude_status),
                                                            "note": "" if data.claude_ok else "Claude sessions UNKNOWN: fixture host unavailable"})
+    monkeypatch.setattr(N, "agy_inventory", lambda *a, **k: {
+        "status": "ok" if data.agy_ok else "unavailable",
+        "sessions": copy.deepcopy(data.agy),
+        "status_map": dict(data.agy_status),
+        "note": "" if data.agy_ok else "Antigravity host unavailable (fixture); Neon sessions UNKNOWN"})
     monkeypatch.setattr(program_cards, "ProgramCards", lambda: Cards(data.cards))
     monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: data.pins)
     monkeypatch.setattr(oc_seal_ledger, "read", lambda: data.seals)
@@ -174,7 +180,7 @@ def test_compact_default_all_and_pre_omission_counts(world):
     wire = N.snapshot_wire(compact)
     assert wire["schemaVersion"] == 1 and wire["mode"] == "list" and wire["since"] == "48h"
     assert wire["asOf"] == NOW and wire["all"] is False and wire["status"] == "ok" and wire["error"] is None
-    assert wire["sourceStatus"] == {"opencode": "ok", "claude": "ok"}
+    assert wire["sourceStatus"] == {"opencode": "ok", "claude": "ok", "antigravity": "ok"}
     assert wire["counts"] == {"running": 1, "needs_you": 1, "finished": 12, "jobs": 3, "runningJobs": 1}
     assert wire["omitted"] == {"finishedPrograms": 2, "idleJobs": 1, "otherSessions": 1}
     assert [e["handle"] for e in wire["entries"]][:2] == ["[ap:AAAAAA]", "ses_job"]
@@ -206,10 +212,12 @@ def test_program_detail_and_text_are_read_free_projections_of_one_snapshot(world
     assert [c["role"] for c in detail["conductors"]] == ["previous", "current"]
     assert detail["conductors"][0]["messages"][0]["text"] == "The previous handoff."
     assert detail["conductors"][1]["messages"][0]["text"] == "Current words."
-    assert "Conductor -002 · ses_current · idle" in text and "Conductor -001 (previous) · ses_old" in text
-    assert "The previous handoff." in text and "Current words." in text
-    assert detail["records"] in text and detail["busy"][0]["sid"] == "ses_worker"
-    assert detail["busy"][0]["latestText"] == "Working on the fixture."
+    assert "C-002 (ses_current) idle:" in text and "Current words." in text
+    assert detail["busy"][0]["sid"] == "ses_worker" and detail["busy"][0]["latestText"] == "Working on the fixture."
+    single_text = "\n".join(N.program_block(snapshot.rows[0], snapshot.window, now_ms=snapshot.as_of,
+                                            detail=snapshot.details["[ap:AAAAAA]"], compact=False))
+    assert "Conductor -002 · ses_current · idle" in single_text and "Conductor -001 (previous) · ses_old" in single_text
+    assert "The previous handoff." in single_text and detail["records"] in single_text
     assert detail["summary"]["status"] == "disabled" and "🧭" not in text
     assert not world.writer_calls
 
@@ -337,10 +345,19 @@ def test_missing_sources_return_useful_qualified_partial_json(world, monkeypatch
 
 
 def test_no_usable_observation_is_error_not_successful_empty_list(world, monkeypatch):
-    world.status_ok = world.claude_ok = False
+    world.status_ok = world.claude_ok = world.agy_ok = False
     monkeypatch.setattr(N, "db_sessions", lambda *a: None)
     wire = N.snapshot_wire(build())
     assert wire["status"] == "error" and wire["entries"] == [] and wire["error"]
+
+
+def test_unavailable_antigravity_reports_antigravity_not_claude_in_reach_note(world):
+    populated(world)
+    world.agy_ok = False
+    wire = N.snapshot_wire(build(all=True))
+    assert wire["status"] == "partial" and wire["sourceStatus"] == {"opencode": "ok", "claude": "ok", "antigravity": "unavailable"}
+    assert "agent counts are lower bounds (≥): Antigravity sessions unavailable" in wire["notes"]
+    assert not any("Claude sessions unavailable" in n for n in wire["notes"])
 
 
 def test_unavailable_liveness_is_not_evidence_of_stuck_or_idle(world):
@@ -367,7 +384,9 @@ def test_idle_opencode_own_shell_is_bg_wait_in_compact_json_and_verbose_not_stuc
     assert row["lead"]["status"] == "bg-wait" and row["group"] == "running" and row["reason"] != "stuck"
     assert row["busyCount"] == 1 and row["detail"]["conductors"][-1]["status"] == "bg-wait"
     text = "\n".join(N.render_now(snapshot))
-    assert "C-189 bg-wait" in text and "Conductor -189 · ses_wait · bg-wait" in text
+    single_text = "\n".join(N.program_block(snapshot.rows[0], snapshot.window, now_ms=snapshot.as_of,
+                                            detail=snapshot.details["[ap:AAAAAA]"], compact=False))
+    assert "C-189 bg-wait" in text and "Conductor -189 · ses_wait · bg-wait" in single_text
     assert reads == ["shells"]
 
 
@@ -407,7 +426,7 @@ def test_missing_history_is_per_conductor_data_and_retains_card(world):
     populated(world)
     world.histories["ses_current"] = RuntimeError("Fixture history missing")
     wire = N.snapshot_wire(build(program=["AAAAAA"], verbose=True, summary=False))
-    assert wire["status"] == "partial" and wire["sourceStatus"] == {"opencode": "ok", "claude": "ok"}
+    assert wire["status"] == "partial" and wire["sourceStatus"] == {"opencode": "ok", "claude": "ok", "antigravity": "ok"}
     entry = wire["entries"][0]
     assert entry["card"]["purpose"]["text"] == "Purpose text."
     current = entry["detail"]["conductors"][-1]
@@ -456,7 +475,7 @@ def test_existing_crop_tool_wakes_and_busy_selection_are_shared(world):
     assert [s["sid"] for s in detail["busy"]] == [f"ses_extra{i}" for i in range(N.WORKER_LINES)]
     assert detail["omittedBusy"] == 3 and all(s["latestText"].startswith("Worker ") for s in detail["busy"])
     text = "\n".join(N.render_now(snapshot))
-    assert "+1 later wake-up texts" in text and "… 3 more busy" in text
+    assert "+1 later wake-up texts" in text and "+3 more busy · --all" in text
     assert current["messages"][0]["text"] in text.replace("\n      ", "\n")
 
 
@@ -1568,7 +1587,7 @@ def test_entries_carry_the_programs_kind_agent_count_and_activity_in_both_projec
     assert alpha["lead"]["updatedAt"] != alpha["lastAt"]
     assert (alpha["programKind"], alpha["firstAtEt"], alpha["lastAtEt"]) == (
         "full", "2027-01-10 22:00 ET", "2027-01-15 02:00 ET")
-    assert "full program · 3 agents · 2027-01-10 22:00 → 01-15 02:00 ET" in "\n".join(N.render_now(snapshot))
+    assert "full · 01-10→01-15 02:00" in "\n".join(N.render_now(snapshot))
 
 
 def test_kinds_are_the_cards_else_metas_never_a_title_stamp_or_root_heading_without_reading_records(world):

@@ -5,9 +5,14 @@ unreadable (B0125), a pending intent released only when its session is gone, the
 housekeeping, and the unit the installer would write."""
 from __future__ import annotations
 
+import atexit
 import json
+import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
@@ -21,6 +26,30 @@ from test_engine_seats import A, B, C, FakeBackend, FakeStarter, wired
 T0 = 1_800_000_000.0
 M = 60.0
 P = "cc-pppppppp-0000-0000-0000-000000000009"
+_LIVE_INBOX_STATE_DIR = (
+    Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+    / "opencode-companion" / "inbox-agent"
+).resolve()
+
+
+def _isolate_inbox_state(monkeypatch, state_dir: Path | None = None) -> Path:
+    """Keep oc_inbox_agent.log_event off the live inbox log even when a helper is invoked outside scripts/conftest.py.
+
+    Reuses conftest._private_standing_agent_state when ia.STATE_DIR already points to a private test folder; otherwise
+    redirects ia.STATE_DIR to a private temp directory (cleaned up on process exit) and returns it so callers also pass
+    state_dir explicitly to oc_inbox_agent.ring."""
+    import oc_inbox_agent as ia
+    if state_dir is not None:
+        target = Path(state_dir)
+    else:
+        current = Path(ia.STATE_DIR).resolve()
+        if current != _LIVE_INBOX_STATE_DIR:
+            target = Path(ia.STATE_DIR)
+        else:
+            target = Path(tempfile.mkdtemp(prefix="test-engine-keeper-inbox-"))
+            atexit.register(shutil.rmtree, target, True)
+    monkeypatch.setattr(ia, "STATE_DIR", target)
+    return target
 
 
 def memory_feeds() -> dict:
@@ -434,7 +463,7 @@ def turn_receipt(*results: dict, mid: str = "u2") -> dict:
     return {"message_uuid": mid, "completed": True, "status": "completed", "results": [dict(r) for r in results]}
 
 
-def a_conductor_on_a_background_task(monkeypatch, start: float, *, again=None):
+def a_conductor_on_a_background_task(monkeypatch, start: float, *, again=None, state_dir: Path | None = None):
     """A keeper process on a memory store with a real Switchboard: one watched Conductor started on its launch, whose
     turn ends idle on a background task (the host's record), decided after the handover grace; every ring through the
     inbox's real ring. ``again()``: runs between two passes of the same keeper (a table changed under it), then a
@@ -443,6 +472,7 @@ def a_conductor_on_a_background_task(monkeypatch, start: float, *, again=None):
     from engine.switchboard import watches as W
     from test_engine_watches import CLAUDE, QUICK, card, row
     s, _ = wired()
+    inbox_dir = _isolate_inbox_state(monkeypatch, state_dir)
     monkeypatch.setattr(ia, "seats", lambda: s)
     s.hand_over("inbox", to=A, now=start - 3600)
     s.hand_over("primary", to=P, title="Manager-Session-346", ending="adopted", tell=False, now=start - 3600)
@@ -451,7 +481,8 @@ def a_conductor_on_a_background_task(monkeypatch, start: float, *, again=None):
                                     "id": "root-demo", "registry": [row(1, COND)], "children": []}
     rings: list = []
     k = keeper(s, meta={"feeds": feeds},
-               switchboard={"ring": lambda w, r, now: rings.append(r) or ia.ring(w, r, now=now, words=lambda t: (0, "")),
+               switchboard={"ring": lambda w, r, now: rings.append(r) or ia.ring(
+                                w, r, now=now, state_dir=inbox_dir, words=lambda t: (0, "")),
                             "settle": lambda now: {}, "restarts": lambda: [],
                             "stall": lambda target, now: {"stalled": False, "why": "active"}})
     k.run_pass(start - 20)                                    # the process's first pass: its table read, Meta's cursors
@@ -521,7 +552,8 @@ ENDED_DONE = {"owner": "host", "state": "ready", "generation": 3, "last_input_uu
               "native_session_state": "idle", "native_state_required": True}   # a turn ended: nothing in the background
 
 
-def a_conductor_whose_session_goes(monkeypatch, start: float, *, record: dict, lands: bool, archived_after):
+def a_conductor_whose_session_goes(monkeypatch, start: float, *, record: dict, lands: bool, archived_after,
+                                     state_dir: Path | None = None):
     """A keeper process on a memory store with a real Switchboard, passing every five seconds as the service does: one
     watched Conductor of a quick program, started on its launch, whose turn ends as the host's ``record`` says (and,
     when it ``lands``, after it wrote its Result: quick_state done naming its Result socket, the socket's heading);
@@ -531,6 +563,7 @@ def a_conductor_whose_session_goes(monkeypatch, start: float, *, record: dict, l
     from engine.switchboard import watches as W
     from test_engine_watches import CLAUDE, QUICK, card, row
     s, _ = wired()
+    inbox_dir = _isolate_inbox_state(monkeypatch, state_dir)
     monkeypatch.setattr(ia, "seats", lambda: s)
     s.hand_over("inbox", to=A, now=start - 3600)
     s.hand_over("primary", to=P, title="Manager-Session-346", ending="adopted", tell=False, now=start - 3600)
@@ -540,7 +573,8 @@ def a_conductor_whose_session_goes(monkeypatch, start: float, *, record: dict, l
     feeds["records"].roots[PROG] = root
     rings: list = []
     k = keeper(s, meta={"feeds": feeds},
-               switchboard={"ring": lambda w, r, now: rings.append(r) or ia.ring(w, r, now=now, words=lambda t: (0, "")),
+               switchboard={"ring": lambda w, r, now: rings.append(r) or ia.ring(
+                                w, r, now=now, state_dir=inbox_dir, words=lambda t: (0, "")),
                             "settle": lambda now: {}, "restarts": lambda: [],
                             "stall": lambda target, now: {"stalled": False, "why": "active"}})
     k.run_pass(start - 20)                                    # the process's first pass: its table read, Meta's cursors
@@ -631,6 +665,7 @@ def test_a_wake_of_a_finished_conductor_rings_no_old_finish_and_a_new_finish_sti
     from engine.switchboard import watches as W
     from test_engine_watches import CLAUDE, QUICK, card, row
     s, _ = wired()
+    inbox_dir = _isolate_inbox_state(monkeypatch)
     monkeypatch.setattr(ia, "seats", lambda: s)
     s.hand_over("inbox", to=A, now=T0 - 3600)
     s.hand_over("primary", to=P, title="Manager-Session-348", ending="adopted", tell=False, now=T0 - 3600)
@@ -643,7 +678,8 @@ def test_a_wake_of_a_finished_conductor_rings_no_old_finish_and_a_new_finish_sti
     listed(monkeypatch, records)
     rings: list = []
     k = keeper(s, meta={"feeds": feeds},
-               switchboard={"ring": lambda w, r, now: rings.append(r) or ia.ring(w, r, now=now, words=lambda t: (0, "")),
+               switchboard={"ring": lambda w, r, now: rings.append(r) or ia.ring(
+                                w, r, now=now, state_dir=inbox_dir, words=lambda t: (0, "")),
                             "settle": lambda now: {}, "restarts": lambda: [],
                             "stall": lambda target, now: {"stalled": False, "why": "active"}})
     host = feeds["claude"]
@@ -768,7 +804,7 @@ def opencode_card_world(monkeypatch, ends):
 
 
 def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str, ends, waited_on: bool = False,
-                                      later: int = 0):
+                                      later: int = 0, state_dir: Path | None = None):
     """A keeper process on a memory store with a real Switchboard (each pass: Meta.step, then Switchboard.step): one
     watched Conductor of a quick program, started on its launch, takes a message from inside its program (cause peer,
     as [ap:FEJ9TL]-004's last input was) and ends its turn as ``ends`` scripts it on its card (P3 [ap:Y1I5DT] E2.1):
@@ -783,6 +819,7 @@ def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str,
     from test_engine_watches import CLAUDE, QUICK, card, row, session, user
     claude = target.startswith("cc-")
     s, _ = wired()
+    inbox_dir = _isolate_inbox_state(monkeypatch, state_dir)
     monkeypatch.setattr(ia, "seats", lambda: s)
     s.hand_over("inbox", to=A, now=start - 3600)
     s.hand_over("primary", to=P, title="Manager-Session-348", ending="adopted", tell=False, now=start - 3600)
@@ -802,7 +839,7 @@ def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str,
 
     def ring(w, r, now):
         rings.append(r)
-        return ia.ring(w, r, now=now, words=lambda t: (0, ""))
+        return ia.ring(w, r, now=now, state_dir=inbox_dir, words=lambda t: (0, ""))
     k = keeper(s, meta={"feeds": feeds}, switchboard={"ring": ring, "settle": lambda now: {}, "restarts": lambda: [],
                                                       "stall": lambda target, now: {"stalled": False, "why": "active"}})
     k.run_pass(start - 20)                                    # the process's first pass: its table read, Meta's cursors
@@ -942,6 +979,32 @@ def test_an_error_stop_of_a_program_dan_waits_on_rings_at_once_and_an_interrupt_
     (ring,) = rings
     assert (ring["kind"], ring["event"], ring["class"]) == (phase, verdict[0], verdict[2])
     assert policy.waited_on(s.store, PROG) is waited_on
+
+
+def test_keeper_real_ring_and_batch_log_writes_resolve_to_private_state_dir(tmp_path, monkeypatch):
+    """Attributable isolation proof (Desk-420 DR-005 item 2 / wall-clock pass 18): the real oc_inbox_agent.log_event
+    writer invoked via oc_inbox_agent.ring and engine.seats.batch._log lands its [ap:DEMO01] JSONL records in a private
+    destination both under conftest and when a helper runs without conftest isolation."""
+    import oc_inbox_agent as ia
+
+    # 1. Explicit private destination: both ring (in/urgent) and batch._log (composed/batched) land in private log.jsonl.
+    private_dir = tmp_path / "private-inbox"
+    a_conductor_after_a_peers_message(monkeypatch, T0, target=OC, ends=transcript(T0, INPUT_TOO_LARGE),
+                                      waited_on=True, state_dir=private_dir)
+    assert ia._dir(None) == private_dir
+    rows = [json.loads(line) for line in (private_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+    events = [r["event"] for r in rows]
+    assert "in" in events and "urgent" in events
+    assert any(r.get("program") == PROG and r.get("at") == T0 + 91.0 for r in rows)
+
+    # 2. Simulated no-conftest call (ia.STATE_DIR pointing at the live default): helper still redirects off live state.
+    monkeypatch.setattr(ia, "STATE_DIR", _LIVE_INBOX_STATE_DIR)
+    a_conductor_after_a_peers_message(monkeypatch, T0, target=OC, ends=transcript(T0, INPUT_TOO_LARGE))
+    resolved = Path(ia._dir(None)).resolve()
+    assert resolved != _LIVE_INBOX_STATE_DIR
+    fallback_rows = [json.loads(line) for line in (resolved / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["event"] for r in fallback_rows] == ["in", "held"]
+    assert fallback_rows[0]["program"] == PROG and fallback_rows[0]["at"] == T0 + 91.0
 
 
 def test_a_store_on_disk_shares_the_heartbeat_with_a_cli_reader(tmp_path):
