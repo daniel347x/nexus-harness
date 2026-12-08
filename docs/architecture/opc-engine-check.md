@@ -1,14 +1,14 @@
 # Engine minute check, background-job watch, and daily pass
 
-**Beacon tags:** `opc-engine` (14 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
+**Beacon tags:** `opc-engine` (16 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
 
-**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 35 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
+**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 40 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
 
 For how published `origin/main` code reaches scripts, timers, startup-pinned daemons, and commit-addressed root installs (`/usr/local/lib/oc-tripwire/commits/<C>`, `/usr/local/lib/oc-memory-cap/commits/<C>`), see `docs/architecture/opc-runtime-code.md`. For program cards and `Owed` lines (`oc.sh card`, `oc.sh starred`), see `docs/program-cards.md`.
 
 ## 1. Two-phase minute check and daily pass
 
-Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 35 `JOBS` rows (systemd state only, zero Git reads per minute), updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
+Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 40 `JOBS` rows (systemd and component readings, zero Git history reads per minute), retries and repairs Tailscale if needed, updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
 
 ```mermaid
 flowchart TB
@@ -25,12 +25,13 @@ flowchart TB
             KRead --> KJudge --> KAdv --> KSend
         end
 
-        subgraph Phase2["Phase 2: 35 Background JOBS (runs after keeper word is out)"]
-            JRead["job_readings(known): 26 systemd-backed jobs + 9 answers probes"]
+        subgraph Phase2["Phase 2: 40 Background JOBS (runs after keeper word is out)"]
+            JRead["job_readings(known): 26 systemd-backed jobs + 14 answer rows"]
+            TS["repair_tailscale: pause, reread, repair a down service or missing Serve entry, verify; journal every action"]
             JJudge["judge_jobs() -> _job_verdict() per Job"]
             Tab["replace_workspace_tab() once per episode if workflowy-tab requests launch"]
             JTell["_tell_jobs(): advance() per job -> _within_cap(MANAGER_CAP=1500) -> send() -> _settle()"]
-            JRead --> JJudge --> Tab --> JTell
+            JRead --> TS --> JJudge --> Tab --> JTell
         end
 
         Save["remember(new) atomic write to engine-check.json (skipped on --dry-run)"]
@@ -106,7 +107,7 @@ flowchart TB
     TimerCheck -- "no" --> OkTmr["state='ok' (last good run or no run yet -> closes open outage / recovery)"]
 ```
 
-## 3. `JOBS` inventory (35 rows in `scripts/oc_engine.py`)
+## 3. `JOBS` inventory (40 rows in `scripts/oc_engine.py`)
 
 | Category | Count | Units in `JOBS` | Probe / verdict path |
 |---|---:|---|---|
@@ -118,6 +119,15 @@ flowchart TB
 | Real-answer watchdogs (`WATCHDOG_ANSWERS`) | 5 | `opencode`, `claude-host`, `claude-host-health`, `nexus-daemon`, `workflowy-tab` | `answer()` within `REAL_ANSWER_WAIT` (5 s), `FAILING_AFTER`/`CALM_AFTER` (15 m); `claude-host` and `claude-host-health` share one call (`claude-host-health` judges latency; `claude-host` judges `leaks = max(0, processes - live) + overdue + ineligible_overdue` with top 1–2 `collection_refusal` reasons); `workflowy-tab` triggers one `replace_workspace_tab()` per episode |
 | Connection-only ports | 2 | `payload-proxy` (`127.0.0.1:4097`), `manager-app` (`127.0.0.1:9911`) | TCP connect (`ANSWER_WAIT` 3 s), `STALE_AFTER` (5 m) |
 | Windows task files (`file:`) | 2 | `oc-tripwire-e`, `wsl-backup-watchdog` | File mtime `<= 2 * every + 60s`, `STALE_AFTER` (5 m); missing parent dir returns silent `off` |
+| Windows Tailscale and Serve | 5 | `tailscale`, `tailscale-443`, `tailscale-8501`, `tailscale-8503`, `tailscale-8505` | One `tailscale_read()` within `TAILSCALE_WAIT` (12 s): service, backend, health, online state, Serve config and parallel complete Windows HTTPS GETs (5 s each), plus loopback `/m`; independent five-minute outage/recovery episodes |
+
+`check()` owns Tailscale recovery outside the read-only answer thread. After a failed reading, `repair_tailscale()`
+pauses three seconds and rereads before acting. It restarts a down Windows service/backend and reapplies only missing
+Serve entries, then pauses and verifies; every attempt, result and verification goes to the existing check journal.
+HTTP errors and health warnings alone do not reset a healthy service or restart the App/A100. Windows service-control
+permission errors remain failures. The existing `send()` path tells the primary without Tailscale; its alarm names
+the Cloudflare backup door `https://mgr.example-app.test/m`. This is conversation delivery, not an external phone push,
+and an App outage can make both App doors unreadable. See `docs/REFERENCE.md`, *The engine check*.
 
 `wsl-backup-daily.service` runs the daily base and local Git set, then starts `wsl-backup-library.service` via
 `OnSuccess=` (split `1893df7e`), under the Library unit's own 3-hour limit. The minute check watches both services'

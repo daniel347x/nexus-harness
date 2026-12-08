@@ -1759,6 +1759,27 @@ tripwire halt opens nothing. It never closes or changes a tab. One of these four
 answered for five minutes is down, told once. Answering is not health: their own status commands are the daily pass's to
 read. `oc.sh engine status` lists every job not ok.
 
+The same minute check reads **Windows Tailscale and the actual Serve pages**: the Windows service, `BackendState`,
+health warnings, desktop online state, the four expected Serve mappings, and complete HTTPS GETs of the Manager
+App's `/m` and ports 8501, 8503 and 8505. Windows curl verifies TLS and finishes each body within five seconds.
+One shared parallel reading supplies five independent rows (`tailscale`, `tailscale-443`, `tailscale-8501`,
+`tailscale-8503`, `tailscale-8505`), so a broken dashboard never hides a later App outage. The 443 row also reports
+a Windows loopback `/m` GET, to distinguish an App failure from the Serve path. These rows reuse the existing
+five-minute sustained-outage rule and one recovery, not the other real-answer watchdogs' fifteen-minute window.
+A failure is retried after three seconds; a still-down service or backend gets `Restart-Service Tailscale`, and a
+missing Serve entry gets `tailscale serve --bg --yes --https=PORT http://127.0.0.1:TARGET`. Every attempt and outcome
+is logged to `journalctl -u oc-engine-check`; after repairs it pauses three seconds and verifies again. A health
+warning alone or a failing App/A100 backend is reported, not treated as permission to restart that app or a healthy
+Tailscale service. An existing different Serve target is reported, not overwritten. A failed Windows permission
+check remains unhealthy; service-control rights must be supplied on Windows if needed. Dry runs and tripwire halts
+perform no repairs.
+
+Tailscale alarms use the existing at-once primary-Manager notice, whose local delivery does not use the tailnet.
+Dan can read it at **https://mgr.example-app.test/m**, the existing Cloudflare backup door, without Tailscale.
+This is not an iPhone push notification, and if the App itself is down the backup door cannot show its conversation
+either. No email or phone-push transport is configured here. The check is a fresh process each minute from published
+`origin/main`: pushing the change activates it on the next timer look; no keeper or App restart is required.
+
 **Capture before a restart** (`oc.sh engine capture`, `oc.sh engine restart`, `scripts/engine/capture.py`; Dan's
 authorization [ap:16HJLP], after a restart lost what a hung keeper was stuck on, [ap:NQ8WW9]). `oc.sh engine run` arms
 the keeper before its first pass (its first journal line says so, or why not): on SIGUSR2, `faulthandler` writes every

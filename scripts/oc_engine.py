@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
@@ -420,6 +421,9 @@ JOBS = (
     Job("payload-proxy", "the payload proxy for OpenCode provider traffic, 127.0.0.1:4097, continuous",
         answers="127.0.0.1:4097"),
     Job("manager-app", "the Manager App, desktop and phone, 127.0.0.1:9911, continuous", answers="127.0.0.1:9911"),
+    Job("tailscale", "Windows Tailscale service, backend and health, every minute", answers="tailscale"),
+    *(Job(f"tailscale-{port}", f"Tailscale Serve HTTPS on {port}, every minute", answers="tailscale")
+      for port in ("443", "8501", "8503", "8505")),
     Job("claude-host", "the Claude processes not host-owned or overdue for collection, every minute",
         answers="claude-host"),
     Job(CLAUDE_HEALTH, "the Claude Code host, which supervises the native sessions, continuous", answers="claude-host"),
@@ -447,6 +451,13 @@ CLAUDE_REFUSAL_TOP = 2       # top collection_refusal reasons named beside stran
 CLAUDE_REFUSAL_CHARS = 120   # max characters per refusal reason so alarms stay comfortably under MANAGER_CAP
 WORKSPACE_TAB = "workflowy-tab"   # Dan's workspace tab ([ap:CJAZVV]): the broker's pages through the workspace seam
 WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host", WORKSPACE_TAB)
+TAILSCALE = "/mnt/c/Program Files/Tailscale/tailscale.exe"
+WINDOWS_POWERSHELL = "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe"
+WINDOWS_CURL = "/mnt/c/WINDOWS/System32/curl.exe"
+TAILSCALE_HOST = "workstation1.tailnet42a.ts.net"
+TAILSCALE_SERVE = {"443": 9911, "8501": 8501, "8503": 8503, "8505": 8505}
+TAILSCALE_WAIT = 12.0          # one shared, parallel Windows reading; each subprocess also has its own deadline
+TAILSCALE_PAUSE = 3.0          # recheck before a repair, and after it, rather than resetting a passing service
 PROC = Path("/proc")
 # systemd's own record of a run's end, by its catalogued message ids (sd-messages.h), never by the words it logs:
 SUCCEEDED = {False: "7ad2d189f7e94e70a38c781354912448",   # a system unit: "Deactivated successfully"
@@ -522,18 +533,168 @@ def export_positions() -> dict:
         return {"error": f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"}
 
 
+def _tailscale_command(argv: list[str], *, timeout: float = 8.0) -> dict:
+    """One bounded Windows command; recover WSL interop for the system timer, which has no login-shell environment."""
+    env = dict(os.environ)
+    interop = env.get("WSL_INTEROP")
+    if not interop or not Path(interop).exists():
+        candidates = [Path("/run/WSL/1_interop"), *sorted(Path("/run/WSL").glob("*_interop"))]
+        interop = next((str(path) for path in candidates if path.exists()), None)
+    if interop:
+        env["WSL_INTEROP"] = interop
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+        # Neither an HTTP body nor Tailscale's AuthURL / peer keys may escape onto the alarm or action log.
+        return {"code": done.returncode, "text": done.stdout.strip(),
+                "error": f"exit {done.returncode}" if done.returncode else None}
+    except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+        return {"code": None, "text": "", "error": type(error).__name__}
+
+
+# @beacon[
+#   id=oc-engine@tailscale_read,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The minute check's one shared Windows Tailscale snapshot: service state, backend and health, persistent Serve handlers, and complete HTTPS GETs through all four tailnet addresses. Windows curl verifies TLS and finishes each body within five seconds; a separate loopback /m GET distinguishes an App failure. Independent JOBS rows keep one broken dashboard from hiding a later Manager App outage. Reads only; never copies authentication or peer data into check memory.,
+# ]
+def tailscale_read() -> dict:
+    """Read the desktop's Tailscale and Serve path, not just listening ports. No request or body goes to a model."""
+    commands = {
+        "service": [WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'; (Get-Service -Name Tailscale).Status.ToString()"],
+        "status": [TAILSCALE, "status", "--json"],
+        "config": [TAILSCALE, "serve", "status", "--json"],
+    }
+    urls = {port: f"https://{TAILSCALE_HOST}" + ("" if port == "443" else f":{port}")
+                 + ("/m" if port == "443" else "/") for port in TAILSCALE_SERVE}
+    for key, url in {**urls, "local": "http://127.0.0.1:9911/m"}.items():
+        commands[key] = [WINDOWS_CURL, "--silent", "--show-error", "--noproxy", "*", "--max-time", "5",
+                         "--output", "NUL", "--write-out", "%{http_code}", url]
+    with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+        pending = {key: pool.submit(_tailscale_command, argv) for key, argv in commands.items()}
+        read = {key: future.result() for key, future in pending.items()}
+
+    def document(key):
+        try:
+            value = json.loads(read[key]["text"]) if not read[key]["error"] else None
+            if isinstance(value, dict):
+                return value
+        except (ValueError, TypeError):
+            pass
+        return None
+
+    def http(key):
+        result = read[key]
+        code = int(result["text"]) if result["text"].isdigit() else None
+        return {"ok": not result["error"] and code == 200, "status": code, "error": result["error"]}
+
+    status, config = document("status"), document("config")
+    if config is not None and any(not isinstance(config.get(key, {}), dict) for key in ("TCP", "Web")):
+        config = None
+    service = read["service"]["text"] if not read["service"]["error"] else None
+    backend = status.get("BackendState") if status is not None else None
+    health = status.get("Health") if status is not None else None
+    faults = []
+    if service != "Running":
+        faults.append(f"Windows service {service or 'unreadable'}")
+    if backend != "Running":
+        faults.append(f"BackendState {backend or 'unreadable'}")
+    if status is None or "Health" not in status or (health is not None and not isinstance(health, list)):
+        faults.append("health unreadable")
+    elif health:
+        faults.append("health: " + "; ".join(" ".join(str(item).split())[:240] for item in health))
+    self_status = status.get("Self") if status is not None else None
+    if not isinstance(self_status, dict) or self_status.get("Online") is not True:
+        faults.append("desktop not online in its tailnet")
+    missing, endpoints = [], {}
+    local = http("local")
+    for port, target in TAILSCALE_SERVE.items():
+        tcp = ((config or {}).get("TCP") or {}).get(port) or {}
+        tcp = tcp if isinstance(tcp, dict) else {}
+        web = ((config or {}).get("Web") or {}).get(f"{TAILSCALE_HOST}:{port}") or {}
+        handlers = web.get("Handlers") if isinstance(web, dict) else None
+        handler = handlers.get("/") if isinstance(handlers, dict) else None
+        absent = config is not None and (not tcp.get("HTTPS") or handler is None)
+        if absent:
+            missing.append(port)
+        mapped = bool(tcp.get("HTTPS")) and isinstance(handler, dict) and handler.get("Proxy") == \
+            f"http://127.0.0.1:{target}"
+        response = http(port)
+        said = (f"{urls[port]}: HTTP {response['status'] or 'unavailable'}"
+                + (f" ({response['error']})" if response["error"] else "")
+                + ("" if mapped else "; Serve entry missing" if absent else
+                   "; Serve configuration unreadable" if config is None else "; Serve target differs"))
+        if port == "443":
+            said += f"; Windows loopback /m: HTTP {local['status'] or 'unavailable'}"
+            if local["error"]:
+                said += f" ({local['error']})"
+        endpoints[port] = {**response, "ok": mapped and response["ok"], "said": said}
+    return {"ok": not faults, "said": "; ".join(faults) if faults else
+            "Windows Tailscale service Running; BackendState Running; health clear; desktop online",
+            "service_state": service, "backend_state": backend, "missing": missing,
+            "urls": endpoints, "local_app": local}
+
+
+# @beacon[
+#   id=oc-engine@repair_tailscale,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Extend the existing minute check with Tailscale recovery, never a new daemon: pause and reread a failed snapshot, restart a down Windows service/backend and restore only absent Serve entries, log each attempt and outcome to the existing journal, pause and verify again. A healthy service, a health warning alone, an App error or a dashboard error does not restart anything. Dry runs only describe the proposed recheck; existing alarm and recovery delivery stays the owner.,
+# ]
+def repair_tailscale(seen: dict, *, dry_run: bool = False) -> dict:
+    """Retry a failed Windows reading before healing; keep every attempted action on the returned snapshot and journal."""
+    if seen.get("ok") and all(row.get("ok") for row in seen["urls"].values()):
+        return seen
+    if dry_run:
+        return {**seen, "said": seen["said"] + "; dry run: would pause, recheck and repair a down service or missing entry"}
+
+    def log(action, **facts):
+        record = {"at": _at(time.time()), "action": action, **facts}
+        print("TAILSCALE WATCH " + json.dumps(record, ensure_ascii=False), flush=True)
+        return record
+
+    log("retry after a failed Tailscale or Serve reading", pause_s=TAILSCALE_PAUSE)
+    time.sleep(TAILSCALE_PAUSE)
+    current = tailscale_read()
+    actions = []
+    service, backend = current.get("service_state"), current.get("backend_state")
+    commands = []
+    if (service is not None and service != "Running") or (backend is not None and backend != "Running"):
+        commands.append(("restart the down Windows Tailscale service or backend",
+                         [WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
+                          "$ErrorActionPreference='Stop'; Restart-Service -Name Tailscale -ErrorAction Stop"]))
+    for port in current.get("missing") or []:
+        commands.append((f"restore Tailscale Serve HTTPS on {port}",
+                         [TAILSCALE, "serve", "--bg", "--yes", f"--https={port}",
+                          f"http://127.0.0.1:{TAILSCALE_SERVE[port]}"]))
+    for action, argv in commands:
+        log(action, outcome="attempting")
+        done = _tailscale_command(argv, timeout=15.0)
+        actions.append(log(action, outcome="failed" if done["error"] else "completed",
+                           code=done["code"], error=done["error"]))
+    if commands:
+        log("verify Tailscale after repairs", pause_s=TAILSCALE_PAUSE)
+        time.sleep(TAILSCALE_PAUSE)
+        current = tailscale_read()
+        log("Tailscale repair readback", service_ok=current["ok"],
+            urls_ok={port: row["ok"] for port, row in current["urls"].items()})
+    summary = "; ".join(f"{row['action']}: {row['outcome']}" for row in actions)
+    return {**current, "actions": actions, "said": current["said"] + (f"; {summary}" if summary else "")}
+
+
 # @beacon[
 #   id=oc-engine@answer,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Observe component answers for the external minute check: OpenCode info, daemon control, broker pages, and host health with one paged live Claude inventory counting live excess, policy-overdue eligible owners, and settled unblocked ineligible sessions past threshold plus cadence (with top collection_refusal reasons) for separate latency and leak verdicts. The two Claude rows share this answer; no per-Neon state scan is requested here. job_readings bounds the whole answer through its read thread. Other ports stay connection-only and task files use mtimes; this reader never closes or restarts execution.,
+#   comment=Observe component answers for the external minute check: one shared Windows Tailscale/Serve HTTP snapshot, OpenCode info, daemon control, broker pages, and host health with one paged live Claude inventory counting live excess and overdue owners for separate latency and leak verdicts. The Claude rows share one answer, as do the Tailscale rows; no per-Neon state scan is requested. job_readings bounds each complete read. Other ports stay connection-only and task files use mtimes; this reader never closes or restarts execution.,
 # ]
 def answer(job: Job) -> dict:
     """Read a real cheap answer for the four watchdog parts, including full-body latency and count facts (the Claude
     host's, read once a look, is judged by two rows: CLAUDE_HEALTH and claude-host).
 
     job_readings imposes REAL_ANSWER_WAIT over this whole read, not an idle socket timeout. The daemon control GET
-    only observes its snapshot: never POST, drain or restart. Other ports and Windows files retain their old checks.
+    only observes its snapshot: never POST, drain or restart. Tailscale has its shared bounded Windows reading;
+    other ports and Windows files retain their old checks.
     Claude's alarm population is live excess plus settled, unblocked owners past the host's threshold and one
     collection cadence (with no shared collection hold or readback in progress), both collector-eligible (`overdue`)
     and collector-ineligible (`ineligible_overdue`, with the top one or two `collection_refusal` reasons). These are
@@ -546,6 +707,8 @@ def answer(job: Job) -> dict:
     where = job.answers
     started = time.monotonic()
     try:
+        if where == "tailscale":
+            return tailscale_read()
         if where == WORKSPACE_TAB:
             import asyncio
             import oc_workflowy_tab as tab
@@ -766,7 +929,7 @@ def process_cpu(pid: int, expected: dict | None = None) -> dict:
 #   id=oc-engine@job_readings,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Read each JOBS service and its schedule timer (its own by default, the parent's for an OnSuccess oneshot), reading journal runs only while that timer is active. Answer rows share one bounded probe per address; OpenCode CPU uses the answering or remembered PID. No invented child timer or continuous-service requirement for a chained job.,
+#   comment=Read each JOBS service and its own or parent schedule timer, reading journal runs only while that timer is active. Answer rows share one bounded probe per address, including all five Tailscale rows sharing one parallel Windows service/backend/Serve snapshot within TAILSCALE_WAIT. OpenCode CPU uses the answering or remembered PID. No invented child timer or continuous-service requirement for a chained job.,
 # ]
 def job_readings(memory: dict | None = None) -> dict:
     """What systemd says of every job of JOBS → {unit: {service, timer, runs, positions}}: each unit's one reading
@@ -775,7 +938,7 @@ def job_readings(memory: dict | None = None) -> dict:
     watchdog rows → {answer}, a real answer within REAL_ANSWER_WAIT across the complete call. OpenCode CPU comes from
     proc using the answering PID, or the previous identity if its API is hung. Other parts retain twice ANSWER_WAIT.
     Rows that answer at one place share its one answer: the Claude host is asked once a look, and claude-host and
-    CLAUDE_HEALTH each judge that answer."""
+    CLAUDE_HEALTH each judge that answer. The five Tailscale rows share one TAILSCALE_WAIT reading."""
     memory = memory or {}
     readings, heard_at = {}, {}
     for job in JOBS:
@@ -784,7 +947,8 @@ def job_readings(memory: dict | None = None) -> dict:
             continue
         if job.answers:
             watchdog = job.answers in WATCHDOG_ANSWERS
-            heard = _within(REAL_ANSWER_WAIT if watchdog else 2 * ANSWER_WAIT, lambda job=job: answer(job))
+            wait = TAILSCALE_WAIT if job.answers == "tailscale" else REAL_ANSWER_WAIT if watchdog else 2 * ANSWER_WAIT
+            heard = _within(wait, lambda job=job: answer(job))
             if watchdog and "error" in heard:
                 heard = {"ok": False, "elapsed_s": REAL_ANSWER_WAIT,
                          "said": f"no real answer within {REAL_ANSWER_WAIT:g} s"}
@@ -942,10 +1106,10 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS separate missing units (uninstalled after STALE_AFTER), omitted readings and deliberately disabled schedules. Scheduled oneshots use their own or their parent's timer, never require the service to stay active, and judge journal runs (unit_last_run fallback), failure and calm windows, lateness and export bookmark lag. Continuous services judge stopped or restarted state. Answer rows retain separate Claude latency and leak verdicts (eligible and stranded ineligible overdue owners, top refusal reasons, climb and retelling), one workspace replacement per episode, and port or task-file freshness.,
+#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, and port or task-file freshness. Tailscale service and four HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
-    """One job's verdict: scheduled oneshots use their own or parent's timer and their own service's run outcomes."""
+    """One job's verdict; Tailscale's independent service and HTTPS rows share a reading, never an outage episode."""
     from engine.seats.health import STALE_AFTER
     service, timer, runs = seen.get("service") or {}, seen.get("timer") or {}, seen.get("runs") or {}
     switch = timer if job.every else service       # scheduled jobs: own or parent timer; continuous jobs: service
@@ -964,6 +1128,11 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
         heard = seen.get("answer") or {"off": "not read at this look"}
         if "off" in heard:
             return said("off", heard["off"])
+        if job.answers == "tailscale":
+            carry["answer"] = heard
+            if job.unit != "tailscale":
+                heard = (heard.get("urls") or {}).get(job.unit.removeprefix("tailscale-")) or {
+                    "ok": False, "said": heard.get("error") or heard.get("said") or "Tailscale HTTPS reading unavailable"}
         watchdog = job.answers in WATCHDOG_ANSWERS
         if watchdog:
             carry["answer"] = heard
@@ -1313,7 +1482,8 @@ def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str
 
 def job_alarm_text(job: Job, outage: dict, now: float, *, again: bool = False) -> str:
     """One job's alarm: what is wrong since when, and where to look. The Claude count's says when it tells again, and
-    told again (``again``: CLAUDE_PROCESS_EXCESS above the leaks it last told) leads with the rise."""
+    told again (``again``: CLAUDE_PROCESS_EXCESS above the leaks it last told) leads with the rise. Tailscale names the
+    independent Cloudflare door and the existing journal of retries and repairs."""
     user = " --user" if job.user else ""
     look = ("Look: its row on ✅ A HEALTHY SYSTEM [ap:813C0E]: its read-only check, and the guide that brings it back"
             if job.answers else
@@ -1321,7 +1491,11 @@ def job_alarm_text(job: Job, outage: dict, now: float, *, again: bool = False) -
             f"systemctl{user} status {job.unit}"
             if outage["kind"] == "uninstalled" else
             f"Look: journalctl{user} -u {job.unit} -n 50 --no-pager · systemctl{user} status {job.unit}"
-            + (f" · {LAUNCHER} export status" if job.bookmark else "") + " · its row on ✅ A HEALTHY SYSTEM [ap:813C0E]")
+             + (f" · {LAUNCHER} export status" if job.bookmark else "") + " · its row on ✅ A HEALTHY SYSTEM [ap:813C0E]")
+    if job.answers == "tailscale":
+        look = ("Look: oc.sh engine status · journalctl -u oc-engine-check --no-pager · Tailscale guide [ap:G4HIZ0]. "
+                "Use https://mgr.example-app.test/m without Tailscale; Splashtop is the other way to the desktop. "
+                "The check retries and repairs a down Tailscale service or missing Serve entry, not the App or A100.")
     facts = outage.get("facts") or {}
     count, base = facts.get("leaks"), facts.get("baseline") or {}
     head = f"BACKGROUND JOB {outage['kind'].upper()}: {job.unit} ({job.what}): "
@@ -1514,7 +1688,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms (including uninstalled JOBS units after STALE_AFTER) and one recovery through the primary's at-once path. Real replies and broker pages reuse FAILING_AFTER and CALM_AFTER; Claude health judges latency and its count row judges live excess plus eligible and stranded ineligible overdue owners (naming top refusal reasons), retelling only for additional leaks. Workspace replacement, other jobs and OpenCode CPU retain their existing machinery. Only engine-check.json is written; no restart or store mutation. Dry-run changes and opens nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's one shared snapshot is retried and, when still down or missing Serve entries, repaired and verified before its five independent rows are judged. Every repair is journalled; no keeper, App or host restart or store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
@@ -1522,7 +1696,7 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
     ([(unit, alarm · recovery)]: an alarm told again is an alarm), jobs_sent}. ``world`` (tests) passes the unit's
     reading (``unit``) and the jobs' (``jobs``), what is read from systemd or real-answer probes. Prior job memory
     supplies the CPU baseline and the same stored job verdict machinery carries count trends, the count told and
-    sustained trouble; no second alarm path."""
+    sustained trouble; no second alarm path. Tailscale recovery runs here, outside the read-only answer thread."""
     world = world or {}
     now = time.time() if now is None else now
     with _alone() as alone:
@@ -1543,7 +1717,12 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
         # The background jobs, once the keeper's word is out: nothing they read (journalctl, the exporter's Git on E:)
         # can delay or stop it.
         known = memory.get("jobs") or {}
-        jobs = judge_jobs(now, world["jobs"] if "jobs" in world else job_readings(known), halt, known)
+        readings = world["jobs"] if "jobs" in world else job_readings(known)
+        tailscale = (readings.get("tailscale") or {}).get("answer") or {}
+        if not halt and "urls" in tailscale:
+            healed = repair_tailscale(tailscale, dry_run=dry_run)
+            readings = {**readings, **{job.unit: {"answer": healed} for job in JOBS if job.answers == "tailscale"}}
+        jobs = judge_jobs(now, readings, halt, known)
         for unit, row in list(jobs.items()):
             if row.get("launch"):        # the workspace tab row: none registered, this episode's one replacement owed
                 jobs[unit] = replace_workspace_tab(now, row, dry_run=dry_run)
