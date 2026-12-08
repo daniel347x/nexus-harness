@@ -14,7 +14,7 @@ import oc_desk
 import oc_usage_wake as wake
 from memory.gitwriter import MemoryWriter
 from oc_export_git import Repo
-from test_mem_desk import (cfg, draft, caller, args, commit_ruling, H1_OPERATIONS,
+from test_mem_desk import (cfg, draft, caller, args, commit_ruling, _seed_commit, H1_OPERATIONS,
                            h1_merge_case, h1_interleave)  # noqa: F401
 
 RID = "DR-20261204-100"
@@ -23,11 +23,12 @@ STAMP = "2026-12-04T12:00:00Z"
 
 def save_report(cfg, path, report):
     message = "Seed a saved report."
-    def prepare(repo):
-        ruling = oc_desk.formats.parse_ruling_file(repo.show(path))
-        ruling["report"] = deepcopy(report)
-        return {path: oc_desk.formats.render_ruling(ruling).encode()}, message
-    MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit(prepare, message)
+    ruling = oc_desk.formats.parse_ruling_file(Repo(Path(cfg["nexus_data"])).show(path))
+    mw = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    req = mw.submit("report", f"report:{ruling['id']}:seed",
+                    {"ruling_id": ruling["id"], "path": path, "report": deepcopy(report), "message": message},
+                    dedupe=False)
+    mw.complete(req["id"])
 
 
 def seed(cfg, draft, rid=RID, outcome="to-dan", report=None, **extra):
@@ -35,8 +36,7 @@ def seed(cfg, draft, rid=RID, outcome="to-dan", report=None, **extra):
     if "title" in extra:
         ruling = oc_desk.formats.parse_ruling_file(Repo(Path(cfg["nexus_data"])).show(path))
         ruling["title"] = extra["title"]
-        MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit(
-            {path: oc_desk.formats.render_ruling(ruling).encode()}, "Seed the requested title.")
+        _seed_commit(cfg, {path: oc_desk.formats.render_ruling(ruling).encode()}, "Seed the requested title.")
     if report is not None:
         save_report(cfg, path, report)
     return path
@@ -472,11 +472,14 @@ def test_card_error_and_failed_record_write_do_not_stop_the_next_card(
         cfg, draft, runtime, product_explain, capsys):
     seed(cfg, draft)
     seed(cfg, draft, rid="DR-20261204-101")
+    real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
     class Writer:
-        def commit(self, prepare, message):
-            if RID in message:
+        def submit(self, kind, key, payload, **kw):
+            if RID in str(payload.get("message", "")) or payload.get("ruling_id") == RID:
                 raise OSError("Cannot save the failure.")
-            return MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit(prepare, message)
+            return real.submit(kind, key, payload, **kw)
+        def complete(self, request_id, **kw):
+            return real.complete(request_id, **kw)
     def pages(dock):
         if not runtime.doors:
             runtime.doors.append(("failed card",))

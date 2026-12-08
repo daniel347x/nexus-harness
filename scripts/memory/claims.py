@@ -22,10 +22,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from oc_export_git import Repo
 from memory import formats, quote, seats, store
-from memory.gitwriter import MemoryWriter
-from published_source import stable_entry
+from memory.gitwriter import MemoryWriter, Queued, RequestFailed
+from published_source import latest_published_root, stable_entry
 
 REPO = Path(__file__).resolve().parents[2]
+_DEFAULT_REPO = REPO
 NY = ZoneInfo("America/New_York")
 KINDS = {"decision", "priority", "rule", "plan", "circumstance", "idea"}
 SCOPES = {"one-off", "time-bounded", "standing"}
@@ -243,10 +244,10 @@ def _message(subject: str, reason: str, by: str) -> str:
 #   id=memory-claims@cmd_claim_add,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Writes verified level-4 claims for the claim writer or a terminal; inside MemoryWriter's writer.lock calls read_topics (1 git show per topic file) and then loops current_repo.ls_files + current_repo.show a second time to allocate CLM-YYYYMMDD-NNN ids before one exact-path commit.,
+#   comment=Writes verified level-4 claims for the claim writer or a terminal: verifies quotations against the index before submit, then persists a durable claim request through MemoryWriter whose pure applier reads HEAD topics, allocates CLM-YYYYMMDD-NNN ids, and commits exact topic files.,
 # ]
 def cmd_claim_add(args, cfg) -> int:
-    """Prepare and allocate after locked recovery; validate each draft independently."""
+    """Verify quotations against the index, then commit through a durable claim request."""
     dry = getattr(args, "dry_run", False)
     category = seats.caller_category() if dry else _allowed(args)
     if category is None:
@@ -260,47 +261,50 @@ def cmd_claim_add(args, cfg) -> int:
         raise ValueError("a claim draft needs a claims list")
     repo, now = _repo(cfg), _now()
     by = _written_by(category) if category in {"terminal", "claim-writer"} else category
-    accepted, refused, superseded = [], [], []
+    topics = read_topics(repo)
+    existing = {item["id"]: item for item in _all_claims(topics)}
+    prepared_entries, refused = [], []
+    preview_accepted, preview_superseded = [], []
+    for n, draft in enumerate(payload["claims"], 1):
+        try:
+            claim = _prepare_claim(args.store, draft, topics, existing, now=now, by=by, run=run)
+        except (ValueError, TypeError, KeyError) as error:
+            reason = str(error)
+            if "quotation" not in reason.lower():
+                reason = "quotation draft refused: " + reason
+            refused.append({"item": n, "heading": draft.get("heading") if isinstance(draft, dict) else None,
+                            "reason": reason})
+            continue
+        slug = claim["topic"]
+        if slug not in topics:
+            header = "\n".join(line if line.startswith(">") else "> " + line
+                               for line in str(draft["topic_header"]).splitlines())
+            topics[slug] = {"title": draft["topic_title"], "header": header, "claims": []}
+        prepared_entries.append({
+            "item": n,
+            "claim": claim,
+            "topic_title": draft.get("topic_title"),
+            "topic_header": draft.get("topic_header"),
+        })
+        preview_accepted.append(claim)
+        topics[slug]["claims"].append(claim)
+        for ident in claim["supersedes"]:
+            old = existing[ident]
+            old["state"] = "superseded"
+            old["superseded_by"] = claim
+            preview_superseded.append(ident)
 
-    def prepare(current_repo: Repo) -> tuple[dict[str, bytes], str]:
-        # On a write, MemoryWriter invokes this only after recovering any
-        # intent, with its export lock still held. Read the topics here too,
-        # so appending to a recovered topic cannot overwrite its lost claims.
-        topics = read_topics(current_repo)
-        existing = {item["id"]: item for item in _all_claims(topics)}
-        changed = set()
-        for n, draft in enumerate(payload["claims"], 1):
-            try:
-                claim = _prepare_claim(args.store, draft, topics, existing, now=now, by=by, run=run)
-            except (ValueError, TypeError, KeyError) as error:
-                reason = str(error)
-                if "quotation" not in reason.lower():
-                    reason = "quotation draft refused: " + reason
-                refused.append({"item": n, "heading": draft.get("heading") if isinstance(draft, dict) else None,
-                                "reason": reason})
-                continue
-            slug = claim["topic"]
-            if slug not in topics:
-                header = "\n".join(line if line.startswith(">") else "> " + line
-                                   for line in str(draft["topic_header"]).splitlines())
-                topics[slug] = {"title": draft["topic_title"], "header": header, "claims": []}
-            accepted.append(claim)
-            topics[slug]["claims"].append(claim)
-            changed.add(slug)
-            for ident in claim["supersedes"]:
-                old = existing[ident]
-                old["state"] = "superseded"
-                # The allocated id is filled below, immediately before the commit.
-                old["superseded_by"] = claim
-                changed.add(old["topic"])
-                superseded.append(ident)
+    accepted, superseded, commit = [], [], None
+    if dry:
+        accepted, superseded = preview_accepted, preview_superseded
         if accepted:
             prefix = f"CLM-{now:%Y%m%d}-"
-            occupied = []
-            for rel in current_repo.ls_files("memory/claims/"):
-                text = current_repo.show(rel) or ""
-                occupied.extend(int(match.group(1)) for match in re.finditer(
-                    rf"^## {prefix}(\d+)(?: ·|$)", text, re.M))
+            occupied = [
+                int(item["id"][len(prefix):])
+                for item in _all_claims(topics)
+                if isinstance(item.get("id"), str) and item["id"].startswith(prefix)
+                and item["id"][len(prefix):].isdigit()
+            ]
             counter = max(occupied, default=0)
             for claim in accepted:
                 counter += 1
@@ -308,18 +312,31 @@ def cmd_claim_add(args, cfg) -> int:
             for item in _all_claims(topics):
                 if isinstance(item.get("superseded_by"), dict):
                     item["superseded_by"] = item["superseded_by"]["id"]
-        files = {}
-        if accepted and not dry:
-            files = {f"memory/claims/{slug}.md": formats.render_topic_file(topics[slug]).encode("utf-8")
-                     for slug in sorted(changed)}
-        subject = f"memory · L4 · {run or 'terminal'} · {len(accepted)} claims ({len(superseded)} supersede)"
-        return files, _message(subject, "oc.sh mem claim add", by)
-
-    commit = None
-    if dry:
-        prepare(repo)  # Preview only: no lock, recovery, intent or write.
-    else:
-        commit = MemoryWriter(repo.path, Path(cfg["state_dir"])).commit(prepare)
+    elif prepared_entries:
+        mw = MemoryWriter(repo.path, Path(cfg["state_dir"]))
+        req = mw.submit(
+            "claim",
+            f"claim:add:{run or 'terminal'}:{_milliseconds(now)}",
+            {
+                "action": "add",
+                "claims": prepared_entries,
+                "day": f"{now:%Y%m%d}",
+                "run": run,
+                "by": by,
+                "reason": "oc.sh mem claim add",
+            },
+        )
+        try:
+            done = mw.complete(req["id"])
+        except Queued as queued:
+            _emit(args, {"queued": True, "request_id": queued.request_id, "identity": queued.identity},
+                  f"queued · {queued.identity}")
+            return 4
+        res = done.get("result") or {}
+        accepted = res.get("accepted") or []
+        refused.extend(res.get("refused") or [])
+        superseded = res.get("superseded") or []
+        commit = None if done.get("commit") in (None, "noop") else done.get("commit")
     data = {"written": [] if dry else accepted, "accepted": accepted, "refused": refused,
             "superseded": superseded, "commit": commit, "dry_run": dry}
     if not dry:
@@ -351,22 +368,35 @@ def _change_claim(args, cfg, operation) -> int:
     ident = getattr(args, "claim_id", None) or args.id
     claim = _find_claim(topics, ident)
     now, by = _now(), _written_by(category)
+    req_payload = {
+        "action": operation,
+        "claim_id": ident,
+        "topic": claim["topic"],
+        "by": by,
+        "message": _message(f"memory · L4 · {ident} · {operation}", f"oc.sh mem claim {operation}", by),
+    }
     if operation == "revoke":
-        claim["state"] = "revoked"
-        claim["revoked"] = {"at": _iso(now), "reason": args.reason,
-                            "by_turn": getattr(args, "by_turn", None)}
+        req_payload.update(at=_iso(now), reason=args.reason, by_turn=getattr(args, "by_turn", None))
     else:
         turn = store.chunk_by_ref(args.store, args.by_turn)
         if turn is None or turn["level"] != 1 or turn["class"] != "said":
             _emit(args, {"error": "Confirmation needs a said level-1 turn."},
                   "Refused: confirmation needs a said level-1 turn.")
             return 1
-        claim["confirmed_at"] = _iso(turn["event_ts"])
-    rel = f"memory/claims/{claim['topic']}.md"
-    sha = MemoryWriter(repo.path, Path(cfg["state_dir"])).commit(
-        {rel: formats.render_topic_file(topics[claim["topic"]]).encode("utf-8")},
-        _message(f"memory · L4 · {ident} · {operation}", f"oc.sh mem claim {operation}", by))
-    _emit(args, {"claim": claim, "commit": sha}, f"{ident} · {operation} · commit {sha or 'unchanged'}")
+        req_payload["confirmed_at"] = _iso(turn["event_ts"])
+    mw = MemoryWriter(repo.path, Path(cfg["state_dir"]))
+    req = mw.submit("claim", f"claim:{operation}:{ident}", req_payload)
+    try:
+        done = mw.complete(req["id"])
+    except Queued as queued:
+        _emit(args, {"queued": True, "request_id": queued.request_id, "identity": queued.identity},
+              f"queued · {queued.identity}")
+        return 4
+    except RequestFailed as failed:
+        raise ValueError(failed.error) from None
+    sha = None if done.get("commit") in (None, "noop") else done.get("commit")
+    updated = (done.get("result") or {}).get("claim") or claim
+    _emit(args, {"claim": updated, "commit": sha}, f"{ident} · {operation} · commit {sha or 'unchanged'}")
     _ingest("4")
     return 0
 
@@ -409,10 +439,10 @@ def cmd_claims_list(args, cfg) -> int:
 #   id=memory-claims@cmd_claims_horizon,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Compiles the capped horizon from every topic file at Git HEAD using the shared deterministic renderer; only the claim writer or a terminal may commit it through the memory writer.,
+#   comment=Compiles the capped horizon from every topic file at Git HEAD via a durable horizon request through MemoryWriter; only the claim writer or a terminal may submit it.,
 # ]
 def cmd_claims_horizon(args, cfg) -> int:
-    """Compile orientation, never evidence, in one exact-path commit."""
+    """Compile orientation, never evidence, through a durable horizon request."""
     category = _allowed(args)
     if category is None:
         return 1
@@ -420,18 +450,27 @@ def cmd_claims_horizon(args, cfg) -> int:
     if run:
         json.loads(_run_file(cfg, run).read_text(encoding="utf-8"))
     repo, now = _repo(cfg), _now()
-    claims = _all_claims(read_topics(repo))
-    text = formats.render_horizon(claims, now)
-    active = sum(item["state"] == "active" for item in claims)
-    sha = MemoryWriter(repo.path, Path(cfg["state_dir"])).commit(
-        {"memory/horizon.md": text.encode("utf-8")},
-        _message(f"memory · horizon · {active} active claims", "oc.sh mem claims horizon", _written_by(category)))
+    mw = MemoryWriter(repo.path, Path(cfg["state_dir"]))
+    req = mw.submit(
+        "horizon",
+        f"horizon:{run or 'terminal'}",
+        {"now_iso": _iso(now), "by": _written_by(category), "run": run, "reason": "oc.sh mem claims horizon"},
+    )
+    try:
+        done = mw.complete(req["id"])
+    except Queued as queued:
+        _emit(args, {"queued": True, "request_id": queued.request_id, "identity": queued.identity},
+              f"queued · {queued.identity}")
+        return 4
+    sha = None if done.get("commit") in (None, "noop") else done.get("commit")
+    res = done.get("result") or {}
+    active = int(res.get("active", 0))
+    nbytes = int(res.get("bytes", 0))
     if run:
         _record_run(cfg, run, horizon=sha or repo.git(
             "log", "-1", "--format=%H", "--", "memory/horizon.md").strip())
-    _emit(args, {"active": active, "commit": sha, "bytes": len(text.encode("utf-8"))},
-          f"Horizon · {active} active claims · {len(text.encode('utf-8'))} bytes · "
-          f"commit {sha or 'unchanged'}")
+    _emit(args, {"active": active, "commit": sha, "bytes": nbytes},
+          f"Horizon · {active} active claims · {nbytes} bytes · commit {sha or 'unchanged'}")
     return 0
 
 
@@ -677,7 +716,8 @@ def _start_run(args, cfg):
             (folder / "horizon.md").write_text(horizon, encoding="utf-8")
         for name in ("candidates", "drafts", "helpers"):
             (folder / name).mkdir()
-        extract = (REPO / "agents/memory/claim-extract.md").read_text(encoding="utf-8")
+        extract_root = REPO if REPO != _DEFAULT_REPO else latest_published_root(__file__)
+        extract = (extract_root / "agents/memory/claim-extract.md").read_text(encoding="utf-8")
         first_day = _instant(since).astimezone(NY).date()
         last_day = _instant(until - 1).astimezone(NY).date()
         digests = []

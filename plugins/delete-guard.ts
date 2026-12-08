@@ -29,7 +29,7 @@ export function statePath(): string {
 //   id=delete-guard@readMode,
 //   slice_labels=opc-claude-seats,opc-runtime-code,
 //   kind=ast,
-//   comment=Reads the live delete-guard switch (state mode.json) falling back to startup-pinned sourceRoot()/config/delete-guard.json on every OpenCode shell call matching PREFILTER.,
+//   comment=Reads the live external delete-guard switch (state mode.json) falling back to startup-pinned sourceRoot()/config/delete-guard.json on every OpenCode shell call matching PREFILTER (stays pinned because live mode is external and to avoid duplicating published_source in TypeScript).,
 // ]
 export async function readMode(paths = [join(statePath(), "mode.json"), join(sourceRoot(), "config/delete-guard.json")]): Promise<string> {
   for (const path of paths) {

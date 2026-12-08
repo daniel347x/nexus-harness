@@ -462,3 +462,197 @@ def test_identity_cmdline_and_asset_document_contracts(tmp_path: Path) -> None:
     assert '<a href="/sessions">' in out
     assert '<iframe src="/glimpse.html">' in out
     assert 'src="/api/ignore.js"' in out
+
+    # extra_meta stamps HTML-escaped <meta> tags beside companion and NEXUS commits.
+    extra_out = published_source.asset_document(
+        html,
+        {"commit": c_sha},
+        {"commit": n_sha},
+        extra_meta={"opc-page-restart-required": "1", "opc-changed-server-files": 'a.py,"b<c>.py"'},
+    ).decode("utf-8")
+    assert '<meta name="opc-page-restart-required" content="1">' in extra_out
+    assert '<meta name="opc-changed-server-files" content="a.py,&quot;b&lt;c&gt;.py&quot;">' in extra_out
+
+
+def test_latest_published_loose_packed_cache_adoption_and_missing_ref(tmp_path: Path) -> None:
+    """SourceStore.latest_published resolves loose refs and packed-refs with zero Git subprocesses on hit/adoption,
+    invalidates immediately on ref move, bounds its cache, materializes cold misses, and fails loudly on missing ref."""
+    harness = build_published_source_harness(
+        tmp_path,
+        extra_companion_files={"agents/memory/desk.md": "desk-v1\n"},
+    )
+    store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
+
+    # 1. Cold miss materializes initial_commit from loose ref without fetching.
+    snap1 = store.latest_published("opencode-companion")
+    assert snap1.commit == harness.initial_commit
+    assert (snap1.root / "agents" / "memory" / "desk.md").read_text(encoding="utf-8") == "desk-v1\n"
+
+    # 2. Hot cache hit: zero subprocess.run / materialize calls.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(store, "_run_git", lambda *a, **k: (_ for _ in ()).throw(AssertionError("git called on cache hit")))
+        mp.setattr(store, "materialize", lambda *a, **k: (_ for _ in ()).throw(AssertionError("materialize on cache hit")))
+        again = store.latest_published("opencode-companion")
+        assert again == snap1
+
+    # 3. Already-materialized adoption in a fresh SourceStore: zero Git subprocesses, zero materialize.
+    fresh_store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(fresh_store, "_run_git", lambda *a, **k: (_ for _ in ()).throw(AssertionError("git called on adopt")))
+        mp.setattr(fresh_store, "materialize", lambda *a, **k: (_ for _ in ()).throw(AssertionError("materialize on adopt")))
+        adopted = fresh_store.latest_published("opencode-companion")
+        assert adopted.commit == harness.initial_commit
+        assert adopted.root == snap1.root
+
+    # 4. Pack refs so loose refs/remotes/origin/main disappears; packed-refs hit still uses zero Git subprocesses.
+    subprocess.run(["git", "-C", str(harness.primary), "pack-refs", "--all"], check=True)
+    loose_ref = harness.primary / ".git" / "refs" / "remotes" / "origin" / "main"
+    assert not loose_ref.exists()
+    packed_store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(packed_store, "_run_git", lambda *a, **k: (_ for _ in ()).throw(AssertionError("git called on packed-refs")))
+        mp.setattr(packed_store, "materialize", lambda *a, **k: (_ for _ in ()).throw(AssertionError("materialize on packed-refs")))
+        from_packed = packed_store.latest_published("opencode-companion")
+        assert from_packed.commit == harness.initial_commit
+        # Second call hits packed-refs stat cache + latest cache.
+        assert packed_store.latest_published("opencode-companion") == from_packed
+
+    # 5. Ref move via push invalidates immediately without timer; dirty primary checkout is ignored.
+    harness.dirty_primary({"agents/memory/desk.md": "dirty-primary-never-served\n"})
+    v2_commit = harness.commit_and_push_from_worktree(
+        {"agents/memory/desk.md": "desk-v2\n"},
+        message="advance desk prompt to v2",
+    )
+    snap2 = store.latest_published("opencode-companion")
+    assert snap2.commit == v2_commit
+    assert (snap2.root / "agents" / "memory" / "desk.md").read_text(encoding="utf-8") == "desk-v2\n"
+
+    # 6. Bounded cache (<= 8 entries per repo) across 10 commits.
+    for idx in range(9):
+        c_sha = harness.commit_and_push_from_worktree(
+            {"agents/memory/desk.md": f"desk-loop-{idx}\n"},
+            message=f"loop commit {idx}",
+        )
+        res = store.latest_published("opencode-companion")
+        assert res.commit == c_sha
+    assert len([k for k in store._latest_cache if k[0] == "opencode-companion"]) <= 8
+
+    # 7. Missing ref raises SourceError("ref_unavailable") with zero checkout or older-commit fallback.
+    subprocess.run(["git", "-C", str(harness.primary), "update-ref", "-d", "refs/remotes/origin/main"], check=True)
+    with pytest.raises(published_source.SourceError) as exc_info:
+        store.latest_published("opencode-companion")
+    assert exc_info.value.code == "ref_unavailable"
+
+
+def test_latest_published_root_and_covered_python_readers_from_bound_snapshot(tmp_path: Path) -> None:
+    """Single-parameter latest_published_root(origin) resolves newest C1 inside a bound C0 snapshot
+    for seats.start_seat, memory.config.load, memory.claims extract template, oc_optimizer.fleet_prompt,
+    and batch.LAUNCHER resolves canonical stable_entry('scripts/oc.sh') instead of snapshot C0."""
+    import inspect
+
+    # Single-parameter public interface enforced by Tower landing ruling [ap:MRTMOM].
+    params = tuple(inspect.signature(published_source.latest_published_root).parameters.keys())
+    assert params == ("origin",)
+
+    # Unbound worktree execution resolves back to worktree root.
+    assert published_source.latest_published_root(WORKTREE_REPO / "scripts" / "memory" / "seats.py") == WORKTREE_REPO.resolve()
+
+    # Build real published-source harness containing the worktree's real covered reader modules at C0.
+    reader_files = {
+        "scripts/background_seat_policy.py": (WORKTREE_REPO / "scripts" / "background_seat_policy.py").read_text(encoding="utf-8"),
+        "scripts/oc_backend.py": "class SeatError(RuntimeError):\n    pass\n",
+        "scripts/claude_headless/__init__.py": "",
+        "scripts/claude_headless/context.py": 'RUNTIME = "TEST_RUNTIME"\n',
+        "scripts/memory/__init__.py": (WORKTREE_REPO / "scripts" / "memory" / "__init__.py").read_text(encoding="utf-8"),
+        "scripts/memory/seats.py": (WORKTREE_REPO / "scripts" / "memory" / "seats.py").read_text(encoding="utf-8"),
+        "scripts/memory/config.py": (WORKTREE_REPO / "scripts" / "memory" / "config.py").read_text(encoding="utf-8"),
+        "scripts/oc_optimizer.py": (WORKTREE_REPO / "scripts" / "oc_optimizer.py").read_text(encoding="utf-8"),
+        "scripts/oc.sh": "#!/usr/bin/env bash\nexit 0\n",
+        "agents/memory/desk.md": "DESK_PROMPT_C0\n",
+        "agents/memory/claim-extract.md": "CLAIM_EXTRACT_C0\n",
+        "agents/memory/fleet-optimizer.md": "FLEET_DOCTRINE_C0\n",
+        "config/memory.json": json.dumps({"cadence_marker": "C0", "index_path": "", "cache_dir": "", "state_dir": "", "nexus_data": "/tmp/nd"}) + "\n",
+    }
+    harness = build_published_source_harness(tmp_path, extra_companion_files=reader_files)
+    store = published_source.SourceStore({"opencode-companion": harness.primary}, root=harness.runtime_root)
+    c0 = store.select_published("opencode-companion", refresh=False)
+
+    # Advance origin/main to C1 with updated prompts & memory.json, AND dirty primary checkout with poison values.
+    c1_sha = harness.commit_and_push_from_worktree(
+        {
+            "agents/memory/desk.md": "DESK_PROMPT_C1_NEWEST\n",
+            "agents/memory/claim-extract.md": "CLAIM_EXTRACT_C1_NEWEST\n",
+            "agents/memory/fleet-optimizer.md": "FLEET_DOCTRINE_C1_NEWEST\n",
+            "config/memory.json": json.dumps({"cadence_marker": "C1_NEWEST", "index_path": "", "cache_dir": "", "state_dir": "", "nexus_data": "/tmp/nd"}) + "\n",
+        },
+        message="update prompts and memory defaults to C1",
+    )
+    harness.dirty_primary({
+        "agents/memory/desk.md": "DIRTY_CHECKOUT_POISON\n",
+        "agents/memory/fleet-optimizer.md": "DIRTY_CHECKOUT_POISON\n",
+        "config/memory.json": json.dumps({"cadence_marker": "DIRTY_POISON", "nexus_data": "/tmp/nd"}) + "\n",
+    })
+
+    # Run a fresh isolated Python process executing from startup-bound C0 snapshot!
+    probe_code = """
+import json, pathlib, sys
+c0_scripts = pathlib.Path(sys.argv[1])
+run_dir = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(c0_scripts))
+import published_source
+from memory import config as mem_config, seats as mem_seats
+import oc_optimizer
+
+captured = {}
+def fake_start(**kwargs):
+    captured["system_prompt"] = kwargs["system_prompt"]
+    return {"execution_id": kwargs["execution_id"]}
+
+mem_seats.start_seat(
+    "desk",
+    run_dir,
+    "check batch",
+    model="anthropic/claude-opus-5-5",
+    effort="medium",
+    context_target=0.5,
+    start=fake_start,
+    new_execution_id=lambda: "cc-11111111-2222-3333-4444-555555555555",
+    launch_choice=lambda model, variant: {"model": model, "effort": variant},
+)
+cfg = mem_config.load(user_path=run_dir / "no-user-overlay.json")
+fleet = oc_optimizer.fleet_prompt("brief-body")
+extract_root = published_source.latest_published_root(c0_scripts / "memory" / "claims.py")
+print(json.dumps({
+    "desk_prompt": captured["system_prompt"],
+    "cadence_marker": cfg["cadence_marker"],
+    "fleet_prompt": fleet,
+    "extract_root": str(extract_root),
+    "extract_text": (extract_root / "agents/memory/claim-extract.md").read_text(encoding="utf-8"),
+    "batch_launcher": str(published_source.stable_entry("scripts/oc.sh", origin=c0_scripts / "engine" / "seats" / "batch.py")),
+}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe_code, str(c0.root / "scripts"), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert "DESK_PROMPT_C1_NEWEST" in out["desk_prompt"]
+    assert "DESK_PROMPT_C0" not in out["desk_prompt"]
+    assert "DIRTY_CHECKOUT_POISON" not in out["desk_prompt"]
+    assert out["cadence_marker"] == "C1_NEWEST"
+    assert "FLEET_DOCTRINE_C1_NEWEST" in out["fleet_prompt"]
+    assert "FLEET_DOCTRINE_C0" not in out["fleet_prompt"]
+    assert c1_sha in out["extract_root"]
+    assert out["extract_text"] == "CLAIM_EXTRACT_C1_NEWEST\n"
+    assert out["batch_launcher"] == str((harness.primary / "scripts" / "oc.sh").resolve())
+    assert str(c0.root) not in out["batch_launcher"]
+
+    # Missing refs/remotes/origin/main inside bound snapshot propagates SourceError loudly (no C0/checkout fallback).
+    subprocess.run(["git", "-C", str(harness.primary), "update-ref", "-d", "refs/remotes/origin/main"], check=True)
+    with pytest.raises(published_source.SourceError) as exc_info:
+        published_source.latest_published_root(c0.root / "scripts" / "memory" / "seats.py")
+    assert exc_info.value.code == "ref_unavailable"
