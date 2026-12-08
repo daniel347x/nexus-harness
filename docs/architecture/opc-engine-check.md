@@ -2,13 +2,13 @@
 
 **Beacon tags:** `opc-engine` (16 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
 
-**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 39 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
+**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 40 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how the `native-surface` row tells every unreviewed runtime-compatibility item at once (and starts an unchecked runtime's static check as its own transient unit), how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
 
 For how published `origin/main` code reaches scripts, timers, startup-pinned daemons, and commit-addressed root installs (`/usr/local/lib/oc-tripwire/commits/<C>`, `/usr/local/lib/oc-memory-cap/commits/<C>`), see `docs/architecture/opc-runtime-code.md`. For program cards and `Owed` lines (`oc.sh card`, `oc.sh starred`), see `docs/program-cards.md`.
 
 ## 1. Two-phase minute check and daily pass
 
-Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 39 `JOBS` rows (systemd and component readings, zero Git history reads per minute), retries and repairs Tailscale if needed, updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
+Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 40 `JOBS` rows (systemd and component readings, zero Git history reads per minute), retries and repairs Tailscale if needed, updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
 
 ```mermaid
 flowchart TB
@@ -25,13 +25,14 @@ flowchart TB
             KRead --> KJudge --> KAdv --> KSend
         end
 
-        subgraph Phase2["Phase 2: 39 Background JOBS (runs after keeper word is out)"]
-            JRead["job_readings(known): 26 systemd-backed jobs + 13 answer rows"]
+        subgraph Phase2["Phase 2: 40 Background JOBS (runs after keeper word is out)"]
+            JRead["job_readings(known): 26 systemd-backed jobs + 14 answer rows"]
             TS["repair_tailscale: pause, reread, repair a down service or missing Serve entry, verify; journal every action"]
             JJudge["judge_jobs() -> _job_verdict() per Job"]
             Tab["replace_workspace_tab() once per episode if workflowy-tab requests launch"]
+            Native["start_native_checks(): one detached oc-native-check-‹runtime›-‹sha12› unit per unchecked runtime"]
             JTell["_tell_jobs(): advance() per job -> _within_cap(MANAGER_CAP=1500) -> send() -> _settle()"]
-            JRead --> TS --> JJudge --> Tab --> JTell
+            JRead --> TS --> JJudge --> Tab --> Native --> JTell
         end
 
         Save["remember(new) atomic write to engine-check.json (skipped on --dry-run)"]
@@ -107,7 +108,7 @@ flowchart TB
     TimerCheck -- "no" --> OkTmr["state='ok' (last good run or no run yet -> closes open outage / recovery)"]
 ```
 
-## 3. `JOBS` inventory (39 rows in `scripts/oc_engine.py`)
+## 3. `JOBS` inventory (40 rows in `scripts/oc_engine.py`)
 
 | Category | Count | Units in `JOBS` | Probe / verdict path |
 |---|---:|---|---|
@@ -116,7 +117,7 @@ flowchart TB
 | System systemd services | 3 | `oc-tripwire`, `oc-memory-cap-watch`, `cloudflared` (vendor) | `unit_state` (service active + `NRestarts`) |
 | User systemd timers | 6 | `usage-db-sample`, `usage-db-build`, `usage-db-backup`, `oc-strands`, `oc-upgrade-watch`, `oc-base-warm` | `unit_state(user=True)` (`XDG_RUNTIME_DIR`), `job_runs(user=True)` |
 | User systemd services | 1 | `oc-phone-links` | `unit_state(user=True)` |
-| Real-answer watchdogs (`WATCHDOG_ANSWERS`) | 5 | `opencode`, `claude-host`, `claude-host-health`, `nexus-daemon`, `workflowy-tab` | `answer()` within `REAL_ANSWER_WAIT` (5 s), `FAILING_AFTER`/`CALM_AFTER` (15 m); `claude-host` and `claude-host-health` share one call (`claude-host-health` judges latency; `claude-host` judges `leaks = max(0, processes - live) + overdue + ineligible_overdue` with top 1–2 `collection_refusal` reasons); `workflowy-tab` triggers one `replace_workspace_tab()` per episode |
+| Real-answer watchdogs (`WATCHDOG_ANSWERS`) | 6 | `opencode`, `claude-host`, `claude-host-health`, `nexus-daemon`, `workflowy-tab`, `native-surface` | `answer()` within `REAL_ANSWER_WAIT` (5 s), `FAILING_AFTER`/`CALM_AFTER` (15 m); `claude-host` and `claude-host-health` share one call (`claude-host-health` judges latency; `claude-host` judges `leaks = max(0, processes - live) + overdue + ineligible_overdue` with top 1–2 `collection_refusal` reasons); `workflowy-tab` triggers one `replace_workspace_tab()` per episode; `native-surface` tells any item at once and triggers one `start_native_checks()` per unchecked runtime |
 | Connection-only ports | 2 | `payload-proxy` (`127.0.0.1:4097`), `manager-app` (`127.0.0.1:9911`) | TCP connect (`ANSWER_WAIT` 3 s), `STALE_AFTER` (5 m) |
 | Windows task files (`file:`) | 2 | `oc-tripwire-e`, `wsl-backup-watchdog` | File mtime `<= 2 * every + 60s`, `STALE_AFTER` (5 m); missing parent dir returns silent `off` |
 | Windows Tailscale and Serve | 4 | `tailscale`, `tailscale-443`, `tailscale-8501`, `tailscale-8505` | One `tailscale_read()` within `TAILSCALE_WAIT` (12 s): service, backend, health, online state, Serve config and parallel complete Windows HTTPS GETs (5 s each), plus loopback `/m`; independent five-minute outage/recovery episodes |
@@ -132,6 +133,18 @@ and an App outage can make both App doors unreadable. See `docs/REFERENCE.md`, *
 `wsl-backup-daily.service` runs the daily base and local Git set, then starts `wsl-backup-library.service` via
 `OnSuccess=` (split `1893df7e`), under the Library unit's own 3-hour limit. The minute check watches both services'
 results independently; `oc.sh backup status` also reads the Library receipts and service result.
+
+### `native-surface` row (`oc_native.reading()`)
+
+The row reads `oc_native.reading()` once a look (`answer()`, within `REAL_ANSWER_WAIT`), which opens nothing and starts nothing; the look judges `items` and `unread` and tells the items through the existing Engine check notice (no new sender, no new delivery row). Three verdicts:
+
+- **`ok`** — no item and no unread source. Ends the standing outage and sends one recovery: `🧬 RUNTIME COMPATIBILITY CLEARED: … (it was unreviewed).`
+- **`watching`** — the reading is not a reading (raises, times out, or is not the six-key shape) or only `unread` sources are listed. Nothing new is told, and the standing outage (`trouble_since`) is held: an unread source is never read as clean.
+- **`failing`, `kind = "unreviewed"`** — any item at all, told at the first look that sees it (no `FAILING_AFTER` wait). The alarm is the row's own block, through `_within_cap`: `🧬 RUNTIME COMPATIBILITY: <total> unreviewed item(s) on the native surface (since …)`, one `- <say>` line per item (20 items and 200 characters per `say` at most in the memory; `- and N more` beyond), then `Review: oc.sh native status · docs/native-surface.md`. The outage's `facts` carry `open` (sorted keys), the bounded `items`, `total` and `unread`, so `engine-check.json` stays small and NP8 holds (no environment value, ever).
+
+**Retell and recovery.** `_settle()` records every open key an alarm handed over in `keys_told` (`{"keys": [...], "at": <epoch>}`); a key the alarm did not hand over tells at once, and the same items tell once more every 24 hours. A refused send stays owed and leaves `keys_told` untouched. When the last item closes the row is `ok` and one recovery goes out.
+
+**Its one act.** For each `check` item whose `state` is `unchecked`, `check()` calls `start_native_checks()`: the runtime's wrapper (`stable_entry("scripts/claude_version.sh" | "scripts/agy_version.sh")`) runs as a detached transient user unit `oc-native-check-‹runtime›-‹sha12›`, with `timeout 600` in front and `check` as its verb (never `agy` itself, never a model). A start that succeeds is recorded for that `sha12` at both `memory["jobs"]["native-surface"]["check_started"]` and the top-level `memory["native-surface"]["check_started"]` in `engine-check.json` (`oc_native.py` reads the latter without importing `oc_engine`); a start that raises records nothing, is said in the row's reason, and is retried at the next look. `running`, `failed_to_run` and an `unchecked` item whose `sha12` is already recorded all start nothing.
 
 ### `claude-host` leak verdict (`answer()` + `_job_verdict()`)
 

@@ -55,7 +55,7 @@ senders = ["Sentinel tripwire"]
 class = "at once"
 
 [[row]]
-why = "the engine check: oc-engine has not passed for five minutes (hung, stopped, restarting, or its store unreadable), and once when it passes again"
+why = "the engine check: oc-engine has not passed for five minutes (hung, stopped, restarting, or its store unreadable), and once when it passes again, and a native item the inventory does not know"
 kinds = ["notice"]
 senders = ["Engine check"]
 class = "at once"

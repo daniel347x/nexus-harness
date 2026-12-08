@@ -33,6 +33,25 @@ M = 60.0
 PRIMARY = "ses_mgr00000000000000000345"
 INBOX = "ses_inbox0000000000000000001"
 QUICK = 0.3                  # the tests' patience for the store: the same path as the check's 5 s, shorter waits
+SPAWNS: list = []            # every detached child this module asks for: recorded, never run (the check's one act)
+
+
+@pytest.fixture(autouse=True)
+def _never_spawn_a_real_child(monkeypatch):
+    """Every test in this module, ``world`` or not, records ``oc_usage_wake.spawn_detached`` and starts nothing.
+
+    The native-surface row's one act starts ``claude_version.sh check`` / ``agy_version.sh check`` as a detached
+    transient unit; conftest neutralises only ``oc_usage_wake._SPAWN``, never ``spawn_detached``, so without this
+    guard a look that sees an unchecked binary would start a real child (and read the live host)."""
+    import oc_usage_wake
+    SPAWNS.clear()
+
+    def record(argv, **kwargs):
+        SPAWNS.append((list(argv), dict(kwargs)))
+        return None
+
+    monkeypatch.setattr(oc_usage_wake, "spawn_detached", record)
+    yield SPAWNS
 
 
 class _NoWorkflowy:
@@ -518,6 +537,11 @@ def test_a_send_refused_before_it_was_handed_over_is_owed_and_tried_again(world,
 
 
 def test_the_check_as_a_command_and_its_lines_in_engine_status(world, monkeypatch, capsys):
+    import oc_native
+    # A clean native reading: this look must never read the live host, /proc or a verdict file, and must start nothing.
+    monkeypatch.setattr(oc_native, "reading",
+                        lambda **_: {"schema": 1, "at": 0.0, "inventory": "test", "items": [], "unread": [],
+                                     "runtimes": {}})
     beat(T - 10 * M)
     monkeypatch.setattr(oc_engine, "unit_state", lambda name=None: {**world.unit, "installed": True})
     monkeypatch.setattr(oc_engine.time, "time", lambda: T)
@@ -964,7 +988,7 @@ def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_p
                     "tailscale": "tailscale", "tailscale-443": "tailscale", "tailscale-8501": "tailscale",
                     "tailscale-8505": "tailscale",
                     "claude-host": "claude-host", HEALTH: "claude-host", "nexus-daemon": "workflowy",
-                    "workflowy-tab": "workflowy-tab",
+                    "workflowy-tab": "workflowy-tab", "native-surface": "native-surface",
                     "oc-tripwire-e": "file:/mnt/c/ProgramData/oc-tripwire/state.json",
                     "wsl-backup-watchdog": "file:/mnt/e/WSL-Backup/receipts/watchdog-last.json"}
     listener = socket.socket()
@@ -2028,3 +2052,275 @@ def test_uninstalled_jobs_distinguish_missing_omitted_disabled_error_halt_and_ol
     world.jobs = {"oc-archive-daily": {"service": {"installed": False}, "timer": {"installed": False}}}
     assert watch(world, T + 30 * M)["jobs"]["oc-archive-daily"] == "halted"
     assert watch(world, T + 40 * M)["jobs"]["oc-archive-daily"] == "halted" and len(world.sent) == 5
+
+
+# ----------------------------------------------------------------------------------- the native surface row (V2b)
+
+NATIVE = "native-surface"
+NATIVE_SHA = "abcdef012345"
+ANTIGRAVITY_SHA = "012345abcdef"
+
+
+def native_reading(items=(), unread=(), at=T) -> dict:
+    """One reading as oc_native.reading returns it: the locked six keys; items and unread are what the row judges."""
+    return {"schema": 1, "at": float(at), "inventory": "test-inventory", "items": list(items),
+            "unread": list(unread), "runtimes": {}}
+
+
+def native_item(key: str, kind: str = "unknown", say: str | None = None, **extra) -> dict:
+    """One item of that reading. The row judges key, kind and say; a check item also carries state and sha12."""
+    return {"key": key, "kind": kind, "say": say or f"{key} is not in the reviewed inventory", **extra}
+
+
+def native_look(w, now, items=(), unread=()) -> dict:
+    """One look whose only reading is this native surface's: the keeper passes, every other row is omitted (off)."""
+    w.jobs = {NATIVE: {"answer": native_reading(items, unread, at=now)}}
+    return watch(w, now)
+
+
+def native_state() -> dict:
+    """The row's memory as the check wrote it (engine-check.json, the jobs memory)."""
+    return oc_engine.recall()["jobs"][NATIVE]
+
+
+def test_a_native_reading_with_one_item_is_told_at_once_in_its_own_words(world):
+    """§7.2: items always tell, at the first look that sees them — no five-minute FAILING_AFTER wait."""
+    item = native_item("unknown:claude/subtype/plan_updated",
+                       say="Claude Code 2.1.340 sent a system subtype the inventory does not know (plan_updated)")
+    result = native_look(world, T, [item])
+    assert (result["jobs"][NATIVE], result["jobs_told"], result["jobs_sent"]["outcome"]) == (
+        "failing", [(NATIVE, "alarm")], "delivered")
+    job = watchdog(NATIVE)
+    outage = native_state()["outage"]
+    assert outage["kind"] == "unreviewed" and outage["since"] == T
+    text = oc_engine.job_alarm_text(job, outage, T)
+    assert text.startswith("🧬 RUNTIME COMPATIBILITY")
+    assert text.endswith("Review: oc.sh native status · docs/native-surface.md")
+    message = world.sent[-1][1]
+    assert world.sent[-1][0] == PRIMARY and message.startswith("Engine check writes: 🧬 RUNTIME COMPATIBILITY")
+    assert "Review: oc.sh native status · docs/native-surface.md" in message
+    assert item["say"] in message and "BACKGROUND JOB" not in message
+
+
+def test_the_same_native_item_tells_nothing_at_the_next_1439_looks(world):
+    """P5 §8: one alarm at the first look, then silence for the rest of the day (the 24-hour clock has not run out)."""
+    item = native_item("unknown:claude/subtype/plan_updated")
+    assert native_look(world, T, [item])["jobs_told"] == [(NATIVE, "alarm")]
+    for minute in range(1, 1440):
+        assert native_look(world, T + minute * M, [item])["jobs_told"] == [], minute
+    assert len(world.sent) == 1
+
+
+def test_the_native_row_tells_again_at_twenty_four_hours(world):
+    """§7.2: told once more every 24 hours while an item stays open."""
+    item = native_item("unknown:claude/subtype/plan_updated")
+    native_look(world, T, [item])
+    assert native_look(world, T + 1439 * M, [item])["jobs_told"] == []
+    result = native_look(world, T + DAY, [item])
+    assert result["jobs_told"] == [(NATIVE, "alarm")]
+    assert native_state()["keys_told"]["at"] == T + DAY and len(world.sent) == 2
+
+
+def test_a_second_open_key_tells_at_once_and_hands_over_every_key(world):
+    """A key the last alarm did not hand over tells at once, and keys_told then holds all the open keys."""
+    first = native_item("unknown:claude/subtype/plan_updated")
+    second = native_item("overflow:host", kind="overflow", count=1,
+                         say="The host's register is full (257 keys): its oldest key was dropped")
+    native_look(world, T, [first])
+    result = native_look(world, T + M, [first, second])
+    assert result["jobs_told"] == [(NATIVE, "alarm")]
+    assert native_state()["keys_told"] == {
+        "keys": ["overflow:host", "unknown:claude/subtype/plan_updated"], "at": T + M}
+    assert "register is full" in world.sent[-1][1]
+
+
+def test_a_refused_native_alarm_is_owed_and_a_dispatched_one_is_never_resent(world, monkeypatch):
+    """A refused send stays owed and touches no key record; a dispatched one records the keys and is not resent."""
+    import oc_steer
+    item = native_item("unknown:claude/subtype/plan_updated")
+    real = oc_steer.oc_sessions
+    monkeypatch.setattr(oc_steer, "oc_sessions",
+                        lambda: (_ for _ in ()).throw(ConnectionError("OpenCode down")))
+    refused = native_look(world, T, [item])
+    assert (refused["jobs_sent"]["outcome"], refused["owed"]) == ("refused", True)
+    assert native_state()["outage"]["told"] is None and "keys_told" not in native_state()
+    assert world.sent == []
+    monkeypatch.setattr(oc_steer, "oc_sessions", real)
+    monkeypatch.setattr(oc_steer, "confirm_prompt",
+                        lambda sid, mid: (_ for _ in ()).throw(RuntimeError("no confirmation")))
+    sent = native_look(world, T + M, [item])
+    assert sent["jobs_sent"]["outcome"] == "dispatched"
+    assert native_state()["keys_told"]["keys"] == ["unknown:claude/subtype/plan_updated"]
+    assert native_look(world, T + 2 * M, [item])["jobs_told"] == []
+    assert len(world.sent) == 1
+
+
+def test_an_empty_native_reading_after_items_tells_one_recovery(world):
+    """§7.2: one recovery when the last item closes, and nothing after it."""
+    item = native_item("unknown:claude/subtype/plan_updated")
+    native_look(world, T, [item])
+    result = native_look(world, T + M, [])
+    assert result["jobs"][NATIVE] == "ok" and result["jobs_told"] == [(NATIVE, "recovery")]
+    message = world.sent[-1][1]
+    assert message.count("🧬 RUNTIME COMPATIBILITY CLEARED:") == 1
+    assert "after 1 minute" in message and "(it was unreviewed)" in message
+    assert native_look(world, T + 2 * M, [])["jobs_told"] == []
+    assert len(world.sent) == 2 and native_state()["outage"] is None
+
+
+def test_an_unread_source_alone_tells_nothing_and_keeps_a_standing_outage(world):
+    """§7.2: unread is never clean — it holds the standing outage and tells nothing new."""
+    item = native_item("unknown:claude/subtype/plan_updated")
+    native_look(world, T, [item])
+    before = native_state()["outage"]
+    result = native_look(world, T + M, [], ["host"])
+    assert result["jobs"][NATIVE] == "watching" and result["jobs_told"] == []
+    after = native_state()
+    assert after["outage"] == before and after["trouble_since"] == T
+    assert "unread" in after["reason"] and len(world.sent) == 1
+
+
+def test_an_overflow_or_missing_item_tells_like_any_other(world):
+    """The overflow and missing kinds are generic to the row: key, kind and say, nothing special."""
+    items = [native_item("missing:claude/cli_flag/--foo", kind="missing",
+                         say="Claude Code's help no longer lists --foo, which the inventory consumes"),
+             native_item("overflow:host", kind="overflow", count=1,
+                         say="The host's register is full: 257 keys, its oldest dropped")]
+    result = native_look(world, T, items)
+    assert result["jobs_told"] == [(NATIVE, "alarm")]
+    message = world.sent[-1][1]
+    for say in ("no longer lists --foo", "register is full"):
+        assert say in message
+    assert "2 unreviewed item(s)" in message
+
+
+def test_an_unchecked_item_starts_one_transient_unit_per_runtime_and_records_it(world, monkeypatch):
+    """§6.4: one detached transient unit per unchecked runtime, and the start recorded for that sha12 at both places."""
+    monkeypatch.setattr(oc_engine, "stable_entry",
+                        lambda path, origin=None: f"/primary/opencode-companion/{path}")
+    items = [native_item("check:claude", kind="check", state="unchecked", sha12=NATIVE_SHA,
+                         say="claude has no check verdict yet"),
+             native_item("check:antigravity", kind="check", state="unchecked", sha12=ANTIGRAVITY_SHA,
+                         say="antigravity has no check verdict yet")]
+    result = native_look(world, T, items)
+    assert result["jobs"][NATIVE] == "failing"
+    assert len(SPAWNS) == 2
+    assert sorted(kw.get("unit_name") for _, kw in SPAWNS) == [
+        f"oc-native-check-antigravity-{ANTIGRAVITY_SHA}", f"oc-native-check-claude-{NATIVE_SHA}"]
+    wrappers = []
+    for argv, _ in SPAWNS:
+        assert argv[:3] == ["timeout", "600", "bash"] and argv[-1] == "check"
+        wrappers.append(argv[3])
+    assert sorted(wrappers) == ["/primary/opencode-companion/scripts/agy_version.sh",
+                                "/primary/opencode-companion/scripts/claude_version.sh"]
+    assert all(str(wrapper).endswith(("scripts/claude_version.sh", "scripts/agy_version.sh"))
+               for wrapper in wrappers)
+    data = json.loads(oc_engine.memory_path().read_text(encoding="utf-8"))
+    for runtime, sha12 in (("claude", NATIVE_SHA), ("antigravity", ANTIGRAVITY_SHA)):
+        recorded = {"sha12": sha12, "at": "2027-01-15T08:00:00Z"}
+        assert data["jobs"][NATIVE]["check_started"][runtime] == recorded
+        assert data["native-surface"]["check_started"][runtime] == recorded
+    assert "started a static check" in native_state()["reason"]
+
+
+def test_a_spawn_that_raises_records_nothing_and_the_next_look_retries(world, monkeypatch):
+    """A failed start is said in the row's reason, records no start (so it is not read failed_to_run), and never crashes."""
+    import oc_usage_wake
+    calls = {"n": 0}
+
+    def flaky(argv, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("no user bus")
+        return None
+
+    monkeypatch.setattr(oc_usage_wake, "spawn_detached", flaky)
+    item = native_item("check:claude", kind="check", state="unchecked", sha12=NATIVE_SHA)
+    result = native_look(world, T, [item])
+    assert result["jobs"][NATIVE] == "failing" and result["jobs_told"] == [(NATIVE, "alarm")]
+    memory = native_state()
+    assert not (memory.get("check_started") or {})
+    assert "could not start a check for claude (OSError)" in memory["reason"]
+    data = json.loads(oc_engine.memory_path().read_text(encoding="utf-8"))
+    assert data["native-surface"]["check_started"] == {}
+    again = native_look(world, T + M, [item])
+    assert again["jobs"][NATIVE] == "failing" and calls["n"] == 2
+    assert native_state()["check_started"]["claude"]["sha12"] == NATIVE_SHA
+
+
+def test_a_running_failed_or_already_started_check_starts_nothing(world):
+    """A unit that is running, one that ended without a verdict, and a sha12 already recorded all start nothing."""
+    native_look(world, T, [native_item("check:claude", kind="check", state="unchecked", sha12=NATIVE_SHA)])
+    assert len(SPAWNS) == 1
+    for minute, state in ((1, "running"), (2, "failed_to_run"), (3, "unchecked")):
+        result = native_look(world, T + minute * M, [
+            native_item("check:claude", kind="check", state=state, sha12=NATIVE_SHA,
+                        say=f"claude's check reads {state}")])
+        assert result["jobs"][NATIVE] == "failing", state
+    assert len(SPAWNS) == 1
+
+
+def test_no_new_delivery_row_no_new_sender_and_no_environment_value_in_any_word(world, monkeypatch):
+    """NP5: the 12 rows and the exact 7-label NOTICE_SENDERS stand, and the Engine check row says why it may now speak.
+    NP8: a marked environment value never appears in the alarm, the recovery, or engine-check.json's native memory."""
+    import os
+    import re
+    from engine.seats import policy
+    assert policy.NOTICE_SENDERS == ("Seat allocator", "Daily archive", "Command memory cap", "Subscription meter check",
+                                     "Claude login monitor", "Sentinel tripwire", "Engine check")
+    shipped = (oc_engine.HERE.parent / "config" / "delivery.toml").read_text(encoding="utf-8")
+    assert len(re.findall(r"^\[\[row\]\]", shipped, re.M)) == 12
+    start = shipped.index('why = "the engine check:')
+    engine_row = shipped[start:].split("[[row]]", 1)[0]
+    assert "and a native item the inventory does not know" in engine_row and 'class = "at once"' in engine_row
+    sentinel = "native-surface-sentinel-9f3c1e5a"
+    monkeypatch.setenv("OC_NATIVE_SENTINEL_TEST", sentinel)
+    assert os.environ["OC_NATIVE_SENTINEL_TEST"] == sentinel
+    native_look(world, T, [native_item("unknown:claude/subtype/plan_updated")])
+    assert sentinel not in world.sent[-1][1]
+    native_look(world, T + M, [])
+    assert sentinel not in world.sent[-1][1]
+    data = json.loads(oc_engine.memory_path().read_text(encoding="utf-8"))
+    assert sentinel not in json.dumps(data["jobs"][NATIVE])
+    assert sentinel not in json.dumps(data["native-surface"])
+
+
+def test_a_dry_run_and_an_active_halt_start_no_native_check(world):
+    """Guard (a): a dry run opens nothing, and a halted row never carries checks (the act's own guard is belt and braces)."""
+    item = native_item("check:claude", kind="check", state="unchecked", sha12=NATIVE_SHA)
+    world.jobs = {NATIVE: {"answer": native_reading([item], at=T)}}
+    beat(T - 30)
+    dry = oc_engine.check(T, world={"unit": world.unit}, patience=QUICK, dry_run=True)
+    assert dry["jobs"][NATIVE] == "failing" and SPAWNS == []
+    halted = oc_engine._job_verdict(T, watchdog(NATIVE), {"answer": native_reading([item], at=T)}, "halt stands", {})
+    assert halted["state"] == "halted" and "checks" not in halted
+    world.halt.write_text(json.dumps({"state": "halted", "incident": "TW-NATIVE",
+                                      "since": "2027-01-15T07:00:00Z"}), encoding="utf-8")
+    result = watch(world, T + M)
+    assert result["jobs"][NATIVE] == "halted" and SPAWNS == [] and world.sent == []
+
+
+def test_the_answer_opens_nothing_even_with_an_unchecked_item(monkeypatch):
+    """Guard (b): answer() reads the one reading and starts no check; the act lives in check()."""
+    import oc_native
+    reading = native_reading([native_item("check:claude", kind="check", state="unchecked", sha12=NATIVE_SHA)], at=T)
+    monkeypatch.setattr(oc_native, "reading", lambda **_: reading)
+    assert oc_engine.answer(watchdog(NATIVE)) == reading
+    assert SPAWNS == []
+
+
+def test_a_reading_that_raises_is_watching_and_ends_no_standing_outage(world, monkeypatch):
+    """Guard (c): a reading that raises is said as the fault, maps to watching, and ends no standing outage."""
+    import oc_native
+    item = native_item("unknown:claude/subtype/plan_updated")
+    native_look(world, T, [item])
+    before = native_state()["outage"]
+    monkeypatch.setattr(oc_native, "reading", lambda **_: (_ for _ in ()).throw(RuntimeError("host gone")))
+    failed = oc_engine.answer(watchdog(NATIVE))
+    assert failed["ok"] is False and failed["said"] == "its real answer failed (RuntimeError)"
+    world.jobs = {NATIVE: {"answer": failed}}
+    result = watch(world, T + M)
+    assert result["jobs"][NATIVE] == "watching" and result["jobs_told"] == []
+    after = native_state()
+    assert after["outage"] == before and after["trouble_since"] == T
+    assert len(world.sent) == 1

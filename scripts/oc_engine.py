@@ -430,6 +430,8 @@ JOBS = (
     Job("nexus-daemon", "the Workflowy MCP daemon (NEXUS), port 8766 on Windows, continuous", answers="workflowy"),
     Job("workflowy-tab", "Dan's Workflowy workspace tab, connected to the NEXUS broker from Chrome on Windows, "
         "continuous", answers="workflowy-tab"),
+    Job("native-surface", "the native surface of Claude Code, Antigravity and OpenCode against the reviewed inventory, "
+        "every minute", answers="native-surface"),
     Job("oc-tripwire-e", "the E: sentinel watcher, a Windows task, its heartbeat every 5 minutes", 5 * MINUTE,
         answers="file:/mnt/c/ProgramData/oc-tripwire/state.json"),
     Job("wsl-backup-watchdog", "the backup watchdog, a Windows task, hourly at :07", HOUR,
@@ -450,7 +452,7 @@ CLAUDE_CLIMB_LOOKS = 3       # consecutive minute looks with rising counts, alre
 CLAUDE_REFUSAL_TOP = 2       # top collection_refusal reasons named beside stranded ineligible sessions
 CLAUDE_REFUSAL_CHARS = 120   # max characters per refusal reason so alarms stay comfortably under MANAGER_CAP
 WORKSPACE_TAB = "workflowy-tab"   # Dan's workspace tab ([ap:CJAZVV]): the broker's pages through the workspace seam
-WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host", WORKSPACE_TAB)
+WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host", WORKSPACE_TAB, "native-surface")
 TAILSCALE = "/mnt/c/Program Files/Tailscale/tailscale.exe"
 WINDOWS_POWERSHELL = "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe"
 WINDOWS_CURL = "/mnt/c/WINDOWS/System32/curl.exe"
@@ -686,7 +688,7 @@ def repair_tailscale(seen: dict, *, dry_run: bool = False) -> dict:
 #   id=oc-engine@answer,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Observe component answers for the external minute check: one shared Windows Tailscale/Serve HTTP snapshot, OpenCode info, daemon control, broker pages, and host health with one paged live Claude inventory counting live excess and overdue owners for separate latency and leak verdicts. The Claude rows share one answer, as do the Tailscale rows; no per-Neon state scan is requested. job_readings bounds each complete read. Other ports stay connection-only and task files use mtimes; this reader never closes or restarts execution.,
+#   comment=Observe component answers for the external minute check: one shared Windows Tailscale/Serve HTTP snapshot, OpenCode info, daemon control, broker pages, the native surface's one reading (oc_native.reading, its own host health call), and host health with one paged live Claude inventory counting live excess and overdue owners for separate latency and leak verdicts. The Claude rows share one answer, as do the Tailscale rows; no per-Neon state scan is requested. job_readings bounds each complete read. Other ports stay connection-only and task files use mtimes; this reader never closes, restarts or starts anything (the native check starts from check).,
 # ]
 def answer(job: Job) -> dict:
     """Read a real cheap answer for the four watchdog parts, including full-body latency and count facts (the Claude
@@ -702,7 +704,9 @@ def answer(job: Job) -> dict:
     blocker at its source, and normal idle retention within threshold is not a leak. One live record selection supplies
     both counts and policy facts; no second busy inventory is needed. The workspace tab reads the broker's roster
     (system.broker.status, oc_workflowy_tab's reader) and only the workspace seam says which registered page is Dan's
-    workspace tab; this read opens nothing (replace_workspace_tab acts, from check).
+    workspace tab; this read opens nothing (replace_workspace_tab acts, from check). The native surface row reads
+    ``oc_native.reading`` (its own host health call included); that reading opens nothing and starts no check
+    (start_native_checks acts, from check).
     """
     where = job.answers
     started = time.monotonic()
@@ -818,6 +822,9 @@ def answer(job: Job) -> dict:
             elapsed = time.monotonic() - started
             return {"ok": elapsed < REAL_ANSWER_WAIT, "elapsed_s": elapsed,
                     "said": f"its read-only control snapshot answered in {elapsed:.3f} s"}
+        if where == "native-surface":
+            import oc_native
+            return oc_native.reading()      # the one reading; the row's one act runs from check, never here
         host, _, port = where.rpartition(":")
         socket.create_connection((host, int(port)), timeout=ANSWER_WAIT).close()
         return {"ok": True, "said": f"it takes a connection at {where}"}
@@ -1106,7 +1113,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, and port or task-file freshness. Tailscale service and three HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
+#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, port or task-file freshness, and the native-surface row: any item tells at once as kind unreviewed, unread alone is watching, and its unchecked check items ride out as the verdict's checks (a sibling of facts, never persisted). Tailscale service and three HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict; Tailscale's independent service and HTTPS rows share a reading, never an outage episode."""
@@ -1128,6 +1135,59 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
         heard = seen.get("answer") or {"off": "not read at this look"}
         if "off" in heard:
             return said("off", heard["off"])
+        if job.answers == "native-surface":
+            # The native surface's one reading (§7.2): any item tells, unread alone holds a standing outage, and an
+            # unchecked check item asks check() for the row's one act (start_native_checks' transient unit).
+            items, unread = heard.get("items"), heard.get("unread")
+            if not isinstance(items, list) or not isinstance(unread, list):
+                carried = str(heard.get("said") or heard.get("error") or "the reading did not answer")[:200]
+                carry["trouble_since"] = memory.get("trouble_since")
+                carry["answer"] = carried
+                return said("watching", f"the native-surface reading is unreadable at this look: {carried}")
+            if not items and unread:       # a source it could not read is unread, never clean: no recovery here
+                carried = f"{len(unread)} source(s) unread: {', '.join(str(source) for source in unread)}"[:200]
+                carry["trouble_since"] = memory.get("trouble_since")
+                carry["answer"] = carried
+                return said("watching", f"no unreviewed item; {carried}")
+            if not items:
+                carry["answer"] = "no unreviewed item"
+                return said(OK, "no unreviewed item on the native surface", good=now)
+            standing = memory.get("outage") or {}
+            standing_outage = standing if standing.get("kind") == "unreviewed" else None
+            since = standing_outage["since"] if standing_outage else now    # tells at the first look: no 5-minute wait
+            carry["trouble_since"] = since
+            open_keys = sorted(item["key"] for item in items if isinstance(item, dict)
+                               and isinstance(item.get("key"), str) and item["key"])
+            shown = [{"key": item["key"], "kind": item.get("kind"),
+                      "say": str(item.get("say") or item["key"])[:200]}
+                     for item in items if isinstance(item, dict)
+                     and isinstance(item.get("key"), str) and item["key"]][:20]
+            facts = {"open": open_keys, "items": shown, "total": len(items), "unread": list(unread)}
+            told = memory.get("keys_told") or {}
+            told_keys = set(told.get("keys") or ())
+            told_at = told.get("at") or 0.0
+            again = bool(standing_outage and standing_outage.get("told")) and (
+                any(key not in told_keys for key in open_keys) or now - told_at >= DAY)
+            started = memory.get("check_started") or {}
+            checks = []                     # the row's one act, from the full list: an unchecked binary, never started
+            for item in items:
+                if not isinstance(item, dict) or item.get("kind") != "check" or item.get("state") != "unchecked":
+                    continue
+                sha12, key = item.get("sha12"), item.get("key")
+                if not (isinstance(sha12, str) and sha12 and isinstance(key, str) and key.startswith("check:")):
+                    continue
+                runtime = key[6:]
+                if runtime in ("claude", "antigravity") and (started.get(runtime) or {}).get("sha12") != sha12:
+                    checks.append({"runtime": runtime, "sha12": sha12})
+            reason = f"{len(items)} unreviewed item(s) on the native surface" + (
+                f"; {len(unread)} source(s) unread" if unread else "")
+            carry["answer"] = (f"{len(items)} unreviewed: {', '.join(open_keys[:3])}"[:200] if open_keys
+                               else f"{len(items)} unreviewed item(s)")[:200]
+            verdict = said("failing", reason, kind="unreviewed", since=since, **facts)
+            verdict["checks"] = checks      # a sibling of facts, never inside it: it must not reach engine-check.json
+            if again:
+                verdict["again"] = True
+            return verdict
         if job.answers == "tailscale":
             carry["answer"] = heard
             if job.unit != "tailscale":
@@ -1446,6 +1506,16 @@ def _when(ts, now: float) -> str:
 
 def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str:
     """One background job's fault in words, for the alarm and `engine status`."""
+    if kind == "unreviewed":
+        items = [item for item in (facts.get("items") or []) if isinstance(item, dict)]
+        total = facts.get("total") if type(facts.get("total")) is int else len(items)
+        lines = [f"🧬 RUNTIME COMPATIBILITY: {total} unreviewed item(s) on the native surface "
+                 f"(since {_when(since, now)})"]
+        lines += [f"- {str(item.get('say') or item.get('key') or '?')[:200]}" for item in items]
+        if total > len(items):
+            lines.append(f"- and {total - len(items)} more")
+        lines.append("Review: oc.sh native status · docs/native-surface.md")
+        return "\n".join(lines)
     if kind == "failing":
         good = (f"its last good run was at {_when(facts['last_good'], now)}" if facts.get("last_good") else
                 "no good run is on record")
@@ -1483,7 +1553,10 @@ def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str
 def job_alarm_text(job: Job, outage: dict, now: float, *, again: bool = False) -> str:
     """One job's alarm: what is wrong since when, and where to look. The Claude count's says when it tells again, and
     told again (``again``: CLAUDE_PROCESS_EXCESS above the leaks it last told) leads with the rise. Tailscale names the
-    independent Cloudflare door and the existing journal of retries and repairs."""
+    independent Cloudflare door and the existing journal of retries and repairs. The native surface's is the row's own
+    block (§7.2): the 🧬 head, one line per item, and the review line — no BACKGROUND JOB prefix, no Look line."""
+    if job.answers == "native-surface" or outage.get("kind") == "unreviewed":
+        return job_words(job, "unreviewed", outage.get("facts") or {}, outage["since"], now)
     user = " --user" if job.user else ""
     look = ("Look: its row on ✅ A HEALTHY SYSTEM [ap:813C0E]: its read-only check, and the guide that brings it back"
             if job.answers else
@@ -1510,9 +1583,18 @@ def job_alarm_text(job: Job, outage: dict, now: float, *, again: bool = False) -
 
 
 def job_recovery_text(job: Job, outage: dict, now: float, *, failure: dict | None = None) -> str:
-    """One job's recovery: since when it runs well, after how long, and whether its alarm ever reached anyone."""
+    """One job's recovery: since when it runs well, after how long, and whether its alarm ever reached anyone. The
+    native surface's is one 🧬 cleared sentence (NP8-clean: no name, no value, none of what was open)."""
     since = outage["since"]
     back = max(outage.get("resumed_at") or now, since)
+    if job.answers == "native-surface":
+        text = (f"🧬 RUNTIME COMPATIBILITY CLEARED: no unreviewed item on the native surface of Claude Code, "
+                f"Antigravity and OpenCode (read at {_when(back, now)}), after {_span(back - since)} "
+                f"(it was unreviewed).")
+        if not outage.get("told"):
+            why = f" ({failure.get('detail')})" if failure and failure.get("detail") else ""
+            text += f" The engine check could not tell you when it began{why}."
+        return text
     seen = ("seen running again" if job.answers else
             ("its last good run" if outage.get("resumed_at") else "timer active since") if job.every else
             "running since")
@@ -1580,6 +1662,48 @@ def replace_workspace_tab(now: float, verdict: dict, *, dry_run: bool = False) -
             "facts": {**facts, "answer": f"{facts['answer']}; {words}" if facts.get("answer") else words}}
 
 
+def start_native_checks(now: float, row: dict, row_memory: dict, *, dry_run: bool = False) -> dict:
+    """The native-surface row's one act (§6.4): for each ``check`` item the reading says is unchecked, start that
+    runtime's static check as its own detached transient unit ``oc-native-check-‹runtime›-‹sha12›`` (``timeout 600``
+    in front of the wrapper; never ``agy`` itself, never a model or a session). The wrapper is resolved through the
+    already-imported ``stable_entry``; a start that raises records nothing, so the next look retries, and never
+    crashes the check. → the row, its reason naming what started (a dry run starts nothing)."""
+    entries = row.get("checks") or []
+    if not entries or dry_run:
+        return row
+    import oc_usage_wake
+    at_iso = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    started, failed = [], []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        runtime, sha12 = entry.get("runtime"), entry.get("sha12")
+        if runtime not in ("claude", "antigravity") or not isinstance(sha12, str) or not sha12:
+            continue
+        script = "scripts/claude_version.sh" if runtime == "claude" else "scripts/agy_version.sh"
+        try:
+            wrapper = stable_entry(script, origin=__file__)
+            oc_usage_wake.spawn_detached(["timeout", "600", "bash", str(wrapper), "check"],
+                                         unit_name=f"oc-native-check-{runtime}-{sha12}")
+        except Exception as error:  # noqa: BLE001 — a start that failed records nothing: the next look retries it
+            failed.append(f"{runtime} ({type(error).__name__})")
+            continue
+        box = row_memory.get("check_started")
+        if not isinstance(box, dict):
+            box = row_memory["check_started"] = {}
+        box[runtime] = {"sha12": sha12, "at": at_iso}
+        started.append(f"{runtime} {sha12}")
+    notes = []
+    if started:
+        notes.append(f"started a static check for {', '.join(started)}")
+    if failed:
+        notes.append(f"could not start a check for {', '.join(failed)}")
+    if not notes:
+        return row
+    reason = row.get("reason") or ""
+    return {**row, "reason": f"{reason}; {'; '.join(notes)}" if reason else "; ".join(notes)}
+
+
 def _family(kind: str) -> str:
     """The outage a kind belongs to: every silence of the keeper is one (hung, then stopped, is still one), its table
     another, Workflowy a third, a step that keeps raising a fourth (whichever steps raise)."""
@@ -1590,7 +1714,7 @@ def _family(kind: str) -> str:
 #   id=oc-engine@advance,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The told-once machine for the keeper and every background job: memory after a look and what is owed the primary. One alarm per outage until handed over, then only when the verdict asks (Claude leaks risen CLAUDE_PROCESS_EXCESS above the leaks last told); one recovery when the outage ends. Keeper fault families stay separate; each job's faults are one outage.,
+#   comment=The told-once machine for the keeper and every background job: memory after a look and what is owed the primary. One alarm per outage until handed over, then only when the verdict asks (Claude leaks risen CLAUDE_PROCESS_EXCESS above the leaks last told; a native-surface unreviewed item whose key the alarm did not hand over, or 24 hours since it did); one recovery when the outage ends (the native surface's when the last item closes). Keeper fault families stay separate; each job's faults are one outage.,
 # ]
 def advance(now: float, verdict: dict, memory: dict) -> tuple[dict, dict | None]:
     """The check's memory after this look, and what it owes the primary now: None, or {what: alarm | recovery,
@@ -1688,7 +1812,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its four independent rows are judged. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its four independent rows are judged. The native-surface row's one act starts an unchecked runtime's static check as its detached transient unit (start_native_checks) and mirrors check_started to the top-level native-surface record oc_native reads. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
@@ -1726,8 +1850,13 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
         for unit, row in list(jobs.items()):
             if row.get("launch"):        # the workspace tab row: none registered, this episode's one replacement owed
                 jobs[unit] = replace_workspace_tab(now, row, dry_run=dry_run)
+            if row.get("checks") and not halt and not dry_run:   # the native row's one act: the unchecked checks
+                jobs[unit] = start_native_checks(now, row, known.setdefault(unit, {}), dry_run=False)
         new["jobs"], told, jobs_sent = _tell_jobs(now, jobs, known, dry_run=dry_run, patience=patience)
         if not dry_run:
+            # The locked V2b↔V3 row-memory mirror: oc_native.py reads this directly, without importing oc_engine.
+            new["native-surface"] = {
+                "check_started": dict((new["jobs"].get("native-surface") or {}).get("check_started") or {})}
             remember(new)
     refused = [s for s in (sent, jobs_sent) if s and s["outcome"] == "refused"]
     return {"state": verdict["state"], "reason": verdict["reason"], "told": owed and owed["what"], "sent": sent,
@@ -1739,7 +1868,8 @@ def _settle(memory: dict, owed: dict, sent: dict, now: float) -> None:
     """What one send changes in a memory (the keeper's, or one job's): an alarm handed over is told, a recovery handed
     over is done; one refused before it was handed over stays owed, and says why (last_failure). An alarm handed over
     that states Claude leaks makes that count the one told (count_told), the baseline its next telling is measured
-    from; a refused one leaves the baseline where it was."""
+    from; a refused one leaves the baseline where it was. A native-surface alarm handed over records every open key
+    and the moment (keys_told): a new key tells at once and the 24-hour retelling clock restarts from it."""
     record = {"at": now, "kind": owed["outage"]["kind"], "since": owed["outage"]["since"], **sent}
     if sent["outcome"] in ("delivered", "dispatched"):
         if owed["what"] == "alarm":
@@ -1748,6 +1878,10 @@ def _settle(memory: dict, owed: dict, sent: dict, now: float) -> None:
             count = (owed["outage"].get("facts") or {}).get("leaks")
             if count is not None:
                 memory["count_told"] = {"count": count, "basis": "leaks", "at": now, "told": True}
+            if owed["outage"].get("kind") == "unreviewed":
+                # Every key the alarm handed over, and when: a new key tells at once, and the 24-hour clock restarts.
+                memory["keys_told"] = {"keys": sorted((owed["outage"].get("facts") or {}).get("open") or []),
+                                       "at": now}
         else:
             memory["recovery"] = None
             memory["last_recovery"] = {**record, "resumed_at": owed["outage"].get("resumed_at")}
