@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import contextlib
 import copy
 import hashlib
 import heapq
@@ -335,11 +336,30 @@ def _open_holds(card: dict) -> list[dict]:
     return [row for row in (card.get('holds') or ()) if row.get('released') is None]
 
 
+@contextlib.contextmanager
+def _deferred(store):
+    if store is not None and hasattr(store, 'deferred'):
+        with store.deferred():
+            yield
+    else:
+        yield
+
+
+@contextlib.contextmanager
+def _batch(store):
+    if store is not None and hasattr(store, 'batch'):
+        with _deferred(store), store.batch(defer_sync=True):
+            yield
+    else:
+        with _deferred(store):
+            yield
+
+
 # @beacon[
 #   id=opc@collector.Collector,
 #   slice_labels=opc-session-lifecycle,opc-host-core,
 #   kind=ast,
-#   comment=One collector over both registries: judge on card change or deadline (grace, stalled), queue immediate seed-only readback for never-tasked Claude seats, pace, close, raise items; reads an unknown owner's evidence again (rev 2.4).,
+#   comment=One collector over both registries: judge on card change or deadline (grace, stalled), queue immediate seed-only readback for never-tasked Claude seats, pace, close, raise items, and commit deferred through the Syncer group round (never inline); reads an unknown owner's evidence again (rev 2.4).,
 # ]
 class Collector:
     """One reaper over Claude and Neon, owned by ``Host`` and driven from ``Host.lifecycle_tick``."""
@@ -384,7 +404,8 @@ class Collector:
             self.epoch_mono = float(stored['mono'])
             return self.epoch_mono
         epoch = min(self._init_mono, now_mono)
-        self.host.store.meta_set(EPOCH_META_KEY, {'boot_id': BOOT_ID, 'mono': epoch})
+        with _deferred(self.host.store):
+            self.host.store.meta_set(EPOCH_META_KEY, {'boot_id': BOOT_ID, 'mono': epoch})
         self.epoch_mono = float(epoch)
         return self.epoch_mono
 
@@ -485,19 +506,20 @@ class Collector:
         return None
 
     def _persist(self, kind: str, sid: str, session, record: dict) -> None:
-        if kind == 'claude':
-            if session is not None:
-                session.update()
+        with _batch(self.host.store):
+            if kind == 'claude':
+                if session is not None:
+                    session.update()
+                else:
+                    self.host.store.put('sessions', sid, record)
+                    if getattr(self.host, 'catalog', None) is not None:
+                        self.host.catalog.touch(sid)
             else:
-                self.host.store.put('sessions', sid, record)
-                if getattr(self.host, 'catalog', None) is not None:
-                    self.host.catalog.touch(sid)
-        else:
-            if session is not None:
-                session.save()
-            else:
-                self.host.store.agy_put('execution', sid, record)
-                self.host.changed.set()
+                if session is not None:
+                    session.save()
+                else:
+                    self.host.store.agy_put('execution', sid, record)
+                    self.host.changed.set()
 
     def _rebuild_card(self, kind: str, sid: str, session, record: dict) -> dict:
         if kind == 'claude':
@@ -590,42 +612,45 @@ class Collector:
                 if record is None or record.get('owner') != 'unknown':
                     return
                 now_wall = self._now_wall()
-                if outcomes:
-                    self.host.store.agy_event(sid, record['generation'], 'orphans_ended', {
-                        'processes': outcomes,
-                        'decider': decider('collector', 'census:orphans', attested=True),
-                    })
-                    stuck = [row for row in outcomes if row['outcome'] == 'close_stuck']
-                    if stuck:
-                        write_item(record, 'close_stuck', raised_at=now_wall,
-                                   detail={'processes': stuck[:20], 'step': 'kill'})
-                record['owner_evidence'] = evidence
-                source = self.host.store.agy_get('source', sid, record.get('generation')) or {}
-                probed_card = neon_card({**record, 'owner': 'gone'}, source=source)
-                if probed_card['process']['absence_proved']:
-                    record['owner'] = 'gone'
-                    end_items_on_record(record, lambda row: row.get('reason') in ('owner_uncertain', 'orphan_descendant'),
-                                        at=now_wall)
-                    self._persist('neon', sid, session, record)
-                    if session is not None:
-                        await close_task.terminal(antigravity, session, finished_by='natural_exit')
-                else:
-                    detail = {
-                        'frontend': evidence.get('frontend', 'unknown'),
-                        'pid': record.get('pid'),
-                        'binding_processes': [r['pid'] for r in found['processes'][:8]],
-                        'lock_holders': evidence.get('lock_holders', [])[:8],
-                    }
-                    # Refresh open owner_uncertain item detail or raise it if not open yet.
-                    updated = False
-                    for row in record.get('items') or ():
-                        if row.get('disposed') is None and row.get('reason') == 'owner_uncertain':
-                            row['detail'] = detail
-                            updated = True
-                    if not updated:
-                        write_item(record, 'owner_uncertain', raised_at=now_wall, detail=detail)
-                    self._persist('neon', sid, session, record)
-                    self.owner_reread_at[eid] = self.host.monotonic() + QUIET
+                need_terminal = False
+                with _batch(self.host.store):
+                    if outcomes:
+                        self.host.store.agy_event(sid, record['generation'], 'orphans_ended', {
+                            'processes': outcomes,
+                            'decider': decider('collector', 'census:orphans', attested=True),
+                        })
+                        stuck = [row for row in outcomes if row['outcome'] == 'close_stuck']
+                        if stuck:
+                            write_item(record, 'close_stuck', raised_at=now_wall,
+                                       detail={'processes': stuck[:20], 'step': 'kill'})
+                    record['owner_evidence'] = evidence
+                    source = self.host.store.agy_get('source', sid, record.get('generation')) or {}
+                    probed_card = neon_card({**record, 'owner': 'gone'}, source=source)
+                    if probed_card['process']['absence_proved']:
+                        record['owner'] = 'gone'
+                        end_items_on_record(record, lambda row: row.get('reason') in ('owner_uncertain', 'orphan_descendant'),
+                                            at=now_wall)
+                        self._persist('neon', sid, session, record)
+                        need_terminal = session is not None
+                    else:
+                        detail = {
+                            'frontend': evidence.get('frontend', 'unknown'),
+                            'pid': record.get('pid'),
+                            'binding_processes': [r['pid'] for r in found['processes'][:8]],
+                            'lock_holders': evidence.get('lock_holders', [])[:8],
+                        }
+                        # Refresh open owner_uncertain item detail or raise it if not open yet.
+                        updated = False
+                        for row in record.get('items') or ():
+                            if row.get('disposed') is None and row.get('reason') == 'owner_uncertain':
+                                row['detail'] = detail
+                                updated = True
+                        if not updated:
+                            write_item(record, 'owner_uncertain', raised_at=now_wall, detail=detail)
+                        self._persist('neon', sid, session, record)
+                        self.owner_reread_at[eid] = self.host.monotonic() + QUIET
+                if need_terminal:
+                    await close_task.terminal(antigravity, session, finished_by='natural_exit')
             else:
                 session = self.host.sessions.get(sid)
                 record = session.record if session is not None else self.host.store.get('sessions', sid)
@@ -660,34 +685,35 @@ class Collector:
                 if record is None or record.get('owner') != 'unknown':
                     return
                 now_wall = self._now_wall()
-                if outcomes:
-                    self.host.store.event(sid, record['generation'], 'orphans_ended', {
-                        'processes': outcomes,
-                        'decider': decider('collector', 'census:orphans', attested=True),
-                    })
-                if not alive and not lock_held and not found['processes']:
-                    record['owner'] = 'gone'
-                    if record.get('state') == 'ownership_unknown':
-                        record['state'] = 'exited'
-                    end_items_on_record(record, lambda row: row.get('reason') in ('owner_uncertain', 'orphan_descendant'),
-                                        at=now_wall)
-                    self._persist('claude', sid, session, record)
-                else:
-                    detail = {
-                        'frontend': 'alive' if alive else 'absent',
-                        'pid': record.get('pid'),
-                        'binding_processes': [r['pid'] for r in found['processes'][:8]],
-                        'lock_holders': [{'pid': r['pid'], 'binding': r['binding']} for r in found['lock_holders'][:8]],
-                    }
-                    updated = False
-                    for row in record.get('items') or ():
-                        if row.get('disposed') is None and row.get('reason') == 'owner_uncertain':
-                            row['detail'] = detail
-                            updated = True
-                    if not updated:
-                        write_item(record, 'owner_uncertain', raised_at=now_wall, detail=detail)
-                    self._persist('claude', sid, session, record)
-                    self.owner_reread_at[eid] = self.host.monotonic() + QUIET
+                with _batch(self.host.store):
+                    if outcomes:
+                        self.host.store.event(sid, record['generation'], 'orphans_ended', {
+                            'processes': outcomes,
+                            'decider': decider('collector', 'census:orphans', attested=True),
+                        })
+                    if not alive and not lock_held and not found['processes']:
+                        record['owner'] = 'gone'
+                        if record.get('state') == 'ownership_unknown':
+                            record['state'] = 'exited'
+                        end_items_on_record(record, lambda row: row.get('reason') in ('owner_uncertain', 'orphan_descendant'),
+                                            at=now_wall)
+                        self._persist('claude', sid, session, record)
+                    else:
+                        detail = {
+                            'frontend': 'alive' if alive else 'absent',
+                            'pid': record.get('pid'),
+                            'binding_processes': [r['pid'] for r in found['processes'][:8]],
+                            'lock_holders': [{'pid': r['pid'], 'binding': r['binding']} for r in found['lock_holders'][:8]],
+                        }
+                        updated = False
+                        for row in record.get('items') or ():
+                            if row.get('disposed') is None and row.get('reason') == 'owner_uncertain':
+                                row['detail'] = detail
+                                updated = True
+                        if not updated:
+                            write_item(record, 'owner_uncertain', raised_at=now_wall, detail=detail)
+                        self._persist('claude', sid, session, record)
+                        self.owner_reread_at[eid] = self.host.monotonic() + QUIET
         finally:
             self.pending_rereads.discard(eid)
             self.note(eid)
@@ -740,19 +766,20 @@ class Collector:
         ]
         if expired_refs:
             exp_decider = decider('collector', 'expiry', attested=True)
-            for ref in expired_refs:
-                released_ok, entry = release_hold_on_record(
-                    record, ref=ref, decider_obj=exp_decider, now=now_wall, allow_attested=True)
-                if released_ok:
-                    dirty = True
-                    if kind == 'claude':
-                        self.host.store.event(sid, gen, 'hold_released', {'ref': ref, 'decider': exp_decider})
-                    else:
-                        self.host.store.agy_event(sid, gen, 'hold_released', {'ref': ref, 'decider': exp_decider})
-            if dirty:
-                self._persist(kind, sid, session, record)
-                card = self._rebuild_card(kind, sid, session, record)
-                dirty = False
+            with _batch(self.host.store):
+                for ref in expired_refs:
+                    released_ok, entry = release_hold_on_record(
+                        record, ref=ref, decider_obj=exp_decider, now=now_wall, allow_attested=True)
+                    if released_ok:
+                        dirty = True
+                        if kind == 'claude':
+                            self.host.store.event(sid, gen, 'hold_released', {'ref': ref, 'decider': exp_decider})
+                        else:
+                            self.host.store.agy_event(sid, gen, 'hold_released', {'ref': ref, 'decider': exp_decider})
+                if dirty:
+                    self._persist(kind, sid, session, record)
+                    card = self._rebuild_card(kind, sid, session, record)
+                    dirty = False
         for row in (record.get('holds') or ()):
             if row.get('released') is None and row.get('expiry') is not None and row['expiry'] > now_wall:
                 deadlines.append((now_mono + (row['expiry'] - now_wall), 'hold_expiry'))
@@ -785,7 +812,8 @@ class Collector:
             ):
                 dirty = True
             if unreviewed:
-                fresh_names = self.host.store.claim_envelope_unreviewed(unreviewed)
+                with _deferred(self.host.store):
+                    fresh_names = self.host.store.claim_envelope_unreviewed(unreviewed)
                 for name in fresh_names:
                     raised, _ = write_item(record, f'envelope_unreviewed:{name}', raised_at=now_wall,
                                            detail={'name': name})
@@ -1108,7 +1136,7 @@ class Collector:
     #   id=opc@collector.Collector.tick,
     #   slice_labels=opc-session-lifecycle,opc-host-core,
     #   kind=ast,
-    #   comment=One-second collector tick: fire expired deadlines and judge at most 16 queued sessions, pacing closes to at most 4 in flight across Claude and Neon.,
+    #   comment=One-second collector tick: fire expired deadlines and judge at most 16 queued sessions, pacing closes to at most 4 in flight across Claude and Neon; routes collector record, event and meta writes through deferred Syncer batches so ticks never force _inline().,
     # ]
     def tick(self) -> int:
         """Drive due deadlines and queued card changes; returns the number of sessions judged this tick."""

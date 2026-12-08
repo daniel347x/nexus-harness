@@ -4,6 +4,7 @@ One terminal path for Neon and Claude: the runtime's own close act, bounded
 escalation, witnessed exit, census, then an idempotent generation release.
 """
 import asyncio
+import contextlib
 import copy
 import os
 import signal
@@ -53,60 +54,88 @@ def _merge_items(current, record):
     current['items'] = rows
 
 
-def _save(session):
-    record = session.record
+def _store_of(session):
     store = getattr(session, 'store', None)
     if store is not None:
-        current = (store.agy_get('execution', session.sid) if _neon(session)
-                   else store.get('sessions', session.sid))
-        if current and current.get('generation') != record['generation']:
-            # A resumed generation owns the record now. Its predecessor may finish releasing,
-            # but must never overwrite the new process, binding, inputs or close.
-            owner = getattr(session, 'runtime', None) if _neon(session) else getattr(session, 'host', None)
-            active = getattr(owner, 'sessions', {}).get(session.sid)
-            if active is not None and active.record.get('generation') == current['generation']:
-                current = active.record
-            release = current.get('release') or {}
-            previous = [row for row in release.get('previous') or () if row.get('outstanding')
-                        and row['generation'] != record['generation']]
-            if release.get('generation') != current['generation']:
-                if release.get('outstanding') and release.get('generation') != record['generation']:
-                    previous.append({key: copy.deepcopy(value) for key, value in release.items() if key != 'previous'})
-                release = current['release'] = {'generation': current['generation'],
-                    'outstanding': [], 'released_at': None}
-            if (record.get('release') or {}).get('outstanding'):
-                previous.append({key: copy.deepcopy(value) for key, value in record['release'].items()
-                                 if key != 'previous'})
-            release['previous'] = previous
-            _merge_items(current, record)
-            for generation in current.get('generation_history') or ():
-                if generation.get('generation') == record['generation']:
-                    generation['close'] = copy.deepcopy(record.get('close'))
-                    generation['release'] = copy.deepcopy(record.get('release'))
-            if _neon(session):
-                store.agy_put('execution', session.sid, current)
-            else:
-                store.put('sessions', session.sid, current)
-            return
-        if current and getattr(session, '_release_detached', False):
-            # The registry was released; later owner reconciliation owns state/owner.
-            # Finishing local descriptors must not roll that newer evidence back.
-            current.update(close=copy.deepcopy(record.get('close')), release=copy.deepcopy(record.get('release')))
-            if (current.get('state'), current.get('owner')) == getattr(session, '_release_saved_state', None):
-                current.update(state=record.get('state'), owner=record.get('owner'))
-                session._release_saved_state = (current.get('state'), current.get('owner'))
-            if record.get('start_failure'):
-                current['start_failure'] = copy.deepcopy(record['start_failure'])
-            _merge_items(current, record)
-            if _neon(session):
-                store.agy_put('execution', session.sid, current)
-            else:
-                store.put('sessions', session.sid, current)
-            return
-    if _neon(session):
-        session.save()
+        return store
+    owner = getattr(session, 'host', None) or getattr(session, 'runtime', None)
+    return getattr(owner, 'store', None) if owner is not None else None
+
+
+@contextlib.contextmanager
+def _deferred(store):
+    if store is not None and hasattr(store, 'deferred'):
+        with store.deferred():
+            yield
     else:
-        session.update()
+        yield
+
+
+@contextlib.contextmanager
+def _batch(store):
+    if store is not None and hasattr(store, 'batch'):
+        with _deferred(store), store.batch(defer_sync=True):
+            yield
+    else:
+        with _deferred(store):
+            yield
+
+
+def _save(session):
+    record = session.record
+    store = _store_of(session)
+    with _deferred(store):
+        if store is not None:
+            current = (store.agy_get('execution', session.sid) if _neon(session)
+                       else store.get('sessions', session.sid))
+            if current and current.get('generation') != record['generation']:
+                # A resumed generation owns the record now. Its predecessor may finish releasing,
+                # but must never overwrite the new process, binding, inputs or close.
+                owner = getattr(session, 'runtime', None) if _neon(session) else getattr(session, 'host', None)
+                active = getattr(owner, 'sessions', {}).get(session.sid)
+                if active is not None and active.record.get('generation') == current['generation']:
+                    current = active.record
+                release = current.get('release') or {}
+                previous = [row for row in release.get('previous') or () if row.get('outstanding')
+                            and row['generation'] != record['generation']]
+                if release.get('generation') != current['generation']:
+                    if release.get('outstanding') and release.get('generation') != record['generation']:
+                        previous.append({key: copy.deepcopy(value) for key, value in release.items() if key != 'previous'})
+                    release = current['release'] = {'generation': current['generation'],
+                        'outstanding': [], 'released_at': None}
+                if (record.get('release') or {}).get('outstanding'):
+                    previous.append({key: copy.deepcopy(value) for key, value in record['release'].items()
+                                     if key != 'previous'})
+                release['previous'] = previous
+                _merge_items(current, record)
+                for generation in current.get('generation_history') or ():
+                    if generation.get('generation') == record['generation']:
+                        generation['close'] = copy.deepcopy(record.get('close'))
+                        generation['release'] = copy.deepcopy(record.get('release'))
+                if _neon(session):
+                    store.agy_put('execution', session.sid, current)
+                else:
+                    store.put('sessions', session.sid, current)
+                return
+            if current and getattr(session, '_release_detached', False):
+                # The registry was released; later owner reconciliation owns state/owner.
+                # Finishing local descriptors must not roll that newer evidence back.
+                current.update(close=copy.deepcopy(record.get('close')), release=copy.deepcopy(record.get('release')))
+                if (current.get('state'), current.get('owner')) == getattr(session, '_release_saved_state', None):
+                    current.update(state=record.get('state'), owner=record.get('owner'))
+                    session._release_saved_state = (current.get('state'), current.get('owner'))
+                if record.get('start_failure'):
+                    current['start_failure'] = copy.deepcopy(record['start_failure'])
+                _merge_items(current, record)
+                if _neon(session):
+                    store.agy_put('execution', session.sid, current)
+                else:
+                    store.put('sessions', session.sid, current)
+                return
+        if _neon(session):
+            session.save()
+        else:
+            session.update()
 
 
 def _state(owner):
@@ -212,7 +241,8 @@ def start(owner, session, *, first_step='rpc'):
         if owner.close_tasks.get(session.sid) is done:
             owner.close_tasks.pop(session.sid, None)
         if not done.cancelled() and done.exception() is not None:
-            session.event('close_task_failed', {'error': type(done.exception()).__name__})
+            with _deferred(_store_of(session)):
+                session.event('close_task_failed', {'error': type(done.exception()).__name__})
     task.add_done_callback(finished)
     return task
 
@@ -222,20 +252,23 @@ async def _census(owner, session):
     if not _neon(session) and getattr(owner, 'root', None):
         record['owner_lock_path'] = str(owner.root / session.sid / 'owner.lock')
     found = await asyncio.to_thread(census.snapshot, record)
-    if found['processes']:
-        raise_item(session, 'orphan_descendant', {'processes': found['processes'][:8],
-                                                'count': len(found['processes'])})
     bound_pids = {row['pid'] for row in found['processes']} | {record.get('pid')}
     own_defunct = [row for row in found['defunct_children'] if row['pid'] in bound_pids]
-    if own_defunct:
-        raise_item(session, 'defunct_child', {'processes': own_defunct[:8], 'count': len(own_defunct)})
+    if found['processes'] or own_defunct:
+        with _batch(_store_of(session)):
+            if found['processes']:
+                raise_item(session, 'orphan_descendant', {'processes': found['processes'][:8],
+                                                        'count': len(found['processes'])})
+            if own_defunct:
+                raise_item(session, 'defunct_child', {'processes': own_defunct[:8], 'count': len(own_defunct)})
     outcomes = await asyncio.to_thread(census.end_orphans, record)
     if outcomes:
-        session.event('orphans_ended', {'processes': outcomes,
-            'decider': decider('collector', 'census:orphans', attested=True)})
-        stuck = [row for row in outcomes if row['outcome'] == 'close_stuck']
-        if stuck:
-            raise_item(session, 'close_stuck', {'processes': stuck[:20], 'step': 'kill'})
+        with _batch(_store_of(session)):
+            session.event('orphans_ended', {'processes': outcomes,
+                'decider': decider('collector', 'census:orphans', attested=True)})
+            stuck = [row for row in outcomes if row['outcome'] == 'close_stuck']
+            if stuck:
+                raise_item(session, 'close_stuck', {'processes': stuck[:20], 'step': 'kill'})
     host = getattr(session, 'host', owner)
     live_sessions = [*getattr(host, 'sessions', {}).values(),
                      *getattr(getattr(host, 'antigravity', None), 'sessions', {}).values()]
@@ -291,7 +324,7 @@ def begin_release(owner, session):
 #   id=opc@close_task.release_tick,
 #   slice_labels=opc-session-lifecycle,opc-host-core,
 #   kind=ast,
-#   comment=Drive outstanding generation release entries without native traffic; preserve newer generations and late items, mark released when empty and raise one release_stuck after five minutes.,
+#   comment=Drive outstanding generation release entries without native traffic; preserve newer generations and late items, batch each session's checklist advance and Catalog touch into one deferred Syncer commit, mark released when empty and raise one release_stuck after five minutes.,
 # ]
 def release_tick(owner):
     """One synchronous checklist pass; Host.lifecycle_tick calls it each second without native traffic."""
@@ -302,15 +335,17 @@ def release_tick(owner):
         outstanding = list(release['outstanding'])
         before = list(outstanding)
         current = asyncio.current_task()
+        store = _store_of(session)
         if not getattr(session, '_release_drained', True):
             if time.time() - record.get('exited_at', time.time()) >= RELEASE_STUCK_S:
-                raise_item(session, 'release_stuck', {'outstanding': outstanding})
+                with _batch(store):
+                    raise_item(session, 'release_stuck', {'outstanding': outstanding})
             continue
+        detached_now = False
         if 'registry' in outstanding:
             if owner.sessions.get(session.sid) is session:
                 owner.sessions.pop(session.sid)
-                if getattr(owner, 'catalog', None) is not None:
-                    owner.catalog.touch(session.sid)
+                detached_now = True
             session._release_saved_state = (record.get('state'), record.get('owner'))
             session._release_detached = True
             outstanding.remove('registry')
@@ -352,28 +387,34 @@ def release_tick(owner):
                 # Syncer._tick owns retiring a watch and any last unsynced bytes. Never steal its fd.
                 if not readers.intersection(syncer.entries):
                     outstanding.remove('syncer_watch')
-        if outstanding != before:
-            release['outstanding'] = outstanding
-            _save(session)
-        if not outstanding:
-            release['released_at'] = time.time()
-            _end_items(session, {'release_stuck'})
-            _close(session, state='closed', step=None, closed_at=time.time())
-            record['state'] = 'closed' if _neon(session) else 'exited'
-            if isinstance(record.get('start_failure'), dict):
-                record['start_failure']['closed'] = True
-            record.pop('close_pending', None)
-            _save(session)
-            owner.releasing.pop(key, None)
-        elif time.time() - record.get('exited_at', time.time()) >= RELEASE_STUCK_S:
-            raise_item(session, 'release_stuck', {'outstanding': outstanding})
+        stuck = bool(outstanding) and time.time() - record.get('exited_at', time.time()) >= RELEASE_STUCK_S
+        if detached_now or outstanding != before or not outstanding or stuck:
+            with _batch(store):
+                if detached_now and getattr(owner, 'catalog', None) is not None:
+                    owner.catalog.touch(session.sid)
+                if outstanding != before:
+                    release['outstanding'] = outstanding
+                if not outstanding:
+                    release['released_at'] = time.time()
+                    _end_items(session, {'release_stuck'})
+                    record['state'] = 'closed' if _neon(session) else 'exited'
+                    if isinstance(record.get('start_failure'), dict):
+                        record['start_failure']['closed'] = True
+                    record.pop('close_pending', None)
+                    _close(session, state='closed', step=None, closed_at=time.time())
+                    owner.releasing.pop(key, None)
+                else:
+                    if outstanding != before:
+                        _save(session)
+                    if stuck:
+                        raise_item(session, 'release_stuck', {'outstanding': outstanding})
 
 
 # @beacon[
 #   id=opc@close_task.terminal,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The shared terminal owner for an exit observer and its close task: one binding census, settled drains, checked owner evidence and an idempotent per-generation release checklist.,
+#   comment=The shared terminal owner for an exit observer and its close task: one binding census, settled drains, checked owner evidence and an idempotent per-generation release checklist batched into single deferred Syncer commits.,
 # ]
 async def terminal(owner, session, *, finished_by='natural_exit'):
     """The exit observer and close task share this one census-and-release owner per generation."""
@@ -386,9 +427,11 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
     if existing is None:
         async def finish():
             record = session.record
-            record.setdefault('exited_at', time.time())
-            begin_release(owner, session)
-            _close(session, step='release', finished_by=finished_by)
+            store = _store_of(session)
+            with _batch(store):
+                record.setdefault('exited_at', time.time())
+                begin_release(owner, session)
+                _close(session, step='release', finished_by=finished_by)
             found = await census_once(owner, session)  # ends binding orphans before they can hold an output pipe forever
             drains = [task for task in getattr(session, 'tasks', ())[1:3] if task is not None]
             if drains:
@@ -410,24 +453,25 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
                     fresh['lock_holders'] = [{'pid': row['pid'], 'binding': row['binding']}
                                              for row in found['lock_holders']]
                 record['owner_evidence'] = fresh
-            record['owner'] = 'gone'
-            evidence = record.get('owner_evidence') or {}
-            if not evidence.get('binding_processes'):
-                _end_items(session, {'close_stuck'})
-            if _neon(session) and evidence.get('lock_held') is True:
-                record['owner'] = 'unknown'
-                raise_item(session, 'owner_uncertain', {'frontend': evidence.get('frontend', 'absent'),
-                    'lock_holders': evidence.get('lock_holders', [])[:8]})
-            elif not _neon(session) and session.process is None and any(
-                    row['pid'] != os.getpid() for row in ((found or {}).get('lock_holders') or ())):
-                record['owner'] = 'unknown'
-                raise_item(session, 'owner_uncertain', {'frontend': 'absent',
-                    'lock_holders': [{'pid': row['pid'], 'binding': row['binding']}
-                                     for row in found['lock_holders'][:8]]})
-            else:
-                _end_items(session, {'owner_uncertain'})
-            _save(session)
-            release_tick(owner)
+            with _batch(store):
+                record['owner'] = 'gone'
+                evidence = record.get('owner_evidence') or {}
+                if not evidence.get('binding_processes'):
+                    _end_items(session, {'close_stuck'})
+                if _neon(session) and evidence.get('lock_held') is True:
+                    record['owner'] = 'unknown'
+                    raise_item(session, 'owner_uncertain', {'frontend': evidence.get('frontend', 'absent'),
+                        'lock_holders': evidence.get('lock_holders', [])[:8]})
+                elif not _neon(session) and session.process is None and any(
+                        row['pid'] != os.getpid() for row in ((found or {}).get('lock_holders') or ())):
+                    record['owner'] = 'unknown'
+                    raise_item(session, 'owner_uncertain', {'frontend': 'absent',
+                        'lock_holders': [{'pid': row['pid'], 'binding': row['binding']}
+                                         for row in found['lock_holders'][:8]]})
+                else:
+                    _end_items(session, {'owner_uncertain'})
+                _save(session)
+                release_tick(owner)
             while key in owner.releasing:
                 await asyncio.sleep(1)
                 release_tick(owner)
