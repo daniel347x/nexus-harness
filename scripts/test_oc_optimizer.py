@@ -515,11 +515,20 @@ def test_a_finished_program_with_live_looking_sessions_is_never_rung_counted_or_
     assert [(r["program"], r["action"]) for r in result["programs"]] == [("[ap:ROOTAA]", "none"), ("[ap:ROOTBB]", "ring")]
     assert [p for p, _ in sent["ring"]] == ["[ap:ROOTBB]"] and result["fleet"]["active"] == ["[ap:ROOTBB]"]
     assert "1 active program" in result["fleet"]["why"]
-    # status: finished, never DUE, with Program Core's reading beside it
+    # status: finished is collapsed in the fleet default, and shown in full for a named program or --all
     O.cmd_status(None)
-    out = capsys.readouterr().out
-    line = next(x for x in out.splitlines() if x.startswith("[ap:ROOTAA]"))
+    fleet_out = capsys.readouterr().out
+    assert "[ap:ROOTAA]" not in fleet_out and "+1 more finished · --all" in fleet_out
+    assert "[ap:ROOTBB]" in fleet_out
+    O.cmd_status("[ap:ROOTAA]")
+    single_out = capsys.readouterr().out
+    line = next(x for x in single_out.splitlines() if x.startswith("[ap:ROOTAA]"))
     assert "by its record (Program Core reads running)" in line and "finished: no pass due" in line and "DUE" not in line
+    O.cmd_status(None, show_all=True)
+    all_out = capsys.readouterr().out
+    all_line = next(x for x in all_out.splitlines() if x.startswith("[ap:ROOTAA]"))
+    assert "by its record (Program Core reads running)" in all_line and "finished: no pass due" in all_line and "DUE" not in all_line
+    assert "more finished · --all" not in all_out
     # the once-over's brief lists only the running program
     rows = [O.program_status(p, NOW) for p in ("[ap:ROOTAA]", "[ap:ROOTBB]")]
     assert [r["program"] for r in rows if not r["finished"]] == ["[ap:ROOTBB]"]
@@ -631,6 +640,29 @@ def test_done_skip_status_round_trip(state, monkeypatch, capsys):
     assert O.main(["status", "ROOTAA"]) == 0
     out = capsys.readouterr().out
     assert "next due 2027-01-15T11:00Z (in 3h 00m)" in out and "hot list [ap:HOTHOT]" in out and "Fleet once-over: none yet" in out
+
+
+def test_status_all_flag_and_json_keep_finished_programs(state, monkeypatch, capsys):
+    for core, status in (("ACTV01", "running"), ("DONE01", "done"), ("SEAL01", "sealed")):
+        O.save_state(f"[ap:{core}]", {})
+    table = {
+        "[ap:ACTV01]": facts(),
+        "[ap:DONE01]": {**facts(), "status": "done", "declared": "done"},
+        "[ap:SEAL01]": {**facts(), "status": "sealed", "declared": "sealed"},
+    }
+    monkeypatch.setattr(O, "running_programs", lambda: (["[ap:ACTV01]"], None))
+    monkeypatch.setattr(O, "program_facts", lambda p, fresh=True, known=(): table[p])
+    assert O.main(["status"]) == 0
+    default_out = capsys.readouterr().out
+    assert "[ap:ACTV01]" in default_out
+    assert "[ap:DONE01]" not in default_out and "[ap:SEAL01]" not in default_out
+    assert "+2 more finished · --all" in default_out
+    assert O.main(["status", "--all"]) == 0
+    all_out = capsys.readouterr().out
+    assert "[ap:DONE01]" in all_out and "[ap:SEAL01]" in all_out and "more finished" not in all_out
+    assert O.main(["status", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert {row["program"] for row in data["programs"]} == {"[ap:ACTV01]", "[ap:DONE01]", "[ap:SEAL01]"}
 
 
 def test_done_and_skip_refuse_bad_input(state, capsys):
