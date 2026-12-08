@@ -1,14 +1,14 @@
 # Engine minute check, background-job watch, and daily pass
 
-**Beacon tags:** `opc-engine` (13 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
+**Beacon tags:** `opc-engine` (14 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
 
-**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 34 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
+**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 35 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
 
 For how published `origin/main` code reaches scripts, timers, startup-pinned daemons, and commit-addressed root installs (`/usr/local/lib/oc-tripwire/commits/<C>`, `/usr/local/lib/oc-memory-cap/commits/<C>`), see `docs/architecture/opc-runtime-code.md`. For program cards and `Owed` lines (`oc.sh card`, `oc.sh starred`), see `docs/program-cards.md`.
 
 ## 1. Two-phase minute check and daily pass
 
-Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 34 `JOBS` rows (systemd state only, zero Git reads per minute), updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
+Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 35 `JOBS` rows (systemd state only, zero Git reads per minute), updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
 
 ```mermaid
 flowchart TB
@@ -25,8 +25,8 @@ flowchart TB
             KRead --> KJudge --> KAdv --> KSend
         end
 
-        subgraph Phase2["Phase 2: 34 Background JOBS (runs after keeper word is out)"]
-            JRead["job_readings(known): 25 systemd units + 9 answers probes"]
+        subgraph Phase2["Phase 2: 35 Background JOBS (runs after keeper word is out)"]
+            JRead["job_readings(known): 26 systemd-backed jobs + 9 answers probes"]
             JJudge["judge_jobs() -> _job_verdict() per Job"]
             Tab["replace_workspace_tab() once per episode if workflowy-tab requests launch"]
             JTell["_tell_jobs(): advance() per job -> _within_cap(MANAGER_CAP=1500) -> send() -> _settle()"]
@@ -54,12 +54,18 @@ flowchart TB
     end
 ```
 
-## 2. `_job_verdict` decision path for systemd-backed `JOBS` (25 rows)
+## 2. `_job_verdict` decision path for systemd-backed `JOBS` (26 rows)
 
 `_job_verdict` separates three distinct `installed` cases on systemd-backed `JOBS`:
 - **Positive absence (`installed is False`, `LoadState=not-found`)** on either the timer or the service enters sustained trouble (`watching` for `STALE_AFTER` = 5 m, then `kind='uninstalled'`), raising `BACKGROUND JOB UNINSTALLED` once via `_tell_jobs` and recovering via `BACKGROUND JOB BACK` once installed and active (`timer active since` if no run has completed yet, or `its last good run`).
 - **Omitted partial reading (`installed is None`)** — partial-world test fixtures only (`unit_state` always returns a boolean `installed` when `error` is absent) — returns silent `off` (`not read at this look`).
 - **Installed and deliberately disabled (`installed is True`, `active != 'active'`, `enabled not in ENABLED`)** returns silent `off` (`switched off (...)`), preserving any already-open outage in `advance()` without falsely announcing recovery.
+
+Scheduled jobs normally use their own `.timer`; `Job.timer` names a different schedule source when needed.
+`wsl-backup-library.service` is an `OnSuccess`-chained oneshot: its switch is `wsl-backup-daily.timer`, while its
+own service and journal supply installation and run outcomes. Idle `inactive` / `static` is normal, not a daemon
+outage. An inactive disabled parent timer is quiet; missing either the child service or parent timer still raises
+`UNINSTALLED`. Failure, recovery, calm and daily lateness use the same scheduled-job rules below.
 
 ```mermaid
 flowchart TB
@@ -91,7 +97,7 @@ flowchart TB
     Fault -- "no" --> Cont
     Cont -- "yes" --> OkSvc["state='ok' (running since active timestamp -> closes open outage / recovery)"]
 
-    TimerRuns["Timer active: journalctl job_runs() (fallback unit_last_run() when journal empty) + optional export_positions()"]
+    TimerRuns["Own or parent timer active: journalctl job_runs() for this service (unit_last_run() fallback) + optional export_positions()"]
     Cont -- "no (timer)" --> TimerRuns
     TimerCheck{"failing (15m, >=2 runs if <=1h else 1) or late/hung (every + max(every/4, 1h)) or stuck (1h)?"}
     TimerRuns --> TimerCheck
@@ -100,11 +106,12 @@ flowchart TB
     TimerCheck -- "no" --> OkTmr["state='ok' (last good run or no run yet -> closes open outage / recovery)"]
 ```
 
-## 3. `JOBS` inventory (34 rows in `scripts/oc_engine.py`)
+## 3. `JOBS` inventory (35 rows in `scripts/oc_engine.py`)
 
 | Category | Count | Units in `JOBS` | Probe / verdict path |
 |---|---:|---|---|
 | System systemd timers | 15 | `oc-export` (`bookmark=True`), `oc-vitals`, `oc-history-capture`, `oc-census`, `oc-history-sweep`, `oc-mem-ingest`, `oc-mem-claims`, `wsl-backup-15m`, `wsl-backup-1h`, `wsl-backup-6h`, `wsl-backup-daily`, `wsl-backup-weekly`, `oc-archive-daily`, `oc-engine-daily`, `oc-optimizer` | `unit_state` (service + timer), `job_runs` (with `unit_last_run` fallback), `export_positions` for `oc-export` |
+| System systemd chained oneshot | 1 | `wsl-backup-library` | `unit_state` (own service + parent `wsl-backup-daily.timer`), own `job_runs` / `unit_last_run`; no Library timer |
 | System systemd services | 3 | `oc-tripwire`, `oc-memory-cap-watch`, `cloudflared` (vendor) | `unit_state` (service active + `NRestarts`) |
 | User systemd timers | 6 | `usage-db-sample`, `usage-db-build`, `usage-db-backup`, `oc-strands`, `oc-upgrade-watch`, `oc-base-warm` | `unit_state(user=True)` (`XDG_RUNTIME_DIR`), `job_runs(user=True)` |
 | User systemd services | 1 | `oc-phone-links` | `unit_state(user=True)` |
@@ -112,9 +119,9 @@ flowchart TB
 | Connection-only ports | 2 | `payload-proxy` (`127.0.0.1:4097`), `manager-app` (`127.0.0.1:9911`) | TCP connect (`ANSWER_WAIT` 3 s), `STALE_AFTER` (5 m) |
 | Windows task files (`file:`) | 2 | `oc-tripwire-e`, `wsl-backup-watchdog` | File mtime `<= 2 * every + 60s`, `STALE_AFTER` (5 m); missing parent dir returns silent `off` |
 
-**Not in `JOBS`:** `wsl-backup-library.service`, the Library job split out of `wsl-backup-daily.service` on 2026-12-07
-(`1893df7e`). It has no timer: the daily unit's `OnSuccess=` starts it, under a 3-hour limit. The minute check reads no
-result of it; `oc.sh backup status` (its `Library run` line) and the hourly Library catch-up do.
+`wsl-backup-daily.service` runs the daily base and local Git set, then starts `wsl-backup-library.service` via
+`OnSuccess=` (split `1893df7e`), under the Library unit's own 3-hour limit. The minute check watches both services'
+results independently; `oc.sh backup status` also reads the Library receipts and service result.
 
 ### `claude-host` leak verdict (`answer()` + `_job_verdict()`)
 

@@ -363,10 +363,11 @@ class Job(NamedTuple):
     """One background job the check watches beside the keeper."""
     unit: str                    # its systemd unit (UNIT.service, and UNIT.timer for a timer's job); else its name
     what: str                    # what it is and when it runs, in the words of ✅ A HEALTHY SYSTEM [ap:813C0E]
-    every: float | None = None   # a timer's job: how often it runs, in seconds; None: a service that runs continuously
+    every: float | None = None   # a scheduled job: how often it runs, in seconds; None: a continuous service
     user: bool = False           # a user unit (systemctl --user)
     bookmark: bool = False       # the exporter: its bookmark in the write journal is watched too
     answers: str | None = None   # a part with no systemd unit: where it answers (answer), never read from systemd
+    timer: str | None = None     # schedule source when not UNIT.timer, e.g. a parent's timer for an OnSuccess oneshot
 
 
 MINUTE, HOUR, DAY = 60.0, 3600.0, 86400.0
@@ -397,7 +398,9 @@ JOBS = (
     Job("wsl-backup-15m", "the WSL file and conversation snapshot, every 15 minutes", 15 * MINUTE),
     Job("wsl-backup-1h", "the Workflowy cache copy and Library catch-up, hourly", HOUR),
     Job("wsl-backup-6h", "the usage and Claude host database copies, every 6 hours", 6 * HOUR),
-    Job("wsl-backup-daily", "the daily base, local Git and Library set, daily", DAY),
+    Job("wsl-backup-daily", "the daily base and local Git set, daily; on success triggers wsl-backup-library.service", DAY),
+    Job("wsl-backup-library", "the Library set, daily after wsl-backup-daily succeeds", DAY,
+        timer="wsl-backup-daily.timer"),
     Job("wsl-backup-weekly", "the backup read-back test, weekly", 7 * DAY),
     Job("oc-archive-daily", "the Workflowy archive, daily", DAY),
     Job(DAILY, "the engine's daily pass, a frontier model's look at the background jobs, daily", DAY),
@@ -759,9 +762,16 @@ def process_cpu(pid: int, expected: dict | None = None) -> dict:
         return {"error": "OpenCode CPU counters are unavailable in proc"}
 
 
+# @beacon[
+#   id=oc-engine@job_readings,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=Read each JOBS service and its schedule timer (its own by default, the parent's for an OnSuccess oneshot), reading journal runs only while that timer is active. Answer rows share one bounded probe per address; OpenCode CPU uses the answering or remembered PID. No invented child timer or continuous-service requirement for a chained job.,
+# ]
 def job_readings(memory: dict | None = None) -> dict:
     """What systemd says of every job of JOBS → {unit: {service, timer, runs, positions}}: each unit's one reading
-    (unit_state), and while a timer runs, its job's runs from the journal (job_runs) and the exporter's positions; a
+    (unit_state), and while its schedule timer runs (its own or a parent's for an OnSuccess oneshot), its service's
+    runs from the journal (job_runs) and the exporter's positions; a
     watchdog rows → {answer}, a real answer within REAL_ANSWER_WAIT across the complete call. OpenCode CPU comes from
     proc using the answering PID, or the previous identity if its API is hung. Other parts retain twice ANSWER_WAIT.
     Rows that answer at one place share its one answer: the Claude host is asked once a look, and claude-host and
@@ -791,7 +801,7 @@ def job_readings(memory: dict | None = None) -> dict:
             continue
         seen = readings[job.unit] = {"service": unit_state(f"{job.unit}.service", user=job.user)}
         if job.every:
-            seen["timer"] = unit_state(f"{job.unit}.timer", user=job.user)
+            seen["timer"] = unit_state(job.timer or f"{job.unit}.timer", user=job.user)
             if seen["timer"].get("active") == "active":
                 seen["runs"] = job_runs(f"{job.unit}.service", user=job.user)
                 if job.bookmark:
@@ -932,13 +942,13 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; for systemd-backed JOBS, separates positive absence (installed is False on timer or service, raising uninstalled after STALE_AFTER), omitted partial readings (installed is None -> silent off), and installed-and-disabled (active != active and enabled not in ENABLED -> silent off), while unreadable/stopped/down/restarted alert after STALE_AFTER and active timers judge journalctl runs (falling back to unit_last_run when journal is empty) plus oc-export bookmark lag. For answers rows, Claude health judges answer latency; claude-host judges live excess plus eligible overdue and stranded ineligible overdue owners (naming top collection_refusal reasons; CLAUDE_PROCESS_EXCESS, three-look climb and retelling; missing counts hold the episode), workflowy-tab requests one episode replacement, and ports/Windows task files judge connection or mtime freshness.,
+#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS separate missing units (uninstalled after STALE_AFTER), omitted readings and deliberately disabled schedules. Scheduled oneshots use their own or their parent's timer, never require the service to stay active, and judge journal runs (unit_last_run fallback), failure and calm windows, lateness and export bookmark lag. Continuous services judge stopped or restarted state. Answer rows retain separate Claude latency and leak verdicts (eligible and stranded ineligible overdue owners, top refusal reasons, climb and retelling), one workspace replacement per episode, and port or task-file freshness.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
-    """One job's verdict at this look (judge_jobs, the rules)."""
+    """One job's verdict: scheduled oneshots use their own or parent's timer and their own service's run outcomes."""
     from engine.seats.health import STALE_AFTER
     service, timer, runs = seen.get("service") or {}, seen.get("timer") or {}, seen.get("runs") or {}
-    switch = timer if job.every else service       # what says whether it should run: its timer, or the service itself
+    switch = timer if job.every else service       # scheduled jobs: own or parent timer; continuous jobs: service
     carry = {"first_look_at": memory.get("first_look_at") or now, "trouble_since": None, "restarts": None,
              "bookmark": None, "bookmark_since": None, "unit_good": None}
     launch = None    # the workspace tab row's one act, the route to open: judged here, done by check's replace_workspace_tab
@@ -1077,7 +1087,7 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
             verdict["again"] = True
         return verdict
     error = switch.get("error") or service.get("error") or runs.get("error")
-    checked = (((f"{job.unit}.timer", timer), (f"{job.unit}.service", service))
+    checked = (((job.timer or f"{job.unit}.timer", timer), (f"{job.unit}.service", service))
                if job.every else ((f"{job.unit}.service", service),))
     missing = [name for name, reading in checked if reading.get("installed") is False]
     if not error and missing:
@@ -1285,7 +1295,7 @@ def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str
     if kind == "stopped":
         return f"its timer is enabled but not running (it reads {facts.get('active') or '?'}) since {_when(since, now)}"
     if kind == "uninstalled":
-        missing = facts.get("missing") or (f"{job.unit}.timer" if job.every else f"{job.unit}.service")
+        missing = facts.get("missing") or ((job.timer or f"{job.unit}.timer") if job.every else f"{job.unit}.service")
         return (f"unit not installed ({missing}, LoadState=not-found) since {_when(since, now)}: "
                 "in JOBS on origin/main but absent from systemd")
     if kind == "unreadable":
