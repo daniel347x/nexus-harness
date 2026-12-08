@@ -378,3 +378,173 @@ def test_real_help_and_mem_offline_output_identical_on_fast_path(tmp_path: Path)
         assert fast.returncode == direct.returncode == 1, (args, fast.returncode, fast.stderr, direct.stderr)
         assert fast.stdout == direct.stdout
         assert fast.stderr == direct.stderr
+
+
+def test_wsl_env_selects_interpreter_without_running_probes_and_honors_keep_pwd(tmp_path: Path) -> None:
+    """_oc_wsl_env.sh picks an executable PY with zero Python probe calls, leaves host/token lazy for Python,
+    skips .published-source.json parsing when _OC_KEEP_PWD=1, and still cds to checkout when unset."""
+    import json
+
+    snap = tmp_path / "snap"
+    scripts = snap / "scripts"
+    checkout = tmp_path / "canonical-checkout"
+    caller = tmp_path / "caller-dir"
+    for d in (scripts, checkout, caller):
+        d.mkdir(parents=True)
+    wsl_env = scripts / "_oc_wsl_env.sh"
+    wsl_env.write_bytes((SCRIPTS_DIR / "_oc_wsl_env.sh").read_bytes())
+
+    # Counting fake interpreter: must NOT be executed during `source _oc_wsl_env.sh`.
+    probe_log = tmp_path / "probe.log"
+    fake_py = tmp_path / "fake_py"
+    fake_py.write_text(f"#!/bin/sh\necho INVOKED >> {shlex.quote(str(probe_log))}\nexit 99\n", encoding="utf-8")
+    fake_py.chmod(0o700)
+
+    # Corrupt manifest proves _OC_KEEP_PWD=1 does not parse .published-source.json at all.
+    (snap / ".published-source.json").write_text("{not valid json", encoding="utf-8")
+
+    base_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path / "empty-home"),
+        "OC_PY": str(fake_py),
+    }
+    p_keep = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'_OC_KEEP_PWD=1; source {shlex.quote(str(wsl_env))}; '
+            'printf "%s\\n%s\\n%s\\n%s\\n" "$PY" "$PWD" "${WORKFLOWY_MCP_HTTP_DIAL_HOST:-}" "${WORKFLOWY_BROKER_TOKEN_FILE:-}"',
+        ],
+        cwd=caller,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert p_keep.returncode == 0, p_keep.stderr
+    lines = p_keep.stdout.splitlines()
+    assert lines[0] == str(fake_py)
+    assert lines[1] == str(caller)
+    assert lines[2:] == ["", ""]
+    assert not probe_log.exists(), "sourcing _oc_wsl_env.sh executed OC_PY during probe"
+
+    # Explicit WORKFLOWY_* vars are preserved untouched.
+    p_explicit = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'_OC_KEEP_PWD=1; source {shlex.quote(str(wsl_env))}; '
+            'printf "%s\\n%s\\n" "${WORKFLOWY_MCP_HTTP_DIAL_HOST:-}" "${WORKFLOWY_BROKER_TOKEN:-}"',
+        ],
+        cwd=caller,
+        env={**base_env, "WORKFLOWY_MCP_HTTP_DIAL_HOST": "10.0.0.2", "WORKFLOWY_BROKER_TOKEN": "tok-explicit"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert p_explicit.returncode == 0, p_explicit.stderr
+    assert p_explicit.stdout.splitlines() == ["10.0.0.2", "tok-explicit"]
+    assert not probe_log.exists()
+
+    # Without _OC_KEEP_PWD (oc_seat.sh / oc_measure.sh), valid .published-source.json cds to canonical checkout.
+    (snap / ".published-source.json").write_text(json.dumps({"checkout": str(checkout)}), encoding="utf-8")
+    p_cd = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source {shlex.quote(str(wsl_env))}; printf "%s\\n%s\\n" "$PY" "$PWD"',
+        ],
+        cwd=caller,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert p_cd.returncode == 0, p_cd.stderr
+    assert p_cd.stdout.splitlines() == [str(fake_py), str(checkout)]
+    assert not probe_log.exists()
+
+    # A directory or missing path in OC_PY is skipped rather than selected.
+    p_skip_dir = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'_OC_KEEP_PWD=1; source {shlex.quote(str(wsl_env))}; printf "%s" "$PY"',
+        ],
+        cwd=caller,
+        env={**base_env, "OC_PY": str(caller)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert p_skip_dir.returncode == 0, p_skip_dir.stderr
+    assert p_skip_dir.stdout != str(caller)
+
+
+def test_oc_sh_full_path_with_real_wsl_env_starts_python_once_and_preserves_env(tmp_path: Path) -> None:
+    """Real oc.sh + real _oc_wsl_env.sh executes Python exactly once (zero probe starts), keeps caller PWD,
+    does not leak _OC_KEEP_PWD, and selects the SDK venv when OC_PY is unset."""
+    from test_published_source_fixture import write_bound_snapshot_manifest
+    import json
+
+    snap = tmp_path / "snap"
+    scripts = snap / "scripts"
+    caller = tmp_path / "caller-dir"
+    scripts.mkdir(parents=True)
+    caller.mkdir()
+    write_bound_snapshot_manifest(snap)
+
+    (scripts / "oc.sh").write_bytes(OC_SH.read_bytes())
+    (scripts / "_oc_wsl_env.sh").write_bytes((SCRIPTS_DIR / "_oc_wsl_env.sh").read_bytes())
+    (scripts / "oc_desk.py").write_text(
+        "import json, os, sys\n"
+        'print(json.dumps({"exe": sys.executable, "cwd": os.getcwd(), "argv": sys.argv[1:], '
+        '"keep_pwd_leaked": "_OC_KEEP_PWD" in os.environ}))\n',
+        encoding="utf-8",
+    )
+
+    # 1. With a counting wrapper in OC_PY, Python is invoked exactly once (no probe starts).
+    counter = tmp_path / "calls.log"
+    wrapper = tmp_path / "py_wrapper"
+    wrapper.write_text(
+        f"#!/bin/sh\necho CALL >> {shlex.quote(str(counter))}\nexec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("WORKFLOWY_") and k not in ("OC_PY", "PYTHONPATH", "AGY_SCRIPTS")
+    }
+    env["OC_PY"] = str(wrapper)
+    p = subprocess.run(
+        ["bash", str(scripts / "oc.sh"), "desk", "status"],
+        cwd=caller,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p.returncode == 0, p.stderr
+    assert counter.read_text(encoding="utf-8").splitlines() == ["CALL"]
+    info = json.loads(p.stdout)
+    assert info["cwd"] == str(caller)
+    assert info["argv"] == ["status"]
+    assert info["keep_pwd_leaked"] is False
+
+    # 2. With OC_PY unset, non-fast-path commands still receive the SDK venv (.venv-wsl) when present.
+    env_no_oc_py = {k: v for k, v in env.items() if k != "OC_PY"}
+    p_venv = subprocess.run(
+        ["bash", str(scripts / "oc.sh"), "desk", "status"],
+        cwd=caller,
+        env=env_no_oc_py,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p_venv.returncode == 0, p_venv.stderr
+    venv_info = json.loads(p_venv.stdout)
+    assert venv_info["cwd"] == str(caller)
+    assert venv_info["keep_pwd_leaked"] is False
+    if NEXUS_VENV_PY.is_file() and os.access(NEXUS_VENV_PY, os.X_OK):
+        assert ".venv-wsl" in venv_info["exe"]

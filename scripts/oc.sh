@@ -7,7 +7,8 @@
 #   bash …/oc.sh                      # lists the scripts
 #
 # ‹name› is the script without its oc_ prefix and .py (oc_view.py → view); the full file name works too.
-# Workflowy-backed commands pick a Python with fastmcp and use the Windows daemon setup (_oc_wsl_env.sh).
+# Workflowy-backed commands select the SDK-equipped Python without probing fastmcp at startup (_oc_wsl_env.sh);
+# Python resolves the Windows daemon host and broker token lazily when a command calls Workflowy.
 # Database/telemetry/search, read-only mem/seat commands and unambiguous peek-by-id reads need no Workflowy setup. Scripts keep YOUR working directory, so relative paths
 # (--file steer.md) mean what you meant. On Windows, put wsl in front of this launcher.
 #
@@ -202,6 +203,8 @@ if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = 
 fi
 
 _OC_CALLER_PWD="$PWD"
-source "$_OC_HERE/_oc_wsl_env.sh"   # sets PY and the Workflowy variables; it also cds to the repo root
+_OC_KEEP_PWD=1
+source "$_OC_HERE/_oc_wsl_env.sh"   # sets PY without fastmcp probe or unused repo-root cd
+unset _OC_KEEP_PWD
 cd "$_OC_CALLER_PWD"
 exec "$PY" -X utf8 "$_OC_SCRIPT" "$@"
