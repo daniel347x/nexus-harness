@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import oc_mem
-from memory import embed, search, store, vectors
+from memory import codec, embed, search, store, vectors
 from test_mem_embed import cfg, db, add, args, FakeClient
 
 
@@ -102,7 +102,7 @@ def test_keyword_changes_and_old_meaning_only_for_exact_unchanged_text(db, cfg, 
     hit = answer["levels"][str(level)][0]
     assert hit["level"] == level and hit["author"] == "program-agent" and hit["kind"] == "result"
     assert hit["event_ts"] == 1 and "quasar" in hit["text"]
-    q = np.frombuffer(original, dtype="<f2").copy()[None]
+    q = codec.decode(original, embed.DIMENSIONS).astype("<f2")[None]
     monkeypatch.setattr(embed, "query_vectors", lambda *a, **kw: {
         "vectors": q, "space": embed.SPACE, "mode": "contextual", "model": "fixture"})
     meaning = vectors.source(db, ["different vocabulary"], [level], cfg=cfg)["lists"][level][0]
