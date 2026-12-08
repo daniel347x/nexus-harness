@@ -555,7 +555,8 @@ model and effort, no tools, MCP or session history. Its reply has no usage,
 resolved-model echo or native receipt id; records identify the requested route,
 not a captured account. A client timeout or closed page does not prove server
 cancellation. No automatic retry or Claude fallback is added by the harness.
-Removing those settings restores the existing Claude choices and print route.
+Setting `sealed_opencode` to `false`, or removing those settings, restores the
+existing Claude choices and print route.
 
 `--research-agent AGENT` or `OC_VIEW_RESEARCH_AGENT` selects the gatherer for standing-account builds over the
 budget and for every question (the `boom_gatherers` ladder, initially Grok 4.7 xhigh, then GLM 5.4 max;

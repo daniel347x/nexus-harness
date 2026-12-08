@@ -88,6 +88,9 @@ def desk_reports_auto() -> bool:
 
 def sealed_model(role: str, default: str) -> str:
     """A temporary sealed-call model below explicit flags and environment values."""
-    values = policy().get("sealed_models")
+    settings = policy()
+    if settings.get("sealed_opencode") is not True:
+        return default
+    values = settings.get("sealed_models")
     value = values.get(role) if isinstance(values, dict) else None
     return value.strip() if isinstance(value, str) and value.strip() else default

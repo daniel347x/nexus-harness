@@ -58,7 +58,11 @@ def load(path: Path | str | None = None, *, user_path: Path | str | None = None)
         data["seats"] = overlay(data.get("seats") or {}, choices)
     user = Path(user_path or os.environ.get("OC_MEMORY_CONFIG") or USER_FILE).expanduser()
     if user.is_file():
-        data = overlay(data, json.loads(user.read_text(encoding="utf-8")))
+        extra = json.loads(user.read_text(encoding="utf-8"))
+        data = overlay(data, extra)
+        for kind, own in (extra.get("seats") or {}).items():
+            if isinstance(own, dict) and "model" in own and "agent" not in own:
+                data["seats"][kind].pop("agent", None)
     for key in ("index_path", "cache_dir", "state_dir", "nexus_data"):
         if data.get(key):
             data[key] = str(Path(data[key]).expanduser())

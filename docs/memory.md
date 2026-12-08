@@ -17,7 +17,8 @@ Memory seats accept a registered quick `agent` as well as the existing Claude
 `config/claude-crunch.json` chooses Grok 4.7 for the Desk and proxy; the user's
 `~/.config/opencode-companion/memory.json` overlay wins. Removing those choices
 returns to the committed Claude defaults, or set a seat's `agent` to `null` in
-the user overlay to use its `model`. GPT is not a Desk or proxy choice, and
+the user overlay to use its `model`. An explicit user `model` without an
+`agent` also replaces the temporary agent choice. GPT is not a Desk or proxy choice, and
 the existing Neon background exclusion remains.
 
 On OpenCode, `memory.seats.start_seat` uses `oc_seat.start_quick` with the same

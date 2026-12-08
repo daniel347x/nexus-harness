@@ -141,6 +141,8 @@ def test_crunch_memory_choices_are_below_the_user_overlay(tmp_path, monkeypatch)
     user.write_text(json.dumps({"seats": {"desk": {"agent": None, "effort": "high"}}}))
     got = config.load(defaults, user_path=user)
     assert got["seats"]["desk"]["agent"] is None and got["seats"]["desk"]["effort"] == "high"
+    user.write_text(json.dumps({"seats": {"desk": {"model": "anthropic/claude-opus-5-5"}}}))
+    assert "agent" not in config.load(defaults, user_path=user)["seats"]["desk"]
 
 
 def test_explicit_overlay_environment_is_local_to_that_caller(tmp_path, monkeypatch):

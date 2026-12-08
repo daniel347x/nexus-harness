@@ -61,6 +61,8 @@ def test_crunch_choices_and_cli_overrides_use_one_sealed_grammar(crunch, monkeyp
 
 
 def test_removing_switch_restores_claude_and_disables_public_stopgap(crunch):
+    crunch["sealed_opencode"] = False
+    assert oc_view_summary.model_choice() == ("claude-opus-5-5", "high")
     crunch.clear()
     assert oc_view_summary.model_choice() == ("claude-opus-5-5", "high")
     assert oc_view_summary.combiner_choice() == ("claude-opus-5-5", "xhigh")

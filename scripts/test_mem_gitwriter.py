@@ -124,7 +124,8 @@ def test_start_seat_composes_live_prompt_labels_role_and_id(tmp_path, kind):
         "prompt": f"You are the {kind} (session cc-test).\n\nRead this batch.",
         "role": "worker", "cwd": str(tmp_path / "run"), "execution_id": "cc-test",
         "context_target": 0.6,
-        "labels": {"kind": kind, "memory_role": kind, "run": "DK-20261202-111800", "desk": "Desk-014"},
+        "labels": {"kind": kind, "memory_role": kind, "lifetime_class": "job",
+                   "run": "DK-20261202-111800", "desk": "Desk-014"},
     }]
     agent.write_text("Updated at call time.")
     seats.start_seat(kind, tmp_path / "run", lambda eid: f"Use --parent-seat {eid}.", **kwargs)
@@ -185,7 +186,7 @@ def test_caller_categories_and_run_label(who, record, expected):
     assert details["identity"] is who
     assert details["run"] == ("DK-example" if expected == "desk" else None)
     assert seats.caller_category(**kwargs) == expected
-    if who.get("conversation") and who.get("kind") != "manager" and who.get("backend") == "claude":
-        assert reads == [("claude", who["conversation"])] * 2
+    if who.get("conversation") and who.get("kind") != "manager" and who.get("backend") in ("claude", "opencode"):
+        assert reads == [(who["backend"], who["conversation"])] * 2
     else:
         assert reads == []
