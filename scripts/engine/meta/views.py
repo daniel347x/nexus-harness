@@ -178,6 +178,10 @@ class SocketSession:
     started: float | None
     lifecycle_state: str | None = None
     lifetime_class: str = "unknown"
+    phase: str = "unknown"
+    state_at: float | None = None
+    state_source: dict | None = None
+    end_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +214,11 @@ class SessionView:
     ended_at: float | None = None
     end_reason: str | None = None
     decider: dict | None = None
+    phase: str = "unknown"
+    parent: str | None = None
+    kind: str | None = None
+    recency: float | None = None
+    title: str | None = None
 
 
 @dataclass(frozen=True)

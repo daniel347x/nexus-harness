@@ -82,6 +82,11 @@ class Resolved:
     socket: str | None = None
     reason: str = ""
     redirect_note: str | None = None
+    holder_state: str | None = None
+    holder_phase: str | None = None
+    holder_state_at: float | None = None
+    holder_state_source: dict | None = None
+    end_reason: str | None = None
 
     @property
     def redirect(self) -> str | None:
@@ -125,7 +130,10 @@ def manager_role(inbox_state: str | None) -> str:
 def tenure_of(store, handle: str) -> Tenure | None:
     """The tenure a page or session names (the latest, for a session that held a role more than once), or None."""
     from . import tenures
-    tenures.ensure(store)
+    if not getattr(store, "read_only", False):
+        tenures.ensure(store)
+    elif not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
+        return None
     text = str(handle or "").strip().strip("`'\"")
     if not text:
         return None
@@ -146,11 +154,11 @@ def tenure_of(store, handle: str) -> Tenure | None:
 #   id=engine-seats@address_resolve,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Sole unified engine address resolver across all 7 address forms (manager, role:R, standing tenure bare or session:-prefixed, program:/conductor:, socket: with partial-coverage UNKNOWN and newest-only no-revival + ended Conductor fallback, session:/bare id with unreadable-registry UNKNOWN and Conductor program:[ap:P] canonicalization, and bare [ap:X]). Returns Resolved with ResolveStatus (default UNRESOLVED; LIVE iff session is not None).,
+#   comment=Sole unified resolver across all 7 address forms, with additive holder lifecycle phase and provenance. Closed holders stay LIVE and resumable, ended newest holders never revive predecessors, silent coverage is UNKNOWN, and socket or retired Conductor redirects retain canonical addresses. Default UNRESOLVED; LIVE iff session is not None.,
 # ]
 def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: bool = False,
             inbox_health: str | None = None, fallback_program: str | None = None) -> Resolved:
-    """Resolve any address (standing role, program, socket, or session) to its current live target and ResolveStatus.
+    """Resolve an address to its current holder, lifecycle provenance and typed status; LIVE includes resumable closed.
 
     ``fresh`` and ``index_only`` are mutually exclusive and forwarded to Meta (when supplied). Without ``meta``,
     non-standing addresses return ``ResolveStatus.UNRESOLVED`` with ``session=None`` (never ``LIVE``).
@@ -393,11 +401,23 @@ def _resolve_program(text: str, prog: str, meta, *, fresh: bool, index_only: boo
         num = int(reading.tenure.get("number") or 0)
         note = redirect_fmt(num) if callable(redirect_fmt) else redirect_fmt
         return Resolved(text, "program", target=P, status=ResolveStatus.LIVE, session=sid,
-                        canonical=f"{PROGRAM_PREFIX}{P}", program=P, reason="", redirect_note=note)
+                        canonical=f"{PROGRAM_PREFIX}{P}", program=P, reason="", redirect_note=note,
+                        **_holder_fields(reading.tenure))
     status = _cond_status(reading.status)
     note = f"{fallback_why}; {P}: {reading.why}." if fallback_why else None
     return Resolved(text, "program", target=P, status=status, session=None,
-                    canonical=f"{PROGRAM_PREFIX}{P}", program=P, reason=reading.why, redirect_note=note)
+                    canonical=f"{PROGRAM_PREFIX}{P}", program=P, reason=reading.why, redirect_note=note,
+                    **_holder_fields(max((t for t in (pview.tenures or ()) if t.get("session")),
+                                         key=lambda t: int(t.get("number") or 0), default={})
+                                     if status == ResolveStatus.NOT_LIVE else {}))
+
+
+def _holder_fields(holder) -> dict:
+    """Copy evidence from the selected holder only; never manufacture lifecycle from legacy phase."""
+    get = holder.get if isinstance(holder, dict) else lambda k, default=None: getattr(holder, k, default)
+    return {"holder_state": get("lifecycle_state"), "holder_phase": get("phase"),
+            "holder_state_at": get("state_at"), "holder_state_source": get("state_source"),
+            "end_reason": get("end_reason")}
 
 
 def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool,
@@ -443,7 +463,8 @@ def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool
     # Check newest = sv.sessions[0] ONLY (NEVER fall back to older sv.sessions[1:])
     if sv.sessions:
         newest = sv.sessions[0]
-        newest_state = str(getattr(newest.state, "value", newest.state) or "")
+        newest_state = (getattr(newest, "lifecycle_state") if hasattr(newest, "lifecycle_state") else
+                        str(getattr(newest.state, "value", newest.state) or ""))
         if not newest_state or newest_state == UNKNOWN:
             return Resolved(text, "socket", target=S, status=ResolveStatus.UNKNOWN, session=None,
                             canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=owner_prog,
@@ -453,7 +474,7 @@ def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool
                     if source_sid and newest.id != source_sid else None)
             return Resolved(text, "socket", target=S, status=ResolveStatus.LIVE, session=newest.id,
                             canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=owner_prog,
-                            reason="", redirect_note=note)
+                            reason="", redirect_note=note, **_holder_fields(newest))
         why = f"newest session {newest.id} is ended"
     else:
         why = "no sessions on socket"
@@ -466,7 +487,8 @@ def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool
         )
     return Resolved(text, "socket", target=S, status=ResolveStatus.NOT_LIVE, session=None,
                     canonical=f"{SOCKET_PREFIX}{S}", socket=S,
-                    reason=f"socket:{S} has no live current worker ({why})")
+                    reason=f"socket:{S} has no live current worker ({why})",
+                    **_holder_fields(sv.sessions[0] if sv.sessions else {}))
 
 
 def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool,
@@ -502,7 +524,8 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
         return _resolve_socket(text, view.socket, meta, fresh=fresh, index_only=index_only,
                                fallback_program=view.program or fallback_program, source_sid=sid)
     owner_prog = view.program or fallback_program
-    st_val = str(getattr(view.state, "value", view.state) or "")
+    st_val = (getattr(view, "lifecycle_state") if hasattr(view, "lifecycle_state") else
+              str(getattr(view.state, "value", view.state) or ""))
     # Socketless program member -> read program registry BEFORE deciding LIVE (forbids fall-through on unread registry)
     if owner_prog:
         try:
@@ -533,16 +556,17 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
                     cur_n = int(reading.tenure.get("number") or 0)
                     if cur_sid == sid:
                         return Resolved(text, "program", target=owner_prog, status=ResolveStatus.LIVE, session=sid,
-                                        canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog)
+                                        canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog,
+                                        **_holder_fields(reading.tenure))
                     old_t = next((t for t in (pview.tenures or ()) if isinstance(t, dict) and t.get("session") == sid),
                                  None)
                     old_label = f"-{int(old_t['number']):03d}" if old_t and old_t.get("number") else sid
                     note = (f"{text} is retired Conductor {old_label} of {owner_prog}; "
                             f"routed to current Conductor -{cur_n:03d} ({cur_sid}).")
                     return Resolved(text, "program", target=owner_prog, status=ResolveStatus.LIVE, session=cur_sid,
-                                    canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog, redirect_note=note)
-                return Resolved(text, "program", target=owner_prog, status=_cond_status(reading.status), session=None,
-                                canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog, reason=reading.why)
+                                    canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog, redirect_note=note,
+                                    **_holder_fields(reading.tenure))
+                return _resolve_program(text, owner_prog, meta, fresh=fresh, index_only=index_only, pview=pview)
         # Socketless non-Conductor program session (registry readable and definitely not a Conductor)
         if not st_val or st_val == UNKNOWN:
             return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
@@ -555,16 +579,16 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
                 fallback_why=f"{text} has ended",
             )
         return Resolved(text, "session", target=sid, status=ResolveStatus.LIVE, session=sid,
-                        canonical=f"{SESSION_PREFIX}{sid}", program=owner_prog)
+                        canonical=f"{SESSION_PREFIX}{sid}", program=owner_prog, **_holder_fields(view))
     # Standalone socketless session (no socket and no owning program)
     if not st_val or st_val == UNKNOWN:
         return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
                         canonical=f"{SESSION_PREFIX}{sid}", reason=f"{sid}: session state is UNKNOWN")
     if st_val == "ended":
         return Resolved(text, "session", target=sid, status=ResolveStatus.NOT_LIVE, session=None,
-                        canonical=f"{SESSION_PREFIX}{sid}", reason=f"{sid} has ended")
+                        canonical=f"{SESSION_PREFIX}{sid}", reason=f"{sid} has ended", **_holder_fields(view))
     return Resolved(text, "session", target=sid, status=ResolveStatus.LIVE, session=sid,
-                    canonical=f"{SESSION_PREFIX}{sid}")
+                    canonical=f"{SESSION_PREFIX}{sid}", **_holder_fields(view))
 
 
 def _resolve_bare_ap(text: str, handle: str, meta, *, fresh: bool, index_only: bool,
@@ -583,7 +607,7 @@ def _resolve_bare_ap(text: str, handle: str, meta, *, fresh: bool, index_only: b
                         reason=f"program {X} read failed ({type(err).__name__}: {err})")
     cov = pview.coverage or {}
     if index_only and coverage_state(cov.get("index")) == "not_indexed" and not (pview.lifecycle or {}).get("sealed"):
-        # On index_only miss for meta_programs, check indexed socket before reporting UNKNOWN.
+        # On an index-only program miss, check the indexed socket before reporting UNKNOWN.
         return _resolve_socket(text, X, meta, fresh=False, index_only=True, fallback_program=fallback_program)
     if _is_program_view(pview) or is_silent(cov.get("workflowy")):
         return _resolve_program(text, X, meta, fresh=fresh, index_only=index_only, pview=pview)
