@@ -32,14 +32,351 @@ def positive_count(value, *, zero=True):
 
 
 MORE_TO_OBSERVE = 'more to observe'  # a page bound stopped the observation; the rest is the next page
+TAIL_WINDOW = 65536  # committed prefix tail window hashed by Transcript.observe (P2 H3.2, Q2 [ap:3F8T9W])
 # A completed GENERIC (tool) step ends DONE or one of these; every other row type completes only DONE. CANCELED is
 # what Antigravity writes for a tool call cut by a close in the middle of the call ([ap:UMNHM5]).
 GENERIC_ENDS = ('ERROR', 'INVALID', 'CANCELED')
+_ORDER_FALLBACKS = {'count': 0}  # P2 H3.3: health.antigravity.order_fallbacks
+
+
+def note_order_fallback():
+    """Count one kept-order range fallback to full decode (health.antigravity.order_fallbacks)."""
+    _ORDER_FALLBACKS['count'] += 1
+
+
+def order_fallbacks():
+    """Cumulative kept-order range fallbacks in this process."""
+    return _ORDER_FALLBACKS['count']
 
 
 def _continuity(source):
-    """A source's continuity facts: everything but its observation stamp and its reconciled flag."""
-    return {key: value for key, value in source.items() if key not in ('observed_at', 'reconciled')}
+    """A source's continuity facts: everything but its observation stamp and reconcile watermarks."""
+    return {key: value for key, value in source.items()
+            if key not in ('observed_at', 'reconciled', 'reconciled_through_step',
+                           'inline_awaiting_invocation')}
+
+
+def capture_chain_for(sources, generation, target_offset, *, run_dir=None):
+    """Return ordered ``[(capture_path, base, end), ...]`` covering ``[0, target_offset)``, or None on a gap."""
+    if not target_offset:
+        return []
+    segments = []
+    need = target_offset
+    gen = generation
+    seen = set()
+    while need > 0:
+        if type(gen) is not int or gen in seen:
+            return None
+        seen.add(gen)
+        src = sources.get(gen)
+        if not isinstance(src, dict):
+            return None
+        base = src.get('capture_base_offset', 0)
+        if type(base) is not int or base < 0:
+            base = 0
+        src_off = src.get('offset', 0)
+        if type(src_off) is not int or src_off < need:
+            return None
+        if need > base:
+            capture = src.get('capture_path')
+            if not capture and run_dir:
+                capture = str(Path(run_dir).parent / f'generation-{gen}' / f'transcript-{gen}.bin')
+            if not capture:
+                return None
+            segments.append((capture, base, need))
+        if base == 0:
+            need = 0
+            break
+        need = base
+        gen = src.get('attached_from_generation')
+    if need != 0:
+        return None
+    segments.reverse()
+    return segments
+
+
+def verify_full_prefix(path, expected_offset, *, expected_sha256=None, expected_tail_sha256=None,
+                       expected_file_id=None, capture_segments=None):
+    """Stream-verify ``[0, expected_offset)`` of ``path`` off the event loop (P2 H3.3, Q2 [ap:3F8T9W]).
+
+    Checks file identity, size >= expected_offset, full SHA-256 (when known), tail SHA-256 (when known),
+    and byte-for-byte equality against ``capture_segments`` whenever ``expected_sha256`` is absent past the
+    64 KiB tail window. Returns freshly computed ``prefix_sha256`` and ``tail_sha256``.
+    """
+    p = Path(path)
+    try:
+        with p.open('rb') as handle:
+            st = os.fstat(handle.fileno())
+            current_id = [st.st_dev, st.st_ino]
+            if expected_file_id is not None and current_id != expected_file_id:
+                return {'ok': False, 'reason': 'replaced', 'continuity_lost': True,
+                        'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+            if expected_offset <= 0:
+                empty = digest(b'')
+                return {'ok': True, 'reason': None, 'continuity_lost': False,
+                        'file_identity': current_id, 'prefix_sha256': empty, 'tail_sha256': empty}
+            if st.st_size < expected_offset:
+                return {'ok': False, 'reason': 'truncated', 'continuity_lost': True,
+                        'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+            verify_captures = expected_sha256 is None
+            if verify_captures and not capture_segments:
+                return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                        'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+            full_hasher = hashlib.sha256()
+            tail_buf = bytearray()
+            pos = 0
+            if verify_captures:
+                for cap_path, base, end in capture_segments:
+                    if base != pos or end <= base:
+                        return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+                    try:
+                        with Path(cap_path).open('rb') as cap_handle:
+                            remaining = end - base
+                            while remaining > 0:
+                                n = min(TAIL_WINDOW, remaining)
+                                live_chunk = handle.read(n)
+                                cap_chunk = cap_handle.read(n)
+                                if len(live_chunk) != n or live_chunk != cap_chunk:
+                                    return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                                            'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+                                full_hasher.update(live_chunk)
+                                tail_buf.extend(live_chunk)
+                                if len(tail_buf) > TAIL_WINDOW:
+                                    del tail_buf[:-TAIL_WINDOW]
+                                remaining -= n
+                                pos += n
+                    except OSError:
+                        return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+                if pos != expected_offset:
+                    return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                            'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+            else:
+                remaining = expected_offset
+                while remaining > 0:
+                    n = min(TAIL_WINDOW, remaining)
+                    live_chunk = handle.read(n)
+                    if len(live_chunk) != n:
+                        return {'ok': False, 'reason': 'truncated', 'continuity_lost': True,
+                                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+                    full_hasher.update(live_chunk)
+                    tail_buf.extend(live_chunk)
+                    if len(tail_buf) > TAIL_WINDOW:
+                        del tail_buf[:-TAIL_WINDOW]
+                    remaining -= n
+                    pos += n
+            after = os.fstat(handle.fileno())
+            if (after.st_dev, after.st_ino) != (st.st_dev, st.st_ino):
+                return {'ok': False, 'reason': 'replaced', 'continuity_lost': True,
+                        'file_identity': [after.st_dev, after.st_ino],
+                        'prefix_sha256': None, 'tail_sha256': None}
+    except OSError as error:
+        return {'ok': False, 'reason': 'oserror:' + type(error).__name__, 'error_type': type(error).__name__,
+                'continuity_lost': bool(expected_offset > 0),
+                'file_identity': None, 'prefix_sha256': None, 'tail_sha256': None}
+    full_sha = full_hasher.hexdigest()
+    tail_sha = digest(bytes(tail_buf))
+    if expected_sha256 is not None and full_sha != expected_sha256:
+        return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+    if expected_tail_sha256 is not None and tail_sha != expected_tail_sha256:
+        return {'ok': False, 'reason': 'prefix_mismatch', 'continuity_lost': True,
+                'file_identity': current_id, 'prefix_sha256': None, 'tail_sha256': None}
+    return {'ok': True, 'reason': None, 'continuity_lost': False,
+            'file_identity': current_id, 'prefix_sha256': full_sha, 'tail_sha256': tail_sha}
+
+
+def native_entries_range(store, record, *, start_step=None, end_step=None, include_prior_generations=False,
+                         attach_prior_last_step=None):
+    """Read stored native entries for ``record``'s step range via ``agy_event_order`` plus ShadowStore overlay.
+
+    Only the selected range is decoded. When ``ordered != 1`` or ``order_epoch == 0``, falls back to full decode
+    and increments ``health.antigravity.order_fallbacks``; no boundary is refused.
+    """
+    from . import agy_reads
+    sid, generation = record['host_uuid'], record['generation']
+    native_id = record.get('native_session_id')
+    if not native_id:
+        return []
+    db = getattr(store, 'db', None)
+    ordered, epoch, _ = agy_reads.order_state(db, sid) if db is not None else (None, 0, None)
+    if db is None or ordered != 1 or not epoch:
+        if db is not None:
+            note_order_fallback()
+        if include_prior_generations:
+            winners = {}
+            all_entries = sorted(
+                (entry for entry in store.agy_records('native', sid)
+                 if entry.get('native_session_id') == native_id
+                 and type(entry.get('generation')) is int and entry['generation'] <= generation),
+                key=lambda e: (e['generation'], (e.get('normalized') or {}).get('step_index', -1),
+                               (e.get('normalized') or {}).get('cursor', '')),
+            )
+            for entry in all_entries:
+                step = (entry.get('normalized') or {}).get('step_index')
+                if type(step) is not int:
+                    continue
+                if entry['generation'] < generation and attach_prior_last_step is not None and step > attach_prior_last_step:
+                    continue
+                if start_step is not None and step < start_step:
+                    continue
+                if end_step is not None and step > end_step:
+                    continue
+                winners.setdefault(step, entry)
+            return [winners[step] for step in sorted(winners)]
+        matched = []
+        for entry in store.agy_records('native', sid):
+            if entry.get('generation') != generation:
+                continue
+            step = (entry.get('normalized') or {}).get('step_index')
+            if type(step) is not int:
+                continue
+            if start_step is not None and step < start_step:
+                continue
+            if end_step is not None and step > end_step:
+                continue
+            matched.append((step, entry))
+        matched.sort(key=lambda item: item[0])
+        return [entry for _, entry in matched]
+    sql = ('SELECT o.step_index, o.generation, o.record_key FROM agy_event_order AS o '
+           'WHERE o.host_uuid=? AND o.epoch=? AND o.native_session_id=?')
+    args = [sid, epoch, native_id]
+    if start_step is not None:
+        sql += ' AND o.step_index>=?'
+        args.append(start_step)
+    if end_step is not None:
+        sql += ' AND o.step_index<=?'
+        args.append(end_step)
+    sql += ' ORDER BY o.step_index'
+    by_step = {}
+    for step, row_gen, key in db.execute(sql, args):
+        if row_gen > generation:
+            continue
+        if include_prior_generations:
+            if row_gen < generation and attach_prior_last_step is not None and step > attach_prior_last_step:
+                continue
+            entry = store.agy_get('native', sid, key)
+        elif row_gen == generation:
+            entry = store.agy_get('native', sid, key)
+        else:
+            # Pre-H3.3 legacy resumed generation: check current generation's replayed copy.
+            _, sep, suffix = key.partition(':')
+            if not sep:
+                continue
+            entry = store.agy_get('native', sid, f'{generation}:{suffix}')
+        if entry is not None:
+            by_step[step] = entry
+    overlay = getattr(store, 'overlay', None)
+    if overlay:
+        for (kind, owner, _key), (_pos, text) in sorted(overlay.items(), key=lambda item: item[1][0]):
+            if kind != 'native' or owner != sid:
+                continue
+            entry = json.loads(text)
+            if entry.get('native_session_id') != native_id:
+                continue
+            eg = entry.get('generation')
+            step = (entry.get('normalized') or {}).get('step_index')
+            if type(eg) is not int or type(step) is not int:
+                continue
+            if start_step is not None and step < start_step:
+                continue
+            if end_step is not None and step > end_step:
+                continue
+            if include_prior_generations:
+                if eg > generation:
+                    continue
+                if eg < generation and attach_prior_last_step is not None and step > attach_prior_last_step:
+                    continue
+                existing = by_step.get(step)
+                if existing is None or eg <= existing.get('generation', eg):
+                    by_step[step] = entry
+            elif eg == generation:
+                by_step[step] = entry
+    return [by_step[step] for step in sorted(by_step)]
+
+
+def native_rows_range(store, record, *, start_step=None, end_step=None, include_prior_generations=False,
+                      attach_prior_last_step=None):
+    """Normalized rows for ``record`` in ``[start_step, end_step]`` via ``native_entries_range``."""
+    return [entry['normalized'] for entry in native_entries_range(
+        store, record, start_step=start_step, end_step=end_step,
+        include_prior_generations=include_prior_generations,
+        attach_prior_last_step=attach_prior_last_step)]
+
+
+def latest_model_invocation(store, sid, generation, *, native_session_id=None):
+    """Find the newest completed PLANNER_RESPONSE/MODEL/DONE native entry of ``generation`` by kept-order reverse scan."""
+    from . import agy_reads
+    db = getattr(store, 'db', None)
+    ordered, epoch, _ = agy_reads.order_state(db, sid) if db is not None else (None, 0, None)
+    if db is None or ordered != 1 or not epoch:
+        if db is not None:
+            note_order_fallback()
+        entries = [entry for entry in store.agy_records('native', sid)
+                   if entry.get('generation') == generation
+                   and (entry.get('normalized') or {}).get('type') == 'PLANNER_RESPONSE'
+                   and (entry.get('normalized') or {}).get('source') == 'MODEL'
+                   and entry.get('status') == 'DONE']
+        if not entries:
+            return None
+        entries.sort(key=lambda e: e['normalized']['step_index'])
+        return entries[-1]
+    best = None
+    overlay = getattr(store, 'overlay', None)
+    if overlay:
+        for (kind, owner, _key), (_pos, text) in sorted(overlay.items(), key=lambda item: item[1][0], reverse=True):
+            if kind == 'native' and owner == sid:
+                entry = json.loads(text)
+                norm = entry.get('normalized') or {}
+                if (entry.get('generation') == generation
+                        and norm.get('type') == 'PLANNER_RESPONSE'
+                        and norm.get('source') == 'MODEL'
+                        and entry.get('status') == 'DONE'):
+                    if best is None or norm['step_index'] > best['normalized']['step_index']:
+                        best = entry
+    row = db.execute(
+        "SELECT o.record_key FROM agy_event_order AS o "
+        "JOIN agy_records AS r ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
+        "WHERE o.host_uuid=? AND o.epoch=? AND o.generation=? "
+        "AND json_extract(r.body,'$.status')='DONE' "
+        "AND json_extract(r.body,'$.normalized.type')='PLANNER_RESPONSE' "
+        "AND json_extract(r.body,'$.normalized.source')='MODEL' "
+        "ORDER BY o.ord DESC LIMIT 1",
+        (sid, epoch, generation),
+    ).fetchone()
+    if row is not None:
+        key = row[0]
+        cand = store.agy_get('native', sid, key)
+        if cand is not None:
+            norm = cand.get('normalized') or {}
+            if (cand.get('generation') == generation
+                    and norm.get('type') == 'PLANNER_RESPONSE'
+                    and norm.get('source') == 'MODEL'
+                    and cand.get('status') == 'DONE'):
+                if best is None or norm['step_index'] > best['normalized']['step_index']:
+                    best = cand
+    # Pre-H3.3 legacy resumed generation: check whether a replayed copy exists under "{generation}:..."
+    if best is None and generation > 1:
+        sql = (
+            "SELECT o.record_key FROM agy_event_order AS o "
+            "JOIN agy_records AS r ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
+            "WHERE o.host_uuid=? AND o.epoch=? "
+            + ("AND o.native_session_id=? " if native_session_id else "")
+            + "AND json_extract(r.body,'$.status')='DONE' "
+            "AND json_extract(r.body,'$.normalized.type')='PLANNER_RESPONSE' "
+            "AND json_extract(r.body,'$.normalized.source')='MODEL' "
+            "ORDER BY o.ord DESC LIMIT 1"
+        )
+        args = (sid, epoch, native_session_id) if native_session_id else (sid, epoch)
+        legacy = db.execute(sql, args).fetchone()
+        if legacy is not None:
+            _, sep, suffix = legacy[0].partition(':')
+            if sep:
+                cand = store.agy_get('native', sid, f'{generation}:{suffix}')
+                if cand is not None and cand.get('generation') == generation and cand.get('status') == 'DONE':
+                    best = cand
+    return best
 
 
 class _TranscriptFailure(ValueError):
@@ -239,7 +576,17 @@ class Transcript:
         return self.store.agy_get('source', self.sid, self.generation) or {
             'ok': False, 'reason': 'no hook-supplied native transcript has been observed',
             'generation': self.generation, 'offset': 0, 'prefix_sha256': digest(b''),
+            'tail_sha256': digest(b''), 'last_step': -1,
             'native_session_id': self.record.get('native_session_id')}
+
+    def _initial_last_step(self, source):
+        last = source.get('last_step')
+        if type(last) is int:
+            return last
+        if source.get('offset', 0) > 0:
+            old = self.rows()
+            return old[-1]['step_index'] if old else -1
+        return -1
 
     def unavailable(self, reason, source=None, *, continuity_lost=False,
                     committed_prefix_intact=False, committed_last_step=None):
@@ -258,9 +605,14 @@ class Transcript:
         self.store.agy_put('source', self.sid, current, self.generation)
         return current
 
-    def rows(self):
-        return sorted((entry['normalized'] for entry in self.store.agy_records('native', self.sid)
-                       if entry['generation'] == self.generation), key=lambda row: row['step_index'])
+    def rows(self, *, start_step=None, end_step=None):
+        """Normalized rows of this generation (and attached prior history, if any) via kept order."""
+        source = self.store.agy_get('source', self.sid, self.generation) or {}
+        attached = type(source.get('attached_from_generation')) is int
+        attach_step = source.get('attached_prior_last_step') if type(source.get('attached_prior_last_step')) is int else None
+        return native_rows_range(
+            self.store, self.record, start_step=start_step, end_step=end_step,
+            include_prior_generations=attached, attach_prior_last_step=attach_step)
 
     def background_task(self, row):
         """Recognize only a task-matched native async start for this exact conversation and step."""
@@ -325,16 +677,19 @@ class Transcript:
     #   id=opc-neon-host@Transcript.observe,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain the verified native prefix, exact bytes and typed tool_names. Observer pages cut after a row or whole parallel batch; reconciled false and the shared writer-clock transition accompany the observation unit, capture effects use the store seam, and pending or lost continuity stays explicit.,
+    #   comment=Read last_step from stored source and read only the committed tail window [max(0, offset-65536), offset) plus new suffix bytes, checking file identity, size>=offset and tail_sha256; retain exact bytes, capture tail and typed tool_names with observer page bounds, writer-clock transition and explicit continuity loss.,
     # ]
     def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
-        """Commit the exact settled prefix and typed tool names; seal async starts without settling their work.
+        """Commit the exact settled suffix and typed tool names; seal async starts without settling their work.
 
         ``max_rows`` and ``max_bytes`` bound one page for the observer ([ap:NQ6Z23] §5.6): a page always takes at least
         one unit (an ordinary row or a whole parallel batch), never splits a batch, and what is left stays pending
         with the reason ``more to observe``. A boundary passes neither and observes everything, as before."""
         source = self.source()
         self.last_stat = None
+        last_step = self._initial_last_step(source)
+        self._last_observed_entries = []
+        self._last_observed_before_step = last_step
         if source.get('continuity_lost'):
             return source  # No automatic new parse origin after a lost native trajectory.
         arrival = time.time() if arrival is None else arrival
@@ -352,29 +707,49 @@ class Transcript:
         # full SDK input. Consume the actual full reference, never guess a sibling.
         if path.name != 'transcript_full.jsonl':
             return self.unavailable('hook transcript reference is not the complete native representation', source)
+        offset = source.get('offset', 0)
+        tail_start = max(0, offset - TAIL_WINDOW)
+        legacy_full = offset > TAIL_WINDOW and 'tail_sha256' not in source
+        read_start = 0 if legacy_full else tail_start
         try:
             with path.open('rb') as file:
                 stat = os.fstat(file.fileno())
                 identity = [stat.st_dev, stat.st_ino]
-                raw = file.read()
+                file_size = stat.st_size
+                if read_start > 0 and file_size >= read_start:
+                    file.seek(read_start)
+                chunk = file.read() if file_size >= read_start else b''
                 after_stat = os.fstat(file.fileno())
+            actual_size = read_start + len(chunk) if file_size >= read_start else file_size
             # The observer's baseline for this transcript: what this observation read ([ap:NQ6Z23] §5.6, trigger).
-            self.last_stat = [after_stat.st_dev, after_stat.st_ino, len(raw), after_stat.st_mtime_ns]
+            self.last_stat = [after_stat.st_dev, after_stat.st_ino, actual_size, after_stat.st_mtime_ns]
             if source.get('path') not in (None, str(path)) or source.get('file_identity') not in (None, identity):
                 return self.unavailable('native transcript file was replaced', source, continuity_lost=True)
-            offset = source.get('offset', 0)
-            if len(raw) < offset or digest(raw[:offset]) != source['prefix_sha256']:
+            if actual_size < offset:
                 return self.unavailable('native transcript prefix continuity was lost', source, continuity_lost=True)
+            if legacy_full:
+                full_prefix = chunk[:offset]
+                if digest(full_prefix) != source.get('prefix_sha256'):
+                    return self.unavailable('native transcript prefix continuity was lost', source, continuity_lost=True)
+                tail = full_prefix[-TAIL_WINDOW:]
+                tail_raw = chunk[offset:]
+            else:
+                tail_len = offset - tail_start
+                tail = chunk[:tail_len]
+                tail_raw = chunk[tail_len:]
+                if offset > 0:
+                    expected_tail = source.get('tail_sha256')
+                    if expected_tail is None:
+                        expected_tail = source.get('prefix_sha256')
+                    if digest(tail) != expected_tail:
+                        return self.unavailable('native transcript prefix continuity was lost', source, continuity_lost=True)
             if (after_stat.st_dev, after_stat.st_ino) != (stat.st_dev, stat.st_ino):
                 return self.unavailable('native transcript source changed during observation', source)
         except OSError as error:
             return self.unavailable('native transcript unavailable: ' + type(error).__name__, source)
-        last_newline = raw.rfind(b'\n')
-        end = last_newline + 1
-        suffix = raw[offset:end]
+        last_newline = tail_raw.rfind(b'\n')
+        suffix = tail_raw[:last_newline + 1] if last_newline >= 0 else b''
         parsed, position, pending_reason = [], offset, None
-        old_rows = self.rows()
-        last_step = old_rows[-1]['step_index'] if old_rows else -1
         committed_last_step = last_step
         epoch = self.record.get('context_epoch', 0)
 
@@ -521,7 +896,7 @@ class Transcript:
                 index += 1
         except (UnicodeError, ValueError, KeyError, TypeError) as error:
             lost = isinstance(error, _TranscriptFailure) and error.continuity_lost
-            intact = isinstance(error, _TranscriptFailure) and error.step_gap and (bool(old_rows) or offset == 0)
+            intact = isinstance(error, _TranscriptFailure) and error.step_gap and (committed_last_step >= 0 or offset == 0)
             return self.unavailable(str(error), source, continuity_lost=lost,
                                     committed_prefix_intact=intact,
                                     committed_last_step=committed_last_step if intact else None)
@@ -529,30 +904,60 @@ class Transcript:
         # ordinary RUNNING row can still change in place, including its length.
         # A positively sealed async start admits the original RUNNING bytes,
         # never a fabricated DONE row; any later change still loses continuity.
-        end, suffix = position, raw[offset:position]
-        if pending_reason is None and end < len(raw):
+        end = position
+        committed_suffix = tail_raw[:end - offset]
+        if pending_reason is None and end < actual_size:
             pending_reason = 'native transcript has a partial trailing record'
+        capture_base = source.get('capture_base_offset', 0)
+        local_offset = offset - capture_base
         capture = Path(self.record['run_dir']) / f'transcript-{self.generation}.bin'
         try:
             if not capture.exists():
-                self.store.agy_raw_append(capture, 0, raw[:end])
-            else:
-                # Compared up to the committed offset only: a tail beyond it is an uncommitted append, which the
-                # store's append cuts before it writes ([ap:NQ6Z23] §5.6, convergence).
-                with capture.open('rb') as file:
-                    captured = os.fstat(file.fileno()).st_size
-                    existing = file.read(offset)
-                if existing != raw[:offset]:
+                if local_offset > 0:
                     return self.unavailable(
                         'retained native transcript capture differs from its committed prefix',
                         source, continuity_lost=True)
-                if suffix or captured > offset:
-                    self.store.agy_raw_append(capture, offset, suffix)
+                if committed_suffix or capture_base == 0:
+                    self.store.agy_raw_append(capture, 0, committed_suffix)
+            else:
+                # Compared over the committed tail window only: a tail beyond local_offset is an uncommitted append,
+                # which the store's append cuts before it writes ([ap:NQ6Z23] §5.6, convergence).
+                with capture.open('rb') as file:
+                    captured = os.fstat(file.fileno()).st_size
+                    if captured < local_offset:
+                        return self.unavailable(
+                            'retained native transcript capture differs from its committed prefix',
+                            source, continuity_lost=True)
+                    compare_start = max(0, local_offset - TAIL_WINDOW)
+                    compare_len = local_offset - compare_start
+                    if compare_start > 0:
+                        file.seek(compare_start)
+                    existing = file.read(compare_len) if compare_len else b''
+                expected_capture_tail = tail[len(tail) - compare_len:] if compare_len else b''
+                if existing != expected_capture_tail:
+                    return self.unavailable(
+                        'retained native transcript capture differs from its committed prefix',
+                        source, continuity_lost=True)
+                if committed_suffix or captured > local_offset:
+                    self.store.agy_raw_append(capture, local_offset, committed_suffix)
         except OSError as error:
             return self.unavailable('cannot retain native transcript: ' + type(error).__name__, source)
+        if len(committed_suffix) >= TAIL_WINDOW:
+            new_tail = committed_suffix[-TAIL_WINDOW:]
+        else:
+            need = TAIL_WINDOW - len(committed_suffix)
+            new_tail = (tail[-need:] if need > 0 else b'') + committed_suffix
+        new_tail_sha256 = digest(new_tail)
+        if end <= TAIL_WINDOW:
+            new_prefix_sha256 = new_tail_sha256
+        elif end == offset:
+            new_prefix_sha256 = source.get('prefix_sha256')
+        else:
+            new_prefix_sha256 = None
         previous = dict(source)
         source.update(path=str(path), artifact_root=str(root), file_identity=identity,
-                      offset=end, prefix_sha256=digest(raw[:end]), last_step=last_step,
+                      offset=end, prefix_sha256=new_prefix_sha256, tail_sha256=new_tail_sha256,
+                      last_step=last_step,
                       observed_at=arrival, capture_path=str(capture), context_epoch=epoch,
                       ok=pending_reason is None, prefix_ok=True, pending=pending_reason is not None,
                       reason=pending_reason or 'continuous complete native prefix')
@@ -568,6 +973,7 @@ class Transcript:
             from .antigravity import _settled_clock
             _settled_clock(self.record, source, monotonic=getattr(self, 'monotonic', None))
             self.store.agy_put('execution', self.sid, self.record)
+        self._last_observed_entries = parsed
         return source
 
 
@@ -580,7 +986,7 @@ def clock(now):
 #   id=opc@agy_context_report,
 #   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Decode all execution native records to qualify one completed current-generation invocation for context occupancy; keep reported window, measured planning reference, advisory target, source age and delivery evidence separate without a launch or Send cutoff.,
+#   comment=Read the newest completed current-generation invocation by kept-order reverse scan to qualify context occupancy; keep reported window, measured planning reference, advisory target, source age and delivery evidence separate without a launch or Send cutoff.,
 # ]
 def context_report(store, record, delivery, *, now=None):
     """The bound tool and operator share one qualified report and the actual advisory preparation target."""
@@ -588,10 +994,8 @@ def context_report(store, record, delivery, *, now=None):
     transcript = Transcript(store, record)
     source = transcript.source()
     generation = record['generation']
-    entries = [entry for entry in store.agy_records('native', record['host_uuid'])
-               if entry['generation'] == generation and entry['normalized']['type'] == 'PLANNER_RESPONSE'
-                and entry['normalized']['source'] == 'MODEL' and entry.get('status') == 'DONE']
-    latest = entries[-1] if entries else None
+    latest = latest_model_invocation(
+        store, record['host_uuid'], generation, native_session_id=record.get('native_session_id'))
     # The alias owns its measured reference. P2 carries that immutable launch
     # provenance in an ordinary scalar label, not another context_target type.
     try:

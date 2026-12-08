@@ -1,8 +1,9 @@
-"""U8 of [ap:E7O4O0] rev 1.1: count handler work, not wall-clock performance.
+"""U8 of [ap:E7O4O0] rev 1.1, updated by P2 [ap:DSXMTG] rev 2.6 §6 H3.2: count handler work, not wall-clock performance.
 
-Section 2.4 commitment 4 proposes increment-sized core work; hazard 13 names
-today's history-sized handlers. Existing Neon row, transcript and Store fixtures
-are reused with no host, socket, model or native process.
+Section 2.4 commitment 4 requires increment-sized core work on native boundaries; P2 H3.2 bounds
+reconcile_owned to the committed 64 KiB tail window + new suffix and non-terminal / unsettled state,
+so 10 N vs N ratios stay under 1.5 for both records decoded and transcript bytes read on PostToolUse and Stop.
+Existing Neon row, transcript and Store fixtures are reused with no host, socket, model or native process.
 """
 import asyncio
 from collections import Counter
@@ -32,7 +33,8 @@ def test_u8_hook_and_state_work_scales_with_retained_history(tmp_path, monkeypat
             runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None))
             native = Native(runtime, record, binding, None)
             runtime.sessions[native.sid] = native
-            rows = [model_row(step, content=f'Fixed width row {step:04d}.') for step in range(size)]
+            # Each row is ~7.2 KiB so N=10 (~72 KiB) already exceeds H3.2's 64 KiB tail window while 10 N is ~720 KiB.
+            rows = [model_row(step, content=f'Fixed width row {step:04d}. ' + ('x' * 7000)) for step in range(size)]
             rows[0].update(type='USER_INPUT', source='USER_EXPLICIT')
             payload = source_at(root, record, rows)
             native.last_hook_reference = payload
@@ -43,11 +45,12 @@ def test_u8_hook_and_state_work_scales_with_retained_history(tmp_path, monkeypat
                         **payload, 'hookEventName': 'PostToolUse', 'stepIdx': index,
                         'toolCall': {'id': f'history {index:04d}', 'name': 'fixture_tool', 'args': {}},
                         'result': 'Historical fixture result.', 'error': ''}, index)
+            # Settle historical boundaries before measuring the next incremental PostToolUse and Stop hooks.
+            runtime.reconcile_owned(native.view(payload))
             native.save()
             assert len(store.agy_records('native', native.sid)) == size
             assert len(store.agy_records('result', native.sid)) == size
             path = Path(payload['transcriptPath'])
-            expected_bytes = len(path.read_bytes())
             decoded, byte_reads = Counter(), []
             original_records, original_get, original_open = store.agy_records, store.agy_get, Path.open
 
@@ -109,7 +112,10 @@ def test_u8_hook_and_state_work_scales_with_retained_history(tmp_path, monkeypat
                         'total_records_decoded': sum(decoded.values()),
                         'transcript_bytes_read': sum(byte_reads),
                     }
-                    assert byte_reads == ([] if operation == 'state' else [expected_bytes])
+                    if operation == 'state':
+                        assert byte_reads == []
+                    else:
+                        assert sum(byte_reads) <= 65536
         finally:
             store.db.close()
     ratios = {
@@ -118,27 +124,15 @@ def test_u8_hook_and_state_work_scales_with_retained_history(tmp_path, monkeypat
             for key in ('total_records_decoded', 'transcript_bytes_read')}
         for operation, counts in measured.items() if operation != 'state'}
     print(json.dumps({'U8': measured, 'ratios': ratios}, sort_keys=True))
-    # The first characterization recorded these exact decode multiplicities. Part 1 ([ap:NQ6Z23]) R2 re-pinned them on
-    # purpose: state is a stored read (0 records, 0 transcript bytes, N1/N2), and each hook now runs the whole
-    # reconcile_owned sequence where its pair sat (the background tasks and the reconciled mark still retain their
-    # historical native walks). The context report is not computed at
-    # a hook: the card publisher computes it off the loop (DECISION [ap:MBACWL] item 1). P2 H3.1 replaces the hook
-    # history scan with a hook_sha lookup; neither fresh hook matches an earlier fingerprint, so both decode zero hooks.
-    # Its open-call set is empty after PostToolUse: Stop now decodes no calls and skips missing_hooks' native walk.
-    for size, byte_count in ((10, 2552), (100, 25592)):
-        expected = {
-            'PostToolUse': {'batch': 0, 'call': 0, 'execution': 1, 'hook': 0, 'hook_sha': 0,
-                            'native': 5 * size, 'receipt': 0, 'result': 3 * size, 'source': 3},
-            'Stop': {'batch': 0, 'execution': 1, 'hook': 0, 'hook_sha': 0,
-                     'native': 5 * size, 'receipt': 0, 'result': 2 * (size + 1), 'source': 4},
-        }
-        for operation, counts in expected.items():
-            assert measured[operation][size] == {
-                'records_decoded': counts, 'total_records_decoded': sum(counts.values()),
-                'transcript_bytes_read': byte_count}
+    # P2 [ap:DSXMTG] rev 2.6 §6 H3.2: reconcile_owned reads only the committed 64 KiB tail window plus new suffix,
+    # folds only new native rows into schedule_scan and task_scan, and reconciles only non-terminal / newly seen
+    # delivery results and unsettled receipts. 10 N vs N ratios are now bounded under 1.5 for both records decoded
+    # and transcript bytes read on PostToolUse and Stop; state remains a zero-decode stored read (P1 R2).
+    for operation in ('PostToolUse', 'Stop'):
+        for key in ('total_records_decoded', 'transcript_bytes_read'):
+            assert measured[operation][10][key] > 0, (operation, key, measured)
+            ratio = Fraction(measured[operation][100][key], measured[operation][10][key])
+            assert ratio < Fraction(3, 2), f'P2 H3.2 U8 bound failed for {operation} {key}: {ratio} ({measured})'
+    for size in (10, 100):
         assert measured['state'][size] == {'records_decoded': {}, 'total_records_decoded': 0,
                                            'transcript_bytes_read': 0}
-    assert ratios == {
-        'PostToolUse': {'total_records_decoded': '67/7', 'transcript_bytes_read': '3199/319'},
-        'Stop': {'total_records_decoded': '101/11', 'transcript_bytes_read': '3199/319'},
-    }

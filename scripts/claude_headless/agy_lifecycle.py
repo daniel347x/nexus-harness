@@ -13,7 +13,14 @@ import json
 from pathlib import Path
 import time
 
-from .agy_context import Transcript, digest
+from .agy_context import (
+    Transcript,
+    capture_chain_for,
+    digest,
+    latest_model_invocation,
+    native_entries_range,
+    verify_full_prefix,
+)
 from .agy_delivery import Delivery, canonical, sha
 from .errors import FORGOTTEN, coded
 
@@ -122,17 +129,9 @@ def agy_attach_blockers(record: dict, live_session, evidence: dict) -> list[str]
 
 
 def _latest_planner_invocation(store, sid: str, generation: int) -> dict | None:
-    entries = [
-        entry for entry in store.agy_records('native', sid)
-        if entry.get('generation') == generation
-        and (entry.get('normalized') or {}).get('type') == 'PLANNER_RESPONSE'
-        and (entry.get('normalized') or {}).get('source') == 'MODEL'
-        and entry.get('status') == 'DONE'
-    ]
-    if not entries:
+    latest = latest_model_invocation(store, sid, generation)
+    if latest is None:
         return None
-    entries.sort(key=lambda e: e['normalized']['step_index'])
-    latest = entries[-1]
     return {
         'step_index': latest['normalized']['step_index'],
         'cursor': latest['normalized']['cursor'],
@@ -169,15 +168,21 @@ def snapshot_fork_provenance(store, source_record: dict, child_host_uuid: str) -
         source_meta.get('native_session_id') == source_record.get('native_session_id'))
     committed_invocations = set()
     if pending_prefix and source_last_step is not None:
-        for entry in store.agy_records('native', source_sid):
+        attached = type(source_meta.get('attached_from_generation')) is int
+        attach_step = (source_meta.get('attached_prior_last_step')
+                       if type(source_meta.get('attached_prior_last_step')) is int else None)
+        for entry in native_entries_range(
+            store, source_record, end_step=source_last_step,
+            include_prior_generations=attached, attach_prior_last_step=attach_step,
+        ):
             row = entry.get('normalized') or {}
             cursor = row.get('cursor')
             step = row.get('step_index')
-            if (entry.get('generation') == source_gen and row.get('type') == 'PLANNER_RESPONSE'
+            if (row.get('type') == 'PLANNER_RESPONSE'
                     and row.get('source') == 'MODEL' and entry.get('status') == 'DONE'
                     and type(step) is int and step <= source_last_step
                     and isinstance(cursor, str) and ':' in cursor):
-                # Resume reobserves the same native bytes under a new generation.
+                # Resume keeps earlier rows under their origin generation or reobserves them.
                 # The native byte span and digest, not that host generation, identify the receipt.
                 committed_invocations.add((step, cursor.partition(':')[2], row.get('model')))
     parent_results = sorted(
@@ -299,26 +304,58 @@ def snapshot_fork_provenance(store, source_record: dict, child_host_uuid: str) -
     return provenance, child_unresolved
 
 
+def _select_records(store, kind: str, sid: str, clause: str, args: tuple, predicate):
+    """Select matching record keys via SQLite (plus ShadowStore overlay) and decode only matches."""
+    db = getattr(store, 'db', None)
+    if db is None:
+        return [r for r in store.agy_records(kind, sid) if predicate(r)]
+    overlay = getattr(store, 'overlay', None) or {}
+    sql = (f"SELECT rowid, record_key FROM agy_records WHERE kind=? AND host_uuid=? AND ({clause}) "
+           'ORDER BY rowid')
+    matched = []
+    for rowid, key in db.execute(sql, (kind, sid, *args)).fetchall():
+        if (kind, sid, key) in overlay:
+            continue
+        rec = store.agy_get(kind, sid, key)
+        if rec is not None and predicate(rec):
+            matched.append((rowid, rec))
+    if overlay:
+        base = 1 << 62
+        for (okind, owner, _key), (pos, text) in overlay.items():
+            if okind == kind and owner == sid:
+                rec = json.loads(text)
+                if predicate(rec):
+                    matched.append((base + pos, rec))
+    matched.sort(key=lambda item: item[0])
+    return [rec for _, rec in matched]
+
+
 # @beacon[
 #   id=opc@reconcile_history_on_attach,
 #   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Verify retained native prefix continuity on resume or load, preserve prior sources and unsettled inputs without replay, and seed the new generation with marked historical rows while uncertain delivery remains visible.,
+#   comment=Verify the prior committed prefix without replaying native rows, seed the new generation at the prior offset and step with capture_base_offset, observe only post-attach bytes, and reconcile unsettled prior receipts and delivery incrementally.,
 # ]
-def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: int, *, mode: str) -> dict:
-    """Read and verify actual native history before same-id resume/load admits any new turn."""
+def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: int, *, mode: str,
+                                prefix_verification: dict | None = None) -> dict:
+    """Verify prior native prefix and attach new_gen on the increment without copying prior native rows."""
     sid = record['host_uuid']
     prior_source = store.agy_get('source', sid, prior_gen) or {}
     prior_offset = prior_source.get('offset', 0) if type(prior_source.get('offset')) is int else 0
-    prior_prefix = prior_source.get('prefix_sha256', digest(b''))
+    prior_prefix = prior_source.get('prefix_sha256')
+    prior_tail = prior_source.get('tail_sha256')
     prior_last_step = prior_source.get('last_step', -1) if type(prior_source.get('last_step')) is int else -1
     prior_file_id = prior_source.get('file_identity')
 
     # Preserve prior receipts; mark any unsettled prior-generation receipt uncertain (never replayed).
     prior_unsettled: list[str] = []
-    for receipt in store.agy_records('receipt', sid):
-        if receipt.get('generation') != prior_gen or receipt.get('completed'):
-            continue
+    unsettled_receipts = _select_records(
+        store, 'receipt', sid,
+        "json_extract(body,'$.generation')=? AND COALESCE(json_extract(body,'$.completed'),0)=0",
+        (prior_gen,),
+        lambda r: r.get('generation') == prior_gen and not r.get('completed'),
+    )
+    for receipt in unsettled_receipts:
         prior_unsettled.append(receipt['message_uuid'])
         if receipt.get('status') not in ('uncertain', 'never written', 'not written'):
             receipt.update(
@@ -328,10 +365,15 @@ def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: in
             store.agy_put('receipt', sid, receipt, receipt['message_uuid'])
 
     # Snapshot prior non-delivered required results so attachment alone can never promote them.
+    non_delivered_rows = _select_records(
+        store, 'result', sid,
+        "json_extract(body,'$.required')=1 AND json_extract(body,'$.state') IN ('incomplete','unknown','compacted')",
+        (),
+        lambda r: bool(r.get('required')) and r.get('state') in ('incomplete', 'unknown', 'compacted'),
+    )
     prior_non_delivered = {
         r['result_id']: (r.get('state'), r.get('reason'), r.get('residency'))
-        for r in store.agy_records('result', sid)
-        if r.get('required') and r.get('state') in ('incomplete', 'unknown', 'compacted')
+        for r in non_delivered_rows
     }
 
     transcript = LifecycleTranscript(store, record)
@@ -351,6 +393,7 @@ def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: in
         source = {
             'ok': False, 'prefix_ok': True, 'pending': False,
             'generation': new_gen, 'offset': 0, 'prefix_sha256': digest(b''),
+            'tail_sha256': digest(b''), 'last_step': -1,
             'native_session_id': record.get('native_session_id'),
             'attached_from_generation': prior_gen, 'attached_via': mode,
             'attached_prior_offset': prior_offset, 'attached_prior_last_step': prior_last_step,
@@ -360,67 +403,115 @@ def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: in
         return {'source': source, 'prior_unsettled_inputs': prior_unsettled, 'continuity_ok': False}
 
     # Verify disk file still matches prior committed prefix before seeding generation N+1.
-    path = Path(tpath)
-    try:
-        with path.open('rb') as handle:
-            import os
-            st = os.fstat(handle.fileno())
-            current_id = [st.st_dev, st.st_ino]
-            raw = handle.read()
-    except OSError as error:
-        source = transcript.unavailable(
-            f'native transcript unavailable at {mode} attach: {type(error).__name__}',
-            continuity_lost=bool(prior_offset > 0),
+    verification = prefix_verification
+    if verification is None:
+        capture_segments = None
+        if prior_offset > 0 and prior_prefix is None:
+            sources = {s['generation']: s for s in store.agy_records('source', sid)
+                       if type(s.get('generation')) is int}
+            capture_segments = capture_chain_for(sources, prior_gen, prior_offset, run_dir=record.get('run_dir'))
+        verification = verify_full_prefix(
+            tpath, prior_offset,
+            expected_sha256=prior_prefix,
+            expected_tail_sha256=prior_tail,
+            expected_file_id=prior_file_id,
+            capture_segments=capture_segments,
         )
+
+    if not verification.get('ok'):
+        v_reason = str(verification.get('reason') or '')
+        if v_reason.startswith('oserror:'):
+            err_name = verification.get('error_type') or v_reason.partition(':')[2]
+            source = transcript.unavailable(
+                f'native transcript unavailable at {mode} attach: {err_name}',
+                continuity_lost=bool(prior_offset > 0),
+            )
+        elif v_reason == 'replaced':
+            source = transcript.unavailable('native transcript file was replaced before attach', continuity_lost=True)
+        else:
+            source = transcript.unavailable('native transcript prefix continuity was lost before attach',
+                                            continuity_lost=True)
         source.update(attached_from_generation=prior_gen, attached_via=mode,
                       attached_prior_offset=prior_offset, attached_prior_last_step=prior_last_step)
         store.agy_put('source', sid, source, new_gen)
         return {'source': source, 'prior_unsettled_inputs': prior_unsettled, 'continuity_ok': False}
 
-    if prior_file_id is not None and current_id != prior_file_id:
-        source = transcript.unavailable('native transcript file was replaced before attach', continuity_lost=True)
-        source.update(attached_from_generation=prior_gen, attached_via=mode,
-                      attached_prior_offset=prior_offset, attached_prior_last_step=prior_last_step)
-        store.agy_put('source', sid, source, new_gen)
-        return {'source': source, 'prior_unsettled_inputs': prior_unsettled, 'continuity_ok': False}
+    # Seed generation N+1 at the verified prior frontier (zero replayed_history rows written) and observe only > prior_offset.
+    seeded = {
+        'ok': True,
+        'prefix_ok': True,
+        'pending': False,
+        'generation': new_gen,
+        'offset': prior_offset,
+        'prefix_sha256': verification['prefix_sha256'],
+        'tail_sha256': verification['tail_sha256'],
+        'last_step': prior_last_step,
+        'capture_base_offset': prior_offset,
+        'native_session_id': record.get('native_session_id'),
+        'path': tpath,
+        'artifact_root': aroot,
+        'file_identity': verification['file_identity'],
+        'context_epoch': prior_source.get('context_epoch', record.get('context_epoch', 0)),
+        'attached_from_generation': prior_gen,
+        'attached_via': mode,
+        'attached_prior_offset': prior_offset,
+        'attached_prior_last_step': prior_last_step,
+        'reconciled': False,
+        'reconciled_through_step': prior_last_step,
+        'reason': 'continuous complete native prefix',
+    }
+    if 'inline_awaiting_invocation' in prior_source:
+        seeded['inline_awaiting_invocation'] = list(prior_source['inline_awaiting_invocation'])
+    record['context_epoch'] = seeded['context_epoch']
+    old_scan = record.get('task_scan')
+    if (isinstance(old_scan, dict) and old_scan.get('generation') == prior_gen
+            and old_scan.get('through_step') == prior_last_step):
+        record['task_scan'] = {
+            **copy.deepcopy(old_scan),
+            'generation': new_gen,
+            'current_progress': False,
+        }
+    with store.batch(defer_sync=True):
+        store.agy_put('source', sid, seeded, new_gen)
+        store.agy_put('execution', sid, record)
 
-    if prior_offset > 0 and (len(raw) < prior_offset or digest(raw[:prior_offset]) != prior_prefix):
-        source = transcript.unavailable('native transcript prefix continuity was lost before attach', continuity_lost=True)
-        source.update(attached_from_generation=prior_gen, attached_via=mode,
-                      attached_prior_offset=prior_offset, attached_prior_last_step=prior_last_step)
-        store.agy_put('source', sid, source, new_gen)
-        return {'source': source, 'prior_unsettled_inputs': prior_unsettled, 'continuity_ok': False}
-
-    # Observe actual history into new_gen (from byte 0) and tag inherited rows as replayed_history.
     attach_payload = {
         'conversationId': record['native_session_id'],
         'transcriptPath': tpath,
         'artifactDirectoryPath': aroot,
     }
     source = transcript.observe(attach_payload)
+    new_entries = list(getattr(transcript, '_last_observed_entries', ()))
     source.update(
         attached_from_generation=prior_gen,
         attached_via=mode,
         attached_prior_offset=prior_offset,
         attached_prior_last_step=prior_last_step,
     )
-    with store.batch(defer_sync=True):
-        for entry in store.agy_records('native', sid):
-            if entry.get('generation') != new_gen:
-                continue
-            step = (entry.get('normalized') or {}).get('step_index')
-            if type(step) is int and step <= prior_last_step:
-                entry['replayed_history'] = True
-                entry['origin_generation'] = prior_gen
-            else:
+    if new_entries:
+        with store.batch(defer_sync=True):
+            for entry in new_entries:
                 entry['observed_at_attach'] = True
-            store.agy_put('native', sid, entry, entry['normalized']['cursor'])
+                store.agy_put('native', sid, entry, entry['normalized']['cursor'])
+            store.agy_put('source', sid, source, new_gen)
+    else:
         store.agy_put('source', sid, source, new_gen)
 
-    # Reconcile prior delivery against verified history; never promote already-broken deliveries.
+    # Reconcile prior delivery incrementally against post-attach rows; never promote already-broken deliveries.
     delivery = Delivery(store, record, create=True)
-    rows = transcript.rows()
-    delivery.reconcile(rows, source)
+    new_rows = [entry['normalized'] for entry in new_entries]
+    cur_step = source.get('last_step', prior_last_step)
+    awaiting = delivery.reconcile(
+        new_rows, source,
+        incremental=True,
+        prev_through_step=prior_last_step,
+        through_step=cur_step,
+        prev_source=prior_source,
+    )
+    source['reconciled_through_step'] = cur_step
+    source['inline_awaiting_invocation'] = awaiting
+    store.agy_put('source', sid, source, new_gen)
+
     for rid, (old_state, old_reason, old_residency) in prior_non_delivered.items():
         current = store.agy_get('result', sid, rid)
         if current is not None and current.get('state') == 'delivered':
@@ -431,15 +522,20 @@ def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: in
             )
             store.agy_put('result', sid, current, rid)
     # Any prior-gen prepared/emitted result still unaccepted after actual history check is visibly uncertain.
-    for res in store.agy_records('result', sid):
-        if res.get('generation') == prior_gen and res.get('state') in ('prepared', 'emitted'):
-            res.update(
-                state='unknown',
-                residency='unknown',
-                reason=f'prior generation {prior_gen} ended with unaccepted {res["state"]} insertion; '
-                       f'visible at {mode} attach, never promoted to delivered or re-emitted',
-            )
-            store.agy_put('result', sid, res, res['result_id'])
+    unaccepted_prior = _select_records(
+        store, 'result', sid,
+        "json_extract(body,'$.generation')=? AND json_extract(body,'$.state') IN ('prepared','emitted')",
+        (prior_gen,),
+        lambda r: r.get('generation') == prior_gen and r.get('state') in ('prepared', 'emitted'),
+    )
+    for res in unaccepted_prior:
+        res.update(
+            state='unknown',
+            residency='unknown',
+            reason=f'prior generation {prior_gen} ended with unaccepted {res["state"]} insertion; '
+                   f'visible at {mode} attach, never promoted to delivered or re-emitted',
+        )
+        store.agy_put('result', sid, res, res['result_id'])
     return {
         'source': source,
         'prior_unsettled_inputs': prior_unsettled,
@@ -460,9 +556,15 @@ class LifecycleTranscript(Transcript):
         super().__init__(store, record)
         self._fork_seed_step: int | None = None
 
-    def rows(self):
-        actual = super().rows()
-        if not actual and self._fork_seed_step is not None:
+    def _initial_last_step(self, source):
+        last = super()._initial_last_step(source)
+        if last < 0 and self._fork_seed_step is not None:
+            return self._fork_seed_step
+        return last
+
+    def rows(self, *, start_step=None, end_step=None):
+        actual = super().rows(start_step=start_step, end_step=end_step)
+        if not actual and self._fork_seed_step is not None and start_step is None and end_step is None:
             return [{'step_index': self._fork_seed_step}]
         return actual
 
@@ -479,14 +581,14 @@ class LifecycleTranscript(Transcript):
                 or path.name != 'transcript_full.jsonl'):
             return None, None
         try:
-            raw = path.read_bytes()
+            with path.open('rb') as handle:
+                first_line = handle.readline()
         except OSError:
             return None, None
-        nl = raw.find(b'\n')
-        if nl < 0:
+        if not first_line.endswith(b'\n'):
             return None, None
         try:
-            first = json.loads(raw[:nl].decode('utf-8'))
+            first = json.loads(first_line[:-1].decode('utf-8'))
         except (UnicodeError, ValueError):
             return None, None
         if not isinstance(first, dict) or type(first.get('step_index')) is not int:
@@ -517,7 +619,7 @@ class LifecycleTranscript(Transcript):
         is_fork = bool(self.record.get('forked_from'))
         source = self.source()
         first_step = None
-        if is_fork and source.get('offset', 0) == 0 and not super().rows() and not source.get('continuity_lost'):
+        if is_fork and source.get('offset', 0) == 0 and source.get('last_step', -1) < 0 and not source.get('continuity_lost'):
             first_step, err = self._peek_fork_first_step(payload, source)
             if err is not None:
                 return self.unavailable(err, source, continuity_lost=True)
@@ -528,21 +630,26 @@ class LifecycleTranscript(Transcript):
         finally:
             self._fork_seed_step = None
         if is_fork:
-            committed = super().rows()
             boundary = self.record.get('fork_boundary') or {}
-            if committed and not boundary.get('established'):
-                prov = self.record.get('fork_provenance') or {}
-                established = {
-                    'established': True,
-                    'source_last_step': prov.get('source_last_step'),
-                    'child_start_step': committed[0]['step_index'],
-                    'child_first_cursor': committed[0]['cursor'],
-                }
-                self.record['fork_boundary'] = established
-                observed['fork_boundary'] = established
-                with self.store.batch(defer_sync=True):
-                    self.store.agy_put('source', self.sid, observed, self.generation)
-                    self.store.agy_put('execution', self.sid, self.record)
+            if not boundary.get('established'):
+                entries = getattr(self, '_last_observed_entries', ())
+                first_row = entries[0]['normalized'] if entries else None
+                if first_row is None and observed.get('last_step', -1) >= 0:
+                    committed = super().rows()
+                    first_row = committed[0] if committed else None
+                if first_row is not None:
+                    prov = self.record.get('fork_provenance') or {}
+                    established = {
+                        'established': True,
+                        'source_last_step': prov.get('source_last_step'),
+                        'child_start_step': first_row['step_index'],
+                        'child_first_cursor': first_row['cursor'],
+                    }
+                    self.record['fork_boundary'] = established
+                    observed['fork_boundary'] = established
+                    with self.store.batch(defer_sync=True):
+                        self.store.agy_put('source', self.sid, observed, self.generation)
+                        self.store.agy_put('execution', self.sid, self.record)
             if not self.record.get('fork_first_call'):
                 first_call = _latest_planner_invocation(self.store, self.sid, self.generation)
                 if first_call is not None:

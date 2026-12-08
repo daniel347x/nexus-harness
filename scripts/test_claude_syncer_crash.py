@@ -30,7 +30,7 @@ import pytest
 
 from claude_headless.client import Client, HostError
 from claude_headless.store import decode_incident, decode_permission
-from test_claude_syncer_group import HERE as GROUP, lines
+from test_claude_syncer_group import HERE as GROUP, lines, reader_answer
 
 STREAMING, IDLE = 8, 2
 STREAM = 'stream 320 40'  # 8 s at 40 frames a second: a hook every 5th frame, a permission request every 13th
@@ -133,7 +133,7 @@ class Harness:
                         if self.reads is None:
                             from claude_headless import reader
                             self.reads = reader._Reads(self.root, {})
-                        answer = self.reads.answer({'method': 'receipt', 'params': {
+                        answer = reader_answer(self.reads, {'method': 'receipt', 'params': {
                             'execution_id': session[0], 'message_uuid': mid}})
                         found = answer.get('result') if answer.get('ok') else None
                         if found and found.get('durable') is True and found.get('status') == 'accepted':

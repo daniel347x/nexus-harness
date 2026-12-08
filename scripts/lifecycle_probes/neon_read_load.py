@@ -30,7 +30,9 @@ this probe's caller label (``neon_read_load``):
 Readings: the scratch host's health every 10 s (loop lag, slow steps with their operation and caller, busy time, the
 verbs by operation and by caller, health.reader, health.antigravity's reads_on, observer, backfill and
 card_computes_on_read where present), every caller's own latencies and reply sizes, and agy_meta.version read from the
-scratch store (read-only). The verdict is one JSON file:
+scratch store (read-only). Health shows only its newest 20 slow steps, so their list is also polled every second
+(``steps``): T2 reads every slow step's operation and caller (P2 rev 2.6 §7 M6, "If no"), and a burst of more than
+20 between two 10 s readings is no longer lost. The verdict is one JSON file:
 ``{commit, tree, source_snapshot, mode, thresholds, readings, pass}``, ``thresholds`` holding T1 to T10 of §7, each
 with its figure and whether it is met.
 
@@ -268,6 +270,7 @@ class Load:
         self.unfiltered = []
         self.versions = []
         self.health = []
+        self.steps = []
         self.claude = {'execution_id': None, 'error': None}
         self.neon = {'execution_id': None, 'turns': [], 'error': None, 'idle_since': None, 'background_done_at': None}
         self.broad = {}
@@ -545,6 +548,16 @@ class Load:
         if ok:
             self.health.append({'at_s': round(time.monotonic() - self.t0, 1), 'health': health})
 
+    def steps_watch(self):
+        """Health's newest 20 slow steps, every second: only their list is kept, for T2's complete set."""
+        while not self.stop.is_set():
+            ok, health = self.host.ask('steps', 'health')
+            if ok:
+                self.steps.append({'health': {'slow_steps': {
+                    'recent': (health.get('slow_steps') or {}).get('recent') or []}}})
+            if self.stop.wait(1.0):
+                break
+
     def versions_watch(self):
         while not self.stop.is_set():
             try:
@@ -580,10 +593,11 @@ class Load:
 
 # -- the readings and the thresholds -----------------------------------------------------------------------------------
 
-def _stalls(samples, since_s):
-    """Every slow step the samples saw during the run, once each, and the recorder's own count over the run."""
+def _stalls(samples, since_s, polls=()):
+    """Every slow step the samples (and the 1 s ``steps`` polls) saw during the run, once each, and the recorder's own
+    count over the run, from the first and last 10 s sample."""
     seen, out = set(), []
-    for s in samples:
+    for s in [*samples, *polls]:
         steps = s['health'].get('slow_steps') or {}
         for entry in steps.get('recent') or []:
             key = (entry.get('at'), entry.get('ms'), entry.get('step'))
@@ -608,7 +622,8 @@ def readings(load, wall0, wall_end, mode):
     first, last = (samples[0]['health'] if samples else {}), (samples[-1]['health'] if samples else {})
     lag = [((s['health'].get('load') or {}).get('loop_lag_ms_max_60s')) for s in samples]
     lag = [v for v in lag if isinstance(v, (int, float))]
-    stalls, counted = _stalls(samples, wall0)
+    stalls, counted = _stalls(samples, wall0, load.steps)
+    seen_at_readings = len(_stalls(samples, wall0)[0])
     span = max(1e-9, (samples[-1]['at_s'] - samples[0]['at_s']) if len(samples) > 1 else 1e-9)
     busy = ((last.get('slow_steps') or {}).get('busy_s') or 0) - ((first.get('slow_steps') or {}).get('busy_s') or 0)
     stored = {}
@@ -638,7 +653,8 @@ def readings(load, wall0, wall_end, mode):
         'loop_lag_ms_max': max(lag) if lag else None,
         'loop_lag_samples': len(lag),
         'loop_lag_under_500_fraction': round(sum(1 for v in lag if v < 500) / len(lag), 4) if lag else None,
-        'slow_steps': {'counted_over_run': counted, 'seen': len(stalls),
+        'slow_steps': {'counted_over_run': counted, 'seen': len(stalls), 'seen_at_10s_readings': seen_at_readings,
+                       'step_polls': len(load.steps),
                        'longest': max(stalls, key=lambda e: e.get('ms') or 0, default=None),
                        'over_2000_ms': _capped(sorted((e for e in stalls if (e.get('ms') or 0) >= 2000),
                                                       key=lambda e: -(e.get('ms') or 0))),
@@ -805,7 +821,8 @@ def run(args):
         load.t0, load.wall0 = time.monotonic(), time.time()
         wall0 = load.wall0
         proc = load.broad_run({k: v for k, v in os.environ.items() if k != 'OC_CLAUDE_HOST_SOCKET'})
-        threads = [load.worker('sampler', load.sampler), load.worker('versions', load.versions_watch),
+        threads = [load.worker('sampler', load.sampler), load.worker('steps', load.steps_watch),
+                   load.worker('versions', load.versions_watch),
                    load.worker('neon', load.neon_seat), load.worker('claude', load.claude_control),
                    load.worker('keeper', load.keeper), load.worker('history', load.history_catch_up),
                    load.worker('memory', load.memory_ingest), load.worker('inventory', load.inventory),

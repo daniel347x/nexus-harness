@@ -234,7 +234,10 @@ def test_each_stored_operation_reaches_the_reader_and_each_mutation_the_core(tmp
                         break
                 else:
                     raise AssertionError('the door never passed a mutation to the core')
-            link = until(lambda: (lambda r: r if (r.get('verbs_by_caller') or {}).get('r4_routing') else None)(
+            # The Reader stages its counters out about once a second: wait for the stage holding every stored read,
+            # not merely the first one naming this caller.
+            link = until(lambda: (lambda r: r if (((r.get('verbs_by_caller') or {}).get('r4_routing') or {})
+                                                  .get('count', 0) >= len(stored)) else None)(
                 health(sock)['reader']), timeout=10)
             assert link['verbs_by_caller']['r4_routing']['count'] >= len(stored)
             by_operation = link['verbs_by_operation']
@@ -434,8 +437,10 @@ def test_pages_stop_before_one_mebibyte_and_one_large_record_is_whole(store):
 
 def test_decorated_multi_row_card1_pages_stay_within_one_mebibyte(tmp_path, monkeypatch):
     """P1 §5.8 / §7 T3 regression: up to 200 ``card1``-carrying rows packed right up to ``PAGE_BYTES`` must still
-    serialize strictly ``<= 1 MiB`` after ``reader._Reads.with_writer`` appends outer and nested ``card1`` writer
-    fields (plus top-level ``writer`` on ``changes``), while a single >1 MiB row is still returned whole."""
+    serialize strictly ``<= 1 MiB`` after production ``reader.decorate_writer`` appends outer and nested ``card1``
+    writer fields (plus top-level ``writer`` on ``changes``), both on the unfenced worker path and on the post-fence
+    front path (part 1 R8), while a single >1 MiB row is still returned whole."""
+    assert not hasattr(reader._Reads, 'with_writer')  # R8 removed _Reads.with_writer; no dead shim
     root = tmp_path / 'state'
     store = Store(root)
     core_page = reader.CorePage()
@@ -448,7 +453,7 @@ def test_decorated_multi_row_card1_pages_stay_within_one_mebibyte(tmp_path, monk
         sample_ver, sample_at = agy_reads.version_of(store.db, probe['host_uuid'])
         sample_row = agy_reads.card_row(store.db, probe, sample_ver, sample_at)
         assert isinstance(sample_row.get('card1'), dict)
-        # Size 200 raw rows so they fit right below PAGE_BYTES before with_writer (and would exceed 1 MiB without
+        # Size 200 raw rows so they fit right below PAGE_BYTES before decorate_writer (and would exceed 1 MiB without
         # per-row writer budgeting).
         pad = (agy_reads.PAGE_BYTES // 200) - agy_reads._encoded(sample_row) - 24
         assert pad > 0
@@ -491,6 +496,22 @@ def test_decorated_multi_row_card1_pages_stay_within_one_mebibyte(tmp_path, monk
                 assert len(pages) >= 2 and pages[0]['has_more'] is True
                 got_ids = sorted(row['execution_id'] for page in pages for row in page['rows'])
                 assert got_ids == expected_ids, (operation, len(got_ids))
+
+        # Direct production reader.decorate_writer check (exact call the Reader front runs on fenced release, R8).
+        monkeypatch.setattr(core_page, 'writer',
+                            lambda kind, *, now_ns=None: {'tick_age_ms': 1.7976931348623157e+308, 'stalled': False})
+        for operation, params in (('changes', {'since': sample_ver, 'limit': 200}),
+                                  ('select', {'by': 'role', 'value': 'packed', 'limit': 200})):
+            packet = {'method': 'antigravity', 'params': {'operation': operation, **params}}
+            raw_page = agy_reads.answer(store.db, operation, **params)
+            decorated = reader.decorate_writer(core_page, packet, raw_page)
+            payload = reader.reply_bytes({'ok': True, 'result': decorated})[8:]
+            assert decorated['rows'] and decorated['has_more'] is True
+            assert len(payload) <= 1024 * 1024, (operation, len(decorated['rows']), len(payload))
+            for row in decorated['rows']:
+                assert isinstance(row.get('writer'), dict) and isinstance(row['card1'].get('writer'), dict)
+            if operation == 'changes':
+                assert isinstance(decorated.get('writer'), dict)
 
         # A single oversized card1-carrying row still returns 1 row whole with has_more=True when another follows.
         before_huge = store.agy_version()

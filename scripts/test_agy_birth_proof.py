@@ -20,9 +20,6 @@ from claude_headless.antigravity import HOOK_EVENTS, Native, Runtime, _Watch
 from claude_headless.store import Store, private_dir
 
 
-_FIXTURE_ACCOUNT = {'identity': 'a1b2c3d4e5f60708', 'label': 'neon:personal'}
-
-
 def _birth_record(tmp_path: Path, **overrides):
     """A proved ready, never-turned Neon execution record with no transcript reference."""
     sid = str(uuid.uuid4())
@@ -54,7 +51,7 @@ def _birth_record(tmp_path: Path, **overrides):
         'hook_coverage': {'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
         'labels': {'kind': 'seat'},
         'role': 'worker',
-        'account': dict(_FIXTURE_ACCOUNT),
+        'account': {'identity': 'a' * 16, 'label': 'neon:fixture'},
     }
     record.update(overrides)
     return record
@@ -292,6 +289,7 @@ def test_reconcile_background_tasks_uses_never_turned_record_excludes_receipts_a
         store.agy_put('native', session.sid, {
             'generation': 2,
             'origin_generation': 1,
+            'native_session_id': record['native_session_id'],
             'replayed_history': True,
             'status': 'DONE',
             'normalized': {'step_index': 0, 'cursor': '1:0:10:aa', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
@@ -317,6 +315,7 @@ def test_reconcile_background_tasks_uses_never_turned_record_excludes_receipts_a
         store.db.commit()
         store.agy_put('native', session.sid, {
             'generation': 2,
+            'native_session_id': record['native_session_id'],
             'status': 'DONE',
             'normalized': {'step_index': 1, 'cursor': '2:10:20:bb', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
         }, '2:10:20:bb')
@@ -469,7 +468,7 @@ def test_nc1_live_native_send_refuses_birth_proof_and_keeps_work_unknown(tmp_pat
             record = _birth_record(tmp_path)
             store.agy_put('execution', record['host_uuid'], record)
             runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={}))
-            runtime.login_account_reader = lambda: dict(_FIXTURE_ACCOUNT)
+            runtime.login_account_reader = lambda: dict(record['account'])
             session = Native(runtime, store.agy_get('execution', record['host_uuid']), None, None)
             session.save()
             runtime.sessions[session.sid] = session
@@ -510,7 +509,7 @@ def test_nc2_birth_proof_frame_rejects_when_first_input_or_reference_lands_befor
             record = _birth_record(tmp_path, context_binding_hash=sha(binding.encode()))
             store.agy_put('execution', record['host_uuid'], record)
             runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={}))
-            runtime.login_account_reader = lambda: dict(_FIXTURE_ACCOUNT)
+            runtime.login_account_reader = lambda: dict(record['account'])
             runtime.OBSERVER_QUIET_S = 0
             session = Native(runtime, store.agy_get('execution', record['host_uuid']), binding, None)
             session.save()
@@ -649,7 +648,7 @@ def test_nc3_paused_birth_proof_nothing_voided_by_send_and_by_session_start_obse
             )
             store.agy_put('execution', record['host_uuid'], record)
             runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None, warm={}))
-            runtime.login_account_reader = lambda: dict(_FIXTURE_ACCOUNT)
+            runtime.login_account_reader = lambda: dict(record['account'])
             runtime.OBSERVER_QUIET_S = 0
             session = Native(runtime, store.agy_get('execution', record['host_uuid']), binding, None)
             session.save()

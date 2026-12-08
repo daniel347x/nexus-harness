@@ -1,0 +1,1996 @@
+{
+  "commit": "b76b942cedfba204a82d3640bbaa49e9513f95c5",
+  "tree": "ae2293c46f2344f940d48f1f1bf21c9f8752668a",
+  "source_snapshot": {
+    "path": "/tmp/opencode/2250HK/h3-m6b/source/host.sqlite3",
+    "bytes": 12852752384,
+    "sha256": "12a7dfad7307a479838736058397295cea6d4f23802190dc80567bd4c9f506bb",
+    "mtime": "2026-12-08T09:23:57Z",
+    "executions": 360,
+    "name": "post-H2-gate-open-20261208T092322Z",
+    "close_pending_count": 6,
+    "close_pending_rows": [
+      {
+        "execution_id": "agy-09564e5d-7f5c-4fe4-a440-ed0001893829",
+        "state": "closed",
+        "close_state": "closed",
+        "close_pending": "setup_failed",
+        "unclosed_start_failure": false
+      },
+      {
+        "execution_id": "agy-29ff4d51-59d2-4776-b9c4-f267cd6e068a",
+        "state": "closed",
+        "close_state": "closed",
+        "close_pending": "setup_failed",
+        "unclosed_start_failure": false
+      },
+      {
+        "execution_id": "agy-3da3df4a-9d6c-45e7-9eb3-48e312437f37",
+        "state": "closed",
+        "close_state": "closed",
+        "close_pending": "setup_failed",
+        "unclosed_start_failure": false
+      },
+      {
+        "execution_id": "agy-8eeb77ab-b567-4bdd-ba76-5f3ab5ab2a0d",
+        "state": "closed",
+        "close_state": "closed",
+        "close_pending": "setup_failed",
+        "unclosed_start_failure": false
+      },
+      {
+        "execution_id": "agy-a5fb3f3d-52f8-4def-8f7c-0ca985f6bf4c",
+        "state": "closed",
+        "close_state": "closed",
+        "close_pending": "setup_failed",
+        "unclosed_start_failure": false
+      },
+      {
+        "execution_id": "agy-fcebbdf6-21fc-4225-83b9-731469791133",
+        "state": "closed",
+        "close_state": "closed",
+        "close_pending": "reconstruct",
+        "unclosed_start_failure": false
+      }
+    ],
+    "backup_method": "Python sqlite3.Connection.backup(pages=-1), the SQLite online backup API; source opened mode=ro",
+    "post_H2_loaded_commit": "8703ffb27f71a6de1d9bc3e3c99ace5b214bc1f4"
+  },
+  "mode": "after-run (asserted)",
+  "contract": "[ap:DSXMTG] rev 2.6 \u00a77 M6; [ap:NQ6Z23] rev 13.2 \u00a77",
+  "thresholds": {
+    "T1": {
+      "threshold": "no core-loop stall of 2 s or more, and load.loop_lag_ms_max_60s under 500 ms in 99% of samples",
+      "figure": {
+        "stalls_over_2s": 0,
+        "loop_lag_ms_max": 34.651,
+        "under_500_fraction": 1.0
+      },
+      "met": true
+    },
+    "T2": {
+      "threshold": "no slow step (the recorder's 50 ms floor) attributed to a stored Neon operation",
+      "figure": {
+        "attributed": 0,
+        "seen_of_counted": [
+          3,
+          3
+        ]
+      },
+      "met": true
+    },
+    "T3": {
+      "threshold": "every multi-row read page <= 1 MiB with at least one row; no mutation reply refused; health.antigravity.card_computes_on_read stays 0",
+      "figure": {
+        "pages_over_1_mib": 0,
+        "of_them_with_more_than_one_row": 0,
+        "largest_page_bytes": 1042208,
+        "mutations_refused": [],
+        "card_computes_on_read": 0
+      },
+      "met": true
+    },
+    "T4": {
+      "threshold": "every unfiltered list answered unfiltered_list in <= 50 ms",
+      "figure": [
+        {
+          "ms": 2.293,
+          "code": "unfiltered_list"
+        },
+        {
+          "ms": 1.162,
+          "code": "unfiltered_list"
+        },
+        {
+          "ms": 0.836,
+          "code": "unfiltered_list"
+        },
+        {
+          "ms": 1.176,
+          "code": "unfiltered_list"
+        },
+        {
+          "ms": 1.14,
+          "code": "unfiltered_list"
+        },
+        {
+          "ms": 0.736,
+          "code": "unfiltered_list"
+        },
+        {
+          "ms": 1.198,
+          "code": "unfiltered_list"
+        },
+        {
+          "ms": 1.804,
+          "code": "unfiltered_list"
+        },
+        {
+          "ms": 1.304,
+          "code": "unfiltered_list"
+        },
+        {
+          "ms": 1.639,
+          "code": "unfiltered_list"
+        }
+      ],
+      "met": true
+    },
+    "T5": {
+      "threshold": "across a 120 s window with the Neon seat idle, agy_meta.version unchanged",
+      "figure": {
+        "from_s": 78.0,
+        "to_s": 196.1,
+        "version_from": 11547455,
+        "version_to": 11547455,
+        "churn": 0
+      },
+      "met": true
+    },
+    "T6": {
+      "threshold": "Reader p99 per stored operation <= 250 ms; zero Reader busy refusals",
+      "figure": {
+        "p99_ms": {
+          "state": 4.74,
+          "list": 11.67,
+          "changes": 72.259,
+          "select": 3.172,
+          "inputs": 2.017,
+          "events": 23.502,
+          "resolve": 4.368
+        },
+        "reader_busy_refusals": 0
+      },
+      "met": true
+    },
+    "T7": {
+      "threshold": "Claude control p99: state <= 100 ms, health <= 100 ms",
+      "figure": {
+        "state_p99_ms": 7.871,
+        "health_p99_ms": 5.22
+      },
+      "met": true
+    },
+    "T8": {
+      "threshold": "History catch-up finishes inside the ten minutes",
+      "figure": 6.2,
+      "met": true
+    },
+    "T9": {
+      "threshold": "the core's busy fraction under 20%, as the mean over the run",
+      "figure": 0.0124,
+      "met": true
+    },
+    "T10": {
+      "threshold": "no slow step attributed to the observer's tick or its apply; health.antigravity.observer.loop_ms_max <= 20 ms; observer.worker reads running throughout",
+      "figure": {
+        "observer_steps": [],
+        "loop_ms_max": [
+          0.269,
+          0.269,
+          0.269
+        ],
+        "worker": [
+          "running"
+        ],
+        "present": true
+      },
+      "met": true
+    }
+  },
+  "readings": {
+    "run": {
+      "mode": "after",
+      "started_at": "2026-12-08T09:28:33Z",
+      "ended_at": "2026-12-08T09:39:37Z",
+      "seconds": 665,
+      "requests": 102879,
+      "health_samples": 61
+    },
+    "loop_lag_ms_max": 34.651,
+    "loop_lag_samples": 61,
+    "loop_lag_under_500_fraction": 1.0,
+    "slow_steps": {
+      "counted_over_run": 3,
+      "seen": 3,
+      "seen_at_10s_readings": 3,
+      "step_polls": 599,
+      "longest": {
+        "at": 1796722114.77,
+        "ms": 355.398,
+        "step": "Native.setup",
+        "suspended_at": "antigravity.py:1290",
+        "operation": null,
+        "caller": null,
+        "peer_pid": null
+      },
+      "over_2000_ms": {
+        "count": 0,
+        "sample": []
+      },
+      "attributed_to_stored_neon": {
+        "count": 0,
+        "sample": []
+      },
+      "by_operation": {
+        "launch": 1,
+        "None": 1,
+        "antigravity.(other)": 1
+      },
+      "by_caller": {
+        "run_m6_neon_read_load": 1,
+        "None": 1,
+        "hook": 1
+      },
+      "by_step": {
+        "Host.connection": 2,
+        "Native.setup": 1
+      }
+    },
+    "busy_fraction": 0.0124,
+    "largest_reply": {
+      "kind": "history",
+      "op": "events",
+      "bytes": 1042208,
+      "ms": 28.327,
+      "rows": 194
+    },
+    "pages": {
+      "count": 92510,
+      "max_bytes": 1042208,
+      "over_1_mib": {
+        "count": 0,
+        "sample": []
+      },
+      "over_1_mib_with_more_than_one_row": 0,
+      "empty": 149
+    },
+    "unfiltered_list": [
+      {
+        "at_s": 30.0,
+        "ms": 2.293,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      },
+      {
+        "at_s": 90.0,
+        "ms": 1.162,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      },
+      {
+        "at_s": 150.0,
+        "ms": 0.836,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      },
+      {
+        "at_s": 210.0,
+        "ms": 1.176,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      },
+      {
+        "at_s": 270.0,
+        "ms": 1.14,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      },
+      {
+        "at_s": 330.0,
+        "ms": 0.736,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      },
+      {
+        "at_s": 390.0,
+        "ms": 1.198,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      },
+      {
+        "at_s": 450.0,
+        "ms": 1.804,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      },
+      {
+        "at_s": 510.0,
+        "ms": 1.304,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      },
+      {
+        "at_s": 570.0,
+        "ms": 1.639,
+        "ok": false,
+        "code": "unfiltered_list",
+        "bytes": 161,
+        "rows": null
+      }
+    ],
+    "version_churn_idle_120s": {
+      "from_s": 78.0,
+      "to_s": 196.1,
+      "version_from": 11547455,
+      "version_to": 11547455,
+      "churn": 0
+    },
+    "version": {
+      "first": 11547084,
+      "last": 11547455
+    },
+    "stored_operations": {
+      "state": {
+        "count": 8400,
+        "errors": 0,
+        "p50_ms": 1.4,
+        "p99_ms": 4.74,
+        "max_ms": 14.396
+      },
+      "list": {
+        "count": 20,
+        "errors": 0,
+        "p50_ms": 2.755,
+        "p99_ms": 11.67,
+        "max_ms": 11.67
+      },
+      "changes": {
+        "count": 124,
+        "errors": 0,
+        "p50_ms": 1.312,
+        "p99_ms": 72.259,
+        "max_ms": 86.531
+      },
+      "select": {
+        "count": 6337,
+        "errors": 0,
+        "p50_ms": 2.193,
+        "p99_ms": 3.172,
+        "max_ms": 28.29
+      },
+      "inputs": {
+        "count": 31942,
+        "errors": 0,
+        "p50_ms": 0.734,
+        "p99_ms": 2.017,
+        "max_ms": 12.967
+      },
+      "events": {
+        "count": 54087,
+        "errors": 0,
+        "p50_ms": 6.33,
+        "p99_ms": 23.502,
+        "max_ms": 65.748
+      },
+      "resolve": {
+        "count": 100,
+        "errors": 0,
+        "p50_ms": 1.258,
+        "p99_ms": 4.368,
+        "max_ms": 5.241
+      }
+    },
+    "claude_control": {
+      "execution_id": "cc-a51e93e0-50d3-4588-aeb3-4838be8a359c",
+      "error": null,
+      "state": {
+        "count": 597,
+        "errors": 0,
+        "p50_ms": 1.401,
+        "p99_ms": 7.871,
+        "max_ms": 12.835
+      },
+      "health": {
+        "count": 597,
+        "errors": 0,
+        "p50_ms": 2.156,
+        "p99_ms": 5.22,
+        "max_ms": 7.25
+      }
+    },
+    "history_catch_up": {
+      "started_at": 0.06531138799982728,
+      "finished_at": 6.310508669999763,
+      "executions": 360,
+      "pages": 556,
+      "error": null,
+      "seconds": 6.2
+    },
+    "memory_ingest": {
+      "laps": 6316,
+      "executions": 31582,
+      "pages": 50531
+    },
+    "resolve_path": "resolve",
+    "reader_busy_refusals": 0,
+    "reader": {
+      "state": "serving",
+      "mode": "on",
+      "handed_off": 101624,
+      "refused": {
+        "not_running": 0,
+        "not_answering": 0,
+        "one_request": 0
+      },
+      "busy": 0,
+      "answered": 101614,
+      "cut": 0,
+      "dropped": {
+        "slow": 0,
+        "gone": 0,
+        "idle": 0
+      },
+      "held_peak": 0,
+      "fenced": {
+        "samples": [
+          {
+            "at_s": 0.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 10.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 20.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 30.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 40.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 50.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 60.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 70.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 80.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 90.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 100.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 110.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 120.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 130.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 140.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 150.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 160.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 170.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 180.0,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 190.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 200.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 210.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 220.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 230.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 240.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 250.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 260.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 270.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 280.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 290.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 300.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 310.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 320.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 330.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 340.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 350.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 360.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 370.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 380.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 390.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 400.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 410.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 420.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 430.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 440.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 450.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 460.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 470.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 480.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 490.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 500.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 510.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 520.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 530.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 540.2,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 550.2,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 560.2,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 570.2,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 580.2,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 590.2,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          },
+          {
+            "at_s": 600.1,
+            "fenced": {
+              "count": 0,
+              "oldest_age_s": null,
+              "oldest_age_ms": null,
+              "peak": 0
+            }
+          }
+        ],
+        "present": 61,
+        "peak": 0,
+        "count_max": 0
+      }
+    },
+    "reads_on": null,
+    "observer": {
+      "worker": "running",
+      "candidates": 0,
+      "due": 0,
+      "running": null,
+      "failing": 0,
+      "oldest_failing_s": null,
+      "applied": 0,
+      "void": 0,
+      "retired": 0,
+      "oversize_units": 0,
+      "frame_puts_max": 0,
+      "frame_bytes_max": 0,
+      "record_keys_bytes_max": 0,
+      "oversize": [],
+      "tick_error": null,
+      "last_error": "no native transcript reference is known yet",
+      "loop_ms_max": 0.269
+    },
+    "observer_samples": [
+      {
+        "worker": "running",
+        "candidates": 0,
+        "due": 0,
+        "running": null,
+        "failing": 0,
+        "oldest_failing_s": null,
+        "applied": 0,
+        "void": 0,
+        "retired": 0,
+        "oversize_units": 0,
+        "frame_puts_max": 0,
+        "frame_bytes_max": 0,
+        "record_keys_bytes_max": 0,
+        "oversize": [],
+        "tick_error": null,
+        "last_error": "no native transcript reference is known yet",
+        "loop_ms_max": 0.269
+      },
+      {
+        "worker": "running",
+        "candidates": 0,
+        "due": 0,
+        "running": null,
+        "failing": 0,
+        "oldest_failing_s": null,
+        "applied": 0,
+        "void": 0,
+        "retired": 0,
+        "oversize_units": 0,
+        "frame_puts_max": 0,
+        "frame_bytes_max": 0,
+        "record_keys_bytes_max": 0,
+        "oversize": [],
+        "tick_error": null,
+        "last_error": "no native transcript reference is known yet",
+        "loop_ms_max": 0.269
+      },
+      {
+        "worker": "running",
+        "candidates": 0,
+        "due": 0,
+        "running": null,
+        "failing": 0,
+        "oldest_failing_s": null,
+        "applied": 0,
+        "void": 0,
+        "retired": 0,
+        "oversize_units": 0,
+        "frame_puts_max": 0,
+        "frame_bytes_max": 0,
+        "record_keys_bytes_max": 0,
+        "oversize": [],
+        "tick_error": null,
+        "last_error": "no native transcript reference is known yet",
+        "loop_ms_max": 0.269
+      }
+    ],
+    "backfill": {
+      "cards_pending": 0,
+      "order_pending": 0,
+      "failures": 0,
+      "last_error": null,
+      "order_failures": 0,
+      "order_last_error": null
+    },
+    "card_computes_on_read": 0,
+    "verbs_by_operation": {
+      "health": {
+        "count": 1257,
+        "errors": 0,
+        "p99_ms": 5,
+        "max_ms": 2.689,
+        "reply_max_bytes": 51963
+      },
+      "antigravity.(other)": {
+        "count": 50,
+        "errors": 0,
+        "p99_ms": 100,
+        "max_ms": 57.785,
+        "reply_max_bytes": 153
+      },
+      "antigravity.send": {
+        "count": 3,
+        "errors": 0,
+        "p99_ms": 5,
+        "max_ms": 2.357,
+        "reply_max_bytes": 1579
+      },
+      "antigravity.launch": {
+        "count": 1,
+        "errors": 0,
+        "p99_ms": 2000,
+        "max_ms": 1275.379,
+        "reply_max_bytes": 7126
+      },
+      "launch": {
+        "count": 1,
+        "errors": 0,
+        "p99_ms": 1000,
+        "max_ms": 990.793,
+        "reply_max_bytes": 6095
+      },
+      "send": {
+        "count": 1,
+        "errors": 0,
+        "p99_ms": 10,
+        "max_ms": 6.339,
+        "reply_max_bytes": 581
+      },
+      "antigravity.context": {
+        "count": 1,
+        "errors": 0,
+        "p99_ms": 5,
+        "max_ms": 2.379,
+        "reply_max_bytes": 3051
+      },
+      "admit_account": {
+        "count": 1,
+        "errors": 0,
+        "p99_ms": 5,
+        "max_ms": 2.305,
+        "reply_max_bytes": 359
+      },
+      "release_account_admission": {
+        "count": 1,
+        "errors": 0,
+        "p99_ms": 1,
+        "max_ms": 0.048,
+        "reply_max_bytes": 38
+      }
+    },
+    "verbs_by_caller": {
+      "neon_read_load": {
+        "count": 1260,
+        "errors": 0,
+        "p99_ms": 5,
+        "max_ms": 1275.379,
+        "reply_max_bytes": 51963
+      },
+      "hook": {
+        "count": 50,
+        "errors": 0,
+        "p99_ms": 100,
+        "max_ms": 57.785,
+        "reply_max_bytes": 153
+      },
+      "run_m6_neon_read_load": {
+        "count": 5,
+        "errors": 0,
+        "p99_ms": 1000,
+        "max_ms": 990.793,
+        "reply_max_bytes": 44700
+      },
+      "context_mcp": {
+        "count": 1,
+        "errors": 0,
+        "p99_ms": 5,
+        "max_ms": 2.379,
+        "reply_max_bytes": 3051
+      }
+    },
+    "neon_seat": {
+      "execution_id": "agy-a902621c-9a7b-4af7-a664-baa80193e90a",
+      "turns": [
+        {
+          "turn": 1,
+          "sent_at_s": 4.2,
+          "accepted": true,
+          "settled_at_s": 10.7
+        },
+        {
+          "turn": 2,
+          "sent_at_s": 10.7,
+          "accepted": true,
+          "settled_at_s": 18.3
+        },
+        {
+          "turn": 3,
+          "sent_at_s": 18.3,
+          "accepted": true,
+          "own_turn_ended_at_s": 34.3
+        }
+      ],
+      "error": null,
+      "idle_since": 76.3,
+      "background_done_at": 72.3,
+      "hooks": [
+        {
+          "event": "SessionStart",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 4.3
+        },
+        {
+          "event": "PreInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 4.4
+        },
+        {
+          "event": "PreToolUse",
+          "fully_idle": null,
+          "tool": "mcp_context_context_status",
+          "at_s": 7.9
+        },
+        {
+          "event": "PostToolUse",
+          "fully_idle": null,
+          "tool": "mcp_context_context_status",
+          "at_s": 8.1
+        },
+        {
+          "event": "PostInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 8.2
+        },
+        {
+          "event": "PreInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 8.3
+        },
+        {
+          "event": "PostInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 10.2
+        },
+        {
+          "event": "Stop",
+          "fully_idle": true,
+          "tool": null,
+          "at_s": 10.3
+        },
+        {
+          "event": "PreInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 10.8
+        },
+        {
+          "event": "PreToolUse",
+          "fully_idle": null,
+          "tool": "run_command",
+          "at_s": 14.7
+        },
+        {
+          "event": "PostToolUse",
+          "fully_idle": null,
+          "tool": "run_command",
+          "at_s": 14.8
+        },
+        {
+          "event": "PostInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 14.9
+        },
+        {
+          "event": "PreInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 15.1
+        },
+        {
+          "event": "PostInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 17.9
+        },
+        {
+          "event": "Stop",
+          "fully_idle": true,
+          "tool": null,
+          "at_s": 18.0
+        },
+        {
+          "event": "PreInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 18.4
+        },
+        {
+          "event": "PreToolUse",
+          "fully_idle": null,
+          "tool": "run_command",
+          "at_s": 30.8
+        },
+        {
+          "event": "PostInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 32.0
+        },
+        {
+          "event": "PreInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 32.1
+        },
+        {
+          "event": "PostInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 37.5
+        },
+        {
+          "event": "Stop",
+          "fully_idle": false,
+          "tool": null,
+          "at_s": 37.6
+        },
+        {
+          "event": "PostToolUse",
+          "fully_idle": null,
+          "tool": "run_command",
+          "at_s": 79.5
+        },
+        {
+          "event": "PreInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 79.7
+        },
+        {
+          "event": "PostInvocation",
+          "fully_idle": null,
+          "tool": null,
+          "at_s": 83.1
+        },
+        {
+          "event": "Stop",
+          "fully_idle": true,
+          "tool": null,
+          "at_s": 83.2
+        }
+      ]
+    },
+    "mutations": [
+      {
+        "what": "neon launch",
+        "ok": true
+      },
+      {
+        "what": "claude launch",
+        "ok": true
+      },
+      {
+        "what": "neon send 1",
+        "ok": true
+      },
+      {
+        "what": "neon send 2",
+        "ok": true
+      },
+      {
+        "what": "neon send 3",
+        "ok": true
+      }
+    ],
+    "broad_test_run": {
+      "argv": [
+        "bash",
+        "scripts/run_tests.sh",
+        "--parallel",
+        "8",
+        "scripts",
+        "--ignore=scripts/test_opencode_server.py",
+        "--ignore=scripts/oc_mcp_silence_test.py"
+      ],
+      "started_at_s": 0.0,
+      "pid": 597339,
+      "stopped_at_minute_10": false,
+      "returncode": 1,
+      "summary": [
+        "SKIPPED [1] scripts/test_oc_quick_reconnect_real.py:454: H4 real proof needs an explicitly isolated HOME under /tmp/opencode/daemon-fixes-h4-c145; the caller's HOME is never used for a throwaway OpenCode server",
+        "145 passed, 19 skipped, 22465 deselected in 458.03s (0:07:38)",
+        "run_tests.sh --parallel 8: parallel pass exit 1 (52 s) \u00b7 exclusive pass exit 0 (511 s) \u00b7 exit 1"
+      ]
+    },
+    "probe_errors": [],
+    "errors_by_code": {
+      "unfiltered_list": 10
+    },
+    "scratch_gate": {
+      "scratch_gate_seed": {
+        "state": "closed",
+        "epoch": 1,
+        "account": {
+          "identity": "7b2e9a4d1f6c8305",
+          "label": "neon:second"
+        },
+        "at": 1796722111.523032,
+        "decider": {
+          "kind": "dan",
+          "ref": "lifecycle_probe:neon_read_load",
+          "attested": false
+        },
+        "reason": "operator"
+      },
+      "scratch_gate_open": {
+        "command": [
+          "bash",
+          "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh",
+          "neon_switch",
+          "gate",
+          "open",
+          "--account",
+          "neon:second",
+          "--socket",
+          "/tmp/opencode/2250HK/h3-m6b/run/h.sock",
+          "--decider-kind",
+          "dan",
+          "--decider-ref",
+          "lifecycle_probe:neon_read_load",
+          "--json"
+        ],
+        "exit_code": 0,
+        "result": {
+          "gate": {
+            "state": "open",
+            "epoch": 2,
+            "account": {
+              "identity": "7b2e9a4d1f6c8305",
+              "label": "neon:second"
+            },
+            "at": 1796722113.0445404,
+            "decider": {
+              "kind": "dan",
+              "ref": "lifecycle_probe:neon_read_load",
+              "attested": false
+            },
+            "reason": "operator"
+          },
+          "login_account": {
+            "identity": "7b2e9a4d1f6c8305",
+            "label": "neon:second"
+          }
+        }
+      }
+    },
+    "setup": {
+      "reader_switch": {
+        "mode": "on",
+        "state": "serving",
+        "pid": 597312,
+        "fork_parent_pid": 597308,
+        "fork_parent": "alive",
+        "restarts": 0,
+        "query_processes": 4,
+        "queued": 0,
+        "held": 0,
+        "fenced": {
+          "count": 0,
+          "oldest_age_s": null,
+          "oldest_age_ms": null,
+          "peak": 0
+        },
+        "running": 0,
+        "sending": 0,
+        "in_flight": 0,
+        "handed_off": 0,
+        "refused": {
+          "not_running": 0,
+          "not_answering": 0,
+          "one_request": 0
+        },
+        "door": {
+          "state": "serving",
+          "pid": 597319,
+          "restarts": 0,
+          "accepted": 2,
+          "to_reader": 0,
+          "to_core": 2,
+          "stranded": 0,
+          "held": 0,
+          "refused": {
+            "not_running": 0,
+            "not_answering": 0,
+            "one_request": 0
+          },
+          "late": 0,
+          "dropped": 0,
+          "in_flight": 0,
+          "listening": true,
+          "attached": true,
+          "beat_age_s": 0.205,
+          "cpu_s": 0.003,
+          "rss_mb": 43.0
+        },
+        "answered": 0,
+        "busy": 0,
+        "cut": 0,
+        "lost": 0,
+        "stuck": 0,
+        "dropped": {
+          "slow": 0,
+          "gone": 0,
+          "idle": 0
+        },
+        "later_refused": 0,
+        "held_peak": 0,
+        "spawn_failed": 0,
+        "processes": [
+          {
+            "role": "front",
+            "slot": 0,
+            "state": "serving",
+            "pid": 597312,
+            "restarts": 0,
+            "attached": null,
+            "busy": null,
+            "answered": 0,
+            "cpu_s": 0.005,
+            "rss_mb": 44.5
+          },
+          {
+            "role": "query",
+            "slot": 0,
+            "state": "serving",
+            "pid": 597314,
+            "restarts": 0,
+            "attached": true,
+            "busy": false,
+            "answered": 0,
+            "cpu_s": 0.004,
+            "rss_mb": 43.0
+          },
+          {
+            "role": "query",
+            "slot": 1,
+            "state": "serving",
+            "pid": 597315,
+            "restarts": 0,
+            "attached": true,
+            "busy": false,
+            "answered": 0,
+            "cpu_s": 0.005,
+            "rss_mb": 43.0
+          },
+          {
+            "role": "query",
+            "slot": 2,
+            "state": "serving",
+            "pid": 597316,
+            "restarts": 0,
+            "attached": true,
+            "busy": false,
+            "answered": 0,
+            "cpu_s": 0.004,
+            "rss_mb": 43.0
+          },
+          {
+            "role": "query",
+            "slot": 3,
+            "state": "serving",
+            "pid": 597317,
+            "restarts": 0,
+            "attached": true,
+            "busy": false,
+            "answered": 0,
+            "cpu_s": 0.004,
+            "rss_mb": 43.0
+          },
+          {
+            "role": "bulk",
+            "slot": 0,
+            "state": "serving",
+            "pid": 597318,
+            "restarts": 0,
+            "attached": true,
+            "busy": false,
+            "answered": 0,
+            "cpu_s": 0.004,
+            "rss_mb": 43.0
+          },
+          {
+            "role": "door",
+            "slot": 0,
+            "state": "serving",
+            "pid": 597319,
+            "restarts": 0,
+            "attached": true,
+            "busy": null,
+            "answered": 0,
+            "cpu_s": 0.003,
+            "rss_mb": 43.0
+          }
+        ],
+        "cpu_s": 0.029,
+        "rss_mb": 302.5,
+        "stages": {
+          "bounds_ms": [
+            0.25,
+            0.5,
+            1,
+            2,
+            3,
+            5,
+            7,
+            10,
+            15,
+            20,
+            30,
+            50,
+            70,
+            100,
+            150,
+            200,
+            300,
+            500,
+            1000,
+            2000,
+            5000,
+            10000
+          ],
+          "order": [
+            "door",
+            "flush",
+            "transit",
+            "queue",
+            "to_worker",
+            "run",
+            "from_worker",
+            "send",
+            "drain",
+            "answer",
+            "total"
+          ],
+          "answers": 0,
+          "held": 0,
+          "by_kind": {}
+        },
+        "verbs_by_operation": {},
+        "verbs_by_caller": {},
+        "accepted": {
+          "one_pass": true,
+          "in_pass": 2,
+          "handed_in_pass": 0,
+          "read_later": 0
+        },
+        "children": {},
+        "stored": true
+      },
+      "host_pid": 597290,
+      "antigravity_operations": [
+        "card",
+        "changes",
+        "close",
+        "context",
+        "drain",
+        "events",
+        "export_original",
+        "fork",
+        "fork_call",
+        "hold",
+        "inputs",
+        "launch",
+        "list",
+        "load",
+        "neon_gate",
+        "quota_read",
+        "receipt",
+        "release",
+        "resolve",
+        "resume",
+        "select",
+        "send",
+        "state",
+        "tool_step",
+        "turn_reply"
+      ],
+      "population": {
+        "executions": 360,
+        "with_native_rows": 341,
+        "tables": {
+          "agy_backfill": 360,
+          "agy_cards": 360,
+          "agy_event_order": 71186,
+          "agy_events": 271100,
+          "agy_meta": 3,
+          "agy_records": 122969,
+          "agy_versions": 360
+        },
+        "executions_made_inert": 360
+      },
+      "population_rewrite": "every copied execution record: run_dir into the scratch root; pid, process_witness and channels null (inert, stored only; Conductor Q&A [ap:MRFZ1P]); every other agy_* row copied as it is",
+      "keeper_label": "oc_engine (systemd oc-engine.service: oc.sh engine run -> oc_engine.py)",
+      "caller_label": "neon_read_load",
+      "uncommitted_tracked_changes": false
+    },
+    "cleanup": {
+      "neon_close": {
+        "execution_id": "agy-a902621c-9a7b-4af7-a664-baa80193e90a",
+        "generation": 1,
+        "closed": true,
+        "timed_out": false,
+        "close": {
+          "state": "closed",
+          "step": null,
+          "generation": 1,
+          "timed_out": false,
+          "finished_by": "sigterm",
+          "decider": {
+            "kind": "dan",
+            "ref": "lifecycle_probe:neon_read_load",
+            "attested": false
+          },
+          "requested_at": 1796722778.141734,
+          "closed_at": 1796722779.6895592
+        },
+        "card": {
+          "format": "card/1",
+          "id": "agy-a902621c-9a7b-4af7-a664-baa80193e90a",
+          "runtime": "neon",
+          "native_id": "7c101d8d-08e4-420e-b47d-e5a75c2f2b64",
+          "generation": 1,
+          "class": "job",
+          "identity": {
+            "program": null,
+            "socket": null,
+            "parent": null,
+            "role": "worker",
+            "agent": "quick-neon-xhigh"
+          },
+          "labels": {
+            "kind": "seat",
+            "quick": true,
+            "result_required": "false",
+            "lifecycle_probe": "neon_read_load"
+          },
+          "account": {
+            "identity": "7b2e9a4d1f6c8305",
+            "label": "neon:second"
+          },
+          "process": {
+            "state": "absent",
+            "ready": false,
+            "witness": {
+              "pid": 597592,
+              "start_ticks": "814338",
+              "boot_id": "be5510ab-0668-4daa-a30c-9104ca034347"
+            },
+            "absence_proved": true,
+            "released": true,
+            "unreleased_generations": 0,
+            "transport": "channels"
+          },
+          "turn": {
+            "state": "idle",
+            "started_by": "input",
+            "boundary_at": {
+              "mono": 8742.275057671,
+              "boot_id": "be5510ab-0668-4daa-a30c-9104ca034347",
+              "at": 1796722778.172964
+            }
+          },
+          "episode": {
+            "state": "closed",
+            "input": "3032faf2-4b68-4d8d-b728-3ec2123993cf",
+            "outcome": "succeeded"
+          },
+          "work": {
+            "coverage": "complete",
+            "tasks": [],
+            "running": 0,
+            "wake": "none",
+            "pending_inputs": 0,
+            "retry": false,
+            "recovery": false,
+            "native_idle": true,
+            "advisories": []
+          },
+          "schedule": {
+            "coverage": "complete",
+            "calls": [],
+            "denied": 0
+          },
+          "settled_since": null,
+          "close": {
+            "state": "closed",
+            "step": null,
+            "generation": 1,
+            "timed_out": false,
+            "finished_by": "sigterm",
+            "decider": {
+              "kind": "dan",
+              "ref": "lifecycle_probe:neon_read_load",
+              "attested": false
+            },
+            "requested_at": 1796722778.141734,
+            "closed_at": 1796722779.6895592
+          },
+          "holds": [],
+          "items": [],
+          "faults": [],
+          "forgotten": null,
+          "unknown": [
+            "delivery"
+          ],
+          "store": {
+            "kind": "host_neon",
+            "identity": null
+          },
+          "version": 0,
+          "updated_at": null
+        }
+      },
+      "claude_close": {
+        "status": "input_close_queued",
+        "settlement": "not_claimed",
+        "decider": {
+          "kind": "unknown",
+          "ref": null,
+          "attested": false
+        }
+      },
+      "bound_processes_after_stop": [],
+      "binding_sha256": [
+        "5522b2cac6bbddf5ecaa6308a7061f10a38a77d8c121ec41c5f403b3783a8115"
+      ],
+      "binding_note": "The retired scratch authorization binding is recorded only by SHA-256, not as a reusable token."
+    }
+  },
+  "pass": true,
+  "measurement": "P2 rev 2.6 \u00a77 M6 on the exact H2 + H3 + R8 + N1.1 candidate",
+  "coordination": {
+    "broad_run": "M6's built-in workload run once at minute 0, not a standalone qualification test receipt.",
+    "authority": "[ap:TYREPP], Conductor answer to receipt 83bd2352-a239-4e79-8222-8273a254bd02",
+    "process_name": "run_m6_neon_read_load.py",
+    "request_rows_kept": false
+  },
+  "post_stop_process_census": {
+    "root": "/tmp/opencode/2250HK/h3-m6b",
+    "observed_at": "2026-12-08T09:42:57Z",
+    "process_count": 0,
+    "processes": [],
+    "excluded_collector_and_ancestors": [
+      475,
+      1519,
+      1986,
+      657731,
+      657737,
+      657749
+    ],
+    "inspected": [
+      "cmdline",
+      "environ",
+      "cwd",
+      "exe",
+      "fd"
+    ],
+    "scratch_state_root_removed": true
+  },
+  "full_sample_verification": {
+    "health_samples": 61,
+    "monotonic_sample_from_s": 0.0,
+    "monotonic_sample_to_s": 600.1,
+    "observer_worker_states": [
+      "running"
+    ],
+    "observer_loop_ms_max": 0.269,
+    "reader_modes": [
+      "on"
+    ],
+    "reader_states": [
+      "serving"
+    ],
+    "legacy_antigravity_reads_on_field_present": false,
+    "reader_routing_evidence": "The production reader_switch answered on and serving, all 61 health samples report mode on and state serving, and the Reader handed off 101624 requests. The legacy antigravity.reads_on key is absent from this candidate's health.",
+    "duration_note": "The configured workload was 600 monotonic seconds, and the sampler spans 600.1 seconds. The probe's separately recorded wall-clock interval is 665 seconds; these clocks differ. No second window or workload extension was run."
+  },
+  "slow_step_witnesses": [
+    {
+      "at": 1796722114.385,
+      "ms": 87.698,
+      "step": "Host.connection",
+      "verb": "launch",
+      "suspended_at": "host.py:6777",
+      "operation": "launch",
+      "caller": "run_m6_neon_read_load",
+      "peer_pid": 596376
+    },
+    {
+      "at": 1796722114.77,
+      "ms": 355.398,
+      "step": "Native.setup",
+      "suspended_at": "antigravity.py:1290",
+      "operation": null,
+      "caller": null,
+      "peer_pid": null
+    },
+    {
+      "at": 1796722196.21,
+      "ms": 57.833,
+      "step": "Host.connection",
+      "verb": "antigravity",
+      "suspended_at": "host.py:6777",
+      "operation": "antigravity.(other)",
+      "caller": "hook",
+      "peer_pid": 604443
+    }
+  ],
+  "evidence": {
+    "source-facts.json": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/source-facts.json",
+      "sha256": "b238b9e4fc7f34dad47ff9819ca7793f22a5890470c89de8f5ca26f3e8b8f68f"
+    },
+    "live-gate.json": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/live-gate.json",
+      "sha256": "0ca1cb468f008073010e28a8a904f4b1387f3b0377112e0793bc4e1822d57bf1"
+    },
+    "live-host-start-receipt.json": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/live-host-start-receipt.json",
+      "sha256": "7219811dcd5acdda16912b00dbc85dae1ad703ba7b82bc025e0edc43dbc4b52b"
+    },
+    "scratch-setup.json": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/scratch-setup.json",
+      "sha256": "2a596b1b66ff3fb22abfb93c6c81cbb5803f9e49d68eeade8449a6f89b6576e0"
+    },
+    "health-samples.jsonl": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/health-samples.jsonl",
+      "sha256": "9933bf04c28833a3733f748df5061d119d6d948b3da8260b88dfbaa21ced6c58"
+    },
+    "m6-run.log": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/m6-run.log",
+      "sha256": "fcef307807a0337533f4d41020d86ddd4259b2fe202382ded27c9767e6bf9fa7"
+    },
+    "beacon-summary.json": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/beacon-summary.json",
+      "sha256": "0026d782ed9ef8c828068831b06b07a6f742761920f6e13cec42556592df2365"
+    },
+    "symbol-register.json": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/symbol-register.json",
+      "sha256": "c4d4e8eddd9da9c387ee57ac3db098226e9c033e8c197e4620c5c5479c9472f2"
+    },
+    "test-h3-seams-b76b942c.log": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/test-h3-seams-b76b942c.log",
+      "sha256": "266166dd83054aa057c5961e602925f39f6c097bfbfca7c7d8bfc08910c099ee"
+    },
+    "test-r8-n11-b76b942c.log": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/test-r8-n11-b76b942c.log",
+      "sha256": "f3bc4281bbba80c998e086c8d6bd2914b5445e0deb128623ab6b27c13390ec86"
+    },
+    "test-r8-crash-b76b942c.log": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/test-r8-crash-b76b942c.log",
+      "sha256": "6e8a33e054bd3f39cae75b9fda29a5ae1c807adde759ef9b1b64b5659fd20d5c"
+    },
+    "test-syncer-serial-b76b942c.log": {
+      "path": "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/2250HK/h3-m6b/test-syncer-serial-b76b942c.log",
+      "sha256": "ece03204fcd74b97c8781a2bc8a5976e62b884c15da869c482fd85a1bcf32dbb"
+    }
+  }
+}
