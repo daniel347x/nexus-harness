@@ -523,7 +523,7 @@ def test_a_conductor_steers_its_worker_as_itself_and_its_session_flag_is_ignored
     assert code == 0, out
     message = env.sent[0][1]
     assert message == (f"Conductor -003 of {PROG} rules: {TEXT}\n\n{oc_steer.OWNER_REMINDER}\n(from Conductor -003 of "
-                       f'{PROG}, not Dan; reply with oc.sh steer "{PROG}")')
+                       f'{PROG}, not Dan; reply with oc.sh steer "program:{PROG}")')
     assert "--session 261 ignored" in out and "Dan rules" not in out
 
 
@@ -545,7 +545,7 @@ def test_a_worker_asks_its_conductor_as_itself_and_never_rules_it(env, monkeypat
     code, out = steer(env, sid="ses_cond0000000000000001", rules=False, asks=True, record=True)
     assert code == 0, out
     assert env.sent[0][1] == (f"worker on [ap:SOCK09] writes: {TEXT} (from worker on [ap:SOCK09], not Dan; reply with "
-                              f'oc.sh steer "{PROG}" --sid cc-1234abcd)')
+                              'oc.sh steer "socket:[ap:SOCK09]")')
     code, out = steer(env, sid="ses_cond0000000000000001")
     assert code == 1 and "rules no one but its own helper" in out and len(env.sent) == 1
 
@@ -717,7 +717,7 @@ def test_an_open_page_still_tagged_mgr_inbox_receives_nothing_bare_manager_reach
     (sid, message, _), = env.sent
     assert sid == mgrs["260"]["id"]
     assert message == (f"Conductor -003 of {PROG} writes: {TEXT} (from Conductor -003 of {PROG}, not Dan; reply with "
-                       f'oc.sh steer "{PROG}")')
+                       f'oc.sh steer "program:{PROG}")')
     assert f"STEER → Manager-Session-260 ({mgrs['260']['id']})" in out
     assert "#mgr-inbox" not in out and "several inboxes" not in out and "program inbox" not in out
     assert f"📨 recorded under 📁 Working notes of {PROG}" in out
@@ -761,7 +761,7 @@ def test_a_conductor_naming_the_current_primary_uses_the_inbox_without_dropping_
         sid, body, delivery = env.sent[-1]
         assert (sid, delivery) == (inbox_id, "steer")
         assert body == (f'Conductor -003 of {PROG} writes: 📥{n} · {question}'
-                        f' (from Conductor -003 of {PROG}, not Dan; reply with oc.sh steer "{PROG}")')
+                        f' (from Conductor -003 of {PROG}, not Dan; reply with oc.sh steer "program:{PROG}")')
         item = inbox.load()["items"][str(n)]
         assert (item["state"], item["text"], item["program"]) == ("new", question, PROG)
         assert env.recorded[-1][1]["parent"] == "wn-uuid"

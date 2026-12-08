@@ -717,7 +717,7 @@ def _desk_owed(batch: dict) -> bool:
 def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: float) -> dict:
     """The Desk's input, ``desk-batch/1`` (spec [ap:UPUFQU] §2.8): ``offered`` is each (ref, item number, item) the
     batch offers, its ref the item's position in the batch (``B0141.2``), the number the primary's text gives it, the
-    item as the offer carries it (``_as_offered``: an allocator's own notice under its holder's page). ``urgent``: the
+    item as the offer carries it (``_as_offered``: an allocator's own notice with ``reply: "role:allocator"``). ``urgent``: the
     delivery table sends it at once; ``primary_copy``: the primary was sent it at once too (an urgent item that is not
     the Desk's first, which no offer is made before), a delivery fact for the Desk, never a sign that Dan read it."""
     items = []
@@ -735,19 +735,18 @@ def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: floa
 #   id=engine-seats@as_offered,
 #   slice_labels=opc-engine,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Shapes one inbox item for offer_to_desk; leaves the stored item as role:allocator and puts 'oc.sh steer "[ap:<page>]"' only in the offered Desk copy because oc_desk.steer_argv refuses role: targets (oc_steer.standing_role still redirects any tenure's page to the current holder, so this is an adapter workaround rather than a stale-holder failure).,
+#   comment=Shapes one inbox item for offer_to_desk: passes an allocator's own notice directly with reply 'role:allocator' (no [ap:<page>] materialization workaround; requires a live allocator holder) while stripping any stray program/sid and keeping non-allocator role targets with the primary.,
 # ]
 def _as_offered(seats, item: dict) -> dict | None:
     """The item as the Desk's offer carries it, or None when it is not the Desk's. An item with an address (a program or
     a reply address) that no standing role answers (``_role_of``) goes as stored. The allocator's own notice, whose
-    answer goes to the allocator role, goes too (Dan's ruling [ap:F8AWGW]), under the allocator holder's page now as its
-    reply address (``oc.sh steer "[ap:PAGE]"``, [ap:IOIC99]): the Desk's command keeps a role target for the Manager
-    (spec [ap:UPUFQU] §8.10), and ``oc.sh steer`` delivers a holder's page to the holder now, so the Desk can take it
-    and answer the allocator. Only the offer's copy is readdressed, the page its only address (no ``program`` or
-    ``sid`` beside it, which the Desk would answer instead); the stored item keeps ``role:allocator``. With nobody
-    holding the allocator, its notice is not offered and stays with the primary. A message another sender addresses to
-    the allocator (``role:allocator``, the allocator's page) is no notice of the allocator's own: it stays with the
-    primary, as every item another standing role answers does."""
+    answer goes to the allocator role, goes too (Dan's ruling [ap:F8AWGW]), carrying ``reply: "role:allocator"`` directly
+    (no ``[ap:PAGE]`` materialization workaround; ``oc_desk`` accepts offered allocator own notices and routes rulings to
+    ``role:allocator``, resolved to the current holder at delivery time). Any stray ``program`` or ``sid`` is omitted on
+    the offer's copy so ``role:allocator`` is its only address; the stored item stays untouched. With nobody holding the
+    allocator (or an unreadable holder), its notice is not offered and stays with the primary. A message another sender
+    addresses to the allocator (``role:allocator``, the allocator's page) is no notice of the allocator's own: it stays
+    with the primary, as every item another standing role answers does."""
     if not (item.get("program") or item.get("reply")):
         return None
     answered_by = _role_of(seats, item)
@@ -755,20 +754,13 @@ def _as_offered(seats, item: dict) -> dict | None:
         return item
     if answered_by != "allocator" or not _allocator_notice(item):
         return None
-    page = _allocator_page(seats)
-    if not page:
-        return None
-    return {**{k: v for k, v in item.items() if k not in ("program", "sid")}, "reply": f'oc.sh steer "{page}"'}
-
-
-def _allocator_page(seats) -> str | None:
-    """The allocator holder's page now, or None: nobody holds the allocator, its tenure has no page, or the holder
-    cannot be read (its notices then keep the primary's path)."""
     try:
         holder = seats.holder("allocator")
     except Exception:  # noqa: BLE001 — an unreadable holder offers nothing of the allocator's: the primary's path
         return None
-    return holder.page if holder is not None and holder.page else None
+    if holder is None:
+        return None
+    return {**{k: v for k, v in item.items() if k not in ("program", "sid")}, "reply": "role:allocator"}
 
 
 def _allocator_notice(item: dict) -> bool:

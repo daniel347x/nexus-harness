@@ -472,8 +472,9 @@ def test_cards_finish_fates_and_modes(tmp_path, cfg, db, draft, capsys):
 def test_desk_target_worker_and_counter_seed(tmp_path, cfg):
     item = {"ref": "B1.1", "text": "A question.", "reply": 'oc.sh steer "[ap:31RYU5]" --sid cc-worker'}
     argv = oc_desk.steer_argv(item, "Desk-014", "returned", tmp_path / "message.txt")
-    assert "--sid" in argv and "--force" in argv and "--asks" in argv
-    assert "--queue" in argv
+    assert argv[0] == "session:cc-worker" and "--asks" in argv and "--queue" in argv
+    assert "--fallback-program" in argv and argv[argv.index("--fallback-program") + 1] == "[ap:31RYU5]"
+    assert "--sid" not in argv and "--force" not in argv
     rel = "memory/rulings/2026/12/02/DR-20261202-005--none--seed.md"
     _seed_commit(cfg, {rel: b"written: {desk: Desk-023}\n"}, "Seed.")
     assert oc_desk.allocate(cfg, "desk") == 24

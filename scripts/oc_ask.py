@@ -105,8 +105,8 @@ from oc_common import (Workflowy, WorkflowyHTTP, confirm_prompt, context_profile
                        profile_target, read_text_source, run_bounded, today)
 from published_source import stable_entry  # noqa: E402
 
-OC_ASK = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ask"
 OC_SH = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
+OC_ASK = f"{OC_SH} ask"
 SPILL_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/ask")
 SPILL_BYTES = 40_000   # inside both callers' limits: a Claude Code Bash call 128,000 characters, OpenCode's guard 51,200 bytes
 SPILL_HEAD = 4_000     # how much of a spilled answer is printed

@@ -217,3 +217,84 @@ def test_u06_wiohdg_trimmed_receipt_keeps_canonical_address_and_omits_echo(capsy
     assert f"  address: program:{PROG}" in dry_out
     assert "Dry preview body." in dry_out and "status: idle" in dry_out and f"record: in {PROG}" in dry_out
     assert "=" * 10 not in dry_out and "-" * 10 not in dry_out
+
+
+def test_u06_l3_deleted_agy_fallback_and_zero_give_sid_remedies(monkeypatch):
+    """U06-L3 cleanup (C7): _agy_without_meta_feed deleted and no resolve_conductor error steers onto --sid."""
+    assert not hasattr(oc_steer, "_agy_without_meta_feed")
+
+    async def meta_unavailable(_prog):
+        return None, "unavailable (RuntimeError: store locked)"
+    monkeypatch.setattr(oc_steer, "_meta_program_now", meta_unavailable)
+    with pytest.raises(SystemExit) as e1:
+        asyncio.run(oc_steer.resolve_conductor(PROG, None, []))
+    assert "Meta unavailable" in str(e1.value.code) and "give --sid" not in str(e1.value.code)
+
+    async def meta_no_rows(_prog):
+        return NS(name=PROG, tenures=[], lifecycle={}, coverage={"workflowy": "ok"}), ""
+    monkeypatch.setattr(oc_steer, "_meta_program_now", meta_no_rows)
+    with pytest.raises(SystemExit) as e2:
+        asyncio.run(oc_steer.resolve_conductor(PROG, None, []))
+    assert "no `sessions` registry rows" in str(e2.value.code) and "give --sid" not in str(e2.value.code)
+
+    async def meta_not_live(_prog):
+        return NS(
+            name=PROG,
+            conductor=None,
+            tenures=[{"number": 2, "session": AGY1, "state": "stopped", "live": False}],
+            lifecycle={"sealed": None},
+            coverage={"antigravity": "ok", "workflowy": "ok"},
+        ), ""
+    monkeypatch.setattr(oc_steer, "_meta_program_now", meta_not_live)
+    with pytest.raises(SystemExit) as e3:
+        asyncio.run(oc_steer.resolve_conductor(PROG, None, []))
+    assert "no registry row has a LIVE session" in str(e3.value.code) and "give --sid" not in str(e3.value.code)
+
+    async def meta_missing_oc(_prog):
+        return NS(
+            name=PROG,
+            conductor={"number": 2, "session": "ses_missing", "state": "running"},
+            tenures=[{"number": 2, "session": "ses_missing", "state": "running", "live": True}],
+            lifecycle={"sealed": None},
+            coverage={"opencode": "ok", "workflowy": "ok"},
+        ), ""
+    monkeypatch.setattr(oc_steer, "_meta_program_now", meta_missing_oc)
+    with pytest.raises(SystemExit) as e4:
+        asyncio.run(oc_steer.resolve_conductor(PROG, None, [{"id": "ses_other"}]))
+    assert "session list does not hold it" in str(e4.value.code) and "give --sid" not in str(e4.value.code)
+
+
+def test_u06_l3_fork_prompt_and_standing_lines_advertise_reusable_role_addresses():
+    import oc_allocator_agent
+    import oc_inbox_agent
+    import oc_managers
+    import oc_seat
+
+    prompt = oc_seat.launch_doctrine(sid="cc-fork", session="360", title="Test", forklift=False, bell="auto")
+    assert "oc.sh ask allocator --when-idle 300 --max 540" in prompt
+    assert "oc.sh ask ‹its id›" not in prompt
+
+    alloc_line = oc_allocator_agent.line({
+        "status": "covering", "title": "Allocator-012", "session": "cc-alloc12",
+        "page": "[ap:ALLOC1]", "reason": "ok", "host": "alive",
+    })
+    assert "Allocator-012 (role:allocator)" in alloc_line
+
+    inbox_line = oc_inbox_agent.line({
+        "status": "covering", "title": "Inbox-009", "session": "ses_inbx9",
+        "page": "[ap:INBX09]", "reason": "ok", "host": None,
+    })
+    assert "Inbox-009 (role:inbox)" in inbox_line
+
+    rendered = oc_managers.render({
+        "sessions": [], "notes": [],
+        "caller": {"conversation": None, "backend": None, "manager": None, "numbers": []},
+        "programs_ask": {"kind": "primary", "id": None, "why": "none"},
+        "watch": {"kind": "none", "id": None, "health": "unknown", "covering": False, "reason": "none"},
+        "allocator": {"status": "covering", "title": "Allocator-012", "session": "cc-alloc12", "reason": "ok"},
+        "inbox_agent": {"status": "covering", "title": "Inbox-009", "session": "ses_inbx9", "reason": "ok"},
+        "standing": {"roles": {"custom": {"state": "covering", "title": "Custom-001", "session": "cc-c1", "reason": "ok"}}},
+    })
+    assert "Allocator: covering · Allocator-012 (role:allocator)" in rendered
+    assert "Inbox: covering · Inbox-009 (role:inbox)" in rendered
+    assert "Custom: covering · Custom-001 (role:custom)" in rendered

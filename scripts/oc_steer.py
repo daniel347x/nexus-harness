@@ -366,7 +366,8 @@ def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = Fal
         label = ADDS_LABEL.format(nnn=nnn) if sender is None else ""
         text = f"{text.rstrip()}\n\n{label}{adds.strip()}"
     verb = "rules" if rules else WRITES
-    route = f"; reply with {reply}" if reply else ""
+    hint = _reply_hint(reply)
+    route = f"; reply with {hint}" if hint else ""
     through = f" via {via}" if via else ""
     if sender is None:
         prefix, suffix = f"Dan {verb}: ", f"(relayed by Manager-Session-{nnn}{through}{route})"
@@ -675,29 +676,12 @@ async def _meta_program_now(program: str) -> tuple[object | None, str]:
         return None, f"unavailable ({type(e).__name__}: {str(e)[:120]})"
 
 
-def _agy_without_meta_feed(program: str, view) -> tuple[dict, dict] | None:
-    """Degraded Antigravity resolution while Meta lacks the antigravity feed (pre-Piece D): when the program is
-    not sealed, Meta's coverage omits 'antigravity', and the newest bound tenure is an agy- id, check the
-    Antigravity host directly (R9: never an older row). Returns (target, row) or None."""
-    if (getattr(view, "lifecycle", None) or {}).get("sealed"):
-        return None
-    if "antigravity" in (getattr(view, "coverage", None) or {}):
-        return None
-    bound = sorted((t for t in (getattr(view, "tenures", None) or ()) if isinstance(t, dict) and t.get("session")),
-                   key=lambda t: int(t.get("number") or 0), reverse=True)
-    if not bound or not is_agy_handle(bound[0]["session"]):
-        return None
-    sid = str(bound[0]["session"])
-    row = {"number": int(bound[0].get("number") or 0), "session": sid}
-    return agy_target(sid), row
-
-
 # @beacon[
 #   id=auto-beacon@resolve_conductor-0hda,
 #   role=resolve_conductor,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Resolve the explicit target (OpenCode, Claude, or Antigravity agy-), or the program's Conductor as Meta answers it now through _meta_program_now (with legacy _agy_without_meta_feed fallback). Explicit --sid currently bypasses Meta/tenure currency checks (can reach retired Conductors or ended workers), and there is no socket:[ap:S] target resolution (--socket only places --record APs).,
+#   comment=Legacy Meta fallback for isolated tests and explicit targets (OpenCode, Claude, or Antigravity agy-): resolves the program's acting Conductor across all 3 backends through _meta_program_now without _agy_without_meta_feed or --sid error remedies (production CLI paths route through Seats.resolve in run()).,
 # ]
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
                             oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
@@ -706,8 +690,7 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
     Without --sid the Conductor is Meta's one answer, read now through `_meta_program_now`: ``program(p, fresh=True)``
     through ``rules.acting_conductor``, the newest bound registry row, if its backend reports its session live (never
     an older row), and UNKNOWN while that backend cannot be read (R9 as amended). When Meta is absent/unavailable,
-    degrades cleanly instead of raising; while Meta predates the antigravity feed (Piece D), an agy- newest bound row
-    checks the Antigravity host directly under the same R9 rule.
+    degrades cleanly instead of raising.
     sessions None = this run's OpenCode read failed (oc_error says why): a Claude or Antigravity Conductor is still
     steered; an OpenCode one, or none, is refused as OpenCode unavailable.
     An explicit root read also records registry evidence for a legacy Conductor's resume stamp."""
@@ -733,26 +716,22 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
         return s, root_name, program_short_name(root_name, program), None
     view, meta_status = await _meta_program_now(program)
     if meta_status.startswith("unavailable"):
-        raise SystemExit(f"{program}: Meta {meta_status} — give --sid")
+        raise SystemExit(f"{program}: Meta {meta_status}")
     if view is None or not view.tenures:
         from engine.meta.views import format_coverage, source_silent
         wf_cov = ((view.coverage if view else {}) or {}).get("workflowy")
         wf_silent = view is not None and source_silent(view, "workflowy")
         raise SystemExit(f"{program}: " + (f"its root could not be read ({format_coverage(wf_cov)})" if wf_silent
-                                           else "no `sessions` registry rows in the root note") + " — give --sid")
+                                           else "no `sessions` registry rows in the root note"))
     from engine.meta.rules import acting_conductor
     current, why = acting_conductor(view)   # Meta's one answer, from its own fresh read of its backends (R9)
     root_name = view.name or ""
-    if current is None:
-        if fallback := _agy_without_meta_feed(program, view):
-            target, agy_row = fallback
-            return target, root_name, program_short_name(root_name, program), agy_row
     if current is None and sessions is None:
         raise SystemExit(f"OpenCode unavailable: {oc_error}")
     if current is None:
         listing = "\n".join(f"  -{int(t.get('number') or 0):03d} sid={t.get('session') or 'null'} state={t.get('state')}"
                             for t in view.tenures)
-        raise SystemExit(f"{program}: no registry row has a LIVE session ({why}):\n{listing}\n(give --sid to override)")
+        raise SystemExit(f"{program}: no registry row has a LIVE session ({why}):\n{listing}")
     row = {"number": int(current.get("number") or 0), "session": current["session"]}
     if is_agy_handle(current["session"]):
         # the program's current Conductor runs on Antigravity: never fall back to an older OpenCode or Claude row
@@ -764,7 +743,7 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
         raise SystemExit(f"OpenCode unavailable: {oc_error}")
     if current["session"] not in by_id:
         raise SystemExit(f"{program}: Meta names -{row['number']:03d} ({current['session']}), but this run's OpenCode "
-                         "session list does not hold it — give --sid")
+                         "session list does not hold it")
     return by_id[current["session"]], root_name, program_short_name(root_name, program), row
 
 
@@ -2733,7 +2712,7 @@ def logged_only(label: str, kinds, verdict, text: str) -> int:
 #   id=oc_steer@run_inbox,
 #   slice_labels=opc-basic,opc-allocator-agent,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N across Claude, Antigravity (currently unreachable when called via oc_managers._inbox_entry, which tags non-cc- as opencode), and OpenCode. Stores reply_route as role:allocator for allocator notices, who['reply'] (legacy --sid for workers/helpers) for non-Managers, and --manager NNN for Managers. An automated notice can retain its own record and pin the inbox item at native dispatch; a structured message records delivery_class for hold.,
+#   comment=Admit and deliver one message to the inbox with its true sender label and 📥N across Claude, Antigravity, and OpenCode. Stores reply_route as role:allocator for allocator notices, canonical who['reply'] (program:[ap:P], socket:[ap:S], session:<id>) for non-Managers (rendered via _reply_hint in prose tails), and --manager NNN for Managers. An automated notice can retain its own record and pin the inbox item at native dispatch; a structured message records delivery_class for hold.,
 # ]
 async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict, *, who: dict, allocator: bool,
                     sender: str | None, note: str | None, delivery: tuple | None = None) -> int:

@@ -997,7 +997,7 @@ def test_the_default_offer_never_starts_a_real_desk_under_the_test_suite():
 
 # ------------------------------------------------------------------ the allocator's own notices ([ap:F8AWGW])
 
-def test_the_allocators_own_notices_go_to_the_desk_under_its_holders_page_and_the_stored_items_keep_their_address():
+def test_the_allocators_own_notices_go_to_the_desk_with_role_allocator_and_the_stored_items_keep_their_address():
     s, backend = seated()
     allocator_held(s)
     role, arrow = hold(s, ALLOCATOR, {**ALLOCATOR, "reply": "→ allocator", "text": "Claude wall at 92%."}, at=T0)
@@ -1005,17 +1005,17 @@ def test_the_allocators_own_notices_go_to_the_desk_under_its_holders_page_and_th
     desk = Desk(accept=["B0001.1", "B0001.2"])
     assert advance(s, T0 + 901, desk=desk) == f"B0001 with the Desk: all 2 items ({RUN}), none for the primary"
     assert [(i["ref"], i["inbox_n"], i["sender"], i["sender_kind"], i["reply"]) for i in desk.calls[0]["items"]] == [
-        ("B0001.1", role, "Seat allocator", "allocator", f'oc.sh steer "{PAGE}"'),
-        ("B0001.2", arrow, "Seat allocator", "allocator", f'oc.sh steer "{PAGE}"')]
+        ("B0001.1", role, "Seat allocator", "allocator", "role:allocator"),
+        ("B0001.2", arrow, "Seat allocator", "allocator", "role:allocator")]
     doc = queue.read(s.store, "inbox")
     assert (doc["items"][str(role)]["reply"], doc["items"][str(arrow)]["reply"]) == ("role:allocator", "→ allocator")
     row = doc["batches"]["B0001"]
     assert (row["state"], row["desk"]["items"]) == ("desk", [role, arrow])
-    assert row["desk"]["routed"] == {"B0001.1": f'oc.sh steer "{PAGE}"', "B0001.2": f'oc.sh steer "{PAGE}"'}
+    assert row["desk"]["routed"] == {"B0001.2": "role:allocator"}
     assert [doc["items"][str(n)]["state"] for n in (role, arrow)] == ["desk", "desk"] and to_primary(backend) == []
 
 
-def test_the_desk_commands_own_entry_points_take_the_allocators_notice_and_route_its_ruling_to_the_holders_page(
+def test_the_desk_commands_own_entry_points_take_the_allocators_notice_and_route_its_ruling_to_role_allocator(
         tmp_path):
     import oc_desk
     import oc_steer
@@ -1027,15 +1027,16 @@ def test_the_desk_commands_own_entry_points_take_the_allocators_notice_and_route
     assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
     directory, run = oc_desk.read_run(cfg)
     item, = oc_desk.read_json(directory / "batch.json")["items"]    # the Desk's own copy of what it was handed
-    assert (item["ref"], item["inbox_n"], item["sender"], item["sender_kind"]) == (
-        "B0001.1", notice, "Seat allocator", "allocator")
-    assert oc_desk.target_of(item) == {"target": PAGE, "sid": None, "socket": None}   # no role target: it may take it
+    assert (item["ref"], item["inbox_n"], item["sender"], item["sender_kind"], item["reply"]) == (
+        "B0001.1", notice, "Seat allocator", "allocator", "role:allocator")
+    assert oc_desk.target_of(item) == {"role": "allocator"}
     assert [(i["ref"], i["accepted"]) for i in run["items"]] == [("B0001.1", True)]
-    assert "## B0001.1 · Seat allocator" in started[0] and f"Program: {PAGE}" in started[0]
+    assert "## B0001.1 · Seat allocator" in started[0] and "Program: role:allocator" in started[0]
     for outcome, voice in (("decided", ["--rules", "--under", oc_steer.DESK_PERMISSION]), ("returned", ["--asks"])):
         argv = oc_desk.steer_argv(item, run["desk"], outcome, tmp_path / "message.txt")
-        assert argv[0] == PAGE and argv[3:3 + len(voice)] == voice        # its ruling goes to the allocator's page
-    resolved = s.resolve(PAGE)                          # what oc.sh steer's standing route does with that page
+        assert argv[0] == "role:allocator" and argv[3:3 + len(voice)] == voice
+        assert "--sid" not in argv and "--force" not in argv
+    resolved = s.resolve("role:allocator")              # what oc.sh steer's standing route does with role:allocator
     assert (resolved.kind, resolved.role, resolved.holder.session, resolved.redirect) == (
         "role", "allocator", ALLOCATOR_1, None)
     sent, = to_primary(backend)                       # the program's message to the allocator: the primary's, as today
@@ -1046,13 +1047,14 @@ def test_the_desk_commands_own_entry_points_take_the_allocators_notice_and_route
     assert items[str(addressed)]["state"] == "held"
 
 
-def test_the_offers_copy_of_an_allocator_notice_has_the_holders_page_as_its_only_address():
+def test_the_offers_copy_of_an_allocator_notice_has_role_allocator_as_its_only_address():
     import oc_desk
     s, _ = seated()
     allocator_held(s)
     stored = {**ALLOCATOR, "program": "[ap:PROG01]", "sid": WORKER}    # a program or sid beside it would win the Desk
     given = batch._as_offered(s, stored)
-    assert oc_desk.target_of(given) == {"target": PAGE, "sid": None, "socket": None}
+    assert given["reply"] == "role:allocator" and "program" not in given and "sid" not in given
+    assert oc_desk.target_of(given) == {"role": "allocator"}
     assert (given["sender"], given["sender_kind"], given["text"]) == ("Seat allocator", "allocator", ALLOCATOR["text"])
     assert (stored["reply"], stored["program"], stored["sid"]) == ("role:allocator", "[ap:PROG01]", WORKER)  # untouched
     assert batch._as_offered(s, TO_ALLOCATOR) is None and batch._as_offered(s, ASK) is ASK
@@ -1135,7 +1137,7 @@ def test_a_mixed_urgent_batch_sends_the_other_urgent_items_copy_first_and_leaves
     offered = desk.calls[0]["items"]
     assert [(i["ref"], i["inbox_n"], i["urgent"]) for i in offered] == [
         ("B0001.1", finish, True), ("B0001.2", notice, True), ("B0001.3", other, False)]
-    assert offered[1]["reply"] == f'oc.sh steer "{PAGE}"'
+    assert offered[1]["reply"] == "role:allocator"
     assert (row["desk"]["items"], "note" in row["desk"]) == ([finish, notice, other], False)
     items = queue.read(s.store, "inbox")["items"]
     assert [items[str(n)]["state"] for n in (finish, notice, other)] == ["desk", "desk", "desk"]

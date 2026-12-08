@@ -247,8 +247,9 @@ def test_steer_resolve_conductor_meta_acting_conductor_and_clean_degradation(mon
     target, _, _, row = asyncio.run(oc_steer.resolve_conductor(PROG, None, None, "connection refused"))
     assert target["backend"] == "antigravity" and target["id"] == EID and row == {"number": 2, "session": EID}
 
-    # 2. Pre-Piece D Meta (no 'antigravity' in coverage): degrades to direct agy_target on newest bound row
-    view_pre = SimpleNamespace(
+    # 2. _agy_without_meta_feed is deleted (U06-L3): a non-live newest agy- row refuses cleanly without --sid remedy
+    assert not hasattr(oc_steer, "_agy_without_meta_feed")
+    view_not_live = SimpleNamespace(
         name=f"{PROG} Neon",
         conductor=None,
         tenures=[
@@ -258,19 +259,21 @@ def test_steer_resolve_conductor_meta_acting_conductor_and_clean_degradation(mon
         lifecycle={"sealed": None},
         coverage={"opencode": "ok", "claude": "ok", "workflowy": "ok"},
     )
-    async def meta_pre(prog):
-        return view_pre, ""
-    monkeypatch.setattr(oc_steer, "_meta_program_now", meta_pre)
-    target2, _, _, row2 = asyncio.run(oc_steer.resolve_conductor(PROG, None, [{"id": "ses_old1"}]))
-    assert target2["backend"] == "antigravity" and target2["id"] == EID and row2 == {"number": 2, "session": EID}
+    async def meta_not_live(prog):
+        return view_not_live, ""
+    monkeypatch.setattr(oc_steer, "_meta_program_now", meta_not_live)
+    with pytest.raises(SystemExit) as exc_not_live:
+        asyncio.run(oc_steer.resolve_conductor(PROG, None, [{"id": "ses_old1"}]))
+    assert "no registry row has a LIVE session" in str(exc_not_live.value.code)
+    assert "give --sid" not in str(exc_not_live.value.code)
 
-    # 3. Meta completely unavailable: degrades cleanly to SystemExit instead of crashing
+    # 3. Meta completely unavailable: degrades cleanly to SystemExit without --sid remedy
     async def meta_down(prog):
         return None, "unavailable (RuntimeError: store locked)"
     monkeypatch.setattr(oc_steer, "_meta_program_now", meta_down)
     with pytest.raises(SystemExit) as exc:
         asyncio.run(oc_steer.resolve_conductor(PROG, None, []))
-    assert "Meta unavailable" in str(exc.value.code) and "--sid" in str(exc.value.code)
+    assert "Meta unavailable" in str(exc.value.code) and "give --sid" not in str(exc.value.code)
 
 
 def test_agy_gate_covers_open_background_wait_and_refuse_states():

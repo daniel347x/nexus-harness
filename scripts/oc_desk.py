@@ -673,18 +673,25 @@ def deliver_rule_request(cfg, request_id: str, *, steer_fn=None, wait_s: float =
 #   id=opc-memory@desk_steer_argv,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Builds oc.sh steer argv for a Desk ruling: emits role:allocator for offered allocator own notices (refusing other role targets), emits socket:[ap:S] with optional --fallback-program and zero --sid/--force for socket targets, and retains legacy --sid --force only for legacy steer-string rows until L3 cleanup.,
+#   comment=Builds oc.sh steer argv for a Desk ruling: emits role:allocator for offered allocator own notices (refusing other role targets), socket:[ap:S] or session:<sid> with optional --fallback-program (and --socket for socket targets), or program:[ap:P], with zero --sid/--force (legacy steer --sid rows normalize to session:<sid> + --fallback-program).,
 # ]
 def steer_argv(item, label, outcome, path):
     """Send a Desk ruling through the existing queue, including an idle-only native Conductor."""
     import oc_steer
     address = target_of(item)
+    fallback_program = address.get("fallback_program")
     if address.get("role"):
         if not _desk_accepts_role(item, address):
             raise ValueError("a role target stays with the Manager")
         argv = [f"role:{address['role']}"]
     else:
-        argv = [address["target"]]
+        target = str(address.get("target") or "")
+        if address.get("sid") and not target.startswith(("socket:", "session:")):
+            if target:
+                fallback_program = fallback_program or target
+            argv = [f"session:{address['sid']}"]
+        else:
+            argv = [target]
     if hasattr(oc_steer, "DESK_PERMISSION"):
         argv += ["--desk", label.split("-")[1]]
         argv += ["--asks"] if outcome == "returned" else ["--rules", "--under", oc_steer.DESK_PERMISSION]
@@ -693,19 +700,8 @@ def steer_argv(item, label, outcome, path):
     argv += ["--queue", "--record", "--file", str(path)]
     if address.get("role"):
         return argv
-    target = str(address.get("target") or "")
-    if target.startswith("socket:"):
-        if address.get("fallback_program"):
-            argv += ["--fallback-program", address["fallback_program"]]
-        if address.get("socket"):
-            argv += ["--socket", address["socket"]]
-        return argv
-    if target.startswith("session:"):
-        if address.get("fallback_program"):
-            argv += ["--fallback-program", address["fallback_program"]]
-        return argv
-    if address.get("sid"):
-        argv += ["--sid", address["sid"], "--force"]
+    if fallback_program and argv[0].startswith(("socket:", "session:")):
+        argv += ["--fallback-program", fallback_program]
     if address.get("socket"):
         argv += ["--socket", address["socket"]]
     return argv
