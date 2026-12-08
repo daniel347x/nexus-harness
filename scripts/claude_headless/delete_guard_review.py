@@ -157,7 +157,7 @@ def claude_run(message, model, effort, timeout):
 
 # @beacon[
 #   id=opc@delete_guard_review.review,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
 #   comment=The delete guard's reviewer for one pending review record: asks the deciding Claude ladder (Opus 5.5 max, then xhigh; never GPT) through a tool-less claude -p with a typed JSON schema whether that exact command may run, and records ALLOW (lets the identical re-run through once within the window) or DENY; no answer, a failure or the timeout records failed, which keeps it refused.,
 # ]

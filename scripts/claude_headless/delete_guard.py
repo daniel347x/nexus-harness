@@ -194,6 +194,12 @@ class Refusal:
                 'reason': self.reason}
 
 
+# @beacon[
+#   id=opc-delete-guard@evaluate,
+#   slice_labels=opc-delete-guard,
+#   kind=ast,
+#   comment=The policy for one recursive-delete finding and in this order: a target that cannot be resolved is refused; danger_hit refuses anything that is or holds a protected location (the filesystem root and the home folder and ~/.config and ~/.local and ~/.claude and /home and /mnt and the drives); allowed admits only temp folders and oc-scratch project folders and repository build folders and a same-command mktemp folder and git worktree remove and the E: oc-worktrees folder and ~/.cache; everything else is refused by default. There is no table of named stores and no per-path switch: ~/.gemini and the host's state folder are refused only by that default and a reviewer's ALLOW is their only admission.,
+# ]
 def evaluate(finding, env):
     """The first refused target of one finding, or None when every target is allowed."""
     cwd = finding.get('cwd')
@@ -240,7 +246,7 @@ def describe(path, env):
 
 # @beacon[
 #   id=opc@delete_guard.judge,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
 #   comment=The delete guard's verdict on one shell command's text, never executed: parses it with real shell semantics (prefix vs standalone assignments, cd, mktemp, bash -c/eval/trap, Python rmtree in heredocs) and refuses the first recursive delete whose target is unresolved or not provably inside a scratch, temp or worktree folder (P2v without the sibling rule). Pure; mode, reviews and logging live in check.,
 # ]
@@ -291,7 +297,7 @@ def write_json(path, value):
 
 # @beacon[
 #   id=delete-guard@settings,
-#   slice_labels=opc-claude-seats,opc-runtime-code,
+#   slice_labels=opc-claude-seats,opc-runtime-code,opc-delete-guard,
 #   kind=ast,
 #   comment=Reads repository defaults from startup-pinned config/delete-guard.json under the live external state switch mode.json on each delete-token Bash call, ignoring unrecognized keys (stays pinned because live mode is already external and to avoid cold materialization on the Claude host asyncio loop).,
 # ]
@@ -411,9 +417,9 @@ class Decision:
 
 # @beacon[
 #   id=opc@delete_guard.check,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The delete guard's one entry point for both hooks: no delete token or mode off returns None at once; otherwise judges the text (a parser crash becomes a guard-error refusal, never an allow), lets a reviewer-ALLOWED identical command (same session, folder and text) through once within the window, starts a background review for a new refusal (hourly cap), logs it, and denies in enforce (shadow only logs).,
+#   comment=The delete guard's one entry point for all three hooks (the Claude host's PreToolUse and the OpenCode plugin's bridge and Neon's Runtime.pre_tool): no delete token or mode off returns None at once; otherwise judges the text (a parser crash becomes a guard-error refusal, never an allow), lets a reviewer-ALLOWED identical command (same session, folder and text) through once within the window, starts a background review for a new refusal (hourly cap), logs it, and denies in enforce (shadow only logs).,
 # ]
 def check(command, cwd, *, session, backend, context=None, env=None, spawn=None):
     """None when the call may run unremarked (no delete token, mode off, or nothing refused); else a Decision.

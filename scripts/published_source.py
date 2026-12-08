@@ -572,9 +572,9 @@ class SourceStore:
 
     # @beacon[
     #   id=opc-source@materialize,
-    #   slice_labels=opc-runtime-code,
+    #   slice_labels=opc-runtime-code,opc-stores,
     #   kind=ast,
-    #   comment=Atomically materializes one exact Git commit into /var/lib/opencode-companion/runtime using a lock-free hard-linked blob pool (NEXUS scoped to workflowy-glimpse-cache) and declared live-data symlinks for scripts/.oc_config.json and packages/.,
+    #   comment=Atomically materializes one exact Git commit into /var/lib/opencode-companion/runtime using a lock-free hard-linked blob pool (NEXUS scoped to workflowy-glimpse-cache) and declared live-data symlinks for scripts/.oc_config.json and packages/. The store's only writer and it has no retention: this call removes its own staging folder and nothing ever removes a published tree or the bytecode later written into it or a pooled blob.,
     # ]
     def materialize(self, repository: str, commit: str) -> PublishedSource:
         checkout = self._checkout_for(repository)

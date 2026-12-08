@@ -62,7 +62,7 @@ def events(limit_hours=24):
 
 # @beacon[
 #   id=opc@oc_delete_guard.cmd_status,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
 #   comment=oc.sh delete_guard status: the live mode and its source, the last 24 hours' refusals (enforced and shadow), re-runs allowed after review and reviewer verdicts, pending reviews, then the most recent events with token-masked commands.,
 # ]
@@ -99,7 +99,7 @@ def cmd_status(args):
 
 # @beacon[
 #   id=opc@oc_delete_guard.cmd_wait,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
 #   comment=oc.sh delete_guard wait RID: what a refused agent runs; polls one review record until the reviewer decides (exit 0 ALLOW with how to re-run, 1 DENY or failed, 2 still pending after --max seconds, default 110 so it fits Claude Code's default Bash timeout).,
 # ]
@@ -145,7 +145,7 @@ def cmd_review(args):
 
 # @beacon[
 #   id=opc@oc_delete_guard.cmd_bridge,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
 #   comment=The OpenCode plugin's one call (plugins/delete-guard.ts, only for a command holding a delete token): reads {command, cwd, session, context} on stdin and answers {deny, message, outcome} through delete_guard.check, so both backends share one check, one switch and one review store. judge_only answers the pure verdict (the shared vectors).,
 # ]

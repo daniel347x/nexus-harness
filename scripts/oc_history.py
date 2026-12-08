@@ -945,9 +945,9 @@ class Sources:
 
     # @beacon[
     #   id=opc-host-callers@Sources.antigravity_list,
-    #   slice_labels=opc-host-callers,
+    #   slice_labels=opc-host-callers,opc-history,
     #   kind=ast,
-    #   comment=History native census uses stored select for one role (every page, oc_agy.pages) or drains changes pages of 200 from version zero on each archive run; no retained Neon cursor no live state observation and no native process wake.,
+    #   comment=History native census uses stored select for one role (every page, oc_agy.pages) or drains changes pages of 200 from version zero into memory on each archive run (every capture and sweep and seal) and on each full trim plan; no retained Neon cursor and no ceiling on the walk; no live state observation and no native process wake.,
     # ]
     def antigravity_list(self, role=None):
         """List committed execution cards, optionally by typed role; drain the existing changes pages."""
@@ -3137,6 +3137,12 @@ def _restore_antigravity(original, sources, host, item):
     return list(manifest['witnesses'])
 
 
+# @beacon[
+#   id=opc-history@_TrimAdapter,
+#   slice_labels=opc-history,opc-stores,
+#   kind=ast,
+#   comment=The per-backend trim interface with its three implementations in this file (_ClaudeTrimAdapter and _OpenCodeTrimAdapter and _NeonTrimAdapter): members and live and ended and activity and socket and labels and bytes for the rule; can_trim and can_forget for the gates; original_members for the full original; observe for a completed forget; restore. The delete itself is not on the interface: prune branches on the backend and calls OpenCode's DELETE or the host's forget.,
+# ]
 class _TrimAdapter:
     """Per-backend trim interface (P4 rev 2.7 §6.2): Claude, OpenCode and Neon implement the same surface."""
     backend = ''
@@ -3295,7 +3301,7 @@ class _OpenCodeTrimAdapter(_TrimAdapter):
 #   id=opc-history@_NeonTrimAdapter,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=Self-contained Neon trim adapter (P4 rev 2.7 §6.2): selects stored program members, judges live/ended by seam 1 card/1 closed-with-proof, gates eligibility on host export_original and forget_neon, reads 3-part originals via P1 export_original, observes tombstones via card forgotten without pending, and restores via paged reinstate.,
+#   comment=Self-contained Neon trim adapter (P4 rev 2.7 §6.2): selects stored program members, judges live/ended by seam 1 card/1 closed-with-proof, gates eligibility on host export_original and forget_neon, reads 3-part originals via P1 export_original, observes tombstones via card forgotten without pending, and restores via paged reinstate. The original copies the native conversations/<id>.db and brain/<id>/ under ~/.gemini/antigravity-cli and the restore writes them back without replacing any; nothing here or in the host's forget deletes them or touches Antigravity's shared index.,
 # ]
 class _NeonTrimAdapter(_TrimAdapter):
     backend = 'antigravity'
@@ -4841,7 +4847,7 @@ def _moved_since_verified(con, sources, rows, removed):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions across Claude, OpenCode and Neon: serialize maintenance, not captures. Lock each removal closure through fresh verification, originals, deletion/forget (Claude and Neon route to Host.forget passing History's typed decider('history', 'trim:<plan id>') when hold is advertised; Neon observes tombstone card forgotten without pending) and stamping; reread OpenCode time.updated just before DELETE. Pack a program's bookkeeping after all its conversations are observed trimmed.,
+#   comment=The ONE trim executor for prune/sweep/sessions across Claude, OpenCode and Neon: serialize maintenance, not captures. Lock each removal closure through fresh verification, originals, deletion/forget (Claude and Neon route to Host.forget passing History's typed decider('history', 'trim:<plan id>') when hold is advertised; Neon observes tombstone card forgotten without pending) and stamping; reread OpenCode time.updated just before DELETE. The delete is a backend branch here and not an adapter method. Pack a program's bookkeeping after all its conversations are observed trimmed.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):

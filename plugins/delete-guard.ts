@@ -27,7 +27,7 @@ export function statePath(): string {
  * every call that holds a delete token, so a mode change needs no restart. */
 // @beacon[
 //   id=delete-guard@readMode,
-//   slice_labels=opc-claude-seats,opc-runtime-code,
+//   slice_labels=opc-claude-seats,opc-runtime-code,opc-delete-guard,
 //   kind=ast,
 //   comment=Reads the live external delete-guard switch (state mode.json) falling back to startup-pinned sourceRoot()/config/delete-guard.json on every OpenCode shell call matching PREFILTER (stays pinned because live mode is external and to avoid duplicating published_source in TypeScript).,
 // ]
@@ -79,7 +79,7 @@ export async function bridge(request: any): Promise<any> {
 
 // @beacon[
 //   id=delete-guard@setupDeleteGuard,
-//   slice_labels=opc-claude-seats,
+//   slice_labels=opc-claude-seats,opc-delete-guard,
 //   kind=ast,
 //   comment=The OpenCode side of the delete guard: on every shell call, a command with a delete token while the switch is not off goes through the shared Python check (bridge) with its start folder and session context; a refusal is answered deny by the permission hook with the guard's message. A failed bridge refuses in enforce (never allows a delete unread) and passes in shadow; a guard failure never breaks a step.,
 // ]

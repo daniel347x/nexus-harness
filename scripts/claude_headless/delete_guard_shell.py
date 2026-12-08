@@ -937,6 +937,12 @@ DELETE_HINT = re.compile(r'\brm\b|rmdir|-delete|rmtree|rimraf|\bclean\b|worktree
 PY_RMTREE = re.compile(r'(?:shutil\.)?rmtree\(\s*')
 
 
+# @beacon[
+#   id=opc-delete-guard@analyze,
+#   slice_labels=opc-delete-guard,
+#   kind=ast,
+#   comment=The guard's shell reader: tokenizes one command's text and walks it with real shell semantics (prefix against standalone assignments and cd and mktemp and for lists and bash -c and eval and trap and heredocs fed to a shell or to Python) and returns a Shell whose findings list every recursive delete form with its expanded targets and folder. Reads text only and never runs anything; a recursion budget bounds nested commands.,
+# ]
 def analyze(cmd_text, cwd, shell=None, origin='top', budget=None, home=H):
     """Walk the command; returns the Shell with .findings: list of dicts."""
     sh = shell or Shell(cwd, home=home)
@@ -1220,6 +1226,12 @@ def _flags(args):
     return short, long_, targets
 
 
+# @beacon[
+#   id=opc-delete-guard@detect,
+#   slice_labels=opc-delete-guard,
+#   kind=ast,
+#   comment=Decides which simple commands count as a delete at all and records a finding only for recursive forms: rm with -r or -R or --recursive and rmdir -p and find with -delete or -exec rm and xargs rm -r and git clean and git worktree remove and rsync --delete and rimraf and node rmSync or fs.rm and the Windows recursive forms and Python rmtree. A plain rm of one file and an unlink and a truncate and a mv and a database DELETE and Antigravity's own agy conversations clean are not forms it knows and so are never judged.,
+# ]
 def detect(sh, csh, words, c, pipeline, budget, temp, child=None):
     """Record the recursive delete this simple command makes, if any: `csh` expands its arguments (the current
     shell's variables), `child` is the environment a shell it starts runs in (prefix assignments exported)."""
