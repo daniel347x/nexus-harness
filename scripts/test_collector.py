@@ -1312,3 +1312,172 @@ def test_claude_never_tasked_seed_only_readback_fires_on_advisory_and_does_not_s
         finally:
             host_obj.store.db.close()
     asyncio.run(scenario())
+
+
+def test_retired_conductor_stuck_pending_input_follows_p2_4_8_1_contract(tmp_path, monkeypatch):
+    """P2 rev 2.6 §3.3, §4.1, §4.8.1 (Desk-423 / agy-52c487ec regression): a retired Conductor holding one
+    undeliverable pending_input after a gen-2 resume step gap is NEVER silently auto-closed by settled automatic
+    close; instead it raises stalled:own_turn (Neon) / stalled:pending_input (Claude) at QUIET (900 s), routes
+    to its responsible owner (never auto-closed by watch_seat), and ends through EITHER its responsible owner's
+    forced close OR the collector's FINAL_S (48 h) final close."""
+    async def scenario():
+        from claude_headless import host as host_mod
+        from claude_headless.card_writer import claude_card, neon_card
+        from engine.seats import watch as engine_watch
+        from session_card import may_close
+
+        host_obj, runtime, col, clk = _make_harness(tmp_path)
+        monkeypatch.setattr(census, 'by_binding', lambda *a, **k: {
+            'processes': [], 'defunct_children': [], 'lock_holders': []})
+        monkeypatch.setattr(census, 'end_orphans', lambda record: [])
+
+        # Live successor Conductor (responsible owner) with attested binding.
+        owner_binding = secrets.token_urlsafe(24)
+        _, owner_rec = _make_neon_session(
+            host_obj, runtime, tmp_path, labels={'kind': 'conductor'},
+            binding=owner_binding, settled_since_mono=clk.mono)
+
+        def make_retired_neon():
+            released_tenure = [{
+                'class': 'tenure', 'ref': 'prog:[ap:KAGHVA]', 'expiry': None,
+                'admitted_at': clk.wall - 3600, 'admitted_by': decider('keeper', 'tenure'),
+                'released': {'at': clk.wall - 60, 'decider': decider('keeper', 'retired')},
+            }]
+            gen2_source = {
+                'generation': 2, 'ok': False, 'prefix_ok': False, 'continuity_lost': True,
+                'pending': False, 'reconciled': True, 'reason': 'step gap after gen-2 resume',
+            }
+            sess, rec = _make_neon_session(
+                host_obj, runtime, tmp_path,
+                labels={'kind': 'conductor'},
+                settled_since_mono=None,
+                episode_closed=False,
+                extra_record={
+                    'generation': 2,
+                    'own_turn': 'idle',
+                    'fully_idle': True,
+                    'active_response': None,
+                    'pending_inputs': ['00000000-0000-4000-8000-000000000423'],
+                    'holds': released_tenure,
+                    'generation_history': [{'generation': 1, 'last_input_uuid': '00000000-0000-4000-8000-000000000001'}],
+                    'turned_generation': 1,
+                },
+            )
+            runtime.store.agy_put('source', sess.sid, gen2_source, 2)
+            return sess, rec, gen2_source
+
+        s_forced, r_forced, src_forced = make_retired_neon()
+        s_final, r_final, src_final = make_retired_neon()
+
+        # Claude retired-Conductor twin whose blocker is Rule 7 pending_input directly.
+        _, r_cc = _make_claude_session(
+            host_obj, tmp_path, labels={'kind': 'conductor'}, settled_since_mono=None,
+            extra_record={'pending_message_uuids': ['m-stuck-423'], 'primary_turn_open': False})
+        claude_finals = []
+
+        async def fake_claude_final(sid, gen, dec):
+            claude_finals.append(('cc-' + sid, gen, dec))
+            host_obj.sessions.pop(sid, None)
+
+        monkeypatch.setattr(col, '_run_claude_final_close', fake_claude_final)
+
+        live_sessions = {s_forced.process.pid: s_forced, s_final.process.pid: s_final}
+        monkeypatch.setattr(
+            host_mod, 'witness',
+            lambda pid: (live_sessions[pid].record['process_witness']
+                         if pid in live_sessions and live_sessions[pid].process.returncode is None else None),
+        )
+        monkeypatch.setattr(
+            census, 'frontend_alive',
+            lambda rec: (rec.get('pid') in live_sessions
+                         and live_sessions[rec['pid']].process.returncode is None),
+        )
+        monkeypatch.setattr(
+            close_task, '_signal',
+            lambda proof, sig: (live_sessions[proof['pid']].process.exit() or True)
+            if proof and proof.get('pid') in live_sessions else False,
+        )
+
+        try:
+            # 1. Ordinary automatic and operator gates refuse (never silently kill undeliverable input).
+            card_forced = neon_card(r_forced, source=src_forced)
+            assert card_forced['class'] == 'conductor'
+            assert card_forced['work']['pending_inputs'] == 1
+            assert card_forced['work']['coverage'] == 'unknown'
+            assert col.check_automatic(card_forced, clk.mono)['code'] == 'own_turn'
+            assert may_close(card_forced, mode='operator')['code'] == 'own_turn'
+            assert may_close(card_forced, mode='forced')['ok'] is True
+            assert may_close(card_forced, mode='final')['ok'] is True
+            assert stalled_bound(card_forced, 'own_turn') == QUIET
+
+            card_cc = claude_card(r_cc, live=(True, None, False, None))
+            assert col.check_automatic(card_cc, clk.mono)['code'] == 'pending_input'
+            assert may_close(card_cc, mode='operator')['code'] == 'pending_input'
+            assert may_close(card_cc, mode='forced')['ok'] is True
+            assert may_close(card_cc, mode='final')['ok'] is True
+            assert stalled_bound(card_cc, 'pending_input') == QUIET
+
+            with pytest.raises(SendBusy, match='own_turn'):
+                await runtime.dispatch('close', execution_id=r_forced['execution_id'])
+
+            # 2. Collector does NOT raise before QUIET (900 s), then raises stalled:own_turn / stalled:pending_input.
+            col.tick()
+            clk.advance(QUIET - 1.0)
+            col.tick()
+            assert not [i for i in r_forced.get('items', []) if i['reason'] == 'stalled:own_turn']
+            assert not [i for i in r_final.get('items', []) if i['reason'] == 'stalled:own_turn']
+            assert not [i for i in r_cc.get('items', []) if i['reason'] == 'stalled:pending_input']
+
+            clk.advance(2.0)
+            col.tick()
+            forced_items = [i for i in r_forced.get('items', []) if i['disposed'] is None]
+            final_items = [i for i in r_final.get('items', []) if i['disposed'] is None]
+            cc_items = [i for i in r_cc.get('items', []) if i['disposed'] is None]
+            assert [i['reason'] for i in forced_items] == ['stalled:own_turn']
+            assert [i['reason'] for i in final_items] == ['stalled:own_turn']
+            assert [i['reason'] for i in cc_items] == ['stalled:pending_input']
+
+            # 3. Watch routing hands retired Conductor's stalled item to its responsible owner (not watch auto-close).
+            assert engine_watch.default_for(
+                forced_items[0], source='card',
+                facts={'class': 'conductor', 'program': '[ap:KAGHVA]', 'program_status': 'running'},
+            ) == {'how': 'owner'}
+            assert engine_watch.default_for(
+                cc_items[0], source='card',
+                facts={'class': 'conductor', 'program': '[ap:KAGHVA]', 'program_status': 'running'},
+            ) == {'how': 'owner'}
+
+            # 4. Responsible owner's forced close succeeds with attested session decider and closes cleanly.
+            ans = await runtime.dispatch(
+                'close', execution_id=r_forced['execution_id'], force=True, binding=owner_binding)
+            assert ans['closed'] is True
+            assert ans['close']['state'] == 'closed'
+            assert ans['close']['decider'] == {'kind': 'session', 'ref': owner_rec['execution_id'], 'attested': True}
+            assert ans['card']['process']['state'] == 'absent'
+            assert ans['card']['process']['absence_proved'] is True
+            assert s_forced.sid not in runtime.sessions
+
+            # 5. If nobody acts, collector runs real mode='final' close at FINAL_S (48 h) on the retired Conductor.
+            clk.advance(FINAL_S - 10.0)
+            col.tick()
+            await _drain_collector_tasks(col, runtime)
+            assert s_final.sid in runtime.sessions and not claude_finals
+
+            clk.advance(11.0)
+            col.tick()
+            await _drain_collector_tasks(col, runtime)
+            stored_final = host_obj.store.agy_get('execution', s_final.sid)
+            assert s_final.sid not in runtime.sessions
+            assert stored_final['owner'] == 'gone'
+            assert stored_final['close']['state'] == 'closed'
+            assert stored_final['close']['decider'] == {
+                'kind': 'collector', 'ref': 'final:stalled:own_turn:item:1', 'attested': True}
+            assert neon_card(stored_final, source=src_final)['process']['absence_proved'] is True
+
+            assert claude_finals == [(
+                r_cc['execution_id'], 1,
+                {'kind': 'collector', 'ref': 'final:stalled:pending_input:item:1', 'attested': True},
+            )]
+        finally:
+            host_obj.store.db.close()
+    asyncio.run(scenario())

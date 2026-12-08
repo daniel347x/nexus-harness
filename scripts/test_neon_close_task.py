@@ -1187,3 +1187,187 @@ def test_nc4_resumed_generation_with_continuity_lost_source_returns_error(tmp_pa
         assert store.agy_get('execution', record['host_uuid'])['tasks']['coverage'] == 'unknown'
     finally:
         store.db.close()
+
+
+def test_census_by_binding_offloads_to_serialized_child_process_and_detects_host_zombie(monkeypatch):
+    """H2 census fix-forward: on real /proc, by_binding runs in a serialized ephemeral child process,
+    strips session-binding env vars so the child never matches itself, and attributes the host's zombies."""
+    binding = f'census-child-fixture-{secrets.token_hex(12)}'
+    binding_hash = hashlib.sha256(binding.encode()).hexdigest()
+    monkeypatch.setenv('AGY_CONTEXT_BINDING', binding)
+
+    child_calls = []
+    real_run_in_child = census._run_in_child
+
+    def spy_run_in_child(op, payload):
+        child_calls.append((op, payload))
+        return real_run_in_child(op, payload)
+
+    monkeypatch.setattr(census, '_run_in_child', spy_run_in_child)
+
+    # Spawn a real bound helper child plus a short-lived child left unreaped as a real host zombie.
+    bound_child = subprocess.Popen(
+        [sys.executable, '-B', '-S', '-c', 'import time; time.sleep(30)'],
+        env={**os.environ, 'AGY_CONTEXT_BINDING': binding},
+    )
+    zombie = subprocess.Popen([sys.executable, '-B', '-S', '-c', 'pass'])
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            row = census._stat(zombie.pid)
+            if row and row['state'] == 'Z':
+                break
+            time.sleep(0.01)
+        assert (census._stat(zombie.pid) or {}).get('state') == 'Z'
+
+        result = census.by_binding(binding_hash, env_name='AGY_CONTEXT_BINDING')
+        assert len(child_calls) == 1
+        op, payload = child_calls[0]
+        assert op == 'by_binding'
+        assert payload['host_pid'] == os.getpid()
+        # Only bound_child matches; the census child stripped AGY_CONTEXT_* despite os.environ carrying it.
+        matched_pids = [row['pid'] for row in result['processes']]
+        assert matched_pids == [bound_child.pid]
+        # The host's own zombie child is attributed to host_pid across the child-process boundary.
+        zombie_rows = [row for row in result['defunct_children'] if row['pid'] == zombie.pid]
+        assert len(zombie_rows) == 1 and zombie_rows[0]['ppid'] == os.getpid()
+    finally:
+        if bound_child.poll() is None:
+            bound_child.terminate()
+        bound_child.wait(timeout=5)
+        zombie.wait(timeout=5)
+
+
+def test_census_off_process_serializes_concurrent_scans_and_avoids_core_gil_stretch(tmp_path, monkeypatch):
+    """H2 census fix-forward: 4 concurrent snapshot calls serialize through 1 child process at a time
+    without stretching a core-loop 18-put SQLite step via GIL contention."""
+    import sqlite3
+    import threading
+
+    active = 0
+    peak = 0
+    seen_child_calls = 0
+    counter_lock = threading.Lock()
+    real_subprocess_run = census.subprocess.run
+
+    def tracked_run(*args, **kwargs):
+        nonlocal active, peak, seen_child_calls
+        with counter_lock:
+            active += 1
+            seen_child_calls += 1
+            if active > peak:
+                peak = active
+        try:
+            return real_subprocess_run(*args, **kwargs)
+        finally:
+            with counter_lock:
+                active -= 1
+
+    monkeypatch.setattr(census.subprocess, 'run', tracked_run)
+    record = {
+        'host_uuid': 'fixture-gil',
+        'context_binding_hash': hashlib.sha256(b'nonexistent-gil-binding').hexdigest(),
+    }
+
+    async def scenario():
+        db = sqlite3.connect(str(tmp_path / 'step.db'))
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('PRAGMA synchronous=NORMAL')
+        db.execute('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)')
+        db.commit()
+        payload = 'x' * 2048
+        try:
+            tasks = [asyncio.create_task(asyncio.to_thread(census.snapshot, record)) for _ in range(4)]
+            step_ms = []
+            while not all(t.done() for t in tasks):
+                t0 = time.perf_counter()
+                with db:
+                    for i in range(18):
+                        db.execute('INSERT OR REPLACE INTO kv VALUES (?, ?)', (f'k{i}', payload))
+                step_ms.append((time.perf_counter() - t0) * 1000.0)
+                await asyncio.sleep(0.002)
+            results = await asyncio.gather(*tasks)
+            assert len(results) == 4
+            assert all(r['processes'] == [] for r in results)
+            assert seen_child_calls == 4
+            assert peak == 1
+            assert step_ms and sorted(step_ms)[len(step_ms) // 2] < 50.0
+        finally:
+            db.close()
+
+    asyncio.run(scenario())
+
+
+def test_close_task_census_skips_redundant_scans_when_clean_and_rescans_when_needed(feed, monkeypatch, tmp_path):
+    """close_task._census runs 1 snapshot when clean (even while host itself holds owner.lock),
+    and runs end_orphans + post-action snapshot when a bound orphan, foreign lock holder, or reaped zombie exists."""
+    async def scenario():
+        # 1. Clean close with host's own pid in lock_holders -> exactly 1 snapshot, 0 end_orphans.
+        session, _ = native(feed, monkeypatch, tmp_path)
+        snap_calls, orphan_calls = [], []
+
+        def clean_by_binding(*a, **k):
+            snap_calls.append(1)
+            return {
+                'processes': [],
+                'defunct_children': [],
+                'lock_holders': [{'pid': os.getpid(), 'binding': False}],
+            }
+
+        monkeypatch.setattr(census, 'by_binding', clean_by_binding)
+        monkeypatch.setattr(census, 'end_orphans', lambda r: orphan_calls.append(r) or [])
+        await close_task._census(feed, session)
+        assert len(snap_calls) == 1
+        assert orphan_calls == []
+
+        # 2. Bound orphan present -> runs end_orphans and re-snapshots so orphan_descendant clears.
+        session2, _ = native(feed, monkeypatch, tmp_path)
+        snap_calls.clear()
+        orphan_calls.clear()
+        orphan_present = [True]
+
+        def orphan_by_binding(*a, **k):
+            snap_calls.append(1)
+            procs = [{'pid': 919191, 'start_ticks': '77', 'state': 'S'}] if orphan_present[0] else []
+            return {'processes': procs, 'defunct_children': [], 'lock_holders': []}
+
+        def clear_orphans(r):
+            orphan_calls.append(r)
+            orphan_present[0] = False
+            return [{'pid': 919191, 'start_ticks': '77', 'outcome': 'ended'}]
+
+        monkeypatch.setattr(census, 'by_binding', orphan_by_binding)
+        monkeypatch.setattr(census, 'end_orphans', clear_orphans)
+        found = await close_task._census(feed, session2)
+        assert len(snap_calls) == 2
+        assert len(orphan_calls) == 1
+        assert found['processes'] == []
+        assert all(i['disposed'] is not None for i in session2.record.get('items', [])
+                   if i['reason'] == 'orphan_descendant')
+
+        # 3. Reaped zombie without orphans -> skips end_orphans, re-snapshots once after reap.
+        session3, _ = native(feed, monkeypatch, tmp_path)
+        snap_calls.clear()
+        orphan_calls.clear()
+        zombie_present = [True]
+
+        def zombie_by_binding(*a, **k):
+            snap_calls.append(1)
+            z = ([{'pid': 818181, 'start_ticks': '88', 'state': 'Z', 'ppid': os.getpid(), 'age_s': 4000}]
+                 if zombie_present[0] else [])
+            return {'processes': [], 'defunct_children': z, 'lock_holders': []}
+
+        def fake_reap(rows, *, live_pids=()):
+            if rows:
+                zombie_present[0] = False
+                return [rows[0]['pid']]
+            return []
+
+        monkeypatch.setattr(census, 'by_binding', zombie_by_binding)
+        monkeypatch.setattr(census, 'end_orphans', lambda r: orphan_calls.append(r) or [])
+        monkeypatch.setattr(census, 'reap_defunct', fake_reap)
+        found3 = await close_task._census(feed, session3)
+        assert len(snap_calls) == 2
+        assert orphan_calls == []
+        assert found3['defunct_children'] == []
+    asyncio.run(scenario())

@@ -261,7 +261,10 @@ async def _census(owner, session):
                                                         'count': len(found['processes'])})
             if own_defunct:
                 raise_item(session, 'defunct_child', {'processes': own_defunct[:8], 'count': len(own_defunct)})
-    outcomes = await asyncio.to_thread(census.end_orphans, record)
+    other_lock_holders = [row for row in found['lock_holders'] if row['pid'] != os.getpid()]
+    outcomes = []
+    if found['processes'] or other_lock_holders:
+        outcomes = await asyncio.to_thread(census.end_orphans, record)
     if outcomes:
         with _batch(_store_of(session)):
             session.event('orphans_ended', {'processes': outcomes,
@@ -276,7 +279,8 @@ async def _census(owner, session):
     all_live = [getattr(s.process, 'pid', None) for s in live_sessions
                 if s.process is not None and getattr(s.process, 'returncode', None) is None]
     reaped = await asyncio.to_thread(census.reap_defunct, found['defunct_children'], live_pids=all_live)
-    found = await asyncio.to_thread(census.snapshot, record)
+    if found['processes'] or other_lock_holders or outcomes or reaped:
+        found = await asyncio.to_thread(census.snapshot, record)
     owner.defunct_children = [row for row in found['defunct_children'] if row['pid'] not in reaped]
     if not found['processes']:
         _end_items(session, {'orphan_descendant'})

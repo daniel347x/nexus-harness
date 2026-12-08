@@ -638,3 +638,45 @@ def test_cli_quiet_exit_codes_only_zero_for_yes(tmp_path, monkeypatch, capsys):
     rc_unk = oc_neon_switch.main(["quiet", "--json", "--socket", dead_sock, "--timeout", "0.1"])
     out_unk = json.loads(capsys.readouterr().out)
     assert rc_unk == 2 and out_unk["verdict"] == "unknown" and out_unk["quiet"] is None
+
+
+def test_runtime_neon_quiet_off_process_scan_on_real_proc(tmp_path, monkeypatch):
+    """H2 census fix-forward: Runtime.neon_quiet requests off_process=True and real-/proc
+    _agy_processes_scan runs in the serialized child process with identical result structure."""
+    login = tmp_path / "no-login-file"
+    child_calls = []
+    real_run_in_child = census._run_in_child
+
+    def spy_run_in_child(op, payload):
+        child_calls.append((op, payload))
+        return real_run_in_child(op, payload)
+
+    monkeypatch.setattr(census, "_run_in_child", spy_run_in_child)
+    off = census._agy_processes_scan(login_path=login, include_login=False, off_process=True)
+    assert len(child_calls) == 1
+    assert child_calls[0][0] == "agy_processes_scan"
+    assert child_calls[0][1]["include_login"] is False
+    assert off["verdict"] in ("yes", "no")
+    assert off["complete"] is True
+    assert off["scope"]["token_holders"] is None
+
+    # Verify Runtime.neon_quiet passes off_process=True when calling census._agy_processes_scan.
+    async def scenario():
+        rig = AccountHarness(tmp_path, monkeypatch)
+        await rig.start()
+        seen_kwargs = []
+        real_scan = census._agy_processes_scan
+
+        def spy_scan(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            return real_scan(**kwargs)
+
+        monkeypatch.setattr(census, "_agy_processes_scan", spy_scan)
+        try:
+            res = await rig.host.antigravity.neon_quiet(include_login=False)
+            assert res["verdict"] == "yes"
+            assert seen_kwargs and seen_kwargs[-1]["off_process"] is True
+        finally:
+            await rig.finish()
+
+    asyncio.run(scenario())

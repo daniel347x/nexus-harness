@@ -3,18 +3,28 @@
 ``by_binding`` only detects. ``end_orphans`` has exactly one authority: a generation's
 witnessed frontend is absent, so nothing its binding descendants serve remains.
 Neither function reads or returns the private binding itself.
+On real ``/proc``, full process-table scans run in a serialized ephemeral stdlib child
+process so worker threads never contend on the core process's GIL.
 """
 import hashlib
+import json
 import os
 from pathlib import Path
 import pwd
 import signal
+import subprocess
+import sys
+import threading
 import time
 
 PROC = Path('/proc')
 NEON_LOGIN_PATH = Path.home() / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token'
 TERM_S = 10
 KILL_S = 10
+CHILD_TIMEOUT_S = 30.0
+_STRIPPED_ENV_PREFIXES = ('AGY_CONTEXT_', 'CC_CONTEXT_')
+_CHILD_LOCK = threading.Lock()
+_IN_SUBPROCESS = False
 
 
 def neon_login_path(login_path=None):
@@ -76,14 +86,32 @@ def _lock_holders(lock_path, processes):
     return list(result.values())
 
 
-# @beacon[
-#   id=opc@census.by_binding,
-#   slice_labels=opc-session-lifecycle,
-#   kind=ast,
-#   comment=Detects processes carrying a generation's binding, its owner-lock holders and the host's defunct children; no signal. The separate end_orphans act ends only an absent frontend's binding orphans and reap_defunct reaps an old unowned child.,
-# ]
-def by_binding(binding_hash, *, env_name, lock_path=None):
-    """One /proc pass; one environ read per process. Optional lock_path adds the generation's lock holders."""
+def _child_env():
+    """Minimal child environment with session-binding variables removed so a census child never matches a binding."""
+    return {k: v for k, v in os.environ.items() if not k.startswith(_STRIPPED_ENV_PREFIXES)}
+
+
+def _run_in_child(op, payload):
+    """Run one pure /proc scan in a serialized ephemeral stdlib child process, completely off the core GIL."""
+    request = json.dumps({'op': op, 'payload': payload}, ensure_ascii=False, separators=(',', ':'))
+    argv = [sys.executable, '-B', '-S', str(Path(__file__).resolve())]
+    with _CHILD_LOCK:
+        completed = subprocess.run(
+            argv,
+            input=request,
+            capture_output=True,
+            text=True,
+            env=_child_env(),
+            close_fds=True,
+            timeout=CHILD_TIMEOUT_S,
+            check=True,
+        )
+    return json.loads(completed.stdout)
+
+
+def _by_binding_local(binding_hash, *, env_name, lock_path=None, host_pid=None):
+    """In-process /proc pass; one environ read per process. ``host_pid`` attributes defunct children to the host."""
+    target_ppid = os.getpid() if host_pid is None else int(host_pid)
     processes, defunct = [], []
     try:
         uptime = float((PROC / 'uptime').read_text().split()[0])
@@ -96,7 +124,7 @@ def by_binding(binding_hash, *, env_name, lock_path=None):
         row = _stat(int(path.name))
         if row is None:
             continue
-        if row['state'] == 'Z' and row['ppid'] == os.getpid():
+        if row['state'] == 'Z' and row['ppid'] == target_ppid:
             defunct.append({**row, 'age_s': max(0, uptime - int(row['start_ticks']) / hz)})
         if _bound(row['pid'], binding_hash, env_name):
             current = _stat(row['pid'])
@@ -104,6 +132,29 @@ def by_binding(binding_hash, *, env_name, lock_path=None):
                 processes.append(current)
     return {'processes': processes, 'defunct_children': defunct,
             'lock_holders': _lock_holders(lock_path, processes)}
+
+
+# @beacon[
+#   id=opc@census.by_binding,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=Detects processes carrying a generation's binding, its owner-lock holders and the host's defunct children via a serialized ephemeral stdlib child process on real /proc (off the core GIL); no signal. The separate end_orphans act ends only an absent frontend's binding orphans and reap_defunct reaps an old unowned child in the host process.,
+# ]
+def by_binding(binding_hash, *, env_name, lock_path=None):
+    """One /proc pass; one environ read per process. Optional lock_path adds the generation's lock holders.
+
+    On real ``/proc`` with unpatched local helpers, runs the scan in a serialized ephemeral child process
+    with ``host_pid=os.getpid()`` so the core process pays no GIL contention during closes or owner re-reads.
+    """
+    if (not _IN_SUBPROCESS and PROC == Path('/proc')
+            and _stat is _DEFAULT_STAT and _bound is _DEFAULT_BOUND and _lock_holders is _DEFAULT_LOCK_HOLDERS):
+        return _run_in_child('by_binding', {
+            'binding_hash': binding_hash,
+            'env_name': env_name,
+            'lock_path': str(lock_path) if lock_path is not None else None,
+            'host_pid': os.getpid(),
+        })
+    return _by_binding_local(binding_hash, env_name=env_name, lock_path=lock_path, host_pid=os.getpid())
 
 
 def binding_of(record):
@@ -303,10 +354,10 @@ def _agy_environ(proc_root: Path, pid: int):
 #   id=opc@census._agy_processes_scan,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=Scans exact agy names machine-wide; full quiet names the exact host-user systemd --user and its sd-pam fd exemptions; every other unreadable host-user table remains unknown; gate-open is process-only.,
+#   comment=Scans exact agy names machine-wide (off-process in a serialized stdlib child on real /proc when off_process=True); full quiet names the exact host-user systemd --user and its sd-pam fd exemptions; every other unreadable host-user table remains unknown; gate-open is process-only.,
 # ]
 def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, include_binding_hash=False,
-                        include_login=True):
+                        include_login=True, off_process=False):
     """Read exact ``comm == 'agy'`` for every user, optionally checking the login file too.
 
     ``include_login=False`` is the gate-open process check, not a login-holder proof:
@@ -322,6 +373,19 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
     root = Path(proc_root) if proc_root is not None else PROC
     login = neon_login_path(login_path)
     uid_self = os.geteuid() if host_uid is None else int(host_uid)
+    if (off_process and not _IN_SUBPROCESS and root == Path('/proc')
+            and _file_identity is _DEFAULT_FILE_IDENTITY
+            and Path.iterdir is _DEFAULT_PATH_ITERDIR
+            and os.readlink is _DEFAULT_OS_READLINK
+            and Path.read_bytes is _DEFAULT_PATH_READ_BYTES
+            and Path.read_text is _DEFAULT_PATH_READ_TEXT):
+        return _run_in_child('agy_processes_scan', {
+            'proc_root': str(root),
+            'login_path': str(login),
+            'host_uid': uid_self,
+            'include_binding_hash': bool(include_binding_hash),
+            'include_login': bool(include_login),
+        })
     observed_start = time.time()
 
     login_str = str(login)
@@ -596,3 +660,44 @@ def agy_processes(*, proc_root=None, login_path=None, host_uid=None):
     """
     return _agy_processes_scan(proc_root=proc_root, login_path=login_path, host_uid=host_uid,
                                include_binding_hash=False)
+
+
+_DEFAULT_STAT = _stat
+_DEFAULT_BOUND = _bound
+_DEFAULT_LOCK_HOLDERS = _lock_holders
+_DEFAULT_FILE_IDENTITY = _file_identity
+_DEFAULT_PATH_ITERDIR = Path.iterdir
+_DEFAULT_OS_READLINK = os.readlink
+_DEFAULT_PATH_READ_BYTES = Path.read_bytes
+_DEFAULT_PATH_READ_TEXT = Path.read_text
+
+
+def _child_main():
+    global _IN_SUBPROCESS
+    _IN_SUBPROCESS = True
+    request = json.loads(sys.stdin.read())
+    op = request['op']
+    payload = request['payload']
+    if op == 'by_binding':
+        result = _by_binding_local(
+            payload['binding_hash'],
+            env_name=payload['env_name'],
+            lock_path=payload.get('lock_path'),
+            host_pid=payload.get('host_pid'),
+        )
+    elif op == 'agy_processes_scan':
+        result = _agy_processes_scan(
+            proc_root=payload.get('proc_root'),
+            login_path=payload.get('login_path'),
+            host_uid=payload.get('host_uid'),
+            include_binding_hash=payload.get('include_binding_hash', False),
+            include_login=payload.get('include_login', True),
+            off_process=False,
+        )
+    else:
+        raise ValueError(f'unknown census child operation: {op!r}')
+    sys.stdout.write(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+
+
+if __name__ == '__main__':
+    _child_main()

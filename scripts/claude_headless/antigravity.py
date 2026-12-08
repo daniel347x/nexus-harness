@@ -3513,7 +3513,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.neon_quiet,
     #   slice_labels=opc-session-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Enriches machine quiet with host ownership and stale records; gate-open requests process-only scope, full quiet retains the login-holder proof and account read.,
+    #   comment=Enriches machine quiet with host ownership and stale records using an off-process /proc scan on real /proc (off the core GIL); gate-open requests process-only scope, full quiet retains the login-holder proof and account read.,
     # ]
     async def neon_quiet(self, *, include_login: bool = True) -> dict:
         """Enrich full quiet, or gate-open's explicitly scoped process-only check (§4.8.2)."""
@@ -3523,6 +3523,7 @@ class Runtime:
             login_path=self.login_path,
             include_binding_hash=True,
             include_login=include_login,
+            off_process=True,
         )
         live_records = {}
         for sid, session in self.sessions.items():
