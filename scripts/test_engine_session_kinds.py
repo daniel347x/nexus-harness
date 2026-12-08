@@ -1,0 +1,354 @@
+"""W1-B Phase A1 registry, birth stamps and launcher compatibility, entirely offline."""
+from __future__ import annotations
+
+import argparse
+import ast
+import importlib
+import inspect
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from test_oc_seat_stamp import runtime, start_path
+from test_oc_seat_agy import host as native_host
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def registry():
+    return importlib.import_module("session_kinds")
+
+
+def catalog(tmp_path, text=None):
+    path = tmp_path / "session_kinds.toml"
+    path.write_text(text if text is not None else registry().DEFAULT_PATH.read_text(encoding="utf-8"),
+                    encoding="utf-8")
+    return path
+
+
+def test_catalog_contains_exact_initial_kinds_and_referenced_rows():
+    sk = registry()
+    import oc_stamp
+    from session_card import LIFETIME_CLASSES
+    rows = sk.list_kinds()
+    assert [row.name for row in rows] == [
+        "conductor", "conductor_fork", "manager", "manager_fork", "standing", "seat", "helper", "seat_fork",
+        "warm", "desk", "proxy", "claim-writer", "engine-daily", "boom", "finder", "desk_report", "probe"]
+    assert all(row.lifetime_class in LIFETIME_CLASSES and row.accounting_owner.strip() for row in rows)
+    assert all(row.default_row is None or row.default_row in oc_stamp.ROWS for row in rows)
+    assert sk.get_kind("standing").default_row is None
+    assert sk.get_kind("seat").default_row is None
+    assert sk.get_kind("conductor_fork").is_conductor and sk.get_kind("conductor_fork").is_fork
+    assert sk.get_kind("manager_fork").lifetime_class == "job"
+
+
+@pytest.mark.parametrize("extra", [
+    'unknown = "value"', 'lifetime_class = "bogus"', 'default_row = "NOT.a_row"',
+    'accounting_owner = ""', 'accounting_owner = "   "', 'description = ""', 'is_work = "yes"',
+])
+def test_catalog_rejects_invalid_schema(tmp_path, extra):
+    sk = registry()
+    values = {'lifetime_class': '"job"', 'accounting_owner': '"test"', 'description': '"A test kind."'}
+    key, value = extra.split(" = ", 1)
+    values[key] = value
+    path = catalog(tmp_path, "list_version = 1\n[kinds.test]\n" +
+                   "\n".join(f"{key} = {value}" for key, value in values.items()) + "\n")
+    with pytest.raises(sk.InvalidSessionKindsConfig):
+        sk.list_kinds(path=path)
+
+
+@pytest.mark.parametrize("text", ['list_version = 2\n[kinds.test]\n', 'list_version = 1\nkinds = []\n',
+                                  'list_version = 1\n[kinds.test\n', 'list_version = 1\n[kinds]\n'])
+def test_catalog_rejects_malformed_document(tmp_path, text):
+    sk = registry()
+    with pytest.raises(sk.InvalidSessionKindsConfig):
+        sk.list_kinds(path=catalog(tmp_path, text))
+
+
+@pytest.mark.parametrize("order", [("oc_stamp", "session_kinds"), ("session_kinds", "oc_stamp"),
+                                  ("engine.meta.vocab", "session_kinds")])
+def test_import_orders_do_not_cycle(order):
+    registry()
+    code = ("import importlib, sys; sys.path.insert(0, sys.argv[1]); "
+            f"[importlib.import_module(name) for name in {order!r}]; "
+            "import session_kinds; assert session_kinds.get_kind('manager').lifetime_class == 'manager'")
+    answer = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts")],
+                            capture_output=True, text=True, timeout=30)
+    assert answer.returncode == 0, answer.stderr
+
+
+def test_oc_stamp_import_is_deferred_until_catalog_validation():
+    sk = registry()
+    tree = ast.parse(inspect.getsource(sk))
+    imports = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))]
+    assert not any((isinstance(node, ast.ImportFrom) and node.module == "oc_stamp") or
+                   (isinstance(node, ast.Import) and any(alias.name == "oc_stamp" for alias in node.names))
+                   for node in imports)
+    assert any(isinstance(node, ast.ImportFrom) and node.module == "oc_stamp"
+               for node in ast.walk(next(node for node in tree.body
+                                        if isinstance(node, ast.FunctionDef) and node.name == "_parse_and_validate")))
+
+
+def test_live_reload_sees_one_new_row_without_restart(tmp_path):
+    sk = registry()
+    path = catalog(tmp_path)
+    before = sk.list_kinds(path=path)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('\n[kinds.witness_trial]\nlifetime_class = "job"\naccounting_owner = "witness"\n'
+                     'default_row = "MGR_TOOL"\ndescription = "A temporary witness kind."\n')
+    assert sk.get_kind("witness_trial", path=path).accounting_owner == "witness"
+    assert len(sk.list_kinds(path=path)) == len(before) + 1
+    assert all(row.lifetime_class == "job" for row in sk.list_kinds(lifetime_class="job", path=path))
+    with pytest.raises(ValueError):
+        sk.list_kinds(lifetime_class="bogus", path=path)
+    with pytest.raises(sk.UnknownSessionKind, match="unknown session kind"):
+        sk.get_kind("missing", path=path)
+
+
+@pytest.mark.parametrize("kind,kw,owner", [
+    ("helper", {"program": "ap:abc123", "parent_owner": "desk"}, "[ap:ABC123]"),
+    ("standing", {"program": "ABC123", "standing_role": "inbox"}, "[ap:ABC123]"),
+    ("standing", {"standing_role": " inbox "}, "standing:inbox"),
+    ("helper", {"parent_owner": " memory "}, "memory"),
+    ("seat_fork", {"parent_owner": " desk "}, "desk"),
+    ("seat", {"parent_owner": "desk"}, "manager"),
+    ("manager_fork", {"parent_owner": "desk"}, "manager"),
+    ("helper", {"program": " ", "parent_owner": " "}, "manager"),
+    ("probe", {}, "probe"),
+])
+def test_accounting_owner_precedence(kind, kw, owner):
+    assert registry().accounting_owner(kind, **kw) == owner
+
+
+def test_unknown_legacy_traits_are_false():
+    sk = registry()
+    for kind in (None, "fork", "external"):
+        assert not any(sk.has_trait(kind, trait) for trait in sk.TRAITS)
+    assert sk.has_trait("seat_fork", "is_seat")
+    with pytest.raises(ValueError):
+        sk.has_trait("seat", "not_a_trait")
+
+
+def test_vocab_uses_one_class_enum_and_reexports_catalog():
+    sk = registry()
+    from engine.meta import vocab
+    import session_card
+    assert vocab.LIFETIME_CLASSES is session_card.LIFETIME_CLASSES
+    assert vocab.get_kind is sk.get_kind and vocab.list_kinds is sk.list_kinds
+    assert vocab.accounting_owner is sk.accounting_owner and vocab.SessionKind is sk.SessionKind
+    tree = ast.parse(inspect.getsource(vocab))
+    assigned = {target.id for node in tree.body if isinstance(node, ast.Assign)
+                for target in node.targets if isinstance(target, ast.Name)}
+    assert not {"LIFETIME_CLASSES", "CONDUCTOR_LAUNCHERS"} & assigned
+    assert not hasattr(vocab, "CONDUCTOR_LAUNCHERS")
+    assert vocab.SPELLINGS["accounting_owner"] == ("accounting_owner", "accounting_owner", None)
+
+
+@pytest.mark.parametrize("backend", ["opencode", "claude", "antigravity"])
+def test_vocab_stamps_class_owner_and_rejects_class_drift(backend):
+    registry()
+    from engine.meta import vocab
+    from fixtures.w1_fixtures import make_launch_owner
+    own = make_launch_owner(kind="helper", lifetime_class="job", accounting_owner="desk")
+    # The shared fixture is the label owner; do not duplicate its class/owner builder here.
+    start = vocab.Start("helper", program=own.get("program"), accounting_owner=own.get("accounting_owner"))
+    output = getattr(vocab, backend)(start)
+    labels = output if backend == "opencode" else output[0]
+    assert labels["lifetime_class"] == "job" and labels["accounting_owner"]
+    assert labels["kind"] == "helper"
+    with pytest.raises(ValueError, match="requires lifetime_class"):
+        getattr(vocab, backend)(vocab.Start("helper", lifetime_class="conductor"))
+    inherited = getattr(vocab, backend)(vocab.Start("seat_fork"), parent_owner="desk")
+    inherited = inherited if backend == "opencode" else inherited[0]
+    assert inherited["accounting_owner"] == "desk" and "parent_owner" not in inherited
+
+
+def test_legacy_readers_stay_frozen_and_accept_explicit_new_birth_class():
+    sk = registry()
+    import session_card
+    from engine.meta import items, vocab
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    for kind, cls in (("fork", "job"), ("warm", "base"), ("conductor", "conductor"), ("desk", "job")):
+        assert session_card.lifetime_class({"kind": kind}) == cls
+    assert session_card.lifetime_class({"kind": "conductor_fork"}) == "unknown"
+    labels, _ = vocab.claude(vocab.Start("conductor_fork", program="[ap:PROG01]"))
+    assert session_card.lifetime_class(labels) == sk.get_kind("conductor_fork").lifetime_class == "conductor"
+    assert "Frozen legacy" in inspect.getsource(session_card.lifetime_class)
+    assert "Frozen pre-cutover" in inspect.getsource(items.detail_of)
+    assert items.detail_of(None, {"facts": {"labels": labels}})["class"] == "conductor"
+    card = make_card1("cc-00000000-0000-0000-0000-000000000001", lifetime_class="conductor", labels=labels)
+    store = make_meta_store(sessions=[card])
+    try:
+        from engine.meta import Meta
+        assert Meta(store).session(card["id"], index_only=True).lifetime_class == "conductor"
+    finally:
+        store.close()
+
+
+def test_manager_fork_kinds_cover_all_three_launchers():
+    sk = registry()
+    import oc_seat
+    import oc_manager_fork
+    from engine.meta import vocab
+    for function in (oc_seat.start_manager_fork, oc_seat._start_manager_fork_agy, oc_manager_fork.start):
+        source = inspect.getsource(function)
+        assert 'vocab.Start("manager_fork"' in source
+        assert 'vocab.Start("fork"' not in source
+    for backend in ("opencode", "claude", "antigravity"):
+        output = getattr(vocab, backend)(vocab.Start("manager_fork", fork_source="manager", forklift=True))
+        output = output if backend == "opencode" else output[0]
+        assert output["lifetime_class"] == sk.get_kind("manager_fork").lifetime_class == "job"
+        assert output["accounting_owner"] == "manager" and output["fork_source"] == "manager"
+        assert output["forklift"] is True
+
+
+def test_return_fork_labels_have_conductor_class_without_becoming_holder():
+    registry()
+    import conductor_fork_return
+    from engine.meta import rules
+    labels = conductor_fork_return.return_labels(
+        program="[ap:PROG01]", core="PROG01", n=4, base_id="cc-base",
+        record={"action": "action", "attempt": 1, "candidate": "candidate", "returns": ["episode"]},
+        choice={"effort": "high", "model_ref": "anthropic/claude-opus-5-5"})
+    assert labels["kind"] == "conductor_fork" and labels["lifetime_class"] == "conductor"
+    assert labels["accounting_owner"] == "[ap:PROG01]" and labels["fork_point"] == "return"
+    assert "fork_call" not in labels and "fork_entry" not in labels
+    assert not rules.is_conductor_session({"role": "conductor", "labels": labels})
+
+
+@pytest.mark.parametrize("backend,path", [("opencode", "quick"), ("claude", "quick-claude")])
+def test_standing_stamps_match_on_quick_launchers(runtime, backend, path):
+    registry()
+    _, labels = start_path(runtime, path, standing_role="inbox", row="INBOX")
+    assert (labels["kind"], labels["lifetime_class"], labels["standing_role"]) == ("standing", "standing", "inbox")
+    assert labels["accounting_owner"] == "[ap:PROG]"
+
+
+def test_native_standing_stamp_uses_same_registry_when_policy_is_stubbed(native_host, monkeypatch):
+    registry()
+    import background_seat_policy
+    import oc_seat
+    monkeypatch.setattr(background_seat_policy, "check_launch", lambda **kw: None)
+    sid = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCKET]", program=None,
+                              standing_role="inbox", row="INBOX")
+    labels = native_host.rows[sid]["labels"]
+    assert (labels["kind"], labels["lifetime_class"], labels["accounting_owner"]) == (
+        "standing", "standing", "standing:inbox")
+
+
+@pytest.mark.parametrize("path", ["quick", "quick-claude"])
+def test_explicit_synthetic_kind_wins_over_parent_helper_and_stamps_row(runtime, tmp_path, monkeypatch, path):
+    sk = registry()
+    import oc_seat
+    path_config = catalog(tmp_path)
+    with path_config.open("a", encoding="utf-8") as stream:
+        stream.write('\n[kinds.witness_trial]\nlifetime_class = "job"\naccounting_owner = "witness"\n'
+                     'default_row = "MGR_TOOL"\ndescription = "A temporary witness kind."\n')
+    monkeypatch.setattr(sk, "DEFAULT_PATH", path_config)
+    runtime["parent"] = {"kind": "seat", "accounting_owner": "desk"}
+    _, labels = start_path(runtime, path, program=None, parent_seat="ses_lead", kind="witness_trial")
+    assert labels["kind"] == "witness_trial" and labels["accounting_owner"] == "witness"
+    assert labels["lifetime_class"] == "job" and labels["row"] == "MGR_TOOL"
+    assert labels["parent_seat"] == "ses_lead"
+
+
+def test_native_synthetic_kind_uses_one_new_row(native_host, tmp_path, monkeypatch):
+    sk = registry()
+    import oc_seat
+    path = catalog(tmp_path)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('\n[kinds.witness_trial]\nlifetime_class = "job"\naccounting_owner = "witness"\n'
+                     'default_row = "MGR_TOOL"\ndescription = "A temporary witness kind."\n')
+    monkeypatch.setattr(sk, "DEFAULT_PATH", path)
+    # Preserve production background policy; this synthetic row uses a non-background explicit row.
+    sid = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCKET]", program=None,
+                              kind="witness_trial", row="IMPL.primary")
+    labels = native_host.rows[sid]["labels"]
+    assert (labels["kind"], labels["lifetime_class"], labels["accounting_owner"]) == (
+        "witness_trial", "job", "witness")
+
+
+@pytest.mark.parametrize("path", ["quick", "quick-claude"])
+def test_helper_inherits_parent_birth_owner_without_program(runtime, path):
+    registry()
+    runtime["parent"] = {"kind": "seat", "accounting_owner": "desk"}
+    _, labels = start_path(runtime, path, program=None, parent_seat="ses_lead")
+    assert labels["kind"] == "helper" and labels["accounting_owner"] == "desk"
+
+
+def test_quick_and_base_forks_stamp_seat_fork(runtime):
+    registry()
+    _, labels = start_path(runtime, "quick-fork", program=None)
+    assert labels["kind"] == "seat_fork" and labels["lifetime_class"] == "job"
+    runtime["stamps"].clear()
+    _, labels = start_path(runtime, "fork")
+    assert labels["kind"] == "seat_fork" and labels["accounting_owner"] == "[ap:PROG]"
+
+
+@pytest.mark.parametrize("argv,message", [
+    (["--kind", "missing"], "registered:"),
+    (["--kind", "seat", "--fork-self"], "--kind cannot be combined with --fork-self"),
+    (["--kind", "seat", "--standing-role", "inbox"], "--standing-role requires --kind standing"),
+])
+def test_cli_kind_refusals_precede_allocation(argv, message):
+    registry()
+    import oc_seat
+    args = oc_seat.parser().parse_args(["quick", *argv])
+    with pytest.raises(SystemExit, match=message):
+        oc_seat.cmd_quick(args)
+
+
+def test_h01_h03_share_registry_traits_and_preserve_legacy_exclusions():
+    registry()
+    import oc_doorbell
+    import oc_socket_wait
+    import oc_launch
+    import oc_steer
+    import oc_common
+    from engine.meta import rules
+    assert oc_doorbell.is_manager_agent is rules.is_manager_agent
+    assert oc_socket_wait.is_manager_agent is rules.is_manager_agent
+    assert rules.is_manager_agent("manager") and rules.is_manager_agent(None, "manager")
+    for kind in ("seat", "helper", "seat_fork"):
+        session = {"agent": "conductor", "metadata": {"kind": kind}}
+        assert oc_steer.is_worker_session(session)
+        assert oc_common.context_role(session) == "worker"
+        assert not oc_launch.conductor_like(kind)
+        assert rules.program_work({"facts": {"metadata": {"kind": kind, "program": "[ap:PROG01]"}}},
+                                  "[ap:PROG01]")
+    assert not rules.is_conductor_session({"backend": "antigravity", "labels": {"kind": "conductor_fork"},
+                                           "role": "conductor"})
+    assert rules.is_conductor_session({"backend": "antigravity", "role": "worker",
+                                      "labels": {"standing_role": "conductor", "kind": "seat"}})
+    assert rules.program_work({"facts": {"metadata": {"kind": "conductor_fork", "program": "[ap:PROG01]"}}},
+                              "[ap:PROG01]")
+    assert not rules.program_work({"facts": {"metadata": {"kind": "manager_fork", "program": "[ap:PROG01]",
+                                                        "fork_source": "manager"}}}, "[ap:PROG01]")
+    assert oc_steer.is_worker_session({"metadata": {"kind": "fork"}})
+    assert not oc_steer.is_worker_session({"metadata": {"kind": "fork", "fork_source": "conductor"}})
+
+
+def test_every_literal_vocab_start_kind_is_registered_and_no_ambiguous_fork_remains():
+    sk = registry()
+    registered = {row.name for row in sk.list_kinds()}
+    violations = []
+    checked = 0
+    for folder in (ROOT / "scripts", ROOT / "transcription-pane"):
+        for path in folder.rglob("*.py"):
+            if path.name.startswith("test_") or "tests" in path.parts or "__pycache__" in path.parts:
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name) and node.func.value.id == "vocab"
+                        and node.func.attr == "Start"):
+                    kind = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "kind"), None)
+                    if isinstance(kind, ast.Constant) and isinstance(kind.value, str):
+                        checked += 1
+                        if kind.value not in registered or kind.value == "fork":
+                            violations.append(f"{path.relative_to(ROOT)}:{node.lineno}: {kind.value!r}")
+    assert checked > 20
+    assert not violations, "\n".join(violations)
