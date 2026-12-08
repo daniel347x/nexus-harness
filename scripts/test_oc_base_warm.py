@@ -304,3 +304,40 @@ def test_real_native_start_and_idle_send_reuse_the_existing_owner(tmp_path, monk
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
+
+
+def test_status_prints_compact_armed_table_cap_line_all_and_json(tmp_path, capsys):
+    root = tmp_path / "state"
+    now = 1_800_000_000.0
+    warm._write(root / "config.json", {"enabled": True, "socket": "/tmp/host.sock"})
+    warm._write(root / (warm._key(BASE) + ".json"), {
+        "base": BASE, "program": "[ap:PROG01]", "owner": "conductor:[ap:PROG01]",
+        "active": True, "reason": "cache read is recent",
+        "cache_at": now - 600, "expires_at": now + 7200,
+    })
+    warm._write(root / (warm._key(FORK) + ".json"), {
+        "base": FORK, "program": "[ap:OLD001]", "active": False,
+        "reason": "program is done", "stopped_at": now - 3600,
+    })
+    old2 = "cc-" + str(uuid.uuid4())
+    warm._write(root / (warm._key(old2) + ".json"), {
+        "base": old2, "program": "[ap:OLD002]", "active": False,
+        "reason": "maximum age reached", "stopped_at": now - 7200,
+    })
+
+    assert warm.main(["--root", str(root), "status"]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert lines[0] == "Base warm timer: enabled · 1 armed · 2 historical"
+    assert BASE in lines[1] and "[ap:PROG01]" in lines[1] and "cache read is recent" in lines[1]
+    assert FORK not in out and old2 not in out
+    assert lines[-1] == "+2 more historical · --all"
+
+    assert warm.main(["--root", str(root), "status", "--all"]) == 0
+    out_all = capsys.readouterr().out
+    assert "Historical (2):" in out_all and FORK in out_all and old2 in out_all
+    assert "+2 more historical" not in out_all
+
+    assert warm.main(["--root", str(root), "status", "--json"]) == 0
+    raw = json.loads(capsys.readouterr().out)
+    assert isinstance(raw, list) and len(raw) == 4

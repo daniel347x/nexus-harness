@@ -21,6 +21,7 @@ import uuid
 
 import oc_backend
 import oc_claude
+from oc_common import cap_line
 from published_source import stable_entry
 
 INTERVAL = 50 * 60
@@ -404,11 +405,71 @@ def install(*, root=None, socket_path=None, enabled=True, run=subprocess.run, un
         run(["systemctl", "--user", "disable", "--now", UNIT + ".timer"], check=True, timeout=20)
 
 
+def _fmt_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    if secs < 60:
+        return f"{secs}s"
+    mins = secs // 60
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem = divmod(mins, 60)
+    return f"{hours}h{rem:02d}m" if rem else f"{hours}h"
+
+
+def format_status(rows: list[dict], *, show_all: bool = False, now: float | None = None) -> str:
+    """Compact human/agent status table of armed bases plus cap_line for historical ones."""
+    now = time.time() if now is None else now
+    config = next((r for r in rows if "enabled" in r and "base" not in r), None)
+    bases = [r for r in rows if "base" in r]
+    active = sorted((r for r in bases if r.get("active")), key=lambda r: r.get("base", ""))
+    inactive = sorted(
+        (r for r in bases if not r.get("active")),
+        key=lambda r: -(r.get("stopped_at") or r.get("checked_at") or r.get("used_at") or 0),
+    )
+    timer_state = ("not installed" if config is None else
+                   "enabled" if config.get("enabled") else "disabled")
+    lines = [f"Base warm timer: {timer_state} · {len(active)} armed · {len(inactive)} historical"]
+    if not active:
+        lines.append("No armed fork bases.")
+    for row in active:
+        parts = [row["base"], row.get("program") or "-"]
+        waits = row.get("waits") or {}
+        if waits:
+            parts.append(f"{len(waits)} wait" + ("s" if len(waits) != 1 else ""))
+        elif row.get("owner"):
+            parts.append(str(row["owner"]))
+        if row.get("pending"):
+            parts.append("⚠️ pending ping")
+        parts.append(row.get("reason") or "armed")
+        cache_at = row.get("cache_at")
+        if isinstance(cache_at, (int, float)) and math.isfinite(cache_at):
+            parts.append(f"cache {_fmt_duration(now - cache_at)} ago")
+        expires_at = row.get("expires_at")
+        if isinstance(expires_at, (int, float)) and math.isfinite(expires_at):
+            rem = expires_at - now
+            parts.append(f"expires in {_fmt_duration(rem)}" if rem > 0 else "expired")
+        elif waits:
+            parts.append("wait-retained")
+        lines.append("  " + " · ".join(parts))
+    if show_all:
+        if inactive:
+            lines.append(f"Historical ({len(inactive)}):")
+            for row in inactive:
+                stopped = row.get("stopped_at") or row.get("checked_at") or row.get("used_at")
+                when = (time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(stopped))
+                        if isinstance(stopped, (int, float)) and math.isfinite(stopped) else "?")
+                lines.append(f"  {row['base']} · {row.get('program') or '-'} · stopped {when} · "
+                             f"{row.get('reason') or 'stopped'}")
+    elif inactive:
+        lines.append(cap_line(len(inactive), flag="--all", noun="historical"))
+    return "\n".join(lines)
+
+
 # @beacon[
 #   id=oc-base-warm@main,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The owned native fork-base controls: explicitly install or disable the minute timer, arm or release one source, inspect local receipts or run a due check. Installation enrolls no old sessions and never enables OpenCode warming.,
+#   comment=The owned native fork-base controls: explicitly install or disable the minute timer, arm or release one source, inspect local receipts (status prints a compact table of armed bases plus a shared cap_line for historical ones; --all lists historical bases; --json emits the raw JSON array) or run a due check. Installation enrolls no old sessions and never enables OpenCode warming.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -423,7 +484,9 @@ def main(argv=None):
     add.add_argument("--max-age", type=float, default=MAX_AGE, help="Seconds before explicit re-arming is needed; default 28800.")
     remove = sub.add_parser("release", help="Stop one base; automatic starts do not undo an owner release.")
     remove.add_argument("base")
-    sub.add_parser("status", help="Read local retention and ping receipts; make no model calls.")
+    st = sub.add_parser("status", help="Show armed bases and historical count (--all, --json); make no model calls.")
+    st.add_argument("--all", action="store_true", help="also list historical stopped bases")
+    st.add_argument("--json", action="store_true", help="emit raw JSON array of local state files")
     sub.add_parser("tick", help="Run one deterministic due check, normally from the timer.")
     args = parser.parse_args(argv)
     if args.command in ("install", "off"):
@@ -439,7 +502,11 @@ def main(argv=None):
     elif args.command == "release":
         print(json.dumps(release(args.base, root=args.root), indent=2))
     elif args.command == "status":
-        print(json.dumps([_read(path) for path in sorted(args.root.glob("*.json"))], indent=2))
+        rows = [_read(path) for path in sorted(args.root.glob("*.json"))]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            print(format_status(rows, show_all=bool(args.all)))
     else:
         tick(root=args.root)
     return 0
