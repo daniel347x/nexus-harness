@@ -1,0 +1,268 @@
+# Runtime compatibility today: the environment each runtime gets, how each is updated, and what an unknown native item does
+
+**Beacon tag:** `opc-runtime-compat`.
+Related tags: `opc-runtime-code` (which code a process runs), `opc-claude-restart` (the host's
+restart lifecycle), `opc-claude-host-sessions` and `opc-neon-host` (launch and collection),
+`opc-opencode-sessions` and `opc-pty` (the OpenCode service's replacement), `opc-engine` and
+`opc-desk-delivery` (the minute check and the delivery table), `opc-backup` (the Manager App's
+title-bar warning).
+
+This page describes what the code does now. It is not a design. Three runtimes run agents here:
+Claude Code (`claude`), Antigravity (`agy`, the Neon sessions) and OpenCode. Each has a native
+surface the harness depends on: the environment names it sets and reads, the message types it
+emits, its hook events, settings keys, tool names and command-line flags. Paths are relative to
+`scripts/` unless they start with another folder.
+
+## 1. The environment each process gets
+
+A service's environment is fixed when it starts and held until its next restart. A native child's
+environment is built from its service's at each launch. No process here builds an environment
+from named sources: each one copies its caller's and removes names it has been taught.
+
+```mermaid
+flowchart TB
+    subgraph WHO["Who runs a start command"]
+        BOOT["Windows logon task → a WSL login shell<br/>start_after_reboot.sh"]
+        AGENT["An agent's own tool shell<br/>(Claude Code Bash, an OpenCode shell, a Neon run_command)<br/>oc.sh claude_restart · oc.sh restart · start.sh restart · oc_upgrade.sh"]
+        SYSD["systemd (system and user units)"]
+    end
+
+    subgraph SVC["Long-lived services"]
+        HOST["Claude host (claude_host.py serve)<br/>it also owns every Neon frontend"]
+        OCS["OpenCode service (4096)"]
+        PROXY["Payload proxy (4097)"]
+        APP["Manager App (server.py, 9911)"]
+        KEEP["Engine keeper, minute check, timers"]
+    end
+
+    AGENT -->|"no env= on the whole path:<br/>the caller's entire environment"| HOST
+    BOOT -->|"bash claude_host.sh start:<br/>the boot shell's entire environment"| HOST
+    AGENT -->|"service_env.clean_env:<br/>the caller's, minus the named session identity"| OCS
+    BOOT -->|"service_env.py wrapper"| OCS
+    AGENT -->|"clean_env"| PROXY
+    BOOT -->|"service_env.py wrapper"| PROXY
+    AGENT -->|"service_env.py wrapper"| APP
+    BOOT -->|"start.sh, service_env.py wrapper"| APP
+    SYSD -->|"the unit's own environment,<br/>then oc.sh and _oc_wsl_env.sh"| KEEP
+
+    subgraph KIDS["Native children"]
+        CC["claude -p<br/>(one per Claude session generation)"]
+        AGY["agy acp<br/>(one per Neon frontend generation)"]
+        OCSH["OpenCode shells, terminals and MCP children"]
+    end
+
+    HOST -->|"launch.build_launch: the host's os.environ<br/>sanitize_environment drops the named parent and auth names, keeps the rest<br/>+ profile env, forced gates, login, bearer; Host.launch adds CC_CONTEXT_*"| CC
+    HOST -->|"antigravity.build_launch: the host's os.environ<br/>minus the same parent names, CC_CONTEXT_*, AGY_CONTEXT_*, seven Google key names<br/>+ AGY_CONTEXT_*, AGY_SCRIPTS, AGY_CLI_AUTO_COMPACT_OVERRIDE<br/>(ANTIGRAVITY_* and AI_AGENT pass through)"| AGY
+    OCS -->|"OpenCode's own rule: the server's environment + its registered env;<br/>its shell tool adds AGENT, OPENCODE, OPENCODE_SESSION_ID, OPENCODE_TERMINAL"| OCSH
+
+    CC -->|"Claude Code marks each tool shell with its session context<br/>(CLAUDECODE, CLAUDE_CODE_SESSION_ID, CLAUDE_PID, AI_AGENT, messaging token …)"| AGENT
+    AGY -->|"agy marks each tool shell with ANTIGRAVITY_*<br/>(conversation id, language-server address, CSRF token …)"| AGENT
+    OCSH --> AGENT
+```
+
+The loop at the bottom is the point of the picture. An agent's tool shell carries its runtime's
+session context and its service's whole environment. When that shell runs a restart, the new
+service keeps whatever the removal list does not name, and every child the service starts
+afterwards inherits it.
+
+### 1.1 Each service's start paths
+
+| Service | Start path | Its environment |
+|---|---|---|
+| Claude host, queued restart | `oc.sh claude_restart` → `oc_claude_restart.main` (a detached `--_worker`, `env=os.environ.copy()`) → `worker` → `claude_restart.sh` (`exec env PYTHONPATH=… python3 -m claude_headless.restart`) → `restart.start_host_fresh` → `claude_host.py start` → `claude_host.main` (`Popen(host_argv([… 'serve']))`). The App's account switch enters the same path (`transcription-pane/claude_accounts.py`, `os.environ.copy()`). | The restarter's entire environment, plus `PYTHONPATH`. No step on the path strips a session name or builds anything. |
+| Claude host, direct | `claude_host.sh start` or `serve`, by hand or from `start_after_reboot.sh` | The caller's entire environment. |
+| OpenCode service | `oc.sh restart` → `oc_restart.main` (a detached worker, `env=os.environ.copy()`) → `restart_oc_server.sh` → `opencode_server.replace_service` → `opencode service start` with `env=service_env()`. At boot, `start_after_reboot.sh` through the `service_env.py` wrapper. An upgrade, `oc_upgrade.sh` → `restart_oc_server.sh --warm`. | The caller's, minus `service_env.SESSION_IDENTITY_ENV`. OpenCode's client then starts the server with that plus its registered env (`opencode_server.SERVICE_ENV`). |
+| Payload proxy | `opencode_server.restart_proxy` (`env=service_env()`); at boot the same wrapper. `proxy/oc_payload_proxy.sh` itself removes nothing. | The same rule when one of those two callers starts it; the operator's whole environment when the script is run by hand. |
+| Manager App | `transcription-pane/start.sh` `start_server`: `memory_cap_host.py` → `service_env.py` → `server.py` | The same rule. |
+| Engine keeper, minute check, every timer | systemd units written from `scripts/systemd/` (`oc_engine.unit_text`, `published_source.stable_entry`) → `oc.sh` → `_oc_wsl_env.sh` | The unit's environment (the system units set `HOME` and `PYTHONDONTWRITEBYTECODE`; no unit names an environment file), plus what `_oc_wsl_env.sh` exports (`PY` and the two Workflowy locators) for the verbs that source it. No caller's. |
+| The Desk's detached children, the inbox's offer to the Desk; standing recovery at boot | `oc_desk.ingest_level5`, the Desk's explain start, `memory/gitwriter.py` and `engine/seats/batch.py` (`service_env.clean_env()`); `oc.sh standing ensure` through the wrapper | The caller's, minus `SESSION_IDENTITY_ENV`. |
+
+`memory_cap_host.py` sits on several of these paths. It only moves the new process out of the
+tools control group (`escape_host`) and passes its environment on unchanged. `source_entry.sh`,
+the bound entry every production launcher passes through, unsets `PYTHONPATH` and `AGY_SCRIPTS`
+and exports `OPC_TARGET_NEXUS_COMMIT`; it removes nothing else.
+
+A few probes and one-off children do build their environment from named names and nothing else
+(`history_restore_proof.py`, `oc_prose_probe.py`, `claude_headless/stdio_probe.py`,
+`fork_notice.py`, `annual_enrollment.py`, the tripwire's `runuser` call). No service does.
+
+`oc_warm_handoff_check.main` is the one live proof of this rule: on a throwaway OpenCode service
+it plants a fake value for every `SESSION_IDENTITY_ENV` name and reads the new server's
+`/proc/‹pid›/environ` to see that none arrived. Nothing checks a running service's environment.
+
+### 1.2 The hand-kept name lists
+
+Every removal and every judgement reads a list written by hand. A name absent from a list is
+kept and passed on.
+
+| List | Where | Holds | Read by |
+|---|---|---|---|
+| `SESSION_IDENTITY_ENV` | `service_env.py` | A Claude session's own context names, the host's `CC_CONTEXT_*` binding, `AI_AGENT`, `OPENCODE_SESSION_ID` | `clean_env`: the OpenCode service, the proxy, the App, the Desk's children, the inbox's offer, `oc_warm_handoff_check` |
+| `_CLAUDE_PARENT_ENV_NAMES`, `_OPENCODE_PARENT_ENV_NAMES`, joined as `_PARENT_SESSION_ENV_NAMES` | `claude_headless/launch.py` | The same Claude context names; OpenCode's shell markers and its stale handoff ticket | `sanitize_environment` (Claude children, `claude auth` calls, `host.subscription_preflight`), `antigravity.build_launch`, `Runtime.quota_read`, `rules.unreviewed_envelope_names` |
+| `_REMOVED_ENV_NAMES`, `_REMOVED_ENV_PREFIXES`, `_REMOVED_ENV_SUFFIXES` | `launch.py` | The binding names, the shell adapter's names, auth, provider, base-URL, minimal-mode, budget and turn caps | `sanitize_environment`; `_load_profile` refuses a profile that carries one |
+| `ENVELOPE_REVIEWED_PROFILE_KEYS`, `ENVELOPE_REVIEWED_PROFILE_ENV`, `ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV`, `ENVELOPE_FEATURE_GATE_NAMESPACES` | `launch.py` | The settings keys and environment names reviewed as starting no hidden work; the four namespaces (`CLAUDE_`, `ANTHROPIC_`, `ENABLE_`, `DISABLE_`) whose unreviewed names count as unknown | `collector_envelope`, `rules.unreviewed_envelope_names` |
+| Seven Google and Gemini key names, written three times | `antigravity.build_launch` (inline), `antigravity._QUOTA_STRIP_ENV`, `oc_usage_neon._native_command` (inline) | API-key and base-URL overrides | the Neon launch; the host's and the command line's `agy usage` |
+| `_STRIPPED_ENV_PREFIXES` | `claude_headless/census.py` | `AGY_CONTEXT_`, `CC_CONTEXT_` | `_child_env`, for the census child |
+| `_clear_caller_session_env` | `scripts/conftest.py` | Three caller-identity names and every `AGY_CONTEXT_*` | the test suite's doorbell fixture |
+
+`SESSION_IDENTITY_ENV` and `_PARENT_SESSION_ENV_NAMES` overlap on the Claude names and differ on
+the rest. Neither names an `ANTIGRAVITY_*` or `AGY_*` name, so a restart run from a Neon session's
+shell passes that session's context through both.
+
+### 1.3 What a native child is given
+
+**A Claude child** (`launch.build_launch`, then `Host.launch`), in this order:
+
+1. The host's own `os.environ`, whatever its starter had.
+2. `sanitize_environment` drops the parent-session names and the removed names, and records the
+   dropped names (never values) as `removed_env_names`. Every other name is kept.
+3. The maintained profile's `env` block (`config/claude-headless-settings.json`; a resume or a
+   fork reuses its stored `settings.json`).
+4. `FORCED_LAUNCH_ENV` and `UNRECOGNIZED_MODEL_ENV` where the profile is silent; a Manager's
+   `MANAGER_REQUEST_ENV`, or the request environment the snapshot's launch recorded.
+5. `accounts.account_environment` sets `CLAUDE_CONFIG_DIR` for the chosen login; then the
+   Workflowy bearer, the annual credential's names when one is used, and the shell adapter's
+   names (`command_memory_environment`).
+6. `collector_envelope` judges the result and the verdict is stored in the launch record.
+7. `Host.launch` adds the fresh `CC_CONTEXT_EXECUTION_ID`, `CC_CONTEXT_BINDING` and
+   `CC_CONTEXT_HOST_SOCKET`, and on one fork its source-alive name, then spawns.
+
+**A Neon frontend** (`antigravity.build_launch`): the host's `os.environ`, minus
+`_PARENT_SESSION_ENV_NAMES`, every `CC_CONTEXT_*` and `AGY_CONTEXT_*` name and the seven Google
+key names (recorded as `removed_env_names`); plus `AGY_CLI_AUTO_COMPACT_OVERRIDE`, the four
+`AGY_CONTEXT_*` names, `AGY_SCRIPTS` and `PYTHONDONTWRITEBYTECODE`. Nothing judges what remains.
+An `ANTIGRAVITY_*` name, `AI_AGENT`, and any Claude name outside the list reach the frontend, its
+hook commands and its context MCP child. `Runtime.quota_read` (`agy usage --json`) applies the
+same removal and adds nothing.
+
+**An OpenCode shell** gets what OpenCode gives it: the server's environment and OpenCode's own
+session markers. Nothing here builds or judges it.
+
+## 2. How each runtime is updated
+
+```mermaid
+flowchart LR
+    subgraph OC["OpenCode: one wrapper, checked before and after"]
+        OCU["oc_upgrade.sh VERSION"] --> OCC["--check: a sparse clone of the target tag,<br/>then oc_upgrade_checks.py's contract rows<br/>(a failed row refuses unless --force)"]
+        OCC --> OCI["opencode upgrade VERSION, or --binary PATH"]
+        OCI --> OCR["restart_oc_server.sh --warm:<br/>probe_candidate_config on a throwaway server with the new binary;<br/>a plugin that fails to load refuses the restart"]
+        OCR --> OCM["smoke: the binary and the server report the version;<br/>history.tsv; --rollback"]
+    end
+
+    subgraph CL["Claude Code: no wrapper around the install"]
+        CLI["claude install VERSION by hand,<br/>or the interactive UI's own updater"] --> CLL["~/.local/bin/claude repointed:<br/>every new launch runs it, the host's included"]
+        CLL --> CLP["the host's next launch sees a new binary identity and<br/>re-proves two capabilities (stdio channels, fork notice); it warns, never refuses"]
+        CLP --> CLS["a smoke by hand, then<br/>claude_version.sh mark-good, or rollback (freeze, repoint)"]
+    end
+
+    subgraph AG["Antigravity: it updates itself"]
+        AGU["agy's own updater replaces ~/.local/bin/agy in place"] --> AGH["the first generation on it: the host reads agentInfo.version<br/>and runs the login-structure check once for that version"]
+    end
+
+    WATCH["oc-upgrade-watch.timer, Sundays: oc_upgrade_watch.py<br/>installed against newest for OpenCode and Claude Code;<br/>a read-only oc_upgrade.sh --check on a newer OpenCode"]
+    WATCH -.->|"tells the Manager on duty when behind"| OCU
+    WATCH -.-> CLI
+```
+
+| | OpenCode | Claude Code | Antigravity |
+|---|---|---|---|
+| Wrapper | `oc_upgrade.sh` with `oc_upgrade_checks.py` | `claude_version.sh` → `claude_version.py`: `status`, `mark-good`, `unmark`, `rollback`, `freeze`, `unfreeze`. It has no `update` and no `check`: the install is a bare `claude install VERSION`. | None. |
+| Checked before the new version runs | The contract rows (`UP-…`, `WR-…`), every one read from the target's source and its OpenAPI file as text; `probe_candidate_config` on the new binary | Nothing | Nothing: it has already replaced itself |
+| Checked after | The smoke; by hand `oc.sh cache_check`, `mcp_silence_test`, `prose_probe` | At the first launch after the launcher's target changes, the host re-proves two capabilities for that binary identity (path, size, modification time): `Host.prove_stdio` (the channel transport) and `Host.prove_fork_notice` (a fork's source-alive notice). By hand: a quick seat, a fork, a steer, the root-search and delete guards. | `antigravity.check_login_structure` on the first generation of a version this host run has not checked (also `oc.sh neon_switch check`): the login file's key names, the enrolled account, the binary's program name |
+| A red check | Refuses the upgrade unless `--force`; a red smoke warns | A failed proof falls back to pipes and raises one warning incident (`Host.warn_stdio`); it refuses nothing | Shown in `health.lifecycle.neon.login_check`, which nothing reads. Separately, the start gate refuses a launch whose login account it cannot identify. |
+| Rollback | `oc_upgrade.sh --rollback` (within a major, or `--binary` with a kept copy) | `claude_version.sh rollback`: freezes updates, repoints the launcher to a version marked good | None |
+| Updates by itself | No, as deployed: it moves only when `oc_upgrade.sh` runs | Only from the interactive UI, which the headless host never runs | Yes |
+| The running version, as the harness sees it | `GET /api/info`, printed at each restart and compared only in the upgrade's smoke | `claude_code_version` in each `initialize` reply, kept as `native_cli_version` on the session record; `claude --version` in `host.subscription_preflight` | `agentInfo.version` at `initialize`, kept as `binary_version`; the binary's path and SHA-256 in each launch record, compared with nothing |
+| Version watch | The Sunday timer | The Sunday timer | None |
+
+`scripts/test_no_version_gates.py` fails any exact-version gate on an external tool, so every
+safety here is a check or a rollback, never a pin. The two Claude capability proofs are the only
+checks keyed to the binary that will run, and they live in the host's memory. No stored record
+says which version, or which binary, has been checked: a version is recorded per session and
+compared with nothing.
+
+## 3. The native vocabulary the harness reads, and what an unknown does today
+
+| Runtime · kind | Where the harness enumerates it | An unknown today |
+|---|---|---|
+| Claude · stream frame types | `host.KNOWN_TYPES`, read in `NativeSession.frame` | Kept as an `unknown_frame` event; the record gets `protocol_attention`. |
+| Claude · `system` subtypes | An inline tuple in `NativeSession.project` | An `unknown_system_subtype` event; the subtype joins the record's `unknown_system_subtypes`, and `rules.collection_refusal` then refuses that generation (`unknown_subtype`). One `collection_refused` item per session. |
+| Claude · the hook the host registers | `host.INITIALIZE_HOOKS`: `PreToolUse` on `Bash\|Grep\|Glob` | A renamed tool no longer reaches the root-search and delete guards. `NativeSession.root_search_witness` flags a call by one of the three names it knows that ran unseen; it cannot see a new name. |
+| Claude · environment names | The lists of 1.2 | Kept and passed on. In a feature-gate namespace it also marks the launch envelope (`unknown_env_names`). |
+| Claude · settings and readback keys | `ENVELOPE_REVIEWED_PROFILE_KEYS`, `_REQUIRED_FALSE_PROFILE_KEYS`; the readback checks in `rules.collection_refusal` | An unreviewed profile key marks the envelope (`unknown_profile_keys`). A missing or renamed readback key refuses every generation (`setting_not_false:‹key›`, `no_env_block`, `cron_gate_open`, `state_events_off`). |
+| Claude · control requests the host sends | `controls.CONTROL_METHODS` | Ours to change. |
+| Antigravity · ACP methods and capabilities | Inline in `antigravity.Native` | A missing `systemPrompt.append` capability fails the setup. |
+| Antigravity · `sessionUpdate` kinds | Inline in `Native.project`: `usage_update`, `config_option_update`, `tool_call`, `tool_call_update`, `agent_message_chunk` | Any other kind changes nothing and leaves no mark that it was unknown. The raw frame stays in the run folder. |
+| Antigravity · hook events | `antigravity.HOOK_EVENTS`, six names | An event outside the six is never registered, so it never arrives; a hook post naming one is refused. |
+| Antigravity · transcript step types and statuses | Matched by name in `agy_context.Transcript.observe` (`CHECKPOINT`, `SYSTEM_MESSAGE`, `PLANNER_RESPONSE`) and in the delivery and lifecycle readers | Any other type is normalized and kept, and drives nothing. |
+| Antigravity · environment names | The removal loop in `antigravity.build_launch` | Kept and passed on; nothing judges them. |
+| OpenCode · API and plugin contract | `oc_upgrade_checks.py`'s rows | A failed row at upgrade time. |
+| OpenCode · shell markers | `_OPENCODE_PARENT_ENV_NAMES` | Kept and passed on. |
+
+Each vocabulary is a list or an inline comparison in the module that reads it. None is shared
+between the launch, the stream reader and the update checks, and the update checks read none of
+the host's lists.
+
+## 4. Where an unknown surfaces today
+
+```mermaid
+flowchart TB
+    U1["An unreviewed settings key or feature-gate env name<br/>in a launch envelope"]
+    U2["An unknown system subtype;<br/>a missing or renamed readback key"]
+    U3["An unknown frame type"]
+    U4["An unknown Antigravity sessionUpdate kind;<br/>an inherited ANTIGRAVITY_* or AGY_* name;<br/>any inherited name outside the four namespaces"]
+    U5["A new runtime version"]
+
+    U1 --> I1["Collector: one host-wide item per name, envelope_unreviewed:‹name›<br/>(meta lifecycle.envelope_unreviewed_raised). Collection goes on."]
+    U2 --> I2["Collector: a collection_refused:‹code› item on every affected session.<br/>That generation is never collected automatically."]
+    U3 --> E3["An event and protocol_attention on that session's record"]
+    U4 --> N4["Nothing"]
+    U5 --> V5["Recorded on each session's record.<br/>Antigravity only: one login-structure check per new version"]
+
+    I1 --> WQ["card/1 items → the engine's watch queue (engine/seats/watch.py)"]
+    I2 --> WQ
+    WQ -->|"envelope_unreviewed: default todo, once, no term"| TODO["A to-do in the queue. No message."]
+    WQ -->|"collection_refused: close the session, or tell its owner"| BATCH["The owner is told, or the session is closed.<br/>A card for Dan, and the 24-hour rule, go to the inbox's 15-minute batch"]
+    I2 --> HL["health.lifecycle: past_grace, causes_open"]
+
+    CHECK["Engine minute check, claude-host row (oc_engine.answer):<br/>counts overdue sessions only among collection-eligible rows"]
+    HL -.->|"not read"| CHECK
+    CHECK --> SEND["oc_engine.send → oc_steer.run_manager under the Engine check label<br/>config/delivery.toml: at once, straight to the primary Manager"]
+
+    BAR["Manager App title bar: compact amber items beside the pane toggles,<br/>each expanding into an overlay (/m: rows in the phone warning strip)<br/>💾 backup-warning.js over GET /api/backup/status · ↻ page-source.js over stamped meta tags"]
+    WQ -.->|"no path"| BAR
+    SEND -.->|"no path"| BAR
+```
+
+- **The launch envelope and collection** are drawn in `opc-claude-host-sessions.md` (*Collection*).
+  `rules.collection_refusal` no longer refuses for an unreviewed name: `collector_envelope` still
+  marks the launch, `rules.unreviewed_envelope_names` re-judges the stored envelope against
+  today's lists on every pass, and the collector raises the host-wide item once per name.
+- **The watch queue** gives `envelope_unreviewed` the default `todo`, with no term
+  (`watch.DEFAULTS`, `watch.NO_TERM`), so it is never reopened or escalated.
+- **The minute check** is drawn in `opc-engine-check.md`. It runs from a systemd timer outside the
+  host and the keeper, and its send goes at once to the primary Manager. Its Claude row skips
+  every row the host reports as not collection-eligible, so sessions held by a refusal are not
+  counted. It reads no item, no `health.lifecycle` key and no version.
+- **The delivery table** (`config/delivery.toml`, `engine/seats/policy.py`) sends a notice at once
+  only for a sender in the closed list `NOTICE_SENDERS` that a row names. It is drawn in
+  `opc-desk.md`.
+- **The App's title bar** holds two items of one pattern, drawn in `opc-backup.md` and
+  `opc-runtime-code.md`: a compact amber button beside the pane toggles that expands its details
+  in a fixed overlay and takes no vertical space. Neither reads the host's items.
+
+## 5. The faults today
+
+- **The Claude host has no environment of its own.** It is whatever shell last restarted it. A
+  restart from an agent's shell gives the host that agent's session identity, and gives every
+  child anything the removal lists do not name.
+- **The lists are maintained by incident.** A new session-context name from a runtime update is
+  unknown to every list until someone adds it to each one, in two files that must agree.
+- **The removal is by exact name, and one runtime's family is missing.** `CLAUDE*` names are
+  removed one at a time; `ANTIGRAVITY_*` and `AGY_*` (other than the binding) are never removed.
+- **An unknown is quiet.** The strongest signal today is a to-do that nothing escalates, or one
+  item per session with no fleet-wide count. Several unknowns leave no trace at all.
+- **Two runtimes are updated with no check of their names or vocabulary.** After a Claude Code
+  update the host re-proves two capabilities and nothing else; the rest is real work. Antigravity
+  updates itself and only its login file's shape is looked at, in a result nothing reads.
+- **No record ties an observed unknown to the version that brought it.**
