@@ -170,6 +170,7 @@ ROWS: dict[str, str] = {
     "NO_NODE.warm": "parked warm base",
 }
 READER_ONLY_ROWS = {"UNCLEAR", "MANAGER.native_subagent"}
+AUTO_HELPER_ROWS = frozenset(f"HELPER.{name}" for name in dict.fromkeys(T3_ROW_NAMES.values()))
 
 # The role words a launch already computes for its title (oc_seat.title_role, lower case, spaces) → the default row.
 # Auditors take their family from their container (AUDIT_ROLES, audit_family; Amendment 1), never from this table.
@@ -291,22 +292,53 @@ def check_row(code):
     return text, f"unknown row {text!r}"
 
 
-def row_options(*, reader_only: bool = False) -> str:
-    """ROWS for people, one code a line by family: each family's code and label, its sub-rows indented beneath it.
-    Reader-only rows are left out unless `reader_only` (then marked). The one rendering, for `oc.sh stamp --rows` and a
-    refusal's options."""
+def row_options(*, reader_only: bool = False, verbose: bool = False, include_all: bool = False,
+                cap_flag: str = "--all") -> str:
+    """ROWS for people, grouped by family.
+
+    Default is compact one line per family (`FAMILY: .sub1, .sub2, ...`), omitting auto-computed
+    `HELPER.<parent>` rows (and reader-only rows unless `include_all` or `reader_only`) with one
+    `oc_common.cap_line` footer. `verbose=True` prints one code per line with its label;
+    `include_all=True` includes auto `HELPER.<parent>` and reader-only rows.
+    """
+    show_reader_only = include_all or reader_only
+    show_auto_helpers = include_all
     families: dict[str, list[str]] = {}
+    omitted = 0
     for code in ROWS:
-        if code in READER_ONLY_ROWS and not reader_only:
+        if code in READER_ONLY_ROWS and not show_reader_only:
+            omitted += 1
+            continue
+        if code in AUTO_HELPER_ROWS and not show_auto_helpers:
+            omitted += 1
             continue
         families.setdefault(code.split(".", 1)[0], []).append(code)
-    width = max(len(code) for code in ROWS if " " not in code) + 4   # a helper's t3-name code runs past the column
     lines = []
-    for codes in families.values():
-        for code in codes:
-            indent = "  " if "." in code else ""
-            label = ROWS[code] + ("  (reader-only: never passed)" if code in READER_ONLY_ROWS else "")
-            lines.append(f"{indent}{code:<{max(width - len(indent), len(code) + 2)}}{label}")
+    if verbose:
+        shown_codes = [c for codes in families.values() for c in codes]
+        non_space = [len(c) for c in shown_codes if " " not in c]
+        width = (max(non_space) if non_space else 16) + 2
+        for codes in families.values():
+            for code in codes:
+                indent = "  " if "." in code else ""
+                label = ROWS[code] + ("  (reader-only: never passed)" if code in READER_ONLY_ROWS else "")
+                lines.append(f"{indent}{code:<{max(width - len(indent), len(code) + 2)}}{label}")
+    else:
+        for family, codes in families.items():
+            subs = []
+            for code in codes:
+                if "." in code:
+                    sub = "." + code.split(".", 1)[1]
+                    if code in READER_ONLY_ROWS:
+                        sub += " (reader-only)"
+                    subs.append(sub)
+            head = family + (" (reader-only)" if family in READER_ONLY_ROWS else "")
+            lines.append(f"{head}: {', '.join(subs)}" if subs else head)
+    if omitted:
+        from oc_common import cap_line
+        noun = "auto helper" if show_reader_only else "auto/reader-only"
+        if tail := cap_line(omitted, flag=cap_flag, noun=noun):
+            lines.append(tail)
     return "\n".join(lines)
 
 
@@ -319,7 +351,7 @@ def row_options(*, reader_only: bool = False) -> str:
 #   id=oc-stamp@row_refusal,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one check of a launcher's --row: (the canonical code, None) when it may be stamped (case folded to a known code; none when not required); (None, the whole refusal) for an unknown or reader-only code, or a missing one where `required` (the Manager's launch forms): what was passed, why it is refused and every option by family (row_options). The caller prints it and starts nothing.,
+#   comment=The one check of a launcher's --row: (the canonical code, None) when it may be stamped (case folded to a known code; none when not required); (None, the whole refusal) for an unknown or reader-only code, or a missing one where `required` (the Manager's launch forms): what was passed, why it is refused and compact options by family (row_options). The caller prints it and starts nothing.,
 # ]
 def row_refusal(row, *, required: bool = False, where: str = "",
                 nothing: str = "Nothing started.") -> tuple[str | None, str | None]:
@@ -337,7 +369,7 @@ def row_refusal(row, *, required: bool = False, where: str = "",
         return code, None
     return None, (f"❌ {reason} {nothing}\n   Pass --row CODE, the row of this session's own work (FAMILY, or "
                   "FAMILY.sub when you know it). The options, by family (also `oc.sh stamp --rows`):\n"
-                  + row_options())
+                  + row_options(cap_flag="oc.sh stamp --rows --all"))
 
 
 def check_kind(kind):
@@ -657,20 +689,23 @@ def warning_line(warnings, what: str = "stamp") -> str | None:
 #   id=oc-stamp@main,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc.sh stamp --rows`: prints ROWS, the one list of row codes, by family with each code's label (row_options; reader-only rows marked), so the codes are read without opening this file.,
+#   comment=`oc.sh stamp --rows`: prints ROWS concisely (one line per family, auto HELPER.<parent> and reader-only rows behind --all, full labels behind -v/--verbose), so the codes are read in one screen without opening this file.,
 # ]
 def main(argv=None) -> int:
     import argparse
-    ap = argparse.ArgumentParser(prog="oc.sh stamp", description="The launch stamp's vocabulary. --rows prints every "
-                                 "codebook row a session can be stamped with (oc_stamp.ROWS, the one list): pass one "
-                                 "as --row CODE on oc.sh quick and oc.sh seat quick | dispatch | fork | resume.")
-    ap.add_argument("--rows", action="store_true", help="every row code by family, with its label")
+    ap = argparse.ArgumentParser(prog="oc.sh stamp", description="The launch stamp's vocabulary. --rows prints the "
+                                 "codebook rows a session can be stamped with (oc_stamp.ROWS): pass one as --row CODE "
+                                 "on oc.sh quick and oc.sh seat quick | dispatch | fork | resume.")
+    ap.add_argument("--rows", action="store_true", help="row codes by family (one line per family by default)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="one code per line with each row's description")
+    ap.add_argument("--all", action="store_true", help="include auto-computed HELPER.<parent> and reader-only rows")
     args = ap.parse_args(argv)
     if not args.rows:
         ap.print_help()
         return 2
-    print("Codebook rows (oc_stamp.ROWS): pass one as --row CODE. FAMILY alone when the sub-row is not known.\n")
-    print(row_options(reader_only=True))
+    hint = "" if args.verbose else "; --verbose for labels"
+    print(f"Codebook rows (oc_stamp.ROWS): pass --row FAMILY or FAMILY.sub (e.g. IMPL.primary){hint}.")
+    print(row_options(verbose=args.verbose, include_all=args.all))
     return 0
 
 

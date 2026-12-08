@@ -1420,7 +1420,7 @@ def test_a_missing_or_unknown_row_is_refused_before_any_read_or_write(tmp_path, 
         check.assert_not_called()
         runtimes.assert_not_called()
     assert why in str(refused.value) and 'Nothing written.' in str(refused.value)
-    assert '\n  RESEARCH.measure ' in str(refused.value)        # every option, by family
+    assert '\nRESEARCH: .measure,' in str(refused.value)        # compact options, by family
 
 
 def test_write_root_never_reads_or_edits_the_board(monkeypatch):

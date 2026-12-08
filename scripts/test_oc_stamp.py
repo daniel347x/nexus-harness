@@ -150,15 +150,35 @@ def test_ap_handle(value, expected):
     assert S.ap_handle(value) == expected
 
 
-def test_row_options_lists_every_launch_code_once_by_family():
-    lines = S.row_options().splitlines()
-    listed = [code for code in S.ROWS if code not in S.READER_ONLY_ROWS]
-    assert len(lines) == len(listed)
-    for line, code in zip(lines, listed):   # ROWS order, one code a line, each sub-row indented under its family
-        assert line.strip().startswith(code + " ") and line.rstrip().endswith(S.ROWS[code])
+def test_row_options_compact_default_and_verbose_all_modes():
+    compact = S.row_options()
+    lines = compact.splitlines()
+    # One line per non-reader-only family plus one cap_line footer for auto HELPER.<parent> + reader-only rows
+    expected_families = list(dict.fromkeys(
+        code.split(".", 1)[0] for code in S.ROWS
+        if code not in S.READER_ONLY_ROWS and code not in S.AUTO_HELPER_ROWS
+    ))
+    assert len(lines) == len(expected_families) + 1
+    assert lines[-1] == f"+{len(S.AUTO_HELPER_ROWS) + len(S.READER_ONLY_ROWS)} more auto/reader-only · --all"
+    for family in expected_families:
+        assert any(line == family or line.startswith(family + ": ") for line in lines[:-1]), family
+    for code in S.ROWS:
+        if code in S.READER_ONLY_ROWS or code in S.AUTO_HELPER_ROWS:
+            continue
+        fam, dot, sub = code.partition(".")
+        fam_line = next(line for line in lines[:-1] if line == fam or line.startswith(fam + ": "))
+        if dot:
+            assert f".{sub}" in fam_line, code
+    assert "UNCLEAR" not in compact and "HELPER.Implementer" not in compact
+
+    verbose_all = S.row_options(verbose=True, include_all=True)
+    vlines = verbose_all.splitlines()
+    assert len(vlines) == len(S.ROWS)
+    for line, code in zip(vlines, S.ROWS):
+        expected_tail = S.ROWS[code] + ("  (reader-only: never passed)" if code in S.READER_ONLY_ROWS else "")
+        assert line.strip().startswith(code + " ") and line.rstrip().endswith(expected_tail)
         assert line.startswith("  ") == ("." in code)
-    full = S.row_options(reader_only=True)
-    assert "UNCLEAR" in full and "reader-only: never passed" in full
+    assert "UNCLEAR" in verbose_all and "reader-only: never passed" in verbose_all
 
 
 @pytest.mark.parametrize("row,required,code", [
@@ -182,14 +202,32 @@ def test_row_refusal_says_what_was_passed_why_and_every_option(row, required, wh
     assert code is None and message.startswith("❌ ") and why in message
     head, _, options = message.partition("`oc.sh stamp --rows`):\n")
     assert "Nothing written." in head and "Pass --row CODE" in head
-    assert options == S.row_options()
+    assert options == S.row_options(cap_flag="oc.sh stamp --rows --all")
 
 
-def test_oc_sh_stamp_rows_prints_the_one_list(capsys):
+def test_oc_sh_stamp_rows_compact_default_and_expansion_flags(capsys):
     assert S.main(["--rows"]) == 0
-    out = capsys.readouterr().out
+    compact = capsys.readouterr().out
+    assert "IMPL: .primary, .repair" in compact
+    assert "+24 more auto/reader-only · --all" in compact
+    assert len(compact.encode("utf-8")) < 2000
+
+    assert S.main(["--rows", "--all"]) == 0
+    all_compact = capsys.readouterr().out
+    assert "UNCLEAR (reader-only)" in all_compact
+    assert ".native_subagent (reader-only)" in all_compact
+    assert ".Implementer" in all_compact
+    assert "· --all" not in all_compact
+
+    assert S.main(["--rows", "--verbose"]) == 0
+    verbose = capsys.readouterr().out
+    assert "builds something new" in verbose
+    assert "+24 more auto/reader-only · --all" in verbose
+
+    assert S.main(["--rows", "--all", "--verbose"]) == 0
+    full = capsys.readouterr().out
     for code in S.ROWS:
-        assert code in out, code
+        assert code in full, code
     assert S.main([]) == 2
 
 
