@@ -1787,7 +1787,8 @@ def _risen(due: dict) -> str:
 
 def _within_cap(text: str, owed: list, now: float) -> str:
     """The jobs' message as the send path takes it: whole when it fits its limit for a notice to the primary
-    (oc_steer.MANAGER_CAP; a longer one is refused, and would stay owed), else one line a job and where the rest is."""
+    (oc_steer.MANAGER_CAP; a longer one is refused, and would stay owed), else one line a job and where the rest is.
+    A combined Tailscale outage keeps the independent Cloudflare address even in the compact message."""
     import oc_steer
     cap = getattr(oc_steer, "MANAGER_CAP", 1500)
     if len(text) <= cap:
@@ -1795,6 +1796,8 @@ def _within_cap(text: str, owed: list, now: float) -> str:
     head = f"BACKGROUND JOBS: {len(owed)} to tell at once, in brief ({LAUNCHER} engine status gives each in full):"
     tail = ("Look: journalctl -u ‹unit› -n 50 --no-pager (--user for a user unit) · each one's row on ✅ A HEALTHY "
             "SYSTEM [ap:813C0E]\nThe engine check tells you once more when each runs well again.")
+    if any(unit == "tailscale" or unit.startswith("tailscale-") for unit, _ in owed):
+        tail += "\nWithout Tailscale: https://mgr.example-app.test/m (the Cloudflare backup door)."
     lines = [f"- {unit}: " + (f"{due['outage']['kind'].upper()} since {_when(due['outage']['since'], now)}"
                               + _risen(due) if due["what"] == "alarm" else
                               f"runs well again (it was {due['outage']['kind']} from "

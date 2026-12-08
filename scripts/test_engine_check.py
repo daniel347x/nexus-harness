@@ -858,7 +858,9 @@ def test_a_user_units_reading_reaches_its_own_manager_and_runs_are_read_only_whi
     assert "positions" not in readings["oc-strands"] and "timer" not in readings["oc-tripwire"]
     parts = [job.unit for job in oc_engine.JOBS if job.answers]             # no systemd unit: asked, never systemd
     assert all(readings[unit] == {"answer": {"ok": True, "said": f"{unit} answers"}}
-               for unit in parts if unit not in ("opencode", HEALTH))
+               for unit in parts if unit not in ("opencode", HEALTH) and not unit.startswith("tailscale-"))
+    assert all(readings[f"tailscale-{port}"]["answer"] is readings["tailscale"]["answer"]
+               for port in oc_engine.TAILSCALE_SERVE)
     assert readings[HEALTH]["answer"] is readings["claude-host"]["answer"]  # the host asked once: two rows judge it
     assert readings["opencode"] == {"answer": {"ok": True, "said": "opencode answers",
                                                 "cpu_sample": {"error": "no OpenCode process PID has been read yet"}}}

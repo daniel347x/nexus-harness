@@ -232,6 +232,14 @@ def test_five_rows_share_one_read_and_a_retired_dashboard_cannot_hide_an_app_out
     assert "https://mgr.example-app.test/m without Tailscale" in text
 
 
+def test_a_combined_tailscale_outage_keeps_the_backup_address_inside_the_notice_cap():
+    from oc_steer import MANAGER_CAP
+    owed = [(f"tailscale-{port}", {"what": "alarm", "outage": {"kind": "down", "since": T}})
+            for port in engine.TAILSCALE_SERVE]
+    compact = engine._within_cap("long alarm text " * MANAGER_CAP, owed, T)
+    assert len(compact) <= MANAGER_CAP and "https://mgr.example-app.test/m" in compact
+
+
 def test_check_uses_existing_alarm_delivery_and_recovery_and_halt_does_not_heal(windows, monkeypatch):
     jobs = tuple(job for job in engine.JOBS if job.answers == "tailscale")
     monkeypatch.setattr(engine, "JOBS", jobs)
