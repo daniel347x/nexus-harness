@@ -336,14 +336,15 @@ def test_native_synthetic_kind_uses_one_new_row(native_host, tmp_path, monkeypat
     path = catalog(tmp_path)
     with path.open("a", encoding="utf-8") as stream:
         stream.write('\n[kinds.witness_trial]\nlifetime_class = "job"\naccounting_owner = "witness"\n'
-                     'default_row = "MGR_TOOL"\ndescription = "A temporary witness kind."\n')
+                     'default_row = "IMPL.primary"\ndescription = "A temporary witness kind."\n')
     monkeypatch.setattr(sk, "DEFAULT_PATH", path)
-    # Preserve production background policy; this synthetic row uses a non-background explicit row.
+    # Preserve production background policy; the new catalog row references an existing non-background row.
     sid = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCKET]", program=None,
-                              kind="witness_trial", row="IMPL.primary")
+                              kind="witness_trial")
     labels = native_host.rows[sid]["labels"]
     assert (labels["kind"], labels["lifetime_class"], labels["accounting_owner"]) == (
         "witness_trial", "job", "witness")
+    assert labels["row"] == "IMPL.primary"
 
 
 @pytest.mark.parametrize("path", ["quick", "quick-claude"])
