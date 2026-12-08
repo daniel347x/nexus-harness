@@ -4,7 +4,7 @@
     oc.sh switchboard watch --session S [--program P] [--owner ADDR] [--with S2 … --all]
     oc.sh switchboard commit --program P --after S --start "[ap:SOCKET]" --agent A [--command quick|dispatch]
     oc.sh switchboard confirm N · cancel N --why TEXT · resume N --ruling "[ap:DECISION]"
-    oc.sh switchboard status [--program P] [--since 2h] [--mirror] [--json]
+    oc.sh switchboard status [--program P] [--since 2h] [--mirror] [--all] [--json]
     oc.sh switchboard off --why TEXT [--program P] · on --why TEXT [--program P]
     oc.sh switchboard return-action --id ACTION_ID   # U2's detached action child (internal)
     oc.sh switchboard return-arm --file ABSOLUTE_JSON_PATH [--json] · return-status [--program P] [--json]
@@ -92,28 +92,64 @@ def _claims_authority(request) -> str | None:
     return None
 
 
-def _print_status(out: dict) -> None:
+DEFAULT_STATUS_WATCHES = 15
+DEFAULT_STATUS_EVENTS = 20
+
+
+def _is_return_clock(e: dict) -> bool:
+    return (e.get("kind") == "timer.fired"
+            and (e.get("subject") == "return_clock" or e.get("rule") == "return_clock"))
+
+
+def _print_status(out: dict, *, show_all: bool = False) -> None:
+    from oc_common import cap_line, cap_list
     sw = out["switch"]
     print(f"📟 Switchboard · {'OFF' if sw['off'] else 'on'}" + (f" ({sw['why']}, by {sw['by']})" if sw["off"] else ""))
     print(f"Commitments live ({len(out['commitments'])}):")
     for c in out["commitments"]:
         print(f"  {c['label']} · {c['state']} · {c['program']} · start [ap:{c['socket']}] on {c.get('agent')} after "
               f"{c.get('after')}" + (f" · {c['reason']}" if c.get("reason") else ""))
-    print(f"Watches ({len(out['watches'])}):")
-    for w in out["watches"]:
-        print(f"  {w['id']} · {w.get('mode')} · {w.get('target')} for {w.get('owner')} · {w.get('program') or '-'} · "
-              f"{w['state']}")
+    all_w = list(out["watches"])
+    open_w = [w for w in all_w if w.get("state") == "open"]
+    rang_w = [w for w in all_w if w.get("state") != "open"]
+    print(f"Watches ({len(all_w)}: {len(open_w)} open, {len(rang_w)} rang):")
+    if show_all:
+        for w in all_w:
+            print(f"  {w['id']} · {w.get('mode')} · {w.get('target')} for {w.get('owner')} · {w.get('program') or '-'} · "
+                  f"{w['state']}")
+    else:
+        prioritized = sorted(open_w, key=lambda w: (w.get("owner") == "manager", w.get("mode") != "deliver",
+                                                    -(w.get("id") or 0)))
+        shown_w, _ = cap_list(prioritized, DEFAULT_STATUS_WATCHES, flag="--all", noun="open watches")
+        for w in shown_w:
+            print(f"  {w['id']} · {w.get('mode')} · {w.get('target')} for {w.get('owner')} · {w.get('program') or '-'} · "
+                  f"{w['state']}")
+        omitted_open = len(open_w) - len(shown_w)
+        omitted_total = omitted_open + len(rang_w)
+        if omitted_total > 0:
+            if omitted_open and rang_w:
+                noun = f"watches ({omitted_open} open, {len(rang_w)} rang)"
+            elif omitted_open:
+                noun = "open watches"
+            else:
+                noun = "rang watches"
+            print("  " + cap_line(omitted_total, flag="--all", noun=noun))
     if out.get("digest"):
         print(f"Digest queued ({len(out['digest'])}): " + "; ".join(r["text"][:80] for r in out["digest"][:5]))
     if "mirror" in out:
         m = out["mirror"]
         print(f"Stage 1 (mirror): {m['waits']} wait(s) mirrored · would have woken {m['would_have_woken']} · "
               f"{m['matched']} within a minute of the wait's own return")
-    print(f"Journal ({len(out['events'])} event(s)):")
-    for e in out["events"][-40:]:
+    real_events = [e for e in out["events"] if not _is_return_clock(e)]
+    shown_e, ev_cap = cap_list(real_events, None if show_all else DEFAULT_STATUS_EVENTS,
+                               flag="--all", noun="earlier journal events", tail=True)
+    print(f"Journal ({len(real_events)} event(s)):")
+    if ev_cap:
+        print("  " + ev_cap)
+    for e in shown_e:
+        detail = e.get("state") or e.get("cause") or e.get("phase") or ""
         print(f"  {time.strftime('%H:%M:%S', time.gmtime(e['at']))} {e['kind']} · {e.get('program') or '-'} · "
-              f"{e.get('session') or e.get('subject') or '-'}"
-              + (f" · {e.get('state') or e.get('cause') or e.get('phase') or ''}"))
+              f"{e.get('session') or e.get('subject') or '-'}" + (f" · {detail}" if detail else ""))
 
 
 def _message_verb(a) -> int:
@@ -260,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--program")
     s.add_argument("--since")
     s.add_argument("--mirror", action="store_true")
+    s.add_argument("--all", action="store_true", help="show every watch and every non-heartbeat journal event")
     s.add_argument("--json", action="store_true")
     for name in ("off", "on"):
         p = sub.add_parser(name)
@@ -343,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
             if a.json:
                 print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
             else:
-                _print_status(out)
+                _print_status(out, show_all=a.all)
         else:
             got = getattr(sb, a.verb)(by=by, why=a.why, program=a.program)
             print(f"📟 Switchboard {'OFF' if got['off'] else 'on'}" + (f" for {a.program}" if a.program else "")
