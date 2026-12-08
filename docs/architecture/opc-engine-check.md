@@ -112,6 +112,10 @@ flowchart TB
 | Connection-only ports | 2 | `payload-proxy` (`127.0.0.1:4097`), `manager-app` (`127.0.0.1:9911`) | TCP connect (`ANSWER_WAIT` 3 s), `STALE_AFTER` (5 m) |
 | Windows task files (`file:`) | 2 | `oc-tripwire-e`, `wsl-backup-watchdog` | File mtime `<= 2 * every + 60s`, `STALE_AFTER` (5 m); missing parent dir returns silent `off` |
 
+**Not in `JOBS`:** `wsl-backup-library.service`, the Library job split out of `wsl-backup-daily.service` on 2026-12-07
+(`1893df7e`). It has no timer: the daily unit's `OnSuccess=` starts it, under a 3-hour limit. The minute check reads no
+result of it; `oc.sh backup status` (its `Library run` line) and the hourly Library catch-up do.
+
 ## 4. Install and off/uninstall paths across `JOBS`
 
 The systemd-backed units use two off mechanisms:
