@@ -138,7 +138,7 @@
     fx.programs[0].result.text='A newer locally written Result';await api.list();await until(()=>body().textContent.includes('A newer locally written Result'),'list-cycle refresh');
     check('existing list cycle updates the open popup locally, no Workflowy read',fx.calls.filter(([u])=>u.includes('fresh=1')).length===freshCalls);
     fx.programs[0].result.text='Latest local card while the inventory and conversation wait';
-    api.state.inventoryBusy=api.state.pollBusy=true;api.state.cards.nextPoll=0;await api.poll();
+    api.state.inventoryBusy=api.state.pollBusy=true;api.state.sidebarNextPoll=0;await api.poll();
     await until(()=>body().textContent.includes('Latest local card while'),'local refresh bypasses slow readers');
     check('the existing poll clock refreshes local cards even while inventory and conversation are in flight',fx.calls.filter(([u])=>u.includes('fresh=1')).length===freshCalls);
     api.state.inventoryBusy=api.state.pollBusy=false;
@@ -448,7 +448,7 @@
       !itemOf('CARD18','program-unseal')&&!itemOf('CARD18','program-seal'));
     check('C8: a lost seal record offers Seal again in place of Unseal',lineOf('CARD17')?.querySelector('.program-seal-marker')?.textContent==='🔒 seal record lost · Seal again'&&
       seen(itemOf('CARD17','program-seal'))==='🔒 Seal again'&&!itemOf('CARD17','program-unseal'));
-    check('a seal note archived with its program says it can’t be unsealed, and offers no Unseal',lineOf('CARD16')?.textContent.includes('Archived with the program: can’t be unsealed. ★ keeps its conversations.')&&
+    check('a seal note archived with its program says it can’t be unsealed, and offers no Unseal',lineOf('CARD16')?.textContent.includes('Archived with the program: can’t be unsealed. A program ★ or Keep keeps its conversations live.')&&
       !itemOf('CARD16','program-unseal'));
     // F1: an archived program sealed from 🔓 as a scan-only row: its conversations are live but older than Last 7 days, so
     // 🔒 is one tap (Show everything live) from its ⋯ → 🔓 Unseal; Ask a Manager is said only of the History-only rest.

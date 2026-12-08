@@ -86,7 +86,7 @@ class ProgramsPriority(unittest.TestCase):
             read.return_value.summary.return_value = {'status': 'complete', 'firstAt': 10, 'lastAt': 20}
             status, data = self.get('/api/claude/turns?uuid=' + UUID)
         self.assertEqual((status, data['uuid'], data['turnFacts']['lastAt']), (200, UUID, 20))
-        read.assert_called_once_with(UUID, None)
+        read.assert_called_once_with(UUID, None, fork_at=None)
 
     def test_activity_filters_terminal_history_before_paging_and_never_enters_native_history(self):
         ended = {**self.host.record, 'execution_id': 'cc-22222222-2222-4222-8222-222222222222',
