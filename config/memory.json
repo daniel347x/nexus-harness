@@ -16,6 +16,7 @@
   "top": 8,
   "live_read_hours": 6,
   "ruling_everyday_days": 30,
+  "retention_days": {"1": null, "2": 730, "3": 180, "4": null, "5": 730, "6": null},
   "embed": {
     "provider": "openrouter", "model": "perplexity/pplx-embed-v2-context-9b",
     "space": "pplx-ctx-2048", "dimensions": 2048, "context_rows": true,

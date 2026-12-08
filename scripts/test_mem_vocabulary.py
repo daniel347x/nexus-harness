@@ -19,11 +19,18 @@ def test_locked_kinds_and_printed_authors(kind, level, author):
     wire = labels.hit_json(hit, now_ms=NOW)
     header = labels.hit_header(hit, now_ms=NOW)
     assert wire["author"] == author and wire["kind"] == kind
-    assert f"author {author}" in header and f"kind {kind}" in header and "EST" in header
+    assert "EST" in header and f"author {author}" not in header
+    if kind == "note":
+        assert "[L1·note·said]" in header
+    else:
+        assert f"[L3·{kind}" in header
     if kind in ("note-summary", "reply-context"):
         assert "agent-written, not Dan" in wire["label"]
+        assert "agent-written, not Dan" in header
     if kind == "assistant-turn":
         assert "the Manager, not Dan" in header and wire["effective_level"] == 3
+    non_default = labels.hit_header({**hit, "author": "desk"}, now_ms=NOW)
+    assert "author desk" in non_default
 
 
 def test_canonical_item_target_keeps_source_and_call():

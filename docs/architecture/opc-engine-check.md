@@ -1,0 +1,125 @@
+# Engine minute check, background-job watch, and daily pass
+
+**Beacon tags:** `opc-engine` (13 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
+
+**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 34 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
+
+For how published `origin/main` code reaches scripts, timers, startup-pinned daemons, and commit-addressed root installs (`/usr/local/lib/oc-tripwire/commits/<C>`, `/usr/local/lib/oc-memory-cap/commits/<C>`), see `docs/architecture/opc-runtime-code.md`. For program cards and `Owed` lines (`oc.sh card`, `oc.sh starred`), see `docs/program-cards.md`.
+
+## 1. Two-phase minute check and daily pass
+
+Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 34 `JOBS` rows (systemd state only, zero Git reads per minute), updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
+
+```mermaid
+flowchart TB
+    subgraph MinuteCheck["Minute check: oc-engine-check.timer (every minute) -> oc_engine.check()"]
+        Lock["_alone() non-blocking flock on engine-check.json.lock"]
+        Recall["recall() reads engine-check.json"]
+        Halt["_halt() reads oc_tripwire.halt_in_force()"]
+
+        subgraph Phase1["Phase 1: Keeper health (runs and sends first)"]
+            KRead["unit_state('oc-engine.service') + keeper_reading(patience=5s)"]
+            KJudge["judge(now, unit, reading, halt, memory)"]
+            KAdv["advance(now, verdict, memory)"]
+            KSend["send(alarm_text / recovery_text) -> _settle()"]
+            KRead --> KJudge --> KAdv --> KSend
+        end
+
+        subgraph Phase2["Phase 2: 34 Background JOBS (runs after keeper word is out)"]
+            JRead["job_readings(known): 25 systemd units + 9 answers probes"]
+            JJudge["judge_jobs() -> _job_verdict() per Job"]
+            Tab["replace_workspace_tab() once per episode if workflowy-tab requests launch"]
+            JTell["_tell_jobs(): advance() per job -> _within_cap(MANAGER_CAP=1500) -> send() -> _settle()"]
+            JRead --> JJudge --> Tab --> JTell
+        end
+
+        Save["remember(new) atomic write to engine-check.json (skipped on --dry-run)"]
+        Lock --> Recall --> Halt --> Phase1 --> Phase2 --> Save
+    end
+
+    subgraph Delivery["Primary Manager direct delivery (outside keeper Door)"]
+        Steer["oc_managers.manager_state(env={}) + local_duty() -> oc_steer.run_manager(ENGINE_CHECK)"]
+        KSend --> Steer
+        JTell --> Steer
+    end
+
+    subgraph StatusAndDaily["Status readback and daily frontier pass"]
+        Status["oc.sh engine status: keeper heartbeat + /proc cmdline source + engine-check.json + last daily run"]
+        DailyTimer["oc-engine-daily.timer (11:30 UTC) -> oc_engine.daily()"]
+        DailyBrief["daily_brief() [incl. landed-vs-live unit/pinned-copy/daemon/policy-expiry drift] + agents/memory/engine-daily.md -> memory.seats.start_seat (Opus xhigh)"]
+        DailyOut["report.md + docs-only commits + oc.sh steer --manager --asks (inbox batch)"]
+        Save -.-> Status
+        Save -.-> DailyBrief
+        DailyTimer --> DailyBrief --> DailyOut
+    end
+```
+
+## 2. `_job_verdict` decision path for systemd-backed `JOBS` (25 rows)
+
+`_job_verdict` separates three distinct `installed` cases on systemd-backed `JOBS`:
+- **Positive absence (`installed is False`, `LoadState=not-found`)** on either the timer or the service enters sustained trouble (`watching` for `STALE_AFTER` = 5 m, then `kind='uninstalled'`), raising `BACKGROUND JOB UNINSTALLED` once via `_tell_jobs` and recovering via `BACKGROUND JOB BACK` once installed and active (`timer active since` if no run has completed yet, or `its last good run`).
+- **Omitted partial reading (`installed is None`)** — partial-world test fixtures only (`unit_state` always returns a boolean `installed` when `error` is absent) — returns silent `off` (`not read at this look`).
+- **Installed and deliberately disabled (`installed is True`, `active != 'active'`, `enabled not in ENABLED`)** returns silent `off` (`switched off (...)`), preserving any already-open outage in `advance()` without falsely announcing recovery.
+
+```mermaid
+flowchart TB
+    Start["_job_verdict(now, job, seen, halt, memory) for systemd Job"]
+    H{"halt in force?"}
+    Start --> H
+    H -- "yes" --> Halted["state='halted', kind=None (quiet; carries prior timers)"]
+    H -- "no" --> ErrCheck["error = switch.error or service.error or runs.error"]
+
+    Missing{"not error and any checked unit has installed is False?"}
+    ErrCheck --> Missing
+    Missing -- "yes, < STALE_AFTER (5m)" --> WatchUninst["state='watching', kind=None (uninstalled grace)"]
+    Missing -- "yes, >= STALE_AFTER (5m)" --> AlarmUninst["state='uninstalled', kind='uninstalled' -> advance() alarm once; clears on ok"]
+
+    Omit{"not error and switch.get('installed') is None?"}
+    Missing -- "no" --> Omit
+    Omit -- "yes (omitted partial-world test dict)" --> OffOmit["state='off', reason='not read at this look', kind=None (SILENT)"]
+
+    SwOff{"not error and active != 'active' and enabled not in ENABLED?"}
+    Omit -- "no" --> SwOff
+    SwOff -- "yes (installed, disabled / masked / static)" --> OffDis["state='off', reason='switched off (...)', kind=None (SILENT; preserves open outage)"]
+
+    Fault{"error or active != 'active' or continuous service restarted?"}
+    SwOff -- "no" --> Fault
+    Fault -- "yes, < STALE_AFTER (5m)" --> Watch1["state='watching', kind=None"]
+    Fault -- "yes, >= STALE_AFTER (5m)" --> Alarm1["kind='unreadable' | 'stopped' | 'down' -> advance() alarm"]
+
+    Cont{"continuous service (job.every is None)?"}
+    Fault -- "no" --> Cont
+    Cont -- "yes" --> OkSvc["state='ok' (running since active timestamp -> closes open outage / recovery)"]
+
+    TimerRuns["Timer active: journalctl job_runs() (fallback unit_last_run() when journal empty) + optional export_positions()"]
+    Cont -- "no (timer)" --> TimerRuns
+    TimerCheck{"failing (15m, >=2 runs if <=1h else 1) or late/hung (every + max(every/4, 1h)) or stuck (1h)?"}
+    TimerRuns --> TimerCheck
+    TimerCheck -- "yes" --> Alarm2["kind='failing' | 'hung' | 'late' | 'stuck' -> advance() alarm"]
+    TimerCheck -- "no, recent failure within CALM_AFTER (15m)" --> Watch2["state='watching', kind=None"]
+    TimerCheck -- "no" --> OkTmr["state='ok' (last good run or no run yet -> closes open outage / recovery)"]
+```
+
+## 3. `JOBS` inventory (34 rows in `scripts/oc_engine.py`)
+
+| Category | Count | Units in `JOBS` | Probe / verdict path |
+|---|---:|---|---|
+| System systemd timers | 15 | `oc-export` (`bookmark=True`), `oc-vitals`, `oc-history-capture`, `oc-census`, `oc-history-sweep`, `oc-mem-ingest`, `oc-mem-claims`, `wsl-backup-15m`, `wsl-backup-1h`, `wsl-backup-6h`, `wsl-backup-daily`, `wsl-backup-weekly`, `oc-archive-daily`, `oc-engine-daily`, `oc-optimizer` | `unit_state` (service + timer), `job_runs` (with `unit_last_run` fallback), `export_positions` for `oc-export` |
+| System systemd services | 3 | `oc-tripwire`, `oc-memory-cap-watch`, `cloudflared` (vendor) | `unit_state` (service active + `NRestarts`) |
+| User systemd timers | 6 | `usage-db-sample`, `usage-db-build`, `usage-db-backup`, `oc-strands`, `oc-upgrade-watch`, `oc-base-warm` | `unit_state(user=True)` (`XDG_RUNTIME_DIR`), `job_runs(user=True)` |
+| User systemd services | 1 | `oc-phone-links` | `unit_state(user=True)` |
+| Real-answer watchdogs (`WATCHDOG_ANSWERS`) | 5 | `opencode`, `claude-host`, `claude-host-health`, `nexus-daemon`, `workflowy-tab` | `answer()` within `REAL_ANSWER_WAIT` (5 s), `FAILING_AFTER`/`CALM_AFTER` (15 m); `claude-host` and `claude-host-health` share one call; `workflowy-tab` triggers one `replace_workspace_tab()` per episode |
+| Connection-only ports | 2 | `payload-proxy` (`127.0.0.1:4097`), `manager-app` (`127.0.0.1:9911`) | TCP connect (`ANSWER_WAIT` 3 s), `STALE_AFTER` (5 m) |
+| Windows task files (`file:`) | 2 | `oc-tripwire-e`, `wsl-backup-watchdog` | File mtime `<= 2 * every + 60s`, `STALE_AFTER` (5 m); missing parent dir returns silent `off` |
+
+## 4. Install and off/uninstall paths across `JOBS`
+
+The systemd-backed units use two off mechanisms:
+- **Disable in place (unit files remain installed; `LoadState=loaded`, `UnitFileState=disabled`):** `oc.sh export timer --off` (`scripts/oc_export.py`), `oc.sh mem timers --off` (`scripts/memory/units.py`), `oc.sh base_warm off` (`scripts/oc_base_warm.py`). Stays silent `off`.
+- **Delete unit files (`LoadState=not-found`, raises `UNINSTALLED` after 5 m while listed in `JOBS`):** `oc.sh vitals --uninstall` (`scripts/oc_vitals.py`), `oc.sh upgrade_watch --uninstall` (`scripts/oc_upgrade_watch.py`), `oc.sh usage_db timers --uninstall` (`scripts/oc_usage_db.py`). A permanent removal drops its `JOBS` row; a temporary pause disables in place.
+- **Installers with no uninstall verb:** `oc.sh engine install` (`scripts/oc_engine.py`), `oc.sh backup units --install`, `oc.sh history install-capture` (`scripts/history_capture_units.py`: `oc-history-capture`, `oc-history-sweep`, `oc-census`), `oc.sh archive_schedule --install`, `oc.sh optimizer install`, `oc.sh tripwire install`, `oc.sh memory_cap --install`, `oc.sh strands --install`, `scripts/phone_links_server.py --install-unit`.
+
+## 5. Activation-drift boundaries
+
+- **Per-minute check (`oc-engine-check.timer`, deterministic systemd state only):** detects any systemd-backed `JOBS` row whose `.timer` or `.service` reads `LoadState=not-found` within `STALE_AFTER` (5 m) with zero Git reads per minute.
+- **Daily pass (`oc-engine-daily.timer`, frontier-model seat launched via `daily_brief()`):** inspects what systemd state cannot show — drifted installed unit templates vs `scripts/systemd/`, root-installed pinned copies (`oc-tripwire`, `oc-memory-cap`), startup-pinned resident daemons (gated by `git log <C>..origin/main -- <component paths>` and cross-checked against `oc.sh starred` `Owed`), and expired dated policy exceptions (`SEAT LADDERS`, `CAST`, Field Notes, starred `Owed`). Because `daily()` launches a model seat on a daily schedule (subject to skip/halt/start-failure behavior), it is a recurring inspection rather than a deterministic proof; live handoff authority remains on `#prog-card` `Owed` (`oc.sh card --owed`, plus `oc.sh steer --manager --asks` when immediate).

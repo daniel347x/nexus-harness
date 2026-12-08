@@ -85,7 +85,7 @@ class FakeAgyHost:
             "antigravity_interface": 1,
             "antigravity_send_only_if_idle": 1,
             "antigravity_operations": ["launch", "state", "list", "receipt", "send", "context", "turn_reply", "close",
-                                       "changes", "card", "select"],
+                                       "changes", "card", "select", "resolve"],
         }
         self.records: dict[str, dict] = {}
         if record is not None:
@@ -129,6 +129,13 @@ class FakeAgyHost:
                 self.advance_card(eid)
             return {"rows": [self.stored_card(eid) for eid in params.get("ids") or list(self.records)],
                     "store": "fixture", "has_more": False, "version": self.version, "writer": {"tick_age_ms": 1}}
+        if op == "resolve":
+            assert set(params) == {"prefix"}
+            matches = [eid for eid in self.records if eid[4:].replace("-", "").startswith(params["prefix"])][:2]
+            if len(matches) != 1:
+                raise oc_backend.SeatError("The prefix is ambiguous" if matches else "No prefix matches",
+                                          code="prefix_ambiguous" if matches else "prefix_not_found")
+            return {"execution_id": matches[0]}
         eid = params["value"] if op == "select" else params["execution_id"]
         if op == "card":
             if eid not in self.records:

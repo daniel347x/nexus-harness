@@ -64,24 +64,30 @@ _SYSTEMD_ONLY = {"INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MANAGER
 #   id=oc-usage-wake@spawn_detached,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Starts an independent detached child or transient systemd user unit with a caller-supplied unit prefix; the meter default and its existing handoff policy stay unchanged.,
+#   comment=Starts an independent detached child or transient systemd user unit with a caller-supplied unit prefix or exact unit_name, supplying XDG_RUNTIME_DIR when a system service invokes systemd-run --user; the meter default and its existing handoff policy stay unchanged.,
 # ]
 def spawn_detached(argv: list[str], *, env: dict | None = None, cwd: str | None = None,
-                   unit_prefix: str = "oc-meter-wake-", **popen: Any) -> Any:
+                   unit_prefix: str = "oc-meter-wake-", unit_name: str | None = None, **popen: Any) -> Any:
     """Start a worker that outlives its caller: a new session, or under a systemd unit its own transient user unit.
 
     systemd stops every leftover process of a oneshot service (the 5-minute sampler) when its main process exits,
-    so a plain detached child of the sampler would die with it. Other callers may name their unit prefix."""
+    so a plain detached child of the sampler would die with it. Other callers may name their unit prefix or an exact
+    ``unit_name``."""
     if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
         values = os.environ if env is None else env
-        command = ["systemd-run", "--user", "--collect", "--quiet",
-                   f"--unit={unit_prefix}{os.getpid()}-{uuid.uuid4().hex[:8]}"]
+        unit = unit_name or f"{unit_prefix}{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        command = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}"]
         if cwd:
             command.append(f"--working-directory={cwd}")
         command += [f"--setenv={key}={value}" for key, value in values.items()
                     if key not in _SYSTEMD_ONLY and "\n" not in value and "\0" not in value]
+        # Match oc_engine._user_env locally (avoid importing oc_engine): a system unit such as
+        # oc-engine.service lacks XDG_RUNTIME_DIR, which `systemd-run --user` needs for the user bus.
+        run_env = (None if os.environ.get("XDG_RUNTIME_DIR")
+                   else {**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"})
         return subprocess.run([*command, "--", *argv], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=30, check=True)
+                              stderr=subprocess.DEVNULL, timeout=30, check=True,
+                              **({"env": run_env} if run_env is not None else {}))
     return subprocess.Popen(argv, env=env, cwd=cwd, **popen)
 
 

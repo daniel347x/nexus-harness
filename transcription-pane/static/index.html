@@ -25,13 +25,17 @@
     <div class="title">🎙️ Manager App
       <!-- The separate count and copy buttons stay visible outside the collapsed Usage group. -->
       <span class="neon-login-actions">
-        <button id="neon-open-check" type="button" class="mini" aria-label="Count open Neon sessions" title="Count every live Neon process and show its program or standing role" popovertarget="neon-session-report" popovertargetaction="show">#</button>
+        <button id="neon-open-check" type="button" class="mini" aria-label="Count open Neon and Claude sessions" title="Read open Neon and Claude sessions now, with the separate Neon process count and sign-in verdict" popovertarget="neon-session-report" popovertargetaction="show">#</button>
         <button id="neon-login-copy" type="button" class="mini" data-copy="agy acp --login" title="Copy agy acp --login, the Neon sign-in command. Paste it in a WSL terminal and sign in on the Google page it gives you">agy acp --login <span class="dim">(WSL)</span></button>
       </span>
-      <div id="neon-session-report" class="neon-session-report" popover role="region" aria-label="Open Neon sessions" aria-live="polite">
-        <strong id="neon-session-summary">Check open Neon sessions</strong>
+      <div id="neon-session-report" class="neon-session-report" popover role="region" aria-label="Open agent sessions" aria-live="polite">
+        <strong id="neon-session-summary">Check open agent sessions</strong>
         <div id="neon-session-checked" class="dim"></div>
-        <ul id="neon-session-list"></ul>
+        <hr>
+        <strong id="claude-session-summary">Check open Claude sessions</strong>
+        <div id="claude-session-checked" class="dim"></div>
+        <details><summary>Neon sessions and native processes</summary><ul id="neon-session-list"></ul></details>
+        <details><summary>Claude sessions</summary><ul id="claude-session-list"></ul></details>
       </div>
     </div>
     <!-- Pane toggles (app.js paneToggles; Claude mode): pressed = shown. A hidden pane is hidden, never reloaded, and the panes left take its room.

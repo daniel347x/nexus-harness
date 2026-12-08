@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from oc_export_git import Repo
 from memory import formats, quote, seats, store
 from memory.gitwriter import MemoryWriter
+from published_source import stable_entry
 
 REPO = Path(__file__).resolve().parents[2]
 NY = ZoneInfo("America/New_York")
@@ -85,6 +86,12 @@ def _repo(cfg) -> Repo:
     return Repo(Path(path).expanduser())
 
 
+# @beacon[
+#   id=memory-claims@read_topics,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Reads every committed Markdown topic file under memory/claims at HEAD via repo.ls_files plus one git show subprocess per topic file; called by cmd_claim_add (inside writer.lock), _change_claim (outside lock), cmd_claims_list (even with --topic), cmd_claims_horizon and _start_run.,
+# ]
 def read_topics(repo: Repo) -> dict[str, dict]:
     """Read the exact §2.4 records at HEAD; uncommitted files are not inventory."""
     topics = {}
@@ -234,9 +241,9 @@ def _message(subject: str, reason: str, by: str) -> str:
 
 # @beacon[
 #   id=memory-claims@cmd_claim_add,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Writes verified level-4 claims for the claim writer or a terminal; prepares topic files and allocates ids from recovered HEAD inside the memory writer's lock so interrupted claims survive without id reuse; superseding and new claims share one exact-path commit.,
+#   comment=Writes verified level-4 claims for the claim writer or a terminal; inside MemoryWriter's writer.lock calls read_topics (1 git show per topic file) and then loops current_repo.ls_files + current_repo.show a second time to allocate CLM-YYYYMMDD-NNN ids before one exact-path commit.,
 # ]
 def cmd_claim_add(args, cfg) -> int:
     """Prepare and allocate after locked recovery; validate each draft independently."""
@@ -564,8 +571,8 @@ def _window(since, previous, now) -> tuple[int, int]:
 
 
 def _first_message(data, folder: Path, cfg, execution_id: str) -> str:
-    launcher = "bash " + shlex.quote(str(REPO / "scripts/oc.sh"))
-    helper_launcher = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh"
+    launcher = "bash " + shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
+    helper_launcher = shlex.quote(str(stable_entry("scripts/oc_seat.sh", origin=__file__)))
     settings = cfg.get("seats", {})
     helper = settings.get("helper_agent", "quick-ds41ollama-flash")
     company = settings.get("company_helper_agent", "quick-haiku55-high")
@@ -719,7 +726,7 @@ def _start_run(args, cfg):
 
 # @beacon[
 #   id=memory-claims@cmd_claims_run,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-addressing,
 #   kind=ast,
 #   comment=Any caller may start one unattended claim-writer run after ingesting levels one and two; builds Eastern-day digests filled helper prompts and HEAD inventory launches the explicitly configured frontier seat and reports SeatError as exit three without retry.,
 # ]

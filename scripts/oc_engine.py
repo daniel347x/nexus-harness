@@ -30,8 +30,10 @@
                                      and the parts with no systemd unit (OpenCode, the payload proxy, the Manager App,
                                      the Claude host, the NEXUS daemon, Dan's Workflowy workspace tab, two Windows
                                      tasks) by whether each answers, and tells the primary, once a job's runs keep
-                                     failing, a run hangs, no run has ended well for too long, a service stays down, or
-                                     the exporter's bookmark stands still, and once when it runs well again; the Claude
+                                     failing, a run hangs, no run has ended well for too long, a unit in JOBS is not
+                                     installed (LoadState=not-found), a service stays down, or
+                                     the exporter's bookmark stands still, and once when it runs well again (a unit
+                                     installed and deliberately switched off stays quiet); the Claude
                                      host's unowned processes and policy-overdue owners are a row of their own,
                                      told again at each 20 more leaks than last told. With no Workflowy
                                      page registered it opens one replacement tab, once while that lasts (stray pages
@@ -44,7 +46,9 @@
                                      script gets wrong: the system up and documented, the documentation against the
                                      scripts, the scripts against their files, the files against the databases, the
                                      listed sentinels present, the health of the parts with no systemd unit through
-                                     their own status commands, the runs, Git, the archives and the sizes. It may fix
+                                     their own status commands, landed-vs-live drift (installed unit templates, pinned
+                                     copies, resident daemon commit lag, and expired dated policy exceptions), the runs,
+                                     Git, the archives and the sizes. It may fix
                                      documentation, never a script, and tells the inbox when something is really wrong.
                                      --dry-run prints what it would look at; it starts nothing and writes nothing.
     oc.sh engine install [--print]   write oc-engine.service, the check's oc-engine-check.service and .timer and the
@@ -370,8 +374,9 @@ MINUTE, HOUR, DAY = 60.0, 3600.0, 86400.0
 CLAUDE_HEALTH = "claude-host-health"
 # What the check watches beside the keeper: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E] (what should be
 # running), less the keeper and this check, and the vendor's cloudflared-update; the daily pass among them (a start it
-# could not make fails its unit). A timer's job is watched while its timer runs (a timer switched off, as `oc.sh export
-# timer --off` leaves the exporter, is Dan's switch: quiet); a continuous service while it is enabled. The rows with no
+# could not make fails its unit). A timer's job is watched while its timer runs (an installed timer switched off, as
+# `oc.sh export timer --off` leaves the exporter, is Dan's switch: quiet); a continuous service while it is enabled; a
+# JOBS row whose unit is not installed (LoadState=not-found) raises once after five minutes until installed. The rows with no
 # systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the NEXUS daemon, Dan's Workflowy
 # workspace tab, and the Windows tasks that leave a file behind) are watched by the fact their row's check reads
 # (answer); the workspace tab's row also opens one replacement tab when none is registered (replace_workspace_tab). The
@@ -395,7 +400,7 @@ JOBS = (
     Job("oc-archive-daily", "the Workflowy archive, daily", DAY),
     Job(DAILY, "the engine's daily pass, a frontier model's look at the background jobs, daily", DAY),
     Job("oc-optimizer", "the wall-clock optimizer's doorbell and once-over across programs, every 30 minutes",
-        30 * MINUTE),   # installed by oc.sh optimizer install; absent until then: off, never told
+        30 * MINUTE),   # oc.sh optimizer install
     Job("oc-tripwire", "the WSL sentinel watcher, continuous"),
     Job("oc-memory-cap-watch", "the agent command memory cap and OOM watcher, continuous"),
     Job("cloudflared", "the Cloudflare phone door, continuous"),
@@ -849,11 +854,12 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
     failing (every run for fifteen minutes has failed: two at least for a job run hourly or more often, its one run for
     a rarer job); hung or late (no run has ended well for its period and an hour more, a run going or none: a run that
     hangs never fails); stuck (the exporter's bookmark has not moved through an hour of its runs while the write journal
-    grew past it); stopped (its timer enabled but not running), down (a continuous service not running, or restarted at
-    every look; a part with no unit that does not answer, or a Windows task's file older than two of its periods and a
-    minute) and unreadable, each once it has lasted five minutes; else watching (a fault not yet past its limit),
-    ok (its newest run passed and none has failed for fifteen minutes), off (switched off or not installed: Dan's
-    switch) or halted (the tripwire's halt stands: quiet). The real-answer watchdogs (OpenCode, the NEXUS daemon, the
+    grew past it); stopped (its timer enabled but not running), uninstalled (a systemd unit in JOBS with
+    LoadState=not-found), down (a continuous service not running, or restarted at every look; a part with no unit that
+    does not answer, or a Windows task's file older than two of its periods and a minute) and unreadable, each once it
+    has lasted five minutes; else watching (a fault not yet past its limit), ok (its newest run passed and none has
+    failed for fifteen minutes), off (installed and switched off — Dan's switch — or omitted from a partial reading) or
+    halted (the tripwire's halt stands: quiet). The real-answer watchdogs (OpenCode, the NEXUS daemon, the
     Claude host's answer, CLAUDE_HEALTH, and its count, claude-host, and Dan's Workflowy workspace tab) use FAILING_AFTER
     and CALM_AFTER, not the older connection-only rows' five-minute rule; the count holds its episode at a look without
     a count, and while its alarm stands told asks for it again at CLAUDE_PROCESS_EXCESS above the leaks last told
@@ -867,7 +873,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: Claude health judges answer latency; its count row judges live excess plus policy-overdue owners, never busy/idle retention. CLAUDE_PROCESS_EXCESS, the three-look climb and retelling measure that leak population. Missing counts hold the episode, not a second host outage; old raw-count memory adopts the new basis without a ring. Other jobs retain their existing rules; a timer's job whose journal holds no run records (oc-vitals' LogLevelMax=notice) reads systemd's own last result instead (unit_last_run: Result, ExecMainExitTimestamp, ExecMainStatus), its last good run remembered across looks because systemd clears it while a run goes.,
+#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; for systemd-backed JOBS, separates positive absence (installed is False on timer or service, raising uninstalled after STALE_AFTER), omitted partial readings (installed is None -> silent off), and installed-and-disabled (active != active and enabled not in ENABLED -> silent off), while unreadable/stopped/down/restarted alert after STALE_AFTER and active timers judge journalctl runs (falling back to unit_last_run when journal is empty) plus oc-export bookmark lag. For answers rows, Claude health judges answer latency; claude-host judges live excess plus policy-overdue owners (CLAUDE_PROCESS_EXCESS, three-look climb and retelling; missing counts hold the episode), workflowy-tab requests one episode replacement, and ports/Windows task files judge connection or mtime freshness.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict at this look (judge_jobs, the rules)."""
@@ -999,8 +1005,18 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
             verdict["again"] = True
         return verdict
     error = switch.get("error") or service.get("error") or runs.get("error")
-    if not error and not switch.get("installed"):
-        return said("off", "not installed here")
+    checked = (((f"{job.unit}.timer", timer), (f"{job.unit}.service", service))
+               if job.every else ((f"{job.unit}.service", service),))
+    missing = [name for name, reading in checked if reading.get("installed") is False]
+    if not error and missing:
+        since = carry["trouble_since"] = memory.get("trouble_since") or now
+        facts = {"missing": ", ".join(missing)}
+        words = job_words(job, "uninstalled", facts, since, now)
+        if now - since < STALE_AFTER:
+            return said("watching", f"{words}: told if it lasts five minutes", **facts)
+        return said("uninstalled", words, kind="uninstalled", since=since, **facts)
+    if not error and switch.get("installed") is None:
+        return said("off", "not read at this look")
     if not error and switch.get("active") != "active" and switch.get("enabled") not in ENABLED:
         return said("off", f"{'its timer is' if job.every else 'it is'} switched off ({switch.get('enabled')})")
     restarts, before = service.get("restarts"), memory.get("restarts")
@@ -1196,6 +1212,10 @@ def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str
                 f"({_span(now - since)}) while the journal grew past it: what was written since is not in Git")
     if kind == "stopped":
         return f"its timer is enabled but not running (it reads {facts.get('active') or '?'}) since {_when(since, now)}"
+    if kind == "uninstalled":
+        missing = facts.get("missing") or (f"{job.unit}.timer" if job.every else f"{job.unit}.service")
+        return (f"unit not installed ({missing}, LoadState=not-found) since {_when(since, now)}: "
+                "in JOBS on origin/main but absent from systemd")
     if kind == "unreadable":
         return f"systemd's record of it cannot be read since {_when(since, now)}: {facts.get('error')}"
     if facts.get("answer"):     # a part with no systemd unit
@@ -1215,6 +1235,9 @@ def job_alarm_text(job: Job, outage: dict, now: float, *, again: bool = False) -
     user = " --user" if job.user else ""
     look = ("Look: its row on ✅ A HEALTHY SYSTEM [ap:813C0E]: its read-only check, and the guide that brings it back"
             if job.answers else
+            f"Look: its row on ✅ A HEALTHY SYSTEM [ap:813C0E] (install command, or remove from JOBS if retired) · "
+            f"systemctl{user} status {job.unit}"
+            if outage["kind"] == "uninstalled" else
             f"Look: journalctl{user} -u {job.unit} -n 50 --no-pager · systemctl{user} status {job.unit}"
             + (f" · {LAUNCHER} export status" if job.bookmark else "") + " · its row on ✅ A HEALTHY SYSTEM [ap:813C0E]")
     facts = outage.get("facts") or {}
@@ -1234,7 +1257,9 @@ def job_recovery_text(job: Job, outage: dict, now: float, *, failure: dict | Non
     """One job's recovery: since when it runs well, after how long, and whether its alarm ever reached anyone."""
     since = outage["since"]
     back = max(outage.get("resumed_at") or now, since)
-    seen = "seen running again" if job.answers else "its last good run" if job.every else "running since"
+    seen = ("seen running again" if job.answers else
+            ("its last good run" if outage.get("resumed_at") else "timer active since") if job.every else
+            "running since")
     text = (f"BACKGROUND JOB BACK: {job.unit} ({job.what}) runs well again ({seen} {_when(back, now)}), after "
             f"{_span(back - since)} ({_when(since, now)} to {_when(back, now)}; it was {outage['kind']}).")
     if not outage.get("told"):
@@ -1407,7 +1432,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Real replies and broker pages reuse FAILING_AFTER and CALM_AFTER; Claude health judges latency and its count row judges live excess plus policy-overdue owners, retelling only for additional leaks. Workspace replacement, other jobs and OpenCode CPU retain their existing machinery. Only engine-check.json is written; no restart or store mutation. Dry-run changes and opens nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms (including uninstalled JOBS units after STALE_AFTER) and one recovery through the primary's at-once path. Real replies and broker pages reuse FAILING_AFTER and CALM_AFTER; Claude health judges latency and its count row judges live excess plus policy-overdue owners, retelling only for additional leaks. Workspace replacement, other jobs and OpenCode CPU retain their existing machinery. Only engine-check.json is written; no restart or store mutation. Dry-run changes and opens nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
@@ -1685,7 +1710,9 @@ def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict
     """The daily pass's first message: its run, where to look, what to check, and the minute check's word at its last
     look (what the pass never tells again). What it may change (documentation only, never a script), how it tells the
     inbox and its report are its doctrine, agents/memory/engine-daily.md, the system prompt start_seat gives it."""
-    oc = LAUNCHER
+    repo = stable_entry("", origin=__file__)
+    scripts = repo / "scripts"
+    oc = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
     before = ("This is the first daily pass." if previous is None else
               f"The previous pass: {previous.get('run')}, started {_at(previous.get('started_at'))}; "
               + (f"its report: {previous['report']}." if previous.get("report") else
@@ -1704,14 +1731,14 @@ def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict
         "1. What should be running, each row with its read-only check and its guide: ✅ A HEALTHY SYSTEM [ap:813C0E]. "
         "Read it whole; its one-minute check commands only read.",
         f"2. What the minute check already watches and tells: {oc} engine status (its Jobs line; the list is JOBS in "
-        f"{HERE / 'oc_engine.py'}). Its word " + _check_word(memory),
-        "   It tells the primary itself when a job keeps failing, hangs, runs late or stays down, or the exporter's "
+        f"{scripts / 'oc_engine.py'}). Its word " + _check_word(memory),
+        "   It tells the primary itself when a job keeps failing, hangs, runs late, is not installed or stays down, or the exporter's "
         "bookmark stands still: never tell those again. Look for what it cannot see.",
         "3. The six with no systemd unit: the minute check sees only whether each answers; their health is in their own "
         "status commands. OpenCode: ~/.opencode/bin/opencode service status. The payload proxy: bash "
-        f"{REPO / 'proxy' / 'oc_payload_proxy.sh'} status. The Manager App: bash "
-        f"{REPO / 'transcription-pane' / 'start.sh'} status. The Claude host: printf '{{}}' | bash "
-        f"{HERE / 'claude_host.sh'} call health. The Windows tasks: schtasks.exe /query /tn ‹task› /v /fo list for "
+        f"{repo / 'proxy' / 'oc_payload_proxy.sh'} status. The Manager App: bash "
+        f"{repo / 'transcription-pane' / 'start.sh'} status. The Claude host: printf '{{}}' | bash "
+        f"{scripts / 'claude_host.sh'} call health. The Windows tasks: schtasks.exe /query /tn ‹task› /v /fo list for "
         "oc-tripwire-e, wsl-backup-watchdog and agent-ecosystem-start-after-reboot (the sign-in task: Ready means "
         f"switched on, and the minute check cannot see it), and {oc} tripwire status (its E: line). The NEXUS daemon: "
         "the Workflowy tools' system.ping and system.broker.status (a connected tab). Look for what answering cannot "
@@ -1719,26 +1746,48 @@ def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict
         "4. Where each part is documented: the Engine Room lookup table [ap:K8FSEV]; 🐍 THE SCRIPTS [ap:4DNWVF]; the "
         "engine [ap:UTKAIP]; the safety net [ap:SDSOWU] (the backups, the delete guard, the sentinel tripwire); the "
         "Manager Library, History and archiving [ap:83WM6D] [ap:BZ38US] [ap:8AWIWO]; nexus-data [ap:50UXBU]; the "
-        f"usage database [ap:22O6Z6]; the setup checklist [ap:MESGYS]; the repository's own {REPO / 'docs'}.",
-        f"5. The scripts and their units: {HERE} (the unit templates in {HERE / 'systemd'}); installed in "
+        f"usage database [ap:22O6Z6]; the setup checklist [ap:MESGYS]; the repository's own {repo / 'docs'}.",
+        f"5. The scripts and their units: {scripts} (the unit templates in {scripts / 'systemd'}); installed in "
         "/etc/systemd/system and ~/.config/systemd/user; systemctl list-timers --all, systemctl --user list-timers "
         "--all, journalctl -u ‹unit› (--user for a user unit).",
         f"6. What they write: {daily_dir().parent.parent} (the engine's store, the usage database, the memory's files), "
         f"the Manager Library ([ap:83WM6D] names its folders) and nexus-data ({oc} export status).",
         f"7. The sentinels: {oc} tripwire status, and the list it reads.",
-        f"8. Git: {REPO} and nexus-data: status, unpushed commits, old worktrees, packing (git count-objects -vH), the "
+        f"8. Git: {repo} and nexus-data: status, unpushed commits, old worktrees, packing (git count-objects -vH), the "
         "newest commits.",
         f"9. The archives: {oc} archive_schedule --status; the archive files in the Library's workflowy folder; read a "
         "sample of what the last run archived by its handle (it answers read-only from the archive), and see it gone "
         "from live Workflowy.",
         "10. Sizes: what grows, and how fast (the Library, the state folder, nexus-data, journalctl --disk-usage), "
         "against the previous pass's report.",
+        f"11. Landed vs. live activation drift (what the minute check cannot see; docs/architecture/opc-runtime-code.md): "
+        f"(a) installed unit templates under /etc/systemd/system and ~/.config/systemd/user against {scripts / 'systemd'} "
+        f"(ignoring expected @USER@/@HOME@/@OC_SH@/@REPO@ substitutions; e.g. {oc} history install-capture --dry-run, "
+        f"{oc} engine install --print); "
+        f"(b) root-installed pinned copies: {oc} tripwire status (live /usr/local/lib/oc-tripwire/commits/‹C›/ commit "
+        f"and Windows .ps1 SHA-256) and {oc} memory_cap --status (watcher cmdline commit and shell alias symlink commit) "
+        "against commits touching scripts/oc_tripwire.py or scripts/oc_memory_cap.py on origin/main; "
+        "(c) startup-pinned resident daemons: compare attested startup commits against origin/main — Manager App "
+        "GET /api/pane-quiet (companion_source and nexus_source, including transcription-pane/static/ changes, which "
+        "require an App restart before browser reload), OpenCode POST /api/rpc/opencode-companion.source/status "
+        "(plus config/opencode.json and agents/), Claude host claude_host.sh call health, payload proxy "
+        f"GET /_proxy/status, keeper {oc} engine status, oc-phone-links.service cmdline, and Windows NEXUS daemon "
+        "system.ping package_commit — an older monorepo commit alone is never lag: verify "
+        "git log --oneline ‹C›..origin/main -- ‹component paths› is non-empty, never treat a landed commit as live "
+        "until git merge-base --is-ancestor ‹commit› ‹running_commit› holds, and cross-check "
+        f"{oc} starred (Owed) so planned batched restarts are not reported as unowned surprises; "
+        "(d) dated policy exceptions and pending post-activation steps: check SEAT LADDERS [ap:UM3CSW], CAST "
+        "[ap:DDXU5A], Manager Field Notes [ap:X1EG8A]/[ap:YQFR9H] and starred Owed lines for any dated exception "
+        "whose UTC expiry has passed or any post-activation cleanup whose precondition is now met.",
         "",
         "## What to check",
         "- The system is up, and documented.",
         "- The documentation says what the scripts do; the scripts agree with the files on disk; the files agree with "
         "the databases (a field one part writes and another never reads; a format changed under its reader).",
         "- Every sentinel listed exists on disk.",
+        "- Landed vs. live: no drifted installed unit template, no stale pinned-copy installer (oc-tripwire, "
+        "oc-memory-cap), no unowned resident daemon commit lag (verified by path diff against origin/main), and no "
+        "expired dated policy exception.",
         "- The runs: each script actually ran; nothing hung, stuck or growing out of hand; nothing odd in Git or the "
         "archives.",
         "Easy facts stay in the minute check: this pass is for what a script gets wrong. Do not build a theory of every "
@@ -1756,9 +1805,9 @@ def _seat_busy(session: str) -> bool:
 
 # @beacon[
 #   id=oc-engine@daily,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): the daily pass Dan asked for ([ap:ZHTJD0]) on top of the minute check. Writes a run folder beside the engine's store (daily/DP-‹UTC stamp›: run.json, brief.md) and starts ONE fresh frontier-model Claude seat (Opus 5.5 xhigh) through the Desk's launcher, memory.seats.start_seat, kind engine-daily (its system prompt is the doctrine agents/memory/engine-daily.md: documentation only, never a script; tell the inbox with oc.sh steer --manager when something is really wrong; write report.md), then returns. Its first message (daily_brief) says where to look and what to check: the system up and documented, the docs against the scripts, the scripts against their files, the files against the databases, the listed sentinels, the health of the six with no systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the Windows tasks, the NEXUS daemon) through their own status commands, the runs, Git, the archives and the sizes, with the minute check's word at its last look. Starts nothing while the previous pass's seat is busy, another start holds the lock, or the tripwire's halt stands; a seat that cannot start is its record's failure and exit 3 (the minute check then tells the primary). --dry-run prints the brief, starting and writing nothing.,
+#   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): the daily pass Dan asked for ([ap:ZHTJD0]) on top of the minute check. Writes a run folder beside the engine's store (daily/DP-‹UTC stamp›: run.json, brief.md) and starts ONE fresh frontier-model Claude seat (Opus 5.5 xhigh) through the Desk's launcher, memory.seats.start_seat, kind engine-daily (its system prompt is the doctrine agents/memory/engine-daily.md: documentation only, never a script; tell the inbox with oc.sh steer --manager when something is really wrong; write report.md), then returns. Its first message (daily_brief, resolving all reusable repo/script/systemd/status paths via published_source.stable_entry) says where to look and what to check: the system up and documented, the docs against the scripts, the scripts against their files, the files against the databases, the listed sentinels, the health of the six with no systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the Windows tasks, the NEXUS daemon) through their own status commands, landed-vs-live drift (installed unit templates, root-installed pinned copies oc-tripwire and oc-memory-cap, startup-pinned resident daemon commit lag verified by component path diff, and expired dated policy exceptions), the runs, Git, the archives and the sizes, with the minute check's word at its last look. Starts nothing while the previous pass's seat is busy, another start holds the lock, or the tripwire's halt stands; a seat that cannot start is its record's failure and exit 3 (the minute check then tells the primary). --dry-run prints the brief, starting and writing nothing.,
 # ]
 def daily(now: float | None = None, *, dry_run: bool = False, start_seat=None, busy=None) -> dict:
     """One daily pass → {state (started · dry run · skipped · halted · busy · failed), code, reason, run, folder,
@@ -1916,7 +1965,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,opc-runtime-code,
 #   kind=ast,
-#   comment=Engine entry executing from the bound published snapshot: keeper writes startup source into its heartbeat, restart refreshes origin/main before capture and systemctl replacement with source readback, and install writes canonical stable_entry units.,
+#   comment=Engine entry executing from the bound published snapshot: keeper writes startup source into its heartbeat, restart refreshes origin/main before capture and systemctl replacement with source readback, install writes canonical stable_entry units, and daily prints canonical stable_entry wait and doctrine paths.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -1989,10 +2038,10 @@ def main(argv=None) -> int:
             print(result["brief"])
             print(f"\nDry run: {result['reason']}. A real run starts one fresh seat ({DAILY_SEAT['model']} · "
                   f"{DAILY_SEAT['effort']}) in {daily_dir()}/DP-‹UTC stamp›, its system prompt "
-                  f"{REPO / 'agents' / 'memory' / (DAILY_KIND + '.md')}.")
+                  f"{stable_entry(f'agents/memory/{DAILY_KIND}.md', origin=__file__)}.")
         elif result["state"] == "started":
             print(f"Daily pass {result['run']} started: {result['session']} ({result['reason']}) · {result['folder']}\n"
-                  f"Wait: bash {HERE / 'oc_seat.sh'} wait {result['session']} --max 540")
+                  f"Wait: bash {stable_entry('scripts/oc_seat.sh', origin=__file__)} wait {result['session']} --max 540")
         else:
             print(f"Daily pass: {result['state']} · {result['reason']}")
         return result["code"]

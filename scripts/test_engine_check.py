@@ -1767,21 +1767,107 @@ def test_a_retelling_in_the_brief_form_still_names_the_rise():
 
 def test_the_vitals_samplers_minute_timer_is_watched_beside_the_export(world):
     """Desk-331 [desk:DR-20261206-148] (telemetry [ap:R6A7AS], recommendation 1): its row of ✅ A HEALTHY SYSTEM
-    [ap:813C0E] is watched, so a vitals sampler whose runs fail or stop is told; a system timer, every minute."""
+    [ap:813C0E] is watched, so a vitals sampler whose runs fail, stop, or was never installed is told."""
     units = [job.unit for job in oc_engine.JOBS]
     assert "oc-vitals" in units and units.index("oc-vitals") == units.index("oc-export") + 1
     job = watchdog("oc-vitals")
     assert job.every == M and not job.user and not job.answers and not job.bookmark
     world.jobs = {"oc-vitals": {"service": {"installed": False}, "timer": {"installed": False}}}
-    assert watch(world, T)["jobs"]["oc-vitals"] == "off" and world.sent == []
+    for minute in range(5):
+        assert watch(world, T + minute * M)["jobs"]["oc-vitals"] == "watching" and world.sent == []
+    result = watch(world, T + 5 * M)
+    assert result["jobs"]["oc-vitals"] == "uninstalled" and result["jobs_told"] == [("oc-vitals", "alarm")]
+    [(_, message, _)] = world.sent
+    assert "BACKGROUND JOB UNINSTALLED: oc-vitals" in message
+    assert "oc-vitals.timer, oc-vitals.service, LoadState=not-found" in message
+    assert "install command, or remove from JOBS if retired" in message and "journalctl" not in message
+    assert watch(world, T + 6 * M)["jobs_told"] == [] and len(world.sent) == 1
+    installed_timer = timer_job()
+    installed_timer["timer"]["since"] = T + 7 * M                               # installed & active, before first run
+    world.jobs = {"oc-vitals": installed_timer}
+    back = watch(world, T + 7 * M)
+    assert back["jobs"]["oc-vitals"] == "ok" and back["jobs_told"] == [("oc-vitals", "recovery")]
+    assert "BACKGROUND JOB BACK: oc-vitals" in world.sent[1][1]
+    assert "timer active since" in world.sent[1][1] and "; it was uninstalled)" in world.sent[1][1]
 
 
-def test_the_wall_clock_optimizers_timer_is_watched_and_quiet_until_it_is_installed(world):
-    """Agreed by the engine's Conductor (Q&A [ap:6O2682]): one row after the daily pass. Its timer is absent until
-    `oc.sh optimizer install` (the Manager's or the Desk's word), and an absent timer reads off, never told."""
+def test_the_wall_clock_optimizers_timer_is_watched_and_raises_when_uninstalled(world):
+    """Agreed by the engine's Conductor (Q&A [ap:6O2682], [ap:T5I46N]): one row after the daily pass. An uninstalled
+    unit in JOBS watches for five minutes, raises UNINSTALLED once, and recovers once installed and active."""
     units = [job.unit for job in oc_engine.JOBS]
     assert units.index("oc-optimizer") == units.index(oc_engine.DAILY) + 1
     job = watchdog("oc-optimizer")
     assert job.every == 30 * M and not job.user and not job.answers and not job.bookmark
     world.jobs = {"oc-optimizer": {"service": {"installed": False}, "timer": {"installed": False}}}
-    assert watch(world, T)["jobs"]["oc-optimizer"] == "off" and world.sent == []
+    assert watch(world, T)["jobs"]["oc-optimizer"] == "watching" and world.sent == []
+    assert watch(world, T + 5 * M)["jobs"]["oc-optimizer"] == "uninstalled" and len(world.sent) == 1
+    assert "BACKGROUND JOB UNINSTALLED: oc-optimizer" in world.sent[0][1]
+    world.jobs = {"oc-optimizer": timer_job(good=T + 6 * M - 10)}
+    back = watch(world, T + 6 * M)
+    assert back["jobs"]["oc-optimizer"] == "ok" and back["jobs_told"] == [("oc-optimizer", "recovery")]
+    assert "its last good run" in world.sent[1][1] and "; it was uninstalled)" in world.sent[1][1]
+
+
+def test_uninstalled_jobs_distinguish_missing_omitted_disabled_error_halt_and_old_memory(world, monkeypatch, capsys):
+    """Positive LoadState=not-found (installed is False) raises UNINSTALLED after five minutes for continuous services
+    and half-installed timer pairs, while omitted partial dicts (installed is None), installed-and-disabled units,
+    unreadable errors, and tripwire halts keep their distinct meanings; pre-existing 'off' memory migrates cleanly."""
+    # Omitted dict stays silent off with honest reason.
+    world.jobs = {}
+    assert watch(world, T)["jobs"]["oc-census"] == "off" and world.sent == []
+    assert oc_engine.recall()["jobs"]["oc-census"]["reason"] == "not read at this look"
+
+    # Pre-existing persisted "off / not installed here" memory transitions cleanly through 5m grace -> uninstalled.
+    mem = oc_engine.recall()
+    mem.setdefault("jobs", {})["oc-census"] = {"first_look_at": T - 3600, "state": "off",
+                                                "reason": "not installed here", "trouble_since": None}
+    oc_engine.remember(mem)
+    world.jobs = {"oc-census": {"service": {"installed": False}, "timer": {"installed": False}}}
+    assert watch(world, T + M)["jobs"]["oc-census"] == "watching" and world.sent == []
+    assert watch(world, T + 6 * M)["jobs"]["oc-census"] == "uninstalled" and len(world.sent) == 1
+    assert "BACKGROUND JOB UNINSTALLED: oc-census" in world.sent[0][1]
+    monkeypatch.setattr(oc_engine, "unit_state", lambda name=None, **k: {"installed": True, "enabled": "enabled",
+                                                                          "active": "active"})
+    oc_engine.status(False)
+    shown = capsys.readouterr().out
+    assert "oc-census: uninstalled · unit not installed" in shown and "⚠️ outage since" in shown
+
+    # Half-installed timer (timer active, service missing) raises uninstalled naming only the missing service.
+    world.jobs = {"oc-history-sweep": {"timer": {"installed": True, "enabled": "enabled", "active": "active",
+                                                 "sub": "waiting", "since": T},
+                                       "service": {"installed": False, "active": "inactive", "enabled": "?"}}}
+    assert watch(world, T + 7 * M)["jobs"]["oc-history-sweep"] == "watching"
+    assert watch(world, T + 12 * M)["jobs"]["oc-history-sweep"] == "uninstalled" and len(world.sent) == 2
+    assert "oc-history-sweep.service, LoadState=not-found" in world.sent[1][1]
+    assert "oc-history-sweep.timer" not in world.sent[1][1]
+
+    # Continuous service uninstalled -> alarm -> installed & active -> recovery.
+    world.jobs = {"oc-tripwire": {"service": {"installed": False, "active": "inactive", "enabled": "?"}}}
+    assert watch(world, T + 13 * M)["jobs"]["oc-tripwire"] == "watching"
+    assert watch(world, T + 18 * M)["jobs"]["oc-tripwire"] == "uninstalled" and len(world.sent) == 3
+    assert "BACKGROUND JOB UNINSTALLED: oc-tripwire" in world.sent[2][1]
+    world.jobs = {"oc-tripwire": service_job(since=T + 19 * M - 5)}
+    back = watch(world, T + 19 * M)
+    assert back["jobs"]["oc-tripwire"] == "ok" and back["jobs_told"] == [("oc-tripwire", "recovery")]
+    assert "running since" in world.sent[3][1] and "; it was uninstalled)" in world.sent[3][1]
+
+    # Installed-and-disabled stays silent off; unreadable systemctl error takes unreadable (never uninstalled).
+    world.jobs = {"oc-export": timer_job(timer="inactive", enabled="disabled"),
+                  "oc-strands": {"timer": {"installed": False, "error": "unreadable (timeout)"},
+                                 "service": {"installed": False}}}
+    assert watch(world, T + 20 * M)["jobs"]["oc-export"] == "off"
+    assert watch(world, T + 20 * M)["jobs"]["oc-strands"] == "watching"
+    assert watch(world, T + 25 * M)["jobs"]["oc-strands"] == "unreadable" and len(world.sent) == 5
+    assert "BACKGROUND JOB UNREADABLE: oc-strands" in world.sent[4][1]
+
+    # _within_cap brief form displays uninstalled cleanly.
+    due = {"what": "alarm", "outage": {"kind": "uninstalled", "since": T + M, "facts": {"missing": "oc-census.timer"}}}
+    brief = oc_engine._within_cap("x" * 5000, [("oc-census", due)], T + 25 * M)
+    assert f"- oc-census: UNINSTALLED since {hhmm(T + M)}" in brief
+
+    # Tripwire halt keeps uninstalled units quiet (halted).
+    world.halt.write_text(json.dumps({"state": "halted", "incident": "TW-UNINST",
+                                      "since": "2027-01-15T09:00:00Z"}), encoding="utf-8")
+    world.jobs = {"oc-archive-daily": {"service": {"installed": False}, "timer": {"installed": False}}}
+    assert watch(world, T + 30 * M)["jobs"]["oc-archive-daily"] == "halted"
+    assert watch(world, T + 40 * M)["jobs"]["oc-archive-daily"] == "halted" and len(world.sent) == 5

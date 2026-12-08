@@ -48,6 +48,7 @@ import oc_export_layout as L
 import phone_links_server
 import program_cards
 from program_cards import ProgramCards
+from published_source import stable_entry
 
 HERE = Path(__file__).resolve().parent
 NAME_CHARS = 60
@@ -477,9 +478,9 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 
 # @beacon[
 #   id=oc-html@open_report,
-#   slice_labels=opc-html-report,opc-basic,
+#   slice_labels=opc-html-report,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the human-kind report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, populates the optional structured receipt (report.id, report.folder, report.start argv), and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
+#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the human-kind report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, populates the optional structured receipt (report.id, report.folder, report.start argv), and prints the five lines resolving oc_seat.sh and oc.sh via published_source.stable_entry. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
                       reuse=None, by=None, clock=time.time, receipt_out: dict | None = None) -> list[str]:
@@ -555,9 +556,11 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
     await _call(wf, 'node', 'edit', {'node_handle': f'[ap:{ident}]', 'note': note, 'diff': 'none'})
     cards = await _card_lines(wf, programs, {'id': ident, 'name': _name_of(page_title) or name,
                                              'since': f'{L.eastern(now):%H:%M}'})
-    seat = f'bash {HERE / "oc_seat.sh"} quick --agent {WRITER_AGENT} --socket "[ap:{ident}]"'
+    seat_sh = stable_entry('scripts/oc_seat.sh', origin=__file__)
+    oc_sh = stable_entry('scripts/oc.sh', origin=__file__)
+    seat = f'bash {seat_sh} quick --agent {WRITER_AGENT} --socket "[ap:{ident}]"'
     seat += f' --program "[ap:{home["core"]}]" --no-map' if home['state'] == 'live' else ''
-    start_argv = ['bash', str(HERE / 'oc_seat.sh'), 'quick', '--agent', WRITER_AGENT, '--socket', f'[ap:{ident}]']
+    start_argv = ['bash', str(seat_sh), 'quick', '--agent', WRITER_AGENT, '--socket', f'[ap:{ident}]']
     if home['state'] == 'live':
         start_argv += ['--program', f'[ap:{home["core"]}]', '--no-map']
     start_argv += ['--row', 'RESEARCH.explain', '--no-wait']
@@ -570,7 +573,7 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
     lines += [f'🖼️ report [ap:{ident}] · {_name_of(page_title) or name} · being written',
               f'folder   {folder}', f'address  {address}',
               f'start    {seat} --row RESEARCH.explain --no-wait',
-              f'land     bash {HERE / "oc.sh"} html land "[ap:{ident}]"']
+              f'land     bash {oc_sh} html land "[ap:{ident}]"']
     return lines + [line for line in cards if line.startswith('⚠️')]
 
 

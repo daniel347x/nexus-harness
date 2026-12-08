@@ -5,6 +5,7 @@ Written during the 2026-10-22 usage-limit lockout and kept as the operator's eme
 (the by-hand runbook is the 🔑 LOCKED OUT page [ap:D8NOYW]). Run in WSL:
 
     bash scripts/oc.sh unbog show                      # read-only: every session blocking the restart, and why
+    bash scripts/oc.sh unbog show --json               # read-only: open Claude sessions, for the title-bar count
     bash scripts/oc.sh unbog interrupt cc-AAAA cc-BBBB  # host-native interrupt of exactly those sessions
     bash scripts/oc.sh unbog watch [SECONDS]           # re-read until nothing blocks (default 180 s; Ctrl+C any time)
     bash scripts/oc.sh unbog stop-idle cc-AAAA         # close one idle session held by a stale marker
@@ -29,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from claude_headless.client import Client, list_all, required_call  # noqa: E402
 from claude_headless.restart import every_record, named_records, partition_unsettled, session_name  # noqa: E402
+from claude_headless.settlement import owner_proved_gone  # noqa: E402
 
 AUTHORITY = ('Dan explicit operator interrupt (oc.sh unbog): ending a stuck turn so the guarded host restart '
              'can run')
@@ -90,7 +92,33 @@ def blocking_now(client):
     return partition_unsettled(list_all(client.call, live=True))[0]
 
 
-def show(client):
+# @beacon[
+#   id=oc-unbog@show,
+#   slice_labels=opc-pane,opc-claude-host-sessions,
+#   kind=ast,
+#   comment=The operator's restart report retains its all-record census. Its read-only JSON view instead pages the existing live host list and counts each execution not proved gone once, including idle and unknown-owner sessions; it exposes only public names and process identity, never raw records, and a failed reading is unavailable rather than zero.,
+# ]
+def show(client, *, json_output=False):
+    """Report restart blockers, or the existing live inventory's open-session count without a history walk."""
+    if json_output:
+        try:
+            rows = list_all(client.call, live=True, summary=True)
+            if (not all(isinstance(row, dict) and isinstance(row.get('execution_id'), str)
+                        and row['execution_id'].startswith('cc-') for row in rows)
+                    or len({row['execution_id'] for row in rows}) != len(rows)):
+                raise ValueError('Incomplete host inventory')
+            sessions = [
+                {'execution_id': row['execution_id'], 'label': session_name(row),
+                 'pid': row.get('pid'), 'owner': row.get('owner')}
+                for row in rows if not owner_proved_gone(row)
+            ]
+            reading = {'schemaVersion': 1, 'ok': True, 'count': len(sessions),
+                       'readAt': int(time.time() * 1000), 'sessions': sessions}
+        except Exception as error:
+            reading = {'schemaVersion': 1, 'ok': False,
+                       'error': f'Claude session count unavailable ({type(error).__name__})'}
+        print(json.dumps(reading, ensure_ascii=False))
+        return reading
     rows, blocking, historical = snapshot(client)
     health = client.call('health')
     print(f"host pid {health.get('host_pid') or health.get('pid')} · {len(rows)} sessions known · "
@@ -251,7 +279,7 @@ def watch(client, seconds=180, interval=3):
 #   id=oc-unbog@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh unbog show|interrupt|watch|stop-idle`: the operator's by-hand way to see and clear what blocks the guarded Claude host restart (stuck retrying turns, stale markers); host-native interrupt, guarded single-process stop; runbook [ap:D8NOYW]. show reads every record (the maintenance export), watch the live set, interrupt and stop-idle only the named ids. Its explicit controls wait out a host restart (§10.3) through the shared required_call adapter; show and watch stay fast observers.,
+#   comment=`oc.sh unbog show|interrupt|watch|stop-idle`: the operator's by-hand restart tool; show --json is a read-only open Claude session census from the paged live list, while plain show retains the maintenance export and watch the live blockers. Interrupt and stop-idle read only named ids and wait out a host restart through required_call; no JSON count enters a control path.,
 # ]
 def main(argv):
     if argv and argv[0] == 'stop-idle':
@@ -265,6 +293,8 @@ def main(argv):
         return 2
     client = Client(os.environ['OC_CLAUDE_HOST_SOCKET']) if os.environ.get('OC_CLAUDE_HOST_SOCKET') else Client()
     if argv[0] == 'show':
+        if argv == ['show', '--json']:
+            return 0 if show(client, json_output=True)['ok'] else 1
         show(client)
     elif argv[0] == 'interrupt':
         if len(argv) < 2:

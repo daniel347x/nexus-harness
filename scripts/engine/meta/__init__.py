@@ -167,6 +167,7 @@ class Meta:
         self.clock = clock
         self._unanswered: set[str] = set()   # sockets _rehydrate asked for that the records did not return (this run)
         self._kind_retry: dict[tuple, tuple] = {}   # failed first-sight facts, retried without another Workflowy read
+        self._kinds_cycle: dict | None = None       # P3 E3.2 / [ap:MJHIQZ]: one hourly cycle's compact carrier map + tail
 
     @classmethod
     def open(cls, *, seats=None, **kw) -> "Meta":
@@ -441,12 +442,92 @@ class Meta:
                 report["errors"].append(f"export: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
         return report
 
-    def housekeeping(self, now: float | None = None) -> dict:
-        """Hourly session prune and first-sight kinds plus carrier counts from one local snapshot, never Workflowy.
+    def prune_sessions_step(self, now: float | None = None, *, days: float = 30,
+                            after: tuple[float, int] | None = None,
+                            delete_limit: int = 500, examine_limit: int = 2000):
+        """One bounded indexed retention step over ``meta_sessions`` (P3 E3.2)."""
+        now = self.clock() if now is None else now
+        return index.prune_step(self.store, now, days=days, after=after,
+                                delete_limit=delete_limit, examine_limit=examine_limit)
 
-        Nested records and pages outside tracked programs are inferred here until birth stamps exist. Each part's
-        error is named separately; neither an unread snapshot nor a typing failure stops the keeper's other work.
-        """
+    def housekeeping_history(self, now: float | None = None) -> dict:
+        """One hourly piece: record History's captured and forgotten facts past their cursor (bounded at HISTORY_LIMIT)."""
+        now = self.clock() if now is None else now
+        report = {"did": [], "errors": [], "done": True}
+        if index.present(self.store):
+            try:
+                self._history_facts(now, report)
+            except Exception as error:  # noqa: BLE001 — one housekeeping part never stops another
+                report["errors"].append(f"meta history facts: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:200]}")
+        return report
+
+    def housekeeping_kinds_step(self, now: float | None = None, *, limit: int = 500) -> dict:
+        """One pass of Meta's hourly kinds-and-carriers cycle (P3 E3.2; ruling [ap:MJHIQZ]):
+        reads the local snapshot once per cycle, builds its compact carrier map and drops the raw nodes immediately,
+        commits inferred kinds in bounded 500-row transactions (stepped across passes when > 500), then reconciles
+        stored carriers in 500-row ``ap``-ordered transactions until exhausted, dropping the in-memory map at end."""
+        now = self.clock() if now is None else now
+        report = {"did": [], "errors": [], "done": False}
+        if self._kinds_cycle is None:
+            try:
+                _, nodes = (self.snapshot or record_kinds.read_snapshot)()
+            except Exception as error:  # noqa: BLE001 — no snapshot means no new judgment or carrier count
+                report["errors"].append(f"meta snapshot: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+                report["done"] = True
+                return report
+            carriers = record_kinds.carrier_map(nodes)
+            remaining: list[dict] = []
+            try:
+                said = record_kinds.backfill_kinds(self.store, snapshot=nodes, archives=False, source="inferred",
+                                                   write_limit=limit)
+                report["errors"].extend(f"meta record kinds: {line}" for line in said["errors"])
+                if said["inserted"]:
+                    report["did"].append(f"meta: {said['inserted']} new record kind(s) inferred")
+                remaining = list(said.get("remaining") or [])
+            except Exception as error:  # noqa: BLE001 — carrier information is still reconciled if typing failed
+                report["errors"].append(f"meta record kinds: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:200]}")
+            self._kinds_cycle = {"carriers": carriers, "remaining": remaining, "after": None,
+                                 "now": now, "reconciled": 0}
+            return report
+
+        cycle = self._kinds_cycle
+        if cycle["remaining"]:
+            chunk = cycle["remaining"][:limit]
+            cycle["remaining"] = cycle["remaining"][limit:]
+            try:
+                inserted = record_kinds.put_kinds_step(self.store, chunk)
+                if inserted:
+                    report["did"].append(f"meta: {inserted} new record kind(s) inferred")
+            except Exception as error:  # noqa: BLE001 — carrier information is still reconciled if typing failed
+                cycle["remaining"] = []
+                report["errors"].append(f"meta record kinds: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:200]}")
+            return report
+
+        try:
+            count, after, exhausted = record_kinds.reconcile_carriers_step(
+                self.store, cycle["carriers"], now=cycle["now"], after=cycle["after"], limit=limit)
+        except Exception as error:  # noqa: BLE001 — a carrier change or unread count never stops the keeper
+            self._kinds_cycle = None
+            report["errors"].append(f"meta carriers: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+            report["done"] = True
+            return report
+        cycle["after"] = after
+        cycle["reconciled"] += count
+        if exhausted:
+            total = cycle["reconciled"]
+            self._kinds_cycle = None
+            if total:
+                report["did"].append(f"meta: {total} record carrier count(s) reconciled")
+            report["done"] = True
+        return report
+
+    def housekeeping(self, now: float | None = None) -> dict:
+        """Full hourly session prune, History facts, and first-sight kinds plus carrier counts from one local
+        snapshot, never Workflowy. Each write commits in bounded 500-row steps; the keeper invokes each piece and step
+        in its own pass."""
         now = self.clock() if now is None else now
         report = {"did": [], "errors": []}
         try:
@@ -455,30 +536,15 @@ class Meta:
                 report["did"].append(f"meta: {pruned} old session row(s) pruned")
         except Exception as error:  # noqa: BLE001 — one housekeeping part never stops another
             report["errors"].append(f"meta prune: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
-        if index.present(self.store):   # §3.3: History's captured and forgotten facts, past their cursor
-            try:
-                self._history_facts(now, report)
-            except Exception as error:  # noqa: BLE001 — one housekeeping part never stops another
-                report["errors"].append(f"meta history facts: {type(error).__name__}: "
-                                        f"{' '.join(str(error).split())[:200]}")
-        try:
-            _, nodes = (self.snapshot or record_kinds.read_snapshot)()
-        except Exception as error:  # noqa: BLE001 — no snapshot means no new judgment or carrier count
-            report["errors"].append(f"meta snapshot: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
-            return report
-        try:
-            said = record_kinds.backfill_kinds(self.store, snapshot=nodes, archives=False, source="inferred")
-            report["errors"].extend(f"meta record kinds: {line}" for line in said["errors"])
-            if said["inserted"]:
-                report["did"].append(f"meta: {said['inserted']} new record kind(s) inferred")
-        except Exception as error:  # noqa: BLE001 — carrier information is still reconciled if typing failed
-            report["errors"].append(f"meta record kinds: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
-        try:
-            count = record_kinds.reconcile_carriers(self.store, nodes, now=now)
-            if count:
-                report["did"].append(f"meta: {count} record carrier count(s) reconciled")
-        except Exception as error:  # noqa: BLE001 — a carrier change or unread count never stops the keeper
-            report["errors"].append(f"meta carriers: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+        hist = self.housekeeping_history(now)
+        report["did"].extend(hist["did"])
+        report["errors"].extend(hist["errors"])
+        while True:
+            step = self.housekeeping_kinds_step(now)
+            report["did"].extend(step["did"])
+            report["errors"].extend(step["errors"])
+            if step["done"]:
+                break
         return report
 
     # @beacon[
@@ -822,13 +888,14 @@ class Meta:
     #   id=engine-meta@_owners,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Build the shared ownership ladder from recorded registry bindings, typed launch metadata and linked ancestors. Cold reads may fetch missing ancestors from their backends through the bounded link walk; indexed passes do not. Conflicting facts remain problems, and titles never establish program ownership.,
+    #   comment=Build the shared ownership ladder from recorded registry bindings, typed launch metadata and linked ancestors. Cold reads may fetch missing ancestors through the bounded link walk, converting them with this Meta's store and watch reader; indexed passes do not. Conflicting facts remain problems, and titles never establish program ownership.,
     # ]
     def _owners(self, rows: dict[str, dict], *, roots: dict[str, list] | None = None,
                 fetch: bool = False) -> rules.RunningOwners:
         """The ownership ladder over ``rows`` (``{id: row}``), their linked ancestors (the index's; with ``fetch``, read
         from their backend when the index lacks them) and every program's registry bindings: the index's, overlaid by
-        ``roots`` (``{handle: registry rows}`` read now). The step and the cold reads judge a session by it alike."""
+        ``roots`` (``{handle: registry rows}`` read now). The step and cold reads judge a session by it alike; fetched
+        rows keep this Meta's store and watch reader."""
         sessions = {sid: row.get("facts") or {} for sid, row in rows.items()}
         pending = {p for f in sessions.values() for p in rules.links(f)} - set(sessions)
         for _ in range(LINK_DEPTH):
@@ -838,7 +905,7 @@ class Meta:
             for parent in sorted(pending - set(found)) if fetch else ():
                 got = _quiet(lambda p: self._port(rules.backend_of(p)).session(p), parent)
                 if got:      # an unread parent: the ladder says so (session/parent absent)
-                    found[parent] = _row_of(rules.backend_of(parent), got).get("facts") or {}
+                    found[parent] = _row_of(rules.backend_of(parent), got, store=self.store, meta=self).get("facts") or {}
             sessions.update(found)
             pending = {p for f in found.values() for p in rules.links(f)} - set(sessions)
         registries = {p["handle"]: (p.get("name"), p.get("registry") or []) for p in index.programs(self.store)}
@@ -1790,7 +1857,7 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@program,
-    #   slice_labels=opc-engine,opc-program-core,
+    #   slice_labels=opc-engine,opc-program-core,opc-addressing,
     #   kind=ast,
     #   comment=Read one program from the index or its sources when fresh or unindexed. Join indexed members, freshly discovered sessions and History-pruned members through shared ownership rules, with linked-index coverage qualifying cold membership. Return records, tenures, legs and optional shape without persisting fresh source answers.,
     # ]
@@ -2057,7 +2124,8 @@ class Meta:
     def _fresh_on_socket(self, socket: str) -> tuple[list[dict], dict]:
         """The sessions every offered backend holds on this socket now, judged by the one ladder → (rows, each
         backend's typed coverage entry: ``ok`` or ``silent``). A handle with no ``[ap:]`` core names none
-        (``rules.socket_core``): no backend is asked, and the coverage says why."""
+        (``rules.socket_core``): no backend is asked, and the coverage says why. Row conversions keep this Meta's
+        store and watch reader, never a default live reader."""
         if rules.socket_core(socket) is None:
             return [], {"sessions": coverage_entry("none_named", why=NO_SOCKET_CORE)}
         out, read = [], {}
@@ -2071,7 +2139,7 @@ class Meta:
             except Exception as error:  # noqa: BLE001 — that backend reads silent for this answer
                 read[backend] = coverage_entry("silent", why=type(error).__name__, fresh=True)
                 continue
-            out.extend(_row_of(backend, s) for s in found)
+            out.extend(_row_of(backend, s, store=self.store, meta=self) for s in found)
         owners = self._owners({r["id"]: r for r in out}, fetch=True) if out else None
         for r in out:
             _own(r, owners.owner(r["id"]))
@@ -2081,7 +2149,7 @@ class Meta:
     #   id=engine-meta@_fresh_program,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Read one program from its records and all three backend selections, then join indexed, registry-bound and linked sessions through the shared ownership ladder; the program view subsequently adds History members. Missing registry sessions and ancestors can require exact-id reads. Read at most FRESH_NOTES open-leg notes, preserving coverage for unavailable evidence. Fresh source answers never write the index.,
+    #   comment=Read one program from its records and all three backend selections, then join indexed, registry-bound and linked sessions through the shared ownership ladder; every row conversion uses this Meta's store and watch reader, never a new live reader. The program view subsequently adds History members. Missing registry sessions and ancestors can require exact-id reads. Read at most FRESH_NOTES open-leg notes, preserving unavailable coverage. Fresh source answers never write the index.,
     # ]
     def _fresh_program(self, handle: str) -> dict:
         """One program from its sources now: its root and registry, its legs (every listed socket over its index row and
@@ -2089,7 +2157,7 @@ class Meta:
         launch stamps name on both backends, the sessions its registry binds (read by id) and the index's members, each
         judged by the one ladder (``_owners``, with this registry) as the step judges it. Its row's records, waits,
         milestones and stop included (U04), are ``_program_row``'s over this read's card, the index row's records its
-        previous. Nothing is written."""
+        previous. Row conversions use this Meta's store and watch reader. Nothing is written."""
         read = {}
         try:
             root = self.feeds["records"].root(handle)
@@ -2100,7 +2168,7 @@ class Meta:
         for backend in BACKENDS:
             try:
                 for s in self._port(backend).select("program", handle):
-                    row = _row_of(backend, s)
+                    row = _row_of(backend, s, store=self.store, meta=self)
                     rows[row["id"]] = row
                 read[backend] = coverage_entry("ok", fresh=True)
             except _feeds.FeedUnsupported as why:   # not offered: record explicitly so cold never_read is never left behind
@@ -2128,7 +2196,7 @@ class Meta:
             known = index.session(self.store, sid)
             if known is None:
                 got = _quiet(lambda s: self._port(backend).session(s), sid)
-                known = _row_of(backend, got) if got else None
+                known = _row_of(backend, got, store=self.store, meta=self) if got else None
             if known:     # an unstamped Conductor is a member by its binding, as on the index
                 rows[sid] = known
         # the sessions the index links to these (a child by its parent, transitively): the step judged a child once,
@@ -2530,7 +2598,7 @@ def _gone(sid: str, backend: str) -> dict:
 
 # @beacon[
 #   id=engine-meta@_state,
-#   slice_labels=opc-seat-lifecycle,
+#   slice_labels=opc-seat-lifecycle,opc-addressing,
 #   kind=ast,
 #   comment=Project Meta session rows into ended, busy, waiting, idle or UNKNOWN. Silent coverage is unknown for every backend; not-offered coverage is unknown specifically for Antigravity. Native rows delegate to _agy_state; non-native unread phases remain unknown rather than idle.,
 # ]
@@ -2556,7 +2624,7 @@ def _state(row: dict | None, coverage: dict | None = None) -> Reading:
 
 # @beacon[
 #   id=engine-meta@_agy_state,
-#   slice_labels=opc-seat-lifecycle,
+#   slice_labels=opc-seat-lifecycle,opc-addressing,
 #   kind=ast,
 #   comment=Project Antigravity stored cards into Meta state: archived or missing records end; gone owners remain busy without positively released occupancy, otherwise settled done ends and faults need attention. Owned waiting, attention and unknown stay distinct from busy and idle. These are stored source facts, not a fresh process-exit observation.,
 # ]
@@ -2635,10 +2703,19 @@ def _whole(floor) -> str:
     return "whole from the beginning" if n == 0 else f"whole since {_iso(n / 1000)}" if n else "not known whole"
 
 
+# @beacon[
+#   id=engine-meta@calling_session,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Reads the calling session id across all three runtimes: CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID, or OPENCODE_SESSION_ID.,
+# ]
 def calling_session() -> str | None:
-    """The session this process runs in, as its runtime names it (CC_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID): the
-    one reading of "the caller" (``session(None)``, the Switchboard's waits)."""
-    return os.environ.get("CC_CONTEXT_EXECUTION_ID") or os.environ.get("OPENCODE_SESSION_ID") or None
+    """The session this process runs in, as its runtime names it (CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID,
+    OPENCODE_SESSION_ID): the one reading of "the caller" (``session(None)``, the Switchboard's waits)."""
+    return (os.environ.get("CC_CONTEXT_EXECUTION_ID")
+            or os.environ.get("AGY_CONTEXT_EXECUTION_ID")
+            or os.environ.get("OPENCODE_SESSION_ID")
+            or None)
 
 
 def _core(value) -> str | None:

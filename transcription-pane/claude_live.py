@@ -39,6 +39,7 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 # The host's own reconnect rule (stdlib only, never the host process): pane and host agree.
 from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
+from claude_headless.agy_delivery_evidence import result_frame  # noqa: E402
 from claude_headless import errors as host_errors, rows as host_rows  # noqa: E402
 from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_status,
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
@@ -1825,7 +1826,7 @@ def normalize_agy_record(record):
 
 
 def _agy_url_epoch(raw_epoch):
-    """Deterministic URL/validator-safe fileEpoch derived from Host's `agy-rows/1:...` epoch."""
+    """Deterministic URL/validator-safe fileEpoch derived from Host's `agy-rows/2:...` epoch."""
     if not isinstance(raw_epoch, str) or not raw_epoch:
         return 'agy1_empty'
     return 'agy1_' + hashlib.sha256(raw_epoch.encode('utf-8')).hexdigest()[:32]
@@ -4854,8 +4855,20 @@ class ClaudeFacade:
         # Host summaries are projected atomically with the page. Native server seam remains.
         return result.get('source') == 'host'
 
-    def _agy_event(self, execution, epoch, row):
-        """Project one stored Host Antigravity conversation row into the shared App event record."""
+    # @beacon[
+    #   id=opc-manager@ClaudeFacade._agy_event,
+    #   slice_labels=opc-manager,opc-pane,opc-conversation,
+    #   kind=ast,
+    #   comment=Adapt one stored native Host row to the shared grammar: Host calls become shared calls with agy-call refs and permanent keys through stamp_row; a positively identified injected BEGIN TOOL RESULT DATA frame gets empty text and toolResults=1 so desktop folds it cleanly like Claude tool-result records and phone hides it; thinking and orphanResults stay empty. Never reclassifies native types.,
+    # ]
+    def _agy_event(self, execution, generation, epoch, row):
+        """Adapt stored Host calls and exact injected frames, preserving row identity and permanent keys.
+
+        The Host owns kind and status. Only a whole codec frame in a SYSTEM_SDK meta row loses its
+        App text and sets toolResults=1 (folding away silently on desktop because its verified original
+        body rides on its originating tool call); unrelated metadata, thinking and orphan-result shapes
+        retain their existing rules.
+        """
         raw_kind = row.get('kind')
         if raw_kind == 'meta':
             kind = 'metadata'
@@ -4867,6 +4880,19 @@ class ClaudeFacade:
         text = row.get('text') if isinstance(row.get('text'), str) else ''
         text_bytes = row.get('textBytes') if type(row.get('textBytes')) is int else len(text.encode('utf-8'))
         origin_kind = row.get('native_type') if isinstance(row.get('native_type'), str) and row.get('native_type') else None
+        is_injected_frame = (
+            raw_kind == 'meta' and origin_kind == 'USER_INPUT' and row.get('native_source') == 'SYSTEM_SDK'
+            and result_frame(text, row.get('native_session_id')) is not None
+        )
+        if is_injected_frame:
+            text, text_bytes = '', 0
+        calls = []
+        for call in row.get('calls') or ():
+            calls.append({key: call[key] for key in ('block', 'id', 'name', 'inputBytes', 'previewData')})
+            calls[-1].update(
+                callRef=self._ref('agy-call', (execution, generation, epoch, row['native_session_id'],
+                                              row['step_index'], row['uuid'], call['block'], call['id'])),
+                outputBytes=call['outputBytes'], status=call['status'], time=row.get('time'), resultTime=None)
         event = {
             'recordRef': self._ref('record', (execution, epoch, row['uuid'])),
             'seq': row['seq'],
@@ -4881,13 +4907,15 @@ class ClaudeFacade:
             'model': row.get('model'),
             'partial': False,
             'isMeta': is_meta,
-            'calls': [],
+            'calls': calls,
             'orphanResults': [],
             'thinking': [],
             'source': 'host',
             'backend': 'antigravity',
             'provenance': 'host-agy-stored',
         }
+        if is_injected_frame:
+            event['toolResults'] = 1
         if origin_kind:
             event['originKind'] = origin_kind
         if isinstance(row.get('native_source'), str) and row['native_source']:
@@ -4900,8 +4928,19 @@ class ClaudeFacade:
         event.update(conversation_rows.make_row_record(event))
         return event
 
+    # @beacon[
+    #   id=opc-manager@ClaudeFacade._agy_events,
+    #   slice_labels=opc-manager,opc-pane,opc-conversation,
+    #   kind=ast,
+    #   comment=Page stored native Host events with a separate state lookup that never wakes. One Host row is one App event; Host seq and UUID are kept; tail-open walks Host 1 MiB page cuts to the true newest tail; cursors are epoch-bound and continuations byte-limited. eventUpdates stay empty: resident rows are not refreshed and later reads may show changed call enrichment.,
+    # ]
     def _agy_events(self, *, execution, generation, scope, targetRef, archived, leafRef, fileEpoch, cursor, fromSeq):
-        """Render one stored Antigravity conversation page through the single facade; never wakes or resumes."""
+        """Page stored rows one for one; separate state lookup never wakes or resumes execution.
+
+        Host seq, UUID and epoch-bound continuation rules are preserved. Tail-open follows Host
+        1 MiB page continuations to reach the newest tail without skipping rows. Resident rows
+        receive no updates; a later page read can show different retained-evidence call enrichment.
+        """
         if scope != 'main':
             raise ReaderError(400, 'schema', 'Antigravity conversations expose only the main scope')
         state = (self._authority_state(execution, generation, archived)
@@ -4934,6 +4973,24 @@ class ClaudeFacade:
                     raise ReaderError(404, 'missing', 'registered Antigravity conversation unavailable')
             else:
                 start = 0
+            # Host events pages cap at 1 MiB (e.g. a burst of large injected frames): follow
+            # same-epoch continuations so tail_open reaches the true newest rows (total - 1).
+            tail_rows = list(page.get('rows') or ())
+            tail_epoch = page.get('epoch')
+            last_off = start
+            while (page.get('has_more') and type(page.get('next_offset')) is int
+                   and last_off < page['next_offset'] < total):
+                last_off = page['next_offset']
+                more_page = self._call('antigravity', operation='events', execution_id=execution,
+                                       offset=last_off, limit=PAGE_EVENTS)
+                if not isinstance(more_page, dict) or more_page.get('epoch') != tail_epoch:
+                    break
+                batch = list(more_page.get('rows') or ())
+                if not batch:
+                    break
+                tail_rows.extend(batch)
+                page = more_page
+            page = {**page, 'rows': tail_rows}
         else:
             req_offset = start if cursor else (fromSeq or 0)
             page = self._call('antigravity', operation='events', execution_id=execution,
@@ -4955,7 +5012,7 @@ class ClaudeFacade:
         events, used, end = [], 0, start
         ordered_rows = reversed(raw_rows) if tail_open else raw_rows
         for raw in ordered_rows:
-            row = self._agy_event(execution, epoch, raw)
+            row = self._agy_event(execution, generation, epoch, raw)
             size = len(json.dumps(row, ensure_ascii=False).encode())
             if size > PAGE_LIMIT - 64 * 1024:
                 row = self._limit_event(row, size)
@@ -4967,7 +5024,7 @@ class ClaudeFacade:
             end = row['seq'] + 1
         if tail_open:
             events.reverse()
-            end = limit_total
+            end = (events[-1]['seq'] + 1) if events else start
         more = end < limit_total
         pinned_revision = leaf_boundary if (targetRef and leaf_boundary is not None and mode != 'delta') else total
         leaf = self._ref('leaf', (execution, epoch, scope, limit_total, pinned_revision))
@@ -5562,7 +5619,7 @@ class ClaudeFacade:
             if not found:
                 found = raw.get('uuid') == before
                 continue
-            event = self._agy_event(execution, epoch, raw)
+            event = self._agy_event(execution, generation, epoch, raw)
             if event['textBytes'] > BODY_LIMIT:
                 exclusions.append({'uuid': event['uuid'], 'kind': 'body_limit', 'reason': 'body-limit'})
                 continue
@@ -5722,16 +5779,51 @@ class ClaudeFacade:
             raise ReaderError(409, 'ambiguous', 'host call witness unavailable')
         return idx, matches[0][0], matches[0][1]
 
+    def _agy_call(self, callRef, fileEpoch):
+        """Resolve one native call's fixed handle identity through the stored Host tool_step owner."""
+        identity = self._get_live(callRef, 'agy-call')
+        execution, generation, epoch, native, step, uid, block, callid = identity
+        if fileEpoch != epoch:
+            raise ReaderError(409, 'stale-epoch', 'host call epoch mismatch')
+        response = self._call('antigravity', operation='tool_step', execution_id=execution,
+                              native_session_id=native, step_index=step, block=block)
+        if response is None:
+            raise ReaderError(404, 'missing', 'registered Antigravity tool step unavailable')
+        if _agy_url_epoch(response['epoch']) != epoch:
+            raise ReaderError(409, 'stale-epoch', 'host call epoch changed; reselect')
+        if response['uuid'] != uid or response['call']['id'] != callid:
+            raise ReaderError(409, 'ambiguous', 'host call witness unavailable')
+        return identity, response
+
     @reader_operation
     # @beacon[
     #   id=opc-pane@ClaudeFacade.witness,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-manager,
     #   kind=ast,
-    #   comment=Build call witness identity by directly reading and validating the retained raw creating frame at row['origin'] (with row['origin_hash']) via _validated_raw, even after every block of a streamed row is finalized and deltas are collected; missing raw surfaces coded raw_unavailable.,
+    #   comment=Build call witness identity: Claude calls by directly reading and validating the retained raw creating frame at row['origin'] (with row['origin_hash']) via _validated_raw, even after every block of a streamed row is finalized and deltas are collected (missing raw surfaces coded raw_unavailable); Antigravity agy-call refs from the stored Host tool_step read with the committed line digest as recordHash.,
     # ]
     def witness(self, callRef, fileEpoch):
+        """Read the existing Claude raw-frame witness or a native tool step's stored Host witness."""
         if not self._has_live(callRef):
             return None
+        with self.maps_lock:
+            kind = self.handles[callRef][0]
+        if kind == 'agy-call':
+            handle, response = self._agy_call(callRef, fileEpoch)
+            execution, generation, epoch, native, step, uid, block, callid = handle
+            call = response['call']
+            identity = {
+                'storeRef': self.store_ref, 'sessionRef': self._ref('session', (execution, generation)),
+                'scopeRef': self._ref('scope', (execution, generation, 'main')),
+                'leafRef': self._ref('call-leaf', (execution, epoch, uid)),
+                'leafUuid': uid, 'recordUuid': uid,
+                'recordRef': self._ref('record', (execution, epoch, uid)),
+                'sessionUuid': execution[4:], 'scope': 'main', 'recordHash': response['recordSha256'],
+                'blockIndex': block, 'callId': callid, 'callRef': callRef, 'fileEpoch': epoch,
+            }
+            return envelope(identity=identity, callRef=callRef, fileEpoch=epoch, rowSource='host',
+                            toolName=call['name'], source='host', sessionTitle=execution,
+                            workspaceName='host-owned', provenance='host-agy-stored')
         idx, row, call = self._call_row(callRef, fileEpoch)
         # Reopen immutable origin, not a mutable final hash in mailbox identity.
         with self._evict_on_not_retained(idx):
@@ -5752,14 +5844,36 @@ class ClaudeFacade:
     @reader_operation
     # @beacon[
     #   id=opc-pane@ClaudeFacade.snapshot,
-    #   slice_labels=opc-rows,
+    #   slice_labels=opc-rows,opc-manager,
     #   kind=ast,
-    #   comment=Read one selected call's exact raw input and joined model-facing output. Unfinished input needs every retained stream fragment; finalized input uses its witnessed final block. Retired partial cursors raise typed event_not_retained (409 stale-epoch) for ordinary reselect without fallback loops or transcript substitution; missing raw raises coded raw_unavailable.,
+    #   comment=Read one selected call's exact raw input and joined model-facing output for Inspect, phone tool bars, call stars and note context: Claude through stored or replayed raw witnesses (retired partial cursors raise event_not_retained, missing raw raises raw_unavailable); Antigravity through stored Host tool_step with backend='antigravity', provenance='host-agy-stored', canonical original input, committed or SHA-256-verified retained original output, and liveState from stored state.,
     # ]
     def snapshot(self, callRef, fileEpoch):
-        """Read one selected call's exact input/output through the existing parser, with optional frame hints."""
+        """Read a selected Claude call or native tool step through the one shared snapshot seam.
+
+        Native input is canonical original callback arguments when proved; output is committed or a
+        verified retained original, never a model-receipt claim. Emits backend='antigravity' so phone
+        /m tool-record reads and the desktop Tool Inspector share the exact snapshot without mismatch.
+        """
         if not self._has_live(callRef):
             return self.history.snapshot(callRef, fileEpoch)
+        with self.maps_lock:
+            kind = self.handles[callRef][0]
+        if kind == 'agy-call':
+            handle, response = self._agy_call(callRef, fileEpoch)
+            execution, generation = handle[:2]
+            if response['bodyLimit']:
+                raise ReaderError(413, 'body-limit', 'combined stored host snapshot exceeds 8 MiB; not cropped')
+            call = response['call']
+            inp, out = response['input'], response['output']
+            counts = [len(value.encode('utf-8')) if value is not None else None for value in (inp, out)]
+            return envelope(backend='antigravity', callRef=callRef, fileEpoch=fileEpoch, input=inp, output=out,
+                diff=None, rowSource='host', inputBytes=counts[0], outputBytes=counts[1],
+                status=call['status'], inputAvailability='stored' if inp is not None else 'missing',
+                outputAvailability='stored' if out is not None else call['status'],
+                caption='stored', artifactRef=None, inputFinal=True, live=True, terminal=True,
+                liveState=self._live_state(self._state(execution, generation)), time=response['time'],
+                resultTime=None, provenance='host-agy-stored', outputProvenance=response['outputProvenance'])
         with self.history_lock:
             idx, row, call = self._call_row(callRef, fileEpoch)
             if not isinstance(idx, RowsIndex):

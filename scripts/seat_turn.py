@@ -228,12 +228,13 @@ def _stored_evidence(session: str, current: dict, *, host=None, record=None, rec
 #   id=seat-turn@read_state,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Resolve backend handles into canonical identity and one stored-card TurnEnd without prose matching or an OpenCode session-list fetch; malformed or ambiguous handles raise HandleError and unavailable cards remain unknown. State and info share this path.,
+#   comment=Resolve backend handles into canonical identity and one stored-card TurnEnd without prose matching or an OpenCode session-list fetch; malformed or ambiguous handles raise HandleError (including Neon's prefix_ambiguous), prefix_not_found is gone, and unavailable cards remain unknown. State and info share this path.,
 # ]
 def read_state(handle: str, *, host=None) -> tuple[str, str, TurnEnd]:
     """Resolve ``handle`` across all three backends without word-matching prose or OpenCode full-list fetches.
 
     Returns ``(canonical_id, backend, turn)`` or raises :class:`HandleError` ONLY for malformed/ambiguous handles.
+    Neon's host prefix codes retain the existing ambiguous-handle and gone outcomes.
     """
     import oc_backend
     from claude_headless.errors import EXECUTION_NOT_FOUND
@@ -257,9 +258,10 @@ def read_state(handle: str, *, host=None) -> tuple[str, str, TurnEnd]:
             conn = host or oc_agy.connect(wait=False)
             eid = oc_agy.resolve_id(h, conn)
         except oc_backend.SeatError as e:
-            if e.code in ("invalid_handle", "ambiguous_handle"):
-                raise HandleError(e.code, str(e)) from None
-            if e.code == EXECUTION_NOT_FOUND and not e.lost:
+            if e.code in ("invalid_handle", "ambiguous_handle", "prefix_ambiguous"):
+                category = "ambiguous_handle" if e.code == "prefix_ambiguous" else e.code
+                raise HandleError(category, str(e)) from None
+            if e.code in (EXECUTION_NOT_FOUND, "prefix_not_found") and not e.lost:
                 return h, "antigravity", TurnEnd("gone", reasons=(str(e),))
             return h, "antigravity", TurnEnd("unknown", reasons=(str(e),))
         except OSError as e:

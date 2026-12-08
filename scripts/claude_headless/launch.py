@@ -66,9 +66,9 @@ ROLE_POLICY_PATH = PROFILE_PATH.with_name("claude-headless-roles.json")
 
 # @beacon[
 #   id=claude-headless@role_policy,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Validates repository persona and built-in tool choices per role; stored generations retain their original policy on resume.,
+#   comment=Validates repository persona and built-in tool choices per role from startup-pinned config/claude-headless-roles.json (schema-coupled to collector_envelope); stored generations retain their original policy on resume.,
 # ]
 def role_policy(role: str, source: Path | None = None) -> dict:
     """Repository-owned tool/persona policy; resumes retain their original launch choices."""
@@ -187,11 +187,15 @@ _CLAUDE_PARENT_ENV_NAMES = (
     "CLAUDE_CODE_CHILD_NOTES_DIR",
     "CLAUDE_CODE_ENTRYPOINT",
     "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_CODE_RESUME_SOURCE_ALIVE",  # one fork's own boundary; the host sets it on that fork alone (fork_notice.py)
     "CLAUDE_CODE_SESSION_ATTENDED",
     "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_STARTER_MAY_HOLD_CONNECTOR_FILE",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+    "CLAUDE_CODE_STARTER_SAVES_NOTHING",
     "CLAUDE_EFFORT",
     "CLAUDE_PID",
 )

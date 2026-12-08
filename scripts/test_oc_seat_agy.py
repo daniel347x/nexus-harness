@@ -27,7 +27,7 @@ ALIAS, SOCKET, PROGRAM = "quick-neon-xhigh", "[ap:JOB001]", "[ap:ROOT01]"
 
 class RecordingHost:
     """Exact ABI fake with distinct registration, admission and native consumption."""
-    health = {"protocol_version": 1, "antigravity_interface": 1, "antigravity_operations": ["changes"]}
+    health = {"protocol_version": 1, "antigravity_interface": 1, "antigravity_operations": ["changes", "resolve"]}
 
     def __init__(self):
         self.calls, self.rows, self.receipts, self.writes = [], {}, {}, []
@@ -69,7 +69,14 @@ class RecordingHost:
                 self.lose_launch = False
                 raise oc_backend.SeatError("Registration reply lost", 5, lost=True)
             return self.rows[eid]
-        if op == "changes":  # the stored feed, one page per call (a prefix resolve pages it)
+        if op == "resolve":
+            assert set(params) == {"prefix"}
+            matches = [eid for eid in self.rows if eid[4:].replace("-", "").startswith(params["prefix"])][:2]
+            if len(matches) != 1:
+                raise oc_backend.SeatError("The prefix is ambiguous" if matches else "No prefix matches",
+                                          code="prefix_ambiguous" if matches else "prefix_not_found")
+            return {"execution_id": matches[0]}
+        if op == "changes":  # the stored feed, one page per call
             assert set(params) == {"since", "limit"}
             ids = sorted(self.rows)
             page = ids[params["since"]:params["since"] + params["limit"]]
@@ -77,6 +84,8 @@ class RecordingHost:
             return {"rows": [self.rows[i] for i in page], "has_more": more,
                     "version": params["since"] + len(page) if more else len(ids)}
         if op == "list":
+            if not params:
+                raise oc_backend.SeatError("An unfiltered list needs a filter", code="unfiltered_list")
             assert set(params) <= {"socket", "execution_ids"} and params, "never an unfiltered list"
             return [r for r in self.rows.values() if
                     (not params.get("socket") or oc_backend.same_socket(r.get("socket"), params["socket"])) and
@@ -302,6 +311,14 @@ def test_start_quick_agy_socket_result_false_omits_result_instructions(host):
     assert json.loads(row["labels"]["result_boundary"]) == first["result_boundary"]
 
 
+def test_fresh_quick_map_levels_reach_the_native_first_message(host):
+    assert oc_seat.main(["quick", "--agent", ALIAS, "--socket", SOCKET, "--program", PROGRAM,
+                         "--map", "[ap:MAP001]", "--map-levels", "1", "--row", "IMPL.primary", "--no-wait"]) == 0
+    first = json.loads(oc_seat.first_input_path(eid_of(host)).read_text())
+    assert ("Your Project Map is [ap:MAP001], at reading level 1 only: render it in full once before you act; its "
+            "standing rules bind you. Go no deeper unless your prompt asks.") in first["text"]
+
+
 def test_backend_resume_capability_fact():
     assert oc_seat.backend_supports_resume("ses_abc123") is True
     assert oc_seat.backend_supports_resume("cc-00000000-1111-2222-3333-444444444444") is True
@@ -330,11 +347,15 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch):
     assert host.writes[0]["message_uuid"] == first["message_id"]
     assert host.writes[0]["stamp"] == first["stamp"]
     assert len(host.writes) == 1
-    assert "registered" in capsys.readouterr().out
+    start_out = capsys.readouterr().out
+    assert f"⚡ QUICK WORKER {eid}" in start_out and "durable admission" not in start_out
 
     assert oc_seat.main(["info", eid]) == 0
     info = capsys.readouterr().out
-    assert "native-not-the-host-uuid" in info and "No completed native invocation" in info
+    assert "No completed native invocation" in info and "--- diagnostics ---" not in info
+    assert oc_seat.main(["info", eid, "--diagnostics"]) == 0
+    diag = capsys.readouterr().out
+    assert "native-not-the-host-uuid" in diag and "--- diagnostics ---" in diag
     assert oc_seat.main(["wait", eid, "--max", "0"]) == 2
     assert f"{oc_doorbell.SEAT} wait {eid} --max 3000" in capsys.readouterr().out
     assert oc_seat.main(["socket", SOCKET]) == 0
@@ -442,7 +463,7 @@ def test_required_incomplete_delivery_is_never_success(host, delivery_state, cap
         {"result_id": "result-1", "tool_call_id": "call-1", "source_bytes": 323239,
          "state": delivery_state, "reason": "No consuming invocation proof"}]})
     assert oc_seat.main(["wait", eid, "--max", "0"]) == 4
-    assert oc_seat.main(["info", eid]) == 0
+    assert oc_seat.main(["info", eid, "--diagnostics"]) == 0
     output = capsys.readouterr().out
     assert delivery_state in output and "call-1" in output and "323239" in output
 
@@ -842,21 +863,18 @@ def test_p22_agy_seat_state_and_single_read_info(host, capsys):
     assert json.loads(capsys.readouterr().out.strip())["phase"] == "unknown"
 
 
-def test_no_caller_asks_the_host_for_every_neon_session_at_once(host):
-    """Stop-gap (quick job I4WXPW): an agy- prefix resolve pages the stored `changes` feed, a program read is `select`
-    only (a host without it is refused), and an unfiltered `list` is refused before it reaches the host."""
+def test_prefix_and_program_reads_do_not_walk_the_inventory(host):
+    """H1: prefix resolution is one keyed request, program reads use select, and the host refuses an unfiltered list."""
     eid = launch()
     for _ in range(4):
         other = "agy-" + str(uuid.uuid4())
         host.rows[other] = {**host.rows[eid], "execution_id": other}
     before = len(host.calls)
     assert oc_agy.resolve_id(eid[:12], host) == eid
-    assert {op for op, _ in host.calls[before:]} == {"changes"}
-    assert sorted(r["execution_id"] for r in oc_agy.changed_cards(host, page=2)) == sorted(host.rows)
-    assert [p["since"] for op, p in host.calls[-3:] if op == "changes"] == [0, 2, 4]
+    assert host.calls[before:] == [("resolve", {"prefix": eid[4:12]})]
     with pytest.raises(oc_backend.SeatError, match="unfiltered"):
         oc_agy.records(host)
     with pytest.raises(oc_backend.SeatError, match="select") as refused:
         oc_agy.select(host, "program", PROGRAM)
     assert refused.value.exit_code == oc_backend.EXIT_NO_HOST
-    assert not [op for op, _ in host.calls[before:] if op in ("list", "select")]
+    assert [op for op, _ in host.calls[before:]] == ["resolve", "list"]

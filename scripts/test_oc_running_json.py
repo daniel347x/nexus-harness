@@ -347,6 +347,8 @@ def shell_running_world(monkeypatch):
     monkeypatch.setattr(oc_client, "oc_running_shells", lambda: {"ses_wait": [{"id": "sh_wait"}]})
     monkeypatch.setattr(oc_view_now, "db_sessions", lambda *a: list(sessions))
     monkeypatch.setattr(oc_claude_view, "inventory", lambda: {"ok": True, "sessions": [], "status": {}, "note": ""})
+    monkeypatch.setattr(oc_view_now, "agy_inventory",
+                        lambda **k: {"status": "ok", "sessions": [], "status_map": {}, "note": ""})
     monkeypatch.setattr(R, "proxy_states", lambda: {})
     monkeypatch.setattr(R, "running_pool_labels", lambda sessions: {})
     monkeypatch.setattr(A, "resolve_pool_context", lambda: {"chatgpt_active": "work", "plan_labels": {}})

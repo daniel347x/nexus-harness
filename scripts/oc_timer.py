@@ -65,9 +65,9 @@ def parse_duration(text: str) -> int:
 
 # @beacon[
 #   id=oc-timer@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Plain one-shot timers: sleep, print one line, exit 0; labels accept the shared literal file/stdin form. --check-in prints the watch's current coverage advice on waking. A role's duties remain the engine keeper's, never a timer.,
+#   comment=Plain one-shot local timers: time.sleep inside the calling session's shell instance, print one line, exit 0; --check-in prints watch coverage advice on waking. Standing duties belong to the engine keeper; durable deferred sends across seal/handover belong to Docket.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     from oc_common import prose_flag

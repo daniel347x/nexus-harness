@@ -9,12 +9,17 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 import errno
+import hashlib
 import json
+import re
 import threading
 import time
 import uuid
 
 META_KEY = "workflowy-nexus/invocation"
+# Exact daemon rule (workflowy_mcp/invocations.py:30,139): lowercase canonical nxi1-UUIDv4 with RFC 4122 variant.
+INVOCATION_ID_RE = re.compile(r"nxi1-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
+_ID_RE = INVOCATION_ID_RE
 REPLY_TOO_LARGE = "reply_too_large"  # data.code of the SDK adapter's over-limit reply error
 # The SDK clients report a reply past their SSE event limit as "SSE stream ended without a response", a lost
 # reply to them. A call that loses its reply this way this many times in a row stops instead of retrying forever.
@@ -48,14 +53,57 @@ def capable(initialize_result):
     return isinstance(advertisement, dict) and advertisement.get("protocol") == 1
 
 
-def mint_invocation_id():
+# @beacon[
+#   id=workflowy-invocation@validate_invocation_id,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Validate a canonical nxi1-UUIDv4 invocation_id against the NEXUS daemon's exact pattern and UUID.version == 4 check; raises ValueError before anything hits the wire.,
+# ]
+def validate_invocation_id(invocation_id: str) -> str:
+    """Return canonical ``nxi1-UUIDv4`` unchanged, or raise ValueError before anything hits the wire."""
+    if (not isinstance(invocation_id, str)
+            or not INVOCATION_ID_RE.fullmatch(invocation_id)
+            or uuid.UUID(invocation_id[5:]).version != 4):
+        raise ValueError(
+            f"invalid Workflowy invocation_id {invocation_id!r}: "
+            "expected a canonical nxi1-UUIDv4 (RFC 4122 version 4, variant 8/9/a/b)"
+        )
+    return invocation_id
+
+
+def mint_invocation_id() -> str:
+    """Mint a fresh random canonical nxi1-UUIDv4 for one new logical Workflowy invocation."""
     return f"nxi1-{uuid.uuid4()}"
 
 
+# @beacon[
+#   id=workflowy-invocation@derive_invocation_id,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Derive a deterministic, process-stable canonical nxi1-UUIDv4 from non-empty string key parts via SHA-256 with RFC 4122 version-4 and variant nibbles stamped and validated.,
+# ]
+def derive_invocation_id(key: str, *parts: str) -> str:
+    """Derive a stable canonical ``nxi1-UUIDv4`` from ``key`` and any extra ``parts``.
+
+    Hashes the JSON-encoded tuple with SHA-256, takes 16 bytes, stamps RFC 4122 version 4 and
+    variant bits (8/9/a/b), formats lowercase canonical UUID text, and validates before returning.
+    """
+    tokens = (key, *parts)
+    if not all(isinstance(part, str) and part for part in tokens):
+        raise ValueError("derive_invocation_id requires non-empty string key parts")
+    digest = bytearray(
+        hashlib.sha256(json.dumps(tokens, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).digest()[:16]
+    )
+    digest[6] = (digest[6] & 0x0F) | 0x40
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return validate_invocation_id(f"nxi1-{uuid.UUID(bytes=bytes(digest))}")
+
+
 def arguments(verb, params, invocation_id=None, intent="invoke"):
-    """Copy, never mutate a caller's semantic arguments; preserve string params."""
+    """Copy, never mutate a caller's semantic arguments; preserve string params; validate invocation_id."""
     copied = deepcopy(params) if params is not None else {}
-    if invocation_id:
+    if invocation_id is not None:
+        validate_invocation_id(invocation_id)
         carrier = {"protocol": 1, "invocation_id": invocation_id, "intent": intent}
         if isinstance(copied, str):
             obj = json.loads(copied)
@@ -741,7 +789,7 @@ async def connect_with_retry(open_once, *, client=None, until=None):
 #   id=workflowy-invocation@call_with_recovery,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Both adapters keep one key and sticky recovery across structured session rejections and lost replies; wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row. A client carrying a keeper pass's PassDeadline is the one exception to in-flight work: refused at once while the pass is tripped, else the whole call (waits, sends, pauses, reconnects) ends by its window with WorkflowyUnreachable, outcome unknown when a write may have been sent. Each lost reply about to be re-sent is reported to the client's optional on_lost_reply observer (call, handle, attempt, sent and lost times), visibility only, the retry unchanged.,
+#   comment=Both adapters keep one validated canonical nxi1-UUIDv4 key (caller-supplied keys fail before the wire via validate_invocation_id) and sticky recovery across structured session rejections and lost replies; wrapped typed outcomes retain precedence; observer checks bound only added recovery never in-flight work. A reply too large for the SDK clients is final (ReplyTooLarge): at once when the adapter says so, else after STREAM_ENDED_LIMIT stream-ended losses in a row. A client carrying a keeper pass's PassDeadline is the one exception to in-flight work: refused at once while the pass is tripped, else the whole call (waits, sends, pauses, reconnects) ends by its window with WorkflowyUnreachable, outcome unknown when a write may have been sent. Each lost reply about to be re-sent is reported to the client's optional on_lost_reply observer (call, handle, attempt, sent and lost times), visibility only, the retry unchanged.,
 # ]
 async def call_with_recovery(client, family, verb, params=None, *, invocation_id=None):
     """One key across session rejection/loss; bound added recovery, never framing.
@@ -754,7 +802,7 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
     will be re-sent is reported to the client's ``on_lost_reply`` observer, if it
     has one (_report_lost_reply), and the retry goes on exactly as before.
     """
-    key = invocation_id or mint_invocation_id()
+    key = validate_invocation_id(invocation_id) if invocation_id is not None else mint_invocation_id()
     params = deepcopy(params)  # bind the invocation before any await or caller mutation
     client.last_invocation_id = key
     client.last_result = None

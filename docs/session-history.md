@@ -10,7 +10,7 @@ Neon keys are `antigravity:agy-<host UUID>`. The shared reducer reads committed
 Host conversation pages, also used by live Manager memory, rather than parsing
 native transcripts again. Exact row UUIDs, native clocks and first-source resume
 identity are retained; meta, thinking and injected tool-result bodies are omitted.
-The current native conversation projection carries no tool previews. Its witness
+The native History reduction still carries no tool previews. Its witness
 identifies the Store, conversation epoch, generation and hashed committed prefix;
 an older overlapping capture cannot replace a longer prefix.
 
@@ -232,10 +232,13 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    ledger lacks that is not `reopened` (`program_trim_state`). Workflowy is read
    only for a program with a candidate, once per plan, and the executor's
    recheck reuses that read.
-3. **R3:** nothing in a sealed program may be live or waiting on either backend;
+3. **R3:** nothing in a sealed program may be live or waiting on any backend;
    in a program not sealed, the live conversation itself stays. Claude uses the
    existing busy and owner-proved-gone predicates; OpenCode uses its
-   active-session API.
+   active-session API; Neon uses seam 1's `card/1` phase and closed-with-proof
+   predicate (`process.state == 'absent'`, `process.absence_proved`, and
+   `close.state != 'closing'`), and stays held under R3 until the host
+   advertises both `export_original` and `forget_neon`.
 4. **R4:** the ★ store must be present, readable, parseable and carry `lineage`;
     otherwise every program is held. With that standing, a program's **Keep**
     mark holds a sealed program whole (`program is kept`), and so does its
@@ -797,6 +800,12 @@ drive backup). One gzip tar per conversation, filed by the UTC month of its
   database rows are not copied or rebuilt from those raw streams. After a
   restore, earlier turns come from the transcript and History; the host's row
   view starts again with the next generation.
+- `full-originals/YYYY-MM/antigravity-agy-<uuid>.tar.gz`: the execution's run
+  folder (`run/<uuid>/`: every generation and workspace), its native Antigravity
+  conversation files (`native/conversations/<conversationId>.db` with any `-wal`
+  and `-shm`, and `native/brain/<conversationId>/`; omitted when the execution
+  never got a `native_session_id`), and `agy-records.json` + `agy-events.json`
+  read from P1's `export_original` under one consistent `cut` (no derived rows).
 - Every file carries `manifest.json`: key, backend, program, title,
   `created_at`, `written_at`, the stored witnesses, and each member's source,
   size and SHA-256.
@@ -827,16 +836,22 @@ To bring a trimmed conversation back as live, with its native ids:
 ```sh
 bash scripts/oc.sh history restore opencode:ses_ID
 bash scripts/oc.sh history restore claude:cc-UUID
+bash scripts/oc.sh history restore antigravity:agy-UUID
 ```
 
-Use the key shown in 📦 History (bare `ses_ID` and `cc-UUID` also work). A Claude
+Use the key shown in 📦 History (bare `ses_ID`, `cc-UUID` and `agy-UUID` also work). A Claude
 subagent key restores its main original, including all its subagents. OpenCode
 restores missing ancestors first, then the selected session and its descendants,
 through OpenCode's own import route. Claude restores the transcript, its folder
 and the host run files, then asks the host's `reinstate` verb to lift the tombstone
-or insert the original record. Only `run_dir` and the expected transcript path
-move to those restored locations; cwd, program, labels and other fields stay as
-stored. Nothing is launched and no login is copied.
+or insert the original record. Neon restores its run folder (rebased under
+`<state_root>/antigravity/<uuid>`) and native conversation files under
+`~/.gemini/antigravity-cli/` without replacing existing files, then sends the
+original's `records` (excluding the execution row) and `events` rows in pages
+(at most 200 rows and 1 MiB each) followed by `commit: {record}` to `reinstate`
+(N1.3), printing `resumable` or `readable, not resumable`. Only `run_dir` and
+the expected transcript path move to those restored locations; cwd, program,
+labels and other fields stay as stored. Nothing is launched and no login is copied.
 
 A Claude original without its run folder (the folder was already gone when the
 conversation was trimmed) restores too: the transcript and its folder come back

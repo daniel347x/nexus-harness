@@ -29,6 +29,7 @@ flowchart TB
     subgraph CA["~/.cache/opencode-companion/memory/"]
         IDX[("index.sqlite3, WAL<br/>docs, chunks, FTS5, vec, edges")]
         VEC["vectors/*.npy<br/>one matrix per level and space"]
+        RCH[("desk-rulings.sqlite3, WAL<br/>HEAD:memory/rulings blob cache")]
     end
     MW["MemoryWriter.commit<br/>2 s polls up to 900 s"]
     DESK["oc.sh desk rule, fate, finish,<br/>explain, mode"]
@@ -64,6 +65,7 @@ flowchart TB
 | `nexus-data/memory/` (rulings, claims, horizon, modes, README) | `MemoryWriter` only: `oc_desk` (`cmd_rule`, `cmd_fate`, `sync_receipts`, `_ExplainCard.persist`, `cmd_mode`), `claims` (`cmd_claim_add`, `_change_claim`, `cmd_claims_horizon`), `units.write_nexus_files` | the export's `writer.lock`, polled every 2 s up to 900 s | none: Git keeps every version |
 | `index.sqlite3` | `cmd_ingest` (all six levels, then embed), `mem embed`, `vectors.maintain`, `compact.run`; and every reader's open (below) | `ingest.lock` for ingest only (non-blocking: a second ingest skips); SQLite's own write lock, `timeout=10` s, for everyone | deletes only for corrections; nothing leaves by age |
 | `vectors/*.npy` | whichever process first scores a level whose cached matrix no longer matches: `search.search` (through `vectors.source`), or `vectors.maintain` (an explicit rebuild of all six) | none: temporary files, then `os.replace` | rebuilt whole on each generation change |
+| `desk-rulings.sqlite3` | `oc_desk.read_rulings` on `HEAD:memory/rulings` tree changes | SQLite WAL, `timeout=2` s (read-only WAL snapshot on warm hit; `BEGIN IMMEDIATE` tree-pinned reconciliation on miss; falls back to uncached batch read) | rebuildable cache synced incrementally by pinned tree and blob SHA; deleted rulings are removed atomically on sync |
 | `ingest.log` | `cmd_ingest`, `mem embed` (`append_log`) | none | none: one line per run, appended forever |
 | `git-intent.json` | `MemoryWriter.commit`, cleared by `recover` | written under `writer.lock` | one file, removed after the commit |
 | `desk/runs/DK-*/` | `oc_desk.cmd_run`, `cmd_rule`, `cmd_finish`, the Desk seat itself | none (`counters.json` has its own `flock` for ids) | none: one folder per Desk run, kept forever |

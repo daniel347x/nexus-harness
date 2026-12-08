@@ -7,6 +7,8 @@ itself is the day's digest ([ap:LIXS1L]) — counts, failures by name, log.jsonl
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -79,13 +81,62 @@ def hold(s, *bodies, at, every=900):
     return numbers
 
 
+_ACTIVE_OFFER: tuple | None = None
+
+
+def spawn_for_desk(s, desk, *, at: float):
+    """Test spawn double driving the real detached Desk offer + wrapper folder contract (P3 E3.1)."""
+    ran: list[bool] = []
+
+    def _arg(argv, flag):
+        return argv[argv.index(flag) + 1] if flag in argv else None
+
+    def spawn(argv, **kwargs):
+        global _ACTIVE_OFFER
+        offer_dir = Path(_arg(argv, "--dir"))
+        batch_file = _arg(argv, "--batch-file")
+        token = _arg(argv, "--offer-token")
+        role = _arg(argv, "--offer-role")
+        bid = _arg(argv, "--offer-batch")
+        unit = _arg(argv, "--unit")
+        offer = {"token": token, "role": role, "batch": bid}
+        prev = _ACTIVE_OFFER
+        _ACTIVE_OFFER = (s.store, offer)
+        try:
+            try:
+                rc, out, err = desk(batch_file)
+            except OSError as error:
+                rc, out, err = None, "", str(error)
+        finally:
+            _ACTIVE_OFFER = prev
+        (offer_dir / "started").write_text(
+            json.dumps({"pid": 999999, "start": 1, "unit": unit, "at": at}) + "\n", encoding="utf-8")
+        (offer_dir / "stdout").write_text(out or "", encoding="utf-8")
+        (offer_dir / "stderr").write_text(err or "", encoding="utf-8")
+        (offer_dir / "exit").write_text(json.dumps({"code": rc, "at": at}) + "\n", encoding="utf-8")
+        ran.append(True)
+        return None
+
+    return spawn, ran
+
+
 def advance(s, at, *, reader=None, relay=None, desk=None, log=None):
-    """One pass of the fake keeper's batch duty. No ``desk``: the default offer, which the suite's OC_ENGINE_SENDS=off
-    keeps from ever starting a real Desk (the whole batch then goes to the primary, as before the Desk)."""
-    return batch.advance(s, "inbox", now=at, primary=lambda seats: seats.holder("primary"),
-                         reader=reader or (lambda conversation, message_id: ("not yet", "")),
-                         relay=relay or (lambda **line: (1, "no relay in this test")),
-                         log=log or (lambda *a, **k: None), publisher=lambda: None, desk=desk)
+    """One pass of the fake keeper's batch duty (plus the reconciling pass when ``desk`` runs a detached offer
+    child to completion). No ``desk``: the default offer, which the suite's OC_ENGINE_SENDS=off keeps from ever
+    starting a real Desk (the whole batch then goes to the primary, as before the Desk)."""
+    spawn, ran = (spawn_for_desk(s, desk, at=at) if desk is not None else (None, []))
+    kwargs = dict(primary=lambda seats: seats.holder("primary"),
+                  reader=reader or (lambda conversation, message_id: ("not yet", "")),
+                  relay=relay or (lambda **line: (1, "no relay in this test")),
+                  log=log or (lambda *a, **k: None), publisher=lambda: None,
+                  spawn=spawn, alive=lambda *a: False, stop_unit=lambda *a: None)
+    first = batch.advance(s, "inbox", now=at, **kwargs)
+    if not ran:
+        return first
+    second = batch.advance(s, "inbox", now=at, **kwargs)
+    if first and second:
+        return f"{first}; {second}"
+    return second if second is not None else first
 
 
 def answered(text):
@@ -525,14 +576,21 @@ def real_desk(tmp_path, *, start=None):
     started = []
 
     def seat(kind, directory, first, **kwargs):
-        started.append(first("cc-desk"))
-        return {"execution_id": "cc-desk"}
+        eid = (kwargs.get("new_execution_id") or (lambda: "cc-desk"))()
+        started.append(first(eid))
+        return {"execution_id": eid}
 
     def runner(path):
         out = io.StringIO()
+        argv = ["run", "--batch-file", path, "--json"]
+        store = None
+        if _ACTIVE_OFFER is not None:
+            store, offer = _ACTIVE_OFFER
+            argv += ["--offer-token", offer["token"], "--offer-role", offer["role"], "--offer-batch", offer["batch"]]
         with contextlib.redirect_stdout(out):
-            rc = oc_desk.cmd_run(oc_desk.build_parser().parse_args(["run", "--batch-file", path, "--json"]), cfg,
-                                 start_seat=start or seat, caller_details=lambda: {"category": "terminal"})
+            rc = oc_desk.cmd_run(oc_desk.build_parser().parse_args(argv), cfg,
+                                 start_seat=start or seat, caller_details=lambda: {"category": "terminal"},
+                                 engine_store=store)
         return rc, out.getvalue(), ""
     return runner, cfg, started
 
@@ -727,8 +785,8 @@ def test_an_urgent_batch_reaches_the_primary_first_then_its_urgent_item_is_offer
         return real(path)
     said = advance(s, T0 + 1, desk=runner)
     _, run = oc_desk.read_run(cfg)
-    assert said == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its at-once copy: "
-                    f"2 with the Desk ({run['run']})")
+    assert said == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+                    f"B0001 offered after its at-once copy: 2 with the Desk ({run['run']})")
     copy, = to_primary(backend)                                  # one message: the copy, and nothing after it
     assert seen == [[copy["message"]]] and copy["when"] == "now"
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
@@ -756,8 +814,8 @@ def test_an_urgent_item_alone_is_offered_after_its_copy_and_a_later_word_of_the_
     n = hold(s, FINISH, at=T0)[0]
     assert advance(s, T0) == "B0001 composed (1 item)"
     desk = Desk(accept=["B0001.1"])
-    assert advance(s, T0 + 1, desk=desk) == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its "
-                                             f"at-once copy: 1 with the Desk ({RUN})")
+    assert advance(s, T0 + 1, desk=desk) == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+                                             f"B0001 offered after its at-once copy: 1 with the Desk ({RUN})")
     assert [(i["ref"], i["urgent"]) for i in desk.calls[0]["items"]] == [("B0001.1", True)]
     copy, = to_primary(backend)
     assert copy["when"] == "now" and ("B0001.1 is with the Desk: it answers the program, and this copy is for Dan's "
@@ -803,8 +861,8 @@ def test_after_the_copy_a_desk_that_takes_nothing_leaves_the_whole_batch_to_the_
             raise OSError("bash: not found")
         return answer
     said = advance(s, T0 + 1, desk=desk)
-    assert said.startswith("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its at-once copy: the "
-                           "Desk took none (")
+    assert said.startswith("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+                           "B0001 offered after its at-once copy: the Desk took none (")
     assert said.endswith("; B0001: what the Desk did not take went to the primary (delivered); its reply is read from "
                          "that")
     assert calls == [1]
@@ -1064,8 +1122,8 @@ def test_a_mixed_urgent_batch_sends_the_other_urgent_items_copy_first_and_leaves
     def runner(path):   # when the Desk runs, the primary already has its copy
         seen.append([m["message"] for m in to_primary(backend)])
         return desk(path)
-    assert advance(s, T0 + 1, desk=runner) == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its "
-                                               f"at-once copy: 3 with the Desk ({RUN})")
+    assert advance(s, T0 + 1, desk=runner) == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+                                               f"B0001 offered after its at-once copy: 3 with the Desk ({RUN})")
     copy, = to_primary(backend)                        # the copy, and nothing after it
     assert seen == [[copy["message"]]] and copy["when"] == "now"
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
@@ -1218,8 +1276,8 @@ def test_a_mixed_urgent_batch_sends_the_halts_copy_first_and_leaves_the_question
     def runner(path):   # when the Desk runs, the primary already has the HALT's copy
         seen.append([m["message"] for m in to_primary(backend)])
         return desk(path)
-    assert advance(s, T0 + 1, desk=runner) == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its "
-                                               f"at-once copy: 3 with the Desk ({RUN})")
+    assert advance(s, T0 + 1, desk=runner) == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+                                               f"B0001 offered after its at-once copy: 3 with the Desk ({RUN})")
     copy, = to_primary(backend)                        # the copy, and nothing after it
     assert seen == [[copy["message"]]] and copy["when"] == "now"
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
@@ -1267,8 +1325,8 @@ def test_a_question_held_before_its_kind_was_recorded_keeps_todays_copy_first():
     n = hold(s, old, at=T0)[0]
     assert advance(s, T0) == "B0001 composed (1 item)"
     desk = Desk(accept=["B0001.1"])
-    assert advance(s, T0 + 1, desk=desk) == ("B0001 sent to Manager-Session-341 (delivered); B0001 offered after its "
-                                             f"at-once copy: 1 with the Desk ({RUN})")
+    assert advance(s, T0 + 1, desk=desk) == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+                                             f"B0001 offered after its at-once copy: 1 with the Desk ({RUN})")
     copy, = to_primary(backend)
     assert copy["when"] == "now" and ("B0001.1 is with the Desk: it answers the program, and this copy is for Dan's "
                                       "eyes") in copy["message"]

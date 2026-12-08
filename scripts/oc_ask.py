@@ -103,9 +103,10 @@ from oc_client import (OpenCodeError, model_ref_str, msg_error, msg_text, msg_to
 from oc_common import (Workflowy, WorkflowyHTTP, confirm_prompt, context_profile, current_conductor,  # noqa: E402
                        find_yaml_key, load_config, normalize_session_id, note_json, oc_prompt, oc_sessions, oc_status,
                        profile_target, read_text_source, run_bounded, today)
+from published_source import stable_entry  # noqa: E402
 
 OC_ASK = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ask"
-OC_SH = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
+OC_SH = f"bash {stable_entry('scripts/oc.sh', origin=__file__)}"
 SPILL_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/ask")
 SPILL_BYTES = 40_000   # inside both callers' limits: a Claude Code Bash call 128,000 characters, OpenCode's guard 51,200 bytes
 SPILL_HEAD = 4_000     # how much of a spilled answer is printed
@@ -307,6 +308,12 @@ def take_digest(attachment: dict | None, state: str, key: str) -> dict | None:
             **({} if ok else {"receipt_gap": f"exit {code}: {' '.join(str(got).split())[:200]}"})}
 
 
+# @beacon[
+#   id=oc_ask@resolve,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Resolves oc.sh ask targets today: returns any raw cc-/ses_/agy- session id verbatim without consulting Seats.resolve or Meta (Case 1: can wake a retired standing holder or ended Conductor), accepts no role names or manager, and checks oc_seat.socket_rows before oc_common.current_conductor (so a retired standing page or ended worker socket hits the old instance instead of redirecting or falling back).,
+# ]
 def resolve(handle: str) -> tuple[str, str, str | None, str | None]:
     """→ (session id, how it was found, the socket named, the program root named). An id as given; a socket → its
     newest session; a program root → its current Conductor (the newest live registry row)."""
@@ -1492,7 +1499,7 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
 
 # @beacon[
 #   id=oc_ask@ask,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
 #   comment=Send one question once across Claude, Antigravity (only_if_idle + oc_agy.turn_reply + Neon context guard) and OpenCode with existing busy context queue answer-window checker Q&A and History rules; an asker outside the program it asks gets its Q&A in that program and one pointer line in its own socket or fork Result. Keep the immediate sent receipt; proven Manager notifications end cleanly for not-yet answers or typed mid-turn deferrals only. Other callers refusals attention and UNKNOWN keep their codes; never restore or resend.,
 # ]

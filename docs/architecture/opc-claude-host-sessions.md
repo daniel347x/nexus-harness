@@ -69,7 +69,7 @@ source identities; see [opc-runtime-code.md](opc-runtime-code.md).
 | `native_session_state` | Claude Code's `session_state_changed` push (`idle`, `running`, `requires_action`), or a correlated initialize readback. `NativeSession.project` retains its cursor; only pushes establish `native_state_push_cursor`. |
 | `primary_turn_open` | Derived from primary `system/init` opening and primary `result` closing. It is native event evidence interpreted by the host, distinct from native session `running`, which can include background work. Child-scoped frames do not close the primary turn (`NativeSession.project`). |
 | Queued, started, acknowledged, delivered input | Correlated `command_lifecycle`, exact replay echo and matching input UUID/submitted content; not inferred from arbitrary prose (`NativeSession.project`, `send`, `writer`). Accepted and written are host journal facts, not native consumption. |
-| Input completed | Named primary results reconcile the input UUID; background/synthetic origins retain separate result identity and supervision. One result is not proof that the whole job succeeded (`Host.reconcile_pending_inputs`, `Supervisor.result`). |
+| Input completed | Named primary results reconcile the input UUID; `Host.reconcile_pending_inputs` records the matching current input's `last_outcome` in the same batch as receipt completion. Background/synthetic origins retain separate identity and supervision. A turn outcome is not proof that the whole job succeeded. |
 | Background tasks and wake pending | Native `task_started`, `task_updated`, `task_progress`, `task_notification` and validated `background_tasks_changed` levels, matched by task ID and run ID. Empty child-scoped or malformed levels do not establish primary emptiness (`NativeSession.project`). |
 | Busy / waiting / done / attention | Host and caller projections, not a native enum. `catalog/rules.py:is_busy`, `is_waiting`, and `scripts/oc_claude.py:_seat_phase_typed`, `_read_turn` combine native facts, receipts, recovery and attention. `done` can mean a settled turn while the process is still alive. Background work can produce `waiting`; errors can produce `attention`. |
 | `exited_draining`, owner `draining` | Actual native PID exit, while stdout/stderr or inherited pipe descendants still owe drains. `NativeSession.exited` retains the lock until drain completion; pipe exit observation checks returncode every 50 ms. |
@@ -84,6 +84,13 @@ or live-process lease. This host's live Claude state path is the owned process
 and its protocol events, not text search in a transcript or a final answer
 saying “done.” Typed error classification and protocol interpretation remain
 host policy; they must not be confused with a native lifecycle enum.
+
+The shared card writer reads the matching stored outcome; older records without it
+read `unknown`. Quota, launch, initial settings, escalation, recovery and undelivered
+input attention are record-only faults, not new process holds. The record writer
+publishes stuck input IDs from pending withheld or uncertain receipts and clears that
+fact when the process is visibly working again. Launch faults refuse Send through
+`may_send` without adding an operator-close hold.
 
 ## Collection: process reclamation, not evidence retention
 

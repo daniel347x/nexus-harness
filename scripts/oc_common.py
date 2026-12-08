@@ -20,9 +20,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 for _stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252 (Manager-Session-021 lesson)
     try:
@@ -85,6 +88,7 @@ __all__ = [
     "pick_workers",
     "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
     "program_short_name", "today", "hms", "read_text_source", "prose_flag", "parse_model",
+    "cap_line", "cap_list",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
     "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "newest_session_row", "judge_manager_session",
     "SUB_SESSIONS_CONTAINER", "sub_session_pages",
@@ -376,45 +380,13 @@ from engine.meta.rules import current_conductor as _meta_current_conductor  # no
 
 # @beacon[
 #   id=oc-common@current_conductor,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-addressing,
 #   kind=ast,
-#   comment=Resolve a program's current Conductor across OpenCode, Claude and Antigravity rows (R9): handles an agy- newest bound row read-only via oc_agy.state until engine.meta.rules.current_conductor learns Antigravity liveness, and delegates every other row to engine.meta.rules.current_conductor without reading Workflowy twice.,
+#   comment=Resolve a program's current Conductor across OpenCode, Claude, and Antigravity (R9) by delegating directly to engine.meta.rules.current_conductor (Meta acting_conductor); inline agy- shim deleted.,
 # ]
-async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
-    """Resolve the program's current Conductor across OpenCode, Claude and Antigravity (R9)."""
-    from engine.meta.rules import ConductorUnknown, lifecycle, program_handle, seal_pointer, tenures
-    import oc_backend
-    import oc_seal_ledger
-    async with (workflowy or Workflowy)() as wf:
-        name, note = await wf.read_note(program)
-    rows = tenures(registry_rows(note))
-    bound = sorted((t for t in rows if t.get("session")), key=lambda t: int(t.get("number") or 0), reverse=True)
-    if bound and oc_backend.is_agy_handle(bound[0]["session"]):
-        sealed = lifecycle(oc_seal_ledger.latest().get((program_handle(program) or "")[4:-1]),
-                           seal_pointer(note))["sealed"]
-        if sealed:
-            return None
-        sid, number = str(bound[0]["session"]), int(bound[0].get("number") or 0)
-        import oc_agy
-        try:
-            host = oc_agy.connect(wait=False)
-            live = oc_agy.state(host, sid) is not None
-        except oc_backend.SeatError:
-            raise ConductorUnknown(f"{program}: UNKNOWN: row -{number:03d} ({sid}), the newest bound, is on the "
-                                   "antigravity backend, which cannot be read now") from None
-        return (sid, number) if live else None
-
-    class _CachedWF:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def read_note(self, _handle):
-            return name, note
-
-    return await _meta_current_conductor(program, workflowy=_CachedWF)
+async def current_conductor(program: str, *, workflowy=None, meta=None) -> tuple[str, int] | None:
+    """Resolve the program's current Conductor across OpenCode, Claude, and Antigravity (R9) via Meta."""
+    return await _meta_current_conductor(program, workflowy=workflowy, meta=meta)
 
 
 def pick_workers(parent_sid: str, sessions: list[dict], which: str, status: dict[str, str]) -> list[dict]:
@@ -538,6 +510,65 @@ def parse_model(spec: str) -> tuple[str, str]:
     if not provider or not model:
         raise SystemExit(f"--model must be providerID/modelID (got '{spec}')")
     return provider, model
+
+
+# ----------------------------------------------------------------------------- output
+
+
+# @beacon[
+#   id=oc-common@cap_line,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Format the one trailing cap line for omitted list rows (e.g. '+70 more finished · --all'), returning None when nothing was omitted.,
+# ]
+def cap_line(omitted: int, *, flag: str = "--all", noun: str = "") -> str | None:
+    """One trailing line naming how many rows were left out and the flag that shows them.
+
+    Returns None when omitted <= 0.
+    Exact wording:
+      - without noun: '+70 more · --all'
+      - with noun:    '+70 more finished · --all'
+    """
+    if isinstance(omitted, bool):
+        raise ValueError(f"omitted must be an int, not bool (got {omitted!r})")
+    if omitted <= 0:
+        return None
+    noun_text = (noun or "").strip()
+    flag_text = (flag or "").strip()
+    head = f"+{omitted} more {noun_text}" if noun_text else f"+{omitted} more"
+    return f"{head} · {flag_text}" if flag_text else head
+
+
+# @beacon[
+#   id=oc-common@cap_list,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Cap a list to at most limit items (head by default, or last limit when tail=True; limit=None disables capping and limit=0 hides all) and return (shown, cap_line).,
+# ]
+def cap_list(
+    items: Iterable[_T],
+    limit: int | None,
+    *,
+    flag: str = "--all",
+    noun: str = "",
+    tail: bool = False,
+) -> tuple[list[_T], str | None]:
+    """Slice `items` to at most `limit` rows and build the trailing cap line via `cap_line`.
+
+    - `limit=None` disables capping and returns `(list(items), None)`.
+    - `limit=0` hides every row and returns `([], cap_line(len(items), ...))` (or `([], None)` when empty).
+    - `tail=True` keeps the last `limit` items (chronological turns/logs); default keeps the first `limit`.
+    - Raises ValueError when `limit < 0` or a bool is passed by mistake.
+    """
+    rows = list(items)
+    if limit is None:
+        return rows, None
+    if isinstance(limit, bool) or limit < 0:
+        raise ValueError(f"limit must be >= 0 or None (got {limit!r})")
+    if len(rows) <= limit:
+        return rows, None
+    shown = [] if limit == 0 else (rows[-limit:] if tail else rows[:limit])
+    return shown, cap_line(len(rows) - len(shown), flag=flag, noun=noun)
 
 
 # ----------------------------------------------------------------------------- config

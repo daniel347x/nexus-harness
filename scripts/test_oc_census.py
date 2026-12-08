@@ -394,18 +394,33 @@ def test_table_failure_also_removes_its_copy(census, tmp_path):
 def test_locked_table_has_every_explicit_line_and_the_right_lines():
     config = json.loads((ROOT / "config/census.json").read_text())
     lines = {r["id"]: r for r in config["lines"]}
-    assert len(config["roots"]) == 8 and config["revision"]
+    assert len(config["roots"]) == 10 and config["revision"] == "P4-2.8-1"
+    assert "~/oc-worktrees" in config["roots"]
+    assert "/var/lib/opencode-companion/runtime" in config["roots"]
     expected = {"store:host", "store:host-wal", "store:host:neon", "store:rows", "store:rows-wal",
                 "store:claude-live", "store:opencode", "store:opencode-side", "store:neon", "store:usage",
-                "store:tap", "store:bookkeeping", "store:memory-index", "store:view-summaries",
-                "store:view-questions", "store:telemetry-cache", "store:memory-cap", "store:engine", "store:history",
+                "store:tap", "store:bookkeeping", "store:memory-index", "store:memory-vectors",
+                "store:memory-state", "memory:trim", "store:view-summaries", "store:view-questions",
+                "store:telemetry-cache", "store:memory-cap", "store:engine", "store:history",
                 "history:trim", "usage:horizon", "bookkeeping:cut", "backup:{unit}", "backup:store", "backup:disk",
                 "memory:available", "memory:past-grace", "memory:host", "memory:opencode", "memory:app",
-                "memory:keeper", "memory:proxy", "pty", "loop", "workflowy", "map:behind"}
+                "memory:keeper", "memory:proxy", "pty", "loop", "workflowy", "workflowy:finished",
+                "workflowy:manager-sessions", "workflowy:held", "map:behind", "store:neon-index",
+                "store:first-inputs", "store:nexus-data", "nexus:write", "nexus:view",
+                "store:runtime-source", "scratch:oc-scratch", "scratch:worktrees", "scratch:c-tmp",
+                "store:workflowy-daemon", "store:claude-side", "log:journal"}
     assert expected <= set(lines)
     assert lines["pty"]["line"] == 4 * (1 << 30)
     assert lines["store:view-questions"]["line"] == 2_000_000_000
-    assert lines["store:memory-index"]["line"] == 16_000_000_000
+    assert lines["store:memory-index"]["line"] == 42_000_000_000
+    assert lines["store:memory-vectors"]["line"] == 10_000_000_000
+    assert lines["store:memory-state"]["line"] == 1_000_000_000
+    assert lines["store:neon-index"]["line"] == 2_000_000_000
+    assert lines["store:first-inputs"]["line"] == 300_000_000
+    assert lines["store:nexus-data"]["line"] == 40_000_000_000
+    assert lines["store:runtime-source"]["line"] == 2_000_000_000
+    assert lines["store:workflowy-daemon"]["line"] == 6_000_000_000
+    assert lines["store:claude-side"]["line"] == 1_000_000_000
     for line in lines.values():
         assert {"id", "kind", "way", "line", "judged_from", "owner", "basis"} <= line.keys()
         assert "paths" in line or "source" in line
@@ -520,7 +535,7 @@ def test_census_units_run_pack_then_census_then_the_separate_sunday_step():
     commands = [line for line in service.splitlines() if line.startswith("ExecStart=")]
     assert commands[0] == 'ExecStart=-/usr/bin/timeout 1800 /bin/bash "@OC_SH@" step --pack'
     assert commands[1] == 'ExecStart=/bin/bash "@OC_SH@" census'
-    assert len(commands) == 3 and "--tables store:host:neon" in commands[2]
+    assert len(commands) == 3 and "--tables store:host:neon" in commands[2] and "--weekly" in commands[2]
     assert "%%u" in commands[2] and "7" in commands[2]
     assert "IOSchedulingClass=idle" in service and "Type=oneshot" in service
     assert "OnCalendar=*-*-* 19:30:00 UTC\n" in timer and "Persistent=true" in timer
@@ -796,3 +811,236 @@ def test_activation_clocks_are_kept_in_the_existing_daily_report(census, tmp_pat
     next_day = census.measure(config, home=tmp_path, sources=sources,
                               previous=census._latest(folder), now=NOW + DAY)
     assert next_day["activations"] == report["activations"]
+
+
+def test_walk_ceiling_reads_partial_and_raises_walk_ceiling_once(census, tmp_path):
+    root = tmp_path / "root"
+    big = root / "big"
+    exact = root / "exact"
+    big.mkdir(parents=True)
+    exact.mkdir(parents=True)
+    for i in range(15):
+        (big / f"f{i:02d}").write_bytes(b"a" * 4096)
+    for i in range(10):
+        (exact / f"g{i:02d}").write_bytes(b"b" * 4096)
+    big_line = {**row(id="store:big", way="alarm", line=10**9), "paths": [str(big)]}
+    exact_line = {**row(id="store:exact", way="alarm", line=10**9), "paths": [str(exact)]}
+    config = {**table(big_line, exact_line), "roots": [str(root)]}
+    data = census.measure(config, home=tmp_path, sources={}, now=NOW, walk_ceiling=10)
+    first = census.judge(config, data, now=NOW)
+    by_id = {r["id"]: r for r in first["lines"]}
+    assert by_id["store:big"]["partial"] is True
+    assert by_id["store:big"]["entry_count"] == 10
+    assert by_id["store:big"]["judgment"] == "partial"
+    assert by_id["store:exact"].get("partial") is None
+    assert by_id["store:exact"]["entry_count"] == 10
+    assert by_id["store:exact"]["judgment"] == "clear"
+    assert [i["key"] for i in first["raised"]] == [["store:big", 1, "walk_ceiling"]]
+    assert first["raised"][0]["detail"]["entry_count"] == 10
+    second = census.judge(config, data, previous=first, now=NOW + 60)
+    assert second["raised"] == []
+    assert [i["key"] for i in second["items"]] == [["store:big", 1, "walk_ceiling"]]
+
+
+def test_hardlinks_in_runtime_source_are_deduplicated_once(census, tmp_path):
+    runtime = tmp_path / "runtime"
+    blobs = runtime / "blobs/aa"
+    blobs.mkdir(parents=True)
+    blob = blobs / "deadbeef.0644"
+    blob.write_bytes(b"x" * 65536)
+    for sha in ("1111", "2222", "3333", "4444", "5555"):
+        tree = runtime / "opencode-companion" / sha
+        tree.mkdir(parents=True)
+        os.link(blob, tree / "script.py")
+    line = {**row(id="store:runtime-source", way="alarm", line=2_000_000_000), "paths": [str(runtime)]}
+    config = {**table(line), "roots": [str(runtime)]}
+    data = census.measure(config, home=tmp_path, sources={}, now=NOW)
+    reading = data["lines"][0]
+    blob_alloc = blob.lstat().st_blocks * 512
+    # Hardlinked file is counted once, not six times; total stays well below 2x the blob size plus small dir blocks.
+    assert blob_alloc <= reading["value"] < blob_alloc * 2
+    assert all(entry["classes"] == ["store:runtime-source"] for entry in data["entries"])
+
+
+def test_store_neon_index_reads_header_saved_count_and_native_health_without_opening_sqlite(
+        census, tmp_path, monkeypatch):
+    agy = tmp_path / ".gemini/antigravity-cli"
+    convs = agy / "conversations"
+    convs.mkdir(parents=True)
+    db_path = agy / "conversation_summaries.db"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE summaries(id TEXT, body BLOB)")
+        db.executemany("INSERT INTO summaries VALUES (?, ?)", [(str(i), b"z" * 4096) for i in range(60)])
+        db.commit()
+        db.execute("DELETE FROM summaries WHERE CAST(id AS INT) < 20")
+        db.commit()
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        pages = db.execute("PRAGMA page_count").fetchone()[0]
+        free = db.execute("PRAGMA freelist_count").fetchone()[0]
+    (agy / "conversation_summaries.db-wal").write_bytes(b"w" * 4096)
+    for name in ("a.db", "b.db", "c.db", "c.db-wal", "c.db-shm"):
+        (convs / name).write_bytes(b"x")
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("census opened conversation_summaries.db"))
+    config = census.load_table()
+    selected = {**config, "roots": [str(agy)], "lines": [r for r in config["lines"] if r["id"] == "store:neon-index"]}
+    native = {"method": "clean", "index_orphans": 2, "last_index_prune_at": census.stamp(NOW)}
+    data = census.measure(selected, home=tmp_path, now=NOW,
+                          sources={"health": {"implemented": ["forget_neon"],
+                                              "antigravity": {"native": native}}})
+    reading = next(r for r in data["lines"] if r["id"] == "store:neon-index")
+    assert reading["live_bytes"] == (pages - free) * page_size
+    assert reading["file_bytes"] == db_path.stat().st_size
+    assert reading["wal_bytes"] == 4096
+    assert reading["page_count"] == pages and reading["live_pages"] == pages - free
+    assert reading["freelist_count"] == free and reading["saved_conversations"] == 3
+    assert reading["native"] == native
+    by_name = {e["name"]: e["classes"] for e in data["entries"]}
+    assert by_name["conversation_summaries.db"] == ["store:neon-index"]
+    assert by_name["conversation_summaries.db-wal"] == ["store:neon-index"]
+    # Before N1 + 7d it is reported, not judged; past 7d with a low threshold it raises with full detail.
+    assert census.judge(selected, data, now=NOW)["lines"][0]["judgment"] == "not yet judged"
+    low_data = {**data, "lines": [{**r, "line": 1} if r["id"] == "store:neon-index" else r for r in data["lines"]]}
+    crossed = census.judge(selected, low_data, now=NOW + 8 * DAY)
+    assert reasons(crossed) == {"over_line"}
+    detail = crossed["items"][0]["detail"]
+    assert detail["saved_conversations"] == 3 and detail["wal_bytes"] == 4096
+    assert detail["live_pages"] == pages - free and detail["native"] == native
+
+
+def test_census_never_calls_antigravity_cli_list():
+    source = (ROOT / "scripts/oc_census.py").read_text(encoding="utf-8")
+    forbidden = "conversations " + "list"
+    assert forbidden not in source
+
+
+def test_weekly_outside_root_measure_and_daily_report_carry_figure_with_date(census, tmp_path):
+    scratch = tmp_path / "e-scratch"
+    (scratch / "big-proj").mkdir(parents=True)
+    (scratch / "big-proj/a.bin").write_bytes(b"a" * 16384)
+    linux_wt = tmp_path / "oc-worktrees"
+    (linux_wt / "wt-linux").mkdir(parents=True)
+    (linux_wt / "wt-linux/code.py").write_bytes(b"b" * 8192)
+    e_wt = tmp_path / "e-worktrees"
+    (e_wt / "wt-e").mkdir(parents=True)
+    (e_wt / "wt-e/old.py").write_bytes(b"c" * 12288)
+    scratch_line = {**row(id="scratch:oc-scratch", way="archive", line=None),
+                    "paths": [str(scratch)], "source": {"type": "weekly_tree"}}
+    wt_line = {**row(id="scratch:worktrees", way="archive", line=None),
+               "paths": [str(linux_wt)], "weekly_paths": [str(e_wt)],
+               "source": {"type": "hybrid_tree"}}
+    config = {**table(scratch_line, wt_line), "roots": [str(linux_wt)]}
+    # Day 1 before any Sunday weekly walk: scratch:oc-scratch is unknown; scratch:worktrees measures Linux daily only.
+    day1_measured = census.measure(config, home=tmp_path, sources={}, now=NOW)
+    day1 = census.judge(config, day1_measured, now=NOW)
+    d1 = {r["id"]: r for r in day1["lines"]}
+    assert d1["scratch:oc-scratch"]["value"] is None
+    assert d1["scratch:worktrees"]["daily_bytes"] > 0
+    assert d1["scratch:worktrees"]["weekly_bytes"] is None
+    assert d1["scratch:worktrees"]["value"] == d1["scratch:worktrees"]["daily_bytes"]
+    # Sunday weekly step measures the slow paths without shifting the daily report timestamp.
+    weekly_at = NOW + 600
+    weekly_results = census.weekly_outside(config, home=tmp_path, now=weekly_at)
+    assert set(weekly_results) == {"scratch:oc-scratch", "scratch:worktrees"}
+    assert weekly_results["scratch:oc-scratch"]["largest_folders"][0]["name"] == "big-proj"
+    updated = census._apply_weekly_trees(day1, weekly_results, config, weekly_at)
+    assert updated["at"] == day1["at"]
+    u = {r["id"]: r for r in updated["lines"]}
+    assert u["scratch:oc-scratch"]["value"] == weekly_results["scratch:oc-scratch"]["value"]
+    assert u["scratch:oc-scratch"]["weekly_measured_at"] == census.stamp(weekly_at)
+    assert u["scratch:worktrees"]["value"] == (
+        d1["scratch:worktrees"]["daily_bytes"] + weekly_results["scratch:worktrees"]["value"])
+    # Next day daily census carries weekly figures with their Sunday date while refreshing Linux worktrees.
+    (linux_wt / "wt-linux/more.py").write_bytes(b"d" * 16384)
+    day2_measured = census.measure(config, home=tmp_path, sources={}, previous=updated, now=NOW + DAY)
+    d2 = {r["id"]: r for r in day2_measured["lines"]}
+    assert d2["scratch:oc-scratch"]["value"] == weekly_results["scratch:oc-scratch"]["value"]
+    assert d2["scratch:oc-scratch"]["measured_at"] == census.stamp(weekly_at)
+    assert d2["scratch:worktrees"]["daily_bytes"] > d1["scratch:worktrees"]["daily_bytes"]
+    assert d2["scratch:worktrees"]["weekly_bytes"] == weekly_results["scratch:worktrees"]["value"]
+    assert d2["scratch:worktrees"]["weekly_measured_at"] == census.stamp(weekly_at)
+    assert d2["scratch:worktrees"]["value"] == (
+        d2["scratch:worktrees"]["daily_bytes"] + weekly_results["scratch:worktrees"]["value"])
+
+
+def test_nexus_data_write_and_view_lines(census, tmp_path):
+    cfg_dir = tmp_path / ".config/opencode-companion"
+    cfg_dir.mkdir(parents=True)
+    export_dir = tmp_path / ".local/state/opencode-companion/export"
+    export_dir.mkdir(parents=True)
+    linux_repo = tmp_path / "nexus-data"
+    linux_repo.mkdir()
+    (linux_repo / "README.md").write_bytes(b"r" * 8192)
+    (cfg_dir / "export.json").write_text(json.dumps({"repository": str(linux_repo)}))
+    config = census.load_table()
+    selected = {**config, "roots": [], "lines": [r for r in config["lines"]
+                if r["id"] in {"store:nexus-data", "nexus:write", "nexus:view"}]}
+    # Before S10 status record: store:nexus-data walks ext4 daily; nexus:write and nexus:view stay pending.
+    before = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, now=NOW), now=NOW)
+    b = {r["id"]: r for r in before["lines"]}
+    assert b["store:nexus-data"]["measured_mode"] == "daily" and b["store:nexus-data"]["value"] > 0
+    assert b["nexus:write"]["judgment"] == "pending activation"
+    assert b["nexus:view"]["judgment"] == "pending activation"
+    # S10 active (before S10.5): apply_s_p50 > 1 does NOT raise yet, but churn > 50 MB and wait > 10 s do.
+    (export_dir / "status.json").write_text(json.dumps({
+        "at": census.stamp(NOW - 30), "ok": True, "apply_s_p50": 2.5, "foreground_wait_s_max": 12.0,
+        "oldest_request_s": 10.0, "pending_requests": 0,
+        "churn_7d": {"bytes": 60_000_000, "top_programs": ["[ap:AAA111]"]},
+    }))
+    s10 = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, now=NOW), now=NOW)
+    assert {(i["key"][0], i["reason"]) for i in s10["items"]} == {
+        ("store:nexus-data", "temporary_in_git"), ("nexus:write", "over_line")}
+    assert next(r for r in s10["lines"] if r["id"] == "nexus:view")["judgment"] == "pending activation"
+    # S10.5 active: view fields present; apply_s_p50 > 1 now raises on nexus:write and view_blocked raises on nexus:view.
+    (export_dir / "status.json").write_text(json.dumps({
+        "at": census.stamp(NOW - 30), "ok": True, "apply_s_p50": 1.5, "foreground_wait_s_max": 0.2,
+        "oldest_request_s": 0, "pending_requests": 0, "churn_7d": {"bytes": 1000},
+        "view_head": "abc123", "view_behind_s": 1000, "view_blocked": True,
+    }))
+    s10_5 = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, now=NOW), now=NOW)
+    assert {(i["key"][0], i["reason"]) for i in s10_5["items"]} == {
+        ("nexus:write", "over_line"), ("nexus:view", "over_line")}
+    # Over 1 hour stale raises rule_stale on S10 status lines.
+    (export_dir / "status.json").write_text(json.dumps({
+        "at": census.stamp(NOW - 3700), "ok": True, "apply_s_p50": 0.1, "foreground_wait_s_max": 0.1,
+        "oldest_request_s": 0, "pending_requests": 0, "view_head": "abc123", "view_behind_s": 10, "view_blocked": False,
+    }))
+    stale = census.judge(selected, census.measure(selected, home=tmp_path, sources={}, now=NOW), now=NOW)
+    assert {(i["key"][0], i["reason"]) for i in stale["items"]} == {
+        ("nexus:write", "rule_stale"), ("nexus:view", "rule_stale")}
+    # 9P repository path reports weekly figure instead of walking daily.
+    (cfg_dir / "export.json").write_text(json.dumps({"repository": "/mnt/e/fixture/nexus-data"}))
+    prev = {"weekly": {"store:nexus-data": {"value": 900_000_000, "measured_at": census.stamp(NOW - DAY)}}}
+    on_9p = census.measure(selected, home=tmp_path, sources={}, previous=prev, now=NOW)
+    nd = next(r for r in on_9p["lines"] if r["id"] == "store:nexus-data")
+    assert nd["measured_mode"] == "weekly" and nd["value"] == 900_000_000
+
+
+def test_memory_state_trim_claude_side_and_journal_lines(census, tmp_path):
+    (tmp_path / ".cache/opencode-companion/memory/vectors").mkdir(parents=True)
+    (tmp_path / ".cache/opencode-companion/memory/vectors/l1.npy").write_bytes(b"v" * 8192)
+    mem_state = tmp_path / ".local/state/opencode-companion/memory"
+    mem_state.mkdir(parents=True)
+    (mem_state / "ingest.log").write_bytes(b"l" * 4096)
+    (mem_state / "trim-status.json").write_text(json.dumps({"at": census.stamp(NOW - 37 * 3600), "ok": True}))
+    claude = tmp_path / ".claude"
+    (claude / "projects/proj1").mkdir(parents=True)
+    (claude / "projects/proj1/t.jsonl").write_bytes(b"p" * 32768)
+    (claude / "plugins").mkdir(parents=True)
+    (claude / "plugins/a.json").write_bytes(b"s" * 8192)
+    config = census.load_table()
+    selected = {**config, "roots": [str(claude / "projects")], "lines": [r for r in config["lines"]
+                if r["id"] in {"store:memory-vectors", "store:memory-state", "memory:trim",
+                               "store:claude-live", "store:claude-side", "log:journal"}]}
+    journal = {"value": 3 * (1 << 30), "system_bytes": 2 * (1 << 30), "user_bytes": 1 << 30}
+    data = census.measure(selected, home=tmp_path, sources={"journal_usage": journal}, now=NOW)
+    report = census.judge(selected, data, now=NOW)
+    by_id = {r["id"]: r for r in report["lines"]}
+    assert by_id["store:memory-vectors"]["judgment"] == "clear" and by_id["store:memory-vectors"]["value"] > 0
+    assert by_id["memory:trim"]["reasons"] == ["rule_stale"]
+    assert by_id["store:memory-state"]["judgment"] == "not yet judged"
+    assert by_id["log:journal"]["value"] == 3 * (1 << 30) and by_id["log:journal"]["judgment"] == "clear"
+    # store:claude-side excludes ~/.claude/projects both in bytes and in entry classification.
+    assert by_id["store:claude-side"]["value"] < by_id["store:claude-live"]["value"]
+    assert all(entry["classes"] == ["store:claude-live"] for entry in data["entries"])
+    assert census._parse_journal_bytes("Archived and active journals take up 2.0G in the file system.") == 2 * (1 << 30)
+    assert census._parse_journal_bytes("Archived and active journals take up 512.0M in the file system.") == 512 * (1 << 20)

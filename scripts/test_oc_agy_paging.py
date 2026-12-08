@@ -111,11 +111,19 @@ def test_sessions_on_socket_follows_the_pages_and_keeps_its_order():
     assert len(paged.calls) == 3 and today.calls == [("list", {"socket": SOCKET})]
 
 
-def test_the_unfiltered_list_is_still_refused_before_any_request():
-    host = TodayHost([])
+def test_the_unfiltered_list_refusal_belongs_to_the_host():
+    class RefusingHost:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, method, **params):
+            self.calls.append((method, params))
+            raise oc_backend.SeatError("A filter is required by the host", code="unfiltered_list")
+
+    host = RefusingHost()
     with pytest.raises(oc_backend.SeatError):
         oc_agy.records(host)
-    assert host.calls == []
+    assert host.calls == [("antigravity", {"operation": "list"})]
 
 
 @pytest.mark.parametrize("cursor", [None, "same"])

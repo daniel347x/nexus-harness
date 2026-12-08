@@ -1627,7 +1627,7 @@ class ReturnLanes:
 
 # @beacon[
 #   id=engine-sb@return_deliver,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
 #   comment=Lane 2's delivery (contract YTGG90 §6.7): persist the original notice event, rule, key and authored text before registry, held or direct delivery. Recovery uses that same identity and the existing wake, Door and Digest receipt owners. A no-hook child persists Digest.prepare's exact mapping before _wake(prepared=); only Digest.take marks those ids. Refusal alone may use again; unknown is never resent. The exact held row's successor receipt finishes the same authored notice without another wake. Keeper-built boards retain their existing attachment path. Nobody home: one held line keyed by the notice's wake identity (or the caller's line_key, the same key its own fallback uses), its id in the held receipt (§6.8).,
 # ]
@@ -3553,8 +3553,8 @@ def _reply_of(value) -> dict:
 def _note_invocation(key: str, step: str) -> str:
     """The record's stable invocation key (contract §6.7): the same note id, the same Workflowy invocation, in any
     process — the daemon recovers or refuses a repeat under it, never a second capture."""
-    import uuid
-    return "nxi1-" + str(uuid.uuid5(uuid.NAMESPACE_URL, f"opencode-companion/u2/{key}/{step}"))
+    from workflowy_invocation import derive_invocation_id
+    return derive_invocation_id("opencode-companion/u2", key, step)
 
 
 async def _with_note_client(work):
@@ -3620,7 +3620,8 @@ async def _publish_note(store: Store, wf, note: dict, *, key: str, by: str, now:
     state = "adopted" if ap else "recorded"
     if ap is None:
         content = _note_content(note, by=by, now=now)
-        params = {"parent_handle": parent, "name": _note_title(note), "content": content, "ap_id": "auto"}
+        params = {"parent_handle": parent, "name": _note_title(note), "content": content, "ap_id": "auto",
+                  "record_kind": "note"}
         try:
             reply = _reply_of(await wf.call("anchor", "point.capture", params,
                                             invocation_id=_note_invocation(key, "capture")))

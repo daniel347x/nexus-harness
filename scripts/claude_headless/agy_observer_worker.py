@@ -185,6 +185,45 @@ def _closing_only(record, reason, transcript=None):
             'files': [], 'raw': None, 'keys': _key_entries(before, record), 'units': ['closing'], 'oversize': False}
 
 
+def _birth_proved_never_turned(store, record):
+    """Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no transcript reference,
+    clean/absent source, no current-generation receipts, and no committed native rows in this snapshot."""
+    from .antigravity import birth_proof_record
+    if not birth_proof_record(record):
+        return False
+    sid, generation = record['host_uuid'], record['generation']
+    source = store.agy_get('source', sid, generation)
+    if isinstance(source, dict):
+        if source.get('path') or source.get('artifact_root'):
+            return False
+        if (source.get('pending') or source.get('prefix_ok') is False or source.get('continuity_lost')
+                or source.get('reconciled') is False):
+            return False
+        if (source.get('offset') or 0) > 0 or (source.get('attached_prior_offset') or 0) > 0:
+            return False
+        prior_step = source.get('attached_prior_last_step')
+        if type(prior_step) is int and prior_step >= 0:
+            return False
+    if any(entry.get('generation') == generation for entry in store.agy_records('native', sid)):
+        return False
+    if any(receipt.get('generation') == generation for receipt in store.agy_records('receipt', sid)):
+        return False
+    return True
+
+
+def _birth_frame(snapshot, record):
+    """One closing unit carrying the keys changed by birth-proof task reconciliation, or None when unchanged."""
+    from .agy_shadow import FRAME_BYTES, _key_entries
+    from .store import agy_execution_facts
+    keys = _key_entries(snapshot, record)
+    if not keys:
+        return None
+    text = json.dumps(record, ensure_ascii=False)
+    return {'puts': [('execution', record['host_uuid'], '', text, agy_execution_facts(record))],
+            'files': [], 'raw': None, 'keys': keys, 'units': ['closing'],
+            'oversize': len(text.encode('utf-8')) > FRAME_BYTES}
+
+
 def _unfinished_for_good(store, facts, record):
     """After a run that began once the owner was proved gone: why its facts stay unfinished for good, or None.
 
@@ -213,7 +252,7 @@ def _unfinished_for_good(store, facts, record):
 #   id=opc-neon-host@agy_observer_worker.run_job,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=One observer job in the worker: the owner's proof first (an ended generation only), the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, nothing, error); writes nothing. A gone owner's obligation ends with observation_unavailable for its generation: no reference, the transcript absent, or one run that read it to its end left the facts unfinished.,
+#   comment=One observer job in the worker: the owner's proof first (an ended generation only), the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, checked nothing carrying records_version, error); writes nothing. A live owner with no reference proves birth only via shared never_turned_record plus birth-only live readiness, clean/absent source, and zero current-generation native/receipt rows, running reconcile_background_tasks on its shadow into a checked birth_proof frame or nothing. A gone owner's obligation ends with observation_unavailable for its generation.,
 # ]
 def run_job(request, send, stopped=lambda: False):
     """Answer one request through ``send(header, payload)``. Answers ``idle``, ``nothing``, ``error`` or frames.
@@ -222,7 +261,7 @@ def run_job(request, send, stopped=lambda: False):
     run that begins after the proof reads a dead frontend's final bytes, so its outcome is final. The loop sends the
     owner facts only for a generation its record no longer calls owned. A proved-gone owner makes the job due."""
     from .agy_shadow import ShadowStore, frames as plan_frames, shadow_view
-    from .antigravity import owner_evidence
+    from .antigravity import Native, owner_evidence
     sid, generation, attempt = request['sid'], request['generation'], request['attempt']
     base = {'sid': sid, 'generation': generation, 'attempt': attempt}
     owner = request.get('owner')
@@ -243,20 +282,24 @@ def run_job(request, send, stopped=lambda: False):
             send(dict(base, type='error', reason='the execution is not at this generation in the snapshot'))
             return
         ending = None
+        birth_proof = False
         if reference is None:
             reference = _reference(store, record)
             if reference is None and gone:  # a setup that failed before SessionStart: ends at once
                 ending = _closing_only(record, 'no native transcript reference: the generation never produced '
                                        'one, and its owner is proved gone')
             elif reference is None:
-                send(dict(base, type='error', reason='no native transcript reference is known yet'))
-                return
+                if owner is None and _birth_proved_never_turned(store, record):
+                    birth_proof = True
+                else:
+                    send(dict(base, type='error', reason='no native transcript reference is known yet'))
+                    return
             else:
                 stat, stat_error = take_stat(reference['transcriptPath'])
                 if not (gone or request.get('dues') or (request.get('quiet') and stat != request.get('baseline'))):
                     send(dict(base, type='idle', stat=stat))
                     return
-        if ending is None and gone and stat_error == 'ENOENT':
+        if ending is None and not birth_proof and gone and stat_error == 'ENOENT':
             # The source is permanently gone: the obligation ends with a stated fact, never a guess.
             ending = _closing_only(record, 'native transcript is absent and its owner is proved gone',
                                    reference.get('transcriptPath'))
@@ -266,28 +309,47 @@ def run_job(request, send, stopped=lambda: False):
             return
         snapshot = json.loads(json.dumps(record))
         view = shadow_view(store, record, reference)
-        _sequence_owner(store).reconcile_owned(view)
-        facts = _facts(store, sid, generation)
-        reason = _unfinished_for_good(store, facts, record) if gone else None
-        if reason is not None:
-            # Its closing frame is written though nothing else changed (an earlier run stored prefix_ok false).
-            _unavailable(record, reason, reference.get('transcriptPath'))
-            facts['gone'] = True
-        planned = plan_frames(store, view, snapshot)
-        observed = store.observation or {}
-        complete = (store.observation is not None and not facts['pending'] and facts['prefix_ok'] is True)
-        seen = observed.get('stat') or stat
+        if birth_proof:
+            # Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no reference and no
+            # committed native/receipt rows runs only reconcile_background_tasks on its read-only shadow.
+            store.phase = 'effects'
+            Native.reconcile_background_tasks(view)
+            facts = _facts(store, sid, generation)
+            frame = _birth_frame(snapshot, view.record)
+            planned = [frame] if frame is not None else []
+            complete = ((view.record.get('tasks') or {}).get('coverage') == 'complete'
+                        and view.record.get('wake_pending') is False)
+            seen = None
+        else:
+            _sequence_owner(store).reconcile_owned(view)
+            facts = _facts(store, sid, generation)
+            reason = _unfinished_for_good(store, facts, record) if gone else None
+            if reason is not None:
+                # Its closing frame is written though nothing else changed (an earlier run stored prefix_ok false).
+                _unavailable(record, reason, reference.get('transcriptPath'))
+                facts['gone'] = True
+            planned = plan_frames(store, view, snapshot)
+            observed = store.observation or {}
+            complete = (store.observation is not None and not facts['pending'] and facts['prefix_ok'] is True)
+            seen = observed.get('stat') or stat
     finally:
         store.close()  # the snapshot is released before any frame is sent
     if not planned:
-        send(dict(base, type='nothing', stat=seen, complete=complete, facts=facts))
+        nothing_header = dict(base, type='nothing', records_version=records_version,
+                              stat=seen, complete=complete, facts=facts)
+        if birth_proof:
+            nothing_header['birth_proof'] = True
+        send(nothing_header)
         return
     for index, frame in enumerate(planned):
         if stopped():
             return
         last = index == len(planned) - 1
-        send(encode_frame(dict(base, index=index, last=last, records_version=records_version, stat=seen,
-                               complete=complete, facts=facts if last else None), frame), raw=True)
+        frame_header = dict(base, index=index, last=last, records_version=records_version, stat=seen,
+                            complete=complete, facts=facts if last else None)
+        if birth_proof:
+            frame_header['birth_proof'] = True
+        send(encode_frame(frame_header, frame), raw=True)
 
 
 # @beacon[

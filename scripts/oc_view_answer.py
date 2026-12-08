@@ -312,9 +312,9 @@ def _delta_parts(run: dict, title: str, target: str, prompt: str) -> dict:
 
 # @beacon[
 #   id=oc-view-answer@prepare_answer,
-#   slice_labels=opc-boom,
+#   slice_labels=opc-boom,opc-addressing,
 #   kind=ast,
-#   comment=Prepare the answering brief clauses and material with the question last. Dan receives answer.md, not chat; unchecked.md marks important unchecked work and is shown verbatim. Preserve the writer's rules asking and read-only scope, and the delta's merge-never-append brief. Each fallback has its own output directory.,
+#   comment=Prepare the answering brief clauses and material with the question last, resolving scripts/oc.sh canonically via published_source.stable_entry. Dan receives answer.md, not chat; unchecked.md marks important unchecked work and is shown verbatim. Preserve the writer's rules asking and read-only scope, and the delta's merge-never-append brief. Each fallback has its own output directory.,
 # ]
 def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     """→ {"brief", "attachment", "paths"}. `prompt` is build_prompt's output for this build (the question last), or
@@ -323,6 +323,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     clauses and the material. Both are written to the run's scratch."""
     from oc_view_cache import opus_tokens
     from oc_view_summary import FOCUS_SYSTEM, SYSTEM, THREAD_HEAD
+    from published_source import stable_entry
     scratch = pack.host_path(str(run.get("answerScratch") or run["scratch"]))
     if not scratch.is_absolute():
         raise AnswerError(f"The answer scratch must be an absolute host-readable directory, not {scratch}.")
@@ -330,7 +331,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     answer_path, unchecked_path = scratch / "answer.md", scratch / "unchecked.md"
     target = str(run.get("target") or run.get("program"))
     title = str(run.get("title") or target)
-    launcher = shlex.quote(str(Path(__file__).resolve().with_name("oc.sh")))
+    launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
     gathered = run.get("route") == "gathered"
     no_chinese = research.run_no_chinese(run)
     check = f" --check-model {shlex.quote(str(run['checkModel']))}" if run.get("checkModel") else ""

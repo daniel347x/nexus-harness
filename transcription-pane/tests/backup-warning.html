@@ -1,11 +1,11 @@
-<!doctype html><meta charset="utf-8"><title>💾 Backup warning box: actual backup-warning.js and account-switch.css in a desktop header and the phone's #m-top, inert transport</title>
+<!doctype html><meta charset="utf-8"><title>💾 Backup warning: desktop title-bar item + overlay and phone /m header box, inert transport</title>
 <style>body{margin:0}iframe{border:0;display:block}pre{white-space:pre-wrap}</style>
-<iframe id="desktop" title="the desktop header (index.html's header, the Claude login header in it)" style="width:1100px;height:300px"></iframe>
+<iframe id="desktop" title="the desktop header (index.html's header with #pane-toggles)" style="width:1100px;height:360px"></iframe>
 <iframe id="phone" title="the phone's #m-top (m.html), 390 px" style="width:390px;height:400px"></iframe>
 <pre id="results">running…</pre>
 <script>
 // backup-warning.js, account-switch.css and each page's own stylesheet (style.css, m.css) are loaded as served (transcription-pane/static) into two headers built like
-// index.html's and m.html's, each with its [data-claude-login-header]. Only the transport and the clock are replaced:
+// index.html's (with #pane-toggles) and m.html's (with [data-claude-login-header] under #m-top). Only the transport and the clock are replaced:
 // GET /api/backup/status answers from the fixture below (anything else is refused), Date.now is the fixture's clock,
 // and the page's one-minute poll is captured so each "minute" is driven here. No pane server, no oc.sh, no real backup.
 (async()=>{
@@ -14,8 +14,12 @@
   const until=async(fn,what)=>{for(let i=0;i<400;i++){try{if(fn())return true;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
   const part=async(name,fn)=>{try{await fn();}catch(e){checks.push({name:name+': '+e.message,passed:false});}};
   const S='/transcription-pane/static/',MIN=60000,T0=Date.UTC(2026,10,24,10,0);
-  const RED={schemaVersion:1,ok:true,readAt:T0,backup:{ok:true,state:'red',problems:['no good run for 52 min (limit 45 min)',
-    'alarm latched since 2026-11-24T09:30:00Z: .config: 120 files became 3'],lastSuccessAt:'2026-11-24T09:08:00Z'},
+  const RED={schemaVersion:1,ok:true,readAt:T0,backup:{ok:true,state:'red',problems:[
+    'wsl-backup-15m.service: last result exit-code',
+    'wsl-backup-6h.service: last result exit-code',
+    'no good run for 52 min (limit 45 min)',
+    'alarm latched since 2026-11-24T09:30:00Z: .config: 120 files became 3',
+  ],lastSuccessAt:'2026-11-24T09:08:00Z'},
     history:{ok:true,captureState:'failed',captureAgeMinutes:47}};
   const GREEN={schemaVersion:1,ok:true,readAt:T0,backup:{ok:true,state:'ok',problems:[]},history:{ok:true,captureState:'ok'}};
   const FAILED={schemaVersion:1,ok:false,readAt:T0,backup:{ok:false,error:'oc.sh backup status --json gave no output (no exit: stopped)'}};
@@ -28,10 +32,10 @@
   };
   const page=side=>'<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="'+S+(side==='phone'?'m.css':'style.css')+'">'+
     '<link rel="stylesheet" href="'+S+'account-switch.css"></head>'+
-    '<body style="margin:0;background:#151820;color:#e1e5eb;font:14px system-ui">'+
+    '<body>'+
     (side==='phone'?'<header id="m-top" style="display:flex;flex-wrap:wrap"><div class="m-top-nav">Chat Programs</div>':
-      '<header style="display:flex;flex-wrap:wrap;gap:6px"><span>Claude · active</span><button>❓ Help</button>')+
-    '<div class="claude-login-header" data-claude-login-header hidden></div></header><main>the page</main>'+
+      '<header><div class="title">🎙️ Manager App</div><span id="pane-toggles" class="pane-toggles"><button type="button" class="mini" aria-pressed="true">✎ Dictation</button><button type="button" class="mini" aria-pressed="true">⚙ Tool</button><button type="button" class="mini" aria-pressed="true">☰ Programs</button><button type="button" class="mini" aria-pressed="true">💬 Conversation</button></span><button id="status-history" type="button" class="mini" style="margin-left:auto">Status</button><button id="usage-toggle" type="button" class="mini">Usage</button><button id="help-open" type="button" class="mini">❓ Help</button>')+
+    '<div class="claude-login-header" data-claude-login-header hidden></div></header><main id="main">the page</main>'+
     '<script>const fx=parent.bwFixture;addEventListener("error",e=>fx.errors.push("'+side+': "+e.message));'+
     'addEventListener("unhandledrejection",e=>fx.errors.push("'+side+': "+String(e.reason)));'+
     'Date.now=()=>fx.now;window.fetch=url=>fx.fetch("'+side+'",String(url));'+
@@ -40,33 +44,90 @@
   const load=async side=>{const f=document.getElementById(side);await new Promise(r=>{f.onload=r;f.srcdoc=page(side);});return f.contentWindow;};
   const minute=async(side,body,at)=>{fx.body=body;fx.now=at;await fx.polls[side].fn();await sleep(10);};
 
-  for(const side of ['desktop','phone'])await part(side,async()=>{
-    const w=await load(side),d=w.document,box=()=>d.querySelector('[data-backup-warning]');
-    await until(()=>box()&&fx.polls[side],'the box mounted and its poll started');
-    await until(()=>fx.asked.some(([s])=>s===side),'the first read');
-    const claude=d.querySelector('[data-claude-login-header]');
-    check(side+': one box, right after the Claude login header, hidden, reading once a minute',box().previousElementSibling===claude&&
-      box().hidden&&fx.polls[side].ms===MIN&&d.querySelectorAll('[data-backup-warning]').length===1);
+  await part('desktop',async()=>{
+    const side='desktop',w=await load(side),d=w.document,box=()=>d.querySelector('[data-backup-warning]');
+    await until(()=>box()&&fx.polls[side],'the desktop title-bar item mounted and its poll started');
+    await until(()=>fx.asked.some(([s])=>s===side),'the first desktop read');
+    const toggles=d.getElementById('pane-toggles'),header=d.querySelector('header'),main=d.getElementById('main');
+    const baseHeaderH=header.getBoundingClientRect().height,baseMainTop=main.getBoundingClientRect().top;
+    check('desktop: one title-bar item, right after #pane-toggles, hidden, reading once a minute',
+      box().previousElementSibling===toggles&&box().hidden&&fx.polls[side].ms===MIN&&d.querySelectorAll('[data-backup-warning]').length===1);
     for(let m=0;m<=30;m++)await minute(side,m%3?FAILED:null,T0+m*MIN);
-    check(side+': half an hour of failed reads shows no box',box().hidden);
+    check('desktop: half an hour of failed reads shows no warning',box().hidden);
     const start=T0+40*MIN;
     for(let m=0;m<5;m++){await minute(side,RED,start+m*MIN);if(!box().hidden)break;}
-    check(side+': red for four minutes shows no box',box().hidden);
+    check('desktop: red for four minutes shows no warning',box().hidden);
+    await minute(side,RED,start+5*MIN);
+    const btn=box().querySelector('[data-backup-warning-toggle]'),panel=box().querySelector('[data-backup-warning-panel]');
+    const tr=toggles.getBoundingClientRect(),br=btn.getBoundingClientRect(),hr=header.getBoundingClientRect(),mr=main.getBoundingClientRect(),vw=d.documentElement.clientWidth;
+    check('desktop: red for five unbroken minutes shows a compact amber one-line item right of #pane-toggles without moving panes',
+      !box().hidden&&!!btn&&!!panel&&panel.hidden&&btn.getAttribute('aria-expanded')==='false'&&
+      btn.textContent==='💾 Backup needs attention ▾'&&
+      w.getComputedStyle(btn).backgroundColor==='rgb(53, 39, 19)'&&
+      br.left>=tr.right-1&&Math.abs(br.top-tr.top)<8&&br.height<=28&&
+      Math.abs(hr.height-baseHeaderH)<0.5&&Math.abs(mr.top-baseMainTop)<0.5&&d.documentElement.scrollWidth<=vw+1);
+    // Click expands the full amber overlay without pushing the panes down.
+    btn.click();await sleep(10);
+    const row=panel.querySelector('.claude-login-warning'),pr=panel.getBoundingClientRect();
+    const text=panel.textContent;
+    check('desktop: clicking expands full amber details, "and 1 more" and oc.sh backup status in an overlay without moving panes',
+      !panel.hidden&&btn.getAttribute('aria-expanded')==='true'&&btn.textContent==='💾 Backup needs attention ▴'&&
+      !!row&&w.getComputedStyle(row).backgroundColor==='rgb(53, 39, 19)'&&
+      /WSL backup needs attention/.test(text)&&/No good backup run since/.test(text)&&
+      /alarm is latched.*oc\.sh backup ack/.test(text)&&/and 1 more/.test(text)&&
+      panel.querySelector('code').textContent==='oc.sh backup status'&&
+      w.getComputedStyle(panel).position==='fixed'&&pr.top>=br.bottom&&pr.left>=0&&pr.right<=vw+1&&
+      Math.abs(header.getBoundingClientRect().height-baseHeaderH)<0.5&&
+      Math.abs(main.getBoundingClientRect().top-baseMainTop)<0.5&&d.documentElement.scrollWidth<=vw+1);
+    // Clicking inside the overlay keeps it open; clicking trigger again closes it.
+    panel.querySelector('code').click();await sleep(10);
+    check('desktop: clicking inside the overlay keeps it open',!panel.hidden);
+    btn.click();await sleep(10);
+    check('desktop: clicking the button again closes the overlay',panel.hidden&&btn.getAttribute('aria-expanded')==='false'&&btn.textContent==='💾 Backup needs attention ▾');
+    // Reopen, click away on main closes it.
+    btn.click();await sleep(10);
+    main.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true}));await sleep(10);
+    check('desktop: clicking away closes the overlay',panel.hidden&&btn.getAttribute('aria-expanded')==='false');
+    // Reopen, Escape closes it and restores focus.
+    btn.click();await sleep(10);
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(10);
+    check('desktop: Escape closes the overlay and returns focus',panel.hidden&&d.activeElement===btn);
+    // Reopen; one failed read keeps it visible & open; green closes and hides it.
+    btn.click();await sleep(10);
+    await minute(side,FAILED,start+6*MIN);
+    check('desktop: one failed read does not hide a real problem or collapse the open overlay',!box().hidden&&!panel.hidden);
+    await minute(side,GREEN,start+7*MIN);
+    check('desktop: quiet again at the first good reading',box().hidden&&panel.hidden&&panel.children.length===0);
+    check('desktop: only GET /api/backup/status was asked, and no page error',fx.asked.filter(([s])=>s===side).every(([,u])=>u==='/api/backup/status')&&fx.errors.length===0);
+  });
+
+  await part('phone',async()=>{
+    const side='phone',w=await load(side),d=w.document,box=()=>d.querySelector('[data-backup-warning]');
+    await until(()=>box()&&fx.polls[side],'the phone box mounted and its poll started');
+    await until(()=>fx.asked.some(([s])=>s===side),'the first phone read');
+    const claude=d.querySelector('[data-claude-login-header]');
+    check('phone: one box, right after the Claude login header, hidden, reading once a minute',box().previousElementSibling===claude&&
+      box().hidden&&fx.polls[side].ms===MIN&&d.querySelectorAll('[data-backup-warning]').length===1);
+    for(let m=0;m<=30;m++)await minute(side,m%3?FAILED:null,T0+m*MIN);
+    check('phone: half an hour of failed reads shows no box',box().hidden);
+    const start=T0+40*MIN;
+    for(let m=0;m<5;m++){await minute(side,RED,start+m*MIN);if(!box().hidden)break;}
+    check('phone: red for four minutes shows no box',box().hidden);
     await minute(side,RED,start+5*MIN);
     const row=box().querySelector('.claude-login-warning');
-    check(side+': red for five unbroken minutes shows the box',!box().hidden&&!!row&&getComputedStyle(box()).display!=='none');
+    check('phone: red for five unbroken minutes shows the full box',!box().hidden&&!!row&&w.getComputedStyle(box()).display!=='none');
     const text=box().textContent;
-    check(side+': it says what is wrong and the one command ['+text.slice(0,160)+'…]',/WSL backup needs attention/.test(text)&&
-      /No good backup run since/.test(text)&&/alarm is latched.*oc\.sh backup ack/.test(text)&&/History's 15-minute capture is failed/.test(text)&&
+    check('phone: it says what is wrong, "and 1 more" and the one command ['+text.slice(0,160)+'…]',/WSL backup needs attention/.test(text)&&
+      /No good backup run since/.test(text)&&/alarm is latched.*oc\.sh backup ack/.test(text)&&/and 1 more/.test(text)&&
       box().querySelector('code').textContent==='oc.sh backup status');
     const r=row.getBoundingClientRect(),vw=d.documentElement.clientWidth;
-    check(side+': the amber warning look, inside the page width ('+Math.round(r.width)+' of '+vw+' px)',
-      getComputedStyle(row).backgroundColor==='rgb(53, 39, 19)'&&r.left>=0&&r.right<=vw+1&&d.documentElement.scrollWidth<=vw+1);
+    check('phone: the amber warning look, inside the page width ('+Math.round(r.width)+' of '+vw+' px)',
+      w.getComputedStyle(row).backgroundColor==='rgb(53, 39, 19)'&&r.left>=0&&r.right<=vw+1&&d.documentElement.scrollWidth<=vw+1);
     await minute(side,FAILED,start+6*MIN);
-    check(side+': one failed read does not hide a real problem',!box().hidden);
+    check('phone: one failed read does not hide a real problem',!box().hidden);
     await minute(side,GREEN,start+7*MIN);
-    check(side+': quiet again at the first good reading',box().hidden&&box().children.length===0);
-    check(side+': only GET /api/backup/status was asked, and no page error',fx.asked.filter(([s])=>s===side).every(([,u])=>u==='/api/backup/status')&&
+    check('phone: quiet again at the first good reading',box().hidden&&box().children.length===0);
+    check('phone: only GET /api/backup/status was asked, and no page error',fx.asked.filter(([s])=>s===side).every(([,u])=>u==='/api/backup/status')&&
       fx.errors.length===0);
   });
 

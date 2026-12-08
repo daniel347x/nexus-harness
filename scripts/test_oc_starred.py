@@ -271,3 +271,51 @@ def test_sync_uses_store_owner_and_passes_every_star(env, monkeypatch):
     monkeypatch.setattr(cli, 'sync_bounded', sync)
     assert cli.main(['--sync', '--json']) == 0
     assert observed == ['ONE001', 'TWO002']
+
+
+def test_default_text_collapses_forgettable_and_all_shows_them(env, capsys):
+    env.seed('HALT01', state='halted', owed='Dan: decide')
+    env.seed('DONE01', state='done', owed='none')
+    env.seed('DONE02', state='done', owed='none')
+    assert cli.main([]) == 0
+    text = capsys.readouterr().out
+    assert '[ap:HALT01]' in text
+    assert '+2 more finished · --all' in text
+    assert '[ap:DONE01]' not in text and '[ap:DONE02]' not in text
+    assert cli.main(['--all']) == 0
+    full = capsys.readouterr().out
+    assert '[ap:DONE01]' in full and '[ap:DONE02]' in full and '+2 more finished' not in full
+
+
+def test_default_json_strips_app_extras_and_finished_bodies_unless_all(env, monkeypatch, capsys):
+    payload = {
+        'schemaVersion': 1, 'as_of': 123, 'revision': 'rev', 'nextAfter': 'X',
+        'card_cores': ['HALT01', 'DONE01'], 'reports': {'HALT01': []}, 'seals': {'sealed': {'DONE01': {}}},
+        'groups': [
+            {'key': 'needs_you', 'programs': [
+                {'core': 'HALT01', 'root': '[ap:HALT01]', 'title': 'Need', 'group': 'needs_you',
+                 'reason': 'halted', 'purpose': {'text': 'keep me'}, 'result': {'text': 'r'}, 'owed': {'items': ['Dan: x']}},
+            ]},
+            {'key': 'running', 'programs': []},
+            {'key': 'paused', 'programs': []},
+            {'key': 'forgettable', 'programs': [
+                {'core': 'DONE01', 'root': '[ap:DONE01]', 'title': 'Old', 'group': 'forgettable',
+                 'reason': 'done', 'sealed': True, 'purpose': {'text': 'huge'}, 'progress': {'text': 'p'},
+                 'result': {'text': 'huge'}, 'reports': [{'id': 'R1'}], 'owed': {'items': []}},
+            ]},
+            {'key': 'unjudged', 'programs': []},
+        ],
+    }
+    monkeypatch.setattr(cli.urllib.request, 'urlopen', lambda url, **kw: io.BytesIO(json.dumps(payload).encode()))
+    monkeypatch.setattr(cli, 'pane_cards', PANE_CARDS)
+    assert cli.main(['--json']) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert set(got) == {'schemaVersion', 'as_of', 'groups'}
+    assert 'seals' not in got and 'reports' not in got and 'card_cores' not in got
+    by_core = rows(got)
+    assert by_core['HALT01']['purpose'] == {'text': 'keep me'}
+    assert by_core['DONE01']['title'] == 'Old' and by_core['DONE01']['sealed'] is True
+    assert not any(k in by_core['DONE01'] for k in ('purpose', 'progress', 'result', 'reports', 'owed'))
+    assert cli.main(['--json', '--all']) == 0
+    full = rows(json.loads(capsys.readouterr().out))
+    assert full['DONE01']['purpose'] == {'text': 'huge'} and full['DONE01']['result'] == {'text': 'huge'}

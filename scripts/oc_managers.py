@@ -249,9 +249,9 @@ def kind_of(who: dict | None) -> str:
 
 # @beacon[
 #   id=opc-manager@identity_of,
-#   slice_labels=opc-manager,
+#   slice_labels=opc-manager,opc-addressing,
 #   kind=ast,
-#   comment=Shared sender identity from runtime identity and stored role or launch labels: Claude and Antigravity Managers carry Manager authority, their worker forks carry only scoped Manager relay rights, and workers helpers or Conductor forks gain neither from titles. An agy- sender's reply line carries its exact id, so an answer never resolves a prefix on the host; labels stay short.,
+#   comment=Shared sender identity from runtime identity and stored role or launch labels: Claude and Antigravity Managers carry Manager authority, their worker forks carry only scoped Manager relay rights, and workers helpers or Conductor forks gain neither from titles. Sets reply to 'oc.sh steer "<program>"' for Conductors, and 'oc.sh steer "<home>" --sid <sid>' (raw instance, exact id for agy-) for every worker, lead seat, helper, and non-Conductor session.,
 # ]
 def identity_of(caller: dict, record: dict | None) -> dict:
     """Pure. caller_of's answer plus the caller's own native host record or OpenCode session → the identity:
@@ -563,8 +563,9 @@ def read_inbox_agent():
 
 def inbox_conversation(agent: dict) -> dict:
     """The inbox agent as a conversation entry (describe's shape)."""
+    from engine.meta.rules import backend_of
     sid = agent["session"]
-    return {"id": sid, "backend": "claude" if str(sid).startswith("cc-") else "opencode",
+    return {"id": sid, "backend": backend_of(sid),
             "numbers": [], "title": agent.get("title") or "Inbox", "status": agent["status"], "busy": None,
             "active_at": agent.get("last_wake_at")}
 
@@ -590,10 +591,11 @@ def inbox_target(state: dict) -> dict:
 
 
 def _inbox_entry(agent: dict) -> dict:
+    from engine.meta.rules import backend_of
     sid = agent["session"]
     return {"session": sid, "title": agent.get("title") or "Inbox", "page": agent.get("page"),
             "status": agent["status"], "reason": agent.get("reason"),
-            "backend": "claude" if str(sid).startswith("cc-") else "opencode"}
+            "backend": backend_of(sid)}
 
 
 # @beacon[
@@ -774,6 +776,12 @@ def sender_identity(state: dict, nnn: str, source: str) -> tuple[str | None, str
     return me, None
 
 
+# @beacon[
+#   id=oc-managers@resolve_target,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Resolves --manager handles (current, primary, NNN, NNN-x, or raw session id) against manager_state into (session number, conversation, why).,
+# ]
 def resolve_target(state: dict, handle: str) -> tuple[str | None, dict | None, str]:
     """`--manager`'s handle → (session number, its conversation or None, why). A number (260, 258-a) takes its most
     recently active conversation; a cc-, agy- or ses_ id or unique prefix must carry exactly one typed number."""
@@ -820,9 +828,9 @@ def recency(sid: str) -> tuple[int, str]:
 
 # @beacon[
 #   id=oc-managers@current_target,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the inbox agent while it covers or is starting (oc_inbox_agent; id `inbox`, kind `inbox`) → else the current primary's conversation directly, saying why the inbox agent does not take it → nobody (id None, with why and the fallback: a Conductor decides by its HALT table or HALTs; a Manager keeps the message for its next wake; nothing sent). A sub-session page never takes the programs' messages (the retired #mgr-inbox tag routes nothing). A Manager sender, and `primary` (`--manager primary`: how the watch and the inbox agent's own batches reach the primary), skip the inbox agent; `allocator` (the Seat allocator's notices) reaches the inbox agent while it covers, even for `primary`. `oc.sh managers` prints it as `Programs ask:`, its warnings under it; oc_steer prints them in the steer's header.,
+#   comment=The Manager on duty, which bare `oc.sh steer --manager` reaches (no lookup by the caller): the inbox agent while it covers or is starting (id `inbox`, kind `inbox`; note inbox_conversation/_inbox_entry currently split cc- vs opencode, dropping antigravity) → else the current primary's conversation directly → nobody. A Manager sender and `primary` skip the inbox agent; `allocator` notices reach the inbox agent while it covers.,
 # ]
 def current_target(state: dict, *, manager: bool = False, primary: bool = False, allocator: bool = False) -> dict:
     """→ {id, conversation, how, why, warnings} (and, for the inbox agent, kind `inbox` and `inbox`, its entry). id
@@ -934,6 +942,12 @@ def you_line(state: dict) -> str:
     return f"You: unknown ({why}); pass --session NNN[-x] to see whom you may steer"
 
 
+# @beacon[
+#   id=oc-managers@render,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Renders `oc.sh managers` summary text (Current Manager, Sub-sessions, Programs ask, Watch, Allocator, Inbox, other standing roles). Standing lines currently print raw session IDs via oc_allocator_agent.line / oc_inbox_agent.line, which callers and fork prompts copy into raw-sid oc.sh ask calls.,
+# ]
 def render(state: dict) -> str:
     lines = []
     engine = keeper_line(state.get("standing")) if "standing" in state else None
@@ -1077,19 +1091,69 @@ def reaping_health(standing: dict | None, *, health: dict | None = None) -> dict
                     f" · watch items {queue.get('items_open', 'unknown')} · oldest {age}"}
 
 
+def _compact_store_item(item: dict) -> dict:
+    detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+    out = {
+        "key": item.get("key"),
+        "reason": item.get("reason"),
+        "raised_at": item.get("raised_at"),
+        "owner": detail.get("owner"),
+        "disposed": item.get("disposed"),
+    }
+    val = detail.get("value")
+    if isinstance(val, (int, float, str)):
+        out["value"] = val
+    elif detail.get("duration_seconds") is not None:
+        out["duration_seconds"] = detail["duration_seconds"]
+    line = detail.get("line")
+    if line is not None:
+        out["line"] = line
+    return out
+
+
 # @beacon[
 #   id=oc-managers@stores_health,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Read only the census's newest stored report for the Stores line; a result older than 36 hours reads stale. Never measure a store or contact the watch intake from the Manager directory.,
+#   comment=Read only the census's newest stored report and return a compact summary (line, at, revision, counts, open items, raised/cleared keys) without the full lines or entries arrays; a result older than 36 hours reads stale. Never measure a store or contact the watch intake from the Manager directory.,
 # ]
 def stores_health() -> dict:
-    """The census owns measurement and items; the Manager directory only reads its last report."""
+    """The census owns measurement and items; the Manager directory only reads a compact summary of its last report."""
     try:
         import oc_census
-        return oc_census.status()
+        raw = oc_census.status()
     except Exception:
         return {"line": "Stores: unavailable, census report could not be read"}
+    if not isinstance(raw, dict):
+        return {"line": "Stores: unavailable, census report could not be read"}
+    items = raw.get("items") or []
+    raised = raw.get("raised") or []
+    cleared = raw.get("cleared") or []
+    lines = raw.get("lines") or []
+    entries = raw.get("entries") or []
+    crossed = len({item["key"][0] for item in items if isinstance(item, dict) and item.get("key")})
+    out: dict = {"line": raw.get("line") or "Stores: unavailable"}
+    if raw.get("at") is not None:
+        out["at"] = raw["at"]
+    if raw.get("revision") is not None:
+        out["revision"] = raw["revision"]
+    out["counts"] = {
+        "lines": len(lines),
+        "entries": len(entries),
+        "crossed": crossed,
+        "items": len(items),
+        "raised": len(raised),
+        "cleared": len(cleared),
+    }
+    out["items"] = [_compact_store_item(i) for i in items if isinstance(i, dict)]
+    out["raised"] = [i["key"] if isinstance(i, dict) and "key" in i else i for i in raised]
+    out["cleared"] = list(cleared)
+    if raw.get("source_errors"):
+        out["source_errors"] = raw["source_errors"]
+    intake_err = (raw.get("intake") or {}).get("error") if isinstance(raw.get("intake"), dict) else None
+    if intake_err:
+        out["intake_error"] = intake_err
+    return out
 
 
 # @beacon[

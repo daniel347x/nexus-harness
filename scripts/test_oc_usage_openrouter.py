@@ -342,10 +342,15 @@ def test_default_cli_includes_openrouter_text_and_json_additively(tmp_path, monk
     monkeypatch.setattr(oc_usage, "_claude_host_rows", lambda: [])
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert set(data) == {"claude", "claude_accounts", "chatgpt", "claude_frame_line", "openrouter", "subscriptions"}
-    assert data["openrouter"]["provider_data"]["credits_endpoint"] == "ok"
+    assert set(data) == {"subscriptions"}
+    or_row = next(row for row in data["subscriptions"]["accounts"] if row["provider"] == "openrouter")
+    assert or_row["provider_data"]["credits_endpoint"] == "ok"
     assert oc_usage.main([]) == 0
     text = capsys.readouterr().out
-    assert "OpenRouter prepaid credit" in text
-    assert "balance $415.66 of $26,500.00 lifetime credit · no reset" in text
+    assert "openrouter:main" in text and "bal $415.66" in text
     assert OPENROUTER_KEY not in text and MASKED_LABEL not in text
+    assert oc_usage.main(["--verbose"]) == 0
+    verbose = capsys.readouterr().out
+    assert "OpenRouter prepaid credit" in verbose
+    assert "balance $415.66 of $26,500.00 lifetime credit · no reset" in verbose
+    assert OPENROUTER_KEY not in verbose and MASKED_LABEL not in verbose

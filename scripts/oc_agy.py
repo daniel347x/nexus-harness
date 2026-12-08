@@ -100,12 +100,7 @@ def pages(read):
 
 
 def records(host, **params) -> list[dict]:
-    """The host's live `list`, filtered: by `socket` or `execution_ids`, never all at once, every page of it. An
-    unfiltered `list` runs `state` for every stored execution on the host's one loop (replies up to ~14 MB); ask
-    `select` or page `changes`."""
-    if not params.get("socket") and not params.get("execution_ids"):
-        raise SeatError("❌ an unfiltered Antigravity `list` is retired (it reads every stored session's state on the "
-                        "host loop): select by program, socket, parent or id, or page `changes`", code="unfiltered_list")
+    """Every stored `list` page. The host owns filter admission and its coded `unfiltered_list` refusal."""
     rows = []
     for answer in pages(lambda **cursor: call(host, "list", **params, **cursor)):
         # R7 deletes the array branch: today's host answers a filtered `list` as one array; H1 pages it.
@@ -132,25 +127,6 @@ def select(host, by: str, value: str) -> list[dict]:
     return rows
 
 
-def changed_cards(host, page: int = 200):
-    """Every stored execution card, one indexed `changes` page at a time (no `state`, no transcript read)."""
-    if not supports_operation(host, "changes"):
-        raise SeatError("❌ this host does not offer the Antigravity `changes` feed; give the exact agy- id "
-                        "(the unfiltered `list` fallback is retired)", EXIT_NO_HOST)
-    since = 0
-    while True:
-        answer = call(host, "changes", since=since, limit=page)
-        rows = answer.get("rows") if isinstance(answer, dict) else None
-        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-            raise SeatError("❓ Antigravity changes page is malformed", EXIT_UNKNOWN)
-        yield from rows
-        if not answer.get("has_more"):
-            return
-        if type(answer.get("version")) is not int or answer["version"] <= since:
-            raise SeatError("❓ Antigravity changes cursor did not advance", EXIT_UNKNOWN)
-        since = answer["version"]
-
-
 def exact_id(handle: str) -> str | None:
     h = str(handle or "").strip().strip("`'\"").lower()
     if h.startswith("agy-") and oc_backend._CANONICAL.fullmatch(h[4:]):
@@ -162,10 +138,10 @@ def exact_id(handle: str) -> str | None:
 #   id=oc-agy@resolve_id,
 #   slice_labels=opc-host-callers,
 #   kind=ast,
-#   comment=Exact agy- id answers with no host call; an explicit agy- prefix of 8+ hex pages the stored changes feed (200 cards a request, no state or transcript read), never the unfiltered list; ambiguous or unmatched prefixes are refused.,
+#   comment=Exact agy- id answers with no host call; an explicit agy- prefix makes one host resolve call over the stored UUID index and preserves its coded errors; no list or changes scan.,
 # ]
 def resolve_id(handle: str, host) -> str:
-    """Exact host UUID or unique explicit agy- prefix, never a native UUID or fuzzy match."""
+    """Exact host UUID locally, or one host `resolve` for an explicit agy- prefix; never an inventory scan."""
     if eid := exact_id(handle):
         return eid
     h = str(handle or "").strip().strip("`'\"").lower()
@@ -173,15 +149,7 @@ def resolve_id(handle: str, host) -> str:
     if not re.fullmatch(r"[0-9a-f]{8,}", flat):
         raise SeatError(f"❌ {handle!r}: use an exact agy- host id or agy- plus at least 8 hex characters",
                         code="invalid_handle")
-    hits = sorted({r["execution_id"] for r in changed_cards(host)
-                   if exact_id(r.get("execution_id")) and r["execution_id"][4:].replace("-", "").startswith(flat)})
-    if len(hits) == 1:
-        return hits[0]
-    if not hits:
-        from claude_headless.errors import EXECUTION_NOT_FOUND
-        raise SeatError(f"❌ no Antigravity host session matches {handle!r}", code=EXECUTION_NOT_FOUND)
-    raise SeatError(f"❌ {handle!r} is ambiguous; give more characters:\n" + "\n".join(f"   {i}" for i in hits),
-                    code="ambiguous_handle")
+    return call(host, "resolve", prefix=flat)["execution_id"]
 
 
 def state(host, eid: str) -> dict | None:
@@ -500,9 +468,10 @@ def _wait_scalar(value, limit=240) -> str:
 
 
 def _wait_reasons(reasons) -> str:
-    """Show a bounded reason sample; the full reasons remain in the host record."""
-    sample = "; ".join(_wait_scalar(reason) for reason in reasons[:3])
-    return sample + (f"; {len(reasons) - 3} more reasons omitted" if len(reasons) > 3 else "")
+    """Show a bounded deduplicated reason sample; the full reasons remain in the host record."""
+    deduped = _dedupe_reasons(reasons)
+    sample = "; ".join(_wait_scalar(reason) for reason in deduped[:3])
+    return sample + (f"; {len(deduped) - 3} more reasons omitted" if len(deduped) > 3 else "")
 
 
 # @beacon[
@@ -826,11 +795,11 @@ def _resolve_prefix(execution_id: str, *, host, deadline: float, clock, supersed
 #   id=oc-agy@wait,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=Follow stored Neon card versions through the one card verdict, with no state observation or timer; prefix-resolution host gaps hold through changes and return unknown at deadline. Done still requires attributed socket collection and complete required delivery; retain compact summaries and check the Manager doorbell on each yield and held return. Never close the process.,
+#   comment=Follow stored Neon card versions through the one card verdict, with no state observation or timer; prefix-resolution host gaps hold through changes and return unknown at deadline. Done still requires attributed socket collection and complete required delivery, printing only outcome and final message on done (and deduplicated reasons + info --diagnostics pointer on attention or failure), checking the Manager doorbell on each yield and held return. Never close the process.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
          sleep=time.sleep, clock=time.monotonic, superseded=None, tail=1500, result_text=None) -> int:
-    """Follow existing stored truth; the socket collection rule remains the condition for done."""
+    """Follow existing stored truth; print outcome + collected Result on done, concise reasons + pointer on attention."""
     import seat_turn
     start = clock()
     deadline = start + max_s
@@ -849,42 +818,40 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
                     host = connect(wait=False)
                 except (SeatError, OSError):
                     pass
-            for current in seat_turn.follow(eid, deadline=deadline):
-                seat_turn._check_handover(superseded)
-                turn = seat_turn.turn_end(eid, record=current, host=host)
-                record = turn.evidence.get("record")
-                phase = turn.phase
-                if phase == "gone":
-                    out(f"❌ no Antigravity host session {eid or execution_id}")
-                    return EXIT_ERROR
-                if phase == "done":
-                    code, text = collection(record or {})
-                    icon = "✅" if code == 0 else "❌" if code == EXIT_ERROR else "❓" if code == EXIT_UNKNOWN else "⚠️"
-                    label = "done" if code == 0 else "NOT COLLECTED" if code == EXIT_ERROR else "UNKNOWN" if code == EXIT_UNKNOWN else "NEEDS ATTENTION"
-                    out(f"{icon} {eid} {label}")
-                    out(text[-tail:] if code == 0 else _wait_scalar(text))
-                    if record:
-                        for line in wait_summary(record, host=host, socket_collection=(
-                                "collected; current execution/input attributed Result" if code == 0 else "not collected; " + text)):
-                            out(line)
-                    if result_text is not None and code == 0:
-                        result_text.append(text)
-                    return code
-                if phase == "attention":
-                    out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
-                    if record:
-                        for line in wait_summary(record, host=host, socket_collection="not checked; native attention"):
-                            out(line)
-                    return EXIT_ATTENTION
+            with seat_turn._watch_holds(superseded, host=host, clock=clock):
+                for current in seat_turn.follow(eid, deadline=deadline):
+                    seat_turn._check_handover(superseded)
+                    turn = seat_turn.turn_end(eid, record=current, host=host)
+                    record = turn.evidence.get("record")
+                    phase = turn.phase
+                    if phase == "gone":
+                        out(f"❌ no Antigravity host session {eid or execution_id}")
+                        return EXIT_ERROR
+                    if phase == "done":
+                        code, text = collection(record or {})
+                        icon = "✅" if code == 0 else "❌" if code == EXIT_ERROR else "❓" if code == EXIT_UNKNOWN else "⚠️"
+                        label = "done" if code == 0 else "NOT COLLECTED" if code == EXIT_ERROR else "UNKNOWN" if code == EXIT_UNKNOWN else "NEEDS ATTENTION"
+                        out(f"{icon} {eid} {label}")
+                        out(text[-tail:] if code == 0 else _wait_scalar(text))
+                        if code != 0:
+                            if record and (dline := _delivery_issue_line(record)):
+                                out("   " + dline)
+                            out(f"   inspect: oc.sh seat info {eid} --diagnostics")
+                        if result_text is not None and code == 0:
+                            result_text.append(text)
+                        return code
+                    if phase == "attention":
+                        out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
+                        if record and (dline := _delivery_issue_line(record)):
+                            out("   " + dline)
+                        out(f"   inspect: oc.sh seat info {eid} --diagnostics")
+                        return EXIT_ATTENTION
     except seat_turn._HandedOver as error:
         out(str(error))
         return oc_backend.EXIT_HANDED_OVER
     turn = seat_turn._card_turn(current, evidence=turn.evidence, watched=seat_turn._watched(eid))
     phase = turn.phase
     code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
-    if record:
-        for line in wait_summary(record, host=host, socket_collection="not checked; native " + phase):
-            out(line)
     out(f"{'❓ UNKNOWN' if code == EXIT_UNKNOWN else '⏳ Still ' + phase}: {eid or execution_id}"
         f" · {_wait_reasons(turn.reasons)}; re-arm `{HINT} wait {eid or execution_id} --max {max_s:.0f}`. "
         "Native work was not stopped.")
@@ -895,15 +862,16 @@ def wait(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: f
 #   id=oc-agy@wait_turn,
 #   slice_labels=opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Follow one socketless Neon's stored card versions with no state read or timer, holding prefix-resolution host gaps through changes to unknown at deadline, then collect its exact stored turn_reply on done with required delivery complete. Check the Manager doorbell on yields and held returns; observing a turn never closes or reaps the session.,
+#   comment=Follow one socketless Neon's stored card versions with no state read or timer, holding prefix-resolution host gaps through changes to unknown at deadline, then collect its committed turn_reply on done after required delivery (waiting on a targeted message_uuid when given). Prints only outcome and reply on done (deduplicated reasons + info --diagnostics pointer on attention), checks the Manager doorbell on yields and held returns, and never closes or reaps the session.,
 # ]
 def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, poll: float = 5,
               sleep=time.sleep, clock=time.monotonic, superseded=None, tail: int = 1500,
               result_text=None, message_uuid: str | None = None) -> int:
-    """Follow a socketless turn and return its committed, exact-input reply."""
+    """Follow a socketless turn and collect its committed reply; result_text leaves the report verdict to its caller."""
     import seat_turn
     start = clock()
     deadline = start + max_s
+    waiting_input = False
     try:
         with seat_turn._watch_holds(superseded, host=host, clock=clock):
             eid, host, early, gap = _resolve_prefix(
@@ -919,53 +887,59 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
                     host = connect(wait=False)
                 except (SeatError, OSError):
                     pass
-            for current in seat_turn.follow(eid, deadline=deadline):
-                seat_turn._check_handover(superseded)
-                turn = seat_turn.turn_end(eid, record=current, host=host)
-                record = turn.evidence.get("record")
-                phase = turn.phase
-                if phase == "gone":
-                    out(f"❌ no Antigravity host session {eid or execution_id}")
-                    return EXIT_ERROR
-                if phase == "done":
-                    delivery = record.get("delivery") if isinstance(record, dict) else None
-                    if not isinstance(delivery, dict) or type(delivery.get("required_incomplete")) is not bool:
-                        out(f"❓ {eid} UNKNOWN: required delivery coverage is unavailable")
-                        return EXIT_UNKNOWN
-                    if delivery["required_incomplete"]:
-                        out(f"⚠️ {eid} NEEDS ATTENTION: required tool delivery is incomplete")
-                        for line in wait_summary(record, host=host, socket_collection="socketless turn; required delivery incomplete"):
-                            out(line)
+            with seat_turn._watch_holds(superseded, host=host, clock=clock):
+                for current in seat_turn.follow(eid, deadline=deadline):
+                    waiting_input = False
+                    seat_turn._check_handover(superseded)
+                    turn = seat_turn.turn_end(eid, record=current, host=host)
+                    record = turn.evidence.get("record")
+                    phase = turn.phase
+                    if phase == "gone":
+                        out(f"❌ no Antigravity host session {eid or execution_id}")
+                        return EXIT_ERROR
+                    if phase == "done":
+                        delivery = record.get("delivery") if isinstance(record, dict) else None
+                        if not isinstance(delivery, dict) or type(delivery.get("required_incomplete")) is not bool:
+                            out(f"❓ {eid} UNKNOWN: required delivery coverage is unavailable")
+                            return EXIT_UNKNOWN
+                        if delivery["required_incomplete"]:
+                            out(f"⚠️ {eid} NEEDS ATTENTION: required tool delivery is incomplete")
+                            if record and (dline := _delivery_issue_line(record)):
+                                out("   " + dline)
+                            out(f"   inspect: oc.sh seat info {eid} --diagnostics")
+                            return EXIT_ATTENTION
+                        target_mid = message_uuid or record.get("last_input_uuid")
+                        try:
+                            reply = turn_reply(host or connect(wait=False), eid, target_mid)
+                        except (SeatError, OSError) as error:
+                            out(f"❓ {eid} UNKNOWN: could not read turn reply ({error})")
+                            return EXIT_UNKNOWN
+                        if message_uuid and (not isinstance(reply, dict) or not reply.get("completed")):
+                            waiting_input = True
+                            continue
+                        text = (reply or {}).get("text") if isinstance(reply, dict) and reply.get("completed") else ""
+                        text = text.strip() if isinstance(text, str) else ""
+                        if not text:
+                            out(f"⚠️ {eid} NEEDS ATTENTION: turn completed without committed assistant reply text")
+                            out(f"   inspect: oc.sh seat info {eid} --diagnostics")
+                            return EXIT_ATTENTION
+                        out(f"✅ {eid} done" if result_text is None else f"· {eid} turn ended")
+                        out(text[-tail:])
+                        if result_text is not None:
+                            result_text.append(text)
+                        return 0
+                    if phase == "attention":
+                        out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
+                        if record and (dline := _delivery_issue_line(record)):
+                            out("   " + dline)
+                        out(f"   inspect: oc.sh seat info {eid} --diagnostics")
                         return EXIT_ATTENTION
-                    target_mid = message_uuid or record.get("last_input_uuid")
-                    try:
-                        reply = turn_reply(host or connect(wait=False), eid, target_mid)
-                    except (SeatError, OSError) as error:
-                        out(f"❓ {eid} UNKNOWN: could not read turn reply ({error})")
-                        return EXIT_UNKNOWN
-                    text = (reply or {}).get("text") if isinstance(reply, dict) and reply.get("completed") else ""
-                    text = text.strip() if isinstance(text, str) else ""
-                    if not text:
-                        out(f"⚠️ {eid} NEEDS ATTENTION: turn completed without committed assistant reply text")
-                        for line in wait_summary(record, host=host, socket_collection="socketless turn; no committed reply text"):
-                            out(line)
-                        return EXIT_ATTENTION
-                    out(f"✅ {eid} done")
-                    out(text[-tail:])
-                    for line in wait_summary(record, host=host, socket_collection="socketless turn; committed turn_reply collected"):
-                        out(line)
-                    if result_text is not None:
-                        result_text.append(text)
-                    return 0
-                if phase == "attention":
-                    out(f"⚠️ {eid} NEEDS ATTENTION: {_wait_reasons(turn.reasons)}")
-                    if record:
-                        for line in wait_summary(record, host=host, socket_collection="socketless turn; native attention"):
-                            out(line)
-                    return EXIT_ATTENTION
     except seat_turn._HandedOver as error:
         out(str(error))
         return oc_backend.EXIT_HANDED_OVER
+    if waiting_input:
+        out(f"⏳ Still waiting for input {message_uuid}: {eid}; re-arm `{HINT} wait --fork {eid} --max {max_s:.0f}`.")
+        return EXIT_RUNNING
     turn = seat_turn._card_turn(current, evidence=turn.evidence, watched=seat_turn._watched(eid))
     phase = turn.phase
     code = EXIT_UNKNOWN if phase == "unknown" else EXIT_RUNNING
@@ -974,8 +948,62 @@ def wait_turn(execution_id: str, *, max_s: float = 540, host=None, out=print, po
     return code
 
 
-def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print, tail=1500) -> dict | None:
-    """Secondary diagnostic formatter for an Antigravity execution; Line 1 verdict comes from seat_turn.read_state."""
+def _dedupe_reasons(reasons) -> list[str]:
+    counts: dict[str, int] = {}
+    for reason in reasons or ():
+        text = str(reason)
+        counts[text] = counts.get(text, 0) + 1
+    return [f"{text} (×{n})" if n > 1 else text for text, n in counts.items()]
+
+
+def _hhmm(ts) -> str:
+    if isinstance(ts, (int, float)) and ts > 0:
+        return time.strftime("%H:%M", time.localtime(ts))
+    return "—"
+
+
+def _delivery_issue_line(record: dict) -> str | None:
+    report = record.get("delivery")
+    if report is None:
+        return "⚠️ delivery: unavailable · --diagnostics"
+    if not isinstance(report, dict):
+        return "⚠️ delivery: unreadable · --diagnostics"
+    req_inc = report.get("required_incomplete")
+    complete = report.get("complete")
+    pending = report.get("observation_pending")
+    if req_inc is False and complete is True and not pending:
+        return None
+    results = report.get("results") if isinstance(report.get("results"), list) else []
+    total = report.get("total_results") if type(report.get("total_results")) is int else len(results)
+    inc = report.get("incomplete_result_ids_count")
+    if type(inc) is not int:
+        ids = report.get("incomplete_result_ids")
+        if isinstance(ids, list):
+            inc = len(ids)
+        else:
+            inc = sum(1 for r in results if isinstance(r, dict) and r.get("state") != "delivered")
+    states = report.get("states") if isinstance(report.get("states"), dict) else {}
+    if not states and results:
+        states = {}
+        for r in results:
+            if isinstance(r, dict):
+                st = str(r.get("state") or "unknown")
+                states[st] = states.get(st, 0) + 1
+    state_str = ", ".join(f"{k}={v}" for k, v in list(states.items())[:5])
+    if req_inc is True or complete is False:
+        detail = f"{inc}/{total}" + (f": {state_str}" if state_str else "")
+        return f"⚠️ delivery: incomplete ({detail}) · --diagnostics"
+    if pending:
+        return f"⏳ delivery: observation pending ({state_str or f'total={total}'}) · --diagnostics"
+    if req_inc is None or complete is None:
+        reason = report.get("reason") or report.get("observation_reason") or "status unknown"
+        return f"⚠️ delivery: {reason} · --diagnostics"
+    return None
+
+
+def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print,
+         tail: int = 0, diagnostics: bool = False) -> dict | None:
+    """Concise status formatter for an Antigravity execution; raw host diagnostics require diagnostics=True."""
     import seat_turn
     from claude_headless.errors import EXECUTION_NOT_FOUND
     if turn is None:
@@ -984,7 +1012,7 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         except seat_turn.HandleError as e:
             raise SeatError(e.message, code=e.code) from None
         out(seat_turn.format_state_line(eid, backend, turn))
-        for reason in turn.reasons:
+        for reason in _dedupe_reasons(turn.reasons):
             out(f"   - {reason}")
         record = (turn.evidence or {}).get("record")
         if record is None:
@@ -996,34 +1024,102 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         record = (turn.evidence or {}).get("record")
         if record is None:
             return None
-    out("--- diagnostics ---")
-    out(f"native id {record.get('native_session_id') or 'unknown'} · socket {record.get('socket')} · "
-        f"generation {record.get('generation')} · cwd {record.get('cwd')}")
-    for key in ("choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
-        out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
-    report = record.get("delivery")
-    if host is None and isinstance(report, dict) and "results" not in report:
-        # A stored report without its results (H1): ask the host whether it pages them. Today's report holds every
-        # result, so today's info opens no connection for it (R7 deletes this check with the old-host branch).
-        try:
-            host = connect(wait=False)
-        except (SeatError, OSError):
-            host = None
-    for line in delivery_lines(record, host=host):
-        out(line)
+    labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+    if labels.get("title"):
+        out(f"   {labels['title']}")
+    choices = record.get("choices") if isinstance(record.get("choices"), dict) else {}
+    model_name = choices.get("applied_model") or choices.get("requested_model") or choices.get("native_model_id")
+    effort = choices.get("applied_effort") or choices.get("requested_effort")
+    model_str = f"{model_name} · {effort}" if (model_name and effort) else (model_name or None)
+    bits = [f"socket={record.get('socket') or '—'}"]
+    if record.get("program"):
+        bits.append(f"program={record['program']}")
+    if record.get("parent"):
+        bits.append(f"parent={record['parent']}")
+    if model_str:
+        bits.append(f"model={model_str}")
+    if record.get("generation") is not None:
+        bits.append(f"gen {record['generation']}")
+    launched = _hhmm(record.get("first_launched_at"))
+    last_in = _hhmm(record.get("last_input_at"))
+    if launched != "—":
+        bits.append(f"launched {launched}")
+    if last_in != "—":
+        bits.append(f"last input {last_in}")
+    usage = record.get("usage") if isinstance(record.get("usage"), dict) else {}
+    inv = usage.get("invocation") if isinstance(usage.get("invocation"), dict) else {}
+    if type(inv.get("step_index")) is int:
+        bits.append(f"step {inv['step_index']}")
+    if isinstance(usage.get("as_of"), (int, float)):
+        active_hm = _hhmm(usage["as_of"])
+        if active_hm != "—" and active_hm != last_in:
+            bits.append(f"active {active_hm}")
+    out("   " + " · ".join(bits))
     ctx = record.get("context")
-    if ctx is not None:
-        out("context: " + json.dumps(ctx, ensure_ascii=False, sort_keys=True))
-    else:
+    if ctx is None and record.get("generation") is not None:
         try:
             conn = host or connect(wait=False)
-            out("context: " + json.dumps(call(conn, "context", execution_id=eid, generation=record["generation"]),
-                                        ensure_ascii=False, sort_keys=True))
-        except SeatError as error:
-            out(f"context: unknown ({error})")
-    if turn.phase in seat_turn.BLOCKING_PHASES:
-        import oc_doorbell
-        out(oc_doorbell.seat_wake_line(eid, oc_doorbell.ONLY_LOOKS))
+            ctx = call(conn, "context", execution_id=eid, generation=record["generation"])
+        except (SeatError, OSError) as error:
+            ctx = {"ok": False, "reason": str(error)}
+    if ctx is not None:
+        out("   " + context_line(ctx))
+    if fork := fork_cache(record):
+        out("   " + fork["line"])
+    if turn.error:
+        out(f"   ❌ ended on error ({turn.error.get('category', 'unknown')}): {turn.error.get('text', '')}")
+    work = record.get("work") if isinstance(record.get("work"), dict) else {}
+    tasks_obj = work.get("tasks") if isinstance(work.get("tasks"), dict) else (
+        record.get("tasks") if isinstance(record.get("tasks"), dict) else {})
+    task_items = tasks_obj.get("items") if isinstance(tasks_obj.get("items"), list) else []
+    running_tasks = [t for t in task_items if isinstance(t, dict) and t.get("state") in ("running", "pending", "unknown")]
+    pending = record.get("pending_message_uuids")
+    if pending is None:
+        pending = record.get("pending_inputs")
+    pending_n = len(pending) if isinstance(pending, list) else 0
+    if running_tasks or pending_n:
+        wbits = []
+        if running_tasks:
+            wbits.append(f"{len(running_tasks)} running task(s)")
+        if pending_n:
+            wbits.append(f"{pending_n} pending input(s)")
+        out("   work: " + " · ".join(wbits))
+    if dline := _delivery_issue_line(record):
+        out("   " + dline)
+    if tail and tail > 0 and record.get("last_input_uuid"):
+        try:
+            conn = host or connect(wait=False)
+            reply = turn_reply(conn, eid, record.get("last_input_uuid"))
+        except (SeatError, OSError):
+            reply = None
+        if isinstance(reply, dict) and reply.get("completed"):
+            text = str(reply.get("text") or "").strip()
+            if text:
+                out("---")
+                out(text[-tail:])
+        elif isinstance(reply, dict) and reply.get("completed") is False:
+            out("   (current turn in progress; no completed reply yet)")
+    if diagnostics:
+        out("--- diagnostics ---")
+        out(f"native id {record.get('native_session_id') or 'unknown'} · socket {record.get('socket')} · "
+            f"generation {record.get('generation')} · cwd {record.get('cwd')}")
+        for key in ("choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
+            out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
+        report = record.get("delivery")
+        diag_host = host
+        if diag_host is None and isinstance(report, dict) and "results" not in report:
+            # A stored report without its results (H1): ask the host whether it pages them. Today's report holds every
+            # result, so today's info opens no connection for it (R7 deletes this check with the old-host branch).
+            try:
+                diag_host = connect(wait=False)
+            except (SeatError, OSError):
+                diag_host = None
+        for line in delivery_lines(record, host=diag_host):
+            out(line)
+        if ctx is not None and not (ctx.get("ok") is False and record.get("context") is None):
+            out("context: " + json.dumps(ctx, ensure_ascii=False, sort_keys=True))
+        elif record.get("context") is None:
+            out(f"context: unknown ({(ctx or {}).get('reason') or 'unavailable'})")
     return record
 
 

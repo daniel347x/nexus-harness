@@ -27,7 +27,7 @@ def presentation(monkeypatch):
     selected = {"phase": "done"}
     record = {"execution_id": AGY, "native_session_id": "native", "generation": 1, "socket": "[ap:FIXTUR]",
               "labels": {}, "owner": "owned", "state": "ready", "last_input_uuid": "input",
-              "delivery": {"required_incomplete": False}}
+              "delivery": {"required_incomplete": False, "complete": True}}
     def verdict(sid, **_kw):
         return st.TurnEnd(selected["phase"], reasons=("Fixture reason.",), evidence={
             "record": {**record, "execution_id": sid}, "receipt": {"completed": True, "results": []},
@@ -94,8 +94,7 @@ def test_wait_golden_outputs_and_codes(presentation, capsys, owner, sid, phase, 
     elif owner == "claude":
         actual = oc_claude.wait(sid, max_s=10, host=p.host, out=out.append, clock=p.clock, sleep=p.sleep)
         if phase == "done":
-            expected = [f"✅ {sid} done · fixture · socket [ap:FIXTUR] · generation 1 · Max subscription "
-                        "(no per-call charge)", "   Quota fixture.", "Final reply."]
+            expected = [f"✅ {sid} done · fixture · socket [ap:FIXTUR]", "Final reply."]
         elif phase == "attention":
             expected = [f"⚠️  {sid} NEEDS ATTENTION · fixture · socket [ap:FIXTUR]", "   - Fixture reason.", "Final reply."]
         elif phase == "unknown":
@@ -108,15 +107,16 @@ def test_wait_golden_outputs_and_codes(presentation, capsys, owner, sid, phase, 
         wait = oc_agy.wait if owner == "neon" else oc_agy.wait_turn
         actual = wait(sid, max_s=10, host=p.host, out=out.append, clock=p.clock, sleep=p.sleep)
         if phase == "done":
-            expected = [f"✅ {sid} done", "Socket report." if owner == "neon" else "Final reply.", "Native summary."]
+            expected = [f"✅ {sid} done", "Socket report." if owner == "neon" else "Final reply."]
         elif phase == "attention":
-            expected = [f"⚠️ {sid} NEEDS ATTENTION: Fixture reason.", "Native summary."]
+            expected = [f"⚠️ {sid} NEEDS ATTENTION: Fixture reason.",
+                        f"   inspect: oc.sh seat info {sid} --diagnostics"]
         else:
             tail = " Native work was not stopped." if owner == "neon" else ""
             route = "wait" if owner == "neon" else "wait --fork"
             line = f"{'❓ UNKNOWN' if phase == 'unknown' else '⏳ Still running'}: {sid} · Fixture reason.; re-arm " \
                    f"`{oc_agy.HINT} {route} {sid} --max 10`.{tail}"
-            expected = (["Native summary."] if owner == "neon" else []) + [line]
+            expected = [line]
     assert actual == code
     assert out == expected
     assert p.followed == [(sid, 10)]

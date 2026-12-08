@@ -30,6 +30,8 @@ import item_keys
 import marks
 import round_reads
 import server
+import session_card
+from claude_headless import card_writer
 from claude_headless.errors import SEND_BUSY, error_object
 from claude_live import ClaudeFacade
 from claude_reader import ClaudeReader, ReaderError
@@ -89,7 +91,42 @@ def make_agy_record(host_uuid=AGY_UUID, *, generation=1, state='ready', owner='o
     }
 
 
-def make_agy_card(record):
+def make_agy_card1(record, *, version=1, store_id=STORE_ID):
+    owner = record.get('owner')
+    state = record.get('state')
+    busy = bool(record.get('busy'))
+    pending = list(record.get('pending_inputs') or ())
+    is_ready = state == 'ready' and owner == 'owned' and record.get('durability', 'verified') == 'verified'
+    proc_state = 'starting' if state == 'initializing' else ('alive' if owner == 'owned' else 'absent')
+    turn_state = 'in_progress' if busy else 'idle'
+    if busy or pending:
+        episode = {'state': 'open', 'input': record.get('last_input_uuid') or (pending[0] if pending else None), 'outcome': None}
+    elif record.get('last_input_uuid'):
+        episode = {'state': 'closed', 'input': record.get('last_input_uuid'), 'outcome': 'succeeded'}
+    else:
+        episode = {'state': 'closed' if is_ready else 'none', 'input': None, 'outcome': 'succeeded' if is_ready else None}
+    return session_card.card(
+        id=record['execution_id'],
+        runtime='neon',
+        native_id=record.get('native_session_id'),
+        generation=record.get('generation'),
+        lifetime_class='manager' if (record.get('role') or '').lower() == 'manager' else 'job',
+        identity={'role': record.get('role'), 'program': record.get('program'),
+                  'socket': record.get('socket'), 'parent': record.get('parent'),
+                  'agent': record.get('agent')},
+        labels=copy.deepcopy(record.get('labels') or {}),
+        process={'state': proc_state, 'ready': is_ready},
+        turn={'state': turn_state},
+        episode=episode,
+        work={'coverage': 'complete', 'tasks': [], 'running': 0, 'wake': 'none',
+              'pending_inputs': len(pending), 'retry': False, 'recovery': False,
+              'native_idle': not busy, 'advisories': []},
+        version=version,
+        store={'kind': 'host_neon', 'id': store_id},
+    )
+
+
+def make_agy_card(record, *, version=1, store_id=STORE_ID):
     is_ready = record.get('state') == 'ready' and record.get('owner') == 'owned' and record.get('durability') == 'verified'
     return {
         'backend': 'antigravity',
@@ -115,6 +152,9 @@ def make_agy_card(record):
         'first_launched_at': record.get('first_launched_at'),
         'last_activity_at': record.get('last_activity_at'),
         'context': copy.deepcopy(record.get('context')),
+        'version': version,
+        'card_version': version,
+        'card1': make_agy_card1(record, version=version, store_id=store_id),
     }
 
 
@@ -214,13 +254,31 @@ class AgyHostFixture:
                 'antigravity_events': 1,
                 'antigravity_operations': [
                     'launch', 'send', 'state', 'list', 'receipt', 'context',
-                    'changes', 'select', 'events', 'resume', 'load', 'close',
+                    'changes', 'select', 'card', 'events', 'resume', 'load', 'close',
                 ],
             }
         if method == 'list':
             return [copy.deepcopy(r) for r in self.cc.values()]
+        if method == 'session':
+            rec = self.cc.get(params.get('id'))
+            if rec is None:
+                return {'store': self.store_id, 'version': self.cc_version, 'row': None,
+                        'writer': {'tick_age_ms': 10, 'stalled': False}}
+            resident = 1 if rec.get('owner') == 'host' else 0
+            c1 = card_writer.claude_card(copy.deepcopy(rec), live=(resident, None))
+            if c1['process']['state'] == 'alive':
+                c1['process']['ready'] = bool(rec.get('initialized')) and c1['process']['ready']
+            row = {
+                'id': rec['execution_id'], 'native_uuid': rec.get('native_uuid'), 'generation': rec.get('generation'),
+                'role': rec.get('role'), 'labels': copy.deepcopy(rec.get('labels') or {}), 'card1': c1,
+                'version': self.cc_version, 'record_rowid': self.cc_version, 'session_rowid': self.cc_version,
+                'resident': resident, 'settled_at': None, 'writer': {'tick_age_ms': 10, 'stalled': False},
+            }
+            return {'store': self.store_id, 'version': self.cc_version, 'row': row,
+                    'writer': {'tick_age_ms': 10, 'stalled': False}}
         if method == 'changes':
-            return {'store': self.store_id, 'version': self.cc_version, 'rows': [], 'has_more': False}
+            return {'store': self.store_id, 'version': self.cc_version, 'rows': [], 'has_more': False,
+                    'writer': {'tick_age_ms': 10, 'stalled': False}}
         if method == 'select':
             by, value = params.get('by'), params.get('value')
             rows = [copy.deepcopy(r) for r in self.cc.values()
@@ -234,26 +292,35 @@ class AgyHostFixture:
         return self._antigravity(**params)
 
     def _antigravity(self, operation, **params):
+        if operation == 'card':
+            rec = self.agy.get(params['execution_id'])
+            if rec is None:
+                return None
+            return {'store': self.store_id, 'version': self.agy_version, 'card_version': self.agy_version,
+                    'card': make_agy_card(rec, version=self.agy_version, store_id=self.store_id),
+                    'writer': {'tick_age_ms': 10, 'stalled': False}}
         if operation == 'select':
             by, value = params['by'], params['value']
             rows = []
             for rec in self.agy.values():
                 if by == 'role' and rec.get('role') == value:
-                    rows.append(make_agy_card(rec))
+                    rows.append(make_agy_card(rec, version=self.agy_version, store_id=self.store_id))
                 elif by == 'execution_id' and rec.get('execution_id') == value:
-                    rows.append(make_agy_card(rec))
+                    rows.append(make_agy_card(rec, version=self.agy_version, store_id=self.store_id))
             return {'store': self.store_id, 'rows': rows}
         if operation == 'changes':
             since = params.get('since', 0)
             if since >= (1 << 60):
-                return {'store': self.store_id, 'version': self.agy_version, 'rows': [], 'has_more': False}
+                return {'store': self.store_id, 'version': self.agy_version, 'rows': [], 'has_more': False,
+                        'writer': {'tick_age_ms': 10, 'stalled': False}}
             changed = []
             seen = set()
             for ver, eid in self.agy_changes_log:
                 if ver > since and eid not in seen and eid in self.agy:
                     seen.add(eid)
-                    changed.append(make_agy_card(self.agy[eid]))
-            return {'store': self.store_id, 'version': self.agy_version, 'rows': changed, 'has_more': False}
+                    changed.append(make_agy_card(self.agy[eid], version=self.agy_version, store_id=self.store_id))
+            return {'store': self.store_id, 'version': self.agy_version, 'rows': changed, 'has_more': False,
+                    'writer': {'tick_age_ms': 10, 'stalled': False}}
         if operation == 'state':
             rec = self.agy.get(params['execution_id'])
             return copy.deepcopy(rec) if rec else None

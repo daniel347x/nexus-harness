@@ -55,6 +55,7 @@ import relay_file_records as file_records
 
 from oc_common import prose_flag
 from oc_landing import read_landing
+from published_source import stable_entry
 
 
 # @beacon[
@@ -2987,7 +2988,7 @@ def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, pay
 #   id=oc-relay@start,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Validates and arms one locked series, registers its scratch for the receiving program's seal without gating on that write, then detaches its owner or runs it in the test foreground.,
+#   comment=Validates and arms one locked series, registers its scratch for the receiving program's seal without gating on that write, then detaches its owner or runs it in the test foreground and prints the canonical stable_entry wait line.,
 # ]
 def start(args, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
@@ -3005,7 +3006,7 @@ def start(args, *, runtime: Runtime | None = None) -> int:
             store._save(lock, state)
     if args.foreground:
         return owner(store, runtime=runtime)
-    print(f'Relay armed: {store.series}\nbash {Path(__file__).with_name("oc.sh")} relay wait --series "{store.series}" --max 6900',
+    print(f'Relay armed: {store.series}\nbash {stable_entry("scripts/oc.sh", origin=__file__)} relay wait --series "{store.series}" --max 6900',
           flush=True)
     return 0
 
@@ -4431,7 +4432,7 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
 
 
 def rearm_line(series: str, maximum: float = 6900) -> str:
-    return (f'bash {Path(__file__).with_name("oc.sh")} relay wait --series "{series}" --max {maximum:g}')
+    return (f'bash {stable_entry("scripts/oc.sh", origin=__file__)} relay wait --series "{series}" --max {maximum:g}')
 
 
 # @beacon[

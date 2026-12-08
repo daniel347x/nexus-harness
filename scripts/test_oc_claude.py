@@ -289,7 +289,7 @@ def test_p22_native_wake_pending_is_waiting_across_read_turn_status_and_wait(tmp
 
 # ------------------------------------------------------------------------------------ wait
 
-def test_wait_done_prints_result_quota_and_open_escalations(tmp_path):
+def test_wait_done_prints_result_and_open_escalations_without_quota_banner(tmp_path):
     host = FakeHost(tmp_path, live())
     eid = eid_of()
     done_receipt(host, eid, permission_denials=[{"tool": "x"}])
@@ -297,7 +297,7 @@ def test_wait_done_prints_result_quota_and_open_escalations(tmp_path):
     assert oc_claude.wait(eid, host=host, out=lines.append, sleep=nosleep, clock=Clock()) == 0
     text = "\n".join(lines)
     assert text.startswith(f"✅ {eid} done") and "RESULT TEXT" in text and "background note" not in text
-    assert "🔋 Max quota" in text and "permission denial" in text and "no per-call charge" in text
+    assert "permission denial" in text and "🔋 Max quota" not in text and "no per-call charge" not in text
 
 
 FORK_NOTICE_OFF = {"state": "off", "reason": "its check failed", "claude_code_version": "9.9.9"}
@@ -1047,7 +1047,10 @@ def test_status_and_info_views(tmp_path):
     oc_claude.info(eid, host=host, out=lines.append)
     text = "\n".join(lines)
     assert lines[0] == f"✅ {eid} · done · settled · claude (owner=host)" and "context: 1,234 / 1,000,000" in text
-    assert "conductor=cc-cond" in text and "program=[ap:PROG]" in text and "RESULT TEXT" in text
+    assert "conductor=cc-cond" in text and "program=[ap:PROG]" in text and "RESULT TEXT" not in text
+    tailed = []
+    oc_claude.info(eid, host=host, out=tailed.append, tail=1500)
+    assert "RESULT TEXT" in "\n".join(tailed)
 
 
 # ------------------------------------------------------------------------------------ a real host

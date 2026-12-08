@@ -296,6 +296,7 @@ class Boom(unittest.TestCase):
         with patch.object(oc_running, "oc_get", return_value={}), patch.object(oc_running, "oc_list", return_value=[]), \
              patch("oc_client.oc_running_shells", return_value={}), \
              patch("oc_claude_view.inventory", return_value=claude_inventory()), \
+             patch("oc_view_now.agy_inventory", return_value={"status": "ok", "sessions": [], "status_map": {}, "note": ""}), \
              patch.object(oc_running, "proxy_states", return_value={}), \
              contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(asyncio.run(oc_running.run_running(no_workflowy=True)), 0)

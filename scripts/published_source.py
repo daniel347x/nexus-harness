@@ -614,6 +614,12 @@ class SourceStore:
         return target.resolve()
 
 
+# @beacon[
+#   id=opc-source@identity_from_file,
+#   slice_labels=opc-runtime-code,
+#   kind=ast,
+#   comment=Walks upward from a file path inside a materialized runtime snapshot and returns its validated .published-source.json identity dict, or None outside a published snapshot.,
+# ]
 def identity_from_file(path: str | Path) -> dict[str, Any] | None:
     """Return the validated published-source dict for a path inside a materialized snapshot, else None."""
     try:
@@ -670,6 +676,12 @@ def _git_common_checkout(origin_dir: Path) -> Path | None:
     return None
 
 
+# @beacon[
+#   id=opc-source@stable_entry,
+#   slice_labels=opc-runtime-code,opc-addressing,
+#   kind=ast,
+#   comment=Canonical resolver mapping a relative path (such as 'scripts/oc.sh') from any materialized runtime snapshot or worktree back to the canonical checkout path that re-enters source_entry.sh -> latest published origin/main instead of pinning a snapshot SHA.,
+# ]
 def stable_entry(relative_path: str, *, origin: str | Path) -> Path:
     """Resolve a stable canonical checkout entry path from a bound snapshot or any checkout/worktree."""
     ident = identity_from_file(origin)

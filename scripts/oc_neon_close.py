@@ -10,7 +10,7 @@ and it is not the fix: the collector of design §4.2 is.
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh neon_close           # dry run
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh neon_close --apply   # close them
     bash …/oc.sh neon_close --apply --max 20                                                             # a first batch
-    bash …/oc.sh neon_close --open --json                    # live agy processes, with stored names; never closes
+    bash …/oc.sh neon_close --open --json                    # distinct live sessions plus agy process detail; never closes
 
 Host-light by construction:
   * Candidates come from the host's stored, paged `changes` feed: stored cards, no transcript read, no reconciliation,
@@ -258,11 +258,11 @@ def session_name(card: dict, programs) -> tuple[str | None, str]:
 #   id=oc-neon-close@open_sessions,
 #   slice_labels=opc-neon-host,opc-pane,
 #   kind=ast,
-#   comment=Count every exact live agy executable independently of host records. The default login view enriches names by keyed stored reads; with_names false returns the same process identities without host contact for quiescence. Name failures never change the count; no history walk close launch cache or login access and unreadable process evidence never becomes zero.,
+#   comment=Count every exact live agy executable independently of host records; sessionCount groups readable execution ids and counts each unidentified process separately, while count remains the native process figure for sign-in and quiescence. Optional keyed host names never decide either count; no history walk close launch cache or login access and unreadable process evidence never becomes zero.,
 # ]
 def open_sessions(*, proc: Path = Path("/proc"), connect=None, programs=None, clock=time.time,
                   with_names: bool = True) -> dict:
-    """Count native processes first; optional host names never decide the count."""
+    """Count native processes and distinct session identities; every unidentified process is one session."""
     try:
         live = [row for row in process_rows(proc)
                 if row["argv"][0] == "agy" or row["argv"][0].endswith("/agy")]
@@ -309,6 +309,7 @@ def open_sessions(*, proc: Path = Path("/proc"), connect=None, programs=None, cl
         if host_error and eid:
             entry["namingError"] = host_error
         result["sessions"].append(entry)
+    result["sessionCount"] = len({row["execution_id"] or row["pid"] for row in result["sessions"]})
     return result
 
 

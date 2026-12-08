@@ -275,10 +275,14 @@ def test_main_json_preserves_legacy_claude_and_adds_account_census(monkeypatch, 
     monkeypatch.setattr(U.oc_usage_api, "read_all", lambda: {})
     assert U.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["claude"] == original
-    assert data["chatgpt"] == {"ok": False, "error": "offline"}
-    assert data["claude_frame_line"] is None and data["claude_accounts"] == rows
-    assert data["claude_accounts"][0]["reading"]["error"] == U.CLAUDE_RENEWAL_MESSAGE
+    assert set(data) == {"subscriptions"}
+    assert "claude" not in data and "claude_accounts" not in data
+    assert U.main(["--provider", "claude", "--json"]) == 0
+    focused = json.loads(capsys.readouterr().out)
+    assert focused["claude"] == original
+    assert focused["chatgpt"] is None
+    assert focused["claude_frame_line"] is None and focused["claude_accounts"] == rows
+    assert focused["claude_accounts"][0]["reading"]["error"] == U.CLAUDE_RENEWAL_MESSAGE
 
 
 def test_main_refresh_only_keeps_force_and_disables_background_renewal(monkeypatch, capsys):
@@ -326,8 +330,10 @@ def test_default_merge_text_order_and_any_claude_account_ok(monkeypatch, capsys)
     monkeypatch.setitem(U.oc_usage_api.PROVIDERS["kimi"], "render", lambda reading: ["KIMI-BLOCK"])
     assert U.main([]) == 0  # personal is ok although selected Claude, ChatGPT and Kimi all failed
     text = capsys.readouterr().out
-    assert text.index("account personal") < text.index("ChatGPT plan") < text.index("KIMI-BLOCK")
-    assert text.index("account personal") < text.index("account third") < text.index("ChatGPT plan")
+    assert text.index("claude:personal") < text.index("claude:third") < text.index("chatgpt:") < text.index("kimi:")
+    assert U.main(["--verbose"]) == 0
+    verbose = capsys.readouterr().out
+    assert verbose.index("account personal") < verbose.index("account third") < verbose.index("ChatGPT plan")
 
 
 def test_explicit_refresh_skips_background_only_for_its_primary(monkeypatch, capsys):

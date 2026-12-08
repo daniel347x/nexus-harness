@@ -438,3 +438,66 @@ def test_followup_step_down_company_facing_enforces_no_chinese_without_subblock(
                         company_facing=True, agents=agents, ladder_name="implementers")
     assert rung is not None and rung.agent == "quick-grok47sub-high"
     assert any("glm53sub-max" in p and "company-facing" in p for p in rung.passed)
+
+
+@pytest.mark.parametrize("ladder", [
+    "wallclock_optimizers", "inbox_agent", "allocator_agent", "boom_gatherers", "boom_answerers",
+])
+def test_step_down_skips_neon_for_standing_and_background_ladders_even_when_named_first(agents, ladder):
+    """Desk-399: a cached or edited ladder naming Neon first still yields the open non-Neon rung for refused roles,
+    and returns None when no non-Neon rung is open."""
+    (agents / "quick-opus55-xhigh.md").write_text(f"---\nmodel: {OPUS}\n---\n", encoding="utf-8")
+    families = sp.call_families()
+    ladders = {ladder: {"preferred": ["neon-xhigh", "opus55-xhigh"]}}
+    rung = sp.step_down("quick-sol61-xhigh", {"chatgpt"}, ladders, families,
+                        agents=agents, ladder_name=ladder)
+    assert rung is not None and rung.agent == "quick-opus55-xhigh"
+    assert "neon-xhigh (Neon forbidden for standing or background work)" in rung.passed
+    assert sp.step_down("quick-sol61-xhigh", {"chatgpt", "claude"}, ladders, families,
+                        agents=agents, ladder_name=ladder) is None
+
+
+@pytest.mark.parametrize("ladder", [
+    "wallclock_optimizers", "inbox_agent", "allocator_agent", "boom_gatherers", "boom_answerers",
+])
+def test_next_open_and_posture_lines_skip_neon_for_standing_and_background_ladders(agents, ladder):
+    (agents / "quick-opus55-xhigh.md").write_text(f"---\nmodel: {OPUS}\n---\n", encoding="utf-8")
+    families = sp.call_families()
+    ladders = {ladder: {"preferred": ["neon-xhigh", "opus55-xhigh"]}}
+    bands = {**OPEN, "chatgpt": "hot", "claude": "cold", "neon": None}
+    assert sp.next_open(ladder, ladders, bands, families, short_family="chatgpt",
+                        agents=agents) == ("opus55-xhigh", OPUS)
+    out = sp.posture_lines([(ladder, "worker", SOL_FAST)], bands=bands, at="20:10 UTC",
+                           ladders=ladders, families=families, agents=agents)
+    assert "is opus55-xhigh (--agent quick-opus55-xhigh)" in out[1] and "neon-xhigh" not in out[1]
+    shut = {**bands, "claude": "hot"}
+    assert sp.next_open(ladder, ladders, shut, families, short_family="chatgpt", agents=agents) is None
+    out_shut = sp.posture_lines([(ladder, "worker", SOL_FAST)], bands=shut, at="20:10 UTC",
+                                ladders=ladders, families=families, agents=agents)
+    assert f"no open seat found on the {ladder} ladder" in out_shut[1] and "neon-xhigh" not in out_shut[1]
+
+
+@pytest.mark.parametrize("ladder", ["implementers", "spec_authors", "deciding", "helpers"])
+def test_ordinary_worker_ladders_keep_neon_in_step_down_and_next_open(agents, ladder):
+    (agents / "quick-opus55-xhigh.md").write_text(f"---\nmodel: {OPUS}\n---\n", encoding="utf-8")
+    families = sp.call_families()
+    ladders = {ladder: {"preferred": ["neon-xhigh", "opus55-xhigh"]}}
+    rung = sp.step_down("quick-sol61-xhigh", {"chatgpt"}, ladders, families,
+                        agents=agents, ladder_name=ladder)
+    assert rung is not None and rung.agent == "quick-neon-xhigh"
+    pick = sp.next_open(ladder, ladders, {**OPEN, "chatgpt": "hot", "neon": None}, families,
+                        short_family="chatgpt", agents=agents)
+    assert pick is not None and pick[0] == "neon-xhigh"
+
+
+def test_step_down_forbid_neon_flag_skips_neon_on_helpers_ladder(agents):
+    """Desk-399 follow-up: forbid_neon=True lets a background parent's helper skip Neon on the shared helpers ladder."""
+    families = sp.call_families()
+    ladders = {"helpers": {"preferred": ["ds41go-flash", "neon-xhigh", "sol61-xhigh"]}}
+    rung = sp.step_down("quick-ds41go-flash", {"go"}, ladders, families, agents=agents, forbid_neon=True)
+    assert rung is not None and rung.agent == "quick-sol61-xhigh"
+    assert "neon-xhigh (Neon forbidden for standing or background work)" in rung.passed
+    assert sp.step_down("quick-ds41go-flash", {"go", "chatgpt"}, ladders, families,
+                        agents=agents, forbid_neon=True) is None
+    ordinary = sp.step_down("quick-ds41go-flash", {"go"}, ladders, families, agents=agents)
+    assert ordinary is not None and ordinary.agent == "quick-neon-xhigh"

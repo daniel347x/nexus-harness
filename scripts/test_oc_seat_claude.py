@@ -112,7 +112,7 @@ def test_claude_quick_worker_start(host, monkeypatch):
                          "note is your prompt. Read it in full and follow it, as your instructions say."
                          + attributed(sid)]
     assert f"⚡ QUICK WORKER {sid} · quick-opus55-high (anthropic/claude-opus-5-5#high · Claude Code on Max)" in out
-    assert "acknowledged by Claude" in out and "🔋 Max quota" in out
+    assert "🔋 Max quota" in out and "acknowledged by Claude" not in out
     assert oc_claude.HINT != oc_seat.SEAT_HINT                                # hints restored after the start
 
 
@@ -139,6 +139,35 @@ def test_fresh_first_message_names_every_supplied_map(host, monkeypatch, maps, s
     base = oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False,
                                as_said="as your instructions say" if backend == "claude" else "as your instructions file says")
     assert text == base + " " + sentence + attributed(sid)
+
+
+@pytest.mark.parametrize("maps,levels,sentence", [
+    (["[ap:MAP001]"], 1, "Your Project Map is [ap:MAP001], at reading level 1 only: render it in full once before you "
+                         "act; its standing rules bind you. Go no deeper unless your prompt asks."),
+    (["[ap:MAP001]", "[ap:MAP002]"], 1, "Your Project Maps are [ap:MAP001] and [ap:MAP002], at reading level 1 only: "
+                                        "render each in full once before you act; their standing rules bind you. Go no "
+                                        "deeper unless your prompt asks."),
+    (["[ap:MAP001]"], 3, "Your Project Map is [ap:MAP001], at reading levels 1 to 3: render it in full once before you "
+                         "act, then read it to level 3 as §3 of your instructions says; its standing rules bind you. Go "
+                         "no deeper unless your prompt asks."),
+    (["[ap:MAP001]"], 4, "Your Project Map is [ap:MAP001], at reading levels 1 to 4: render it in full once before you "
+                         "act, then read it to level 4 as §3 of your instructions says; its standing rules bind you."),
+], ids=["one-map-level-1", "two-maps-level-1", "one-map-levels-1-3", "one-map-levels-1-4"])
+@pytest.mark.parametrize("backend", ["opencode", "claude"])
+def test_fresh_first_message_assigns_the_map_levels(host, monkeypatch, maps, levels, sentence, backend):
+    created, sent = opencode_start_recorded(monkeypatch)
+    sid, _ = run(oc_seat.start_quick, agent="quick-opus55-high" if backend == "claude" else "quick-ds41-flash",
+                 socket="[ap:JOB]", program="[ap:ROOT]", map_handles=maps, map_levels=levels)
+    text = host.sent[-1] if backend == "claude" else sent[-1]
+    base = oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False,
+                               as_said="as your instructions say" if backend == "claude" else "as your instructions file says")
+    assert text == base + " " + sentence + attributed(sid)
+    assert oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False, map_handles=maps,
+                                map_levels=None) == oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]",
+                                                                         helper=False, map_handles=maps)
+    assert oc_seat.quick_prompt(sid=sid, socket="[ap:JOB]", program="[ap:ROOT]", helper=False, map_handles=[],
+                                map_levels=levels) == base.replace("as your instructions say",
+                                                                   "as your instructions file says")
 
 
 # ------------------------------------------------------------------------------------ the first-message attachment
@@ -409,7 +438,9 @@ def test_wait_and_info_route_cc_ids_and_name_oc_seat_in_their_hints(host, monkey
     code, out = cli(monkeypatch, "wait", done["execution_id"])
     assert code == 0 and "ALL DONE" in out
     code, out = cli(monkeypatch, "info", done["execution_id"])
-    assert code == 0 and out.startswith(f"✅ {done['execution_id']} · done · settled · claude (owner=host)") and "ALL DONE" in out
+    assert code == 0 and out.startswith(f"✅ {done['execution_id']} · done · settled · claude (owner=host)") and "ALL DONE" not in out
+    code, out_tail = cli(monkeypatch, "info", done["execution_id"], "--tail", "1500")
+    assert code == 0 and "ALL DONE" in out_tail
     code, out = cli(monkeypatch, "wait", eid_of(9))
     assert code == 1                                                           # unknown id: a SeatError, reported
 
