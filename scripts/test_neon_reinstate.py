@@ -366,7 +366,8 @@ def test_a_host_start_meets_the_mark_and_removes_the_half_restore(tmp_path):
     asyncio.run(scenario())
 
 
-def test_history_restore_caller_drives_the_paged_verb(tmp_path):
+@pytest.mark.parametrize('empty_original', [False, True])
+def test_history_restore_caller_drives_the_paged_verb(tmp_path, empty_original):
     """History's own caller (``oc_history._restore_antigravity``, on main) against the real host verb: it puts the run
     folder back, sends the original's rows in pages and the commit, and reads the lifted card. The fixture original
     holds no native file, so nothing under ``~/.gemini`` is written; resumability is not measured here."""
@@ -378,7 +379,12 @@ def test_history_restore_caller_drives_the_paged_verb(tmp_path):
             native = native_store(tmp_path)
             native_before = tree(native)
             record = closed_record(store)
-            seed(store, record)
+            if empty_original:
+                store.agy_put('execution', UID, record)
+                with store.batch():
+                    store._agy_publish(UID, agy_reads.card_body(agy_reads.StoredRecords(store.db), record))
+            else:
+                seed(store, record)
             run_file = Path(record['run_dir']) / 'capture.jsonl'
             member = 'run/' + run_file.relative_to(store.root / 'antigravity').as_posix()
             data = run_file.read_bytes()
@@ -390,6 +396,7 @@ def test_history_restore_caller_drives_the_paged_verb(tmp_path):
 
             class Door:
                 calls = []
+                reinstates = []
 
                 def call(self, method, wait=False, **params):
                     self.calls.append(method)
@@ -399,6 +406,7 @@ def test_history_restore_caller_drives_the_paged_verb(tmp_path):
                     if method == 'antigravity':
                         return agy_reads.answer(store.db, **params)
                     assert method == 'reinstate'
+                    self.reinstates.append(params)
                     return host.reinstate(params)
 
             item = {}
@@ -410,7 +418,16 @@ def test_history_restore_caller_drives_the_paged_verb(tmp_path):
             assert item['outcome'] == 'restored', item
             assert item['host'] == {'reinstated': True, 'from': 'tombstone', 'run_dir': record['run_dir'],
                                     'native_session_id': CONV}
-            assert Door.calls.count('reinstate') == 3  # one records page, one events page, the commit
+            if empty_original:
+                assert records == events == []
+                assert Door.reinstates == [
+                    {'execution_id': EID, 'part': 'records', 'rows': []},
+                    {'execution_id': EID, 'commit': {'record': exported}},
+                ]
+            else:
+                assert Door.calls.count('reinstate') == 3  # one records page, one events page, the commit
+            assert host.neon_reinstates == {}
+            assert restored_rows(store)[0] == [(r['kind'], r['record_key'], r['body']) for r in records]
             assert run_file.read_bytes() == data
             assert store.agy_get('execution', UID) == exported
             assert tree(native) == native_before
