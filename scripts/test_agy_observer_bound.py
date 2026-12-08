@@ -756,7 +756,10 @@ def test_the_record_writers_are_pinned():
             if pattern.search(text):
                 found.append(f'{path.relative_to(scripts)}:{text.strip()}')
     assert found == ["claude_headless/store.py:self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)', "
-                     "(kind, host_uuid, key, text))"], found
+                     "(kind, host_uuid, key, text))",
+                     "claude_headless/store.py:deleted += self.db.execute('DELETE FROM agy_records WHERE kind=? AND "
+                     "host_uuid=? AND record_key=?',",
+                     "claude_headless/store.py:self.db.executemany('INSERT INTO agy_records VALUES (?,?,?,?)',"], found
 
 
 def test_agy_put_encoded_writes_only_on_change_and_moves_versions(tmp_path):
