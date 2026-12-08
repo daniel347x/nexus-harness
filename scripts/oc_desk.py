@@ -348,7 +348,7 @@ def _with_engine_store(engine_store, fn):
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Start one Desk with existing batch validation modes conversation feed and CAS offer tracking; preallocate the selected backend's session and first-input ids before a claim and retain run metadata. Explicit dry run writes nothing.,
+#   comment=Start one Desk batch through memory.seats which owns birth attribution rather than an ad-hoc class label; preallocate the selected backend's session and first-input ids before a claim. Preserve modes conversation feed detached offer CAS allocator notices run metadata and dry-run behavior.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
             engine_store=None, new_execution_id=None):
@@ -434,7 +434,7 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
         update_run(path, lambda cur: cur.update(session=seat_eid, desk_session=seat_eid))
         return first_message(batch, run, label, path, cfg, modes, seat_eid, feed)
 
-    launch_kwargs = {**cfg["seats"]["desk"], "extra_labels": {"run": run, "desk": label, "lifetime_class": "job"}}
+    launch_kwargs = {**cfg["seats"]["desk"], "extra_labels": {"run": run, "desk": label}}
     if offer is not None:
         launch_kwargs["new_execution_id"] = lambda: eid
         launch_kwargs["message_uuid"] = first_input_uuid
@@ -1843,7 +1843,7 @@ def _explain_line(result):
 #   id=opc-memory@ExplainCard,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=One card's recovery visit under the caller's card lock: read back before minting find socket sessions confirm first input and commit only report through the locked memory writer. Automatic writers carry MGR_TOOL.desk_report so shared launch admission and helpers cannot use Neon; failed manual retries preserve the old field until a new session exists.,
+#   comment=Recover one Desk report under its existing card lock and stamp automatic writers with kind desk_report and MGR_TOOL.desk_report; preserve readback-before-minting exact first-input confirmation locked writer commits background admission and failed-retry history.,
 # ]
 class _ExplainCard:
     """One locked visit; stamp automatic writers as background before the report-only locked field merge."""
@@ -1999,6 +1999,10 @@ class _ExplainCard:
                 argv[argv.index("--row") + 1] = "MGR_TOOL.desk_report"
             else:
                 argv += ["--row", "MGR_TOOL.desk_report"]
+            if "--kind" in argv:
+                argv[argv.index("--kind") + 1] = "desk_report"
+            else:
+                argv += ["--kind", "desk_report"]
             if "--json" not in argv:
                 argv.append("--json")
             if "--no-map" not in argv:

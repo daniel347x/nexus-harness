@@ -591,7 +591,7 @@ def answerer_line(answerer) -> str:
 #   id=oc-view-answer@answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Answer through the shared claimed-seat lifecycle and the up-front boom_answerers ladder. Consume only nonblank answer.md; unchecked.md or a typed attention or gone end labels it partial. Keep file text and unchecked work verbatim, one same-seat nudge and one fallback, restart adoption and the existing usage/provenance shape. Chat and provider words never decide an outcome.,
+#   comment=Answer through the shared claimed-seat lifecycle and boom_answerers ladder using kind boom for registry birth attribution; preserve nonblank deliverables unchecked partials exact file text nudge fallback restart adoption and existing usage provenance. Chat never decides an outcome.,
 # ]
 async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
     """One file-backed answer in the sealed writer's result shape; the shared table owns every seat decision."""
@@ -651,7 +651,7 @@ async def answer(run: dict, prompt: str, *, wf=None, progress=None) -> dict:
             target = seat_target(window, (run.get("tools") or {}).get("ceiling") or tool_numbers(None)["ceiling"])
             return research._start_one(row, socket=row["socket"], title="Boom answer · " + title,
                                        log_path=log, allocated=allocated, launcher=LAUNCHER, default_row=DEFAULT_ROW,
-                                       target=target, socket_result=False,
+                                       target=target, socket_result=False, kind="boom",
                                        attachment=Path(row["inputs"]["attachment"]).read_text(encoding="utf-8"))
 
         async def check(row):

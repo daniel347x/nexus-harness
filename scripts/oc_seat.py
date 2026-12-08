@@ -36,6 +36,7 @@ import oc_fork_packet  # noqa: E402  — fixed reads for Manager self-forks
 import oc_socket_wait  # noqa: E402  — the socket doorbell (wait --socket): a job with no id, a manager-quick child
 import oc_stamp  # noqa: E402  — the launch stamp (row · leg · socket · launcher · program) and the send stamp
 import oc_receipt  # noqa: E402  — Contract C (§3) command receipts under --json
+import session_kinds  # noqa: E402 — the sole kind, birth class and accounting-owner catalog
 from engine.meta import vocab  # noqa: E402  — every relationship key a start writes, in each backend's spelling
 
 
@@ -740,13 +741,15 @@ its launch form), kept here so quick_parent's (id, program) shape is unchanged; 
 HELPER family."""
 _BACKGROUND_PARENTS: dict[str, str] = {}
 """Background roles derived from the same parent read, so a helper cannot override away its parent's policy."""
+_PARENT_OWNERS: dict[str, str | None] = {}
+"""Birth accounting owners from quick_parent's existing read; never re-attribute the parent."""
 
 
 # @beacon[
 #   id=oc-seat@helper_row,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A helper's launch row from its parent's own labels (Claude) or metadata (OpenCode), the read its start already makes (contract Amendment 3): a parent whose launch stamp carries a row → HELPER.<that row's t3 name> (oc_stamp.t3_helper_row: IMPL.primary → HELPER.Implementer, CONDUCTOR → HELPER.Conductor); no row, an unmapped family or an unreadable stamp → the launch form (given, or HELPER.quick · fork · conductor · seat by the parent's kind, else the HELPER family). Never prints.,
+#   comment=Read a helper's taxonomy row from the parent's existing stamp or launch form; registered seat and fork traits retain historical fork fallback behavior. Parent t3 rows still name HELPER.Implementer or HELPER.Conductor and no display text decides ownership.,
 # ]
 def helper_row(fields: dict, role: str | None = None, launch_form: str | None = None) -> str:
     """The row of a helper from its parent's own labels (Claude) or metadata (OpenCode). Amendment 3: the parent's
@@ -768,7 +771,8 @@ def helper_row(fields: dict, role: str | None = None, launch_form: str | None = 
         return "HELPER.fork"
     if fields.get("quick") and kind == "seat":
         return "HELPER.quick"
-    if kind in ("seat", "fork", "worker") or fields.get("fresh") or fields.get("seat_base"):
+    if (session_kinds.has_trait(kind, "is_seat") or session_kinds.has_trait(kind, "is_fork")
+            or kind in ("seat", "fork", "worker") or fields.get("fresh") or fields.get("seat_base")):
         return "HELPER.seat"
     return "HELPER"
 
@@ -996,7 +1000,7 @@ def _cache_call_facts(message: dict) -> tuple[dict, list[str]]:
 #   id=oc-seat@fork_cache_account,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One frozen OpenCode fork account for wait/info: last completed copied call vs earliest own model call before follow-up slicing; raw counter validity, both ratios, honest pending/unavailable, never reads the live source.,
+#   comment=Compare copied and first-own calls for registered seat forks in wait and info; retain raw counter validity ratios and honest pending or unavailable states without reading the live source. Quick and Manager reports remain excluded.,
 # ]
 def fork_cache_account(session: dict, messages: list[dict]) -> dict | None:
     """Compare calls B/N in this fork's own complete copied history; cache evidence never gates work.
@@ -1007,7 +1011,7 @@ def fork_cache_account(session: dict, messages: list[dict]) -> dict | None:
     md = session.get("metadata") or {}
     lineage = session.get("fork") or {}
     source = lineage.get("sessionID") or md.get("warm_sid") or md.get("seat_base")
-    if md.get("kind") not in ("seat", "helper") or md.get("quick") or not source:
+    if not session_kinds.has_trait(md.get("kind"), "is_seat") or md.get("quick") or not source:
         return None
     account = {"source": source, "state": "UNAVAILABLE", "reason": "", "base": None, "new": None}
     try:
@@ -1217,7 +1221,7 @@ def busy_seats_on_socket(socket: str) -> tuple[bool, list[dict]]:
     for s in sessions:
         md = s.get("metadata") or {}
         on = md.get("socket") or ""
-        if md.get("kind") in ("seat", "helper") and (ap_core(on) or on) == core and s.get("id") in status:
+        if session_kinds.has_trait(md.get("kind"), "is_seat") and (ap_core(on) or on) == core and s.get("id") in status:
             hits.append(s)
     return ok, hits + claude_busy_on_socket(socket) + [r for r in agy_session_rows(socket) if r.get("busy")]
 
@@ -1238,7 +1242,7 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Route native base forks by backend; verify a completed OpenCode pre-pass through the central stored-card verdict before copying history and restamping its relationships. Keep inherited model and level unless changed; History-trimmed bases report exit 3. Self forks and armed return forks retain their own doors, cmd_fork_self and cmd_fork_return.,
+#   comment=Route completed base forks through their native owners and stamp seat_fork with registry class and program or inherited owner; keep the caller's helper-row decision model level and History-trimmed exit. Self and return forks retain their own doors.,
 # ]
 def cmd_fork(a) -> int:
     """Fork an sb snapshot, completed ses pre-pass, or native cc seat through its existing copying owner.
@@ -1329,13 +1333,15 @@ def cmd_fork(a) -> int:
     line = vocab.clean_line(getattr(a, "line", None)) or facts.get("line")
     # fork_session merges the base's metadata under these: vocab writes every relationship key (None where unknown), so
     # none of the base's (its stamp, its Conductor, its pre-pass marks) passes for the fork's.
-    meta = vocab.opencode(vocab.Start(kind, launch_stamp_for(launcher="oc_seat.fork", program=program, socket=a.socket,
+    meta = vocab.opencode(vocab.Start("seat_fork", launch_stamp_for(launcher="oc_seat.fork", program=program, socket=a.socket,
                                                              row=getattr(a, "row", None),
                                                              default=helper_row(parent_fields, launch_form="HELPER.seat")
                                                              if kind == "helper" else None, facts=facts),
                                       program=program, socket=a.socket, line=line, parent=a.parent_seat,
                                       conductor=cond, seat_role="lead" if conversation else None, seat_base=base,
-                                      warm_sid=s["id"], manager_session=manager_session()),
+                                      warm_sid=s["id"], manager_session=manager_session(),
+                                      accounting_owner=session_kinds.accounting_owner(
+                                          "seat_fork", program=program, parent_owner=parent_fields.get("accounting_owner"))),
                           role=role, agent=agent, model=model, variant=variant, context_target=target)
     model_ref = parse_model_ref(model)
     if variant:
@@ -1398,7 +1404,7 @@ def fork_claude_prompt(*, sid: str, base: str, base_socket: str | None, socket: 
 #   id=oc-seat@fork_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --base cc-…`: a native Claude fork of a seat (including a pre-pass): a trimmed base exits 3 (trimmed_refusal); socket guard (never the base's own socket), the base's model/level/role/cwd/agent/program, --variant on the launch line (cache kept), --model warned (re-writes the base's cache), labels kind fork + seat_base + its own launch stamp (oc_seat.fork; --row, else the socket's role), the first message naming its own id, its job socket and that the base's socket is not its own, and asking for its result boundary's attribution line (P3 E1.3: its UUID chosen before the send, the boundary kept with the first-input record, as fork_agy does); oc_claude.start(fork_from) runs the quota guard and seat cap → cc-…. Its labels and record fields come from engine.meta.vocab, its line from --line or its socket's title.,
+#   comment=Fork a Claude seat or pre-pass with kind seat_fork and registry birth class plus program or inherited accounting owner; keep native model level role cwd provenance socket guard quota and cap. Persist the exact first-input identity and result boundary before the native start; line comes from explicit input or dispatch facts.,
 # ]
 def fork_claude(a) -> int:
     """Fork a Claude seat natively: a new top-level Claude Code session holding the base's whole conversation (Claude
@@ -1445,11 +1451,14 @@ def fork_claude(a) -> int:
     line = vocab.clean_line(getattr(a, "line", None)) or facts.get("line")
     # Its Conductor: the lookup's, else (a failed lookup) the one its base worked for, as the host's record kept it.
     owner = cond or ((record["owning_conductor"], None) if record.get("owning_conductor") else None)
-    labels, provenance = vocab.claude(vocab.Start("fork", launch_stamp_for(launcher="oc_seat.fork", program=program,
+    labels, provenance = vocab.claude(vocab.Start("seat_fork", launch_stamp_for(launcher="oc_seat.fork", program=program,
                                                                      socket=a.socket, row=getattr(a, "row", None),
                                                                      facts=facts),
                                             program=program, socket=a.socket, line=line, parent=parent,
-                                            conductor=owner, seat_base=base, manager_session=manager_session()),
+                                            conductor=owner, seat_base=base, manager_session=manager_session(),
+                                            accounting_owner=session_kinds.accounting_owner(
+                                                "seat_fork", program=program,
+                                                parent_owner=base_labels.get("accounting_owner"))),
                                 title=full_title, variant=choice["effort"], model_ref=choice["model_ref"],
                                 **{k: base_labels[k] for k in ("composer", "prompt_sha256") if k in base_labels})
     eid = oc_claude.new_execution_id()
@@ -1490,7 +1499,7 @@ def fork_claude(a) -> int:
 #   id=oc-seat@fork_agy,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --base agy-…`: native ACP session/fork of an Antigravity seat through the host under §3.5.5: checks antigravity_native_fork capability, refuses Conductor bases (use fork --self) and base-socket collisions, validates model/effort via agy_launch_choice, persists first input with per-input result_boundary before host contact, waits for verified choice readback, and delivers the fork prompt once.,
+#   comment=Fork a Neon seat through its native owner with kind seat_fork and registered birth attribution; retain capability Conductor-base and socket checks model and effort validation exact first-input persistence and one verified delivery.,
 # ]
 def fork_agy(a) -> int:
     """Fork an Antigravity seat natively through the host's ACP session/fork operation."""
@@ -1543,10 +1552,12 @@ def fork_agy(a) -> int:
     mid = str(uuid.uuid4())
     boundary = oc_landing.result_boundary(eid, a.socket, mid)
     labels, provenance = vocab.antigravity(
-        vocab.Start("fork", launch_stamp_for(launcher="oc_seat.fork", program=program,
+        vocab.Start("seat_fork", launch_stamp_for(launcher="oc_seat.fork", program=program,
                                              socket=a.socket, row=getattr(a, "row", None), facts=facts),
                     program=program, socket=a.socket, line=line, parent=parent,
-                    conductor=owner, seat_base=base, manager_session=manager_session()),
+                    conductor=owner, seat_base=base, manager_session=manager_session(),
+                    accounting_owner=session_kinds.accounting_owner(
+                        "seat_fork", program=program, parent_owner=base_labels.get("accounting_owner"))),
         title=full_title, variant=choice["effort"], model_ref=choice["model_ref"],
         result_boundary=json.dumps(boundary, ensure_ascii=False, sort_keys=True),
         **{k: base_labels[k] for k in ("prompt_manifest", "native_context_reference") if k in base_labels},
@@ -2116,7 +2127,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   id=oc-seat@start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start through the existing backend owners and launch stamps with unchanged socket defaults; an inline OpenCode memory seat can supply its doctrine first message directory metadata and preallocated native ids. Install doctrine through public instruction entries before exact first-input delivery and retain background admission and allocation receipts.,
+#   comment=Start a registered explicit kind or existing seat helper or standing default across all three backends; preserve inherited birth owner and inline OpenCode memory doctrine directory metadata and preallocated ids. Install doctrine before exact first-input delivery and retain background admission result attribution cached socket reads and allocation receipts.,
 # ]
 def start_quick(*, agent: str, socket: str | None, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2129,7 +2140,7 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
                 map_levels: int | None = None, system_prompt: str | None = None,
                 first_message: str | Callable[[str], str] | None = None, directory: str | None = None,
                 extra_metadata: dict | None = None, session_id: str | None = None,
-                message_id: str | None = None) -> str:
+                message_id: str | None = None, kind: str | None = None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Both ids are the
     starter's own: the session id (new_session_id; the server creates the session under it) and the first message's,
@@ -2157,7 +2168,8 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
     Optional allocated(session=…, socket=…, agent=…) records identity after creation and before delivery.
     An inline OpenCode seat supplies first_message instead of a socket job. Its system_prompt becomes an API-managed
     instruction entry before delivery, its directory is the tool location, and native ids may be allocated by the
-    existing offer owner. Extra metadata carries that owner's kind and run facts; ordinary starts are unchanged."""
+    existing offer owner. Extra metadata carries that owner's run facts; an explicit kind owns its birth class
+    and accounting owner. Ordinary starts retain their existing defaults."""
     inline = first_message is not None
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
@@ -2186,7 +2198,8 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
                                attachment=attachment, line=line, parent=parent,
                                **({"allocated": allocated} if allocated is not None else {}),
                                **({"socket_result": False} if not socket_result else {}),
-                               **({"standing_role": standing_role} if standing_role else {}),
+                                **({"standing_role": standing_role} if standing_role else {}),
+                                **({"kind": kind} if kind is not None else {}),
                                **({"socket_source": socket_source} if socket_source is not None else {}),
                                **({"map_levels": map_levels} if map_levels else {}))
     if seat_backend(agent, model) == "claude":
@@ -2196,7 +2209,9 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
                                   map_handles=map_handles, launcher=launcher, row=row, default_row=default_row,
                                   attachment=attachment, line=line, parent=parent,
                                   **({"allocated": allocated} if allocated is not None else {}),
-                                  **({"socket_result": False} if not socket_result else {}),
+                                   **({"socket_result": False} if not socket_result else {}),
+                                   **({"standing_role": standing_role} if standing_role else {}),
+                                   **({"kind": kind} if kind is not None else {}),
                                   **({"socket_source": socket_source} if socket_source is not None else {}),
                                   **({"map_levels": map_levels} if map_levels else {}))
     parent_program = None
@@ -2221,7 +2236,13 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
         program = parent_program
     cond = conductor_of(program) if lookup_conductor else None
     numbered = seat_number(program, cond, conductor_n)
-    kind = "helper" if helper else "seat"
+    resolved_kind = "standing" if standing_role else (kind or ("helper" if helper else "seat"))
+    sk = session_kinds.get_kind(resolved_kind)
+    if standing_role and not row:
+        from engine.seats.roles import load
+        default_row = load().role(standing_role).row or default_row
+    else:
+        default_row = sk.default_row or default_row
     facts: dict = {}
     detail = title if inline else socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper,
                                                quick=True, run_number=run_number, facts=facts, role_read=not helper,
@@ -2230,13 +2251,18 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
     if target is not None and not 0 < target <= 1:
         raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
     line = vocab.clean_line(line) or facts.get("line")
-    meta = vocab.opencode(vocab.Start(kind, launch_stamp_for(launcher=launcher, program=program, socket=socket, row=row,
+    meta = vocab.opencode(vocab.Start(resolved_kind, launch_stamp_for(launcher=launcher, program=program, socket=socket, row=row,
                                                              default=default_row, facts=facts),
                                       program=program, socket=socket, line=line, parent=parent_seat,
-                                      conductor=numbered, quick=True, manager_session=manager_session()),
-                          agent=agent, model=model_str, variant=variant, context_target=target)
+                                      conductor=numbered, quick=True, manager_session=manager_session(),
+                                      accounting_owner=session_kinds.accounting_owner(
+                                          resolved_kind, program=program, standing_role=standing_role,
+                                          parent_owner=_PARENT_OWNERS.get(parent_seat))),
+                          agent=agent, model=model_str, variant=variant, context_target=target,
+                          **({"standing_role": standing_role} if standing_role else {}))
     if extra_metadata:
-        meta.update(extra_metadata)
+        meta.update({key: value for key, value in extra_metadata.items()
+                     if kind is None or key not in ("kind", "lifetime_class", "accounting_owner")})
     if directory is None:
         wait_quick_mcp()
     else:
@@ -2301,6 +2327,7 @@ def quick_parent(handle: str) -> tuple[str, str | None]:
         parent_fields, parent_role = md, None
         _HELPER_ROWS[pid] = helper_row(md)
     from background_seat_policy import background_role
+    _PARENT_OWNERS[pid] = parent_fields.get("accounting_owner")
     parent_stamp = oc_stamp.read_launch_stamp(parent_fields) or {}
     background = background_role(standing_role=parent_fields.get("standing_role") or (
                                      "standing" if parent_fields.get("lifetime_class") == "standing" else None),
@@ -2424,7 +2451,7 @@ def _trim_fork_wait_output(captured: str, fork: str, report: str) -> str:
 #   id=oc-seat@start_quick_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start a quick Claude worker or helper with composed doctrine immutable labels maps and optional inline material. Preserve the preallocated first input and native on_id handoff; the first input's UUID is chosen before the send and its result boundary (oc_landing.result_boundary, P3 E1.3) is kept with the first-input record, its attribution line asked for in the input unless socket_result=False. Prints one compact quota line and the worker header, omitting routine acknowledged-delivery chatter while warning on unacknowledged delivery. Optionally emit session socket and agent to allocated immediately after registration before delivery. Existing quota cap parent and numbering owners stay unchanged.,
+#   comment=Start a Claude quick session with registered kind class row and birth owner including standing role or inherited helper attribution; retain composed doctrine maps exact first input and result boundary native allocation hook quota cap parent numbering and compact delivery output.,
 # ]
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2433,7 +2460,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
                        map_handles: list[str] | None = None, launcher: str = "oc_seat.quick", row: str | None = None,
                        default_row: str | None = None, attachment: str | None = None, line: str | None = None,
                        parent: tuple[str, str | None] | None = None, allocated=None, socket_source=None,
-                       socket_result: bool = True, map_levels: int | None = None) -> str:
+                       socket_result: bool = True, map_levels: int | None = None,
+                       kind: str | None = None, standing_role: str | None = None) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit. Program titles keep socket then role/context
@@ -2462,17 +2490,27 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     composed = compose_quick_prompt(agent)
     cond = conductor_of(program) if lookup_conductor else None
     numbered = seat_number(program, cond, conductor_n)
-    kind = "helper" if helper else "seat"
+    resolved_kind = "standing" if standing_role else (kind or ("helper" if helper else "seat"))
+    sk = session_kinds.get_kind(resolved_kind)
+    if standing_role and not row:
+        from engine.seats.roles import load
+        default_row = load().role(standing_role).row or default_row
+    else:
+        default_row = sk.default_row or default_row
     who = "helper" if helper else "worker"
     facts: dict = {}
     full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts, role_read=not helper, socket_source=socket_source)}".strip()
     line = vocab.clean_line(line) or facts.get("line")
-    labels, provenance = vocab.claude(vocab.Start(kind, launch_stamp_for(launcher=launcher, program=program,
+    labels, provenance = vocab.claude(vocab.Start(resolved_kind, launch_stamp_for(launcher=launcher, program=program,
                                                                          socket=socket, row=row, default=default_row,
                                                                          facts=facts),
                                                   program=program, socket=socket, line=line, parent=parent_seat,
-                                                  conductor=numbered, quick=True, manager_session=manager_session()),
+                                                  conductor=numbered, quick=True, manager_session=manager_session(),
+                                                  accounting_owner=session_kinds.accounting_owner(
+                                                      resolved_kind, program=program, standing_role=standing_role,
+                                                      parent_owner=_PARENT_OWNERS.get(parent_seat))),
                                       title=full_title, variant=choice["effort"], model_ref=choice["model_ref"],
+                                      **({"standing_role": standing_role} if standing_role else {}),
                                       **prompt_labels(composed))
     eid = oc_claude.new_execution_id()
 
@@ -2505,14 +2543,14 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias only for ordinary program work; standing background and their helper roles refuse before first-input writes or host contact. Preserve exact input attribution file-only result mode composition and native ownership; prints the one worker header and warns only on non-accepted first-input delivery; retry only a typed closed never-written MCP preload failure and publish only the ready execution.,
+#   comment=Launch the host-only Neon alias with registered kind and birth attribution while preserving existing background admission. Keep exact input identity file-only results native ownership and the typed never-written preload retry; carry explicit kind through that retry and publish only the ready execution.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
                     map_handles=None, launcher="oc_seat.quick", row=None, default_row=None, attachment=None,
                     line=None, parent=None, allocated=None, socket_result: bool = True,
                     standing_role: str | None = None, socket_source=None, _mcp_retry=True,
-                    map_levels: int | None = None) -> str:
+                    map_levels: int | None = None, kind: str | None = None) -> str:
     """Refuse background Neon before effects; preserve ordinary exact-input launch and one safe preload retry.
 
     allocated receives session, socket and agent after matched registration and
@@ -2538,6 +2576,13 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
         program = program or parent_program
     helper = bool(parent_seat) or helper
     default_row = default_row or (_HELPER_ROWS.get(parent_seat, "HELPER") if helper else None)
+    resolved_kind = "standing" if standing_role else (kind or ("helper" if helper else "seat"))
+    sk = session_kinds.get_kind(resolved_kind)
+    if standing_role and not row:
+        from engine.seats.roles import load
+        default_row = load().role(standing_role).row or default_row
+    else:
+        default_row = sk.default_row or default_row
     who, facts = ("helper" if helper else "worker"), {}
     tail = socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper,
                         quick=True, facts=facts, role_read=not helper, socket_source=socket_source)
@@ -2584,11 +2629,14 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {tail}".strip()
     if run_number:
         full_title = run_number.stamp(full_title)
-    start = vocab.Start("helper" if helper else "seat",
+    start = vocab.Start(resolved_kind,
                         launch_stamp_for(launcher=launcher, program=program, socket=socket, row=row,
                                          default=default_row, facts=facts),
                         program=program, socket=socket, line=line, parent=parent_seat, conductor=numbered,
-                        quick=True, manager_session=manager_session())
+                        quick=True, manager_session=manager_session(),
+                        accounting_owner=session_kinds.accounting_owner(
+                            resolved_kind, program=program, standing_role=standing_role,
+                            parent_owner=_PARENT_OWNERS.get(parent_seat)))
     extra_labels = ({"standing_role": standing_role, "result_required": "false"} if standing_role else
                     {"result_boundary": json.dumps(first["result_boundary"], ensure_ascii=False, separators=(",", ":"))})
     labels, provenance = vocab.antigravity(start, title=full_title, variant=choice["effort"],
@@ -2635,7 +2683,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
             lookup_conductor=lookup_conductor, conductor_n=conductor_n, map_handles=map_handles,
             launcher=launcher, row=row, default_row=default_row, attachment=attachment, line=line,
             parent=parent, allocated=allocated, socket_result=socket_result, standing_role=standing_role,
-            socket_source=socket_source, _mcp_retry=False, map_levels=map_levels)
+            socket_source=socket_source, _mcp_retry=False, map_levels=map_levels, kind=kind)
     if allocated is not None:
         allocated(session=eid, socket=socket, agent=agent)
     receipt = oc_agy.deliver(host, eid, ready["generation"], first["text"], first["message_id"], first["stamp"])
@@ -2978,7 +3026,7 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
 #   role=start_quick_fork,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Copy a verified OpenCode message-boundary snapshot into a quick worker and replace inherited Manager relationships with the new socket's vocab metadata. Existing model admission covers fork optional model switch and first send; allocation is reported before delivery and source history remains intact. The first send goes under a msg_ id minted before it, whose result boundary (P3 E1.3, result_stamp) is kept in the first-input record and whose attribution line the prompt asks for.,
+#   comment=Copy a verified OpenCode boundary into a seat_fork with explicit registry class and program or inherited owner replacing stale Manager relationships; keep model admission allocation hook source history exact first-input id and result boundary unchanged.,
 # ]
 def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
                      title: str | None = None, model: str | None = None, map_handles: list[str] | None = None,
@@ -3010,10 +3058,13 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
     full_title = f"{prefix} ▸ ⚡ quick fork worker · {socket_title(socket, title, agent=src.get('agent'), program_worker=bool(program), quick=True, run_number=run_number, facts=facts, role_read=True)}"
     src_model = model_ref_str(src.get("model"))
     line = vocab.clean_line(line) or facts.get("line")
-    meta = vocab.opencode(vocab.Start("seat", launch_stamp_for(launcher=launcher, program=program, socket=socket,
+    meta = vocab.opencode(vocab.Start("seat_fork", launch_stamp_for(launcher=launcher, program=program, socket=socket,
                                                                row=row, facts=facts),
                                       program=program, socket=socket, line=line, conductor=numbered, quick=True,
-                                      fork=True, forked_from=source, before=before, manager_session=manager_session()),
+                                      fork=True, forked_from=source, before=before, manager_session=manager_session(),
+                                      accounting_owner=session_kinds.accounting_owner(
+                                          "seat_fork", program=program,
+                                          parent_owner=(src.get("metadata") or {}).get("accounting_owner"))),
                           agent=src.get("agent") or "", model=model or src_model)
     final_model = parse_model_ref(model) if model else (src.get("model") or {})
     gpt62_launch_guard.check_launch(final_model, agent=src.get("agent"), allow_gpt62=allow_gpt62)
@@ -3976,7 +4027,7 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
-#   comment=The one Manager fork entry routes the actual calling runtime: native Neon uses its transported current-call binding and the existing native fork, packet Result and bell; Claude and OpenCode retain their role/call/context proofs and in-lock claims. Emits one compact quota line and one concise fork header (id, model, title, receipt/result), hiding routine parent-login and acknowledged-delivery chatter while keeping warnings. Preserve model/level inheritance, exact title words and runtime-local login handling; Neon context remains advisory.,
+#   comment=Route a Manager's native self-fork with kind manager_fork and registry job class and Manager owner; retain transported call bindings proofs locks packet Result bell model and level inheritance title words login handling and advisory Neon context.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None,
@@ -4103,7 +4154,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
         sid=eid, manager=me, session=session, model=choice["model"], effort=choice["effort"], cwd=record["cwd"],
         title=title, tool_use_id=call, forklift=forklift, bell=bell, receipt=receipt), first, eid)
     labels, provenance = vocab.claude(
-        vocab.Start("fork", stamp, quick=True, forked_from=me, fork_source="manager", fork_point="call",
+        vocab.Start("manager_fork", stamp, quick=True, forked_from=me, fork_source="manager", fork_point="call",
                     fork_entry=entry, fork_call=call, fork_mode="background" if background else "foreground",
                     forklift=True if forklift else None, manager_session=session),
         title=full_title, composer="manager", variant=choice["effort"], model_ref=choice["model_ref"],
@@ -4140,7 +4191,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
 #   id=oc-seat@_start_manager_fork_agy,
 #   slice_labels=opc-manager,opc-claude-seats,
 #   kind=ast,
-#   comment=Adapt the Manager fork entry to the native owner: bind the invocation and immutable title/kind, resolve explicit versus inherited thinking levels, claim once, then reuse native fork, packet, Result and exact first-input receipt. Prints one concise fork header (id, model, title, receipt/result) and warns only on non-accepted first-input delivery. No transcript search or second fork engine.,
+#   comment=Stamp a Neon Manager fork as manager_fork with registry job class and owner; retain native invocation and title binding thinking-level inheritance one claim packet Result exact input receipt and concise output without a second fork engine.,
 # ]
 def _start_manager_fork_agy(*, title: str, forklift: bool, doorbell: str | None, variant: str | None,
                             model: str | None, row: str | None, login: str | None, env: dict) -> "ManagerFork":
@@ -4192,7 +4243,7 @@ def _start_manager_fork_agy(*, title: str, forklift: bool, doorbell: str | None,
                 receipt=receipt, runtime="antigravity"), first, eid)
             kind = "🚜 forklift" if forklift else "⚡ quick fork worker"
             labels, provenance = vocab.claude(
-                vocab.Start("fork", manager_fork_stamp(forklift=forklift, row=row), quick=True,
+                vocab.Start("manager_fork", manager_fork_stamp(forklift=forklift, row=row), quick=True,
                             forked_from=me, fork_source="manager", fork_point="call", fork_entry=entry,
                             fork_call=call, fork_mode="background", forklift=True if forklift else None,
                             manager_session=session),
@@ -4399,7 +4450,7 @@ class EngineConductorFork(ConductorFork):
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6, [ap:1AJIEE] §6.3): supports Claude Code, native Antigravity (Neon) and OpenCode Conductors. Refuses in plain words (Nothing started) on missing env, older host (exit 8), non-Conductor/fork caller, unbound registry row, or past room; prints start and beside lines. On any backend whose current wake input delivered returns of an adopted program, the validated call transfers them into the engine's serial handling action (_manual_transfer, _wait_manual_turn) and launches attempt 1 at its turn with the common page prompt; with nothing delivered or no adoption, today's fork unchanged.,
+#   comment=Start a Conductor's genuine self-fork through the existing three-runtime proofs and native owners with kind conductor_fork and registry Conductor class and program owner. Registered and legacy forks retain the existing fork-never-forks policy; adopted returns keep their engine-owned serial action and common packet.,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
@@ -4445,7 +4496,7 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
         if role == "Manager":
             why = (f"{me} is a Manager session; a Manager forks itself with `oc.sh seat quick --fork-self --title "
                    "'short words'`")
-        elif own.get("kind") == "fork" or record.get("forked_from"):
+        elif own.get("kind") == "fork" or session_kinds.has_trait(own.get("kind"), "is_fork") or record.get("forked_from"):
             why = (f"{me} is a fork, and a fork never forks: write the in_flight rows and the next_step; the base "
                    "runs them")
         else:
@@ -4496,12 +4547,13 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
                                      f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
     beside: list[dict] = []   # filled inside the start lock (fork_precheck), read by the first message and announce
     eid = oc_claude.new_execution_id()
-    labels = {"title": f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}",
-              "kind": "fork", "fork_source": "conductor", "forked_from": me, "fork_point": "call", "fork_call": call,
-              "program": program, "program_core": core, "conductor_n": n, "conductor_id": me,
-              "returns": " ".join(returns), "variant": choice["effort"], "model_ref": choice["model_ref"]}
-    labels.update(oc_stamp.claude_labels(launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
-                                                          default="CONDUCTOR.fork")))
+    labels, _ = vocab.claude(
+        vocab.Start("conductor_fork", launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
+                                                       default="CONDUCTOR.fork"),
+                    program=program, conductor=(me, n), fork_source="conductor", forked_from=me,
+                    fork_point="call", fork_call=call),
+        title=f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}",
+        program_core=core, returns=" ".join(returns), variant=choice["effort"], model_ref=choice["model_ref"])
     def prompt() -> str:   # composed by oc_claude.start after its lock, from the in-lock beside list
         return conductor_fork_prompt(sid=eid, base=me, n=n, program=program, returns=returns, note=note, quick=quick,
                                      beside=[f"{r.get('execution_id')} is handling {_fork_returns(r)} since "
@@ -4640,7 +4692,7 @@ def _wait_manual_turn(adopted: dict, *, call: str, background: bool):
 #   id=oc-seat@_start_adopted_manual_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The adopted manual self-call's Claude launch (spec 1AJIEE §6.3): wait for its serial turn through the engine verb, then use the genuine manual native branch and stored common packet. Submit the native id before and after the start through return-fork-manual, retaining the chosen variant and private binding in their existing owners. Return the handling action with the native fork so cmd_fork_self adds no caller-owned completion wait; repeated calls join without another launch.,
+#   comment=Launch an adopted manual Claude attempt with registered conductor_fork attribution at its engine-owned serial turn; retain the native binding common packet before-and-after receipts and handling action so repeated calls join without a second launch or completion wait.,
 # ]
 def _start_adopted_manual_fork(adopted: dict, *, host, me: str, binding: str, n: int, program: str, core: str,
                                choice: dict, call: str, background: bool, cwd: str, target,
@@ -4653,12 +4705,13 @@ def _start_adopted_manual_fork(adopted: dict, *, host, me: str, binding: str, n:
         return waited
     record = waited
     eid = oc_claude.new_execution_id()
-    labels = {"title": f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(words) if words else 'note'}",
-              "kind": "fork", "fork_source": "conductor", "forked_from": me, "fork_point": "call", "fork_call": call,
-              "program": program, "program_core": core, "conductor_n": n, "conductor_id": me,
-              "returns": " ".join(words), "variant": choice["effort"], "model_ref": choice["model_ref"]}
-    labels.update(oc_stamp.claude_labels(launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
-                                                          default="CONDUCTOR.fork")))
+    labels, _ = vocab.claude(
+        vocab.Start("conductor_fork", launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
+                                                       default="CONDUCTOR.fork"),
+                    program=program, conductor=(me, n), fork_source="conductor", forked_from=me,
+                    fork_point="call", fork_call=call),
+        title=f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(words) if words else 'note'}",
+        program_core=core, returns=" ".join(words), variant=choice["effort"], model_ref=choice["model_ref"])
     prompt = conductor_fork_return.conductor_fork_return_prompt(sid=eid, base=me, n=n, program=program,
                                                                 record=record)
     beside: list[dict] = []
@@ -4708,15 +4761,13 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
     own = record.get("labels") or {}
     eid = oc_agy.new_execution_id()
     mid = str(uuid.uuid4())
-    labels = {
-        "title": f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(words) if words else 'note'}",
-        "kind": "fork", "fork_source": "conductor", "forked_from": me, "fork_point": "call",
-        "program": program, "program_core": core, "conductor_n": n, "conductor_id": me,
-        "returns": " ".join(words), "variant": choice["effort"], "model_ref": choice["model_ref"],
-        "result_required": "false",
-    }
-    labels.update(oc_stamp.claude_labels(launch_stamp_for(
-        launcher="oc_seat.fork_self_conductor", program=program, default="CONDUCTOR.fork")))
+    labels, _ = vocab.antigravity(
+        vocab.Start("conductor_fork", launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
+                                                       default="CONDUCTOR.fork"),
+                    program=program, conductor=(me, n), fork_source="conductor", forked_from=me, fork_point="call"),
+        title=f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(words) if words else 'note'}",
+        program_core=core, returns=" ".join(words), variant=choice["effort"], model_ref=choice["model_ref"],
+        result_required="false")
     for k in ("prompt_manifest", "native_context_reference"):
         if k in own:
             labels[k] = own[k]
@@ -4752,7 +4803,7 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
 #   id=oc-seat@_start_conductor_fork_agy,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Native Conductor self-fork proves binding and registry identity, resolves explicit versus inherited levels, checks capability and room, and transfers adopted wake episodes to the existing engine action. Otherwise fork with result_required=false, verify choices and deliver the shared prompt.,
+#   comment=Stamp native Neon self-forks as conductor_fork with registry Conductor class and program attribution; retain binding registry capability room and level proofs adopted-action transfer result_required=false choice readback and one shared-prompt delivery.,
 # ]
 def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: str | None = None,
                               allow_high_context: bool = False, env: dict) -> ConductorFork:
@@ -4776,7 +4827,7 @@ def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: 
     if not isinstance(record, dict):
         raise conductor_fork_refusal(f"{me} is not on the Antigravity host")
     own = record.get("labels") or {}
-    if own.get("kind") == "fork" or record.get("forked_from"):
+    if own.get("kind") == "fork" or session_kinds.has_trait(own.get("kind"), "is_fork") or record.get("forked_from"):
         raise SystemExit(f"❌ fork --self is a Conductor's own: {me} is a fork, and a fork never forks: write the "
                          "in_flight rows and the next_step; the base runs them. Nothing started.")
     if record.get("role") != "conductor" and own.get("standing_role") != "conductor":
@@ -4834,15 +4885,13 @@ def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: 
               flush=True)
     eid = oc_agy.new_execution_id()
     mid = str(uuid.uuid4())
-    labels = {
-        "title": f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}",
-        "kind": "fork", "fork_source": "conductor", "forked_from": me, "fork_point": "call",
-        "program": program, "program_core": core, "conductor_n": n, "conductor_id": me,
-        "returns": " ".join(returns), "variant": choice["effort"], "model_ref": choice["model_ref"],
-        "result_required": "false",
-    }
-    labels.update(oc_stamp.claude_labels(launch_stamp_for(
-        launcher="oc_seat.fork_self_conductor", program=program, default="CONDUCTOR.fork")))
+    labels, _ = vocab.antigravity(
+        vocab.Start("conductor_fork", launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
+                                                       default="CONDUCTOR.fork"),
+                    program=program, conductor=(me, n), fork_source="conductor", forked_from=me, fork_point="call"),
+        title=f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}",
+        program_core=core, returns=" ".join(returns), variant=choice["effort"], model_ref=choice["model_ref"],
+        result_required="false")
     for k in ("prompt_manifest", "native_context_reference"):
         if k in own:
             labels[k] = own[k]
@@ -4925,7 +4974,7 @@ def _return_forks_of(host, core: str) -> list[dict]:
 
 
 def _start_return_conductor_fork_claude(record: dict) -> dict:
-    """The Claude door: the idle base's snapshot, the distinct return proof, the identity labels, the stored packet
+    """The Claude door: the idle base's snapshot, the distinct return proof, registry-stamped return identity, the stored packet
     as the first message, and the door's retained receipts. See start_return_conductor_fork."""
     import conductor_fork_return as returns_door
     action, attempt, candidate = record["action"], record["attempt"], record["candidate"]
@@ -5055,7 +5104,7 @@ def _start_return_conductor_fork_claude(record: dict) -> dict:
 
 
 def _start_return_conductor_fork_agy(record: dict) -> dict:
-    """The Antigravity return door (idle base, ``oc_agy.fork(..., fork_self_binding=None)``): validates the arm
+    """The Antigravity return door stamps the registry's Conductor-fork class and owner, and validates the arm
     against the host record and registry, checks adoption/conflict and retained receipts, leaves a busy base pending
     (never spending an attempt), resolves explicit versus inherited levels, and delivers the common page prompt."""
     import conductor_fork_return as returns_door
@@ -5082,7 +5131,7 @@ def _start_return_conductor_fork_agy(record: dict) -> dict:
     if not isinstance(base, dict) or not base.get("native_session_id"):
         raise refuse(f"the action's base {me} is not on the Antigravity host")
     own = base.get("labels") or {}
-    if own.get("kind") == "fork" or base.get("forked_from"):
+    if own.get("kind") == "fork" or session_kinds.has_trait(own.get("kind"), "is_fork") or base.get("forked_from"):
         raise refuse(f"the action's base {me} is a fork, and a fork never forks")
     if base.get("role") != "conductor" and own.get("standing_role") != "conductor":
         raise refuse(f"the action's base {me} is a {base.get('role') or 'worker'} session, not a Conductor")
@@ -5712,7 +5761,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start fresh socket seats or socketless Manager forks with existing row model login result map and posture owners; forward standing-role declarations to shared launch admission which refuses Neon background work. A fresh seat whose job names a standing pack (*standing-pack.md) gets no default map unless --map or --map-levels; --map-levels N assigns the maps' reading levels 1 to N. Prints only actionable posture warnings on worker starts (never the routine band stamp line). Read closure socket role and ladders once and preserve helper selection report-writer posture GPT replay flags inline self-fork proofs and exact doorbell outcomes.,
+#   comment=Validate --kind against the reloadable catalog before launch and refuse its contracted self-fork or standing-role conflicts; otherwise preserve existing model row login map posture helper-selection proof and doorbell owners. Forward kind and standing role identically to each native starter without enabling Phase A2 boundaries.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -5737,6 +5786,17 @@ def cmd_quick(a) -> int:
     row, line = getattr(a, "row", None), getattr(a, "line", None)
     login = getattr(a, "login", None)
     standing_role = getattr(a, "standing_role", None)
+    kind_arg = getattr(a, "kind", None)
+    if kind_arg is not None and fork_self:
+        raise SystemExit("❌ --kind cannot be combined with --fork-self")
+    if kind_arg is not None:
+        try:
+            session_kinds.get_kind(kind_arg)
+        except session_kinds.UnknownSessionKind:
+            raise SystemExit(f"❌ unknown session kind {kind_arg!r}; registered: "
+                             + ", ".join(sk.name for sk in session_kinds.list_kinds())) from None
+    if standing_role and kind_arg is not None and kind_arg != "standing":
+        raise SystemExit("❌ --standing-role requires --kind standing when --kind is given")
     if not fork_self:
         stray = [flag for flag, value in (("--forklift", forklift), ("--doorbell", doorbell),
                                           ("--max", maximum is not None),
@@ -5763,7 +5823,8 @@ def cmd_quick(a) -> int:
                                           ("--target", target is not None),
                                           ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
                                           ("--force", force), ("--line", line is not None),   # no socket, no line
-                                          ("--standing-role", bool(standing_role)),
+                                           ("--standing-role", bool(standing_role)),
+                                           ("--kind", kind_arg is not None),
                                           ("--then-start", getattr(a, "then_start", False))) if value]   # no author socket
         if given:
             raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max, --variant, --model, --login, "
@@ -5816,7 +5877,8 @@ def cmd_quick(a) -> int:
         raise SystemExit("❌ --map-levels sets the reading levels of the maps a seat is given; --no-map gives none: "
                          "choose one. Nothing started.")
     then_start(a, program)   # --then-start's check, before anything starts
-    row = checked_row(row, required=not (program or parent_seat or helper), where=(
+    row = checked_row(row, required=not (program or parent_seat or helper or
+                                        (kind_arg and session_kinds.get_kind(kind_arg).default_row)), where=(
         "`oc.sh seat quick --fork-from` with no --program, a Manager's fork worker" if fork_from else
         "`oc.sh seat quick` with no --program, --parent-seat or --helper, a Manager-direct quick worker"))
     if fork_from:
@@ -5943,7 +6005,8 @@ def cmd_quick(a) -> int:
                           **({"map_levels": map_levels} if map_levels and map_handles else {}),
                           **({"allow_gpt62": True} if getattr(a, "allow_gpt62", False) else {}),
                           **({"allocated": _on_allocated} if rec is not None else {}),
-                          **({"standing_role": standing_role} if standing_role else {}),
+                           **({"standing_role": standing_role} if standing_role else {}),
+                           **({"kind": kind_arg} if kind_arg is not None else {}),
                           **({"socket_source": socket_source} if socket_source is not None else {}))
         if rec is not None:
             rec.setdefault("agent", agent)
@@ -7954,7 +8017,7 @@ THEN_START_HELP = "stage-2: arm prompt_for as Switchboard starts"
 #   id=oc-seat@parser,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the seat CLI with concise top-level and subcommand --help pointing to docs/REFERENCE.md and docs/claude-headless-host.md, using oc_common.prose_flag for prose pairs (retaining the inline-only self-fork title and note proofs); bookkeeping preflight reuses these exact options and defaults.,
+#   comment=Build the seat CLI including optional registry-backed quick --kind beside --row; retain concise help prose-file pairs inline self-fork proof arguments and the bookkeeping preflight's existing options and defaults.,
 # ]
 def parser() -> argparse.ArgumentParser:
     """Construct the seat CLI without starting work or changing a registry.
@@ -8058,6 +8121,7 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--timeout", type=int, help="wait timeout in seconds (default 540)")
     q.add_argument("--force", action="store_true", help="start even if socket has a busy session")
     q.add_argument("--row", help=ROW_HELP + " (req on --fork-self/bare)")
+    q.add_argument("--kind", default=None, help="Session kind from config/session_kinds.toml")
     q.add_argument("--standing-role", help="standing role (no Neon; refused on --fork-self)")
     prose_flag(q, "--line", help=LINE_HELP + " (no --fork-self)")
     q.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)

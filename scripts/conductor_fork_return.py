@@ -247,11 +247,13 @@ def return_labels(*, program: str, core: str, n: int, base_id: str, record: dict
     ``fork_action``, ``fork_attempt`` (an integer), ``fork_creation_key`` and ``fork_return_ids`` (the JSON-encoded
     ordered episode-id list). No fabricated ``fork_call`` or ``fork_entry`` — those are the manual door's call
     identity — and the old ``returns`` label (the manual door's output handles) stays separate and unset here."""
-    labels = {"kind": "fork", "fork_source": "conductor", "forked_from": base_id, "fork_point": "return",
-              "fork_action": record["action"], "fork_attempt": record["attempt"],
-              "fork_creation_key": record["candidate"], "fork_return_ids": json.dumps(record["returns"]),
-              "program": program, "program_core": core, "conductor_n": n, "conductor_id": base_id,
-              "variant": choice["effort"], "model_ref": choice["model_ref"]}
+    from engine.meta import vocab
+    labels, _ = vocab.claude(
+        vocab.Start("conductor_fork", program=program, conductor=(base_id, n),
+                    fork_source="conductor", forked_from=base_id, fork_point="return"),
+        fork_action=record["action"], fork_attempt=record["attempt"],
+        fork_creation_key=record["candidate"], fork_return_ids=json.dumps(record["returns"]),
+        program_core=core, variant=choice["effort"], model_ref=choice["model_ref"])
     return labels
 
 

@@ -335,7 +335,7 @@ def _validated_choices(model, effort, backend='claude'):
 
 
 def _run_agy_launch(client, args):
-    """Compose the Antigravity Manager doctrine and request one host antigravity launch; sends nothing."""
+    """Reuse native Manager registry birth labels and doctrine for one Neon launch; sends nothing."""
     launcher = _launcher()
     from claude_headless.client import required_call
     from claude_headless.manager import compose_agy_manager_prompt
@@ -402,11 +402,11 @@ def _reach_host(client, start_host, clock, sleep):
 #   id=opc-pane@launch_manager,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,
 #   kind=ast,
-#   comment=New Manager for Claude or Antigravity (Neon): names the browser-allocated UUID (recording any typed manager_session in SessionNames and host launch labels), then joins a recorded transition or a live host.lock owner with no elapsed cutoff (holding no launch lock) and starts the host only if nobody owns it; then runs the Claude operator launcher or Antigravity Manager launch with role Manager and result_required=false. A launch that sent nothing rejoins with the same UUID; a registered UUID answers its first launch, never a second process.,
+#   comment=Launch Claude or Neon Managers with the shared Manager registry birth labels and optional typed Manager Session; retain browser UUID names host-owner joining no-effect retries and exact registered-UUID replay. Native role and result_required behavior remain unchanged.,
 # ]
 def launch_manager(*, native_uuid, name, model, effort, names, client, start_host=None, run_launch=None,
                    manager_session=None, backend='claude', clock=time.monotonic, sleep=time.sleep):
-    """One fresh named Manager launch through the host's own launch path (Claude or Antigravity); nothing is sent.
+    """One fresh Manager through the host's launch path with shared registry birth labels; nothing is sent.
 
     ``client.call(method, **params)`` reaches the host (``health``/``launch``/``state``/``antigravity``);
     ``client.host_owned()`` and ``client.wait_host()``, when present, say a host is coming and

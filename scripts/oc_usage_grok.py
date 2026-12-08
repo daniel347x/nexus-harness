@@ -279,7 +279,7 @@ def _call_problem(client: Any, sid: str) -> str | None:
 #   id=oc-usage-grok@wake_run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Grok's meter wake: one tiny prompt through OpenCode on the active xAI subscription (a throwaway session, always deleted) so OpenCode renews its own OAuth on the way; success is a saved token valid past OpenCode's refresh margin, reported as renewed or as already current. Never a refresh-token grant or credential write here: OpenCode owns the refresh token and a rotation behind its back could log it out.,
+#   comment=Wake Grok's meter with a registry-stamped probe on the active xAI subscription; keep the tiny prompt token-validity readback and exact cleanup. OpenCode still owns OAuth renewal and this path writes no credentials.,
 # ]
 def wake_run(target: dict, *, client: Any = None, credential_get: Callable[..., Any] | None = None,
              clock: Callable[[], float] = time.time) -> dict:
@@ -296,7 +296,9 @@ def wake_run(target: dict, *, client: Any = None, credential_get: Callable[..., 
         _, before = _oauth_access(account, credential_get)
     except api.ProviderError:
         before = None
-    status, session = client.oc_create_session(title=WAKE_TITLE, model=client.parse_model_ref(WAKE_MODEL))
+    from engine.meta import vocab
+    status, session = client.oc_create_session(title=WAKE_TITLE, model=client.parse_model_ref(WAKE_MODEL),
+                                              metadata=vocab.opencode(vocab.Start("probe")))
     sid = session.get("id") if isinstance(session, dict) else None
     if status >= 400 or not isinstance(sid, str) or not sid:
         return {"ok": False, "detail": f"OpenCode did not create the wake session (HTTP {status})"}

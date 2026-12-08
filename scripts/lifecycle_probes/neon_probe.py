@@ -583,8 +583,11 @@ class AssertionRun:
     def launch(self, *, turn_observation=None):
         sys.path.insert(0, str(SCRIPTS))
         from claude_headless.antigravity import compose_quick_worker_prompt
+        from engine.meta import vocab
 
         composed = compose_quick_worker_prompt("quick-neon-xhigh")
+        labels, _ = vocab.antigravity(vocab.Start("probe", program=self.args.program), quick=True,
+                                       result_required="false", lifecycle_probe=self.args.assertion)
         # Same host owner and official pinned Neon alias as seat quick. A
         # socketless measurement owes no Workflowy Result and creates no page.
         answer = self.call(
@@ -592,8 +595,7 @@ class AssertionRun:
             model="gemini-4-neon", effort="xhigh", agent="quick-neon-xhigh",
             system_prompt=composed["text"], doctrine_source=composed["doctrine_source"],
             role="worker", program=self.args.program, socket=None, parent=None,
-            labels={"kind": "seat", "quick": True, "result_required": "false",
-                    "lifecycle_probe": self.args.assertion})
+            labels=labels)
         write_json(self.output / "launch.json", answer)
         self.observe("setup ready", lambda card: card.get("ready"))
         self.send("This is an owned lifecycle measurement, not a repository job. "
