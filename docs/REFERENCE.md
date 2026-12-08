@@ -1197,17 +1197,17 @@ own judgment, as the Manager for each (a full program only when Dan's words ask 
 asked for a program: the fork reads its launch group in its first batch, its row defaults to `FORKLIFT.seed_launch`,
 and it keeps the forklift's title and labels.
 
-**One look at a program: `oc.sh engage "[ap:A]" ["[ap:B]" …] [--json]`** (`oc_engage.py`; [ap:NO3P6I] §2.8, the
+**One look at a program: `oc.sh engage "[ap:A]" ["[ap:B]" …] [--all] [--json]`** (`oc_engage.py`; [ap:NO3P6I] §2.8, the
 fork's guide PROGRAM ENGAGEMENT [ap:FWSV8B] §2). Seconds, read by code: no model, no write, nothing sent. Per program:
 `[ap:ROOT] · ‹title› · quick|full`, then `state:` (running · waiting on Dan: ‹question› · done · sealed · archived),
-`conductor:` (the newest registry row's session · -NNN · mid-turn | background | idle | gone | unknown · room),
-`workers:` (id · socket · askable now yes|no (why) · room), `card:` (Purpose, Result, Owed), `asked:` (the newest five
-`--asked` rows), `company-facing:`, and `You can, now:` with one line per move (read · ask · boom · tell · follow-up ·
-offer · resume · reopen · new): open with its exact command, or `closed · ‹move› · ‹what would open it›`. A source it
-cannot read shows `unknown` and why. `--json` gives one object per program (`handle`, `uuid`, `title`, `kind`, `root`,
-`sealed`, `state`, `conductor`, `workers`, `workers_more`, `card`, `asked`, `company_facing`, `moves`); an
-unreadable handle prints one line (`resolved: false`, `error`). Exit 0 all printed · 1 a handle could not be read ·
-2 bad use.
+`conductor:` (the newest registry row's session · -NNN · mid-turn | background | idle | gone | unknown · compact room `used%/land-by%`),
+`workers:` (newest 5 in text, `--all` for every one, `+N more workers · --all` when capped: id · socket · askable|mid-turn|over · room),
+`card:` (one-line Purpose, Result, and non-empty Owed), `asked:` (newest 3 `--asked` rows, `+N more asked · --all`),
+`company-facing:`, and `You can, now:` with one line naming `oc.sh = …` followed by only the open moves (each once, in
+short `oc.sh …` form). A source it cannot read shows `unknown` and why. `--json` keeps the full schema untouched (`handle`,
+`uuid`, `title`, `kind`, `root`, `sealed`, `state`, `conductor`, `workers`, `workers_more`, `card`, `asked`,
+`company_facing`, `moves`); an unreadable handle prints one line (`resolved: false`, `error`). Exit 0 all printed · 1 a
+handle could not be read · 2 bad use.
 
 A fork's `oc.sh ask` of a program, like any asker's from outside the program it asks, records its 💬 Q&A in that
 program (the target's socket, else its 📁 Working notes) and appends one line, `💬 Q&A [ap:…] · asked [ap:PROG] · "…"`,

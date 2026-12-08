@@ -364,3 +364,63 @@ def test_asked_defaults_to_10_uses_cap_line_and_preserves_json_and_limit_zero(tm
     assert len(wire) == 15 and wire[0]["runId"] == "run00014"
     assert wire[0]["asker"]["session"] == "cc-d8def216-1888-4cb8-ad8b"
     assert all("answer" not in r for r in wire)
+
+
+def test_engage_trims_text_caps_workers_and_asked_keeps_json_and_every_short_command_parses(monkeypatch, tmp_path):
+    import re
+    import oc_engage as E
+    import test_oc_engage as TE
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("A", "P", "T"):
+        (tmp_path / name).write_text("A literal phrase", encoding="utf-8")
+
+    # 7 workers + 5 asked + long Purpose/Result + empty Owed
+    records = {TE.COND: dict(TE.IDLE)}
+    worker_sessions = []
+    for i in range(7):
+        sid = f"cc-00000000-0000-4000-8000-0000000001{i:02d}"
+        records[sid] = dict(TE.IDLE, role="worker")
+        worker_sessions.append(TE.session(sid, f"worker {i}", socket=f"[ap:WK000{i}]", updated=20 - i))
+    monkeypatch.setattr(TE.oc_claude_view, "host_record", lambda sid: records.get(sid))
+    win = TE.window(TE.session(TE.COND, f"{TE.PROG}-003 · Demo", updated=30), *worker_sessions)
+    lk = TE.look(card={"parts": {
+        "purpose": TE.stamp(text="Long purpose sentence. " * 20),
+        "result": TE.stamp(text="Long result body. " * 20, state="running"),
+        "owed": TE.stamp(items=["none"]),
+    }, "source": "workflowy", "error": None})
+    asked = [{"runId": f"r{i:031d}", "answeredAt": 1795600000 + i,
+              "asker": {"kind": "fork", "session": "cc-abcdef123456"},
+              "question": f"Question {i}?", "answer": "Ans.", "size": 4, "nodes": []} for i in range(5)]
+
+    card = TE.card_for(lk, win, asked=asked)
+    # build_card / --json schema untouched: still 7 workers (up to 8), 5 asked, all 9 moves with full OC_SH
+    assert len(card["workers"]) == 7 and len(card["asked"]) == 5 and len(card["moves"]) == 9
+    assert all(m["command"].startswith(E.OC_SH) for m in card["moves"] if m["open"])
+
+    lines = E.card_lines(card)
+    text = "\n".join(lines)
+    assert "closed · " not in text
+    assert f"  oc.sh = {E.OC_SH}" in lines
+    assert text.count(E.OC_SH) == 1
+    assert "+2 more workers · --all" in text
+    assert "+2 more asked · --all" in text
+    assert "Owed:" not in text  # empty Owed: none omitted
+    assert "Long purpose sentence. " * 10 not in text
+    assert "Long result body. " * 15 not in text
+
+    # Every short `oc.sh ...` command printed in card_lines expands with the launcher line and parses cleanly
+    launcher = next(l.split("oc.sh = ", 1)[1] for l in lines if l.startswith("  oc.sh = "))
+    cmds = [m.group(1) for l in lines if " · `oc.sh " in l for m in [re.search(r"`(oc\.sh [^`]+)`", l)] if m]
+    assert len(cmds) == 7
+    for cmd in cmds:
+        TE.parse(cmd.replace("oc.sh ", launcher + " ", 1), monkeypatch)
+
+    # --all lifts worker and asked caps
+    all_text = "\n".join(E.card_lines(card, show_all=True))
+    assert "+2 more workers" not in all_text and "+2 more asked" not in all_text
+    assert all(f"[ap:WK000{i}]" in all_text for i in range(7))
+
+    # Multi-program: show_launcher=False suppresses repeated launcher line on 2nd+ programs
+    second = "\n".join(E.card_lines(card, show_launcher=False))
+    assert E.OC_SH not in second and "  oc.sh = " not in second

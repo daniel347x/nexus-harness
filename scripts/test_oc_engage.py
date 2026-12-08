@@ -116,12 +116,11 @@ def test_a_running_program_with_an_idle_conductor_prints_the_card_in_its_order(h
     heads = [line.split(":", 1)[0] for line in lines if not line.startswith(" ")]
     assert lines[0] == f"{PROG} · Program engagement · full"
     assert heads[1:] == ["state", "conductor", "workers", "card", "asked", "company-facing", "You can, now"]
-    assert "state: running" in lines and f"conductor: {COND} · -003 · idle · 30% of its window, land-by 70%" in lines
-    assert f"  - {WORK} · [ap:SOCK01] · askable now yes · 30% of its window, land-by 70%" in lines
-    assert f"  - {HELP} · [ap:SOCK02] (helper) · askable now yes · 30% of its window, land-by 70%" in lines
-    assert any(line.startswith("  Purpose · ") and line.endswith("Manager-Session-327: Build the engagement.")
-               for line in lines)
-    assert "  Result: none yet" in lines and "  Owed: none yet" in lines
+    assert "state: running" in lines and f"conductor: {COND} · -003 · idle · 30%/70%" in lines
+    assert f"  - {WORK} · [ap:SOCK01] · askable · 30%/70%" in lines
+    assert f"  - {HELP} · [ap:SOCK02] (helper) · askable · 30%/70%" in lines
+    assert "  Purpose: Build the engagement." in lines
+    assert not any("Result: none yet" in line or "Owed: none yet" in line for line in lines)
     assert f'  - {"r" * 32} · ' in "\n".join(lines) and "[ap:ANS001]" in "\n".join(lines)
     assert "company-facing: no" in lines
     m = moves(card)
@@ -132,7 +131,10 @@ def test_a_running_program_with_an_idle_conductor_prints_the_card_in_its_order(h
     assert "Conductor -003 is live (idle)" in m["resume"]["why"] and m["reopen"]["why"] == "not sealed"
     assert "Offer from fork ‹your id› (Manager-Session-‹NNN›): Dan did not name your program" in m["offer"]["note"]
     assert "taken by Conductor -003 (Q&A [ap:…])" in m["offer"]["note"]
-    assert lines[-9:] == [line for line in lines if line.startswith("  ") and (" · `" in line or "closed · " in line)]
+    assert f"  oc.sh = {e.OC_SH}" in lines
+    assert not any("closed · " in line for line in lines)
+    open_lines = [line for line in lines if line.startswith("  ") and " · `oc.sh " in line]
+    assert len(open_lines) == 7 and lines[-7:] == open_lines
 
 
 def test_a_sealed_program_closes_resume_and_follow_up_and_reopens_while_its_root_is_live(host):
