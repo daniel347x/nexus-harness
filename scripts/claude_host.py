@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -12,7 +13,7 @@ from claude_headless import reader
 from claude_headless.client import Client, required_call
 from claude_headless.host import Host, SOCKET_PATH, STATE_ROOT, owner_lock, witness
 from claude_headless.store import private_dir
-from claude_headless.host_start import clean_host_env, start_admission
+from claude_headless.host_start import start_admission
 from memory_cap_host import host_argv
 
 # `call` is the operator's explicit request. These verbs only read host state, so they keep the one fast attempt
@@ -32,7 +33,7 @@ STATUS_METHODS = frozenset({
 #   id=opc@claude_host_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn. Serve forks the Reader parent before Host so children retain that bound commit's modules; failure receipts record startup source. Start strips the caller's session identity and any execution binding through clean_host_env, so a host started from a worker is never a descendant of that worker's binding.,
+#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn. Start builds the host's environment (service_env.service_environment: the user manager, the inventory's declared names, a built PATH) and passes it, running the host on the python3 that PATH resolves; a serve started by any other route replaces itself once with that environment before any lock, fork or socket. Serve forks the Reader parent before Host so children retain that bound commit's modules; failure receipts record startup source.,
 # ]
 def main(*, fork_parent=False):
     """``fork_parent``: only the program's own entry (``python claude_host.py serve``) forks the Reader's fork parent;
@@ -47,6 +48,8 @@ def main(*, fork_parent=False):
     parser.add_argument('--_reader', choices=('on', 'off'), default=None, help=argparse.SUPPRESS)
     parser.add_argument('--silence-threshold', type=float, default=600,
                         help='observation seconds only; NEVER interrupts/kills/resends')
+    # P5 §3.4: set on the command line by `start` and by the one re-exec `serve` makes, so no child inherits it.
+    parser.add_argument('--env-built', action='store_true', help=argparse.SUPPRESS)
     # Test/measurement-only grace override (P2 §4.13 N3; JSON number or {class: seconds}).
     parser.add_argument('--_grace-override', default=None, help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -61,6 +64,16 @@ def main(*, fork_parent=False):
     os.umask(0o077)
     try:
         if args.command == 'serve':
+            # P5 §3.4: every route that is not `start` (by hand, the boot script, a scratch host) converges here, and
+            # replaces itself once — first thing, before any lock, fork or socket. `fork_parent` gates it so a test
+            # calling main() in its own process never replaces the test process.
+            if fork_parent and not args.env_built:
+                import service_env
+                built = service_env.service_environment("claude-host")
+                python = shutil.which("python3", path=built.env["PATH"])
+                if python is None:
+                    raise RuntimeError('Claude host: no python3 on the built PATH')
+                os.execve(python, [python, sys.argv[0], '--env-built', *sys.argv[1:]], built.env)
             # Before Host(...): still single-threaded, no store, session lock or FIFO open; the fork parent keeps this
             # start's modules for every Reader and closes the inherited host-lock FD (close, never unlock).
             if fork_parent:
@@ -76,20 +89,30 @@ def main(*, fork_parent=False):
         elif args.command == 'start':
             root = private_dir(args.state_root)
             with start_admission(root, args.operation_id):
+                # P5 §3.4: the build sits inside the admission, immediately before the lock, so a rejected start calls
+                # neither the environment sources nor Popen, and a missing python3 refuses before host.lock is taken.
+                import service_env
+                built = service_env.service_environment("claude-host")
+                python = shutil.which("python3", path=built.env["PATH"])
+                if python is None:
+                    raise RuntimeError('Claude host: no python3 on the built PATH')
                 lock_fd = owner_lock(root / 'host.lock')
             try:
                 with (root / 'service.log').open('ab') as log:
                     (root / 'service.log').chmod(0o600)
-                    process = subprocess.Popen(host_argv([sys.executable, str(Path(__file__).resolve()),
+                    log.write(f'{service_env.summary_line(built.record)}\n'.encode('utf-8'))
+                    log.flush()
+                    process = subprocess.Popen(host_argv([python, str(Path(__file__).resolve()),
                         '--socket-path', str(args.socket_path), '--state-root', str(root),
                         '--silence-threshold', str(args.silence_threshold),
                         *(['--_grace-override', args._grace_override] if args._grace_override is not None else []),
                         '--_host-lock-fd', str(lock_fd),
                         *(['--_reader', args._reader] if args._reader else []),
                         *(['--operation-id', args.operation_id] if args.operation_id else []),
-                        *(['--start-token', args.start_token] if args.start_token else []), 'serve']),
+                        *(['--start-token', args.start_token] if args.start_token else []),
+                        '--env-built', 'serve']),
                         pass_fds=(lock_fd,), stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                        env=clean_host_env())
+                        env=built.env)
             finally:
                 # Close, NOT LOCK_UN: the child's inherited open-file description keeps
                 # this same lock for its lifetime, even if the launcher dies before reply.

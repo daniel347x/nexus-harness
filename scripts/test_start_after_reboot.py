@@ -44,9 +44,17 @@ while name in ('python3', 'timeout'):
             advance(args[0]); sys.exit(124)
         name, args = pathlib.Path(args[1]).name, args[2:]
     else:
-        # Record placement/identity cleanup without touching real cgroups or live services.
+        # Record placement/identity cleanup without touching real cgroups or live services. The builder's own modes
+        # take their arguments out of the way: `--service NAME` (two tokens) or `--child` (one) before the program.
         assert pathlib.Path(args[0]).name in ('memory_cap_host.py', 'service_env.py'), args
-        name, args = pathlib.Path(args[1]).name, args[2:]
+        rest = args[1:]
+        if pathlib.Path(args[0]).name == 'service_env.py':
+            if rest[:1] == ['--service']:
+                rest = rest[2:]
+            elif rest[:1] == ['--child']:
+                rest = rest[1:]
+            assert rest, args
+        name, args = pathlib.Path(rest[0]).name, rest[1:]
     record(name, args)
 if name == 'dirname': print(os.path.dirname(args[-1]))
 elif name == 'host-clock': print(clock())

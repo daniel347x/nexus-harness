@@ -32,7 +32,9 @@ AGY_BINDING = 'polluted-agy-binding'
 # clean_host_env: the launcher's one environment rule
 # ---------------------------------------------------------------------------------------------------------
 
-def test_clean_host_env_strips_every_session_identity_and_binding_name_and_keeps_the_rest():
+def test_clean_host_env_strips_every_runtime_name_and_keeps_the_rest():
+    # Since V1a the rule is one: every name a runtime's namespace claims goes, and ordinary context stays. An
+    # ANTHROPIC_* credential is the Claude runtime's to set at a launch, never the host's to inherit.
     environ = {
         'PATH': '/usr/bin:/bin', 'HOME': '/home/tester', 'ANTHROPIC_API_KEY': 'secret',
         'XDG_RUNTIME_DIR': '/run/user/1000', 'CUSTOM_SETTING': 'kept',
@@ -46,8 +48,7 @@ def test_clean_host_env_strips_every_session_identity_and_binding_name_and_keeps
     }
     cleaned = clean_host_env(environ)
     assert cleaned == {'PATH': '/usr/bin:/bin', 'HOME': '/home/tester',
-                       'ANTHROPIC_API_KEY': 'secret', 'XDG_RUNTIME_DIR': '/run/user/1000',
-                       'CUSTOM_SETTING': 'kept'}
+                       'XDG_RUNTIME_DIR': '/run/user/1000', 'CUSTOM_SETTING': 'kept'}
 
 
 def test_clean_host_env_does_not_mutate_the_caller_environment(monkeypatch):

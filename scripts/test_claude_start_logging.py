@@ -122,6 +122,10 @@ def test_detached_start_routes_startup_output_and_errors_to_the_private_log(tmp_
         kwargs['stdout'].write(b'Synthetic startup output\nSynthetic startup error\n')
         return Started()
 
+    import service_env
+    monkeypatch.setattr(service_env, '_read_manager_env',
+                        lambda: {'HOME': str(tmp_path), 'PATH': '/usr/bin:/bin'})
+    monkeypatch.setattr(service_env, '_is_wsl', lambda: False)
     monkeypatch.setattr(claude_host, 'host_argv', lambda args: args)
     monkeypatch.setattr(claude_host.subprocess, 'Popen', spawn)
     monkeypatch.setattr(claude_host, 'witness', lambda pid: PROOF)
@@ -137,5 +141,8 @@ def test_detached_start_routes_startup_output_and_errors_to_the_private_log(tmp_
         os.umask(original_umask)
     reply = json.loads(capsys.readouterr().out)
     assert reply['status'] == 'start_requested' and reply['service_log'] == str(tmp_path / 'service.log')
-    assert (tmp_path / 'service.log').read_text() == 'Synthetic startup output\nSynthetic startup error\n'
+    # The names-only build summary is written before the spawn, then the child's own output follows it.
+    lines = (tmp_path / 'service.log').read_text().splitlines(keepends=True)
+    assert lines[0].startswith('service=claude-host inventory=') and 'fallback=false' in lines[0], lines[0]
+    assert ''.join(lines[1:]) == 'Synthetic startup output\nSynthetic startup error\n'
     assert (tmp_path / 'service.log').stat().st_mode & 0o777 == 0o600

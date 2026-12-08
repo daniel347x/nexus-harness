@@ -47,7 +47,7 @@ sequenceDiagram
     participant F as service.json.pty-handoff
     participant N as new OpenCode service
     participant P as opencode-pty daemon
-    R->>R: clean_env (drop the caller's session identity)
+    R->>R: service_env.py --service opencode (build the service's environment)
     R->>S: POST /api/experimental/persistent-pty/handoff (request_pty_handoff)
     S-->>R: {directory, instanceID, ticket, expiresAt} or null
     R->>S: GET /api/experimental/job?kind=shell (running_shell_jobs)

@@ -7,13 +7,6 @@ from contextlib import contextmanager
 
 _UNSET = object()
 
-# The names a detached host must not inherit from whatever started it: the caller's session identity, the runtime's
-# own binding of that session to an execution, and the Neon launch's per-conversation knobs. A host carrying any of
-# them is a descendant of that binding, so the worker's own close census would find and SIGTERM the host itself.
-_SESSION_BINDING_PREFIXES = ('CC_CONTEXT_', 'AGY_CONTEXT_', 'ANTIGRAVITY_')
-_SESSION_BINDING_NAMES = ('AGY_SCRIPTS', 'AGY_CLI_AUTO_COMPACT_OVERRIDE', 'AI_AGENT', 'OPENCODE_SESSION_ID')
-
-
 def _identity_from_file(path):
     try:
         import published_source
@@ -59,22 +52,20 @@ def start_admission(root, operation_id=None, *, inherited=False):
 #   id=opc@clean_host_env,
 #   slice_labels=opc-claude-restart,opc-runtime-compat,
 #   kind=ast,
-#   comment=The environment a detached Claude host is spawned with: a copy of the caller's minus service_env.SESSION_IDENTITY_ENV and minus every session-binding name (CC_CONTEXT_/AGY_CONTEXT_/ANTIGRAVITY_ prefixes, AGY_SCRIPTS, AGY_CLI_AUTO_COMPACT_OVERRIDE, AI_AGENT, OPENCODE_SESSION_ID), so a host started from a worker is not a descendant of that worker's binding and the worker's close census can never collect it; PATH, HOME, XDG, credentials and every other name are kept.,
+#   comment=The environment a detached Claude host worker is spawned with: the caller's minus every name any runtime's namespace claims (service_env.child_environment: Claude's and Antigravity's prefixes, the harness's CC_CONTEXT_/AGY_CONTEXT_ bindings, and the session names of config/native_surface.toml), so a host started from a worker is not a descendant of that worker's binding and the worker's close census can never collect it; PATH, HOME, XDG, credentials and every other name are kept. The host itself builds its environment at its own start, so this rule now covers the launcher alone.,
 # ]
 def clean_host_env(environ=None) -> dict[str, str]:
-    """The caller's environment without its session identity and without any execution binding.
+    """The caller's environment without any runtime's names (``service_env.child_environment``).
 
-    ``service_env.clean_env`` names the Claude/OpenCode session identity; the binding prefixes and Neon launch
-    knobs are this host's own addition. Everything else (PATH, HOME, credentials, proxy settings) is kept: the
-    host needs it, and a census matches a binding by an exact name and value, never by an unrelated one.
+    A detached worker carries no session identity or execution binding onward, and the host it starts builds its own
+    environment, so nothing else of the caller reaches it either. Everything outside those namespaces (PATH, HOME,
+    credentials, proxy settings) is kept: a census matches a binding by an exact name and value.
     """
     scripts_dir = str(Path(__file__).resolve().parents[1])
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     import service_env
-    cleaned = service_env.clean_env(os.environ if environ is None else environ)[0]
-    return {name: value for name, value in cleaned.items()
-            if not name.startswith(_SESSION_BINDING_PREFIXES) and name not in _SESSION_BINDING_NAMES}
+    return service_env.child_environment(os.environ if environ is None else environ)[0]
 
 
 def write_start_receipt(root, socket_path, *, operation_id=None, start_token=None,

@@ -46,7 +46,7 @@ start_server() {
   if [ -n "$NEXUS_COMMIT" ]; then
     server_cmd+=(--nexus-commit "$NEXUS_COMMIT")
   fi
-  setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/service_env.py" "${server_cmd[@]}" \
+  setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/service_env.py" --service manager-app "${server_cmd[@]}" \
     3> >(exec setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) \
     > >(exec setsid nohup python3 "$host_launch" awk '{print strftime("%Y-%m-%dT%H:%M:%S%z"), $0; fflush()}' >&3 3>&- 2>/dev/null) \
     3>&- 2>&1 < /dev/null &
@@ -66,6 +66,8 @@ case "${1:-start}" in
   restart)
     shift
     python3 "$HERE/tools/pane_quiet.py" "$@" || exit $?
+    # P5 §3.4: a restart checks the snapshot it is about to start before it stops the server; a start does not.
+    python3 "$HERE/../scripts/service_env.py" --check --service manager-app || exit $?
     if running; then
       old="$(cat "$PID")"; kill "$old"
       for _ in $(seq 1 50); do kill -0 "$old" 2>/dev/null || break; sleep 0.2; done

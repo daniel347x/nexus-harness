@@ -217,6 +217,16 @@ class BaseRig:
             directory.mkdir(parents=True)
         stage_host_launcher(root / "scripts")
         shutil.copyfile(ROOT / "scripts" / "published_source.py", root / "scripts" / "published_source.py")
+        # The proxy's start line builds its own environment: the inventory and the module beside it.
+        (root / "config").mkdir()
+        shutil.copyfile(ROOT / "scripts" / "service_env.py", root / "scripts" / "service_env.py")
+        shutil.copyfile(ROOT / "scripts" / "native_surface.py", root / "scripts" / "native_surface.py")
+        shutil.copyfile(ROOT / "config" / "native_surface.toml", root / "config" / "native_surface.toml")
+        bin_dir = root / 'bin'
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / 'systemctl').write_text('#!/bin/sh\n# A controlled user manager for this fixture: it re-emits the fixture\'s own context, so the builder is the only thing\n# that decides what a service gets and every other name here stays behind.\nfor name in HOME PATH XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME LANG TMPDIR \\\n            OC_PROXY_PORT OC_PROXY_UPSTREAM OC_STREAM_NATIVE_ROOT OC_CLAUDE_HOST_SOCKET OC_DOORBELL_DIR \\\n            TEST_START_FAILURE TEST_LEGACY_LISTENER TEST_NO_FD_BROKER \\\n            LEGACY_FIXTURE_DIR LEGACY_HOLD_AT LEGACY_FAIL_AT LEGACY_NO_FD_BROKER \\\n            COLLECTOR_PIDS QUIET_CALLS REFUSE; do\n  eval "value=\\${$name-}"\n  [ -n "$value" ] && printf \'%s=%s\\n\' "$name" "$value"\ndone\nexit 0\n', encoding='utf-8')
+        (bin_dir / 'systemctl').chmod(0o755)
+
         self.manifest = write_bound_snapshot_manifest(root)
         shutil.copyfile(shell_source or SHELL_SOURCE, self.code / "oc_payload_proxy.sh")
         self.port = free_port()
@@ -224,7 +234,7 @@ class BaseRig:
         self.pids: set[int] = set()
         self.started = time.monotonic()
         self.env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "PATH": f"{root}/bin:" + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "HOME": str(self.home),
             "TMPDIR": str(self.tmp),
             "XDG_STATE_HOME": str(self.home / "xdg"),

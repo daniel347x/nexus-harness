@@ -19,10 +19,11 @@ start, with its path line; the proxy step is a no-op here, as no provider routes
 aimed at the throwaway through XDG_* and OPENCODE_BASE; --guarded first makes main's busy check. Pass: the shell's
 process lives through the restart or reload, its file is written, and the fake model is called again with the
 shell's completed notice (the idle owner was woken); with --fallback, the shell must end with the old server. Every
-restart mode also checks the clean environment: the throwaway is first started (by hand) carrying a fake value for
-every name in service_env.SESSION_IDENTITY_ENV, and the new server, read from /proc/‹pid›/environ, must carry none of
-them, keep PATH, HOME, the XDG homes and a marker variable, and have the registered UV_PROJECT_ENVIRONMENT over the
-caller's. Prints PASS or FAIL and exits 0 or 1; --keep leaves the throwaway home for inspection.
+restart mode also checks the built environment: the throwaway is first started (by hand) carrying a fake value for one
+name of every runtime prefix and every session name in config/native_surface.toml, and the new server, read from
+/proc/‹pid›/environ, must carry none of them (nor any undeclared marker), must keep the built PATH, HOME and XDG homes,
+and must carry the registered UV_PROJECT_ENVIRONMENT over the caller's. Prints PASS or FAIL and exits 0 or 1; --keep
+leaves the throwaway home for inspection.
 """
 from __future__ import annotations
 
@@ -146,20 +147,18 @@ def environ_of(pid: int) -> dict[str, str]:
     return dict(item.split('=', 1) for item in raw.split('\0') if '=' in item)
 
 
-def clean_environment(old: dict[str, str], new_pid: int, identity: dict[str, str], keep: dict[str, str],
+def clean_environment(new_pid: int, planted: dict[str, str], keep: dict[str, str],
                       registered: tuple[str, str]) -> bool:
-    """The new server carries none of the caller's session identity the old one carried, keeps `keep`, and has the
-    service's registered env entry over the caller's value."""
+    """The new server carries none of the names planted in the caller (nor the undeclared marker), keeps the built
+    values, and has the service's registered env entry over the caller's value."""
     new = environ_of(new_pid)
-    carried = sorted(n for n in identity if old.get(n) == identity[n])
-    leaked = sorted(n for n in identity if n in new)
-    missing = sorted(n for n, v in keep.items() if new.get(n) != v)
+    leaked = sorted(name for name in [*planted, 'OC_ENV_CHECK_KEPT'] if name in new)
+    missing = sorted(name for name, value in keep.items() if new.get(name) != value)
     name, value = registered
-    log(f'environment: the old server (started by hand) carried {len(carried)} of {len(identity)} fake identity '
-        f'name(s); the new server pid {new_pid} carries {", ".join(leaked) or "none of them"}; kept '
-        f'{", ".join(keep) if not missing else "all but " + ", ".join(missing)}; {name}={new.get(name)} (registered '
-        f'{value}, the caller had {os.environ.get(name)})')
-    return len(carried) == len(identity) and not leaked and not missing and new.get(name) == value
+    log(f'environment: the new server pid {new_pid} carries {", ".join(leaked) or "none"} of the '
+        f'{len(planted)} planted name(s) and the marker; kept {", ".join(keep) if not missing else "all but " + ", ".join(missing)}; '
+        f'{name} is the registered one: {new.get(name) == value}')
+    return not leaked and not missing and new.get(name) == value
 
 
 def wait_for(what: str, test, timeout: float, step: float = 0.5):
@@ -176,7 +175,7 @@ def wait_for(what: str, test, timeout: float, step: float = 0.5):
 #   id=oc-warm-handoff-check@main,
 #   slice_labels=opc-pty,opc-runtime-compat,
 #   kind=ast,
-#   comment=Live proof on a throwaway OpenCode service (own homes, port and password; the live service is never touched): a fake model starts one background shell, the restart runs replace_service and report_handoff, and the check passes only if the shell survives and its completion notice wakes the idle owner (with --fallback, only if the shell ends). Also checks the new server's environment carries no caller session identity. Prints PASS or FAIL.,
+#   comment=Live proof on a throwaway OpenCode service (own homes, port and password; the live service is never touched): a fake model starts one background shell, the restart runs replace_service and report_handoff, and the check passes only if the shell survives and its completion notice wakes the idle owner (with --fallback, only if the shell ends). Also checks the new server carries no planted runtime-prefix or session name, keeps the built values and takes the registered one. Prints PASS or FAIL.,
 # ]
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
@@ -222,12 +221,25 @@ def main() -> int:
     if os.environ.get('OPENCODE_BIN'):
         server.BINARY = Path(os.environ['OPENCODE_BIN'])
     binary = str(server.BINARY)
-    # The caller's session identity, faked: the throwaway's first start (by hand, below) carries it; the restart must not.
+    # One planted name per runtime prefix and per session name of the inventory: the throwaway's first start (by hand,
+    # below) carries them all; the restart must pass none on. The build is patched here, so both the settings' env and
+    # the new server's come from one throwaway build and the live OpenCode service is never touched.
     import service_env
-    identity = {name: f'fake-{name.lower()}' for name in service_env.SESSION_IDENTITY_ENV}
+    import native_surface
+    import tomllib
+    document = tomllib.loads(native_surface.CONFIG_PATH.read_text(encoding='utf-8'))
+    identity = {f'{prefix}PROBE': f'fake-{prefix.lower()}probe'
+                for table in document['runtime'].values() for prefix in table['env_prefixes']}
+    for runtime in native_surface.RUNTIMES:
+        identity.update({name: f'fake-{name.lower()}' for name in native_surface.names(runtime, 'env', 'session')})
     os.environ.update(identity, OC_ENV_CHECK_KEPT='kept', UV_PROJECT_ENVIRONMENT='.venv-caller')
-    keep = {n: os.environ[n] for n in ('PATH', 'HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
-                                       'OC_ENV_CHECK_KEPT')}
+    server.service_built = lambda: service_env.service_environment('opencode', extra={
+        'XDG_CONFIG_HOME': str(root / 'config'), 'XDG_DATA_HOME': str(root / 'data'),
+        'XDG_STATE_HOME': str(root / 'state'), 'XDG_CACHE_HOME': str(root / 'cache'),
+        'OPENCODE_DISABLE_MODELS_FETCH': '1', 'OPENCODE_SERVICE_PORT': str(args.port),
+        'OPENCODE_BASE': f'http://127.0.0.1:{args.port}'})
+    keep = {name: value for name, value in server.service_built().env.items()
+            if name in ('PATH', 'HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME')}
     registered = ('UV_PROJECT_ENVIRONMENT', server.SERVICE_ENV['UV_PROJECT_ENVIRONMENT'])
     env_ok = True
     fake = FakeModel(args.model_port, command, background=not args.foreground)
@@ -284,12 +296,11 @@ def main() -> int:
                 stop(pid, label)
                 log(f'old server exited after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}')
             server.request_pty_handoff, server.stop_service_warm = request, stopped
-            old_env = environ_of(old_pid)
             # The real sequence; cfg={} keeps the proxy step a no-op (the fake provider's 127.0.0.1 baseURL would
             # otherwise restart the LIVE payload proxy).
             new_pid, handed = server.replace_service(old_pid, warm=not args.guarded, cfg={})
             log(f'new server pid {new_pid} after {time.monotonic() - t0:.1f} s; shell alive: {alive(shell_pid)}')
-            env_ok = clean_environment(old_env, new_pid, identity, keep, registered)
+            env_ok = clean_environment(new_pid, identity, keep, registered)
             if handed is not None:
                 server.report_handoff(handed)
         survived = alive(shell_pid)

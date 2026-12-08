@@ -1,11 +1,11 @@
 """Run the copied pane launcher with the real cleaner and disposable exec-only helpers."""
 
 import ctypes
-import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -21,9 +21,16 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO / "scripts"))
 from test_published_source_fixture import write_bound_snapshot_manifest  # noqa: E402
-SPEC = importlib.util.spec_from_file_location("pane_service_env", REPO / "scripts/service_env.py")
-SERVICE_ENV = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(SERVICE_ENV)
+
+
+def _planted_names() -> list[str]:
+    """One name per runtime prefix and every session name of the inventory: what the caller carries and must not pass."""
+    import tomllib
+    document = tomllib.loads((REPO / "config" / "native_surface.toml").read_text(encoding="utf-8"))
+    names = {f"{prefix}PROBE" for table in document["runtime"].values() for prefix in table["env_prefixes"]}
+    for table in document["surface"].values():
+        names |= {name for name, entry in (table.get("env") or {}).items() if entry.get("status") == "session"}
+    return sorted(names)
 
 EVENT_HELPER = """
 import json, os, sys
@@ -55,9 +62,6 @@ SERVER = EVENT_HELPER + """
 import signal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import service_env
-
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -77,8 +81,11 @@ facts = {
     "port": server.server_port,
     "cwd": os.getcwd(),
     "argv": sys.argv,
-    "identity_present": {name: name in os.environ for name in service_env.SESSION_IDENTITY_ENV},
+    "path": os.environ.get("PATH", ""),
+    "identity_present": {name: name in os.environ for name in json.loads(os.environ["PANE_FIXTURE_IDENTITY_NAMES"])},
     "kept": {name: os.environ.get(name) for name in json.loads(os.environ["PANE_FIXTURE_KEEP_NAMES"])},
+    "undeclared_present": [name for name in json.loads(os.environ["PANE_FIXTURE_ABSENT_NAMES"])
+                           if name in os.environ],
 }
 Path(os.environ["PANE_FIXTURE_RECORDS"], str(os.getpid()) + ".json").write_text(json.dumps(facts))
 event("server")
@@ -99,6 +106,9 @@ class PaneFixture:
         self.manifest = write_bound_snapshot_manifest(self.pane.parent)
         shutil.copy2(REPO / "transcription-pane/start.sh", self.script)
         shutil.copy2(REPO / "scripts/service_env.py", self.scripts / "service_env.py")
+        shutil.copy2(REPO / "scripts/native_surface.py", self.scripts / "native_surface.py")
+        (self.pane.parent / "config").mkdir()
+        shutil.copy2(REPO / "config" / "native_surface.toml", self.pane.parent / "config/native_surface.toml")
         assert self.script.read_bytes() == (REPO / "transcription-pane/start.sh").read_bytes()
         assert (self.scripts / "service_env.py").read_bytes() == (REPO / "scripts/service_env.py").read_bytes()
         for path, source in (
@@ -115,24 +125,42 @@ class PaneFixture:
             path.mkdir()
         self.calls_path = self.root / "calls.jsonl"
         self.pidfile = self.home / ".local/state/opencode-companion/transcription-pane.pid"
-        self.kept = {
-            "PANE_SERVICE_MARKER": "fixture words: $ kept exactly",
-            "OPENAI_API_KEY": "sk-pane-fixture-only",
-            "PATH": f"{self.home}/bin:/usr/bin:/bin",
-            "HOME": str(self.home),
-            "XDG_CONFIG_HOME": str(self.home / ".config"),
+        # What the built server must hold: the manager's HOME and the one XDG folder the App declares.
+        self.kept = {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home / ".local/state")}
+        self.undeclared = ["PANE_SERVICE_MARKER", "OPENAI_API_KEY", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+        self.planted = _planted_names()
+        # A controlled user manager first on the fixture PATH: the builder's only source of ordinary context. The
+        # fixture's own plumbing travels through it, so never through an undeclared name in the caller's environment.
+        self.manager_env = {
+            "HOME": str(self.home), "LANG": "C.UTF-8", "PATH": f"{self.home}/bin:/usr/bin:/bin",
             "XDG_STATE_HOME": str(self.home / ".local/state"),
-            "XDG_DATA_HOME": str(self.home / ".local/share"),
-            "XDG_CACHE_HOME": str(self.home / ".cache"),
+            "PANE_FIXTURE_CALLS": str(self.calls_path), "PANE_FIXTURE_RECORDS": str(self.records),
+            "PANE_FIXTURE_PIDFILE": str(self.pidfile),
+            "PANE_FIXTURE_KEEP_NAMES": json.dumps(sorted(self.kept)),
+            "PANE_FIXTURE_IDENTITY_NAMES": json.dumps(self.planted),
+            "PANE_FIXTURE_ABSENT_NAMES": json.dumps(self.undeclared),
         }
+        (self.home / "bin").mkdir()
+        stub = self.home / "bin/systemctl"
+        stub.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(
+            shlex.quote(f"{name}={value}") for name, value in self.manager_env.items()) + "\n", encoding="utf-8")
+        stub.chmod(0o755)
         self.env = dict(os.environ)
-        self.env.update({name: f"pane-fixture-{index}" for index, name in enumerate(SERVICE_ENV.SESSION_IDENTITY_ENV)})
-        self.env.update(self.kept)
+        # The wrapper's own pid and log live under HOME, before any build: never let that be the real home.
+        self.env["HOME"] = str(self.home)
+        self.env.update({name: f"pane-fixture-{index}" for index, name in enumerate(self.planted)})
+        self.env.update(PANE_SERVICE_MARKER="fixture words: $ never passed", OPENAI_API_KEY="sk-pane-fixture-only",
+                        XDG_CONFIG_HOME=str(self.home / ".config"), XDG_DATA_HOME=str(self.home / ".local/share"))
+        self.env["PATH"] = f"{self.home}/bin:/usr/bin:/bin"
+        assert Path(self.env["HOME"]).resolve() == self.home.resolve()
+        assert str(self.home) != str(Path(os.path.expanduser("~")))
         self.env.update(
             PANE_FIXTURE_CALLS=str(self.calls_path),
             PANE_FIXTURE_RECORDS=str(self.records),
             PANE_FIXTURE_PIDFILE=str(self.pidfile),
-            PANE_FIXTURE_KEEP_NAMES=json.dumps(list(self.kept)),
+            PANE_FIXTURE_KEEP_NAMES=json.dumps(sorted(self.kept)),
+            PANE_FIXTURE_IDENTITY_NAMES=json.dumps(self.planted),
+            PANE_FIXTURE_ABSENT_NAMES=json.dumps(self.undeclared),
         )
         self.waiters = {}
         self.reaped = {}
@@ -268,17 +296,25 @@ def test_clean_server_keeps_pid_environment_and_lifecycle(service_pane, args):
         b"python3", str(pane.pane / "server.py").encode(), b"",
     ]
     assert facts["cwd"] == str(pane.cwd)
-    assert facts["kept"] == pane.kept
+    assert facts["kept"] == pane.kept        # the manager's HOME and the declared XDG_STATE_HOME
+    assert facts["undeclared_present"] == []  # storage keys and fixture markers stay in the caller
+    path = facts["path"].split(os.pathsep)
+    assert path[:2] == [f"{pane.home}/.local/bin", f"{pane.home}/.opencode/bin"]
+    assert path[2:5] == [f"{pane.home}/bin", "/usr/bin", "/bin"]
     started_line = f"started (pid {pid}): http://127.0.0.1:9911\n"
     if old is None:
         assert launched.stdout == started_line
     else:
         pane.gone(old)
         assert pid != old
+        # A restart checks the snapshot's inventory before it stops anything, and reports that build by name.
+        lines = launched.stdout.splitlines(keepends=True)
+        assert lines[0].startswith("service=manager-app inventory="), lines[0]
+        assert lines[0].rstrip().endswith("fallback=false path_skipped=0")
         assert re.fullmatch(
             re.escape(f"stopped (pid {old})\n" + started_line)
             + rf"restarted at \d{{2}}:\d{{2}}:\d{{2}} \(companion {re.escape(str(pane.manifest['commit'])[:8])}, nexus \): open pane tabs resync by themselves; reload the page only for browser-side changes\n",
-            launched.stdout,
+            "".join(lines[1:]),
         )
         calls = pane.calls()
         gates = [row for row in calls if row["helper"] == "gate"]
@@ -318,5 +354,5 @@ def test_help_with_real_cleaner_staged_is_inert(service_pane):
         0, f"usage: {pane.script} [start|stop|status|restart [--max SECONDS]]\n", "",
     )
     assert pane.calls() == []
-    assert list(pane.home.iterdir()) == []
+    assert not (pane.home / ".local").exists() and not pane.pidfile.exists()
     assert list(pane.records.iterdir()) == []

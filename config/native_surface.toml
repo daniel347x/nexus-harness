@@ -1,0 +1,131 @@
+# The one inventory of the native surface: the names and items of Claude Code, Antigravity and OpenCode that this
+# harness reads, sets, deliberately ignores, or must never pass on. Reviewed by commit, like config/delivery.toml;
+# read by scripts/native_surface.py. An entry means: the code on this commit handles this item correctly as declared.
+# docs/native-surface.md says how to review an item. Names only, never a value (P5 [ap:QI5PMT] §4).
+schema = 1
+
+[runtime.claude]                       # a runtime, and the prefixes of every name it may set in its own processes and shells
+env_prefixes = ["CLAUDE", "ANTHROPIC_", "ENABLE_", "DISABLE_"]
+[runtime.antigravity]
+env_prefixes = ["AGY_", "ANTIGRAVITY_"]
+[runtime.opencode]
+env_prefixes = ["OPENCODE"]
+[runtime.harness]                      # what the harness itself sets for one session
+env_prefixes = ["CC_CONTEXT_", "AGY_CONTEXT_", "OC_MEMORY_"]
+
+[path]                                 # declared WSL-only PATH tails appended after the manager's PATH (§3.2 source 3;
+                                       # Desk-456 DR-20261208-127; Docker excluded). Existing directories only.
+wsl_system_tail = [
+  "/usr/lib/wsl/lib",
+  "/mnt/c/WINDOWS/system32",
+  "/mnt/c/WINDOWS",
+  "/mnt/c/WINDOWS/System32/Wbem",
+  "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0",
+  "/mnt/c/WINDOWS/System32/OpenSSH",
+]
+windows_user_tail = ["AppData/Local/Microsoft/WindowsApps"]  # resolved at build time under WSL via cmd.exe %USERPROFILE% and wslpath -u; never hardcoded; a missing or unresolvable entry is skipped and named in record["path_skipped"]; zero WSL subprocesses on a non-WSL host
+
+[service.claude-host]
+starter = [
+  "TERM", "DISPLAY", "WAYLAND_DISPLAY", "PULSE_SERVER", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV",
+  "WSL2_GUI_APPS_ENABLED",
+  "OC_CLAUDE_HOST_SOCKET", "OC_NEON_LOGIN_PATH",
+  "CLAUDE_HOST_READER_QUERIES", "CLAUDE_HOST_READER_DOOR", "CLAUDE_HOST_READER_TRACE",
+]
+own = []
+[service.claude-host.why]
+OC_CLAUDE_HOST_SOCKET = "a scratch host's socket (P2 section 7); never set for the live host"
+OC_NEON_LOGIN_PATH = "a scratch host's or a test's Neon login path; never set live"
+CLAUDE_HOST_READER_QUERIES = "a scratch host's Reader knob; never set live"
+CLAUDE_HOST_READER_DOOR = "a scratch host's Reader knob; never set live"
+CLAUDE_HOST_READER_TRACE = "a scratch host's Reader knob; never set live"
+
+[service.opencode]
+starter = [
+  "TERM", "DISPLAY", "WAYLAND_DISPLAY", "PULSE_SERVER", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV",
+  "WSL2_GUI_APPS_ENABLED",
+]
+own = ["UV_PROJECT_ENVIRONMENT", "OPENCODE_PTY_HANDOFF", "NO_PROXY", "no_proxy"]
+[service.opencode.why]
+UV_PROJECT_ENVIRONMENT = "the service's registered env (SERVICE_ENV), which `opencode service start` passes"
+OPENCODE_PTY_HANDOFF = "its client's ticket at a warm restart, passed to the one new server"
+NO_PROXY = "measured in the boot-started server and not in the proxy the same boot shell started"
+no_proxy = "as NO_PROXY"
+
+[service.payload-proxy]
+starter = [
+  "TERM", "DISPLAY", "WAYLAND_DISPLAY", "PULSE_SERVER", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV",
+  "WSL2_GUI_APPS_ENABLED",
+  "OC_PROXY_READY_FILE", "OC_PROXY_PORT", "OC_PROXY_UPSTREAM", "OC_STREAM_NATIVE_ROOT", "XDG_STATE_HOME",
+]
+own = []
+[service.payload-proxy.why]
+OC_PROXY_READY_FILE = "the launch's exact-readiness witness file, written by the starting shell"
+OC_PROXY_UPSTREAM = "an operator's override of the default upstream"
+OC_STREAM_NATIVE_ROOT = "the stream observation store's root for a scratch or relocated state folder"
+
+[service.manager-app]
+starter = [
+  "TERM", "DISPLAY", "WAYLAND_DISPLAY", "PULSE_SERVER", "WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV",
+  "WSL2_GUI_APPS_ENABLED",
+  "OPC_TARGET_NEXUS_COMMIT", "XDG_STATE_HOME", "WORKFLOWY_BROKER_PORT", "WORKFLOWY_BROKER_DIAL_HOST",
+  "CLAUDE_HISTORY_ROOT", "CLAUDE_WINDOWS_HISTORY_ROOT",
+]
+own = []
+[service.manager-app.why]
+OPC_TARGET_NEXUS_COMMIT = "the bound NEXUS snapshot the App renders through, exported by source_entry.sh"
+WORKFLOWY_BROKER_PORT = "the Workflowy broker's port (an operator's override; 8765 when absent)"
+WORKFLOWY_BROKER_DIAL_HOST = "the Workflowy broker's host (an operator's override)"
+CLAUDE_HISTORY_ROOT = "where the App reads the Claude transcripts (an operator's override)"
+CLAUDE_WINDOWS_HISTORY_ROOT = "the Windows-side transcript root the App maps"
+
+# The environment names each runtime sets for one session: dropped from every child (service_env.child_environment),
+# and never passed to a service (P5 §3.3, §4.3).
+[surface.claude.env]
+CLAUDECODE = { status = "session" }
+CLAUDE_CODE_CHILD_SESSION = { status = "session" }
+CLAUDE_CODE_CHILD_NOTES_DIR = { status = "session" }
+CLAUDE_CODE_ENTRYPOINT = { status = "session" }
+CLAUDE_CODE_EXECPATH = { status = "session" }
+CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS = { status = "session" }
+CLAUDE_CODE_MESSAGING_SOCKET = { status = "session" }
+CLAUDE_CODE_MESSAGING_TOKEN = { status = "session" }
+CLAUDE_CODE_RESUME_SOURCE_ALIVE = { status = "session" }
+CLAUDE_CODE_SESSION_ATTENDED = { status = "session" }
+CLAUDE_CODE_SESSION_ID = { status = "session" }
+CLAUDE_CODE_STARTER_MAY_HOLD_CONNECTOR_FILE = { status = "session" }
+CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS = { status = "session" }
+CLAUDE_CODE_STARTER_SAVES_NOTHING = { status = "session" }
+CLAUDE_EFFORT = { status = "session" }
+CLAUDE_PID = { status = "session" }
+AI_AGENT = { status = "session", why = "the agent marker Claude Code gives its shells; an OpenCode shell sets its own only where none was inherited" }
+GIT_EDITOR = { status = "session", why = "Claude Code's tool shells export it; a child's editor comes from its launch" }
+COREPACK_ENABLE_AUTO_PIN = { status = "session" }
+NoDefaultCurrentDirectoryInExePath = { status = "session" }
+MCP_TIMEOUT = { status = "session" }
+MCP_CONNECT_TIMEOUT_MS = { status = "session" }
+MCP_TOOL_TIMEOUT = { status = "session" }
+MAX_MCP_OUTPUT_TOKENS = { status = "session" }
+API_TIMEOUT_MS = { status = "session" }
+API_FORCE_IDLE_TIMEOUT = { status = "session" }
+BASH_DEFAULT_TIMEOUT_MS = { status = "session" }
+BASH_MAX_TIMEOUT_MS = { status = "session" }
+
+[surface.antigravity.env]
+ANTIGRAVITY_AGENT = { status = "session" }
+ANTIGRAVITY_AGENTAPI_EXE = { status = "session" }
+ANTIGRAVITY_APP_DATA_DIR = { status = "session" }
+ANTIGRAVITY_CONVERSATION_ID = { status = "session" }
+ANTIGRAVITY_CSRF_TOKEN = { status = "session" }
+ANTIGRAVITY_LS_ADDRESS = { status = "session" }
+ANTIGRAVITY_LS_VERSION = { status = "session" }
+ANTIGRAVITY_PROJECT_ID = { status = "session" }
+ANTIGRAVITY_SOURCE_METADATA = { status = "session" }
+ANTIGRAVITY_TRAJECTORY_ID = { status = "session" }
+
+[surface.opencode.env]
+AGENT = { status = "session", why = "OpenCode 2.3's shell tool marks each agent shell; Claude Code sets none of it" }
+OPENCODE = { status = "session" }
+OPENCODE_SESSION_ID = { status = "session" }
+OPENCODE_TERMINAL = { status = "session" }
+OPENCODE_PTY_HANDOFF = { status = "session", why = "a restart's ticket, for the one server it was issued to" }

@@ -27,6 +27,13 @@ import build_manager_gpt_agent  # noqa: E402
 import build_manager_quick_agent  # noqa: E402
 import memory_cap_host  # noqa: E402
 import oc_restart  # noqa: E402
+import service_env as service_env_module  # noqa: E402
+
+EMPTY_BUILD = service_env_module.Built(env={}, record={
+    'service': 'opencode', 'inventory': 'fixture', 'manager': [], 'starter': [], 'built': ['PATH'], 'set': [],
+    'fallback': False, 'path_skipped': []})
+BUILT_RECORD = {'service': 'opencode', 'inventory': '3f9a1c0b7e21', 'manager': ['HOME', 'PATH'],
+                'starter': ['TERM'], 'built': ['PATH'], 'set': [], 'fallback': False, 'path_skipped': []}
 
 
 def test_stopped_store_maintenance_removes_snapshots_and_compacts_without_changing_session_rows(tmp_path, monkeypatch):
@@ -66,7 +73,7 @@ def test_restart_maintenance_runs_after_exact_stop_and_before_ticket_publication
     monkeypatch.setattr(s, 'HOME', tmp_path)
     for warm, ticket in ((False, None), (False, {'ticket': 'fixture'}), (True, {'ticket': 'fixture'})):
         events = []
-        monkeypatch.setattr(s, 'clean_env', lambda: ({}, []))
+        monkeypatch.setattr(s, 'service_built', lambda: EMPTY_BUILD)
         monkeypatch.setattr(s, 'restart_proxy', lambda cfg: events.append('proxy'))
         monkeypatch.setattr(s, 'request_pty_handoff', lambda pid: (ticket, 'fixture'))
         monkeypatch.setattr(s, 'running_shell_jobs', lambda: set())
@@ -91,7 +98,7 @@ def test_restart_maintenance_runs_after_exact_stop_and_before_ticket_publication
 
 def test_a_maintenance_failure_still_starts_the_service(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(s, 'HOME', tmp_path)
-    monkeypatch.setattr(s, 'clean_env', lambda: ({}, []))
+    monkeypatch.setattr(s, 'service_built', lambda: EMPTY_BUILD)
     monkeypatch.setattr(s, 'request_pty_handoff', lambda pid: (None, 'fixture'))
     monkeypatch.setattr(s, 'stop_service_warm', lambda *args: None)
     monkeypatch.setattr(s, 'ensure_service_settings', lambda: None)
@@ -379,6 +386,9 @@ class CleanEnvironmentTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.dict(os.environ, {**self.IDENTITY, **self.KEPT}, clear=True))
+        # The one builder, stubbed: every service command runs on exactly this environment, and the start reports it.
+        self.stack.enter_context(patch.object(s, 'service_built', return_value=service_env_module.Built(
+            env=dict(self.KEPT), record=BUILT_RECORD)))
         self.stack.enter_context(patch.object(s, 'BINARY', Path('/fixture/bin/opencode')))
         self.stack.enter_context(patch.object(memory_cap_host, 'cgroup', return_value=CALLER_CGROUPS[False]))
         self.calls = []
@@ -420,19 +430,21 @@ class CleanEnvironmentTests(unittest.TestCase):
                     ]
                     self.assertEqual([cmd for cmd, _ in self.calls], expected)
                     for cmd, env in self.calls:
-                        self.assertEqual(env, self.KEPT, cmd)
+                        if cmd[:1] == ['bash']:
+                            # The proxy restart hands no env: the proxy's own start line builds it.
+                            self.assertIsNone(env, cmd)
+                        else:
+                            self.assertEqual(env, self.KEPT, cmd)
                     lines = [line for line in out.splitlines() if line.startswith('Environment:')]
-                    self.assertEqual(lines, [
-                        "Environment: the caller's session identity is not passed to the service or "
-                        "the proxy (CLAUDECODE, CLAUDE_CODE_MESSAGING_TOKEN, CLAUDE_CODE_SESSION_ID, "
-                        "CLAUDE_PID, CC_CONTEXT_EXECUTION_ID, CC_CONTEXT_BINDING, AI_AGENT, OPENCODE_SESSION_ID)."])
+                    self.assertEqual(lines, ['Environment: ' + service_env_module.summary_line(BUILT_RECORD)])
 
-    def test_a_caller_without_session_identity_gets_no_environment_line(self):
-        for name in self.IDENTITY:
-            del os.environ[name]
+    def test_the_environment_line_is_names_only_and_every_command_uses_the_built_environment(self):
         out = self.replace(warm=False, ticket=False)
-        self.assertNotIn('Environment:', out)
-        self.assertTrue(all(env == dict(os.environ) for _, env in self.calls))
+        lines = [line for line in out.splitlines() if line.startswith('Environment:')]
+        self.assertEqual(lines, ['Environment: ' + service_env_module.summary_line(BUILT_RECORD)])
+        self.assertNotIn('sk-fake', out)  # a record line carries counts, never a value
+        self.assertTrue(all(env is None or env == dict(self.KEPT) for _, env in self.calls))
+        self.assertTrue(any(env == dict(self.KEPT) for cmd, env in self.calls if cmd[:1] != ['bash']))
 
 
 def both_caller_placements(test):
@@ -459,6 +471,12 @@ class LifecycleTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.object(memory_cap_host, 'cgroup', return_value=CALLER_CGROUPS[capped]))
+        # The build reads the user manager and, on WSL, a Windows profile: both are fixture sources here, so the
+        # recorded service commands are the ones under test.
+        self.stack.enter_context(patch.object(service_env_module, '_read_manager_env',
+                                              lambda: {'HOME': '/fixture/home', 'PATH': '/fixture/bin:/usr/bin:/bin',
+                                                       'LANG': 'C.UTF-8'}))
+        self.stack.enter_context(patch.object(service_env_module, '_is_wsl', lambda: False))
         temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.repo, self.config, self.home = temp / 'repo', temp / 'config', temp / 'home'
         for directory in ('config', 'plugins', 'agents/agent'):

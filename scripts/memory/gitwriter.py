@@ -1516,7 +1516,7 @@ def _spawn_delivery_unit(req_id: str, *, spawn=None) -> str:
     cmd = ["bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "desk", "deliver-request", req_id]
     (spawn or oc_usage_wake._SPAWN)(
         cmd,
-        env=service_env.clean_env()[0],
+        env=service_env.child_environment()[0],
         cwd=str(REPO_ROOT),
         unit_prefix=DELIVER_UNIT_PREFIX,
         unit_name=unit,

@@ -85,6 +85,15 @@ class Rig:
             shutil.copyfile(ROOT / "scripts" / name, root / "scripts" / name)
         (root / "config").mkdir(exist_ok=True)
         shutil.copyfile(ROOT / "config" / "allocator-providers.json", root / "config" / "allocator-providers.json")
+        # The proxy's start line builds its own environment: the inventory and the module beside it.
+        shutil.copyfile(ROOT / "scripts" / "service_env.py", root / "scripts" / "service_env.py")
+        shutil.copyfile(ROOT / "scripts" / "native_surface.py", root / "scripts" / "native_surface.py")
+        shutil.copyfile(ROOT / "config" / "native_surface.toml", root / "config" / "native_surface.toml")
+        bin_dir = root / 'bin'
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / 'systemctl').write_text('#!/bin/sh\n# A controlled user manager for this fixture: it re-emits the fixture\'s own context, so the builder is the only thing\n# that decides what a service gets and every other name here stays behind.\nfor name in HOME PATH XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME LANG TMPDIR \\\n            OC_PROXY_PORT OC_PROXY_UPSTREAM OC_STREAM_NATIVE_ROOT OC_CLAUDE_HOST_SOCKET OC_DOORBELL_DIR \\\n            TEST_START_FAILURE TEST_LEGACY_LISTENER TEST_NO_FD_BROKER \\\n            LEGACY_FIXTURE_DIR LEGACY_HOLD_AT LEGACY_FAIL_AT LEGACY_NO_FD_BROKER \\\n            COLLECTOR_PIDS QUIET_CALLS REFUSE; do\n  eval "value=\\${$name-}"\n  [ -n "$value" ] && printf \'%s=%s\\n\' "$name" "$value"\ndone\nexit 0\n', encoding='utf-8')
+        (bin_dir / 'systemctl').chmod(0o755)
+
         self.commit = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:40]
         self.tree = hashlib.sha256(b"tree:" + str(root).encode("utf-8")).hexdigest()[:40]
         # The proxy shell's owned() recognizes this snapshot's own proxy through the manifest checkout it reads.
@@ -161,7 +170,8 @@ class Rig:
         self.port = free_port()
         self.base = f"http://127.0.0.1:{self.port}"
         self.env = {
-            "PATH": os.environ["PATH"], "HOME": str(root / "home"), "XDG_STATE_HOME": str(self.home),
+            "PATH": f"{root}/bin:" + os.environ["PATH"], "HOME": str(root / "home"),
+            "XDG_STATE_HOME": str(self.home),
             "OC_STREAM_NATIVE_ROOT": str(self.native), "OC_PROXY_PORT": str(self.port),
             "OC_PROXY_UPSTREAM": f"http://127.0.0.1:{self.upstream.server_port}",
             "PYTHONDONTWRITEBYTECODE": "1",

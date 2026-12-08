@@ -758,6 +758,9 @@ def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_pa
     write_bound_snapshot_manifest(repo)
     shutil.copy2(UPGRADE, repo / 'scripts/oc_upgrade.sh')
     shutil.copy2(REPO / 'scripts/service_env.py', repo / 'scripts/service_env.py')  # the smoke call's clean environment
+    shutil.copy2(REPO / 'scripts/native_surface.py', repo / 'scripts/native_surface.py')
+    (repo / 'config').mkdir(exist_ok=True)
+    shutil.copy2(REPO / 'config/native_surface.toml', repo / 'config/native_surface.toml')
     log = tmp_path / 'commands.log'
     stage_host_launcher(repo / 'scripts')
     # Witness the real wrapper at its inert cgroup lookup, without moving a process.
