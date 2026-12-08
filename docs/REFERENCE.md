@@ -1766,11 +1766,11 @@ One shared parallel reading supplies five independent rows (`tailscale`, `tailsc
 `tailscale-8503`, `tailscale-8505`), so a broken dashboard never hides a later App outage. The 443 row also reports
 a Windows loopback `/m` GET, to distinguish an App failure from the Serve path. These rows reuse the existing
 five-minute sustained-outage rule and one recovery, not the other real-answer watchdogs' fifteen-minute window.
-A failure is retried after three seconds; a still-down service or backend gets `Restart-Service Tailscale`, and a
+A failure is retried after three seconds; a still-non-running Windows service gets `Restart-Service Tailscale`, and a
 missing Serve entry gets `tailscale serve --bg --yes --https=PORT http://127.0.0.1:TARGET`. Every attempt and outcome
 is logged to `journalctl -u oc-engine-check`; after repairs it pauses three seconds and verifies again. A health
-warning alone or a failing App/A100 backend is reported, not treated as permission to restart that app or a healthy
-Tailscale service. An existing different Serve target is reported, not overwritten. A failed Windows permission
+warning, non-Running backend state or failing App/A100 backend is reported, not treated as permission to restart
+that app or a running Windows Tailscale service. An existing different Serve target is reported, not overwritten. A failed Windows permission
 check remains unhealthy; service-control rights must be supplied on Windows if needed. Dry runs and tripwire halts
 perform no repairs.
 

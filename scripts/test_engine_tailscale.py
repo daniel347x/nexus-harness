@@ -156,9 +156,8 @@ def test_the_pause_recheck_can_clear_a_transient_without_a_reset(windows):
     assert windows.sleeps == [engine.TAILSCALE_PAUSE] and windows.repairs == []
 
 
-@pytest.mark.parametrize("attribute", ["service", "backend"])
-def test_a_confirmed_down_service_or_backend_is_restarted_and_verified(windows, attribute, capsys):
-    setattr(windows, attribute, "Stopped")
+def test_a_confirmed_down_service_is_restarted_and_verified(windows, capsys):
+    windows.service = "Stopped"
     result = engine.repair_tailscale(windows.read())
     assert len(windows.repairs) == 1 and "Restart-Service -Name Tailscale" in windows.repairs[0][-1]
     assert windows.sleeps == [engine.TAILSCALE_PAUSE] * 2
@@ -176,6 +175,7 @@ def test_failed_restart_is_logged_and_remains_unhealthy(windows, capsys):
 
 
 def test_health_warnings_or_upstream_app_errors_do_not_restart_any_service(windows):
+    windows.backend = "Stopped"
     windows.health = ["network unavailable"]
     windows.http[f"https://{engine.TAILSCALE_HOST}/m"] = 502
     result = engine.repair_tailscale(windows.read())

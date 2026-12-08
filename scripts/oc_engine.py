@@ -639,10 +639,10 @@ def tailscale_read() -> dict:
 #   id=oc-engine@repair_tailscale,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Extend the existing minute check with Tailscale recovery, never a new daemon: pause and reread a failed snapshot, restart a down Windows service/backend and restore only absent Serve entries, log each attempt and outcome to the existing journal, pause and verify again. A healthy service, a health warning alone, an App error or a dashboard error does not restart anything. Dry runs only describe the proposed recheck; existing alarm and recovery delivery stays the owner.,
+#   comment=Extend the existing minute check with Tailscale recovery, never a new daemon: pause and reread a failed snapshot, restart a non-running Windows service and restore only absent Serve entries, log each attempt and outcome to the existing journal, pause and verify again. A running service is not bounced for a backend state, health warning, App error or dashboard error; those still alarm. Dry runs only describe the proposed recheck; existing alarm and recovery delivery stays the owner.,
 # ]
 def repair_tailscale(seen: dict, *, dry_run: bool = False) -> dict:
-    """Retry a failed Windows reading before healing; keep every attempted action on the returned snapshot and journal."""
+    """Retry before healing a non-running Windows service or missing mapping; journal every attempted action."""
     if seen.get("ok") and all(row.get("ok") for row in seen["urls"].values()):
         return seen
     if dry_run:
@@ -657,10 +657,10 @@ def repair_tailscale(seen: dict, *, dry_run: bool = False) -> dict:
     time.sleep(TAILSCALE_PAUSE)
     current = tailscale_read()
     actions = []
-    service, backend = current.get("service_state"), current.get("backend_state")
+    service = current.get("service_state")
     commands = []
-    if (service is not None and service != "Running") or (backend is not None and backend != "Running"):
-        commands.append(("restart the down Windows Tailscale service or backend",
+    if service is not None and service != "Running":
+        commands.append(("restart the non-running Windows Tailscale service",
                          [WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
                           "$ErrorActionPreference='Stop'; Restart-Service -Name Tailscale -ErrorAction Stop"]))
     for port in current.get("missing") or []:
@@ -1495,7 +1495,7 @@ def job_alarm_text(job: Job, outage: dict, now: float, *, again: bool = False) -
     if job.answers == "tailscale":
         look = ("Look: oc.sh engine status · journalctl -u oc-engine-check --no-pager · Tailscale guide [ap:G4HIZ0]. "
                 "Use https://mgr.example-app.test/m without Tailscale; Splashtop is the other way to the desktop. "
-                "The check retries and repairs a down Tailscale service or missing Serve entry, not the App or A100.")
+                "The check retries and repairs a non-running Tailscale service or missing Serve entry, not the App or A100.")
     facts = outage.get("facts") or {}
     count, base = facts.get("leaks"), facts.get("baseline") or {}
     head = f"BACKGROUND JOB {outage['kind'].upper()}: {job.unit} ({job.what}): "
@@ -1688,7 +1688,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's one shared snapshot is retried and, when still down or missing Serve entries, repaired and verified before its five independent rows are judged. Every repair is journalled; no keeper, App or host restart or store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its five independent rows are judged. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:

@@ -122,7 +122,7 @@ flowchart TB
 | Windows Tailscale and Serve | 5 | `tailscale`, `tailscale-443`, `tailscale-8501`, `tailscale-8503`, `tailscale-8505` | One `tailscale_read()` within `TAILSCALE_WAIT` (12 s): service, backend, health, online state, Serve config and parallel complete Windows HTTPS GETs (5 s each), plus loopback `/m`; independent five-minute outage/recovery episodes |
 
 `check()` owns Tailscale recovery outside the read-only answer thread. After a failed reading, `repair_tailscale()`
-pauses three seconds and rereads before acting. It restarts a down Windows service/backend and reapplies only missing
+pauses three seconds and rereads before acting. It restarts a non-running Windows service and reapplies only missing
 Serve entries, then pauses and verifies; every attempt, result and verification goes to the existing check journal.
 HTTP errors and health warnings alone do not reset a healthy service or restart the App/A100. Windows service-control
 permission errors remain failures. The existing `send()` path tells the primary without Tailscale; its alarm names
