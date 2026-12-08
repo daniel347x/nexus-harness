@@ -457,7 +457,29 @@ def test_dry_run_writes_only_the_named_report_not_live_state(runtime, tmp_path, 
     output = tmp_path / "dry-report.json"
     assert size.main(["--runtime", str(runtime.folder), "--output", str(output)]) == 0
     assert output.is_file() and not size.state_dir().exists()
+    text = capsys.readouterr().out
+    assert "Workflowy:" in text and "Largest programs" in text and "Largest nodes" in text
+    assert len(size.read_json(output)["largest_nodes"]) == 3
+
+    assert size.main(["--runtime", str(runtime.folder), "--json"]) == 0
     assert len(json.loads(capsys.readouterr().out)["largest_nodes"]) == 3
+
+
+def test_dry_run_text_caps_programs_and_manager_sessions_with_all():
+    nodes = [node(i, 1000, name=f"[ap:P{i:05d}] Program {i} #prog-root") for i in range(1, 20)]
+    current = measured(nodes)
+    current["manager_sessions"] = [
+        {"id": f"ms{i}", "handle": f"ms{i:06d}", "title": f"Manager-Session-{300 + i}",
+         "bytes": (i + 1) * 1_000_000, "newest_session": 300 + i} for i in range(8)
+    ]
+    report = size.first_report(current)
+    out = size.dry_run_text(current, report)
+    assert "+4 more programs · --all" in out
+    assert "+3 more Manager Session blocks · --all" in out
+    assert "Manager-Session-307" in out and "Manager-Session-300" not in out
+
+    all_out = size.dry_run_text(current, report, show_all=True)
+    assert "+4 more programs" not in all_out and "Manager-Session-300" in all_out
 
 
 def relay_root(tmp_path, *, problem, listed=False, sealed="open", total=7, series="SERIES1"):

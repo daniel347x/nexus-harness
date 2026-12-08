@@ -2165,8 +2165,7 @@ is needed. It imports the archive measurement reader, follows the coherence mani
 records its timestamp and epoch; this text measurement never calls the daemon, refreshes the cache or replays the journal. Size is
 UTF-8 name plus note bytes, completed nodes included, not JSON record bytes. Each node belongs to its nearest
 `#prog-root`, so nested programs are not counted twice. The first scheduled run silently establishes a baseline.
-`oc.sh wfsize [--output PATH]` is a read-only dry measurement with document totals and the ten largest nodes and
-programs; it never changes the live baseline or sends a notice.
+`oc.sh wfsize [--all] [--json] [--output PATH]` is a read-only dry measurement printing a concise text summary (budget line, node counts, top 15 programs, top 10 nodes, top 5 Manager Session blocks; `--all` expands, `--json` emits the full JSON schema, `--output PATH` writes that JSON file); it never changes the live baseline or sends a notice.
 
 The sentinel reports positive additions beside net change, so a large cut cannot cancel a new dump. Additions
 over 2 MB for the document or 1 MB for a program trigger a notice; MB means 1,000,000 bytes. New nodes and first
