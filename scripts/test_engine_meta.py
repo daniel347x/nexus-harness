@@ -15,6 +15,115 @@ from engine.meta.feeds import MemoryClaude, MemoryHistory, MemoryJournal, Memory
 from engine.store import FILE_NAME, Store
 
 T0 = 1_800_000_000.0
+
+
+def test_w1_schema6_normalizes_v5_sockets_and_adds_lifecycle():
+    store = Store.memory()
+    store.schema(index.SCHEMA_NAME, index.SCHEMA[:5])
+    with store.write("meta") as tx:
+        tx.execute("INSERT INTO meta_sessions(id,socket) VALUES ('ses_legacy','abc123')")
+    index.ensure(store)
+    index.ensure(store)
+    row = index.session(store, "ses_legacy")
+    assert row["socket"] == "[ap:ABC123]"
+    assert all(k in row for k in ("state", "lifetime_class", "state_at", "state_source", "closed_at",
+                                  "ended_at", "end_reason", "decider"))
+    assert index.sessions(store, socket="abc123") == index.sessions(store, socket="[ap:ABC123]")
+
+
+@pytest.mark.parametrize("phase,want", [("starting", True), ("running", True), ("done", True),
+                                        ("gone", False), ("unknown", None)])
+def test_w1_holder_live_is_index_only_and_lifecycle_aware(phase, want):
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    sid = "agy-00000000-0000-4000-8000-000000000001"
+    card1 = make_card1(sid, phase=phase, owner_gone=phase == "done", lifetime_class="conductor")
+    store = make_meta_store(sessions=[card1])
+    meta = Meta(store, feeds={})
+    assert meta.holder_live(sid) is want
+    assert meta.holder_live("ses_missing") is None
+    assert meta._live([sid])(sid) is want
+    assert index.session(store, sid)["state"] != "unknown"
+    with store.write("meta") as tx:
+        index.set_silent(tx, "antigravity", "host is silent", now=T0)
+    assert meta.holder_live(sid) is None
+    assert meta.session(sid, index_only=True).lifecycle_state is None
+
+
+def test_w1_lifecycle_backfill_is_bounded_once_and_preserves_state_at():
+    from engine.meta import LIFECYCLE_COLUMNS
+    from fixtures.w1_fixtures import make_card1
+    meta, feeds, clock = build(registry=[])
+    store = meta.store
+    store.schema(index.SCHEMA_NAME, index.SCHEMA[:5])
+    card1 = make_card1("cc-quiet", owner_gone=True, lifetime_class="conductor")
+    with store.write("meta") as tx:
+        tx.execute("INSERT INTO meta_sessions(id,backend,socket,phase_at,updated_at,facts) VALUES (?,?,?,?,?,?)",
+                   ("cc-quiet", "claude", "abc123", T0 - 10, T0 - 5, index.dump({"card1": card1})))
+        tx.execute("INSERT INTO meta_sessions(id,backend,updated_at,facts) VALUES (?,?,?,?)",
+                   ("cc-unknown", "claude", T0 - 5, index.dump({"card1": make_card1("cc-unknown", phase="unknown")})))
+        tx.execute("INSERT INTO meta_sessions(id,backend,updated_at,facts) VALUES (?,?,?,?)",
+                   ("cc-cardless", "claude", T0 - 5, "{}"))
+    assert meta.step(T0)["errors"] == []
+    row = index.session(store, "cc-quiet")
+    assert row["state"] == "closed" and row["state_at"] == T0 - 10
+    assert row["state_source"]["stale"] is True
+    assert row["socket"] == "[ap:ABC123]"
+    for sid in ("cc-unknown", "cc-cardless"):
+        unknown = index.session(store, sid)
+        assert unknown["state"] is unknown["state_at"] is unknown["state_source"] is None
+    version = row["version"]
+    assert meta.step(T0 + 5)["errors"] == []
+    again = index.session(store, "cc-quiet")
+    assert again["version"] == version
+    assert {k: again[k] for k in LIFECYCLE_COLUMNS} == {k: row[k] for k in LIFECYCLE_COLUMNS}
+
+
+def test_w1_session_state_truth_table_without_held_k1():
+    from fixtures.w1_fixtures import make_card1
+    assert rules.SESSION_STATES == ("starting", "open", "closed", "ended")
+    for runtime, sid in (("claude", "cc-one"), ("opencode", "ses_one"), ("neon", "agy-one")):
+        for phase, want in (("starting", "starting"), ("running", "open"), ("waiting", "open"),
+                            ("recovering", "open"), ("unknown", None), ("gone", "ended")):
+            card1 = make_card1(sid, runtime=runtime, phase=phase)
+            assert rules.session_state(card1)[0] == want, (runtime, phase)
+    closed = make_card1("agy-one", owner_gone=True)
+    assert rules.session_state(closed) == ("closed", None)
+    assert rules.session_state(closed, fresh_socket_gone=True) == ("ended", "fresh_socket_gone")
+    assert rules.session_state(closed, archived=True) == ("ended", "archived")
+    trimmed = make_card1("agy-one", forgotten=True, decider={"kind": "history", "ref": None, "attested": False})
+    assert rules.session_state(trimmed) == ("ended", "trimmed")
+
+
+def test_w1_lifecycle_transition_retains_prior_state_on_unknown():
+    from engine.meta import _lifecycle
+    from fixtures.w1_fixtures import make_card1
+    row = {"id": "ses_one", "facts": {"card1": make_card1("ses_one")}}
+    first = _lifecycle(row, now=T0)
+    unchanged = _lifecycle(row, prior=first, now=T0 + 1)
+    assert first["state_at"] == unchanged["state_at"] == T0
+    unknown = _lifecycle({**row, "facts": {}}, prior=first, now=T0 + 2)
+    assert unknown["state"] == "open" and unknown["state_source"] == first["state_source"]
+    assert unknown["lifetime_class"] == "job"
+    ended = _lifecycle({**row, "facts": {"card1": make_card1("ses_one", forgotten=True)}},
+                       prior=first, now=T0 + 3)
+    assert ended["state_at"] == ended["ended_at"] == T0 + 3
+    collected = _lifecycle({"id": "cc-quiet", "backend": "claude",
+                            "facts": {"card1": make_card1("cc-quiet", owner_gone=True),
+                                      "close_reason": "collected"}}, now=T0)
+    assert collected["decider"]["kind"] == "collector"
+
+
+def test_w1_fresh_program_does_not_reuse_an_absent_indexed_holder():
+    meta, feeds, clock = build()
+    feeds["claude"].put(card(C1, title=f"{P}-001 · Demo"))
+    meta.step(T0)
+    assert meta.program(P, index_only=True).conductor["session"] == C1
+    feeds["claude"].cards.pop(C1)
+    current = meta.program(P, fresh=True)
+    assert rules.acting_conductor(current).status == rules.ConductorStatus.NOT_LIVE
+    assert current.tenures[-1]["lifecycle_state"] == "ended"
+    assert meta.program(P, index_only=True).conductor["session"] == C1
+
 P = "[ap:PROG01]"
 C1, C2 = "cc-11111111-0000-0000-0000-000000000001", "cc-22222222-0000-0000-0000-000000000002"
 W1, H1 = "cc-33333333-0000-0000-0000-000000000003", "cc-44444444-0000-0000-0000-000000000004"
@@ -526,7 +635,11 @@ def test_the_conductor_a_caller_may_act_on_is_unknown_past_a_newer_row_it_cannot
     claude = [card(C2, title=f"{P}-002 · Demo")]
     opencode = [{"id": oc1, "title": f"{P}-001 · Demo", "metadata": {"program": P}}]
     view = meta_over(roots=roots, claude=claude, opencode=opencode).program(P, fresh=True)
-    assert rules.acting_conductor(view) == ({"session": C2, "number": 2, "state": "idle"}, "")
+    current, why = rules.acting_conductor(view)
+    assert {key: current[key] for key in ("session", "number", "state")} == {
+        "session": C2, "number": 2, "state": "idle"}
+    assert why == "" and current["lifecycle_state"] == "open"
+    assert current["state_source"]["store_kind"] == "host_claude"
     # OpenCode down: the Claude row is still the newest bound row, so it may be acted on
     view = meta_over(roots=roots, claude=claude, opencode=opencode, silent=("opencode",)).program(P, fresh=True)
     assert is_silent(view.coverage["opencode"]) and rules.acting_conductor(view)[0]["session"] == C2

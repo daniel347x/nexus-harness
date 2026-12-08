@@ -176,6 +176,8 @@ class SocketSession:
     kind: str | None
     state: str
     started: float | None
+    lifecycle_state: str | None = None
+    lifetime_class: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -201,6 +203,13 @@ class SessionView:
     # its lifetime class ([ap:E7O4O0] §3.1, ``vocab.class_of``): job · conductor · manager · standing · base, as its start
     # stamped it; ``unknown`` for a session born before the stamp or by a creator that passes none (held, never reaped)
     lifetime_class: str = "unknown"
+    lifecycle_state: str | None = None
+    state_at: float | None = None
+    state_source: dict | None = None
+    closed_at: float | None = None
+    ended_at: float | None = None
+    end_reason: str | None = None
+    decider: dict | None = None
 
 
 @dataclass(frozen=True)

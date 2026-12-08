@@ -696,7 +696,7 @@ class ConductorUnknown(LookupError):
 #   id=engine-meta@conductor_now,
 #   slice_labels=opc-engine,opc-basic,opc-program-core,opc-addressing,
 #   kind=ast,
-#   comment=Read the current Conductor from the newest registry tenure bound to a session, never an older row. Sealed programs have none; backend liveness yields LIVE, NOT_LIVE or UNKNOWN, and no binding yields NO_ROW. Without a live callback use the view's explicit live evidence, not authored row state as proof of native liveness. Return a typed ConductorReading with its reason.,
+#   comment=Read only the newest bound tenure: starting open and closed lifecycle states are resumable holders; ended is not live and unread lifecycle or backend is UNKNOWN. Legacy callers retain explicit live evidence and tuple unpacking; authored registry state never proves liveness.,
 # ]
 def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
     """→ ``ConductorReading(tenure or None, why, status)`` (unpacks as ``(tenure, why)``; ``.status`` is a
@@ -712,6 +712,9 @@ def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
         return ConductorReading(None, "no registry row is bound to a session", ConductorStatus.NO_ROW)
     newest = rows[0]
     said = live(newest["session"]) if live is not None else newest.get("live")
+    if live is None and "lifecycle_state" in newest:
+        state = newest["lifecycle_state"]
+        said = None if state is None or said is None else bool(said) and state in ("starting", "open", "closed")
     row = f"row -{int(newest.get('number') or 0):03d} ({newest['session']})"
     if said is None:
         return ConductorReading(None, (f"UNKNOWN: {row}, the newest bound, is on the {backend_of(newest['session'])} "
@@ -762,7 +765,7 @@ async def current_conductor(program: str, *, workflowy=None, meta=None) -> tuple
 #   id=engine-meta@acting_conductor,
 #   slice_labels=opc-engine,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=The Conductor a caller may act on (a steer, a resume, a preflight), read off one ProgramView: Meta's own answer (view.conductor, decided by conductor_now over the view's tenures, each carrying live), returning a ConductorReading with typed ConductorStatus (LIVE, UNKNOWN when the newest bound row's backend or Workflowy records coverage is silent, SEALED, NO_ROW, or NOT_LIVE). → ConductorReading(conductor or None, why, status).,
+#   comment=Read Meta's current holder with additive lifecycle provenance and the unchanged ConductorReading shape: closed remains resumable; ended and unknown never become live. Missing registry coverage remains UNKNOWN rather than nobody home.,
 # ]
 def acting_conductor(view) -> ConductorReading:
     """→ ``ConductorReading({session, number, state}, "", ConductorStatus.LIVE)`` when the view names a Conductor;
@@ -770,6 +773,9 @@ def acting_conductor(view) -> ConductorReading:
     ``NOT_LIVE``, ``SEALED``, or ``UNKNOWN``). A view with no tenures whose records (Workflowy) coverage reads silent
     never read its registry: ``ConductorStatus.UNKNOWN``, never ``NO_ROW``."""
     current = getattr(view, "conductor", None)
+    if current and "lifecycle_state" in current:
+        reading = conductor_now([{**current, "live": current["lifecycle_state"] is not None}])
+        return ConductorReading(dict(current) if reading.tenure else None, reading.why, reading.status)
     if current:
         return ConductorReading(dict(current), "", ConductorStatus.LIVE)
     tenures = getattr(view, "tenures", None) or ()
@@ -1646,6 +1652,45 @@ PHASE_READINGS = {
     "gone": ("ended", "gone"),
     "unknown": (UNKNOWN, None),
 }
+
+SESSION_STATES = ("starting", "open", "closed", "ended")
+
+
+# @beacon[
+#   id=engine-meta@session_state,
+#   slice_labels=opc-engine,opc-session-lifecycle,opc-addressing,
+#   kind=ast,
+#   comment=Project lifecycle from the one card phase: unknown stays unwritten; forgotten archived and fresh-socket absence end it; owner-gone Claude and unoccupied Neon done or attention remain closed and resumable. K1 force-close mapping is held for a later leg.,
+# ]
+def session_state(card: dict | None, *, archived: bool = False,
+                  fresh_socket_gone: bool = False) -> tuple[str | None, str | None]:
+    """Lifecycle truth table, distinct from PHASE_READINGS and native Send admission."""
+    if fresh_socket_gone:
+        return "ended", "fresh_socket_gone"
+    ph = session_card.phase(card)
+    if not isinstance(card, dict) or card.get("format") != "card/1" or ph == "unknown":
+        return None, None
+    forgotten = card.get("forgotten") or {}
+    reason = "trimmed" if (forgotten.get("decider") or {}).get("kind") == "history" else "forgotten"
+    if forgotten:
+        return "ended", reason
+    if archived:
+        return "ended", "archived"
+    if ph == "gone":
+        return "ended", reason
+    if ph == "starting":
+        return "starting", None
+    if ph in ("running", "waiting", "recovering"):
+        return "open", None
+    runtime, process = card.get("runtime"), (card.get("process") or {}).get("state")
+    if runtime == "claude" and process == "absent":
+        return "closed", None
+    if (runtime == "neon" and process == "absent" and not session_card.socket_occupied(card)
+            and ph in ("done", "attention")):
+        return "closed", None
+    if runtime == "opencode" and (card.get("close") or {}).get("state") == "closed":
+        return "closed", None
+    return "open", None
 
 
 def _phase_of(card, stalled: bool, watched) -> str:

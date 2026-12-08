@@ -195,7 +195,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,
     #   kind=ast,
-    #   comment=Once per keeper pass, in two meta transactions (P3 Y1I5DT E1.2). A: the OpenCode feed and active ids, its changed sessions planned with their card/1 written by Program Core's card writer (E2.1: running with no read, else one fresh observation; inputs and assignments, turn ends told from the card, all through the OpenCode server, no host call), a few rows from before card/1 given theirs (_card_backfill, never announced), their rows and events, meta_cursors opencode and the history's two records, committed before the Claude feed is first read, so a host that never answers delays no OpenCode card. B: Claude cards and Antigravity stored cards (each row's card/1 through part 2's adapters, its turn end told from it with no host call) and the Workflowy journal with bounded paging and independent coverage; its planning starts from A's sessions and events in memory (ownership, _rebind, _reattribute, turn-end card reads, a Conductor's turn end; the watches a done host session owns from the Switchboard's one named reader, once a pass) and commits Claude and Neon rows and events, session.closed and session.forgotten with typed deciders, attributed landings, programs (A's touched ones bumped here), tenures, legs, kind births and every other cursor; an A row is written again only when B's rules moved it. Births replace inference only; caught per-record errors remain findings, and keeper deadline misses retain unread journal work. After each meta commit its watch intake follows in a replayable seats transaction (E2.2): A's and B's open card items, expired dispositions reopened and each new row's default judged again (rev 2.5 L4), a socket no-node reading one program_core cause after two passes; the watch cursor commits with its key index.,
+    #   comment=Keeper-only lifecycle projection: drain the one-time bounded schema-6 backfill from stored cards, then commit changed OpenCode rows before reading the host. Claude and Neon cards and Workflowy records follow in part B. One row derivation preserves state_at across unchanged lifecycle states and retains prior lifecycle provenance on unknown cards; quiet rows are never rewritten each pass. Existing ownership events and replayable watch intake remain.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
@@ -204,11 +204,13 @@ class Meta:
         Birth kinds persist before fallback inference in B's transaction. The watch intake follows each commit on
         its own replayable seats cursor (Store's module transactions never nest across owners).
 
+        Before the feeds, drain the one-time lifecycle backfill in bounded transactions without source I/O.
         Birth facts override guesses only, never deliberate retypes or earlier
         births. An unreadable fact leaves inference and every other feed running.
         """
         now = self.clock() if now is None else now
         index.ensure(self.store)
+        self._lifecycle_backfill(now)
         self._watch_socket_reads = {}   # this pass's exact socket reads, reused by E2's two-pass item producer
         report: dict = {"did": [], "errors": []}
         cursors = index.cursors(self.store)
@@ -690,7 +692,7 @@ class Meta:
     #   id=engine-meta@_plan,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Plan ownership, cards and events for changed sessions (P3 Y1I5DT E2.1): each row's card/1 (a host row's from its feed; an OpenCode row's written by Program Core's writer, never for history read late), the watches a done host session owns recorded beside it (_claim: the Switchboard owner's owned_watch_counts, one batch a pass, never once a row; OpenCode's writer reads the same batch); read new inputs when due and tell turn ends after busy, input, waiting, unknown or card-phase changes from the card through rules.turn_ended (seat.ended's phase: done, waiting, attention, failed, gone); a card that tells no turn end leaves it unread for the next pass. A row indexed before card/1 is a baseline: only its busy edge or a taken input is news. First-sight history establishes a baseline without announcing old work. Detail reads scale with affected sessions; only OpenCode input reads have the per-pass session budget.,
+    #   comment=Plan ownership cards lifecycle and events only for changed sessions. The shared lifecycle derivation uses each row's card and preserves state_at when unchanged; unknown cards retain prior provenance. OpenCode observation and host feed cards keep their existing phase owner and watch claims. First-sight history is a baseline, not new work; legacy event subjects retain their bare socket cores.,
     # ]
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
@@ -727,6 +729,7 @@ class Meta:
             if _card(row) is None and _card(old) is not None:      # its last card stands until its writer's next
                 row["facts"] = {**(row.get("facts") or {}), "card1": _card(old)}
             _claim(row, owned)                                      # Program Core's own claim on a done host card (§18)
+            row.update(_lifecycle(row, prior=old, now=now))
             migrating = old is not None and _card(old) is None     # indexed before Meta read cards: a baseline
             plan.sessions[sid] = row
             if not row["tracked"]:
@@ -734,7 +737,7 @@ class Meta:
             program = row["program"]
             if program and not row.get("backfill"):            # history read late (a backfill) touches no program
                 plan.touched.add(program)
-            who = {"program": program, "session": sid, "subject": row.get("socket")}
+            who = {"program": program, "session": sid, "subject": _core(row.get("socket"))}
             if old is not None and not _closed(old) and _closed(row):    # §3.3: a process was closed, with its proof
                 plan.events.append(("session.closed", now, {**who, "backend": row["backend"], **_close_fact(row)}))
             previous = looked.get(backend)
@@ -919,7 +922,7 @@ class Meta:
     #   id=engine-meta@_card_backfill,
     #   slice_labels=opc-program-core,opc-opencode-sessions,
     #   kind=ast,
-    #   comment=P3 Y1I5DT E2.1: the OpenCode rows the card writer has not written yet (indexed before it, or history read late), at most CARD_BACKFILL a pass, newest first: each observed once through ServerOpenCode.card and its card stored on its row, in part A's transaction. Never announced and never a turn end (no event, no input read), so the index converges on card/1; a server that cannot be read stops the drain for this pass, named.,
+    #   comment=Observe at most CARD_BACKFILL cardless OpenCode rows per pass and derive lifecycle from the resulting card through the shared row mapping. Commit in part A without events or input reads; unavailable observations leave the drain pending and named.,
     # ]
     def _card_backfill(self, read, skip: set, report: dict) -> list[dict]:
         """The OpenCode rows without a card (``index.cardless``), observed and returned with their cards, at most
@@ -941,10 +944,35 @@ class Meta:
                 report["errors"].append(f"card backfill {row['id']}: {type(error).__name__}")
                 break
             if card is not None:
-                out.append({**row, "facts": {**facts, "card1": card}})
+                fresh = {**row, "facts": {**facts, "card1": card}}
+                out.append(_lifecycle(fresh, prior=row, now=self.clock()))
         if out:
             report["did"].append(f"opencode cards: {len(out)} written for rows from before card/1")
         return out
+
+    def _lifecycle_backfill(self, now: float) -> None:
+        """Drain schema 6 once, in bounded transactions over stored cards only; a committed key resumes a crash."""
+        key = "sessions.lifecycle6"
+        mark = (index.cursors(self.store).get(key) or {}).get("cursor")
+        if mark == "done":
+            return
+        after = mark or ""
+        while True:
+            rows = [index._row(r) for r in self.store.read(
+                "SELECT * FROM meta_sessions WHERE id > ? ORDER BY id LIMIT ?", (after, BATCH))]
+            with self.store.write("meta") as tx:
+                mapped = []
+                for row in rows:
+                    if row.get("state_source") is None and _card(row) is not None:
+                        built = _lifecycle(row, now=now, stale=True)
+                        if built.get("state") is not None:
+                            built["state_at"] = row.get("phase_at") or row.get("updated_at")
+                            mapped.append(built)
+                index.put_sessions(tx, mapped)
+                after = rows[-1]["id"] if len(rows) == BATCH else "done"
+                index.set_cursor(tx, key, after, now=now)
+            if after == "done":
+                return
 
     # @beacon[
     #   id=engine-meta@_owners,
@@ -1287,7 +1315,7 @@ class Meta:
     def _on_socket(self, socket: str) -> list[dict]:
         """The sessions on one socket, newest first: the index's, with this pass's rows over them (a step's pending
         sessions, so a socket read in the pass that saw a new input judges against it)."""
-        core = _core(socket)
+        core = index.socket_handle(socket)
         if not core:
             return []
         rows = {r["id"]: r for r in index.sessions(self.store, socket=core)}
@@ -1331,13 +1359,13 @@ class Meta:
     #   id=engine-meta@_reattribute,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=E7O4O0 §3.2 without a note read: for each socket a session changed on this pass, an attributed landed leg is judged again against the socket's current episode (rules.landing_counts over current_episode); a newer assignment makes an earlier episode's landing read running (leg.changed), and the landing's own episode coming current restores done or partial from its marker. A leg read from its note this pass, or never attributed, is left alone.,
+    #   comment=Rejudge an attributed landing against the current episode without a note read. Accept canonical bracketed sockets without wrapping them again; a newer assignment reopens an older landing, while already-read or unattributed legs remain unchanged.,
     # ]
     def _reattribute(self, plan: "_Plan", now: float) -> None:
         """A reused socket never reads done on an older Result: each socket a session changed on this pass has its
         landed, attributed leg judged again against its current episode, from the leg row alone (no note read)."""
         for core in sorted({row["socket"] for row in plan.sessions.values() if row.get("socket")}):
-            socket = f"[ap:{core}]"
+            socket = index.socket_handle(core)
             if socket in plan.legs:
                 continue
             leg = index.leg(self.store, socket)
@@ -1455,8 +1483,8 @@ class Meta:
     def _live(self, sessions=(), *, rows: dict | None = None, silent=None):
         """→ ``live(session) → True | False | None``, the one liveness the rule reads (``rules.conductor_now``): None
         while its backend reads silent (``silent``; in the step, this pass's silent feeds; else the index's), else
-        whether it is known (``rows``, the sessions an answer read; this pass's rows; the index) and neither archived
-        nor gone."""
+        stored lifecycle: starting/open/closed are resumable, ended is not; missing row/state/card is unknown.
+        No source I/O occurs here."""
         ids = [s for s in dict.fromkeys(sessions) if s]
         known = {r["id"]: r for r in index.sessions(self.store, ids=ids)} if ids else {}
         known.update({k: v for k, v in (getattr(self, "_pending", None) or {}).items() if k in ids})
@@ -1464,14 +1492,21 @@ class Meta:
         if silent is None:
             silent = getattr(self, "_silent_now", None)
         if silent is None:
-            silent = {c["feed"] for c in index.cursors(self.store).values() if c.get("state") == "silent"}
+            coverage = self._coverage()
+            silent = {b for b in BACKENDS if is_silent(coverage.get(b)) or is_not_offered(coverage.get(b))}
 
         def live(session):
             if rules.backend_of(session) in silent:
                 return None
             r = known.get(session)
-            return bool(r) and not r.get("archived") and r.get("phase") != "gone"
+            if not r or r.get("state") is None or rules.session_state(_card(r))[0] is None:
+                return None
+            return r["state"] in ("starting", "open", "closed")
         return live
+
+    def holder_live(self, session: str) -> bool | None:
+        """Index-only holder liveness: closed is resumable, ended is not, unread lifecycle is unknown."""
+        return self._live([session])(session)
 
     # ================================================================== the five questions (read-only)
 
@@ -1479,7 +1514,7 @@ class Meta:
     #   id=engine-meta@Meta.session,
     #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,opc-addressing,
     #   kind=ast,
-    #   comment=Read one session from SQLite (index_only=True: zero feed I/O; miss returns not_indexed+silent), cold source fallback on miss (default), or fresh=True card read without updating the index (P3 Y1I5DT E2.1: Claude and Antigravity stored card by id with no live observation, OpenCode card writer fresh observation, reading via rules' one table over phase(card) and Switchboard owner's narrowed watch count); fresh and index_only are mutually exclusive. Not an atomic snapshot.,
+    #   comment=Read one session without writing: preserve Reading and add lifecycle provenance from the same card row. Index-only misses and silent cards are UNKNOWN; fresh and cold backend rows use the same lifecycle derivation as the keeper. Fresh and index_only are mutually exclusive; no atomic snapshot is claimed.,
     # ]
     def session(self, id: str | None = None, *, fresh: bool = False, index_only: bool = False) -> SessionView:  # noqa: A002 — §3's name
         if fresh and index_only:
@@ -1541,6 +1576,7 @@ class Meta:
             else:
                 view_row = {**row, "busy": 0, "facts": {**(row.get("facts") or {}), "card1": _gone_card(sid, backend)}}
             view_row.update(phase_at=now, updated_at=now)
+            view_row = _lifecycle(view_row, prior=row, now=now)
             coverage = {**coverage, backend: coverage_entry("ok", fresh=True)}
             if row is None:
                 coverage["index"] = coverage_entry("not_indexed", why="read from its backend now", fresh=True)
@@ -1819,7 +1855,8 @@ class Meta:
                 continue
             read[backend] = coverage_entry("ok", fresh=True)
             for sid, said in now.items():
-                rows[sid] = {**rows.get(sid, {}), **said}
+                prior = rows.get(sid, {})
+                rows[sid] = _lifecycle({**prior, **said}, prior=prior, now=self.clock())
         return read
 
     def _fresh_card(self, sid: str, row: dict, card: dict | None = None, *, owned) -> dict:
@@ -1831,13 +1868,14 @@ class Meta:
         if card is not None:
             facts["card1"] = card
         fresh = _claim({**row, "id": row.get("id") or sid, "facts": facts}, owned)
-        return {**fresh, "busy": 1 if rules.reading(_card(fresh)) == "busy" else 0}
+        return _lifecycle({**fresh, "busy": 1 if rules.reading(_card(fresh)) == "busy" else 0},
+                          prior=index.session(self.store, sid), now=self.clock())
 
     # @beacon[
     #   id=engine-meta@socket,
     #   slice_labels=opc-program-core,opc-addressing,
     #   kind=ast,
-    #   comment=Read a socket and its attributed sessions with explicit modes: index_only=True reads SQLite only (miss returns not_indexed+silent); fresh=True runs _fresh_on_socket and overlays fresh rows onto indexed meta_sessions marking rows absent from ok backends as gone (with a gone card1) while retaining created timestamps so ended/tombstoned B never revives A; default preserves cold-read fallback for actions._sessions_on.,
+    #   comment=Read bracketed socket attribution with additive lifecycle fields and unchanged legacy state. Fresh ok-backend absence produces answer-only ended with fresh_socket_gone, retaining creation order so older workers never revive. Index-only performs no source I/O; default keeps cold fallback.,
     # ]
     def socket(self, handle: str, *, fresh: bool = False, index_only: bool = False) -> SocketView:
         if fresh and index_only:
@@ -1889,6 +1927,7 @@ class Meta:
                         if b == "antigravity":
                             extra["phase"] = "gone"
                         r["facts"] = {**(r.get("facts") or {}), **extra}
+                        r.update(_lifecycle(r, now=self.clock(), fresh_socket_gone=True))
             for fr in fresh_rows:
                 prev = by_id.get(fr["id"])
                 if prev is not None:
@@ -1957,7 +1996,8 @@ class Meta:
         if len(programs) > 1:
             problems.append(f"sessions on {socket} name different programs: {', '.join(sorted(programs))}")
         sessions = tuple(SocketSession(r["id"], r.get("backend") or "?", r.get("kind"), _reading(r, coverage).value,
-                                       r.get("created")) for r in sorted(on, key=lambda r: -(r.get("created") or 0)))
+                                       r.get("created"), _lifecycle_read(r, coverage), _lifetime(r))
+                         for r in sorted(on, key=lambda r: -(r.get("created") or 0)))
         return SocketView(socket, leg.get("program") or (next(iter(programs)) if len(programs) == 1 else None),
                           leg.get("line"), leg.get("leg"), leg.get("status") or UNKNOWN, leg.get("heading"),
                           leg.get("result"), leg.get("dispatched_at"), leg.get("started_at"), leg.get("landed_at"),
@@ -1968,7 +2008,7 @@ class Meta:
     #   id=engine-meta@program,
     #   slice_labels=opc-engine,opc-program-core,opc-addressing,
     #   kind=ast,
-    #   comment=Read one program with explicit modes: index_only=True reads SQLite meta_* (+ local seal_ledger) only with zero _fresh_program or _pruned History I/O (miss returns not_indexed+silent); fresh=True reads sources without persisting; default preserves cold fallback and History join.,
+    #   comment=Read a program with lifecycle-aware newest-holder liveness and additive provenance. Fresh source rows and History tombstones share the keeper derivation; closed stays resumable, ended never revives an older holder, and unread coverage is UNKNOWN. Index-only never reads feeds or History; default retains cold fallback.,
     # ]
     def program(self, handle: str, *, shape: bool = False, fresh: bool = False,
                 index_only: bool = False) -> ProgramView:
@@ -2032,13 +2072,14 @@ class Meta:
             return coverage_entry("silent", why=type(error).__name__)
         have = {m["id"] for m in snapshot.get("members") or []}
         snapshot["members"] = [*(snapshot.get("members") or []), *(
-            {"id": r["id"], "backend": r.get("backend") or rules.backend_of(r["id"]), "program": handle,
+            _lifecycle({"id": r["id"], "backend": r.get("backend") or rules.backend_of(r["id"]), "program": handle,
              "kind": r.get("kind"), "title": r.get("title"), "created": r.get("created"), "archived": 1, "busy": 0,
              "phase": "gone", "phase_at": r.get("pruned_at"), "history": "pruned",
              "facts": {"title": r.get("title"),
                        "card1": _gone_card(r["id"], r.get("backend") or rules.backend_of(r["id"]),
                                            at=_epoch(r.get("pruned_at")),
-                                           by=decider("history", f"pruned_at:{int(_num(r.get('pruned_at')) or 0)}"))}}
+                                           by=decider("history", f"pruned_at:{int(_num(r.get('pruned_at')) or 0)}"))}},
+                       now=self.clock())
             for r in rows if r.get("id") and r["id"] not in have)]
         return coverage_entry("ok")
 
@@ -2089,7 +2130,7 @@ class Meta:
         """One indexed (or cold-read) row as question 1's answer. ``tenures`` ({program: its tenures}): a batch's cache,
         so its Conductor number reads each program's tenures once (``sessions``)."""
         facts = row.get("facts") or {}
-        leg = index.leg(self.store, f"[ap:{row['socket']}]") if row.get("socket") else None
+        leg = index.leg(self.store, index.socket_handle(row["socket"])) if row.get("socket") else None
         stamp = oc_stamp.read_launch_stamp(facts) or {}
         stamp_leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
         program = row.get("program")
@@ -2098,7 +2139,7 @@ class Meta:
         bound = (tenures.get(program) if tenures is not None else index.tenures(self.store, program)) if program else ()
         return SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
                            program, row.get("conductor"), rules.started_by(facts, row.get("launched_by")),
-                           f"[ap:{row['socket']}]" if row.get("socket") else None,
+                           index.socket_handle(row.get("socket")),
                            # §4: the stamped line (its start's, or a later follow-up's) first, else its indexed leg
                            row.get("line") or (leg or {}).get("line"),
                            (leg or {}).get("leg") if (leg or {}).get("leg") is not None else (
@@ -2107,7 +2148,8 @@ class Meta:
                            row.get("created"), row.get("launched_by"), _holding(holds),
                            tuple(row.get("problems") or ()), coverage,
                            rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")),
-                           _lifetime(row))
+                           _lifetime(row), _lifecycle_read(row, coverage), row.get("state_at"), row.get("state_source"),
+                           row.get("closed_at"), row.get("ended_at"), row.get("end_reason"), row.get("decider"))
 
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False) -> ProgramView:
         row, legs, members = snap["row"], snap.get("legs") or [], snap.get("members") or []
@@ -2118,9 +2160,13 @@ class Meta:
                   if is_silent((coverage or {}).get(b)) or (b == "antigravity" and is_not_offered((coverage or {}).get(b)))}
         read = {m["id"]: m for m in members}
         live = self._live([t.get("session") for t in snap.get("tenures") or []], rows=read, silent=silent)
-        tenures = tuple({"number": t["number"], "session": t.get("session"), "state": t.get("state"),
-                         "live": live(t["session"]) if t.get("session") else None}
-                        for t in snap.get("tenures") or [])
+        def tenure(t):
+            c = read.get(t.get("session")) or index.session(self.store, t.get("session")) or {}
+            return {**t, "live": live(t["session"]) if t.get("session") else None,
+                    "lifecycle_state": _lifecycle_read(c, coverage), "state_at": c.get("state_at"),
+                    "state_source": c.get("state_source"), "phase": session_card.phase(_card(c)),
+                    "end_reason": c.get("end_reason")}
+        tenures = tuple(tenure(t) for t in snap.get("tenures") or [])
         problems = []
         registry = {rules.row_session_id(r) for r in (row.get("registry") or []) if rules.row_session_id(r)}
         for m in members:
@@ -2142,7 +2188,9 @@ class Meta:
         if found:
             c = read.get(found["session"]) or index.session(self.store, found["session"])
             conductor = {"session": found["session"], "number": found["number"],
-                         "state": _reading(c, coverage).value if c else UNKNOWN}
+                         "state": _reading(c, coverage).value if c else UNKNOWN,
+                         "lifecycle_state": found.get("lifecycle_state"), "state_at": found.get("state_at"),
+                         "state_source": found.get("state_source"), "phase": found.get("phase")}
         lines: dict[str, list] = {}
         running = []
         # §4 a leg's line and leg number: what its newest session's start (or follow-up) stamped, else the leg row's
@@ -2154,7 +2202,7 @@ class Meta:
             if m.get("socket"):
                 by_socket.setdefault(m["socket"], []).append(m)
         for leg in legs:
-            core = _core(leg["socket"])
+            core = index.socket_handle(leg["socket"])
             line = stamped.get(core) or leg.get("line")
             leg_n = stamped_leg.get(core) if core in stamped_leg else leg.get("leg")
             lines.setdefault(line or "(no line)", []).append(
@@ -2170,7 +2218,7 @@ class Meta:
             coverage = {**coverage, "legs": coverage_entry(
                 "unnoted", why=f"{len(unnoted)} open leg(s) {UNNOTED}, listed on their titles alone and "
                 f"possibly landed: {', '.join(unnoted[:6])}" + (", …" if len(unnoted) > 6 else ""))}
-        on_legs = {_core(leg["socket"]) for leg in legs}
+        on_legs = {index.socket_handle(leg["socket"]) for leg in legs}
         support = tuple(m["id"] for m in members if m["id"] != row.get("conductor") and m["id"] not in registry
                         and m.get("socket") not in on_legs)
         busy = any(m.get("busy") for m in members)
@@ -2292,7 +2340,7 @@ class Meta:
     #   id=engine-meta@_fresh_program,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Read one program from its records and all three backend selections, then join indexed, registry-bound and linked sessions through the shared ownership ladder using pure stored-card row converters, never per-row live watch readers. The accepted cold whole-program display exception remains: no watched overlay here. The program view adds History members. Missing registry sessions and ancestors can require exact-id reads. Read at most FRESH_NOTES open-leg notes, preserving unavailable coverage. Fresh source answers never write the index.,
+    #   comment=Read one program and three backend selections through the shared lifecycle row mapping. OpenCode gets its existing card writer; a definitively absent exact registry session gets a gone card, while a failed read names silent coverage. Join indexed and linked sessions with bracketed sockets and bounded leg-note reads. No index write or per-row live watch reader; History is joined by the program answer.,
     # ]
     def _fresh_program(self, handle: str) -> dict:
         """One program from its sources now: its root and registry, its legs (every listed socket over its index row and
@@ -2313,6 +2361,10 @@ class Meta:
             try:
                 for s in self._port(backend).select("program", handle):
                     row = _row_of(backend, s)
+                    if backend == "opencode":
+                        port = self._port(backend)
+                        row = self._fresh_card(row["id"], row, port.card(row["id"], session=s),
+                                               owned=lambda _: 0)
                     rows[row["id"]] = row
                 read[backend] = coverage_entry("ok", fresh=True)
             except _feeds.FeedUnsupported as why:   # not offered: record explicitly so cold never_read is never left behind
@@ -2330,17 +2382,24 @@ class Meta:
                 self._read_children(handle, plan, now, announce=False, every=True)   # every listed leg, indexed or not
             except Exception as error:  # noqa: BLE001 — its records half read: coverage, never an exception (§3)
                 read["workflowy"] = coverage_entry("silent", why=type(error).__name__, fresh=True)
+        selected = set(rows)
         rows = {**{r["id"]: r for r in index.sessions(self.store, program=handle)}, **rows}
         # its registry as read now; with its records silent, the index's (as its tenures and legs fall back below)
         registry = row.get("registry") or (index.program(self.store, handle) or {}).get("registry") or []
         for sid in (rules.row_session_id(r) for r in registry):
             backend = rules.backend_of(sid)
-            if not sid or sid in rows or is_silent(read.get(backend)):
+            if not sid or sid in selected or is_silent(read.get(backend)) or is_not_offered(read.get(backend)):
                 continue
             known = index.session(self.store, sid)
-            if known is None:
-                got = _quiet(lambda s: self._port(backend).session(s), sid)
-                known = _row_of(backend, got) if got else None
+            try:
+                got = self._port(backend).session(sid)
+                current = _row_of(backend, got) if got else _gone(sid, backend)
+                if got and backend == "opencode":
+                    current = self._fresh_card(sid, current, self._port(backend).card(sid, session=got),
+                                               owned=lambda _: 0)
+                known = _lifecycle({**(known or {}), **current}, prior=known, now=self.clock())
+            except Exception as error:
+                read[backend] = coverage_entry("silent", why=type(error).__name__, fresh=True)
             if known:     # an unstamped Conductor is a member by its binding, as on the index
                 rows[sid] = known
         # the sessions the index links to these (a child by its parent, transitively): the step judged a child once,
@@ -2365,7 +2424,7 @@ class Meta:
         legs.update(plan.legs)
         notes = 0 if not is_silent(read.get("workflowy")) else FRESH_NOTES   # silent: none is asked
         for leg in sorted(legs.values(), key=lambda leg: (bool(leg.get("noted")), -(leg.get("dispatched_at") or 0))):
-            on = [m for m in members.values() if m.get("socket") == _core(leg["socket"])]
+            on = [m for m in members.values() if m.get("socket") == index.socket_handle(leg["socket"])]
             if on:
                 leg["worker"] = sorted(on, key=lambda m: m.get("created") or 0)[0]["id"]
             if leg["status"] in OPEN_LEGS and notes < FRESH_NOTES:   # the title cannot say: its note decides
@@ -2479,7 +2538,7 @@ def _claim(row: dict, owned) -> dict:
 #   id=engine-meta@_claude_row,
 #   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=One Catalog card row as Meta's session row (P3 Y1I5DT E2.1): its relationships through rules.card_session, its card/1 projected by part 2's from_claude_row from the row exactly as the Catalog answers it (its five columns flat in the body, DECISION 4X79SU; without them, or behind its record, the card reads unknown) and kept as facts.card1, the read path's writer verdict never stored; busy is the card's reading. Class, settled_since, close with its decider, items and holds ride on the card; the raw owner, state, exit code and close reason stay for session.closed's proof.,
+#   comment=Map one Catalog row with bracketed socket identity and lifecycle from its own card/1 through the shared derivation. Preserve native proof and typed close decider; the part-2 adapter owns card validity and unknown coverage, and the read-path writer verdict is never stored.,
 # ]
 def _claude_row(card: dict, *, store_identity=None) -> dict:
     s = rules.card_session(card)
@@ -2493,7 +2552,8 @@ def _claude_row(card: dict, *, store_identity=None) -> dict:
         card1 = _stored(session_card.unknown_card(id=card.get("id") or "?", runtime="claude", labels=labels,
                                                   store={"kind": "host_claude", "identity": store_identity},
                                                   codes=["card_unreadable"]))
-    return {"id": card.get("id"), "backend": "claude", "socket": _core(card.get("socket") or md.get("socket")),
+    return _lifecycle({"id": card.get("id"), "backend": "claude",
+            "socket": index.socket_handle(_core(card.get("socket") or md.get("socket"))),
             "parent": md.get("parent_seat"), "launched_by": labels.get("launched_by"),
             "kind": md.get("kind") or card.get("kind"), "role": labels.get("row") or labels.get("seat_role"),
             "line": vocab.line_of(labels), "leg": leg,
@@ -2504,27 +2564,27 @@ def _claude_row(card: dict, *, store_identity=None) -> dict:
             "facts": {**s, "state": card.get("state"), "owner": card.get("owner"),
                       "native_session_state": card.get("native_session_state"),
                       "exit_code": card.get("exit_code"), "close_reason": card.get("close_reason"),
-                      "card1": card1}}
+                      "card1": card1}})
 
 
 # @beacon[
 #   id=engine-meta@_opencode_row,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One OpenCode session as Meta's session row: flat launch-stamp row via oc_stamp.read_launch_stamp(md) else typed metadata seat_role (no nested metadata.stamp fallback and no title inference), stamped line via vocab.line_of, leg from the parsed launch stamp, socket, parent, kind, timestamps and active busy flag.,
+#   comment=Map one OpenCode session with canonical bracketed socket, typed launch relationships and timestamps. Lifecycle uses the shared card derivation when a card exists; the keeper or fresh observation supplies OpenCode's card through its existing writer, never a second phase tree.,
 # ]
 def _opencode_row(s: dict, active) -> dict:
     md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
     t = s.get("time") or {}
     parsed_stamp = oc_stamp.read_launch_stamp(md) or {}
     leg = parsed_stamp.get("leg") if isinstance(parsed_stamp.get("leg"), int) else None
-    return {"id": s.get("id"), "backend": "opencode", "socket": _core(md.get("socket")),
+    return _lifecycle({"id": s.get("id"), "backend": "opencode", "socket": index.socket_handle(_core(md.get("socket"))),
             "parent": s.get("parentID") or md.get("parent_seat"), "launched_by": md.get("launched_by"),
             "kind": md.get("kind"), "role": parsed_stamp.get("row") or md.get("seat_role"),
             "line": vocab.line_of(md), "leg": leg, "title": s.get("title"),
             "created": (t.get("created") or 0) / 1000 or None, "last_input": md.get("last_input"),
             "recency": (t.get("updated") or 0) / 1000 or None, "archived": 0,
-            "busy": 1 if s.get("id") in active else 0, "facts": dict(s)}
+            "busy": 1 if s.get("id") in active else 0, "facts": dict(s)})
 
 
 # the host's stored native facts an Antigravity row keeps verbatim (its card's names), with their freshness
@@ -2538,7 +2598,7 @@ AGY_FACTS = ("execution_id", "owner", "durability", "state", "phase", "delivery_
 #   id=engine-meta@_antigravity_row,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One host AgyCard as Meta's session row (Neon Piece 1 IA22MR §3.3): its relationships through rules.agy_session (the one vocabulary: program, socket, parent, kind, standing_role, role, stamped line and leg, title), backend antigravity, its newest input and recency; its card/1 projected by part 2's from_neon_body (version, card_version, card_pending: a pending or behind card reads unknown) and kept as facts.card1 (its turn block with boundary_at included), busy its reading; its facts also keep the stored native facts verbatim (owner, durability, state, occupied, own turn, tasks, pending inputs, the stored delivery summary, terminal_error, reasons, native id, generation, the stored context report) with their freshness (agy_version, updated_at: a card grows no fresher by being read) and the launch boundary a watch checks a Result against (the socket as launched, the first input, result_boundary).,
+#   comment=Map a stored Neon row through the part-2 card adapter and shared lifecycle derivation with bracketed socket identity. Keep native facts, context, launch boundary and card provenance; an absent unoccupied done or attention owner is closed and resumable, forgotten is ended, and a pending or behind card remains unknown.,
 # ]
 def _antigravity_row(card: dict, *, store_identity=None) -> dict:
     s = rules.agy_session(card)
@@ -2549,7 +2609,8 @@ def _antigravity_row(card: dict, *, store_identity=None) -> dict:
     card1 = _stored(session_card.from_neon_body(card, version=card.get("version"),
                                                 card_version=card.get("card_version"),
                                                 card_pending=card.get("card_pending"), store_identity=store_identity))
-    return {"id": card.get("id"), "backend": "antigravity", "socket": _core(card.get("socket") or md.get("socket")),
+    return _lifecycle({"id": card.get("id"), "backend": "antigravity",
+            "socket": index.socket_handle(_core(card.get("socket") or md.get("socket"))),
             "parent": md.get("parent_seat"), "launched_by": labels.get("launched_by"),
             "kind": md.get("kind") or card.get("kind"), "role": labels.get("row") or labels.get("seat_role"),
             "line": vocab.line_of(labels), "leg": leg,
@@ -2557,7 +2618,7 @@ def _antigravity_row(card: dict, *, store_identity=None) -> dict:
             "last_input_at": card.get("last_input_at"), "recency": card.get("recency"),
             "archived": 1 if card.get("archived") else 0, "busy": 1 if rules.reading(card1) == "busy" else 0,
             "facts": {**s, **{k: card.get(k) for k in AGY_FACTS}, "socket": card.get("socket"),
-                      "result_boundary": labels.get("result_boundary"), "card1": card1}}
+                      "result_boundary": labels.get("result_boundary"), "card1": card1}})
 
 
 def _row_of(backend: str, found: dict, active=()) -> dict:
@@ -2649,6 +2710,8 @@ def _location(row: dict) -> str | None:
 def _lifetime(row: dict) -> str:
     """A session's lifetime class (§3.1 of [ap:E7O4O0]): what its start stamped (``vocab.class_of``); a Manager its
     launcher does not stamp reads ``manager`` by its place (Meta's own typed reading, never a title); else ``unknown``."""
+    if row.get("lifetime_class") in session_card.LIFETIME_CLASSES:
+        return row["lifetime_class"]
     found = vocab.class_of(rules.metadata(row.get("facts") or {}) or row.get("facts") or {})
     return "manager" if found == "unknown" and row.get("place") == "MANAGER" else found
 
@@ -2801,15 +2864,50 @@ def _own(row: dict, owner: rules.Owner, holds: str | None = None, watched=()) ->
 def _gone(sid: str, backend: str) -> dict:
     """A session no backend holds now (``sessions(fresh=True)`` of one the index lacks): ended (a gone card), its place
     UNKNOWN."""
-    return {"id": sid, "backend": backend, "place": UNKNOWN, "busy": 0, "archived": 0, "phase": "gone",
-            "facts": {"card1": _gone_card(sid, backend)}}
+    return _lifecycle({"id": sid, "backend": backend, "place": UNKNOWN, "busy": 0, "archived": 0, "phase": "gone",
+                       "facts": {"card1": _gone_card(sid, backend)}})
+
+
+LIFECYCLE_COLUMNS = ("state", "lifetime_class", "state_at", "state_source", "closed_at", "ended_at", "end_reason", "decider")
+
+
+def _lifecycle(row: dict, *, prior=None, now=None, stale=False, fresh_socket_gone=False) -> dict:
+    """The one row derivation for step, backfill, and cold/fresh answers. Unknown never overwrites stored knowledge."""
+    card = _card(row)
+    state, reason = rules.session_state(card, archived=bool(row.get("archived")), fresh_socket_gone=fresh_socket_gone)
+    now = time.time() if now is None else now
+    old = prior or {}
+    if state is None:
+        return {**row, **{key: old.get(key) for key in LIFECYCLE_COLUMNS}}
+    card = card or {}
+    source = {"card_version": card.get("version"), "read_at": now,
+              "store_kind": (card.get("store") or {}).get("kind"),
+              "store_identity": (card.get("store") or {}).get("identity")}
+    if stale:
+        source["stale"] = True
+    close, forgotten = card.get("close") or {}, card.get("forgotten") or {}
+    return {**row, "state": state,
+            "lifetime_class": card.get("class") if card.get("class") in session_card.LIFETIME_CLASSES else None,
+            "state_at": old.get("state_at") if state == old.get("state") and old.get("state_at") is not None else now,
+            "state_source": source, "closed_at": close.get("closed_at"),
+            "ended_at": (old.get("ended_at") or now) if state == "ended" else None,
+            "end_reason": reason, "decider": forgotten.get("decider") or close.get("decider") or (
+                _close_fact(row)["decider"] if state in ("closed", "ended") else None)}
+
+
+def _lifecycle_read(row: dict, coverage: dict) -> str | None:
+    """Answer-time unknown masks retained lifecycle when its backend or card cannot answer."""
+    entry = coverage.get(_backend(row))
+    if is_silent(entry) or is_not_offered(entry) or rules.session_state(_card(row))[0] is None:
+        return None
+    return row.get("state")
 
 
 # @beacon[
 #   id=engine-meta@_reading,
 #   slice_labels=opc-seat-lifecycle,opc-program-core,opc-addressing,
 #   kind=ast,
-#   comment=Meta's reading of one session row (P3 Y1I5DT E2.1): its card/1 (facts.card1) through rules.reading, the one table over phase(card), for every runtime; its backend silent in this answer's coverage (or the antigravity feed not offered) stalls the card's writer, so it reads UNKNOWN; a row with no card reads UNKNOWN; the watches a done host session owns read waiting. Its time: busy since the row was written, else its last turn end.,
+#   comment=Preserve the legacy Reading alongside additive lifecycle fields: card phase through rules.reading, never the stored lifecycle as a second phase map. Silent or unoffered backend and missing card read UNKNOWN; a done host owning watches reads waiting. Its clock remains the row write or last turn end.,
 # ]
 def _reading(row: dict | None, coverage: dict | None = None) -> Reading:
     if not row:
