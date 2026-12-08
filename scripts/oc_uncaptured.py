@@ -36,6 +36,9 @@ DEFAULT_LEDGER = Path.home() / ".local/state/opencode-companion/usage.sqlite"
 OPENCODE_ID = re.compile(rb"ses_[0-9a-f]{12}[A-Za-z0-9]{14}")
 CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]|^([A-Z0-9]{6})$")
 STALE_SLACK_S = 60.0
+DEFAULT_SHOW = 20
+RECENT_WINDOW_S = 86400.0
+WEEK_WINDOW_S = 7 * 86400.0
 CHUNK = 8 << 20
 _MASK48 = (1 << 48) - 1
 
@@ -195,23 +198,61 @@ def uncaptured(ledger: Path, history: Path, backends: tuple[str, ...], scan: lis
     return {"ledger": str(ledger), "history": str(history), "horizons": horizons, "rows": out}
 
 
-def render(report: dict) -> str:
+def _row_ts(row: dict) -> float | None:
+    return row.get("last") if row.get("last") is not None else row.get("first")
+
+
+def render(report: dict, *, show_all: bool = False, limit: int = DEFAULT_SHOW, now: float | None = None) -> str:
+    from oc_common import cap_list
     rows = report["rows"]
-    lines = ["Conversations 📦 History does not hold: never archived, archived before their last activity,"
-             " or (from --scan) named in files that neither database knows. Read-only; times Eastern."]
+    ref_now = dt.datetime.now().timestamp() if now is None else now
+    lines = ["Conversations 📦 History does not hold (read-only; times Eastern):"]
     for backend, h in report["horizons"].items():
         lines.append(f"  {backend}: ledger {h['ledger_sessions']} sessions, last call {_et(h['ledger_last_call'])} · "
                      f"History {h['history_sessions']} conversations, newest activity {_et(h['history_newest_activity'])}")
     counts = {k: sum(1 for r in rows if r["class"] == k) for k in ("never", "stale", "named")}
-    lines.append(f"  {len(rows)} listed: {counts['never']} never in History · {counts['stale']} History copy older"
-                 f" than the last call · {counts['named']} named only")
-    groups: dict = {}
+    by_backend = {}
     for r in rows:
+        by_backend[r["backend"]] = by_backend.get(r["backend"], 0) + 1
+    bk_txt = (" (" + " · ".join(f"{b} {n}" for b, n in sorted(by_backend.items())) + ")" if by_backend else "")
+    lines.append(f"  {len(rows)} uncaptured{bk_txt}: {counts['never']} never · {counts['stale']} stale · "
+                 f"{counts['named']} named")
+    if rows:
+        lt_24h = d1_7 = gt_7d = no_ts = 0
+        for r in rows:
+            ts = _row_ts(r)
+            if ts is None:
+                no_ts += 1
+            elif ref_now - ts < RECENT_WINDOW_S:
+                lt_24h += 1
+            elif ref_now - ts < WEEK_WINDOW_S:
+                d1_7 += 1
+            else:
+                gt_7d += 1
+        lines.append(f"  by age: <24h {lt_24h} · 1–7d {d1_7} · >7d {gt_7d} · no timestamp {no_ts}")
+    cap = None
+    if show_all or not rows:
+        shown = rows
+    else:
+        urgent = [r for r in rows if r["class"] == "stale" or (_row_ts(r) is not None and ref_now - _row_ts(r) < RECENT_WINDOW_S)]
+        urgent_ids = {id(r) for r in urgent}
+        older = sorted((r for r in rows if id(r) not in urgent_ids),
+                       key=lambda r: (_row_ts(r) is not None, _row_ts(r) or 0.0, r["id"]), reverse=True)
+        rem = max(0, limit - len(urgent))
+        kept_older, cap = cap_list(older, rem, flag="--all", noun="older sessions")
+        shown = sorted(urgent, key=lambda r: (_row_ts(r) is not None, _row_ts(r) or 0.0, r["id"]), reverse=True) + kept_older
+    totals_by_prog: dict = {}
+    for r in rows:
+        totals_by_prog[r["program"]] = totals_by_prog.get(r["program"], 0) + 1
+    groups: dict = {}
+    for r in shown:
         groups.setdefault(r["program"], []).append(r)
     for core, members in groups.items():
         name = next((m["program_name"] for m in members if m["program_name"]), None)
         head = f"[ap:{core}]" + (f" {name}" if name else "") if core else "(no program recorded)"
-        lines.append(f"\n{head} · {len(members)}")
+        total = totals_by_prog.get(core, len(members))
+        count_txt = f"{len(members)}" if len(members) == total else f"{len(members)}/{total}"
+        lines.append(f"\n{head} · {count_txt}")
         for m in members:
             history = ("History " + _et(m["history_as_of"]) + (" (trimmed)" if m["trimmed"] else "")
                        if m["history_as_of"] else "no History copy")
@@ -225,6 +266,8 @@ def render(report: dict) -> str:
             if m["title"]:
                 bits.append(m["title"][:80])
             lines.append("  " + " · ".join(str(b) for b in bits))
+    if cap:
+        lines.append("\n" + cap)
     return "\n".join(lines)
 
 
@@ -239,6 +282,7 @@ def main(argv=None) -> int:
                         help="also list OpenCode ids named in these files or folders (repeatable; read-only)")
     parser.add_argument("--skip", action="append", default=[], metavar="TEXT", help="skip scanned paths containing TEXT")
     parser.add_argument("--scan-newer", help="scan only files modified at or after this time (ISO; naive = Eastern)")
+    parser.add_argument("--all", action="store_true", help="list every uncaptured session without the default cap")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
     if args.history is None:
@@ -251,7 +295,7 @@ def main(argv=None) -> int:
     except (FileNotFoundError, sqlite3.Error, ValueError) as error:
         print(f"oc.sh uncaptured: {error}", file=sys.stderr)
         return 2
-    print(json.dumps(report, indent=1, ensure_ascii=False) if args.json else render(report))
+    print(json.dumps(report, indent=1, ensure_ascii=False) if args.json else render(report, show_all=args.all))
     return 0
 
 
