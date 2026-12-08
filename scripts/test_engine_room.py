@@ -379,8 +379,8 @@ def test_room_fresh_program_sessions_keep_three_runtime_membership_and_metadata(
     feeds["claude"].put(claude_card(C, program=P, kind="helper"))
     host.put(N, program=P, role="conductor", phase="running", owner="owned", occupied=True,
              labels={"program": P, "kind": "conductor"})
-    feeds["opencode"].put({"id": "ses_fresh", "title": "A worker", "metadata": {"kind": "seat", "program": P},
-                           "time": {"created": T0 * 1000, "updated": T0 * 1000}})
+    feeds["opencode"].write({"id": "ses_fresh", "title": "A worker", "metadata": {"kind": "seat", "program": P},
+                             "time": {"created": T0 * 1000, "updated": T0 * 1000}})
     room = Room.over(store, meta=meta, seats=seats, clock=lambda: T0)
     result = room.program(P, sessions=True, fresh=True)
     assert result["ok"], result
