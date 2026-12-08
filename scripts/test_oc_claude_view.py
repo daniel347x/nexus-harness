@@ -134,14 +134,42 @@ class Transcript(unittest.TestCase):
                     C.messages(WORKER)
 
 
+def card_row(row):
+    """Real Catalog flat card row built through card_writer.claude_card (no private phase tree)."""
+    from claude_headless.card_writer import claude_card
+    resident = int(row.get("owner") in ("host", "draining"))
+    card1 = claude_card(row, live=(resident, None, 0, None))
+    return {**row, "id": row["execution_id"], "card1": card1, "version": 1,
+            "record_rowid": 1, "session_rowid": 1, "resident": resident, "settled_at": None,
+            "writer": {"tick_age_ms": 1, "stalled": False}}
+
+
+class CardHost:
+    """Offline host fixture serving paged list summaries plus batched inventory(by='ids', fields='card')."""
+
+    def __init__(self, rows, *, strict_list=False):
+        self.rows, self.strict_list, self.calls = rows, strict_list, []
+
+    def call(self, method, *, wait=None, **params):
+        self.calls.append((method, params))
+        assert wait is False                                # a view: one fast attempt, never a wait
+        if method == "list":
+            if self.strict_list:
+                assert params == {"summary": True, "all": True, "paged": True, "cursor": None}
+            return self.rows
+        if method == "inventory":
+            assert params.get("by") == "ids" and params.get("fields") == "card"
+            wanted = set(params.get("value") or ())
+            matched = [card_row(r) for r in self.rows
+                       if isinstance(r, dict) and r.get("execution_id") in wanted]
+            return {"rows": matched, "has_more": False, "cursor": None, "store": "fixture", "version": 1,
+                    "writer": {"tick_age_ms": 1, "stalled": False}}
+        raise AssertionError(f"unexpected host method: {method}")
+
+
 class Inventory(unittest.TestCase):
     def host(self, rows):
-        class Host:
-            def call(self, method, *, wait=None, **params):
-                assert method == "list" and wait is False           # a view: one fast attempt, never a wait
-                assert params == {"summary": True, "all": True, "paged": True, "cursor": None}
-                return rows
-        return Host()
+        return CardHost(rows, strict_list=True)
 
     def test_records_become_sessions_with_launch_label_links(self):
         rows = [record(CONDUCTOR, labels={"title": "[ap:PROG01]-001 · Real name", "kind": "conductor",
@@ -153,8 +181,10 @@ class Inventory(unittest.TestCase):
                 record(SUCCESSOR, pending_escalations=["inc-1"]),
                 record("cc-44444444-4444-4444-8444-444444444444", role="Manager", agent=None, labels={}, program=None),
                 {"execution_id": "ses_not_claude"}]
-        inv = C.inventory(self.host(rows))
+        h = self.host(rows)
+        inv = C.inventory(h)
         self.assertTrue(inv["ok"])
+        self.assertEqual([m for m, _ in h.calls], ["list", "inventory"])  # batched card read; zero per-row session RPCs
         by = {s["id"]: s for s in inv["sessions"]}
         self.assertEqual(set(by), {CONDUCTOR, WORKER, SUCCESSOR, "cc-44444444-4444-4444-8444-444444444444"})
         self.assertEqual(inv["status"], {CONDUCTOR: "busy", WORKER: "bg-wait"})
@@ -166,7 +196,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual((c["time"]["created"], c["time"]["updated"]), (T0 * 1000, (T0 + 50) * 1000))
         self.assertEqual((w["metadata"]["conductor_sid"], w["metadata"]["socket"], w["metadata"]["quick"]),
                          (CONDUCTOR, "[ap:SOCK01]", True))
-        self.assertEqual(C.phase_note(w), "claude: 1 background task(s)")
+        self.assertEqual(C.phase_note(w), "claude: 1 background task running")
         self.assertIn("needs attention", C.phase_note(by[SUCCESSOR]))
         self.assertNotIn(SUCCESSOR, inv["status"])
         manager = by["cc-44444444-4444-4444-8444-444444444444"]
@@ -218,10 +248,7 @@ def claude_inventory():
                    labels={"title": "[ap:PROG01]-002 ▸ ⚡ quick worker · [ap:SOCK01]", "kind": "seat", "quick": True,
                            "conductor_id": SUCCESSOR})]
 
-    class Host:
-        def call(self, method, **params):
-            return rows
-    return C.inventory(Host())
+    return C.inventory(CardHost(rows))
 
 
 HISTORIES = {
@@ -252,7 +279,7 @@ class Boom(unittest.TestCase):
         self.assertIn("Handed off to -002.", out)
         self.assertIn("+1 wake-ups after handoff", out)
         self.assertNotIn("late wake-up text", out)
-        self.assertIn("  -002 · cc-22222222 · bg-wait · current · claude: 1 background task(s)", out)
+        self.assertIn("  -002 · cc-22222222 · bg-wait · current · claude: 1 background task running", out)
         self.assertIn("[asst] Resumed as -002; waiting.", out)
         self.assertNotIn("Ignition two", out)
         self.assertIn("cc-33333333 · finished/idle · quick-opus55-xhigh", out)
@@ -285,7 +312,7 @@ class Boom(unittest.TestCase):
         code, out = self.run_view(recent=1)
         self.assertEqual(code, 0)
         self.assertIn("  cc-22222222 · bg-wait · conductor · anthropic/claude-opus-5-5#xhigh · "
-                      "-002 · claude: 1 background task(s)", out)
+                      "-002 · claude: 1 background task running", out)
         code, out = self.run_view(sid=["cc-33333333"])
         self.assertEqual(code, 0)
         self.assertIn(f"sid={WORKER}  status=idle", out)
@@ -324,7 +351,7 @@ class PeekAndSearch(unittest.TestCase):
             self.assertEqual(asyncio.run(oc_peek.run(args)), 0)
         out = buf.getvalue()
         self.assertIn(f"sid={SUCCESSOR}  agent=conductor  status=bg-wait  messages=2", out)
-        self.assertIn("claude: 1 background task(s)", out)
+        self.assertIn("claude: 1 background task running", out)
         self.assertIn('#1', out)
         self.assertIn("Resumed as -002; waiting.", out)
 
@@ -358,14 +385,11 @@ class PeekAndSearch(unittest.TestCase):
                 record(stranger, role="worker", agent="quick-opus55-max", program=None,
                        labels={"title": "notes on [ap:PROG01] for the Manager"})]
 
-        class Host:
-            def call(self, method, **params):
-                return rows
         meta = meta_over(claude=[card(CONDUCTOR, title="[ap:PROG01]-001 · Real name", role="conductor"),
                                  card(helper, title="helper · reads logs", parent=CONDUCTOR, role="helper"),
                                  card(stranger, program=None, title="notes on [ap:PROG01] for the Manager")])
         args = argparse.Namespace(sid=None, program="[ap:PROG01]", title=None, agent=None, since=None)
-        with patch("oc_claude_view.inventory", return_value=C.inventory(Host())), \
+        with patch("oc_claude_view.inventory", return_value=C.inventory(CardHost(rows))), \
                 patch.object(oc_meta, "open_meta", lambda **_: meta), contextlib.redirect_stdout(io.StringIO()):
             admitted = oc_search.claude_sessions(args)
         self.assertEqual(sorted(admitted), sorted([CONDUCTOR, helper]))

@@ -185,23 +185,40 @@ def test_native_rearm_follows_admitted_continuation_after_collecting_an_older_pl
     assert waited == [None, continuation] and host.sent == []
 
 
+class ForkManagerHost(ManagerHost):
+    """ManagerHost plus exact execution_id select used by seat_turn._stored_evidence."""
+
+    def call(self, method, **params):
+        if params.get("operation") == "select" and params.get("by") == "execution_id":
+            self.calls.append(("select", copy.deepcopy(params)))
+            row = self.records.get(params["value"])
+            return {"store": "fixture store", "rows": [row] if row is not None else [], "has_more": False}
+        return super().call(method, **params)
+
+
 def test_targeted_native_turn_wait_does_not_collect_an_older_settled_card(monkeypatch, capsys):
-    host = ManagerHost(manager_record(
+    host = ForkManagerHost(manager_record(
         id=EID2, execution_id=EID2, last_input_uuid=str(uuid.uuid4()),
         delivery={"required_incomplete": False, "complete": True, "results": []}))
     mid = str(uuid.uuid4())
-    monkeypatch.setattr(oc_agy, "_turn_end", lambda *a, **k: SimpleNamespace(phase="done"))
     clock = [0]
     reply = {"completed": False, "text": None}
     monkeypatch.setattr(oc_agy, "turn_reply", lambda h, eid, target: reply.copy())
+    original = host.call
+    holds = []
 
-    def sleep(seconds):
-        clock[0] += seconds
-        reply.update(completed=True, text="The requested turn's reply.")
+    def call(method, **params):
+        if params.get("operation") == "changes":
+            holds.append(params.get("hold_ms"))
+            clock[0] += 5
+            reply.update(completed=True, text="The requested turn's reply.")
+            host.version += 1
+        return original(method, **params)
+    host.call = call
     final = []
     assert oc_agy.wait_turn(EID2, host=host, max_s=10, message_uuid=mid, result_text=final,
-                            sleep=sleep, clock=lambda: clock[0]) == 0
-    assert final == ["The requested turn's reply."] and clock[0] == 5
+                            clock=lambda: clock[0]) == 0
+    assert final == ["The requested turn's reply."] and clock[0] == 5 and len(holds) == 1
     assert "✅" not in capsys.readouterr().out
 
 
@@ -209,14 +226,13 @@ def test_targeted_native_turn_wait_does_not_collect_an_older_settled_card(monkey
 def test_native_bell_uses_real_turn_wait_without_an_early_success_announcement(
         monkeypatch, native_bell, capsys, reported):
     mid = str(uuid.uuid4())
-    host = ManagerHost(manager_record(
+    host = ForkManagerHost(manager_record(
         id=EID2, execution_id=EID2, last_input_uuid=mid,
         labels={"fork_source": "manager"}, hook_coverage={"state": "observed", "counts": {"PreToolUse": 1}},
         delivery={"complete": True, "required_incomplete": False, "results": []}))
     host.replies[(EID2, mid)] = {"completed": True,
                                 "text": native_bell if reported else "**Reading plan (Round 1):**"}
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
-    monkeypatch.setattr(oc_agy, "_owned_watches", lambda _: 0)
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=0, caller=None) == (0 if reported else 4)
     output = capsys.readouterr().out
     assert "✅" not in output and f"{EID2} done" not in output
@@ -225,7 +241,7 @@ def test_native_bell_uses_real_turn_wait_without_an_early_success_announcement(
 
 def test_real_native_turn_wait_continues_plan_only_fork_to_its_report(monkeypatch, native_bell, capsys):
     mid = str(uuid.uuid4())
-    host = ManagerHost(manager_record(
+    host = ForkManagerHost(manager_record(
         id=EID2, execution_id=EID2, last_input_uuid=mid,
         labels={"kind": "fork", "fork_source": "manager"},
         hook_coverage={"state": "observed", "counts": {"PreToolUse": 0}},
@@ -238,10 +254,10 @@ def test_real_native_turn_wait_continues_plan_only_fork_to_its_report(monkeypatc
         if params.get("operation") == "send":
             host.replies[(EID2, params["message_uuid"])] = {"completed": True, "text": native_bell}
             host.records[EID2]["hook_coverage"]["counts"]["PreToolUse"] = 3
+            host.version += 1
         return answer
     host.call = call
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
-    monkeypatch.setattr(oc_agy, "_owned_watches", lambda _: 0)
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == 0
     assert len(host.sent) == 1
     output = capsys.readouterr().out
@@ -249,13 +265,13 @@ def test_real_native_turn_wait_continues_plan_only_fork_to_its_report(monkeypatc
     assert f"✅ {EID2} done" not in output and native_bell in output
 
 
-def test_claude_final_text_collection_leaves_report_success_to_the_fork_bell(monkeypatch):
+def test_claude_final_text_collection_leaves_report_success_to_the_fork_bell(monkeypatch, tmp_path):
     import oc_claude
-    from seat_turn import TurnEnd
+    from test_oc_claude import FakeHost, done_receipt, live
     eid = "cc-12345678-1234-4234-8234-123456789abc"
-    record = {"labels": {"fork_source": "manager"}, "generation": 1}
-    monkeypatch.setattr(oc_claude, "_read_turn", lambda *a, **k: TurnEnd(
-        "done", evidence={"record": record, "result": {"result": "A reading plan."}}))
+    host = FakeHost(tmp_path, live(1, execution_id=eid, native_uuid=eid[3:],
+                                   labels={"fork_source": "manager"}))
+    done_receipt(host, eid, text="A reading plan.")
     monkeypatch.setattr(oc_claude, "describe", lambda _: "test worker")
     monkeypatch.setattr(oc_claude, "_quota", lambda *a: "Quota fixture.")
     monkeypatch.setattr(oc_claude, "fork_cache", lambda _: None)
@@ -263,7 +279,7 @@ def test_claude_final_text_collection_leaves_report_success_to_the_fork_bell(mon
     monkeypatch.setattr(oc_claude, "_escalation_lines", lambda *a: [])
     monkeypatch.setattr(oc_claude, "_result_lines", lambda *a: [])
     output, final = [], []
-    assert oc_claude.wait(eid, host=object(), max_s=0, out=output.append, result_text=final) == 0
+    assert oc_claude.wait(eid, host=host, max_s=0, out=output.append, result_text=final) == 0
     assert final == ["A reading plan."]
     assert "turn ended" in output[0] and "✅" not in output[0] and "done" not in output[0]
 

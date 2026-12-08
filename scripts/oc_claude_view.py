@@ -64,11 +64,85 @@ def _ms(epoch) -> int:
 from engine.meta import rules as meta_rules  # noqa: E402
 
 
-def _turn_info(record: dict) -> tuple[str, list[str], tuple[str, ...]]:
-    """``(turn.phase, reasons, busy_kinds)`` from the list record alone via ``seat_turn.turn_end``."""
+def _watched_counts(ids: list[str]) -> dict[str, int]:
+    """Batch-read Program Core's open-watch counts once per inventory (never N SQLite opens)."""
+    if not ids:
+        return {}
+    try:
+        from engine.meta import index
+        from engine.store import Store
+        with Store.reader() as store:
+            out: dict[str, int] = {}
+            for sid in ids:
+                row = index.session(store, sid) or {}
+                count = (row.get("facts") or {}).get("watched")
+                if type(count) is int and count > 0:
+                    out[sid] = count
+            return out
+    except Exception:  # noqa: BLE001 — unreadable engine store degrades to 0 watches, matching seat_turn._watched
+        return {}
+
+
+def _cards_for_inventory(call, eids: list[str]) -> tuple[dict[str, dict] | None, str | None]:
+    """Batch-read stored ``card/1`` rows for ``eids`` on the same host (1 paged question per 500 ids, zero per-row
+    ``session`` RPCs). Returns ``(cards, None)`` on success, ``(None, None)`` when the host does not answer
+    ``inventory(fields='card')`` (stub/older host), or ``({}, reason)`` on a live read error so callers fail closed
+    without an N-RPC storm."""
+    from claude_headless.catalog import QuestionRefused
+    from claude_headless.client import HostError, ask_inventory
+    from claude_headless.errors import QUESTION_REFUSED, UNKNOWN_METHOD, error_code
+    import oc_backend
+    import seat_turn
+    import session_card
+    if not eids:
+        return {}, None
+    cards: dict[str, dict] = {}
+    for i in range(0, len(eids), 500):
+        batch = eids[i:i + 500]
+        cursor, seen = None, set()
+        while True:
+            try:
+                page = (ask_inventory(call, "ids", batch, fields="card") if cursor is None
+                        else ask_inventory(call, "ids", batch, fields="card", cursor=cursor))
+            except (QuestionRefused, AssertionError, TypeError, KeyError):
+                return None, None
+            except (HostError, oc_backend.SeatError) as error:
+                if error_code(error) in (UNKNOWN_METHOD, QUESTION_REFUSED):
+                    return None, None
+                return {}, f"stored card read unavailable ({str(error).splitlines()[0][:160]})"
+            if not isinstance(page, dict) or page.get("fallback"):
+                return None, None
+            store_id = page.get("store")
+            page_writer = page.get("writer")
+            for row in page.get("rows") or ():
+                if not isinstance(row, dict):
+                    continue
+                eid = row.get("id") or row.get("execution_id")
+                if not is_claude_id(eid):
+                    continue
+                projected = session_card.from_claude_row(row, store_identity=store_id)
+                cards[eid] = seat_turn._writer(projected, row.get("writer") or page_writer)
+            if not page.get("has_more"):
+                break
+            cursor = page.get("cursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                return {}, "stored card pagination made no progress"
+            seen.add(cursor)
+    return cards, None
+
+
+def _turn_info(record: dict, *, card: dict | None = None, watched: int = 0,
+               host=None) -> tuple[str, list[str], tuple[str, ...]]:
+    """``(turn.phase, reasons, busy_kinds)`` from ``card/1`` via ``seat_turn`` (without per-row host polls when a
+    stored card is supplied)."""
     import seat_turn
     try:
-        turn = seat_turn.turn_end(record["execution_id"], record=record)
+        if isinstance(card, dict) and card.get("format") == "card/1":
+            turn = seat_turn._card_turn(card, watched=watched)
+        elif isinstance(record, dict) and record.get("format") == "card/1":
+            turn = seat_turn._card_turn(record, watched=watched)
+        else:
+            turn = seat_turn.turn_end(record["execution_id"], host=host, record=record)
     except Exception as e:  # noqa: BLE001 — one malformed record never hides the others
         return "unknown", [f"phase unreadable ({type(e).__name__})"], ()
     kinds = tuple((turn.evidence or {}).get("busy_kinds") or ())
@@ -273,7 +347,7 @@ def selected_rows(call, *, live=False, window_days=None, programs=(), ids=(), fa
 #   id=oc-claude-view@inventory,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Claude sessions as OpenCode-shaped sessions plus the live-status map of those same records. Bare it keeps today's any-age read (v1 list all) for the callers no line owns; with selectors it asks only what they name (v1 live, v1 window_days, inventory by program, inventory by ids). An unreachable or missing host is ok False with a note, never "no Claude sessions" — a live generation can outlive its host.,
+#   comment=Claude sessions as OpenCode-shaped sessions plus the live-status map derived from batched stored card/1 rows (inventory by ids, fields=card) on the same host connection through session_card and seat_turn._card_turn, with one batched Program Core watch-count read and zero per-row session RPCs. Bare it keeps today's any-age read (v1 list all) for callers no line owns; with selectors it asks only what they name (v1 live, v1 window_days, inventory by program, inventory by ids). An unreachable or missing host is ok False with a note, never "no Claude sessions" — a live generation can outlive its host.,
 # ]
 def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), faults=False, prefixes=(),
               families=()) -> dict:
@@ -283,7 +357,9 @@ def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), f
     name (selected_rows: `live`, `window_days`, `programs`, `ids`, `faults`, `prefixes`, their union, and with
     `families` every session beneath them). ok False = the host did not answer: its
     sessions are UNKNOWN, not absent. That holds for a missing socket too — a live generation can outlive its host
-    (§10.3). Each session dict also carries `claude: {phase, reasons}`; host_record() keeps each row read."""
+    (§10.3). Live phases come from one batched `inventory(by='ids', fields='card')` pass on the same host connection
+    (zero per-row `session` RPCs). Each session dict also carries `claude: {phase, reasons}`; host_record() keeps each
+    row read."""
     import oc_backend
     from claude_headless.client import HostError, list_all
     try:
@@ -297,13 +373,23 @@ def inventory(host=None, *, live=False, window_days=None, programs=(), ids=(), f
     except (oc_backend.SeatError, HostError) as e:
         return {"ok": False, "sessions": [], "status": {},
                 "note": f"Claude host unavailable ({str(e).splitlines()[0][:160]}); Claude sessions UNKNOWN"}
+    valid = [record for record in (rows if isinstance(rows, list) else [])
+             if isinstance(record, dict) and is_claude_id(record.get("execution_id"))]
+    eids = [record["execution_id"] for record in valid]
+    cards, card_error = _cards_for_inventory(call, eids)
+    watched = _watched_counts(eids) if cards is not None and not card_error else {}
     sessions, status = [], {}
-    for record in rows if isinstance(rows, list) else []:
-        if not isinstance(record, dict) or not is_claude_id(record.get("execution_id")):
-            continue
-        _records[record["execution_id"]] = record
+    for record in valid:
+        eid = record["execution_id"]
+        _records[eid] = record
         s = meta_rules.session_of(record)
-        phase, reasons, busy_kinds = _turn_info(record)
+        if card_error:
+            phase, reasons, busy_kinds = "unknown", [card_error], ()
+        elif cards is not None:
+            phase, reasons, busy_kinds = _turn_info(
+                record, card=cards.get(eid), watched=watched.get(eid, 0), host=host)
+        else:
+            phase, reasons, busy_kinds = _turn_info(record)
         s["claude"] = {"phase": phase, "reasons": list(reasons), "busy_kinds": list(busy_kinds)}
         token = status_token(phase, reasons, busy_kinds=busy_kinds)
         if token:

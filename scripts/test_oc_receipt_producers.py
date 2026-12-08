@@ -246,7 +246,8 @@ def test_producer_oc_seat_quick_dispatch_and_fork_retag_failure_emit_receipts(ca
         "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
         "metadata": {"program": "[ap:PROG01]", "socket": "[ap:BASE01]"},
     })
-    monkeypatch.setattr(oc_seat, "_turn_end", lambda b: SimpleNamespace(phase="done", word="done", reasons=[]))
+    import seat_turn
+    monkeypatch.setattr(seat_turn, "turn_end", lambda b, **k: seat_turn.TurnEnd("done"))
     monkeypatch.setattr(oc_seat, "conductor_of", lambda p: None)
     monkeypatch.setattr(oc_seat, "socket_title", lambda *a, **k: "job")
     monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda s: None)

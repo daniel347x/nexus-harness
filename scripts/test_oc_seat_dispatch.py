@@ -344,13 +344,30 @@ def test_the_cli_requires_agent_socket_and_program():
         assert e.value.code == 2
 
 
+def _seed_opencode_card(monkeypatch, sid, session, msgs, *, card_msgs=None):
+    import time
+    import oc_client
+    from engine.meta import index
+    from engine.meta.opencode import observe
+    from engine.store import Store
+    observed = observe(session, active=False, inbox=lambda: [],
+                       messages=lambda: list(card_msgs if card_msgs is not None else msgs),
+                       shells=lambda: [])
+    with Store.open() as store:
+        index.ensure(store)
+        with store.write("meta") as tx:
+            index.put_sessions(tx, [{"id": sid, "backend": "opencode", "facts": {**session, "card1": observed.card}}])
+            index.set_cursor(tx, "opencode", 1, now=time.time())
+    monkeypatch.setattr(oc_client, "oc_messages", lambda s: [dict(m) for m in msgs])
+
+
 def test_wait_on_a_fresh_opencode_seat_makes_no_cache_claim(monkeypatch):
     turn = {"type": "assistant", "id": "msg_1", "time": {"completed": 1}, "cost": 0.01,
             "tokens": {"input": 10, "output": 5, "reasoning": 0, "cache": {"read": 0, "write": 100}},
             "content": [{"type": "text", "text": "SEAT DONE"}]}
     session = {"id": "ses_f", "metadata": {"kind": "seat", "fresh": True}, "time": {"created": 0}}
-    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("done", [turn], ""))
+    _seed_opencode_card(monkeypatch, "ses_f", session, [turn],
+                        card_msgs=[turn, {"type": "idle", "outcome": "succeeded"}])
     monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
     monkeypatch.setattr(oc_seat, "oc_request", lambda method, path, *a: (200, session))
     monkeypatch.setattr(oc_seat, "split_session_turns", lambda s, msgs: (msgs, []))
@@ -377,8 +394,7 @@ def test_opencode_wait_uses_the_native_end_without_binding_prompt_words(
         {"type": "idle", "outcome": outcome, "error": idle_error},
     ]
     session = {"id": "ses_answer", "metadata": {"kind": "seat", "fresh": True}, "time": {"created": 0}}
-    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("done", turns, ""))
+    _seed_opencode_card(monkeypatch, "ses_answer", session, turns)
     monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
     monkeypatch.setattr(oc_seat, "oc_request", lambda method, path, *a: (200, session))
     monkeypatch.setattr(oc_seat, "split_session_turns", lambda s, msgs: ([m for m in msgs if m.get("id") == "reply"], []))

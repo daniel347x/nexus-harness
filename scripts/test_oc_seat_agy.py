@@ -36,6 +36,25 @@ class RecordingHost:
         self.lose_send = self.lose_launch = False
         self.setup = True
         self.socket_note = "Task\n\n## Result\nThe fake job landed.\n"
+        self.version = 1
+
+    def _card_row(self, eid):
+        from test_turn_end_on_card import phase_card
+        row = self.rows[eid]
+        phase = row.get("phase") or "unknown"
+        card = phase_card(phase, "neon", eid)
+        if phase == "unknown":
+            card["process"]["state"] = "unknown"
+        elif row.get("owner") == "gone" and phase != "gone":
+            card["process"]["state"] = "absent"
+        elif row.get("owner") == "unknown":
+            card["process"]["state"] = "unknown"
+        card["generation"] = row.get("generation")
+        card["native_id"] = row.get("native_session_id")
+        card["episode"]["input"] = row.get("last_input_uuid")
+        if row.get("delivery_attention"):
+            card["faults"] = [*card.get("faults", []), {"code": "delivery_incomplete", "detail": None}]
+        return {**row, "id": eid, "card1": card, "version": self.version, "card_version": self.version}
 
     def call(self, method, **params):
         assert method == "antigravity"
@@ -77,13 +96,23 @@ class RecordingHost:
                 raise oc_backend.SeatError("The prefix is ambiguous" if matches else "No prefix matches",
                                           code="prefix_ambiguous" if matches else "prefix_not_found")
             return {"execution_id": matches[0]}
-        if op == "changes":  # the stored feed, one page per call
-            assert set(params) == {"since", "limit"}
+        if op == "changes":  # the stored feed, one page per call (both plain and card/1 held calls)
+            assert set(params) <= {"since", "limit", "ids", "hold_ms"}
+            wanted = params.get("ids")
+            if wanted is not None:
+                rows = [self._card_row(i) for i in wanted if i in self.rows]
+                return {"rows": rows, "has_more": False, "store": "fixture",
+                        "version": self.version, "writer": {"tick_age_ms": 1}}
             ids = sorted(self.rows)
             page = ids[params["since"]:params["since"] + params["limit"]]
             more = params["since"] + len(page) < len(ids)
-            return {"rows": [self.rows[i] for i in page], "has_more": more,
-                    "version": params["since"] + len(page) if more else len(ids)}
+            return {"rows": [self._card_row(i) for i in page], "has_more": more, "store": "fixture",
+                    "version": params["since"] + len(page) if more else len(ids), "writer": {"tick_age_ms": 1}}
+        if op == "select":
+            assert params.get("by") == "execution_id"
+            row = self.rows.get(params["value"])
+            return {"rows": [row] if row is not None else [], "has_more": False, "next_after": None,
+                    "version": self.version}
         if op == "list":
             if not params:
                 raise oc_backend.SeatError("An unfiltered list needs a filter", code="unfiltered_list")
@@ -93,6 +122,12 @@ class RecordingHost:
                     (not params.get("execution_ids") or r["execution_id"] in params["execution_ids"])]
             return {"rows": rows, "has_more": False, "next_after": None, "version": 1}
         eid = params["execution_id"]
+        if op == "card":
+            assert set(params) == {"execution_id"}
+            if eid not in self.rows:
+                return None
+            return {"card": self._card_row(eid), "store": "fixture", "version": self.version,
+                    "card_version": self.version, "writer": {"tick_age_ms": 1}}
         if op == "delivery":
             assert set(params) <= {"execution_id", "after", "limit"}
             row = self.rows.get(eid)
@@ -141,6 +176,7 @@ def forbidden(*a, **k):
 def host(monkeypatch):
     fake = RecordingHost()
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: fake)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: fake)
     # Stub only prompt composition on the real module so card_writer's lazy antigravity imports keep working.
     monkeypatch.setattr(_antigravity_mod, "compose_quick_worker_prompt", lambda agent, **kw: {
         "text": "Complete doctrine fixture\nNative overlay fixture\n",
@@ -458,7 +494,7 @@ def test_wrong_receipt_bytes_and_foreign_execution_never_become_success(host):
 def test_host_phase_is_the_one_lifecycle_oracle(host, phase, code):
     eid = launch()
     host.rows[eid]["phase"] = phase
-    assert seat_turn.turn_end(eid, record=host.rows[eid]).phase == phase
+    assert seat_turn.turn_end(eid, host=host).phase == phase
     assert oc_agy.wait(eid, host=host, max_s=0) == code
 
 
@@ -482,7 +518,7 @@ def test_missing_result_unknown_delivery_and_unreadable_host_stay_honest(host, m
     assert oc_agy.wait(eid, host=host, max_s=0) == 4
     host.rows[eid]["delivery"] = None
     assert oc_agy.wait(eid, host=host, max_s=0) == 5
-    host.fail["state"] = oc_backend.SeatError("Host unavailable", 5)
+    host.fail["card"] = oc_backend.SeatError("Host unavailable", 5)
     assert oc_agy.wait(eid, host=host, max_s=0) == 5
     host.fail.clear()
     assert oc_agy.wait("agy-" + str(uuid.uuid4()), host=host, max_s=0) == 1
@@ -853,19 +889,21 @@ def test_p22_agy_seat_state_and_single_read_info(host, capsys):
     assert (doc["schema"], doc["session"], doc["backend"], doc["phase"], doc["live"], doc["owner"],
             doc["delivery_attention"]) == ("seat-state/1", eid, "antigravity", "waiting", True, "owned", True)
 
-    # oc.sh seat info on agy- calls Runtime.state exactly ONCE (no double-read)
+    # oc.sh seat info on agy- reads stored card exactly ONCE and never calls Runtime.state
+    card_before = sum(1 for op, _ in host.calls if op == "card")
     state_before = sum(1 for op, _ in host.calls if op == "state")
     assert oc_seat.main(["info", eid]) == 0
     info_out = capsys.readouterr().out
+    card_after = sum(1 for op, _ in host.calls if op == "card")
     state_after = sum(1 for op, _ in host.calls if op == "state")
-    assert state_after - state_before == 1
+    assert card_after - card_before == 1 and state_after - state_before == 0
     assert info_out.splitlines()[0].startswith(f"⏳ {eid} · waiting · live · antigravity (owner=owned) · delivery_attention")
 
     # Missing exact agy- -> gone (exit 0); unreachable host -> unknown (exit 5)
     missing = "agy-" + str(uuid.uuid4())
     assert oc_seat.main(["state", missing, "--json"]) == 0
     assert json.loads(capsys.readouterr().out.strip())["phase"] == "gone"
-    host.fail["state"] = oc_backend.SeatError("Host down", 5)
+    host.fail["card"] = oc_backend.SeatError("Host down", 5)
     assert oc_seat.main(["state", eid, "--json"]) == 5
     assert json.loads(capsys.readouterr().out.strip())["phase"] == "unknown"
 
