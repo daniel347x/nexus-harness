@@ -245,6 +245,7 @@ def test_runtime_callers_keep_waiting_on_the_same_failed_program_answer(watched_
 
     monkeypatch.setattr(Store, "reader", staticmethod(_reader))
     monkeypatch.setattr(seat_turn, "_stored_evidence", lambda *a, **k: {})
+    monkeypatch.setattr(seat_turn, "_engine_writer", lambda _s: {"tick_age_ms": 1, "stalled": False})
     assert seat_turn.turn_end(C1, record=phase_card("done", "claude", C1)).phase == "waiting"
     assert seat_turn.turn_end(agy, record=phase_card("done", "neon", agy)).phase == "waiting"
-    assert seat_turn.turn_end(sid, record=phase_card("done", "opencode", sid)).phase == "waiting"
+    assert seat_turn.turn_end(sid).phase == "waiting"
