@@ -260,13 +260,13 @@ def test_direct_utility_and_probe_launches_use_registered_vocab():
         "scripts/oc_usage_grok.py": 'vocab.opencode(vocab.Start("probe"))',
         "scripts/oc_warm_handoff_check.py": 'vocab.opencode(vocab.Start("probe"))',
         "scripts/lifecycle_probes/neon_probe.py": 'vocab.antigravity(vocab.Start("probe"',
-        "scripts/lifecycle_probes/neon_read_load.py": 'vocab.antigravity(vocab.Start("probe"))',
+        "scripts/lifecycle_probes/neon_read_load.py": 'vocab.antigravity(vocab.Start("probe"),',
     }
     for relative, spelling in expected.items():
         assert spelling in (ROOT / relative).read_text(encoding="utf-8"), relative
     cache_check = (ROOT / "scripts/oc_cache_check.py").read_text(encoding="utf-8")
     assert "c.oc_fork(" not in cache_check and "fid = fork_session(" in cache_check
-    assert 'vocab.claude(vocab.Start("probe"))' in (
+    assert 'vocab.claude(vocab.Start("probe"),' in (
         ROOT / "scripts/lifecycle_probes/neon_read_load.py").read_text(encoding="utf-8")
 
 
