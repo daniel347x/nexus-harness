@@ -1053,9 +1053,14 @@ def test_report_cli_writes_the_child_then_appends_under_the_stub(
             assert f"Human child {child} is already saved" in captured.err
     else:
         assert not captured.err
-        assert captured.out == RCPT + "\n" + note.removeprefix(stub + "\n\n") + "\n"
-        assert captured.out.splitlines()[:2] == [RCPT, "ROUTE: PROCEED"]
-        assert captured.out.splitlines()[-1] == ("RING: AT END · routine" if forklift else "**Done.**")
+        appended = note.removeprefix(stub + "\n\n")
+        assert appended.splitlines()[0] == "ROUTE: PROCEED"
+        assert appended.splitlines()[-1] == ("RING: AT END · routine" if forklift else "**Done.**")
+        assert captured.out.splitlines() == [
+            f"✅ report appended → {RCPT} · human → {child} · {len(appended.encode('utf-8'))} B",
+            f"Final message: {RCPT} on line 1, then your report.md starting with ROUTE: (fill `For the human → {child}`).",
+        ]
+        assert "ROUTE: PROCEED" not in captured.out and "**Done.**" not in captured.out
 
 
 def test_a_subagent_caller_is_refused(forking):
