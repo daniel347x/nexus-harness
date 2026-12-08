@@ -604,7 +604,7 @@ def _inbox_entry(agent: dict) -> dict:
 #   id=oc-managers@read_standing,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=Seats' one health reading for every standing role, the keeper heartbeat, watch coverage, Dan's waited-on marks and Meta.reaping's queue counts. The Manager directory and its JSON share this snapshot; an unreadable store says why, never covering or an invented empty queue.,
+#   comment=Seats' one health reading for every standing role, each evaluated with the same injectable index holder liveness (the account's own store, never a host read), the keeper heartbeat, watch coverage, Dan's waited-on marks and Meta.reaping's queue counts. The Manager directory and its JSON share this snapshot; an unreadable store says why, never covering or an invented empty queue.,
 # ]
 def read_standing(now=None) -> dict:
     """{"roles": {role: {state, reason, title, session, page, facts}}, "keeper": {pass, at, errors} | None,
@@ -614,23 +614,31 @@ def read_standing(now=None) -> dict:
         from engine.seats import Seats, health as seat_health, policy
         from engine.meta import Meta
         s = Seats.open()
+        meta = Meta(s.store)
         roles = {}
         for name in s.roles.roles:
-            r = s.health(name, now=now)
+            r = s.health(name, now=now, holder_live=meta.holder_live)
             roles[name] = {"state": r.state, "reason": r.reason, "title": r.holder.title if r.holder else None,
                            "session": r.holder.session if r.holder else None,
                            "page": r.holder.page if r.holder else None, "facts": r.facts}
         beat = seat_health.keeper(s.store)
         keeper = {k: beat.get(k) for k in ("pass", "at", "errors")} if beat else None
         return {"roles": roles, "keeper": keeper, "coverage": seat_health.coverage(s.store),
-                "waits": policy.waits(s.store), "reaping": Meta(s.store).reaping(now)}
+                "waits": policy.waits(s.store), "reaping": meta.reaping(now)}
     except Exception as e:  # noqa: BLE001
         return {"error": f"the engine's store could not be read ({str(e)[:160]})"}
 
 
+# @beacon[
+#   id=oc-managers@watch_coverage,
+#   slice_labels=opc-basic,opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=The watch's coverage as the Watch line shows it: Seats' one reading of the watch role (covering while its check-in is not late, the keeper runs and the holder's index liveness is live) and the revision of its last coverage notice. Keeps its nine-key success shape and four-key unread fallback exactly; unknown when not read.,
+# ]
 def watch_coverage(standing: dict | None) -> dict:
     """The watch's coverage as the Watch line shows it: Seats' reading of the watch role (covering while its check-in
-    is not late and the keeper runs) and the revision of its last coverage notice; unknown when not read."""
+    is not late, the keeper runs and its holder is live per the index) and the revision of its last coverage notice;
+    unknown when not read."""
     if not standing or standing.get("error") or "watch" not in (standing.get("roles") or {}):
         return {"health": "unknown", "covering": False, "owner": "primary",
                 "reason": (standing or {}).get("error") or "coverage not read"}
@@ -651,8 +659,9 @@ def keeper_line(standing: dict | None, now=None) -> str | None:
         return f"⚠️  Engine: {(standing or {}).get('error') or 'not read'}"
     beat = standing.get("keeper")
     if beat is None:
-        return ("⚠️  Engine: the engine's keeper has never run on this store: nothing wakes the standing roles' "
-                "duties or sends the inbox's batch (oc.sh engine status; systemctl start oc-engine)")
+        return ("⚠️  Engine: the engine's keeper has never run on this store: every standing role reads unknown and "
+                "nothing wakes the standing roles' duties or sends the inbox's batch (oc.sh engine status; systemctl "
+                "start oc-engine)")
     now = time.time() if now is None else now
     if now - float(beat.get("at") or 0) > STALE_AFTER:
         when = datetime.fromtimestamp(float(beat.get("at") or 0), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
