@@ -492,8 +492,9 @@ def test_idle_queued_delivery_on_real_scratch_host(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- 2. Parked Stop(fullyIdle=false)
 
 def test_parked_stop_fully_idle_false_holds_without_spin_today(tmp_path, monkeypatch):
-    """Today (before leg 4 flips NEON_BG_PROMPT_SUPPORTED=True), a parked Stop(fullyIdle=false) session holds
+    """With NEON_BG_PROMPT_SUPPORTED=False (pre-flag hold / old host), a parked Stop(fullyIdle=false) session holds
     fail-closed on bg_rpc_open with zero SendBusy spin and zero premature sends."""
+    monkeypatch.setattr(session_card, "NEON_BG_PROMPT_SUPPORTED", False)
     rig = QueueHarness(tmp_path)
     rig.start()
     try:
@@ -524,10 +525,6 @@ def test_parked_stop_fully_idle_false_holds_without_spin_today(tmp_path, monkeyp
         host = oc_agy.connect(wait=True)
         got = oc_steer.agy_queue(host, eid, deadline=time.monotonic() + 0.5, out=lines.append)
         assert got is None, (got, lines)
-        # Note: real stored_state (agy_reads.py:1367) mirrors pending_inputs into pending_message_uuids,
-        # which card_writer.neon_card:273 currently unions into unconsumed_inputs (surfacing pending_input
-        # instead of bg_rpc_open on stored_state reads until leg 4 / TE5SN4 reconciles that seam). Either
-        # way, today's parked target must hold fail-closed with zero SendBusy spin and never report not_ready.
         assert any(("bg_rpc_open" in line or "pending_input" in line) for line in lines), lines
         assert sum("⏳" in line for line in lines) == 1, lines
         assert all("not_ready" not in line and "does not answer" not in line for line in lines), lines
@@ -538,13 +535,6 @@ def test_parked_stop_fully_idle_false_holds_without_spin_today(tmp_path, monkeyp
         rig.finish()
 
 
-@pytest.mark.skip(
-    reason="Deferred to leg 4 (item 4 H4.1 redesign per TE5SN4 ruling [ap:OA9HAW]: "
-           "flip session_card.NEON_BG_PROMPT_SUPPORTED=True + CF-32 rolling-handoff reply + "
-           "reconcile agy_reads.stored_state pending_message_uuids vs card_writer.neon_card:273 "
-           "so oc_agy.state -> agy_gate admits consumed parked waits). "
-           "Remove this skip once leg 4 lands."
-)
 def test_parked_stop_fully_idle_false_queued_delivery_on_real_scratch_host(tmp_path, monkeypatch):
     """Leg 4 acceptance (parked Stop(fullyIdle=false) case, plan [ap:5LNART] §5.2 & [ap:OA9HAW]):
     oc_steer.run_agy(..., queue=True) enters agy_queue while prompt 1 is running, wakes when peer fires

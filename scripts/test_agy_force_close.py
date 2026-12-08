@@ -14,6 +14,7 @@ import uuid
 import pytest
 
 import session_card
+import claude_headless.collector  # noqa: F401 — bind collector.may_close before monkeypatching session_card.may_close
 from claude_headless import antigravity, close_task
 from claude_headless.agy_lifecycle import agy_attach_blockers
 from claude_headless.antigravity import Native, Runtime
