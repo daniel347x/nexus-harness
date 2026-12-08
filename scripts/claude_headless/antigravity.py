@@ -3279,13 +3279,20 @@ class Runtime:
             'live': live,
         }
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.neon_quiet,
+    #   slice_labels=opc-session-lifecycle,opc-neon-host,
+    #   kind=ast,
+    #   comment=Enriches machine quiet with host ownership and stale records; gate-open requests process-only scope, full quiet retains the login-holder proof and account read.,
+    # ]
     async def neon_quiet(self, *, include_login: bool = True) -> dict:
-        """Machine-wide quiet reading enriched with host witness/binding ownership, gate and stale records (§4.8.2 (a))."""
+        """Enrich full quiet, or gate-open's explicitly scoped process-only check (§4.8.2)."""
         scan = await asyncio.to_thread(
             census._agy_processes_scan,
             proc_root=self.proc_root,
             login_path=self.login_path,
             include_binding_hash=True,
+            include_login=include_login,
         )
         live_records = {}
         for sid, session in self.sessions.items():

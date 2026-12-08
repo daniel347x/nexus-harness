@@ -29,6 +29,8 @@ def _write_proc_entry(
     comm: str,
     ppid: int = 1,
     start_ticks: str = "12345",
+    state: str = "S",
+    threads: int = 1,
     uid: int | None = None,
     environ: dict[str, str] | None = None,
     fds: dict[str, str] | None = None,
@@ -41,7 +43,7 @@ def _write_proc_entry(
     uid_val = os.geteuid() if uid is None else uid
     (entry / "comm").write_text(comm + "\n", encoding="utf-8")
     (entry / "stat").write_text(
-        f"{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start_ticks} 0 0\n",
+        f"{pid} ({comm}) {state} {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 {start_ticks} 0 0\n",
         encoding="utf-8",
     )
     (entry / "status").write_text(
@@ -140,6 +142,8 @@ def test_fake_proc_comm_permission_error_hidepid_and_host_fd_unreadable_answer_u
     res_hide = census.agy_processes(proc_root=proc_hide, login_path=login)
     assert res_hide["verdict"] == "unknown" and res_hide["quiet"] is None
     assert "hidepid" in (res_hide["reason"] or "")
+    assert census._agy_processes_scan(
+        proc_root=proc_hide, login_path=login, include_login=False)["verdict"] == "unknown"
 
     # comm PermissionError -> unknown, never yes
     proc_perm = _init_proc(tmp_path / "p")
@@ -148,10 +152,12 @@ def test_fake_proc_comm_permission_error_hidepid_and_host_fd_unreadable_answer_u
         res_perm = census.agy_processes(proc_root=proc_perm, login_path=login)
         assert res_perm["verdict"] == "unknown" and res_perm["quiet"] is None
         assert res_perm["reason"] == "comm_unreadable"
+        assert census._agy_processes_scan(
+            proc_root=proc_perm, login_path=login, include_login=False)["verdict"] == "unknown"
     finally:
         (p_entry / "comm").chmod(0o644)
 
-    # Host user's own unreadable fd dir -> fd_unread counted AND verdict unknown, never yes
+    # Full quiet retains unknown; gate-open's process-only scope makes no holder claim (DR-034).
     proc_fd = _init_proc(tmp_path / "f")
     f_entry = _write_proc_entry(proc_fd, 401, comm="python3", fd_unreadable=True)
     try:
@@ -160,8 +166,146 @@ def test_fake_proc_comm_permission_error_hidepid_and_host_fd_unreadable_answer_u
         assert res_fd["fd_unread"] >= 2  # root pid 1 + host pid 401
         assert res_fd["host_fd_unread"] == 1
         assert res_fd["reason"] == "fd_unreadable"
+        process_only = census._agy_processes_scan(proc_root=proc_fd, login_path=login, include_login=False)
+        assert process_only["verdict"] == "yes" and process_only["complete"] is True
+        assert process_only["scope"]["token_holders"] is None
     finally:
         (f_entry / "fd").chmod(0o755)
+
+
+@pytest.mark.parametrize("failure", ["listdir", "readlink"])
+def test_same_uid_fd_eacces_is_unknown_only_for_the_login_holder_claim(tmp_path, monkeypatch, failure):
+    proc = _init_proc(tmp_path)
+    login = tmp_path / "antigravity-oauth-token"
+    login.write_text("{}", encoding="utf-8")
+    entry = _write_proc_entry(proc, 892, comm="ordinary-process", fds={"7": str(login)})
+    real_iterdir, real_readlink = Path.iterdir, os.readlink
+    denied = []
+
+    def fd_iterdir(path):
+        if path == entry / "fd" and failure == "listdir":
+            denied.append("listdir")
+            raise PermissionError("fixture fd list denied")
+        return real_iterdir(path)
+
+    def fd_readlink(path, *args, **kwargs):
+        if Path(path) == entry / "fd" / "7" and failure == "readlink":
+            denied.append("readlink")
+            raise PermissionError("fixture fd link denied")
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", fd_iterdir)
+    monkeypatch.setattr(os, "readlink", fd_readlink)
+    full = census.agy_processes(proc_root=proc, login_path=login)
+    assert full["verdict"] == "unknown" and full["reason"] == "fd_unreadable"
+    assert full["host_fd_unread"] == 1 and denied == [failure]
+
+    denied.clear()
+    process_only = census._agy_processes_scan(proc_root=proc, login_path=login, include_login=False)
+    assert process_only["verdict"] == "yes" and process_only["complete"] is True
+    assert process_only["processes"] == [] and process_only["token_holders"] == []
+    assert process_only["scope"]["token_holders"] is None
+    assert process_only["login_file"]["exists"] is None
+    assert process_only["login_file"]["changed_during_scan"] is None
+    assert process_only["host_fd_unread"] == 0 and denied == []
+
+    # An exact agy name still refuses the process-only gate check despite unreadable fds.
+    (entry / "comm").write_text("agy\n", encoding="utf-8")
+    busy = census._agy_processes_scan(proc_root=proc, login_path=login, include_login=False)
+    assert busy["verdict"] == "no" and busy["processes"][0]["pid"] == 892
+
+
+def test_zombie_has_no_fds_but_an_agy_zombie_still_answers_no(tmp_path, monkeypatch):
+    proc = _init_proc(tmp_path)
+    login = tmp_path / "antigravity-oauth-token"
+    login.write_text("{}", encoding="utf-8")
+    entry = _write_proc_entry(proc, 501, comm="python3", state="Z")
+    real_iterdir = Path.iterdir
+
+    def no_zombie_fds(path):
+        if path == entry / "fd":
+            raise AssertionError("a zombie has released every open file")
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", no_zombie_fds)
+    quiet = census.agy_processes(proc_root=proc, login_path=login)
+    assert quiet["verdict"] == "yes" and quiet["host_fd_unread"] == 0
+    (entry / "comm").write_text("agy\n", encoding="utf-8")
+    busy = census.agy_processes(proc_root=proc, login_path=login)
+    assert busy["verdict"] == "no" and busy["processes"][0]["pid"] == 501
+
+
+def test_zombie_leader_with_other_threads_cannot_exempt_their_files(tmp_path, monkeypatch):
+    proc = _init_proc(tmp_path)
+    login = tmp_path / "antigravity-oauth-token"
+    login.write_text("{}", encoding="utf-8")
+    entry = _write_proc_entry(proc, 503, comm="python3", state="Z", threads=2, fds={"7": str(login)})
+    holder = census.agy_processes(proc_root=proc, login_path=login)
+    assert holder["verdict"] == "no" and holder["token_holders"][0]["pid"] == 503
+    real_iterdir = Path.iterdir
+
+    def denied_fds(path):
+        if path == entry / "fd":
+            raise PermissionError("fixture zombie leader fd list denied")
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", denied_fds)
+    unproved = census.agy_processes(proc_root=proc, login_path=login)
+    assert unproved["verdict"] == "unknown" and unproved["reason"] == "fd_unreadable"
+
+
+@pytest.mark.parametrize("stat_text", [None, "malformed stat"])
+def test_unproved_zombie_cannot_exempt_an_unreadable_fd_table(tmp_path, monkeypatch, stat_text):
+    proc = _init_proc(tmp_path)
+    login = tmp_path / "antigravity-oauth-token"
+    entry = _write_proc_entry(proc, 502, comm="python3")
+    if stat_text is None:
+        (entry / "stat").unlink()
+    else:
+        (entry / "stat").write_text(stat_text, encoding="utf-8")
+    real_iterdir = Path.iterdir
+
+    def denied_fds(path):
+        if path == entry / "fd":
+            raise PermissionError("fixture fd list denied")
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", denied_fds)
+    quiet = census.agy_processes(proc_root=proc, login_path=login)
+    assert quiet["verdict"] == "unknown" and quiet["reason"] == "fd_unreadable"
+
+
+@pytest.mark.parametrize("failure", ["listdir", "readlink"])
+def test_gate_open_uses_process_only_scope_before_and_after_quota(tmp_path, monkeypatch, failure):
+    async def scenario():
+        rig = AccountHarness(tmp_path, monkeypatch)
+        await rig.start()
+        try:
+            entry = _write_proc_entry(rig.proc_dir, 908, comm="ordinary-process", fds={"7": str(rig.login_file)})
+            real_iterdir, real_readlink = Path.iterdir, os.readlink
+
+            def denied_fds(path):
+                if path == entry / "fd" and failure == "listdir":
+                    raise PermissionError("fixture fd list denied")
+                return real_iterdir(path)
+
+            def denied_link(path, *args, **kwargs):
+                if Path(path) == entry / "fd" / "7" and failure == "readlink":
+                    raise PermissionError("fixture fd link denied")
+                return real_readlink(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "iterdir", denied_fds)
+            monkeypatch.setattr(os, "readlink", denied_link)
+            full = await rig.host.antigravity.neon_quiet()
+            assert full["verdict"] == "unknown" and full["reason"] == "fd_unreadable"
+            process_only = await rig.host.antigravity.neon_quiet(include_login=False)
+            assert process_only["verdict"] == "yes" and process_only["scope"]["token_holders"] is None
+            opened = await rig.open_gate()
+            assert opened["gate"]["state"] == "open" and len(rig.quota_calls) == 1
+        finally:
+            await rig.finish()
+
+    asyncio.run(scenario())
 
 
 def test_fake_proc_pid_exiting_mid_scan_skipped_and_login_rewritten_during_scan_answers_no(tmp_path, monkeypatch):
