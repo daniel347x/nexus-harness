@@ -15,7 +15,7 @@ and OpenCode admits every prompt into its native inbox.
 flowchart TD
   subgraph CALLERS["Senders"]
     STEER["oc_steer.run: resolves the address once (Seats.resolve), then run_claude / run_agy / run_opencode"]
-    QUEUE["--queue hold (claude_queue / agy_queue): follows the holder's card; re-resolves the logical address on every hold and before admission"]
+    QUEUE["--queue hold: claude_queue polls the host each lap; agy_queue follows the holder's card; each re-resolves the logical address after every hold and admits with no hold since its last resolution"]
     ASK["oc_ask.ask: same gates; --when-idle revalidates the target"]
     DOOR["engine Door.send: ClaudeAdapter / AgyAdapter (always only_if_idle) / OpenCodeAdapter"]
   end
@@ -34,7 +34,8 @@ flowchart TD
     NS["Native.send: idle_blocker again in the command lock; pending_inputs non-empty raises 'another exact input is unresolved' even without only_if_idle"]
     NP["Native.prompt: own_turn=running, active_response=rpc id; one ACP session/prompt"]
     STOP["Stop hook: own_turn=idle, fully_idle=payload.fullyIdle; active_response untouched"]
-    RESP["Native.prompt_response: active_response=None; receipt responded; pending_inputs cleared once consumed and responded"]
+    RESP["Native.prompt_response (the correlated reply only): active_response=None; receipt responded; pending_inputs cleared once consumed and responded"]
+    EXIT["Native.exited: owner=gone, so process.state=absent; pending RPC futures fail, and Native.prompt's error path clears active_response and sets terminal_error;<br/>the receipt is never marked responded; may_send rule 3 then answers resume"]
     INJ["PreInvocation hook: Delivery.prepare returns injectSteps userMessage (used today only for retained tool results)"]
   end
 
@@ -57,7 +58,8 @@ flowchart TD
   MS -->|"ok"| NS --> NP
   MS -->|"own_turn / pending_input: caller waits (--queue) or gives up"| QUEUE
   NP -->|"per P2 §3.5 and one live record: the RPC stays open across Stop(fullyIdle=False) waits and wake turns"| STOP
-  STOP -->|"the RPC answers (no earlier than fullyIdle=True, per the same records), or the process exits"| RESP
+  STOP -->|"the correlated RPC reply (no earlier than fullyIdle=True, per the same records)"| RESP
+  STOP -.->|"or the process exits instead: no reply"| EXIT
   STOP -.->|"fullyIdle=False: episode stays open (active_response set)"| MS
   NP -.->|"each model step"| INJ
 ```
@@ -78,8 +80,9 @@ is set or any input is pending (P2 §3.5); `Native.prompt` sets `active_response
 fully idle, a Neon session that waits on background work keeps its episode open, and `may_send` rule 5 refuses it `own_turn`, while P2 §3.3 rule 10
 says background tasks admit a Send. `agy_gate`'s `has_background_work` branch ("its own
 turn is closed, waiting in the background") is therefore reached only when the episode
-has already closed. `session_card.may_send`'s beacon ("background work admits a Send")
-holds for Claude and OpenCode cards, not for a Neon card in a background wait.
+has already closed. `session_card.may_send`'s beacon and docstring now say so ("background
+work admits a Send only when the episode is closed"); their former wording, "background work
+admits a Send", held for Claude and OpenCode cards but not for a Neon card in a background wait.
 
 **Evidence for the response timing:** no code or measurement in this repository; P2 §3.5
 (citing the Neon Conductor program `[ap:2TH7E9]` and RECON class 5, which adds that the RPC
