@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import subprocess
 from uuid import UUID
 
 import yaml
@@ -426,9 +427,9 @@ def index_members():
             member("ses_impl", created=NOW - 50, agent="quick-sol61-xhigh", row="IMPL.primary", socket="[ap:UOHDPH]", status="busy")]
 
 
-def build(wf=None):
+def build(wf=None, packet=None):
     wf = wf or IndexWF()
-    return asyncio.run(V.other_sources(airlock_packet(), wf=wf, members=index_members(), usage_db=None)), wf
+    return asyncio.run(V.other_sources(packet or airlock_packet(), wf=wf, members=index_members(), usage_db=None)), wf
 
 
 def test_the_references_block_holds_part_a_and_the_curated_decisions_and_the_index_only_part_b():
@@ -502,6 +503,69 @@ def test_a_failed_title_read_leaves_handles_and_a_note_never_an_exception():
     result, _ = build(Broken())
     assert "- [ap:GDR001] · title unavailable" in result["references"]["text"]
     assert result["references"]["text"].rstrip().endswith("the batched read failed (daemon restarting).")
+
+
+def commit_repo(tmp_path):
+    """One fresh Git repository with one commit: (the repository, its full commit hash)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "test")
+    (repo / "one.txt").write_text("one\n")
+    git("add", "one.txt")
+    git("commit", "-q", "-m", "one")
+    return repo, git("rev-parse", "HEAD")
+
+
+def absent_token(repo, *candidates):
+    """The first 8-hex candidate this repository's object database does not resolve (a non-object token)."""
+    for token in candidates:
+        if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", token], capture_output=True).returncode:
+            return token
+    raise AssertionError("every candidate names a Git object")
+
+
+def test_git_object_tokens_find_commits_and_blobs_and_skip_missing_tokens_and_non_git_folders(tmp_path):
+    repo, commit = commit_repo(tmp_path)
+    blob = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD:one.txt"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    missing = absent_token(repo, "00000000", "deadbeef", "a909ab00")
+    assert V._git_object_tokens([commit[:8], blob[:8], missing], [repo]) == {commit[:8], blob[:8]}
+    assert V._git_object_tokens([commit[:8]], [tmp_path / "not-a-repository"]) == set()
+
+
+def test_render_symbols_drop_a_commit_hash_but_keep_a_known_handle_even_when_it_collides(tmp_path):
+    repo, commit = commit_repo(tmp_path)
+    short = commit[:8]
+    missing = absent_token(repo, "00000000", "deadbeef", "a909ab00")
+    symbols = [short, missing, "[ap:ABC123]"]
+    # A known node handle survives its collision with a commit hash; an unknown token that names no Git object stays.
+    assert V._render_symbols(symbols, {short.lower()}, [repo]) == symbols
+    assert V._render_symbols(symbols, set(), [repo]) == [missing, "[ap:ABC123]"]
+
+
+def test_a_decision_s_commit_hash_never_reaches_the_render_batch_and_a_real_short_handle_does(tmp_path, monkeypatch):
+    repo, commit = commit_repo(tmp_path)
+    tree = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    handle = absent_token(repo, "b00b1dea", "cafef00d", "f005ba11", "deadc0de")
+    monkeypatch.setitem(SHORTS, handle, "📄 an outside node")  # the render resolves it, as a live 8-hex handle
+    packet = airlock_packet()
+    packet["items"].append({"id": "dec-commit", "handle": "[ap:DEC900]", "class": "decision", "section": "history",
+                            "title": "⚖️ DECISION · commit evidence",
+                            "text": f"Commit {commit[:8]} on tree {tree[:8]}; the node {handle} is the reference."})
+    monkeypatch.setattr(V, "_git_repositories", lambda base=None: [repo])
+    result, wf = build(packet=packet)
+    batches = [params["symbols"] for family, verb, params in wf.calls
+               if (family, verb) == ("lightning_rod", "render_nodes")]
+    assert batches and all(commit[:8] not in batch and tree[:8] not in batch for batch in batches)
+    assert any(handle in batch for batch in batches)
+    block = result["references"]["text"]
+    assert commit[:8] not in block and tree[:8] not in block and f"→ {handle}" in block
 
 
 def test_parse_render_matches_ap_handles_hex_segments_and_full_uuids_and_skips_unresolved():

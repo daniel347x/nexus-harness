@@ -20,8 +20,10 @@ The parsers (stage_entries, policy_entries, decision_references, curated_decisio
 session_lines reads only the usage database (read-only, two-second bound). The Workflowy reads: the StageConfiguration
 when the packet does not carry it whole (found as oc_preflight finds it), one batched headings-only title read
 (lightning_rod.render_nodes, archive-inclusive, scoped to the Workflowy root so an unresolved handle is listed rather
-than failing the batch) and, for a title the render marks 📦, one ancestry read to tell an archived node from a live
-title that begins with 📦.
+than failing the batch; a bare 8-hex token a DECISION names is left out when it names a Git object in the program's
+working directory or the companion or NEXUS checkout and is not a known node handle, so such commit hashes never
+reach the daemon) and, for a title the render marks 📦, one ancestry read to tell an archived node from a live title
+that begins with 📦.
 """
 from __future__ import annotations
 
@@ -31,6 +33,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 
 from oc_archive_inventory import HandleIndex
 from oc_common import quick_policy, registry_from_note
@@ -44,6 +47,8 @@ OTHER_LINES = 30           # and the newest 30 other sessions (a helper only whi
 LIVE_SECONDS = 24 * 3600   # "live" for the always-listed set: busy now, or active within a day of the build
 USAGE_DB_SECONDS = 2.0     # the usage database's read bound
 BATCH = 150                # symbols per batched title read
+GIT_SECONDS = 5.0          # one batched `git cat-file --batch-check` per repository, for the commit-hash filter
+GIT_OBJECT_TYPES = frozenset({"commit", "tree", "blob", "tag"})   # every object a bare hex prefix can name
 
 # One general line per field, printed only for the fields a program populates (the catalogue [ap:QZHOPS], as listed
 # in the sources check [ap:A7H46E] §2 and the specification §5.1).
@@ -660,6 +665,51 @@ def parse_render(text, symbols):
     return out
 
 
+def _git_repositories(base=None):
+    """The repositories a DECISION's commit hashes come from: the program's working directory and the companion
+    and NEXUS checkouts (published_source's canonical paths), each only when it exists."""
+    from published_source import DEFAULT_REPOSITORIES
+    paths = [base, Path(__file__).resolve().parents[1], DEFAULT_REPOSITORIES.get("opencode-companion"),
+             DEFAULT_REPOSITORIES.get("workflowy-nexus-mcp-tools")]
+    return [Path(path) for path in dict.fromkeys(paths) if path and Path(path).is_dir()]
+
+
+def _git_object_tokens(tokens, repos):
+    """The tokens that name a Git object (commit, tree, blob or tag) in any of `repos`: one batched
+    `git cat-file --batch-check` per repository. An absent, non-Git, failing or slow repository contributes nothing."""
+    wanted = [token for token in dict.fromkeys(tokens) if re.fullmatch(r"[0-9a-fA-F]{8}", token)]
+    found = set()
+    if not wanted:
+        return found
+    for repo in dict.fromkeys(str(path) for path in repos if path):
+        try:
+            reply = subprocess.run(["git", "-C", repo, "cat-file", "--batch-check"],
+                                   input="\n".join(wanted) + "\n", capture_output=True, text=True,
+                                   timeout=GIT_SECONDS)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if reply.returncode:
+            continue
+        for token, line in zip(wanted, reply.stdout.splitlines()):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] in GIT_OBJECT_TYPES:
+                found.add(token.lower())
+    return found
+
+
+def _render_symbols(symbols, known, repos):
+    """The symbols a title read may ask for: every AP handle, UUID and short token, except a bare 8-hex string that
+    names a Git object in `repos` and is not a known node handle (a DECISION's commit hash; `known` holds the
+    spellings the program's own configuration already declares, kept even when one collides). An unknown token that
+    names no Git object stays: without a node index the client cannot tell it from a handle."""
+    unknown = [symbol for symbol in symbols
+               if re.fullmatch(r"[0-9a-fA-F]{8}", symbol) and symbol.lower() not in known]
+    if not unknown:
+        return symbols
+    objects = _git_object_tokens(unknown, repos)
+    return [symbol for symbol in symbols if symbol.lower() not in objects]
+
+
 async def _titles(wf, symbols, program, notes):
     """One batched headings-only title read of the outside handles (in chunks of BATCH symbols), scoped to the
     Workflowy root (an unresolved symbol is listed, not fatal), then one ancestry read per title marked 📦."""
@@ -879,7 +929,8 @@ REFERENCES_INTRO = ("*Built by script from the program's own records, never inte
 async def _reference_parts(packet, wf, notes):
     """The reads and parses the references block shares with the other-sources index: Part A's source (the
     StageConfiguration as oc_preflight finds it, or a quick program's `policy:` block), one batched headings-only title
-    read of the outside handles Part A, the orientation and the DECISIONs name, Part A's rows and the curated DECISION
+    read of the outside handles Part A, the orientation and the DECISIONs name (less a bare 8-hex token that names a
+    Git object and is not a known node handle: a DECISION's commit hash), Part A's rows and the curated DECISION
     entries. → {"parsed", "stageHandle", "partA", "decisions", "decisionCount", "resolved"}."""
     rows = _packet_rows(packet)
     index = HandleIndex(rows)
@@ -899,14 +950,18 @@ async def _reference_parts(packet, wf, notes):
                   for locator, kind in _decision_candidates(f"{item.get('title') or ''}\n{item.get('text') or ''}", base)
                   if kind != "path"]
     symbols = []
+    known = {entry["locator"].lower() for entry in parsed["entries"] if entry["kind"] == "handle"}
+    known |= {str(item.get("handle") or item.get("id") or "").lower() for item in orientation}
     for locator in ([entry["locator"] for entry in parsed["entries"] if entry["kind"] == "handle"]
                     + [item.get("handle") or item.get("id") for item in orientation] + candidates):
         if not locator or "/" in locator:
             continue  # a path is never a render symbol (it could name a mapped file)
         row = packet_row(locator)
+        if row is not None:
+            known.add(locator.lower())  # a packet row is a real node, whatever hex string spells its segment
         if row is None or row["id"] not in owned_rows:
             symbols.append(locator)
-    symbols = list(dict.fromkeys(symbols))
+    symbols = _render_symbols(list(dict.fromkeys(symbols)), known, _git_repositories(base))
     resolved = await _titles(wf, symbols, (packet or {}).get("program") or (packet or {}).get("handle"), notes)
     aps = {value["short"]: value["ap"] for value in resolved.values() if value.get("ap")}
 
