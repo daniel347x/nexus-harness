@@ -405,6 +405,27 @@ def test_h01_h03_share_registry_traits_and_preserve_legacy_exclusions():
     assert not oc_steer.is_worker_session({"metadata": {"kind": "fork", "fork_source": "conductor"}})
 
 
+def test_manager_fork_call_receipt_remains_discoverable():
+    import oc_doorbells
+    session = {"id": "ses_fork", "metadata": {"kind": "manager_fork", "forked_from": "ses_manager",
+                                             "fork_call": "call_fixture"}}
+    assert oc_doorbells.fork_for_call(
+        {}, "ses_manager", [session], {"id": "call_fixture", "time": {"started": 1}}) == session
+
+
+def test_running_role_does_not_promote_a_conductor_fork_to_holder():
+    import oc_running
+    inventory = SimpleNamespace(owners=SimpleNamespace(bindings={}))
+    session = {"id": "ses_fork", "agent": "conductor", "metadata": {"kind": "conductor_fork"}}
+    assert oc_running.session_role(inventory, "ses_fork", session) == "conductor_fork"
+
+
+def test_kimi_concurrency_does_not_promote_a_conductor_fork_to_holder():
+    import oc_kimi_seats
+    session = {"id": "ses_fork", "agent": "conductor", "metadata": {"kind": "conductor_fork"}}
+    assert not oc_kimi_seats.conductor(session)
+
+
 def test_every_literal_vocab_start_kind_is_registered_and_no_ambiguous_fork_remains():
     sk = registry()
     registered = {row.name for row in sk.list_kinds()}
