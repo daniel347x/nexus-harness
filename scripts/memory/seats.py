@@ -7,15 +7,16 @@ from typing import Callable
 
 # @beacon[
 #   id=memory-seats@start_seat,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Start a memory or daily-engine background seat from its doctrine and native context with explicit model effort target and preallocated identity; refuse Neon before reading doctrine minting an identity or calling the backend.,
+#   comment=Start a memory or daily-engine background seat from agents/memory/<kind>.md (resolved via published_source.latest_published_root(__file__) when repo_root is omitted) and native context with explicit model effort target and preallocated identity (and optional first-input message_uuid); refuse Neon before reading doctrine minting an identity or calling the backend.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
                model: str, effort: str, context_target: float, extra_labels: dict | None = None,
                repo_root: Path | None = None, start: Callable | None = None,
                new_execution_id: Callable[[], str] | None = None,
-               launch_choice: Callable | None = None) -> dict:
+               launch_choice: Callable | None = None,
+               message_uuid: str | None = None) -> dict:
     """Return oc_claude.start's receipt unchanged; SeatError propagates.
 
     A string first_message gets an id preface. A callable also receives that id
@@ -35,7 +36,11 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
         launch_choice = oc_claude.claude_launch_choice if launch_choice is None else launch_choice
     from claude_headless.context import RUNTIME
 
-    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    if repo_root is not None:
+        root = Path(repo_root)
+    else:
+        from published_source import latest_published_root
+        root = latest_published_root(__file__)
     system = (root / "agents" / "memory" / f"{kind}.md").read_text(encoding="utf-8")
     system += "\n\n---\n\n" + RUNTIME
     eid = new_execution_id()
@@ -45,7 +50,8 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
     return start(model=choice["model"], effort=choice["effort"], system_prompt=system,
                  prompt=prompt, role="worker", cwd=str(run_dir), execution_id=eid,
                  context_target=context_target,
-                 labels={"kind": kind, "memory_role": kind, **(extra_labels or {})})
+                 labels={"kind": kind, "memory_role": kind, **(extra_labels or {})},
+                 **({"message_uuid": message_uuid} if message_uuid is not None else {}))
 
 
 def caller_details(*, identity_reader: Callable | None = None,

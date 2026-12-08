@@ -420,7 +420,7 @@ def test_c2_per_turn_delivery_compaction_does_not_latch_next_turn(tmp_path):
         assert delivery.report()['complete'] is True
         assert phase(record, delivery.report()) == 'done'
 
-        # Turn 2 begins and native CHECKPOINT fires; Turn 1's read becomes compacted history
+        # Turn 2 begins and native CHECKPOINT fires; Turn 1's delivered read becomes summary-only history.
         record.update(last_input_uuid=mid2, current_turn_before_step=3)
         rows.extend([
             {'step_index': 4, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': 'turn 2'},
@@ -431,8 +431,9 @@ def test_c2_per_turn_delivery_compaction_does_not_latch_next_turn(tmp_path):
         source = transcript.observe(t_payload)
         delivery.reconcile(transcript.rows(), source)
         report = delivery.report()
-        # Turn 1 result stays visible as compacted history with its delivery proof
-        assert report['results'][0]['state'] == 'compacted'
+        # Residency changes, but the proved delivery state and consuming receipt stay visible.
+        assert report['results'][0]['state'] == 'delivered'
+        assert report['results'][0]['residency'] == 'summary only'
         assert report['results'][0]['input_uuid'] == mid1
         assert report['results'][0]['delivered_at_invocation']['step_index'] == 3
         # Turn 2 delivery is NOT latched by Turn 1's compaction!

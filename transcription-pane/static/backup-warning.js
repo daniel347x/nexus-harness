@@ -1,6 +1,8 @@
-/* 💾 The WSL backup's warning box (desktop and /m): reads GET /api/backup/status once a minute and shows one box
-   under the header only when the backup, or History's 15-minute capture, has been in trouble for five unbroken
-   minutes. Quiet otherwise. It never acts: it names the problem and the one command, oc.sh backup status. */
+/* 💾 The WSL backup's warning (desktop and /m): reads GET /api/backup/status once a minute and shows only when the
+   backup, or History's 15-minute capture, has been in trouble for five unbroken minutes. Quiet otherwise. On desktop
+   it sits as a compact amber item in the title bar right of #pane-toggles, expanding its full details in an overlay
+   so it never pushes the panes down; on /m it stays an amber box under the header. It never acts: it names the
+   problem and the one command, oc.sh backup status. */
 'use strict';
 
 (function (root) {
@@ -50,7 +52,7 @@
   //   id=opc-pane@createBackupWatch,
   //   slice_labels=opc-pane,opc-backup,
   //   kind=ast,
-  //   comment=The backup box's five-minute rule, pure (no DOM, no fetch, no timer): each good reading either starts or continues the problem (its first red reading is since) or clears it; a failed or unreadable reading neither starts, continues past STALE_MS nor clears one; a box is visible only when the newest good reading is red, at most STALE_MS old, and the problem has held GRACE_MS without a good clear reading or a gap.,
+  //   comment=The backup warning's five-minute rule (title-bar item on desktop, box under the header on /m), pure (no DOM, no fetch, no timer): each good reading either starts or continues the problem (its first red reading is since) or clears it; a failed or unreadable reading neither starts, continues past STALE_MS nor clears one; the warning is visible only when the newest good reading is red, at most STALE_MS old, and the problem has held GRACE_MS without a good clear reading or a gap.,
   // ]
   function createWatch({ graceMs = GRACE_MS, staleMs = STALE_MS } = {}) {
     let since = null, lastAt = null, problems = [];
@@ -73,16 +75,135 @@
     };
   }
 
+  function buildRow(doc, problems) {
+    const row = doc.createElement('div');
+    row.className = 'claude-login-warning';
+    row.setAttribute('data-login-mode', 'backup');
+    row.setAttribute('data-flashing', 'false');
+    const words = doc.createElement('div');
+    const title = doc.createElement('strong');
+    title.textContent = '💾 WSL backup needs attention';
+    words.append(title);
+    for (const text of problems.slice(0, 4)) {
+      const line = doc.createElement('div');
+      line.className = 'claude-login-dates';
+      line.textContent = text;
+      words.append(line);
+    }
+    if (problems.length > 4) {
+      const more = doc.createElement('div');
+      more.className = 'claude-login-dates';
+      more.textContent = 'and ' + (problems.length - 4) + ' more';
+      words.append(more);
+    }
+    const actions = doc.createElement('div');
+    actions.className = 'claude-login-actions';
+    const command = doc.createElement('code');
+    command.textContent = COMMAND;
+    actions.append(command);
+    row.append(words, actions);
+    return row;
+  }
+
+  // @beacon[
+  //   id=opc-pane@mountBackupWarning,
+  //   slice_labels=opc-pane,opc-backup,
+  //   kind=ast,
+  //   comment=Mounts the backup warning over GET /api/backup/status and createWatch: on desktop (when #pane-toggles is present), inserts a compact amber one-line button right of #pane-toggles that expands the full amber .claude-login-warning details and oc.sh backup status in a fixed overlay without pushing panes down (click again, click away, iframe focus or Escape closes it); on /m (no #pane-toggles), mounts the full amber box directly after [data-claude-login-header] as before.,
+  // ]
   function mount(doc, { fetchJson, now = () => Date.now(), every = (fn, ms) => setInterval(fn, ms),
     later = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id) } = {}) {
-    const anchor = doc.querySelector('[data-claude-login-header]');
+    const toggles = doc.querySelector('#pane-toggles');
+    const anchor = toggles || doc.querySelector('[data-claude-login-header]');
     if (!anchor || doc.querySelector('[data-backup-warning]')) return null;
+    const compact = Boolean(toggles);
     const box = doc.createElement('div');
-    box.className = 'claude-login-header backup-warning';
+    box.className = compact ? 'backup-warning backup-warning-bar' : 'claude-login-header backup-warning';
     box.setAttribute('data-backup-warning', '');
     box.setAttribute('aria-live', 'polite');
     box.hidden = true;
     anchor.after(box);
+
+    let trigger = null, panel = null, open = false;
+    const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+
+    function positionPanel() {
+      if (!compact || !open || !trigger || !panel || typeof trigger.getBoundingClientRect !== 'function') return;
+      const rect = trigger.getBoundingClientRect();
+      const vw = doc.documentElement?.clientWidth || win?.innerWidth || 0;
+      const vh = doc.documentElement?.clientHeight || win?.innerHeight || 0;
+      const margin = 12;
+      const top = Math.max(4, Math.round(rect.bottom + 4));
+      panel.style.top = top + 'px';
+      if (vh > top + 40) panel.style.maxHeight = Math.round(vh - top - margin) + 'px';
+      if (vw > 0) {
+        const width = Math.min(560, Math.max(200, vw - margin * 2));
+        const left = Math.max(margin, Math.min(Math.round(rect.left), Math.round(vw - width - margin)));
+        panel.style.left = left + 'px';
+        panel.style.width = width + 'px';
+      }
+    }
+
+    function setOpen(next, { focusTrigger = false } = {}) {
+      if (!compact || !trigger || !panel) return;
+      const value = Boolean(next) && !box.hidden;
+      if (open === value && panel.hidden === !value) return;
+      open = value;
+      trigger.setAttribute('aria-expanded', String(open));
+      trigger.textContent = open ? '💾 Backup needs attention ▴' : '💾 Backup needs attention ▾';
+      trigger.title = open ? 'Hide WSL backup details' : 'Show WSL backup problems and oc.sh backup status';
+      panel.hidden = !open;
+      if (open) positionPanel();
+      if (!open && focusTrigger) trigger.focus?.({ preventScroll: true });
+    }
+
+    if (compact) {
+      const panelId = 'backup-warning-panel';
+      trigger = doc.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'mini backup-warning-toggle';
+      trigger.setAttribute('data-backup-warning-toggle', '');
+      trigger.setAttribute('aria-expanded', 'false');
+      trigger.setAttribute('aria-haspopup', 'true');
+      trigger.setAttribute('aria-controls', panelId);
+      trigger.textContent = '💾 Backup needs attention ▾';
+      trigger.title = 'Show WSL backup problems and oc.sh backup status';
+      panel = doc.createElement('div');
+      panel.id = panelId;
+      panel.className = 'backup-warning-panel';
+      panel.setAttribute('data-backup-warning-panel', '');
+      panel.setAttribute('role', 'region');
+      panel.setAttribute('aria-label', 'WSL backup details');
+      panel.hidden = true;
+      box.append(trigger, panel);
+
+      trigger.addEventListener?.('click', event => {
+        event?.stopPropagation?.();
+        setOpen(!open);
+      });
+      const closeIfOutside = event => {
+        if (!open) return;
+        const target = event?.target;
+        if (target && typeof box.contains === 'function' && box.contains(target)) return;
+        if (target && (target === box || target === trigger || target === panel)) return;
+        setOpen(false);
+      };
+      doc.addEventListener?.('pointerdown', closeIfOutside, true);
+      doc.addEventListener?.('click', closeIfOutside, true);
+      doc.addEventListener?.('keydown', event => {
+        if (open && event?.key === 'Escape') {
+          event.preventDefault?.();
+          event.stopPropagation?.();
+          setOpen(false, { focusTrigger: true });
+        }
+      }, true);
+      win?.addEventListener?.('resize', positionPanel);
+      win?.addEventListener?.('scroll', positionPanel, { passive: true });
+      win?.addEventListener?.('blur', () => {
+        if (open && doc.activeElement?.tagName === 'IFRAME') setOpen(false);
+      });
+    }
+
     const watch = createWatch();
     const read = fetchJson || (async () => {
       const response = await fetch(STATUS_URL, { cache: 'no-store', credentials: 'same-origin' });
@@ -100,38 +221,24 @@
       if (key === paintKey) return;
       paintKey = key;
       if (!problems.length) {
-        box.replaceChildren();
+        if (compact) {
+          setOpen(false);
+          panel.replaceChildren();
+        } else {
+          box.replaceChildren();
+        }
         box.hidden = true;
         return;
       }
-      const row = doc.createElement('div');
-      row.className = 'claude-login-warning';
-      row.setAttribute('data-login-mode', 'backup');
-      row.setAttribute('data-flashing', 'false');
-      const words = doc.createElement('div');
-      const title = doc.createElement('strong');
-      title.textContent = '💾 WSL backup needs attention';
-      words.append(title);
-      for (const text of problems.slice(0, 4)) {
-        const line = doc.createElement('div');
-        line.className = 'claude-login-dates';
-        line.textContent = text;
-        words.append(line);
+      const row = buildRow(doc, problems);
+      if (compact) {
+        panel.replaceChildren(row);
+        box.hidden = false;
+        if (open) positionPanel();
+      } else {
+        box.replaceChildren(row);
+        box.hidden = false;
       }
-      if (problems.length > 4) {
-        const more = doc.createElement('div');
-        more.className = 'claude-login-dates';
-        more.textContent = 'and ' + (problems.length - 4) + ' more';
-        words.append(more);
-      }
-      const actions = doc.createElement('div');
-      actions.className = 'claude-login-actions';
-      const command = doc.createElement('code');
-      command.textContent = COMMAND;
-      actions.append(command);
-      row.append(words, actions);
-      box.replaceChildren(row);
-      box.hidden = false;
     }
 
     async function poll() {
@@ -143,7 +250,7 @@
 
     void poll();
     every(poll, POLL_MS);
-    return { box, watch, poll, paint };
+    return compact ? { box, trigger, panel, setOpen, watch, poll, paint } : { box, watch, poll, paint };
   }
 
   const api = { createWatch, problemsOf, mount, GRACE_MS, STALE_MS, POLL_MS };

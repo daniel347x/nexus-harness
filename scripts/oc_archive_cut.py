@@ -41,6 +41,7 @@ from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, inventory_from_
 from oc_archive_inventory import WORKING, title
 from oc_registry import read_registry, registry_in_inventory
 from oc_freeze import is_working_notes
+from published_source import stable_entry
 SCRY_DIR = Path("/mnt/c/tmp")
 _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
 
@@ -1043,7 +1044,7 @@ def print_next_calls(root, dock_id, name, number, path=None, frozen=()):
         ("system", "archives.list", {}),
     ):
         if verb == "delete":
-            command = shlex.join(["bash", str(Path(__file__).resolve().parent / "oc.sh"), "export", "now",
+            command = shlex.join(["bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "export", "now",
                                   dock_id, "--reason", name])
             print(f'  {command} '
                   "(nexus-data: exit 1 stops here, nothing deleted; exit 2, not set up: go on)")

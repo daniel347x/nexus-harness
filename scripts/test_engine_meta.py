@@ -633,35 +633,25 @@ def test_point_3_a_conductor_turn_end_moves_the_index_without_a_registry_write()
 
 
 def test_current_conductor_decides_through_the_one_rule(monkeypatch):
-    """C1 (``current_conductor``, the re-export the Claude host imports) reads its own sources and decides by
-    ``conductor_now``: the newest bound row decides, never the older -001 (live on the server), and a backend it
-    cannot read is UNKNOWN (raised)."""
-    import oc_common
+    """C1 (``current_conductor``, the re-export the Claude host imports) delegates to Meta's fresh read and decides by
+    ``acting_conductor`` / ``conductor_now``: the newest bound row decides, never the older -001 (live on OpenCode),
+    and a backend it cannot read is UNKNOWN (raised)."""
+    import oc_meta
     rows = [{"number": 1, "state": "stopped", "opencode_session_id": "ses_old000000000000000001"},
             *_claude_rows((2, C2, "running"))]
-
-    class Workflowy:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            return False
-
-        async def read_note(self, handle):
-            return handle, "the root note"
-    monkeypatch.setattr(oc_common, "registry_rows", lambda note: rows)
-    monkeypatch.setattr(oc_common, "sessions_by_id", lambda: {"ses_old000000000000000001": {}})
-    for said, expect in ((True, (C2, 2)), (False, None)):
-        monkeypatch.setattr(oc_common, "claude_live_checker", lambda said=said: (lambda sid: said))
-        assert asyncio.run(rules.current_conductor(P, workflowy=Workflowy)) == expect   # never the closed -001
-    monkeypatch.setattr(oc_common, "claude_live_checker", lambda: (lambda sid: None))   # the host does not answer
+    roots = {P: {"name": f"{P} 🧰 PROGRAM: Demo", "note": "", "registry": rows}}
+    opencode = [{"id": "ses_old000000000000000001", "title": f"{P}-001 · Demo", "metadata": {"program": P}}]
+    for claude, expect in (([card(C2, title=f"{P}-002 · Demo")], (C2, 2)), ([], None)):
+        meta = meta_over(roots=roots, opencode=opencode, claude=claude)
+        monkeypatch.setattr(oc_meta, "open_meta", lambda _m=meta, **_: _m)
+        assert asyncio.run(rules.current_conductor(P)) == expect                         # never the closed -001
+    meta = meta_over(roots=roots, opencode=opencode, silent=("claude",))                 # the host does not answer
+    monkeypatch.setattr(oc_meta, "open_meta", lambda _m=meta, **_: _m)
     with pytest.raises(rules.ConductorUnknown, match="UNKNOWN: row -002"):
-        asyncio.run(rules.current_conductor(P, workflowy=Workflowy))
-    def down():
-        raise ConnectionError("the OpenCode server is down")
-    monkeypatch.setattr(oc_common, "sessions_by_id", down)
-    monkeypatch.setattr(oc_common, "claude_live_checker", lambda: (lambda sid: True))
-    assert asyncio.run(rules.current_conductor(P, workflowy=Workflowy)) == (C2, 2)       # OpenCode down: -002 decides
+        asyncio.run(rules.current_conductor(P))
+    meta = meta_over(roots=roots, opencode=opencode, claude=[card(C2, title=f"{P}-002 · Demo")], silent=("opencode",))
+    monkeypatch.setattr(oc_meta, "open_meta", lambda _m=meta, **_: _m)
+    assert asyncio.run(rules.current_conductor(P)) == (C2, 2)                            # OpenCode down: -002 decides
 
 
 def test_a_journal_line_re_reads_the_registry_and_the_socket_once():
@@ -1523,7 +1513,7 @@ def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch
     monkeypatch.setattr(agy_mod, "compose_quick_worker_prompt", lambda agent, **kw: {
         "text": "Complete doctrine fixture\n", "kind": "antigravity-quick-worker", "prompt_sha256": "1" * 64,
         "sources": [{"path": str(kw["source"]), "sha256": "2" * 64}], "warnings": [], "drift": []})
-    agy_row = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK07]", program=P, row="ANALYST.wallclock")
+    agy_row = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK07]", program=P, row="IMPL.primary")
     agy_none = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK08]", program=P)
 
     def _agy_card(rec):
@@ -1531,7 +1521,7 @@ def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch
 
     agy_card_row = _agy_card(fake_agy.rows[agy_row])
     agy_card_none = _agy_card(fake_agy.rows[agy_none])
-    assert _antigravity_row(agy_card_row)["role"] == "ANALYST.wallclock"
+    assert _antigravity_row(agy_card_row)["role"] == "IMPL.primary"
     assert _antigravity_row(agy_card_none)["role"] is None
 
     mem_agy = F.MemoryAntigravity()
@@ -1551,5 +1541,5 @@ def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch
     assert meta.step(T0 + 10)["errors"] == []
     assert meta.session(cc_row).role == "ANALYST.wallclock"
     assert meta.session(cc_none).role is None
-    assert meta.session(agy_row).role == "ANALYST.wallclock"
+    assert meta.session(agy_row).role == "IMPL.primary"
     assert meta.session(agy_none).role is None

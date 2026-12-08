@@ -987,9 +987,9 @@ _ENV = None
 
 # @beacon[
 #   id=opc@root_search.configured_roots,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-runtime-code,
 #   kind=ast,
-#   comment=The root-search guard's one setting: extra root folders from ROOT_SEARCH_GUARD_ROOTS when set, else config/claude-headless-root-search.json, else none; read once per host process by default_env.,
+#   comment=The root-search guard's one setting: extra root folders from ROOT_SEARCH_GUARD_ROOTS when set, else startup-pinned config/claude-headless-root-search.json, else none; read once per host process into the _ENV singleton to avoid I/O on the host asyncio loop.,
 # ]
 def configured_roots(environ=os.environ, config=ROOTS_CONFIG):
     """The setting's extra roots: the environment variable when set, else the config file, else none. An

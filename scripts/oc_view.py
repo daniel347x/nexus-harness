@@ -1412,7 +1412,7 @@ def last_words(sid: str | None, budget: int = 1500) -> tuple[str | None, int | N
 #   id=oc-view@run_result_pages,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The named view of a Manager fork's result page (🍴 Result / 🚜 Forklift), routed by title before the program path: its title, the fork's id and Manager session, History's dates, ROUTE, its Programs lines (the page's own: no host scan), its 🗣️ For the human child whole and the fork's last words from its own conversation. Read-only, no model; a question about it says to ask the fork itself (oc.sh ask), which still holds its context.,
+#   comment=The named view of a Manager fork's result page (🍴 Result / 🚜 Forklift), routed by title before the program path: its title, the fork's id and Manager session, History's dates, ROUTE, its Programs lines (the page's own: no host scan), its 🗣️ For the human child whole and the fork's last words from its own conversation. Read-only, no model; a question about it says to ask the fork itself (oc.sh ask via published_source.stable_entry), which still holds its context.,
 # ]
 async def run_result_pages(args: argparse.Namespace, handles: list[str]) -> int:
     """Print each named result page's view (or, with --json, one object per page) → 0; 2 when no page reads."""
@@ -1483,8 +1483,9 @@ async def run_result_pages(args: argparse.Namespace, handles: list[str]) -> int:
         looks.append(f"node read \"{handle}\" for the whole report")
         lines.append("Look closer: " + " · ".join(looks))
         if question and fork:
+            from published_source import stable_entry
             lines.append(f"A question about a fork's result goes to the fork itself, not the boom (it answers about "
-                         f"programs): bash {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'oc.sh')} ask {fork} --max 540 "
+                         f"programs): bash {stable_entry('scripts/oc.sh', origin=__file__)} ask {fork} --max 540 "
                          f"--when-idle 300 <<'EOF' … EOF")
     print("\n".join(lines))
     return 0 if any("error" not in v for v in views) else 2
@@ -1538,7 +1539,7 @@ def classic_claude_selection(args, program_infos) -> dict:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One inventory and selector pass, the Claude half asked for what it shows (classic_claude_selection). Named programs add kind from the already read root or local evidence and Eastern activity from sessions and History, beside the existing reports and telemetry. Lean recent rows retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
+#   comment=One inventory and selector pass, the Claude half asked for what it shows (classic_claude_selection). Named programs show active + last 3 registry rows (cap line --all) and reports without server totals, telemetry or 96-char bars; lean recent rows retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
@@ -1663,7 +1664,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                   + (f" · {brief(phase_note(w), 80)}" if phase_note(w) else "")
                   + (f" · ! {brief(owner.problem, 100)}" if owner.problem else ""))
         if len(chosen) < len(workers):
-            emit(f"    … {len(workers) - len(chosen)} older worker/helper rows omitted (--workers all; peek --sid to read one)")
+            from oc_common import cap_line
+            emit("    " + cap_line(len(workers) - len(chosen), flag="--workers all", noun="older workers"))
 
     def emit_session(sid: str, s: dict, why: str, n_lines: int | None = None, workers=None, purpose=False,
                      indent="", gap=True) -> None:
@@ -1719,13 +1721,27 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     def emit_registry(registry: list[dict]) -> None:
         if not registry:
             return
-        print(f"registry ({len(registry)} sessions):")
-        for row in sorted(registry, key=lambda r: int(r.get("number") or 0)):
+        from oc_common import cap_line
+        ordered = sorted(registry, key=lambda r: int(r.get("number") or 0))
+        if getattr(args, "all", False) or args.full:
+            shown = ordered
+        else:
+            keep = max(3, getattr(args, "conductors", 3))
+            tail_ids = {id(r) for r in ordered[-keep:]}
+            shown = [r for r in ordered if id(r) in tail_ids
+                     or str(r.get("state") or "").strip().lower() not in ("", "stopped", "closed", "done")]
+        omitted = len(ordered) - len(shown)
+        print(f"registry ({len(ordered)} sessions):")
+        if omitted:
+            print("  " + cap_line(omitted, flag="--all", noun="earlier registry rows"))
+        for row in shown:
             sid = row_session_id(row)
             claude_unknown = (sid or "").startswith("cc-") and not claude["ok"]
             live = "live" if sid in by_id else ("Claude host UNKNOWN" if claude_unknown else "deleted/absent" if sid else "unbound")
-            print(f"  -{int(row.get('number', 0)):03d} {row.get('entry_action', '?'):7} state={row.get('state', '?'):10} "
-                  f"human_present={row.get('human_present')!s:5} sid={sid or 'null'} [{live}] report={row.get('report') or 'null'}")
+            human = " human" if row.get("human_present") else ""
+            report = f" report={row['report']}" if row.get("report") else ""
+            print(f"  -{int(row.get('number', 0)):03d} {row.get('entry_action', '?'):7} state={row.get('state', '?')}{human} "
+                  f"sid={sid or 'null'} [{live}]{report}")
 
     selected = {}
     info_by_key = {}
@@ -1757,18 +1773,20 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         for e in inventory.job_recent[:args.recent]:
             selected.setdefault(e.key, "recent activity")
 
-    opencode_sessions = [s for s in sessions if s.get("backend") != "claude"]
-    n_top = len([s for s in opencode_sessions if not s.get("parentID")])
     banner = "ONE BOOM" if len(programs) <= 1 else f"ONE BOOM × {len(programs)} PROGRAMS"
     if programs:
         banner += " · " + " · ".join(programs)
-    print(RULE)
-    print(banner)
-    print(f"OpenCode {OPENCODE_BASE}: {len(opencode_sessions)} sessions total, {n_top} top-level"
-          + ("" if status_ok else "  (status UNKNOWN — endpoint unavailable; timestamps are not liveness)"))
-    print(claude["note"] or f"Claude host: {len(sessions) - len(opencode_sessions)} sessions, {len(claude['status'])} live")
-    if args.recent:
-        print(f"Recent: {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries, grouped BEFORE limiting; Manager conversations excluded BEFORE selecting N; newest update/activity first, not creation.")
+    if args.recent and not programs and not args.title and not args.sid:
+        print(f"RECENT · {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries"
+              + ("" if status_ok else " (status UNKNOWN — endpoint unavailable; timestamps are not liveness)"))
+    else:
+        print(banner)
+        if not status_ok:
+            print("note: OpenCode status UNKNOWN — endpoint unavailable; timestamps are not liveness")
+        if args.recent:
+            print(f"Recent: {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries")
+    if claude.get("note"):
+        print(claude["note"])
     for note in verification_notes:
         print(f"note: {note}")
     for note in record_notes:
@@ -1777,18 +1795,17 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         print(workflowy_err)
     if modal_note:
         print(modal_note)
-    if programs and not args.no_workflowy:
-        print(f"Workflowy header/modal: {header_calls} calls; selected report/account reads counted below.")
-    print(RULE)
 
     proxy = None
     lean_lines: list[str] = []
     if any(why == "recent activity" for why in selected.values()) and not args.full and not getattr(args, "detail", False):
         from oc_running import proxy_states
         proxy = proxy_states()
-    for key, why in selected.items():
+    for idx, (key, why) in enumerate(selected.items()):
         e = inventory.groups.get(key)
         info = info_by_key.get(key)
+        if idx > 0:
+            print()
         if e and why == "recent activity" and not args.full and not getattr(args, "detail", False):
             from oc_running import render_lean_entry
             lines = render_lean_entry(inventory, e, status_ok, status, proxy=proxy)
@@ -1799,7 +1816,6 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                 print("  " + record)
             for line in lines[1:]:
                 print(line)
-            print(RULE)
             continue
         print(e.label if e else inventory.owners.label(Owner("program", key[-1], "selector")))
         if key[0] == "program":
@@ -1831,17 +1847,14 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                 print(l)
         if not e:
             print("  No matching observed sessions.")
-            print(RULE)
             continue
         if key in info_by_key or why == "explicit program":
             if not args.full and not getattr(args, "detail", False):
                 from oc_view_reports import program_reports, report_messages
                 lines, emitted = await program_reports(inventory, e, info, args, status_ok, status, report_messages, ago, wf=wf)
                 emitted_histories.update(emitted)
-                from oc_telemetry import view_lines
-                for line in lines + view_lines(key[-1]):
+                for line in lines:
                     print(line)
-                print(RULE)
                 continue
         if e.conductors:
             rows = e.conductors
@@ -1879,7 +1892,6 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             for s in e.members:
                 if s["id"] not in emitted_histories and metadata(s).get("kind") != "warm":
                     emit_session(s["id"], s, "owned worker/helper history", workers=[], indent="  ")
-        print(RULE)
 
     for sid in dict.fromkeys(explicit_sids):
         if sid not in emitted_histories:
@@ -2056,160 +2068,96 @@ def main(argv: list[str] | None = None) -> None:
     from oc_view_cache import TOOL_DEFAULT_SIZE, TOOL_MAX_TOKENS, TOOL_MIN_TOKENS, TOOL_SIZES, tool_numbers
     from oc_view_summary import DEFAULT_MODEL, TOOL_COMBINER_MODEL
     from oc_common import prose_flag
-    ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
-                                             "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal; "
-                                             "--usage for ledger burn (oc.sh view --usage --help)")
-    ap.add_argument("--since", metavar="SPAN", help="NOW view: the activity window, e.g. 6h, 2d, 90m (default 48h)")
-    ap.add_argument("--json", action="store_true", help="NOW or --running: one structured JSON object "
-                    "(Boom v1 NOW envelope; the running pool/accounts envelope for --running); named programs require -v; no modal")
+    ap = argparse.ArgumentParser(
+        usage="oc.sh view [program ...] [-v] [--running | --recent N | --find Q | --asked | --answer RUN | --usage] [options]",
+        description="One boom: NOW (48h), -v rich/accounts, --running, --recent N, named, --usage.",
+        epilog="Docs: docs/REFERENCE.md (The boom).",
+    )
+    ap.add_argument("--since", metavar="SPAN", help="NOW/--asked/--find window (default 48h)")
+    ap.add_argument("--json", action="store_true", help="JSON (NOW, --running, --asked/--answer, named -v)")
     ap.add_argument("-v", "--verbose", action="store_true",
-                    help="NOW view, rich: per running or needs-you program (or each named program, any age) the 📇 card "
-                         "(Purpose | Result | Owed), records pointers, the current Conductor's newest five assistant "
-                         "messages (and every one of its newest round) and latest tool call, the previous Conductor's "
-                         "closing turn (at least its last three messages, ending with its handoff final), busy sessions, "
-                         "and the known account (with no question, the standing account) with last-hour messages "
-                         "immediately; eligible replacements run in the background (--no-summary: all but the account)")
-    ap.add_argument("--all", action="store_true", help="NOW view: every finished program and idle Manager job too; with -v, a block for each program")
+                    help="rich view: card, messages and standing account")
+    ap.add_argument("--all", action="store_true", help="include all capped rows (NOW, named registry, --asked)")
     ap.add_argument("--no-summary", dest="summary", action="store_false",
-                    help="leave the account out: none shown or built, and no model or agent runs (a question and --tools "
-                         "included; other summary options do not override this); -v still shows the rest of each block, "
-                         "at once (the check-in: -v --since 1h --no-summary)")
+                    help="omit account; no model/agent (beats --tools/--hint)")
     ap.add_argument("--refresh", action="store_true",
-                    help="NOW summaries only: deliberate background full-source rebuild, bypassing answer/gathering reuse and the one-hour failed-attempt retry wait; return the old account immediately; no hidden work without a summary; with a question, a full build instead of its stored answer or a delta")
-    sizes = ", ".join(f"{name} ({tokens // 1000}K{', the default' if name == TOOL_DEFAULT_SIZE else ''})"
+                    help="force full rebuild (bypass cache and 1h retry wait)")
+    sizes = ", ".join(f"{name} ({tokens // 1000}K{', default' if name == TOOL_DEFAULT_SIZE else ''})"
                       for name, tokens in TOOL_SIZES.items())
     ap.add_argument("--tools", metavar="SIZE", nargs="?", type=_tool_size, const=tool_numbers(None), default=None,
-                    help="the size of a question's tool mode, implying -v (every question is answered in tool mode, "
-                         "this flag or not: by agents that use tools, about 15 minutes, so run it in the background: "
-                         "a gatherer always runs first (it may ask the program's own agents), then one fresh "
-                         f"answering agent that may look things up and ask too). SIZE is {sizes}, or a token count "
-                         f"from {TOOL_MIN_TOKENS // 1000}K to {TOOL_MAX_TOKENS // 1000}K (180K, 180k or 180000): the "
-                         "direct budget D (at or under it the answering agent reads the program's whole packet; over "
-                         "it the gatherer selects, aiming at 0.8 D), the answering agent's first message never over "
-                         "1.5 D; a cost knob, never part of the question's identity. Needs exactly one named program, "
-                         "given before the flag, and a question (--hint, --hint-file PATH or --hint-file -); not with "
-                         "--summary-model. A stored tool answer is shown at once whatever its size; asked again past its "
-                         "hour it is checked and brought up to date (a larger size then rebuilds it in full); --refresh "
-                         "builds it afresh. --no-summary wins: nothing runs")
+                    help=f"tool budget (-v): {sizes}; {TOOL_MIN_TOKENS // 1000}K-{TOOL_MAX_TOKENS // 1000}K")
     ap.add_argument("--answer-agent", metavar="AGENT", default=None,
-                    help="a question (tool mode): the answering agent, any registered quick agent (override: flag, else "
-                         "OC_VIEW_ANSWER_AGENT, else the boom_answerers ladder on [ap:UM3CSW], built-in default "
-                         "quick-opus55-xhigh); an unknown name warns and uses the ladder")
+                    help="answering agent (default quick-opus55-xhigh)")
     ap.add_argument("--research-agent", metavar="AGENT", default=None,
-                    help="the gatherer, in both modes: standing-account builds over the budget, and every question "
-                         "(override: flag, else OC_VIEW_RESEARCH_AGENT, else the boom_gatherers ladder on [ap:UM3CSW], "
-                         "built-in default quick-grok47sub-xhigh); an unknown name warns and uses the ladder. "
-                         "It reads the packet file (the program's own records, its earlier-record Docks included) "
-                         "with the frame inline, then the references block (what the StageConfiguration and the "
-                         "DECISIONs name; never the standing writer's) and the packet's table of contents (whole in "
-                         "packet-toc.md); on a question at or under D a packet of at most 264,000 characters is inline "
-                         "too")
+                    help="gatherer (boom_gatherers; quick-grok47sub-xhigh)")
     ap.add_argument("--helper-agent", metavar="AGENT", default=None,
-                    help="a question (tool mode): the agent for the legwork helpers the gatherer may start (default: "
-                         "OC_VIEW_HELPER_AGENT, else quick-ds41go-flash); an unknown name warns and uses the default; "
-                         "under the no-Chinese rule always quick-haiku55-high")
+                    help="gatherer helper (default quick-ds41go-flash)")
     ap.add_argument("--combiner-model", metavar="MODEL[:EFFORT]", type=_combiner_model, default=None,
-                    help="a question (tool mode): the question selector, one sealed call on Max that picks the "
-                         "earlier questions whose answers a question needs (from the program's last 10; past 80K tokens "
-                         "across them and their answers no call is made and the gatherer picks): a Claude model id "
-                         "with an optional level "
-                         f"(default: OC_VIEW_COMBINER_MODEL, else {TOOL_COMBINER_MODEL}; an unsuffixed model takes "
-                         "xhigh); anything else refuses")
+                    help=f"question selector (default {TOOL_COMBINER_MODEL})")
     ap.add_argument("--check-model", metavar="MODEL[:EFFORT]", type=_check_model, default=None,
-                    help="a question (tool mode): the answer checker the agents' oc.sh ask calls name (their "
-                         "--check-model): a Claude model id with an optional level (default: OC_VIEW_CHECK_MODEL, else "
-                         "claude-haiku-5-5:xhigh; an unsuffixed model takes xhigh); anything else refuses")
+                    help="ask checker (default claude-haiku-5-5:xhigh)")
     ap.add_argument("--no-chinese", action="store_true",
-                    help="no Chinese-provider model anywhere in the build (also OC_VIEW_NO_CHINESE=1; automatic for "
-                         "restricted/company-facing programs, e.g. rule:no_chinese): uses each ladder's company_facing order and "
-                         "starts only allow-listed non-Chinese providers (anthropic, openai, xai, antigravity); a "
-                         "disallowed explicit agent does not start, the gatherer's helpers are quick-haiku55-high "
-                         "only, and the request never joins a build started without the rule")
+                    help="forbid Chinese providers (OC_VIEW_NO_CHINESE=1)")
     ap.add_argument("--wait", metavar="SECONDS", type=int, default=None,
-                    help="NOW: wait up to SECONDS for the requested answer or the standing account's freshness check "
-                         "and eligible replacement, even if a cached account exists. Still building prints --wait-on "
-                         "and exits 0 for proven Manager text, 2 for other callers and JSON. A Manager runs it in the "
-                         "background (Claude Code: Bash run_in_background: true, timeout: 3600000; OpenCode: the "
-                         "shell tool's background: true); its own foreground wait stops at 30 s")
+                    help="wait for build (pending: 0 Manager, 2 others/JSON)")
     ap.add_argument("--wait-on", metavar="RUN", action="append", default=None,
-                    help="keep waiting on a build a previous --wait named, then show its program's account for the same question (never resend the question); default wait 540 s")
+                    help="resume waiting on RUN and show account (default 540s)")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
-                    help=f"-v: the standing account's writer (default: OC_VIEW_SUMMARY_MODEL, else {DEFAULT_MODEL}); "
-                         "not with a question, which never calls it (the combiner has --combiner-model)")
+                    help=f"-v standing writer (default {DEFAULT_MODEL})")
     prose_flag(ap, "--find", metavar="QUESTION", default=None, strip=False,
-                    help="find a program (full or quick; live, trimmed or archived) from Dan's description: zero, one or "
-                         "a few matches, each a NOW-like row with the commands to look closer; '-' reads the question "
-                         "from stdin; a finder seat reads an index of every program and digs only when it must; waits "
-                         "--wait seconds (default 540), else one --wait-on line and exit 0 for a proven Manager, 2 for other callers; the same question within the "
-                         "hour shows its answer again (--refresh searches anew); --since narrows the index")
+               help="find programs (pending: 0 Manager, 2 others)")
     ap.add_argument("--find-agent", metavar="AGENT", default=None,
-                    help="--find: the finder, any registered quick agent (override: flag, else OC_VIEW_FIND_AGENT, else "
-                         "the helpers ladder on [ap:UM3CSW] — coldest open DeepSeek subscription pool, or its "
-                         "company_facing order under --no-chinese; e.g. quick-opus55-high for a frontier pass); an "
-                         "unknown name warns and uses the ladder")
+                    help="--find seat agent (default helpers ladder)")
     prose_flag(ap, "--hint", metavar="TEXT", default=None, strip=False, allow_empty=True,
-                       help="a question about one named program, answered in tool mode (as --tools at its default size: agents with tools, about 15 minutes, so run it in the background; with no question -v shows the standing account): one cached answer per program x question, the same words within the hour shown as stored, later checked and brought up to date (--refresh builds it afresh); the question selector attaches the earlier question it repeats or nearly repeats (answered as a delta on that answer) and every other whose answer looked into what it asks (a mere mention never counts), whoever asked them, and their keys join its own; also --json -v; no effect without a summary")
+               help="question for one program (tool mode, cached)")
     ap.add_argument("--standalone", action="store_true",
-                    help="accepted and ignored (it prints one line saying so): every question joins the program's "
-                         "shared history")
-    ap.add_argument("--asked", action="store_true",
-                    help="one named program: every stored question about it, newest first, one row each (run id · "
-                         "answered · who asked · the question's first 160 characters · the answer's size · its "
-                         "🧾 Answer node); --since T (an ISO time, or 7d, 12h) and --limit N (default 30, 0 all) narrow "
-                         "it; --json gives the records without their answers. Free: no build, no model, no write")
+                    help="accepted and ignored (all questions share history)")
+    ap.add_argument("--asked", action="store_true", help="list stored questions for one program (free)")
     ap.add_argument("--answer", metavar="RUN", default=None,
-                    help="one stored question and its answer, exactly as stored (a run id from --asked or a build's "
-                         "receipt): never builds, never summarizes; an answer over 400 lines shows its head and tail "
-                         "and where the whole text is; --json the whole record; --keep-under S writes its node")
-    ap.add_argument("--limit", metavar="N", type=int, default=None, help="--asked: how many rows (default 30; 0 all)")
+                    help="print stored question and answer verbatim (free)")
+    ap.add_argument("--limit", metavar="N", type=int, default=None, help="--asked row limit (default 30; 0 all)")
     ap.add_argument("--keep-under", metavar="HANDLE", action="append", default=None,
-                    help="a question (-v with --hint or --hint-file), or --answer RUN: keep the answer as one node "
-                         "`🧾 Answer · ‹run› · ‹first words›` under HANDLE (repeatable), its note the question and the "
-                         "answer byte for byte, verified; a stored answer's at once, a build's when it publishes; one "
-                         "node per (HANDLE, run). Without it a question's answer is kept under its own 🧰 Boom answer "
-                         "socket. A failed write prints one ⚠️ line and never fails the answer")
+                    help="save 🧾 Answer node under HANDLE (repeatable)")
     ap.add_argument("--prompt-author", action="store_true",
-                    help="the program's prompt author asks (BOOM-FED AUTHOR): an ordinary question, persisted in the "
-                         "program's question history and marked as the author's, so the question selector tells it "
-                         "from Dan's; the asking session (read from its own environment, never a flag) is named to "
-                         "the gatherer and the answering agent as waiting on the answer: they never ask it or ask "
-                         "anyone to pause it; no effect without a question")
-    ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
-    ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
+                    help="mark question as prompt author's (never asked)")
+    ap.add_argument("--running", action="store_true",
+                    help="active sessions server-wide (no histories/modal)")
+    ap.add_argument("--verify-programs", action="store_true",
+                    help="--running: bounded Workflowy check (not --records)")
     ap.add_argument("--records", action="store_true",
-                    help="NOW / running / --recent N: one cache-only records line per listed program — SkyView · "
-                         "newest session Briefs · StageConfiguration · quick job/state · seal, read once per root from "
-                         "the program root note in the daemon cache (no live read, metrics or browser); an unreadable "
-                         "root says records: unknown; replaces --verify-programs' live enrichment; default running stays "
-                         "Workflowy-free")
-    ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one chronological modal")
-    prose_flag(ap, "--title", action="append", help="select sessions whose title contains this (repeatable)")
-    ap.add_argument("--sid", action="append", help="select an explicit session id, OpenCode ses_… or Claude cc-… (repeatable)")
+                    help="NOW/--running/--recent: cache-only records line")
+    ap.add_argument("program", nargs="*", help="program handle(s), e.g. [ap:K7M2QF]")
+    prose_flag(ap, "--title", action="append", help="select sessions matching title (repeatable)")
+    ap.add_argument("--sid", action="append", help="select explicit session ses_… or cc-… (repeatable)")
     # --r was the unambiguous abbreviation for --recent before --running existed.
-    ap.add_argument("--recent", "--r", type=int, default=0, help="lean N logical entries by update/activity, NOT creation: active sessions or newest conductor/lead + up to two workers; grouping and Manager exclusion precede limiting; --detail restores blocks")
-    ap.add_argument("--bytes", type=int, default=5000, help="--full only: tail budget per session (default 5000)")
-    ap.add_argument("--full", action="store_true",
-                    help="the old, large boom: a --bytes tail for EVERY session, every seat and helper included (often 100 KB+). "
-                          "Default named programs show state, last three conductors with handoff-turn finals/reports and five recent workers; recent is lean")
-    ap.add_argument("--detail", action="store_true", help="restore detailed compact conductor blocks, linked rosters and first-line summaries for recent/named programs; --full remains exhaustive")
-    ap.add_argument("--conductors", type=int, default=3, help="named-program default view: last N registry conductors (default 3); no always-shown -001")
-    ap.add_argument("--finished", type=int, default=5, help="named-program default view: K newest finished/idle workers across the program plus every live worker (default 5)")
-    ap.add_argument("--lines", type=int, default=10, help="current conductor's recent first-line messages (default 10, no ignition); --detail: N per displayed conductor/job; no effect on lean recent")
-    ap.add_argument("--tab", default="BOOM", help="target tab for the modal push (default BOOM, the dedicated boom tab)")
-    ap.add_argument("--modal", choices=["navigator", "human", "all", "tags"], default="navigator",
-                    help="what the modal shows: navigator (default; only the Navigator's human accounts — falls back to every human account, with a notice, when there is none yet) | human (every 🗣️ For the human node, #prog-human) | all (raw GLIMPSE of the program root, Docks descended) | tags (the --tags family slice). All but `all` are chronological (created, ascending)")
-    ap.add_argument("--tags", nargs="+", default=None, help="tag families for --modal tags (default: prog); giving --tags implies --modal tags")
-    ap.add_argument("--workers", metavar="current|all|N", default=None,
-                    help="current | all | N: named report view's recent worker selection (live always included), or --detail linked roster; no effect on lean recent")
-    ap.add_argument("--no-modal", action="store_true")
-    ap.add_argument("--no-workflowy", action="store_true")
-    ap.add_argument("--show-tools", action="store_true")
-    ap.epilog = ("Accounts publish locally; JSON callers poll the same request, text callers pass --wait (or rerun). Without --wait a text build "
-                 "may leave a marker AP for seat wait --socket. Failed/quota-refused keys wait one hour "
-                 "before automatic retry, including a first build; --refresh retries immediately. Provider/account provenance stays with the displayed account. "
-                 "A question's answer (tool mode) names its answering agent and its gatherer (a delta: the answer it brought up to date); while it builds, "
-                 "its stored answer, a near-repeat's base answer, an older ordinary answer to the same words, else the standing account, is shown, "
-                 "labelled (nothing when none exists).")
+    ap.add_argument("--recent", "--r", metavar="N", type=int, default=0,
+                    help="lean N logical entries by recent activity")
+    ap.add_argument("--bytes", metavar="N", type=int, default=5000,
+                    help="--full: tail budget per session (default 5000)")
+    ap.add_argument("--full", action="store_true", help="exhaustive --bytes tail for every owned session")
+    ap.add_argument("--detail", action="store_true",
+                    help="detailed blocks/rosters for recent or named views")
+    ap.add_argument("--conductors", metavar="N", type=int, default=3,
+                    help="named: last N registry conductors (default 3)")
+    ap.add_argument("--finished", metavar="N", type=int, default=5,
+                    help="named: N newest finished + all live workers (def 5)")
+    ap.add_argument("--lines", metavar="N", type=int, default=10,
+                    help="current conductor recent first-line msgs (def 10)")
+    ap.add_argument("--tab", metavar="NAME", default="BOOM",
+                    help="target Workflowy tab for modal (default BOOM)")
+    ap.add_argument("--modal", metavar="MODE", choices=["navigator", "human", "all", "tags"], default="navigator",
+                    help="modal: navigator (default) | human | all | tags")
+    ap.add_argument("--tags", metavar="TAG", nargs="+", default=None,
+                    help="tag families for --modal tags (default prog)")
+    ap.add_argument("--workers", metavar="W", default=None,
+                    help="named/--detail workers: current | all | N")
+    ap.add_argument("--no-modal", action="store_true", help="skip Workflowy modal push")
+    ap.add_argument("--no-workflowy", action="store_true", help="skip Workflowy entirely")
+    ap.add_argument("--show-tools", action="store_true", help="include one-line tool-call markers in tails")
+    for act in ap._actions:
+        flag = act.option_strings[0] if act.option_strings else ""
+        if flag.endswith("-file") and act.help and "quoted heredoc" in act.help:
+            act.help = f"UTF-8 file or - (stdin) for {flag[:-5]}"
     # --research is gone ([ap:GMOCN3] §12), an ordinary argparse error: argparse would otherwise read it as an
     # abbreviation of --research-agent and take the next argument (often the program) as an agent name.
     if any(arg == "--research" for arg in argv):
@@ -2297,10 +2245,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.tags and args.modal in ("navigator", "human"):
         args.modal = "tags"
     now_flags = [flag for flag, given in (("--since", args.since), ("--tools", args.tools is not None),
-                                          ("-v", args.verbose), ("--all", args.all),
-                                         ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
+                                          ("-v", args.verbose),
+                                          ("--all", args.all and not args.program),
+                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
                                           ("--research-agent", args.research_agent), ("--no-chinese", args.no_chinese),
-                                           ("--hint", args.hint),
+                                          ("--hint", args.hint),
                                           ("--keep-under", args.keep_under),
                                           ("--prompt-author", args.prompt_author), ("--refresh", args.refresh),
                                           ("--wait", args.wait is not None), ("--wait-on", args.wait_on)) if given]

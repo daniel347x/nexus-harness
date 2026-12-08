@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 import json
 import re
 import time
@@ -35,8 +36,11 @@ SCHEMA = (
      "role TEXT, tenure INTEGER, session TEXT, sender TEXT, kind TEXT, class TEXT NOT NULL, text TEXT NOT NULL, "
      "created_at REAL NOT NULL, state TEXT NOT NULL, detail TEXT)",
      "CREATE INDEX seats_deliveries_key ON seats_deliveries(key)"),
+    # 2 · P3 E3.2: age index for bounded retention steps
+    ("CREATE INDEX IF NOT EXISTS seats_deliveries_created_at ON seats_deliveries(created_at)",),
 )
 ROLE_PREFIX, PROGRAM_PREFIX, SOCKET_PREFIX = "role:", "program:", "socket:"
+CONDUCTOR_PREFIX, SESSION_PREFIX = "conductor:", "session:"
 MANAGER = "manager"
 COVERS = ("covering", "starting")   # the inbox health states in which `manager` is the inbox
 _AP = re.compile(r"\[?ap:([A-Za-z0-9]{4,})\]?", re.I)
@@ -47,19 +51,43 @@ class Unheld(LookupError):
     """The address names a role that nobody holds now: nothing was sent."""
 
 
+class ResolveStatus(str, Enum):
+    """Typed outcome of unified engine address resolution (``resolve``).
+
+    Invariant: ``status == ResolveStatus.LIVE`` iff ``Resolved.session is not None``.
+    """
+    LIVE = "live"
+    UNRESOLVED = "unresolved"
+    UNHELD = "unheld"
+    SEALED = "sealed"
+    NOT_LIVE = "not_live"
+    NO_ROW = "no_row"
+    UNKNOWN = "unknown"
+    CONFLICT = "conflict"
+
+
 @dataclass(frozen=True)
 class Resolved:
-    """What an address names now: a role and its holder (``kind`` role), or a handle oc_steer relays."""
+    """What an address names now: a role, program, socket, or session with its typed status and live session."""
     address: str
-    kind: str                     # "role" · "program" · "socket" · "session"
+    kind: str                                    # "role" · "program" · "socket" · "session"
     role: str | None = None
-    holder: Tenure | None = None  # the role's open tenure at resolution (None: nobody holds it)
-    named: Tenure | None = None   # the tenure a page or session named, when it is not the holder's
-    target: str | None = None     # the handle for a program, socket or plain session address
+    holder: Tenure | None = None                 # the role's open tenure at resolution (None: nobody holds it)
+    named: Tenure | None = None                  # the tenure a page or session named, when it is not the holder's
+    target: str | None = None                    # the handle for a program, socket or plain session address
+    status: ResolveStatus = ResolveStatus.UNRESOLVED
+    session: str | None = None
+    canonical: str | None = None
+    program: str | None = None
+    socket: str | None = None
+    reason: str = ""
+    redirect_note: str | None = None
 
     @property
     def redirect(self) -> str | None:
-        """The one line a page or session of an ended tenure prints (None for the holder's own page or a role)."""
+        """One visible line whenever a named standing tenure, Conductor, or worker redirected or fell back."""
+        if self.redirect_note:
+            return self.redirect_note
         if self.named is None:
             return None
         what = "page" if self.named.page and _same_page(self.address, self.named.page) else "session"
@@ -101,7 +129,9 @@ def tenure_of(store, handle: str) -> Tenure | None:
     text = str(handle or "").strip().strip("`'\"")
     if not text:
         return None
-    if _SESSION.match(text):
+    if text.lower().startswith(SESSION_PREFIX):
+        text = text[len(SESSION_PREFIX):].strip()
+    if _SESSION.match(text) or text.startswith(("cc-", "ses_", "agy-")):
         rows = store.read("SELECT * FROM seats_tenures WHERE session=? ORDER BY started_at DESC LIMIT 1", (text,))
     else:
         key = _page_key(text)
@@ -112,30 +142,104 @@ def tenure_of(store, handle: str) -> Tenure | None:
     return tenures._tenure(rows[0]) if rows else None
 
 
-def resolve(seats, address: str, *, inbox_health: str | None = None) -> Resolved:
-    """The address as it stands now. ``inbox_health``: the inbox's health state when the caller already read it."""
-    text = str(address or "").strip()
+# @beacon[
+#   id=engine-seats@address_resolve,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Sole unified engine address resolver across all 7 address forms (manager, role:R, standing tenure bare or session:-prefixed, program:/conductor:, socket: with partial-coverage UNKNOWN and newest-only no-revival + ended Conductor fallback, session:/bare id with unreadable-registry UNKNOWN and Conductor program:[ap:P] canonicalization, and bare [ap:X]). Returns Resolved with ResolveStatus (default UNRESOLVED; LIVE iff session is not None).,
+# ]
+def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: bool = False,
+            inbox_health: str | None = None, fallback_program: str | None = None) -> Resolved:
+    """Resolve any address (standing role, program, socket, or session) to its current live target and ResolveStatus.
+
+    ``fresh`` and ``index_only`` are mutually exclusive and forwarded to Meta (when supplied). Without ``meta``,
+    non-standing addresses return ``ResolveStatus.UNRESOLVED`` with ``session=None`` (never ``LIVE``).
+    """
+    if fresh and index_only:
+        raise ValueError("fresh and index_only are mutually exclusive")
+    text = str(address or "").strip().strip("`'\"")
     low = text.lower()
+    # Step 1: manager
     if low == MANAGER:
         state = inbox_health if inbox_health is not None else seats.health("inbox").state
         role = manager_role(state)
-        return Resolved(text, "role", role, seats.holder(role))
+        holder = seats.holder(role)
+        return Resolved(
+            text, "role", role, holder,
+            status=ResolveStatus.LIVE if holder is not None else ResolveStatus.UNHELD,
+            session=holder.session if holder is not None else None,
+            canonical=MANAGER,
+            reason="" if holder is not None else f"nobody holds the {role} now",
+        )
+    # Step 2: role:<r> or bare declared role name
     if low.startswith(ROLE_PREFIX) or low in seats.roles.roles:
-        role = text[len(ROLE_PREFIX):] if low.startswith(ROLE_PREFIX) else low
+        role = text[len(ROLE_PREFIX):].strip().lower() if low.startswith(ROLE_PREFIX) else low
         seats.roles.role(role)
-        return Resolved(text, "role", role, seats.holder(role))
-    if low.startswith(PROGRAM_PREFIX):
-        return Resolved(text, "program", target=text[len(PROGRAM_PREFIX):])
+        holder = seats.holder(role)
+        return Resolved(
+            text, "role", role, holder,
+            status=ResolveStatus.LIVE if holder is not None else ResolveStatus.UNHELD,
+            session=holder.session if holder is not None else None,
+            canonical=f"{ROLE_PREFIX}{role}",
+            reason="" if holder is not None else f"nobody holds the {role} now",
+        )
+    # Pre-step normalization before Step 3: strip optional session: prefix for standing-tenure lookup
+    explicit_session = low.startswith(SESSION_PREFIX)
+    stripped = text[len(SESSION_PREFIX):].strip() if explicit_session else text
+    # Step 3: standing tenure page or session (bare or session:<id>)
+    if not low.startswith((PROGRAM_PREFIX, CONDUCTOR_PREFIX, SOCKET_PREFIX)):
+        named = tenure_of(seats.store, stripped)
+        if named is not None and named.role in seats.roles.roles:
+            holder = seats.holder(named.role)
+            ended_named = None if (holder is not None and holder.number == named.number) else named
+            base = Resolved(
+                text, "role", named.role, holder, ended_named,
+                status=ResolveStatus.LIVE if holder is not None else ResolveStatus.UNHELD,
+                session=holder.session if holder is not None else None,
+                canonical=f"{ROLE_PREFIX}{named.role}",
+            )
+            if holder is None:
+                return Resolved(
+                    base.address, base.kind, base.role, base.holder, base.named,
+                    status=base.status, session=None, canonical=base.canonical,
+                    reason=base.redirect or f"nobody holds the {named.role} now",
+                )
+            return base
+    # Without Meta, non-standing addresses are ALWAYS UNRESOLVED (session=None, NEVER LIVE).
+    if meta is None:
+        if low.startswith((PROGRAM_PREFIX, CONDUCTOR_PREFIX)):
+            return Resolved(text, "program", target=text.split(":", 1)[1].strip(),
+                            status=ResolveStatus.UNRESOLVED, reason="meta not supplied")
+        if low.startswith(SOCKET_PREFIX):
+            return Resolved(text, "socket", target=text[len(SOCKET_PREFIX):].strip(),
+                            status=ResolveStatus.UNRESOLVED, reason="meta not supplied")
+        if explicit_session:
+            return Resolved(text, "session", target=stripped,
+                            status=ResolveStatus.UNRESOLVED, reason="meta not supplied")
+        return Resolved(text, "session" if _SESSION.match(text) else "program", target=text,
+                        status=ResolveStatus.UNRESOLVED, reason="meta not supplied")
+
+    fb_prog = _norm_handle(fallback_program)
+    # Step 4: program:[ap:P] or conductor:[ap:P]
+    if low.startswith((PROGRAM_PREFIX, CONDUCTOR_PREFIX)):
+        return _resolve_program(text, text.split(":", 1)[1].strip(), meta, fresh=fresh, index_only=index_only)
+    # Step 5: socket:[ap:S]
     if low.startswith(SOCKET_PREFIX):
-        return Resolved(text, "socket", target=text[len(SOCKET_PREFIX):])
-    named = tenure_of(seats.store, text)
-    if named is not None and named.role in seats.roles.roles:
-        holder = seats.holder(named.role)
-        return Resolved(text, "role", named.role, holder,
-                        None if holder is not None and holder.number == named.number else named)
-    return Resolved(text, "session" if _SESSION.match(text) else "program", target=text)
+        return _resolve_socket(text, text[len(SOCKET_PREFIX):].strip(), meta, fresh=fresh, index_only=index_only,
+                               fallback_program=fb_prog)
+    # Step 6: session:<id> or bare cc-/ses_/agy- (not in seats_tenures)
+    if explicit_session or _SESSION.match(text) or text.startswith(("cc-", "ses_", "agy-")):
+        return _resolve_session(text, stripped, meta, fresh=fresh, index_only=index_only, fallback_program=fb_prog)
+    # Step 7: bare [ap:X] (not in seats_tenures)
+    return _resolve_bare_ap(text, text, meta, fresh=fresh, index_only=index_only, fallback_program=fb_prog)
 
 
+# @beacon[
+#   id=engine-seats@address_deliver,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Resolves a standing-role address via address.resolve and sends once through the engine Door. Refuses non-role addresses (including literal manager) and unheld roles.,
+# ]
 def deliver(seats, address: str, text: str, *, label, key: str | None = None, when: str = "now",
             sender: str | None = None, kind: str | None = None, now: float | None = None) -> Delivery:
     """Send ``text`` to the holder of the role ``address`` names, once per ``key`` (default: a fresh one). Raises
@@ -170,7 +274,10 @@ def deliver(seats, address: str, text: str, *, label, key: str | None = None, wh
         session = after.session
         detail = (detail + " " if detail else "") + (f"the {resolved.role} changed hands during the send: sent again "
                                                      f"to {after.title}")
-        resolved = Resolved(resolved.address, "role", resolved.role, after, resolved.named)
+        resolved = Resolved(
+            resolved.address, "role", resolved.role, after, resolved.named,
+            status=ResolveStatus.LIVE, session=after.session, canonical=resolved.canonical,
+        )
     _outcome(seats.store, row, receipt.state, session, resolved.holder, f"{detail} {receipt.detail}".strip())
     return Delivery(resolved, receipt, session, row, detail)
 
@@ -223,3 +330,261 @@ def _same_page(a, b) -> bool:
 
 def _hhmm(ts) -> str:
     return datetime.fromtimestamp(ts or 0, timezone.utc).strftime("%H:%M")
+
+
+def _norm_handle(value: str | None) -> str | None:
+    if not value:
+        return None
+    raw = str(value).strip().strip("`'\"")
+    for prefix in (PROGRAM_PREFIX, CONDUCTOR_PREFIX, SOCKET_PREFIX):
+        if raw.lower().startswith(prefix):
+            raw = raw[len(prefix):].strip()
+    return _page_key(raw) or (raw or None)
+
+
+def _cond_status(status) -> ResolveStatus:
+    from ..meta.rules import ConductorStatus
+    return {
+        ConductorStatus.LIVE: ResolveStatus.LIVE,
+        ConductorStatus.SEALED: ResolveStatus.SEALED,
+        ConductorStatus.NOT_LIVE: ResolveStatus.NOT_LIVE,
+        ConductorStatus.NO_ROW: ResolveStatus.NO_ROW,
+        ConductorStatus.UNKNOWN: ResolveStatus.UNKNOWN,
+    }.get(status, ResolveStatus.UNKNOWN)
+
+
+def _is_program_view(pview) -> bool:
+    records = getattr(pview, "records", None) or {}
+    lifecycle = getattr(pview, "lifecycle", None) or {}
+    cov = getattr(pview, "coverage", None) or {}
+    if cov.get("index") is None and getattr(pview, "name", None):
+        return True
+    return bool(
+        getattr(pview, "tenures", None)
+        or lifecycle.get("sealed")
+        or records.get("quick")
+        or records.get("card")
+        or records.get("seal")
+        or getattr(pview, "members", None)
+        or getattr(pview, "lines", None)
+    )
+
+
+def _resolve_program(text: str, prog: str, meta, *, fresh: bool, index_only: bool,
+                     redirect_fmt=None, fallback_why: str | None = None, pview=None) -> Resolved:
+    from ..meta import NoSuchProgram
+    from ..meta.rules import ConductorStatus, acting_conductor, program_handle
+    P = program_handle(prog) or prog
+    if pview is None:
+        try:
+            pview = meta.program(P, fresh=fresh, index_only=index_only)
+        except NoSuchProgram as err:
+            why = str(err) or f"no source has the program {P}"
+            note = f"{fallback_why}; {why}." if fallback_why else None
+            return Resolved(text, "program", target=P, status=ResolveStatus.NO_ROW, session=None,
+                            canonical=f"{PROGRAM_PREFIX}{P}", program=P, reason=why, redirect_note=note)
+        except Exception as err:  # noqa: BLE001 — unreadable program read stays UNKNOWN
+            why = f"program {P} read failed ({type(err).__name__}: {err})"
+            return Resolved(text, "program", target=P, status=ResolveStatus.UNKNOWN, session=None,
+                            canonical=f"{PROGRAM_PREFIX}{P}", program=P, reason=why)
+    reading = acting_conductor(pview)
+    if reading.status == ConductorStatus.LIVE and reading.tenure and reading.tenure.get("session"):
+        sid = str(reading.tenure["session"])
+        num = int(reading.tenure.get("number") or 0)
+        note = redirect_fmt(num) if callable(redirect_fmt) else redirect_fmt
+        return Resolved(text, "program", target=P, status=ResolveStatus.LIVE, session=sid,
+                        canonical=f"{PROGRAM_PREFIX}{P}", program=P, reason="", redirect_note=note)
+    status = _cond_status(reading.status)
+    note = f"{fallback_why}; {P}: {reading.why}." if fallback_why else None
+    return Resolved(text, "program", target=P, status=status, session=None,
+                    canonical=f"{PROGRAM_PREFIX}{P}", program=P, reason=reading.why, redirect_note=note)
+
+
+def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool,
+                    fallback_program: str | None = None, source_sid: str | None = None) -> Resolved:
+    from ..meta import NoSuchSocket
+    from ..meta.rules import backend_of, program_handle
+    from ..meta.views import BACKENDS, UNKNOWN, format_coverage, is_not_offered, is_silent
+    S = program_handle(sock) or sock
+    try:
+        sv = meta.socket(S, fresh=fresh, index_only=index_only)
+    except NoSuchSocket as err:
+        why = str(err) or f"no source has the socket {S}"
+        if fallback_program:
+            return _resolve_program(
+                text, fallback_program, meta, fresh=fresh, index_only=index_only,
+                redirect_fmt=lambda n: (f"socket:{S} has no live current worker ({why}); "
+                                        f"routed to {fallback_program}'s current Conductor (-{n:03d})."),
+                fallback_why=f"socket:{S} has no live current worker ({why})",
+            )
+        return Resolved(text, "socket", target=S, status=ResolveStatus.NOT_LIVE, session=None,
+                        canonical=f"{SOCKET_PREFIX}{S}", socket=S, reason=why)
+    except Exception as err:  # noqa: BLE001 — unreadable socket stays UNKNOWN
+        return Resolved(text, "socket", target=S, status=ResolveStatus.UNKNOWN, session=None,
+                        canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=fallback_program,
+                        reason=f"socket {S} read failed ({type(err).__name__}: {err})")
+    # Conflicting programs on one socket -> CONFLICT (never guesses)
+    conflict = next((str(p) for p in (sv.problems or ()) if "different programs" in str(p)), None)
+    if conflict:
+        return Resolved(text, "socket", target=S, status=ResolveStatus.CONFLICT, session=None,
+                        canonical=f"{SOCKET_PREFIX}{S}", socket=S, reason=conflict)
+    # Partial backend coverage guard (C6): ANY silent backend -> UNKNOWN even if another backend returned live A
+    cov = sv.coverage or {}
+    silent_backends = [b for b in BACKENDS if is_silent(cov.get(b))]
+    agy_present = any((getattr(s, "backend", None) or backend_of(s.id)) == "antigravity" for s in (sv.sessions or ()))
+    if agy_present and is_not_offered(cov.get("antigravity")) and "antigravity" not in silent_backends:
+        silent_backends.append("antigravity")
+    owner_prog = sv.program or fallback_program
+    if silent_backends:
+        detail = ", ".join(f"{b}: {format_coverage(cov.get(b))}" for b in silent_backends)
+        return Resolved(text, "socket", target=S, status=ResolveStatus.UNKNOWN, session=None,
+                        canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=owner_prog,
+                        reason=f"socket:{S} has partial backend coverage ({detail})")
+    # Check newest = sv.sessions[0] ONLY (NEVER fall back to older sv.sessions[1:])
+    if sv.sessions:
+        newest = sv.sessions[0]
+        newest_state = str(getattr(newest.state, "value", newest.state) or "")
+        if not newest_state or newest_state == UNKNOWN:
+            return Resolved(text, "socket", target=S, status=ResolveStatus.UNKNOWN, session=None,
+                            canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=owner_prog,
+                            reason=f"newest session {newest.id} on socket:{S} has UNKNOWN state")
+        if newest_state != "ended":
+            note = (f"{text} on socket:{S} was superseded by newer session {newest.id}; routed to {newest.id}."
+                    if source_sid and newest.id != source_sid else None)
+            return Resolved(text, "socket", target=S, status=ResolveStatus.LIVE, session=newest.id,
+                            canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=owner_prog,
+                            reason="", redirect_note=note)
+        why = f"newest session {newest.id} is ended"
+    else:
+        why = "no sessions on socket"
+    if owner_prog:
+        return _resolve_program(
+            text, owner_prog, meta, fresh=fresh, index_only=index_only,
+            redirect_fmt=lambda n: (f"socket:{S} has no live current worker ({why}); "
+                                    f"routed to {owner_prog}'s current Conductor (-{n:03d})."),
+            fallback_why=f"socket:{S} has no live current worker ({why})",
+        )
+    return Resolved(text, "socket", target=S, status=ResolveStatus.NOT_LIVE, session=None,
+                    canonical=f"{SOCKET_PREFIX}{S}", socket=S,
+                    reason=f"socket:{S} has no live current worker ({why})")
+
+
+def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool,
+                     fallback_program: str | None = None) -> Resolved:
+    from ..meta import NoSuchProgram, NoSuchSession
+    from ..meta.rules import ConductorStatus, acting_conductor, backend_of
+    from ..meta.views import UNKNOWN, format_coverage, is_silent, source_silent
+    try:
+        view = meta.session(sid, fresh=fresh, index_only=index_only)
+    except NoSuchSession as err:
+        why = str(err) or f"no source has the session {sid}"
+        if fallback_program:
+            return _resolve_program(
+                text, fallback_program, meta, fresh=fresh, index_only=index_only,
+                redirect_fmt=lambda n: (f"{text} is no longer live ({why}); "
+                                        f"routed to {fallback_program}'s current Conductor (-{n:03d})."),
+                fallback_why=f"{text} is no longer live ({why})",
+            )
+        return Resolved(text, "session", target=sid, status=ResolveStatus.NOT_LIVE, session=None,
+                        canonical=f"{SESSION_PREFIX}{sid}", reason=why)
+    except Exception as err:  # noqa: BLE001 — unreadable session never passes through as LIVE
+        return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
+                        canonical=f"{SESSION_PREFIX}{sid}", program=fallback_program,
+                        reason=f"session {sid} read failed ({type(err).__name__}: {err})")
+    backend = view.backend if view.backend and view.backend != "?" else backend_of(sid)
+    if source_silent(view, backend, backend=backend):
+        cov = (view.coverage or {}).get(backend)
+        return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
+                        canonical=f"{SESSION_PREFIX}{sid}", program=view.program or fallback_program,
+                        reason=f"{sid}: {backend} backend unreadable ({format_coverage(cov)})")
+    # Socket-bound worker -> delegate immediately to Step 5
+    if view.socket:
+        return _resolve_socket(text, view.socket, meta, fresh=fresh, index_only=index_only,
+                               fallback_program=view.program or fallback_program, source_sid=sid)
+    owner_prog = view.program or fallback_program
+    st_val = str(getattr(view.state, "value", view.state) or "")
+    # Socketless program member -> read program registry BEFORE deciding LIVE (forbids fall-through on unread registry)
+    if owner_prog:
+        try:
+            pview = meta.program(owner_prog, fresh=fresh, index_only=index_only)
+        except NoSuchProgram as err:
+            if view.role == "conductor" or view.place == "CONDUCTOR":
+                return Resolved(text, "program", target=owner_prog, status=ResolveStatus.NO_ROW, session=None,
+                                canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog,
+                                reason=str(err) or f"no source has the program {owner_prog}")
+            pview = None
+        except Exception as err:  # noqa: BLE001 — unreadable registry stays UNKNOWN
+            return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
+                            canonical=f"{SESSION_PREFIX}{sid}", program=owner_prog,
+                            reason=f"program {owner_prog} read failed ({type(err).__name__}: {err})")
+        if pview is not None:
+            reading = acting_conductor(pview)
+            if is_silent((pview.coverage or {}).get("workflowy")) or reading.status == ConductorStatus.UNKNOWN:
+                return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
+                                canonical=f"{SESSION_PREFIX}{sid}", program=owner_prog,
+                                reason=reading.why or f"{owner_prog}: registry unreadable")
+            if reading.status == ConductorStatus.SEALED:
+                return Resolved(text, "program", target=owner_prog, status=ResolveStatus.SEALED, session=None,
+                                canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog, reason=reading.why)
+            in_tenures = any(isinstance(t, dict) and t.get("session") == sid for t in (pview.tenures or ()))
+            if in_tenures or view.role == "conductor" or view.place == "CONDUCTOR":
+                if reading.status == ConductorStatus.LIVE and reading.tenure and reading.tenure.get("session"):
+                    cur_sid = str(reading.tenure["session"])
+                    cur_n = int(reading.tenure.get("number") or 0)
+                    if cur_sid == sid:
+                        return Resolved(text, "program", target=owner_prog, status=ResolveStatus.LIVE, session=sid,
+                                        canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog)
+                    old_t = next((t for t in (pview.tenures or ()) if isinstance(t, dict) and t.get("session") == sid),
+                                 None)
+                    old_label = f"-{int(old_t['number']):03d}" if old_t and old_t.get("number") else sid
+                    note = (f"{text} is retired Conductor {old_label} of {owner_prog}; "
+                            f"routed to current Conductor -{cur_n:03d} ({cur_sid}).")
+                    return Resolved(text, "program", target=owner_prog, status=ResolveStatus.LIVE, session=cur_sid,
+                                    canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog, redirect_note=note)
+                return Resolved(text, "program", target=owner_prog, status=_cond_status(reading.status), session=None,
+                                canonical=f"{PROGRAM_PREFIX}{owner_prog}", program=owner_prog, reason=reading.why)
+        # Socketless non-Conductor program session (registry readable and definitely not a Conductor)
+        if not st_val or st_val == UNKNOWN:
+            return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
+                            canonical=f"{SESSION_PREFIX}{sid}", program=owner_prog,
+                            reason=f"{sid}: session state is UNKNOWN")
+        if st_val == "ended":
+            return _resolve_program(
+                text, owner_prog, meta, fresh=fresh, index_only=index_only, pview=pview,
+                redirect_fmt=lambda n: f"{text} has ended; routed to {owner_prog}'s current Conductor (-{n:03d}).",
+                fallback_why=f"{text} has ended",
+            )
+        return Resolved(text, "session", target=sid, status=ResolveStatus.LIVE, session=sid,
+                        canonical=f"{SESSION_PREFIX}{sid}", program=owner_prog)
+    # Standalone socketless session (no socket and no owning program)
+    if not st_val or st_val == UNKNOWN:
+        return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
+                        canonical=f"{SESSION_PREFIX}{sid}", reason=f"{sid}: session state is UNKNOWN")
+    if st_val == "ended":
+        return Resolved(text, "session", target=sid, status=ResolveStatus.NOT_LIVE, session=None,
+                        canonical=f"{SESSION_PREFIX}{sid}", reason=f"{sid} has ended")
+    return Resolved(text, "session", target=sid, status=ResolveStatus.LIVE, session=sid,
+                    canonical=f"{SESSION_PREFIX}{sid}")
+
+
+def _resolve_bare_ap(text: str, handle: str, meta, *, fresh: bool, index_only: bool,
+                     fallback_program: str | None = None) -> Resolved:
+    from ..meta import NoSuchProgram
+    from ..meta.rules import program_handle
+    from ..meta.views import coverage_state, is_silent
+    X = program_handle(handle) or handle
+    try:
+        pview = meta.program(X, fresh=fresh, index_only=index_only)
+    except NoSuchProgram:
+        return _resolve_socket(text, X, meta, fresh=fresh, index_only=index_only, fallback_program=fallback_program)
+    except Exception as err:  # noqa: BLE001
+        return Resolved(text, "program", target=X, status=ResolveStatus.UNKNOWN, session=None,
+                        canonical=f"{PROGRAM_PREFIX}{X}", program=X,
+                        reason=f"program {X} read failed ({type(err).__name__}: {err})")
+    cov = pview.coverage or {}
+    if index_only and coverage_state(cov.get("index")) == "not_indexed" and not (pview.lifecycle or {}).get("sealed"):
+        # On index_only miss for meta_programs, check indexed socket before reporting UNKNOWN.
+        return _resolve_socket(text, X, meta, fresh=False, index_only=True, fallback_program=fallback_program)
+    if _is_program_view(pview) or is_silent(cov.get("workflowy")):
+        return _resolve_program(text, X, meta, fresh=fresh, index_only=index_only, pview=pview)
+    return _resolve_socket(text, X, meta, fresh=fresh, index_only=index_only, fallback_program=fallback_program)

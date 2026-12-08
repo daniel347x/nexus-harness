@@ -277,13 +277,23 @@ def test_the_commit_message_has_reason_and_journal_lines(world):
     assert "Reason: now: first look" in message and "Journal-Through: activity-2026-11.jsonl:42" in message
 
 
-def test_housekeeping_keeps_auto_gc_in_the_foreground(tmp_path, monkeypatch):
+def test_housekeeping_runs_idle_priority_with_ref_lock_timeouts_and_no_writer_lock(tmp_path, monkeypatch):
     repo = Repo(tmp_path / "nexus-data")
-    calls = []
-    monkeypatch.setattr(repo, "git", lambda *args, **kwargs: calls.append((args, kwargs)))
+    repo.init()
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("oc_export_git.subprocess.run", fake_run)
     repo.housekeeping()
-    assert calls == [(("-c", "gc.auto=6700", "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet"),
-                      {"timeout": 3600})]
+    assert len(seen) == 1
+    cmd, kwargs = seen[0]
+    assert "gc" in cmd and "--auto" in cmd and "--quiet" in cmd
+    assert "core.filesRefLockTimeout=10000" in cmd and "core.packedRefsTimeout=10000" in cmd
+    assert kwargs["timeout"] == 3600
+    assert repo._lock is None and repo._run_lock is None
 
 
 def test_housekeeping_returns_with_a_pack_in_a_small_fixture(world):
@@ -306,10 +316,10 @@ def test_housekeeping_returns_with_a_pack_in_a_small_fixture(world):
     repo.git("update-ref", "HEAD", commit)
     before = repo.git("count-objects", "-v")
     assert "\npacks: 0\n" in before
-    with repo.lock():
-        repo.housekeeping()
-        after = dict(line.split(": ", 1) for line in repo.git("count-objects", "-v").splitlines())
-        assert int(after["packs"]) > 0 and int(after["in-pack"]) >= len(blobs)
+    # S10.1: housekeeping runs with neither writer.lock nor run.lock held.
+    repo.housekeeping()
+    after = dict(line.split(": ", 1) for line in repo.git("count-objects", "-v").splitlines())
+    assert int(after["packs"]) > 0 and int(after["in-pack"]) >= len(blobs)
     assert repo.head() == commit
 
 

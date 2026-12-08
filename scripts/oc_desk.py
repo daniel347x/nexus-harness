@@ -15,22 +15,25 @@ from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import fcntl
+import inspect
 import io
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from memory import config, desk_records as records, formats, manager_turns, seats, store
-from memory.gitwriter import MemoryWriter
+from memory import config, desk_records as records, formats, gitwriter, l45_files, manager_turns, seats, store
+from memory.gitwriter import MemoryWriter, Queued, RequestFailed
 from oc_export_git import Repo
 
 REPO = Path(__file__).resolve().parent.parent
@@ -62,15 +65,23 @@ def write_json(path, value):
         raise
 
 
-def git(nexus, *args, check=True):
-    result = subprocess.run(["git", "-C", str(nexus), *args], capture_output=True, text=True, timeout=120)
+def git(nexus, *args, check=True, binary=False, input_bytes=None):
+    result = subprocess.run(
+        ["git", "-C", str(nexus), "-c", "core.quotepath=false", *args],
+        input=input_bytes, capture_output=True, text=not binary, timeout=120)
     if check and result.returncode:
-        raise RuntimeError(result.stderr.strip() or "nexus-data Git read failed")
+        stderr = result.stderr.decode("utf-8", "replace") if binary else result.stderr
+        raise RuntimeError(stderr.strip() or "nexus-data Git read failed")
     return result.stdout
 
 
 def run_dir(cfg, run):
     return Path(cfg["state_dir"]) / "desk/runs" / run
+
+
+def update_run(rdir, mutator):
+    """Atomic read-modify-replace on <run_dir>/run.json under <run_dir>/run.lock (never nested around writer/requests locks)."""
+    return gitwriter.update_run_json(Path(rdir), mutator)
 
 
 def read_run(cfg, name=None):
@@ -84,6 +95,12 @@ def read_run(cfg, name=None):
     return path, read_json(path / "run.json")
 
 
+# @beacon[
+#   id=opc-memory@desk_allocate,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Allocates Desk-NNN and DR-YYYYMMDD-NNN counters under counters.json.lock; every DR allocation runs git ls-tree on the UTC day folder plus a 9P working-tree glob, and a cold-start desk counter runs git grep over HEAD plus rglob of every working-tree ruling file on /mnt/e.,
+# ]
 def allocate(cfg, key, *, day=None):
     """Allocate Desk and DR counters under the specified local counters lock."""
     state = Path(cfg["state_dir"])
@@ -113,35 +130,102 @@ def allocate(cfg, key, *, day=None):
         return highest + 1
 
 
+# @beacon[
+#   id=opc-memory@desk_target_of,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-addressing,
+#   kind=ast,
+#   comment=Parses an inbox item's reply/program/sid/socket syntax with precedence role: > socket:[ap:S] > session:<sid> > program:[ap:P], preserving socket: discriminators and optional fallback_program without executing the reply string.,
+# ]
 def target_of(item):
-    """Normalize the inbox's address syntax without executing its command text."""
-    reply = str(item.get("reply") or "")
-    if reply.startswith("role:") or str(item.get("program") or "").startswith("role:"):
-        role = (reply if reply.startswith("role:") else item["program"]).split(":", 1)[1]
+    """Normalize the inbox's address syntax without executing its command text.
+    Precedence: role: > socket:[ap:S] (carrying fallback_program) > session:<sid> (carrying fallback_program) > program:[ap:P]."""
+    reply = str(item.get("reply") or "").strip()
+    prog_raw = str(item.get("program") or "").strip()
+    sock_field = str(item.get("socket") or "").strip() or None
+    sid_field = str(item.get("sid") or "").strip() or None
+
+    # 1. Role targets first
+    if reply.lower().startswith("role:") or prog_raw.lower().startswith("role:"):
+        role = (reply if reply.lower().startswith("role:") else prog_raw).split(":", 1)[1].strip().lower()
         return {"role": role}
     if re.search(r"→\s*(?:role:)?allocator\b", reply):
         return {"role": "allocator"}
-    target, sid, socket = item.get("program"), item.get("sid"), None
-    if reply.startswith(("program:", "socket:")):
-        kind, value = reply.split(":", 1)
-        target = target or value
-        socket = value if kind == "socket" else None
-    elif "steer" in reply:
+
+    steer_prog = steer_sid = steer_sock = steer_fb = None
+    if "steer" in reply:
         words = shlex.split(reply)
-        for flag in ("--sid", "--socket"):
-            if flag in words:
-                value = words[words.index(flag) + 1]
-                if flag == "--sid":
-                    sid = value
-                else:
-                    socket = value
         if "--manager" in words:
-            return {"role": words[words.index("--manager") + 1] if words.index("--manager") + 1 < len(words)
-                    else "manager"}
-        if not target:
-            start = next((i for i, w in enumerate(words) if w == "steer"), -1)
-            target = next((w for w in words[start + 1:] if re.fullmatch(r"\[ap:[A-Z0-9]+\]", w)), None)
-    return {"target": target or socket, "sid": sid, "socket": socket}
+            idx = words.index("--manager")
+            return {"role": words[idx + 1].lower() if idx + 1 < len(words) else "manager"}
+        for flag in ("--sid", "--socket", "--fallback-program"):
+            if flag in words and words.index(flag) + 1 < len(words):
+                val = words[words.index(flag) + 1]
+                if flag == "--sid":
+                    steer_sid = val
+                elif flag == "--socket":
+                    steer_sock = val
+                else:
+                    steer_fb = val
+        start = next((i for i, w in enumerate(words) if w == "steer"), -1)
+        for w in words[start + 1:]:
+            if w.lower().startswith("socket:"):
+                steer_sock = w.split(":", 1)[1]
+                break
+            if w.lower().startswith("program:"):
+                steer_prog = w.split(":", 1)[1]
+                break
+            if re.fullmatch(r"\[ap:[A-Z0-9]+\]", w, re.I):
+                steer_prog = w
+                break
+
+    item_prog = prog_raw.split(":", 1)[1].strip() if prog_raw.lower().startswith("program:") else (prog_raw or None)
+    fb_prog = item_prog or steer_prog or steer_fb
+
+    # 2. socket:[ap:S] (precedence over session:/program:; preserves fallback_program)
+    if reply.lower().startswith("socket:"):
+        sock = reply.split(":", 1)[1].strip()
+        out = {"target": f"socket:{sock}", "sid": None, "socket": sock}
+        if fb_prog and fb_prog.upper() != sock.upper():
+            out["fallback_program"] = fb_prog
+        return out
+    if steer_sock:
+        out = {"target": f"socket:{steer_sock}", "sid": None, "socket": steer_sock}
+        if fb_prog and fb_prog.upper() != steer_sock.upper():
+            out["fallback_program"] = fb_prog
+        return out
+    if sock_field:
+        sock = sock_field.split(":", 1)[1].strip() if sock_field.lower().startswith("socket:") else sock_field
+        out = {"target": f"socket:{sock}", "sid": None, "socket": sock}
+        if fb_prog and fb_prog.upper() != sock.upper():
+            out["fallback_program"] = fb_prog
+        return out
+
+    # 3. session:<sid> / legacy --sid (preserves fallback_program)
+    if reply.lower().startswith("session:"):
+        sid = reply.split(":", 1)[1].strip()
+        out = {"target": f"session:{sid}", "sid": sid, "socket": None}
+        if fb_prog:
+            out["fallback_program"] = fb_prog
+        return out
+    if steer_sid:
+        return {"target": steer_prog or item_prog, "sid": steer_sid, "socket": None}
+    if sid_field:
+        out = {"target": f"session:{sid_field}", "sid": sid_field, "socket": None}
+        if fb_prog:
+            out["fallback_program"] = fb_prog
+        return out
+
+    # 4. program:[ap:P] / bare handle
+    if reply.lower().startswith("program:"):
+        prog = reply.split(":", 1)[1].strip()
+        return {"target": prog, "sid": None, "socket": None}
+    return {"target": item_prog or steer_prog, "sid": None, "socket": None}
+
+
+def _desk_accepts_role(item, address) -> bool:
+    """Only the allocator's own notice (sender_kind == 'allocator', role == 'allocator') may be taken by the Desk
+    under a role: address; non-allocator messages addressed to role:allocator and all other roles stay with the Manager."""
+    return address.get("role") == "allocator" and item.get("sender_kind") == "allocator"
 
 
 def load_batch(args):
@@ -203,11 +287,12 @@ def first_message(batch, run, label, path, cfg, modes, session, feed=None):
              f"Finish: oc.sh desk finish --run {run}", ""]
     for item in batch["items"]:
         address = target_of(item)
-        if address.get("role"):
+        if address.get("role") and not _desk_accepts_role(item, address):
             continue
         mode = records.mode_for(modes, item.get("program"))
+        prog_line = f"role:{address['role']}" if address.get("role") else (item.get("program") or address.get("target"))
         lines += [f"## {item['ref']} · {item.get('sender') or 'sender not supplied'}",
-                  f"Program: {item.get('program') or address.get('target')}",
+                  f"Program: {prog_line}",
                   f"Bar: {','.join(map(str, mode['bar']))} · Grill Me: {mode['grill']}",
                   "Pass this bar explicitly as --bar in every decision search.",
                   json.dumps(item, ensure_ascii=False), ""]
@@ -228,34 +313,73 @@ def caller_allowed(run=None, *, caller_details=None, categories=("desk", "manage
     return None
 
 
+def _offer_spec(args) -> dict | None:
+    """Validate and return the engine offer triple from CLI args, or None for a hand-started run."""
+    token = getattr(args, "offer_token", None)
+    role = getattr(args, "offer_role", None)
+    bid = getattr(args, "offer_batch", None)
+    if token is None and role is None and bid is None:
+        return None
+    if not (token and role and bid):
+        raise ValueError("offer flags require all three: --offer-token, --offer-role, --offer-batch")
+    return {"role": role, "batch": bid, "token": token}
+
+
+def _run_offer(run: Mapping) -> dict | None:
+    """Offer descriptor carried by an offered run's run.json (or None for a hand-started run)."""
+    raw = run.get("offer")
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        return {**raw, "run": raw.get("run") or run.get("run")}
+    return None
+
+
+def _with_engine_store(engine_store, fn):
+    if engine_store is not None:
+        return fn(engine_store)
+    from engine.store import Store
+    with Store.open() as opened:
+        return fn(opened)
+
+
 # @beacon[
 #   id=opc-memory@desk_run,
-#   slice_labels=opc-memory,opc-desk-delivery,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=desk run, the Desk's start (the engine's keeper pass waits for it synchronously, up to 120 s): validates a batch, marks standing role targets unaccepted, reads the modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat, returning desk-run/1 once it has started. cmd_run itself takes no nexus-data lock and writes no Git, but main's receipt repair runs before it, and a keeper-started child counts as a terminal caller. Its first message carries Dan's recent conversation with the Manager (text only, and the turns about each program in the batch), saved as conversation.md in the run folder. Explicit dry run only prints the first message and writes nothing.,
+#   comment=desk run, the Desk's start (run inside the detached offer wrapper oc-desk-offer-<token>, P3 rev 2.6 §E3.1): validates a batch, accepts offered allocator own notices (sender_kind allocator, role:allocator) while keeping non-allocator role targets unaccepted, reads modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat with CAS offer tracking. Explicit dry run prints the first message and writes nothing.,
 # ]
-def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None):
+def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
+            engine_store=None, new_execution_id=None):
     if reason := caller_allowed(caller_details=caller_details, categories=("terminal", "manager", "desk", "other")):
         print("REFUSED: " + reason)
         return 1
+    offer_in = _offer_spec(args)
     batch = load_batch(args)
     modes = records.load_modes(cfg["nexus_data"])
     feed = (conversation or conversation_feed)(cfg, batch_programs(batch))
     dry = args.dry_run
-    run = "DK-… (dry run)" if dry else "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    label = "Desk-NNN (dry run)" if dry else f"Desk-{allocate(cfg, 'desk'):03d}"
-    path = run_dir(cfg, run)
     items = []
     for item in batch["items"]:
         target = target_of(item)
-        if target.get("role"):
+        if target.get("role") and not _desk_accepts_role(item, target):
             items.append({"ref": item["ref"], "accepted": False,
                           "why": f"role target ({target['role']}): answered by the Manager as before"})
         else:
             items.append({"ref": item["ref"], "accepted": True, "outcome": None, "ruling": None, "sent": None})
     if dry:
-        print(first_message(batch, run, label, path, cfg, modes, "cc-… (dry run)", feed))
+        run = "DK-… (dry run)"
+        label = "Desk-NNN (dry run)"
+        print(first_message(batch, run, label, run_dir(cfg, run), cfg, modes, "cc-… (dry run)", feed))
         return 0
+    if offer_in is not None and not any(item["accepted"] for item in items):
+        record = {"format": "desk-run/1", "run": None, "desk": None, "session": None, "state": "none accepted",
+                  "batch": batch.get("batch"), "items": items, "reply_lines": []}
+        emit(record, args)
+        return 0
+    run = "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    label = f"Desk-{allocate(cfg, 'desk'):03d}"
+    path = run_dir(cfg, run)
     # A second launch in the same second gets the next UTC second-shaped id.
     while path.exists():
         stamp = datetime.strptime(run[3:], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() + 1
@@ -263,41 +387,98 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
         path = run_dir(cfg, run)
     for child in ("drafts", "rounds"):
         (path / child).mkdir(parents=True, exist_ok=True)
-    run_record = {"format": "desk-run/1", "run": run, "desk": label, "session": None, "state": "starting",
+    eid = None
+    first_input_uuid = None
+    offer = None
+    if offer_in is not None:
+        if new_execution_id is None:
+            import oc_claude
+            eid = oc_claude.new_execution_id()
+        else:
+            eid = new_execution_id()
+        first_input_uuid = str(uuid.uuid4())
+        offer = {**offer_in, "run": run}
+    run_record = {"format": "desk-run/1", "run": run, "desk": label, "session": eid, "state": "starting",
                   "batch": batch.get("batch"), "started_at": records.iso(), "finished_at": None, "items": items,
                   "reply_lines": [f"{item['ref']} (noted)" for item in items if item["accepted"]],
-                  "desk_session": None, "proxy_session": None,
+                  "desk_session": eid, "proxy_session": None, "offer": offer,
+                  **({"first_input_uuid": first_input_uuid} if first_input_uuid is not None else {}),
                   "mode_by_program": {str(item.get("program")): records.mode_for(modes, item.get("program"))
                                       for item in batch["items"]}}
     write_json(path / "batch.json", batch)
     write_json(path / "cards.json", [])
     write_json(path / "run.json", run_record)
     (path / "conversation.md").write_text(feed + "\n", encoding="utf-8")   # what the Desk saw, on record
-    def with_id(eid):
-        current = read_json(path / "run.json")
-        current.update(session=eid, desk_session=eid)
-        write_json(path / "run.json", current)
-        return first_message(batch, run, label, path, cfg, modes, eid, feed)
+    if offer is not None:
+        from engine.seats import batch as seats_batch
+        accepted_refs = [item["ref"] for item in items if item["accepted"]]
+        claimed = _with_engine_store(
+            engine_store,
+            lambda st: seats_batch.claim_offer(
+                st, role=offer["role"], batch_id=offer["batch"], token=offer["token"],
+                run=run, label=label, session=eid, first_input_uuid=first_input_uuid,
+                accepted_refs=accepted_refs,
+            ),
+        )
+        if claimed is not True:
+            run_record["state"] = "withdrawn" if claimed is False else "none accepted"
+            run_record["why"] = ("offer claim failed: batch moved before launch" if claimed is False
+                                 else "no offered items accepted")
+            write_json(path / "run.json", run_record)
+            emit(run_record, args)
+            if not args.json and claimed is False:
+                print("WITHDRAWN: " + run_record["why"], file=sys.stderr)
+            return 1 if claimed is False else 0
+
+    def with_id(seat_eid):
+        update_run(path, lambda cur: cur.update(session=seat_eid, desk_session=seat_eid))
+        return first_message(batch, run, label, path, cfg, modes, seat_eid, feed)
+
+    launch_kwargs = {**cfg["seats"]["desk"], "extra_labels": {"run": run, "desk": label}}
+    if offer is not None:
+        launch_kwargs["new_execution_id"] = lambda: eid
+        launch_kwargs["message_uuid"] = first_input_uuid
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            seat = (start_seat or seats.start_seat)("desk", path, with_id,
-                **cfg["seats"]["desk"], extra_labels={"run": run, "desk": label})
+            seat = (start_seat or seats.start_seat)("desk", path, with_id, **launch_kwargs)
         # The seat can already be writing its receipts; merge the session fields
-        # into its current record rather than overwriting it with our launch copy.
-        run_record = read_json(path / "run.json")
-        run_record.update(session=seat["execution_id"], desk_session=seat["execution_id"])
-        if run_record["state"] == "starting":
-            run_record["state"] = "running"
+        # into its current record under run.lock rather than overwriting it.
+        def _mark_running(cur):
+            cur.update(session=seat["execution_id"], desk_session=seat["execution_id"])
+            if cur.get("state") == "starting":
+                cur["state"] = "running"
+        run_record, _ = update_run(path, _mark_running)
     except Exception as error:
         from oc_claude import SeatError
         if not isinstance(error, SeatError):
             raise
-        run_record = read_json(path / "run.json")
-        run_record.update(state="failed", why=str(error))
-        write_json(path / "run.json", run_record)
+        if offer is not None:
+            from engine.seats import batch as seats_batch
+            _with_engine_store(
+                engine_store,
+                lambda st: seats_batch.release_offer(
+                    st, role=offer["role"], batch_id=offer["batch"], token=offer["token"],
+                    run=run, why=str(error), exit_code=3,
+                ),
+            )
+        run_record, _ = update_run(path, lambda cur: cur.update(state="failed", why=str(error)))
         emit(run_record, args)
         return 3
-    write_json(path / "run.json", run_record)
+    if offer is not None:
+        from engine.seats import batch as seats_batch
+        accepted = _with_engine_store(
+            engine_store,
+            lambda st: seats_batch.accept_offer(
+                st, role=offer["role"], batch_id=offer["batch"], token=offer["token"], run=run,
+            ),
+        )
+        if not accepted:
+            run_record, _ = update_run(
+                path,
+                lambda cur: cur.update(state="withdrawn", why="offer was withdrawn before launch completed"),
+            )
+            emit(run_record, args)
+            return 1
     emit(run_record, args)
     if not args.json:
         print("\n".join(run_record["reply_lines"]))
@@ -305,39 +486,222 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
 
 
 def cmd_status(args, cfg):
-    _, record = read_run(cfg, args.run)
-    emit(record, args)
+    reqs = gitwriter.list_requests(Path(cfg["state_dir"]))
+    try:
+        _, record = read_run(cfg, args.run)
+    except ValueError:
+        if args.run is None and (reqs["active"] or reqs["failed"]):
+            emit({"run": None, "requests": reqs}, args)
+            return 0
+        raise
+    emit({**record, "requests": reqs}, args)
     return 0
 
 
-def steer(argv):
-    """Use the existing steer owner in process, not a second delivery path."""
+# @beacon[
+#   id=opc-memory@desk_steer,
+#   slice_labels=opc-memory,opc-desk-delivery,
+#   kind=ast,
+#   comment=Runs oc_steer in-process for Desk delivery, attaching on_dispatch and on_delivered hooks so S10.2 durably binds (conversation, backend, message_id, message_sha256) before the first possible native write.,
+# ]
+def steer(argv, *, on_dispatch=None, on_delivered=None):
+    """Use the existing steer owner in process, attaching exact-receipt dispatch hooks."""
     import oc_steer
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
         try:
             ns = oc_steer.build_parser().parse_args(argv)
+            if on_dispatch is not None:
+                ns.on_dispatch = on_dispatch
+            if on_delivered is not None:
+                ns.on_delivered = on_delivered
             rc = asyncio.run(oc_steer.run(ns))
         except SystemExit as error:
             rc = error.code if isinstance(error.code, int) else 1
     return int(rc or 0), buf.getvalue()
 
 
+def _invoke_steer(fn, argv, *, on_dispatch=None):
+    if fn is steer:
+        return steer(argv, on_dispatch=on_dispatch)
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(argv)
+    if "on_dispatch" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        return fn(argv, on_dispatch=on_dispatch)
+    return fn(argv)
+
+
+def _is_definite_pre_send_refusal(rc: int, output: str) -> bool:
+    if not rc:
+        return False
+    return bool(re.search(
+        r"NOT SENT:|nothing of this message reached|nothing was sent|nothing was delivered|nothing sent|REFUSED:",
+        output or "",
+        re.I,
+    ))
+
+
+def _ensure_message_file(rec: dict) -> None:
+    payload = rec.get("payload") or {}
+    msg_path = payload.get("message_path")
+    body = payload.get("composed_message")
+    if msg_path and isinstance(body, str):
+        target = Path(msg_path)
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=target.parent, prefix="." + target.name + ".", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(body)
+                os.replace(tmp, target)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+
+
+def deliver_rule_request(cfg, request_id: str, *, steer_fn=None, wait_s: float = 900.0,
+                         unit: str | None = None, adapter_for=None, standing_fn=None) -> tuple[str, dict | None]:
+    """Deliver or reconcile one committed rule request outside writer.lock under exclusive claim_delivery."""
+    state_dir = Path(cfg["state_dir"])
+    nexus_path = Path(cfg["nexus_data"])
+    deadline = time.monotonic() + float(wait_s)
+
+    while True:
+        status, rec = gitwriter.claim_delivery(state_dir, request_id, unit=unit)
+        if status == "busy":
+            if unit is not None:
+                return "busy", rec
+            if time.monotonic() >= deadline:
+                raise Queued(request_id, gitwriter._request_identity(rec or {"id": request_id}), "delivering")
+            time.sleep(0.05)
+            continue
+
+        if status == "done":
+            receipt = ((rec or {}).get("delivery") or {}).get("receipt") or {}
+            return str(receipt.get("state") or "delivered"), rec
+
+        if status == "delivered":
+            final = gitwriter.advance_delivered(nexus_path, state_dir, request_id, standing_fn=standing_fn)
+            receipt = ((final or rec or {}).get("delivery") or {}).get("receipt") or {}
+            return str(receipt.get("state") or "delivered"), final
+
+        if status == "uncertain":
+            final = gitwriter.ensure_uncertain_side_effects(nexus_path, state_dir, rec, standing_fn=standing_fn)
+            return "uncertain", final
+
+        if status in ("failed", "missing", "pending"):
+            return status, rec
+
+        delivery = (rec or {}).get("delivery") or {}
+        if status == "recover" and delivery.get("dispatched") is not None:
+            # Post-dispatch crash: query ONLY the bound (conversation, backend, message_id), never blind resend.
+            final = gitwriter.reconcile_delivery(
+                nexus_path, state_dir, request_id,
+                adapter_for=adapter_for, standing_fn=standing_fn,
+            )
+            fstate = (final or {}).get("state")
+            if fstate == "done":
+                receipt = ((final or {}).get("delivery") or {}).get("receipt") or {}
+                return str(receipt.get("state") or "delivered"), final
+            if fstate == "uncertain":
+                return "uncertain", final
+            if unit is not None:
+                return str(fstate or "delivering"), final
+            raise Queued(request_id, gitwriter._request_identity(final or rec), str(fstate or "delivering"))
+
+        # status == "claimed" or ("recover" with dispatched is None): pre-dispatch, safe to run steer once.
+        _ensure_message_file(rec)
+        argv = list(delivery.get("argv") or [])
+
+        def on_dispatch(info: dict) -> None:
+            gitwriter.record_dispatched(state_dir, request_id, info)
+
+        try:
+            rc, output = _invoke_steer(steer_fn or steer, argv, on_dispatch=on_dispatch)
+            state = send_state(rc, output)
+        except Exception as error:  # noqa: BLE001
+            cur = gitwriter.read_request(state_dir, request_id) or rec
+            dispatched = ((cur or {}).get("delivery") or {}).get("dispatched")
+            if dispatched is None:
+                gitwriter.mark_delivered(
+                    state_dir, request_id,
+                    state="failed", at=records.iso(), output=str(error), clear_dispatched=True,
+                )
+                final = gitwriter.advance_delivered(nexus_path, state_dir, request_id, standing_fn=standing_fn)
+                return "failed", final
+            # Exception after on_dispatch persisted target binding: reconcile bound target, never resend!
+            final = gitwriter.reconcile_delivery(
+                nexus_path, state_dir, request_id,
+                adapter_for=adapter_for, standing_fn=standing_fn,
+            )
+            fstate = (final or {}).get("state")
+            if fstate == "done":
+                receipt = ((final or {}).get("delivery") or {}).get("receipt") or {}
+                return str(receipt.get("state") or "delivered"), final
+            if fstate == "uncertain":
+                return "uncertain", final
+            if unit is not None:
+                return str(fstate or "delivering"), final
+            raise Queued(request_id, gitwriter._request_identity(final or cur), str(fstate or "delivering"))
+
+        cur = gitwriter.read_request(state_dir, request_id) or rec
+        dispatched = ((cur or {}).get("delivery") or {}).get("dispatched")
+        at = records.iso()
+        if state in ("delivered", "queued", "logged"):
+            gitwriter.mark_delivered(state_dir, request_id, state=state, at=at, output=output)
+            final = gitwriter.advance_delivered(nexus_path, state_dir, request_id, standing_fn=standing_fn)
+            return state, final
+        if state == "failed" and (dispatched is None or _is_definite_pre_send_refusal(rc, output)):
+            gitwriter.mark_delivered(state_dir, request_id, state="failed", at=at, output=output,
+                                     clear_dispatched=True)
+            final = gitwriter.advance_delivered(nexus_path, state_dir, request_id, standing_fn=standing_fn)
+            return "failed", final
+        # Synchronous uncertain outcome or unproved post-dispatch failure: keep in active/ as uncertain.
+        updated = gitwriter.mark_uncertain(state_dir, request_id, at=at, output=output)
+        final = gitwriter.ensure_uncertain_side_effects(
+            nexus_path, state_dir, updated or cur, standing_fn=standing_fn,
+        )
+        return "uncertain", final
+
+
+# @beacon[
+#   id=opc-memory@desk_steer_argv,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-addressing,
+#   kind=ast,
+#   comment=Builds oc.sh steer argv for a Desk ruling: emits role:allocator for offered allocator own notices (refusing other role targets), socket:[ap:S] or session:<sid> with optional --fallback-program (and --socket for socket targets), or program:[ap:P], with zero --sid/--force (legacy steer --sid rows normalize to session:<sid> + --fallback-program).,
+# ]
 def steer_argv(item, label, outcome, path):
     """Send a Desk ruling through the existing queue, including an idle-only native Conductor."""
     import oc_steer
     address = target_of(item)
+    fallback_program = address.get("fallback_program")
     if address.get("role"):
-        raise ValueError("a role target stays with the Manager")
-    argv = [address["target"]]
+        if not _desk_accepts_role(item, address):
+            raise ValueError("a role target stays with the Manager")
+        argv = [f"role:{address['role']}"]
+    else:
+        target = str(address.get("target") or "")
+        if address.get("sid") and not target.startswith(("socket:", "session:")):
+            if target:
+                fallback_program = fallback_program or target
+            argv = [f"session:{address['sid']}"]
+        else:
+            argv = [target]
     if hasattr(oc_steer, "DESK_PERMISSION"):
         argv += ["--desk", label.split("-")[1]]
         argv += ["--asks"] if outcome == "returned" else ["--rules", "--under", oc_steer.DESK_PERMISSION]
     else:
         argv += ["--asks"]
     argv += ["--queue", "--record", "--file", str(path)]
-    if address.get("sid"):
-        argv += ["--sid", address["sid"], "--force"]
+    if address.get("role"):
+        return argv
+    if fallback_program and argv[0].startswith(("socket:", "session:")):
+        argv += ["--fallback-program", fallback_program]
     if address.get("socket"):
         argv += ["--socket", address["socket"]]
     return argv
@@ -363,24 +727,51 @@ def commit_message(subject, reason, session, level=5):
     return f"memory · {subject}\n\nReason: {reason}\nLevel: {level}\nWritten-By: {session}\n"
 
 
-def ingest_level5(cfg):
-    completed = subprocess.run(["bash", str(REPO / "scripts/oc.sh"), "mem", "ingest", "--levels", "5", "--no-embed"],
-                               capture_output=True, text=True, timeout=900)
-    return {"exit": completed.returncode, "output": completed.stdout + completed.stderr}
+INGEST_UNIT_PREFIX = "oc-desk-ingest-"
+
+
+# @beacon[
+#   id=opc-memory@desk_ingest_level5,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
+#   kind=ast,
+#   comment=Starts level-5 memory ingest (oc.sh mem ingest --levels 5 --no-embed) as one detached child through oc_usage_wake._SPAWN with unit prefix oc-desk-ingest- and returns {started: unit} immediately without waiting (P4 S10.4).,
+# ]
+def ingest_level5(cfg, *, spawn=None, argv=None):
+    """Start level-5 memory ingest as one detached child and return immediately (P4 S10.4)."""
+    import oc_usage_wake
+    import service_env
+    unit = f"{INGEST_UNIT_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    cmd = (list(argv) if argv is not None else
+           ["bash", str(REPO / "scripts/oc.sh"), "mem", "ingest", "--levels", "5", "--no-embed"])
+    (spawn or oc_usage_wake._SPAWN)(
+        cmd,
+        env=service_env.clean_env()[0], cwd=str(REPO),
+        unit_prefix=INGEST_UNIT_PREFIX, unit_name=unit,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True,
+    )
+    return {"started": unit}
 
 
 # @beacon[
 #   id=opc-memory@desk_rule,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Check caller draft and evidence (the quotation check opens the index read-write), allocate the DR id, stamp attention, commit the ruling through MemoryWriter (writer.lock, a try every 2 s up to 900 s; Busy exits 1 with the id spent and nothing persisted or sent), then send through its existing route and record the receipt in run.json, then wait for the level-5 ingest child (ingest_level5, up to 900 s; skipped while the timer's ingest runs) before returning. Failed or uncertain delivery is a nonzero outcome. Explicit dry run commits and sends nothing.,
+#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), checks run.json and requests/active/ before allocating a DR id so retries adopt the existing (run, item) request, submits one durable S10.2 rule request (dedupe=True, carrying offer and delivery) via MemoryWriter (maintaining open-cards.json in the same commit for outcomes in records.CARDS), projects requested into run.json under run.lock, commits through Repo.foreground(), delivers outside writer.lock under exclusive claim_delivery with pre-write on_dispatch binding, starts detached level-5 ingest (oc-desk-ingest-) recording level5_ingest.started, and returns immediately (exit 4 queued on wait expiry, exit 1 on failed/uncertain/refusal).,
 # ]
-def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, db=None, attention=None):
-    """Commit before delivery; retain both unsent failures and query-only uncertain Sends in the run receipt."""
+def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, spawn=None, db=None,
+             attention=None, engine_store=None, lock_wait_s: float = 900.0, adapter_for=None, standing_fn=None):
+    """Persist one durable request per (run, item) before any wait, commit, deliver, and spawn detached L5 ingest."""
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
     path, run = read_run(cfg, args.run)
+    offer = _run_offer(run)
+    if not args.dry_run and offer is not None:
+        from engine.seats import batch as seats_batch
+        if _with_engine_store(engine_store, lambda st: seats_batch.confirm_offer(st, offer)) != "ok":
+            print("REFUSED: offer withdrawn; this Desk run no longer owns its batch")
+            return 1
     draft = formats._load(Path(args.file).read_text(encoding="utf-8"))
     reasons = records.validate_draft(draft)
     if reasons:
@@ -392,179 +783,798 @@ def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, inge
     if item is None or accepted is None:
         print("REFUSED: item is not an accepted item of this run")
         return 1
-    modes = records.load_modes(cfg["nexus_data"])
-    modes["fresh_days"] = cfg.get("fresh_days", 30)
-    effective_draft = {**draft, "program": item.get("program")}
-    index = db if db is not None else store.open_index(cfg=cfg)
-    try:
-        evaluation = records.evaluate(effective_draft, index, modes)
-    finally:
-        if db is None:
-            index.close()
-    if not evaluation.allowed:
-        print("\n".join("REFUSED: " + reason for reason in evaluation.reasons))
-        return 1
-    day = datetime.now(timezone.utc).strftime("%Y%m%d")
-    rid = f"DR-{day}-NNN" if args.dry_run else f"DR-{day}-{allocate(cfg, 'DR-' + day, day=day):03d}"
-    outcome = draft["outcome"]
-    to, voice = (("primary", "asks") if outcome == "to-manager" else
-                 (target_of(item).get("target"), "writes" if outcome == "returned" else "rules, under " + DESK_PERMISSION))
-    ruling = records.build_ruling(draft, evaluation, item, ruling_id=rid, desk=run["desk"], run=run["run"],
-        session=run.get("session") or "starting", to=to, label=f"{run['desk']} {voice}")
-    ruling["grill"]["proxy_session"] = run.get("proxy_session")
-    priority = (attention or records.desk_attention)(draft, item, evaluation)
-    if priority is None:
-        ruling.pop("attention", None)
-    else:
-        ruling["attention"] = priority
-    text = formats.render_ruling(ruling)
-    message = records.compose_message(ruling)
-    if args.dry_run:
-        print(text + "\n## Composed message\n" + message)
-        return 0
-    rel = formats.ruling_path(rid, item.get("program"), draft["title"])
-    commit = (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit({rel: text.encode()},
-        commit_message(f"L5 · {rid} · {draft['outcome']} · {item.get('program')}",
-                       f"oc.sh desk rule ({run['desk']}, run {run['run']})", "desk " + (run.get("session") or "starting")))
-    # This call is deliberately after MemoryWriter.commit has returned.
-    state, output = "none", ""
-    if outcome in records.TO_PROGRAM or outcome == "to-manager":
-        message_path = path / "drafts" / (rid + ".message.txt")
-        message_path.write_text(message, encoding="utf-8")
-        argv = (manager_argv(run["desk"], message_path) if outcome == "to-manager"
-                else steer_argv(item, run["desk"], outcome, message_path))
+    state_dir = Path(cfg["state_dir"])
+    mw = writer or MemoryWriter(cfg["nexus_data"], state_dir, engine_store=engine_store)
+    req = None
+    evaluation = None
+
+    # Pre-projection discovery BEFORE allocating a DR id: adopt any existing active or projected (run, item).
+    if not args.dry_run:
+        existing = gitwriter.find_existing_rule(state_dir, run["run"], draft["item"])
+        if existing is not None:
+            if existing.get("already_projected"):
+                proj_item = existing.get("item") or {}
+                sent = str(proj_item.get("sent") or "none")
+                emit({
+                    "ruling": proj_item.get("ruling"),
+                    "outcome": proj_item.get("outcome"),
+                    "bar_met": None,
+                    "sent": sent,
+                    "level5_ingest": run.get("level5_ingest"),
+                }, args)
+                return 1 if sent in ("failed", "uncertain") else 0
+            req = existing
+
+    if req is None:
+        modes = records.load_modes(cfg["nexus_data"])
+        modes["fresh_days"] = cfg.get("fresh_days", 30)
+        effective_draft = {**draft, "program": item.get("program")}
+        index = db if db is not None else store.open_index(cfg=cfg)
         try:
-            rc, output = (steer_fn or steer)(argv)
-            state = send_state(rc, output)
-        except Exception as error:
-            state, output = "failed", str(error)
+            evaluation = records.evaluate(effective_draft, index, modes)
+        finally:
+            if db is None:
+                index.close()
+        if not evaluation.allowed:
+            print("\n".join("REFUSED: " + reason for reason in evaluation.reasons))
+            return 1
+        day = datetime.now(timezone.utc).strftime("%Y%m%d")
+        rid = f"DR-{day}-NNN" if args.dry_run else f"DR-{day}-{allocate(cfg, 'DR-' + day, day=day):03d}"
+        outcome = draft["outcome"]
+        addr = target_of(item)
+        to_addr = f"role:{addr['role']}" if addr.get("role") else addr.get("target")
+        to, voice = (("primary", "asks") if outcome == "to-manager" else
+                     (to_addr, "writes" if outcome == "returned" else "rules, under " + DESK_PERMISSION))
+        ruling = records.build_ruling(draft, evaluation, item, ruling_id=rid, desk=run["desk"], run=run["run"],
+            session=run.get("session") or "starting", to=to, label=f"{run['desk']} {voice}")
+        ruling["grill"]["proxy_session"] = run.get("proxy_session")
+        priority = (attention or records.desk_attention)(draft, item, evaluation)
+        if priority is None:
+            ruling.pop("attention", None)
+        else:
+            ruling["attention"] = priority
+        text = formats.render_ruling(ruling)
+        message = records.compose_message(ruling)
+        if args.dry_run:
+            print(text + "\n## Composed message\n" + message)
+            return 0
+        rel = formats.ruling_path(rid, item.get("program"), draft["title"])
+        msg = commit_message(f"L5 · {rid} · {draft['outcome']} · {item.get('program')}",
+                             f"oc.sh desk rule ({run['desk']}, run {run['run']})", "desk " + (run.get("session") or "starting"))
+        delivery = None
+        message_path = None
+        if outcome in records.TO_PROGRAM or outcome == "to-manager":
+            message_path = path / "drafts" / (rid + ".message.txt")
+            message_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=message_path.parent, prefix="." + message_path.name + ".", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(message)
+                os.replace(tmp, message_path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            argv = (manager_argv(run["desk"], message_path) if outcome == "to-manager"
+                    else steer_argv(item, run["desk"], outcome, message_path))
+            delivery = {
+                "argv": argv,
+                "claim": None,
+                "dispatched": None,
+                "reconcile_checks": 0,
+                "receipt": None,
+                "uncertain_raised": False,
+            }
+        req = mw.submit(
+            "rule",
+            f"rule:{run['run']}:{draft['item']}",
+            {
+                "run": run["run"],
+                "item_ref": draft["item"],
+                "ruling_id": rid,
+                "outcome": outcome,
+                "state": ruling["state"],
+                "path": rel,
+                "content": text,
+                "message": msg,
+                "sent_at": records.iso(),
+                "desk": run["desk"],
+                "session": run.get("session") or "starting",
+                "composed_message": message,
+                "message_path": str(message_path) if message_path is not None else None,
+            },
+            dedupe=True,
+            offer=offer,
+            delivery=delivery,
+        )
+        if req.get("already_projected"):
+            proj_item = req.get("item") or {}
+            sent = str(proj_item.get("sent") or "none")
+            emit({
+                "ruling": proj_item.get("ruling"),
+                "outcome": proj_item.get("outcome"),
+                "bar_met": evaluation.bar_met,
+                "sent": sent,
+                "level5_ingest": run.get("level5_ingest"),
+            }, args)
+            return 1 if sent in ("failed", "uncertain") else 0
+
+    eff_payload = req.get("payload") or {}
+    eff_rid = eff_payload.get("ruling_id")
+    eff_outcome = eff_payload.get("outcome")
+
+    # Project both request_id and ruling_id (state: requested) under <run_dir>/run.lock before waiting.
+    gitwriter.project_rule_requested(state_dir, req)
+
+    try:
+        done = mw.complete(req["id"], wait_s=lock_wait_s, engine_store=engine_store)
+    except Queued as queued:
+        print(f"queued · {queued.identity}")
+        return 4
+    except RequestFailed as failed:
+        if failed.withdrawn:
+            print("REFUSED: offer withdrawn; this Desk run no longer owns its batch")
+            return 1
+        print("FAILED: " + failed.error, file=sys.stderr)
+        return 1
+
+    # Post-commit delivery outside writer.lock.
+    if done.get("delivery") is None:
+        state = "none"
+    else:
+        try:
+            state, _ = deliver_rule_request(
+                cfg, req["id"],
+                steer_fn=steer_fn, wait_s=lock_wait_s,
+                adapter_for=adapter_for, standing_fn=standing_fn,
+            )
+        except Queued as queued:
+            print(f"queued · {queued.identity}")
+            return 4
         if state == "logged":
             print("The message was logged only, not delivered; it waits in oc.sh desk cards --open"
-                  if outcome == "to-manager" else "The message was logged only, not delivered.")
-    elif outcome == "to-dan":
-        cards = read_json(path / "cards.json")
-        cards.append(rid)
-        write_json(path / "cards.json", cards)
-    accepted.update(outcome=draft["outcome"], ruling=rid, sent=state, receipt=output,
-                    path=rel, commit=commit, sent_at=records.iso())
-    write_json(path / "run.json", run)
+                  if eff_outcome == "to-manager" else "The message was logged only, not delivered.")
+
     try:
-        run["level5_ingest"] = (ingest or ingest_level5)(cfg)
+        l5 = (ingest(cfg) if ingest is not None else ingest_level5(cfg, spawn=spawn))
     except Exception as error:
-        run["level5_ingest"] = {"exit": 1, "output": str(error)}
-    write_json(path / "run.json", run)
-    emit({"ruling": rid, "outcome": draft["outcome"], "bar_met": evaluation.bar_met, "sent": state}, args)
+        l5 = {"started": None, "error": str(error)}
+    update_run(path, lambda cur: cur.__setitem__("level5_ingest", l5))
+    emit({
+        "ruling": eff_rid,
+        "outcome": eff_outcome,
+        "bar_met": evaluation.bar_met if evaluation is not None else None,
+        "sent": state,
+        "level5_ingest": l5,
+    }, args)
     return 1 if state in ("failed", "uncertain") else 0
 
 
+_RULINGS_CACHE_VERSION = "2"
+_RULINGS_CACHE_DDL = (
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS rulings (
+        path TEXT PRIMARY KEY,
+        blob TEXT NOT NULL,
+        day TEXT,
+        outcome TEXT,
+        state TEXT,
+        record_json TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS rulings_outcome_state ON rulings (outcome, state)",
+    "CREATE INDEX IF NOT EXISTS rulings_day ON rulings (day)",
+)
+
+
+def _path_day(path: str) -> str | None:
+    match = re.match(r"memory/rulings/(\d{4})/(\d{2})/(\d{2})/", path)
+    return "".join(match.groups()) if match else None
+
+
+def _matches_filters(ruling: dict, *, outcomes=None, states=None, exclude_states=None) -> bool:
+    if outcomes is not None and ruling.get("outcome") not in outcomes:
+        return False
+    if states is not None and ruling.get("state") not in states:
+        return False
+    if exclude_states is not None and ruling.get("state") in exclude_states:
+        return False
+    return True
+
+
+def _parse_ls_tree(raw: bytes, *, only_md: bool) -> list[tuple[str, str]]:
+    entries = []
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        meta, _, rel = item.partition(b"\t")
+        parts = meta.split()
+        if len(parts) < 3 or parts[1] != b"blob":
+            continue
+        path = rel.decode("utf-8", "replace")
+        if only_md and not path.endswith(".md"):
+            continue
+        entries.append((parts[2].decode("ascii"), path))
+    return entries
+
+
+def _day_folders_since(nexus, since_day: str) -> list[str]:
+    """Return sorted committed memory/rulings/YYYY/MM/DD folders >= since_day without listing older files."""
+    raw = git(nexus, "ls-tree", "-r", "-d", "-z", "--name-only", "HEAD", "--", "memory/rulings", binary=True)
+    folders = []
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        path = item.decode("utf-8", "replace")
+        match = re.fullmatch(r"memory/rulings/(\d{4})/(\d{2})/(\d{2})", path)
+        if match and "".join(match.groups()) >= since_day:
+            folders.append(path)
+    return sorted(folders)
+
+
+def _ls_ruling_blobs_in_folders(nexus, folders: list[str]) -> list[tuple[str, str]]:
+    """Return [(blob_sha, path)] for committed .md rulings only inside the named day folders, in sorted path order."""
+    unique = sorted(dict.fromkeys(folders))
+    if not unique:
+        return []
+    rev = git(nexus, "rev-parse", "--verify", "HEAD").strip() if len(unique) > 200 else "HEAD"
+    entries: list[tuple[str, str]] = []
+    for start in range(0, len(unique), 200):
+        raw = git(nexus, "ls-tree", "-r", "-z", rev, "--", *unique[start:start + 200], binary=True)
+        entries.extend(_parse_ls_tree(raw, only_md=True))
+    return entries
+
+
+def _basename_ruling_id(path: str) -> str | None:
+    name = path.rsplit("/", 1)[-1]
+    if not name.endswith(".md"):
+        return None
+    stem = name[:-3]
+    return stem.split("--", 1)[0] if "--" in stem else stem
+
+
+def _ls_ruling_blobs(nexus, *, paths=None, tree=None) -> list[tuple[str | None, str]]:
+    """Return [(blob_sha, path)] for committed .md ruling blobs at HEAD (or a pinned tree SHA), in tree order."""
+    if paths is None:
+        if tree is not None:
+            raw = git(nexus, "ls-tree", "-r", "-z", tree, binary=True)
+            return [(blob, "memory/rulings/" + path) for blob, path in _parse_ls_tree(raw, only_md=True)]
+        raw = git(nexus, "ls-tree", "-r", "-z", "HEAD", "--", "memory/rulings", binary=True)
+        return _parse_ls_tree(raw, only_md=True)
+    unique = list(dict.fromkeys(paths))
+    if not unique:
+        return []
+    rev = git(nexus, "rev-parse", "--verify", "HEAD").strip() if len(unique) > 200 else "HEAD"
+    by_path: dict[str, str] = {}
+    for start in range(0, len(unique), 200):
+        raw = git(nexus, "ls-tree", "-r", "-z", rev, "--", *unique[start:start + 200], binary=True)
+        for blob, path in _parse_ls_tree(raw, only_md=False):
+            by_path[path] = blob
+    return [(by_path.get(path), path) for path in unique]
+
+
+def _batch_blobs(nexus, entries: list[tuple[str | None, str]]) -> list[tuple[str, str | None]]:
+    """Read committed blobs in one git cat-file --batch subprocess, keyed by blob SHA."""
+    unique_blobs = list(dict.fromkeys(blob for blob, _ in entries if blob is not None))
+    texts: dict[str, str | None] = {}
+    if unique_blobs:
+        raw = git(nexus, "cat-file", "--batch", binary=True,
+                  input_bytes=("".join(blob + "\n" for blob in unique_blobs)).encode("ascii"))
+        stream = io.BytesIO(raw)
+        for blob in unique_blobs:
+            header = stream.readline().decode("utf-8", "replace").rstrip("\n")
+            if header.endswith(" missing"):
+                texts[blob] = None
+                continue
+            _, kind, size_text = header.split()
+            data = stream.read(int(size_text))
+            if stream.read(1) != b"\n":
+                raise RuntimeError("git cat-file returned an incomplete object")
+            texts[blob] = data.decode("utf-8", "replace") if kind == "blob" else None
+    return [(path, None if blob is None else texts.get(blob)) for blob, path in entries]
+
+
+def _query_cached_rulings(conn, *, since_day=None, outcomes=None, states=None, exclude_states=None):
+    clauses, params = [], []
+    if since_day:
+        clauses.append("(day IS NULL OR day >= ?)")
+        params.append(since_day)
+    if outcomes is not None:
+        vals = tuple(outcomes)
+        if not vals:
+            return []
+        clauses.append(f"outcome IN ({','.join('?' * len(vals))})")
+        params.extend(vals)
+    if states is not None:
+        vals = tuple(states)
+        if not vals:
+            return []
+        clauses.append(f"state IN ({','.join('?' * len(vals))})")
+        params.extend(vals)
+    if exclude_states is not None:
+        vals = tuple(exclude_states)
+        if vals:
+            clauses.append(f"(state IS NULL OR state NOT IN ({','.join('?' * len(vals))}))")
+            params.extend(vals)
+    sql = "SELECT path, record_json FROM rulings"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY path"
+    return [(row[0], json.loads(row[1])) for row in conn.execute(sql, params)]
+
+
+def _try_warm_read(conn, repo_key, tree, *, since_day=None, outcomes=None, states=None, exclude_states=None):
+    """Read a matching clean tree inside one WAL read snapshot, or return (None, hint_tree, hint_cached, needs_schema)."""
+    conn.execute("BEGIN")
+    try:
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta"))
+        except sqlite3.OperationalError as error:
+            if "no such table" in str(error).lower():
+                conn.execute("ROLLBACK")
+                return None, None, {}, True
+            raise
+        if meta.get("version") == _RULINGS_CACHE_VERSION and meta.get("repo") == repo_key:
+            if meta.get("tree") == tree:
+                rows = _query_cached_rulings(conn, since_day=since_day, outcomes=outcomes,
+                                             states=states, exclude_states=exclude_states)
+                conn.execute("COMMIT")
+                return rows, tree, {}, False
+            try:
+                hint_cached = dict(conn.execute("SELECT path, blob FROM rulings"))
+            except sqlite3.OperationalError as error:
+                if "no such table" in str(error).lower():
+                    conn.execute("ROLLBACK")
+                    return None, None, {}, True
+                raise
+            conn.execute("COMMIT")
+            return None, meta.get("tree"), hint_cached, False
+        conn.execute("COMMIT")
+        return None, None, {}, False
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def _ensure_rulings_cache_schema(conn) -> None:
+    mode = conn.execute("PRAGMA journal_mode").fetchone()
+    if not mode or str(mode[0]).lower() != "wal":
+        conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for stmt in _RULINGS_CACHE_DDL:
+            conn.execute(stmt)
+        conn.execute("COMMIT")
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def _fetch_ruling_blobs(nexus, entries, parsed, parse_errors) -> bool:
+    blob_by_path = {path: blob for blob, path in entries}
+    for path, text in _batch_blobs(nexus, entries):
+        try:
+            if text is None:
+                raise RuntimeError(f"ruling not committed at HEAD: {path}")
+            ruling = formats.parse_ruling_file(text)
+        except (ValueError, yaml.YAMLError, RuntimeError) as error:  # FormatError is a ValueError
+            parse_errors[path] = error
+            continue
+        try:
+            encoded = json.dumps(ruling, ensure_ascii=False)
+        except TypeError:
+            return False
+        outcome = ruling.get("outcome") if isinstance(ruling.get("outcome"), str) else None
+        state = ruling.get("state") if isinstance(ruling.get("state"), str) else None
+        parsed[path] = (blob_by_path[path], _path_day(path), outcome, state, encoded)
+    return True
+
+
+# @beacon[
+#   id=opc-memory@desk_read_rulings_cached,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Read-time rebuildable SQLite cache (desk-rulings.sqlite3 in cache_dir, WAL, 2 s timeout) keyed by HEAD:memory/rulings tree SHA and (path, blob_sha): warm hits read meta and rows in one read-only WAL snapshot; misses list the exact sampled tree SHA (never re-reading mutable HEAD), fetch changed blobs outside the write lock, and reconcile live cache state + query atomically inside BEGIN IMMEDIATE (adopting a concurrent writer's newer HEAD tree when current, or reconciling deletions/missing blobs against live rows so no mixed generation can be stamped or returned); falls back to uncached batch on SQLite/IO error or missing cache_dir.,
+# ]
+def _read_rulings_cached(cfg, *, errors=None, since_day=None, outcomes=None, states=None, exclude_states=None):
+    """Read committed rulings at HEAD via a rebuildable (path, blob_sha) SQLite cache in cache_dir,
+    keyed by the HEAD:memory/rulings tree SHA so unrelated nexus-data commits never invalidate it.
+    Enumerates the exact sampled tree SHA and reconciles + queries inside SQLite transactions so neither
+    HEAD drift nor racing cache writers can stamp or return a mixed generation.
+    Returns None when caching is unavailable so the caller falls back to the uncached batch read."""
+    cache_dir = cfg.get("cache_dir")
+    if not cache_dir:
+        return None
+    nexus = cfg["nexus_data"]
+    tree = git(nexus, "rev-parse", "--verify", "-q", "HEAD:memory/rulings", check=False).strip()
+    if not tree:
+        return None
+    cache_path = Path(cache_dir) / "desk-rulings.sqlite3"
+    repo_key = str(Path(nexus).resolve())
+    conn = None
+    entries: list[tuple[str | None, str]] = []
+    parse_errors: dict[str, Exception] = {}
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(cache_path), timeout=2, isolation_level=None)
+        rows, hint_tree, hint_cached, needs_schema = _try_warm_read(
+            conn, repo_key, tree, since_day=since_day,
+            outcomes=outcomes, states=states, exclude_states=exclude_states,
+        )
+        if rows is not None:
+            return rows
+
+        # List the exact immutable tree object sampled above rather than mutable HEAD.
+        entries = _ls_ruling_blobs(nexus, tree=tree)
+        blob_by_path = {path: blob for blob, path in entries}
+        parsed: dict[str, tuple[str | None, str | None, str | None, str | None, str]] = {}
+        to_fetch = [(blob, path) for blob, path in entries if hint_cached.get(path) != blob]
+        if to_fetch and not _fetch_ruling_blobs(nexus, to_fetch, parsed, parse_errors):
+            return None
+        to_fetch = []
+
+        if needs_schema or (hint_tree is None and not hint_cached):
+            _ensure_rulings_cache_schema(conn)
+        else:
+            conn.execute("PRAGMA synchronous=NORMAL")
+
+        checked_head = False
+        while True:
+            if to_fetch:
+                if not _fetch_ruling_blobs(nexus, to_fetch, parsed, parse_errors):
+                    return None
+                to_fetch = []
+
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                meta = dict(conn.execute("SELECT key, value FROM meta"))
+                if meta.get("version") != _RULINGS_CACHE_VERSION or meta.get("repo") != repo_key:
+                    conn.execute("DELETE FROM rulings")
+                    conn.execute("DELETE FROM meta")
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                        [("version", _RULINGS_CACHE_VERSION), ("repo", repo_key)],
+                    )
+                    live_tree = None
+                    live_cached = {}
+                else:
+                    live_tree = meta.get("tree")
+                    if live_tree == tree:
+                        rows = _query_cached_rulings(conn, since_day=since_day, outcomes=outcomes,
+                                                     states=states, exclude_states=exclude_states)
+                        conn.execute("COMMIT")
+                        return rows
+                    if live_tree is not None and live_tree != hint_tree and not checked_head:
+                        conn.execute("ROLLBACK")
+                        checked_head = True
+                        current_tree = git(nexus, "rev-parse", "--verify", "-q",
+                                           "HEAD:memory/rulings", check=False).strip()
+                        if current_tree and current_tree == live_tree:
+                            adopted, _, _, _ = _try_warm_read(
+                                conn, repo_key, current_tree, since_day=since_day,
+                                outcomes=outcomes, states=states, exclude_states=exclude_states,
+                            )
+                            if adopted is not None:
+                                return adopted
+                        continue
+                    live_cached = dict(conn.execute("SELECT path, blob FROM rulings"))
+
+                missing = [
+                    (blob, path) for blob, path in entries
+                    if live_cached.get(path) != blob
+                    and path not in parsed
+                    and path not in parse_errors
+                ]
+                if missing:
+                    conn.execute("ROLLBACK")
+                    to_fetch = missing
+                    continue
+
+                removed = [path for path in live_cached if path not in blob_by_path]
+                failed_present = [path for path in parse_errors if path in live_cached]
+                if removed or failed_present:
+                    conn.executemany("DELETE FROM rulings WHERE path=?",
+                                     [(path,) for path in removed + failed_present])
+                upserts = [
+                    (path, *parsed[path])
+                    for path in blob_by_path
+                    if path in parsed and live_cached.get(path) != parsed[path][0]
+                ]
+                if upserts:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO rulings(path, blob, day, outcome, state, record_json) "
+                        "VALUES (?,?,?,?,?,?)", upserts)
+                if not parse_errors:
+                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('tree', ?)", (tree,))
+                elif live_tree is not None:
+                    conn.execute("DELETE FROM meta WHERE key='tree'")
+                rows = _query_cached_rulings(conn, since_day=since_day, outcomes=outcomes,
+                                             states=states, exclude_states=exclude_states)
+                conn.execute("COMMIT")
+                break
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+    except (sqlite3.Error, OSError, json.JSONDecodeError):
+        return None
+    finally:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+    for _, path in entries:
+        error = parse_errors.get(path)
+        if error is None:
+            continue
+        day = _path_day(path)
+        if since_day and day and day < since_day:
+            continue
+        if errors is None:
+            raise error
+        errors.append({"path": path, "error": str(error)})
+    return rows
+
+
+def _since_day(cutoff):
+    """UTC YYYYMMDD floor for read_rulings(since_day=…), with a 1-hour margin across UTC midnight."""
+    if cutoff is None or cutoff <= 86400000:
+        return None
+    try:
+        return (datetime.fromtimestamp(cutoff / 1000, timezone.utc) - timedelta(hours=1)).strftime("%Y%m%d")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def ruling_files(cfg):
-    return git(cfg["nexus_data"], "ls-files", "--", "memory/rulings/**/*.md").splitlines()
+    return [path for _, path in _ls_ruling_blobs(cfg["nexus_data"])]
 
 
 # @beacon[
 #   id=opc-memory@desk_read_rulings,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Committed rulings at HEAD, no lock. With no selector (cmd_fate, cmd_finish, cmd_cards, cmd_settled): git ls-files of memory/rulings, then one git show per ruling ever written, a read that grows with every ruling. since_day skips older day folders after the full listing; ruling_id (cmd_explain, history by id) lists one day folder and reads one file.,
+#   comment=Committed rulings at HEAD, no lock; every selection reads blobs through one git cat-file --batch process (never per-file git show). ruling_id/ruling_ids (cmd_fate, cmd_cards --open, cmd_explain, history --id) lists only the named day folders and reads only those files; paths (cmd_finish) reads only those paths; uncached since_day lists only day folders >= since_day; general/windowed reads with cache_dir use desk-rulings.sqlite3 with uncached batch fallback and exact parse_ruling_file / errors= semantics.,
 # ]
-def read_rulings(cfg, *, errors=None, since_day=None, ruling_id=None):
-    """Every committed ruling at HEAD as (path, ruling). since_day ("YYYYMMDD") skips the day folders before it.
-    ruling_id reads only its exact committed file, without listing or parsing the other rulings.
+def read_rulings(cfg, *, errors=None, since_day=None, ruling_id=None, ruling_ids=None, paths=None,
+                 outcomes=None, states=None, exclude_states=None):
+    """Committed rulings at HEAD as (path, ruling). since_day ("YYYYMMDD") lists only day folders >= since_day.
+    ruling_id / ruling_ids list only the named rulings' day folders and read only those files in one cat-file --batch.
+    paths reads only those exact committed paths in one batched blob read.
     With errors (a list), a file that does not read is recorded there as {path, error} and skipped, never raised."""
+    wanted_ids = None
+    if ruling_id is not None or ruling_ids is not None:
+        wanted_ids = []
+        if ruling_id is not None:
+            wanted_ids.append(ruling_id)
+        if ruling_ids is not None:
+            wanted_ids.extend(ruling_ids)
+    if wanted_ids is None and paths is None:
+        cached = _read_rulings_cached(cfg, errors=errors, since_day=since_day,
+                                      outcomes=outcomes, states=states, exclude_states=exclude_states)
+        if cached is not None:
+            return cached
     rulings = []
-    if ruling_id is not None:
-        match = re.fullmatch(r"DR-(\d{4})(\d{2})(\d{2})-\d+", ruling_id)
-        if not match:
-            raise ValueError("id must be DR-YYYYMMDD-NNN")
-        folder = "memory/rulings/" + "/".join(match.groups()) + "/"
-        paths = [path for path in git(cfg["nexus_data"], "ls-tree", "-r", "--name-only", "HEAD", "--", folder).splitlines()
-                 if (path.rsplit("/", 1)[-1] == ruling_id + ".md"
-                     or (path.rsplit("/", 1)[-1].startswith(ruling_id + "--") and path.endswith(".md")))]
+    if wanted_ids is not None:
+        if not wanted_ids:
+            return []
+        wanted_set: set[str] = set()
+        folders: list[str] = []
+        for rid in wanted_ids:
+            match = l45_files.RULING_ID_RE.fullmatch(rid) if isinstance(rid, str) else None
+            if not match:
+                raise ValueError("id must be DR-YYYYMMDD-NNN")
+            wanted_set.add(rid)
+            day = "".join(match.groups())
+            if since_day and day < since_day:
+                continue
+            folders.append("memory/rulings/" + "/".join(match.groups()))
+        if not folders:
+            return []
+        candidates = _ls_ruling_blobs_in_folders(cfg["nexus_data"], folders)
+        entries = [(blob, path) for blob, path in candidates if _basename_ruling_id(path) in wanted_set]
+        items = _batch_blobs(cfg["nexus_data"], entries)
+    elif paths is not None:
+        entries = _ls_ruling_blobs(cfg["nexus_data"], paths=paths)
+        if since_day:
+            entries = [(blob, path) for blob, path in entries
+                       if not ((day := _path_day(path)) and day < since_day)]
+        items = _batch_blobs(cfg["nexus_data"], entries)
     else:
-        paths = ruling_files(cfg)
-    for path in paths:
-        day = re.match(r"memory/rulings/(\d{4})/(\d{2})/(\d{2})/", path)
-        if since_day and day and "".join(day.groups()) < since_day:
-            continue
+        if since_day:
+            folders = _day_folders_since(cfg["nexus_data"], since_day)
+            entries = _ls_ruling_blobs_in_folders(cfg["nexus_data"], folders)
+        else:
+            entries = _ls_ruling_blobs(cfg["nexus_data"])
+        items = _batch_blobs(cfg["nexus_data"], entries)
+    for path, text in items:
         try:
-            rulings.append((path, formats.parse_ruling_file(git(cfg["nexus_data"], "show", "HEAD:" + path))))
+            if text is None:
+                raise RuntimeError(f"ruling not committed at HEAD: {path}")
+            ruling = formats.parse_ruling_file(text)
         except (ValueError, yaml.YAMLError, RuntimeError) as error:  # FormatError is a ValueError
             if errors is None:
                 raise
             errors.append({"path": path, "error": str(error)})
+            continue
+        if _matches_filters(ruling, outcomes=outcomes, states=states, exclude_states=exclude_states):
+            rulings.append((path, ruling))
     return rulings
 
 
 # @beacon[
 #   id=opc-memory@desk_sync_receipts,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Merges only receipt state time and receipt into recovered HEAD inside MemoryWriter's lock preserving fate report and other sent fields; marks the run synced only after the commit returns.,
+#   comment=Submits one durable S10.2 receipts request per pathed item in run.json through MemoryWriter (whose pure applier merges only sent state, time and receipt into HEAD) and projects receipt_synced under <run_dir>/run.lock.,
 # ]
-def sync_receipts(cfg, path, run, *, writer=None):
-    """Prepare receipt-only changes under the repository lock, then record the sync."""
+def sync_receipts(cfg, path, run, *, writer=None, lock_wait_s: float = 900.0):
+    """Submit durable receipts requests for this run's pathed items and complete them."""
     message = commit_message(f"L5 · {run['run']} · sync receipts", "oc.sh desk finish", "desk " + str(run["session"]))
-    def prepare(repo):
-        files = {}
-        for item in run["items"]:
-            if item.get("path"):
-                text = repo.show(item["path"])
-                if text is None:
-                    raise ValueError("ruling not found: " + item["path"])
-                ruling = formats.parse_ruling_file(text)
-                ruling["sent"].update(state=item["sent"], at=item.get("sent_at"), receipt=item.get("receipt"))
-                updated = formats.render_ruling(ruling)
-                if updated != text:
-                    files[item["path"]] = updated.encode()
-        return files, message
-    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(prepare, message)
-    run["receipts_synced"] = True
-    write_json(path / "run.json", run)
+    mw = writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    pathed = [item for item in (run.get("items") or []) if item.get("path")]
+    if not pathed:
+        updated, _ = update_run(path, lambda cur: cur.__setitem__("receipts_synced", True))
+        run.update(updated)
+        return
+    req_ids = []
+    for item in pathed:
+        rid = item.get("ruling") or item["path"]
+        sent_state = item.get("sent") or "none"
+        req = mw.submit(
+            "receipts",
+            f"receipts:{run['run']}:{rid}:{sent_state}",
+            {
+                "run": run["run"],
+                "ruling_id": item.get("ruling"),
+                "item_ref": item.get("ref"),
+                "path": item["path"],
+                "sent": sent_state,
+                "sent_at": item.get("sent_at"),
+                "receipt": item.get("receipt"),
+                "message": message,
+            },
+            dedupe=True,
+        )
+        if not req.get("already_projected") and req.get("id"):
+            req_ids.append(req["id"])
+    for req_id in req_ids:
+        mw.complete(req_id, wait_s=lock_wait_s)
+    # Refresh in-memory copy from disk after <run_dir>/run.lock projections.
+    if (Path(path) / "run.json").exists():
+        run.update(read_json(Path(path) / "run.json"))
 
 
 # @beacon[
 #   id=opc-memory@desk_finish,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Finish the run: sync its receipts through MemoryWriter (writer.lock), read every committed ruling to find this run's, and queue its existing card notice; unsent failures remain retryable while uncertain native Sends stay query-only and confirmed queued or logged notices are not resent. Only a newly finished configured run enrolls reports and hands the backlog to detached explain after the last run write.,
+#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), submits any unsynced receipts requests, drains pending requests through MemoryWriter (committing nothing of its own), refuses while any accepted item's request remains in pending/committed/delivering/delivered, marks finished under <run_dir>/run.lock, reads only this run's committed rulings in batched cat-file --batch reads, queues its card notice, and spawns detached explain.,
 # ]
-def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None):
-    """Finish and sync; retry unsent notices without repeating confirmed or uncertain Sends or report enrollment."""
+def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None, engine_store=None,
+               lock_wait_s: float = 900.0):
+    """Finish once every accepted item has settled: drain pending requests, project under run.lock, send card notice."""
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
     path, run = read_run(cfg, args.run)
-    unfinished = [i["ref"] for i in run["items"] if i["accepted"] and not i.get("ruling")]
+    offer = _run_offer(run)
+    if offer is not None:
+        from engine.seats import batch as seats_batch
+        if _with_engine_store(engine_store, lambda st: seats_batch.confirm_offer(st, offer)) != "ok":
+            print("REFUSED: offer withdrawn; this Desk run no longer owns its batch")
+            return 1
+    state_dir = Path(cfg["state_dir"])
+    mw = writer or MemoryWriter(cfg["nexus_data"], state_dir, engine_store=engine_store)
+
+    # Check whether any accepted item still lacks both a ruling and an active rule request.
+    active_run_reqs = gitwriter.active_requests_for_run(state_dir, run["run"])
+    active_rule_refs = {
+        (r.get("payload") or {}).get("item_ref")
+        for r in active_run_reqs
+        if r.get("kind") == "rule" and r.get("state") != "failed"
+    }
+    unfinished = [
+        i["ref"] for i in run["items"]
+        if i["accepted"] and not i.get("ruling") and i["ref"] not in active_rule_refs
+    ]
     if unfinished:
         print("REFUSED: items still need rulings: " + ", ".join(unfinished))
         return 1
-    was_finished = run.get("state") == "finished"
-    enrolled = bool((cfg.get("desk_reports") or {}).get("dock")) and not was_finished and "explain" not in run
-    run.update(state="finished", finished_at=records.iso(), receipts_synced=False,
-               **({"explain": {"enrolled_at": records.iso()}} if enrolled else {}))
-    write_json(path / "run.json", run)
-    sync_receipts(cfg, path, run, writer=writer)
-    mine = [r for _, r in read_rulings(cfg) if (r.get("written") or {}).get("run") == run["run"]]
+
+    # Persist receipts requests for any already-ruled unsynced pathed items not covered by an active rule request.
+    sync_msg = commit_message(f"L5 · {run['run']} · sync receipts", "oc.sh desk finish", "desk " + str(run["session"]))
+    for item in run["items"]:
+        if (item.get("path") and item.get("sent") is not None
+                and not item.get("receipt_synced")
+                and item.get("ref") not in active_rule_refs):
+            rid = item.get("ruling") or item["path"]
+            mw.submit(
+                "receipts",
+                f"receipts:{run['run']}:{rid}:{item['sent']}",
+                {
+                    "run": run["run"],
+                    "ruling_id": item.get("ruling"),
+                    "item_ref": item.get("ref"),
+                    "path": item["path"],
+                    "sent": item["sent"],
+                    "sent_at": item.get("sent_at"),
+                    "receipt": item.get("receipt"),
+                    "message": sync_msg,
+                },
+                dedupe=True,
+            )
+
+    try:
+        mw.drain_now(wait_s=lock_wait_s, engine_store=engine_store)
+    except Queued as queued:
+        print(f"queued · {run['run']}")
+        return 4
+
+    # Re-check active requests for this run: any item still in pending/committed/delivering/delivered blocks finish.
+    still_in_flight = [
+        r for r in gitwriter.active_requests_for_run(state_dir, run["run"])
+        if r.get("state") in gitwriter.IN_FLIGHT_STATES
+    ]
+    if still_in_flight:
+        names = ", ".join(
+            f"{(r.get('payload') or {}).get('item_ref') or (r.get('payload') or {}).get('ruling_id') or r['id']} ({r['state']})"
+            for r in still_in_flight
+        )
+        print("REFUSED: requests still in flight: " + names)
+        return 1
+
+    enrolled = False
+
+    def _mark_finished(cur):
+        nonlocal enrolled
+        was_finished = cur.get("state") == "finished"
+        enrolled = bool((cfg.get("desk_reports") or {}).get("dock")) and not was_finished and "explain" not in cur
+        cur["state"] = "finished"
+        cur["finished_at"] = records.iso()
+        if not cur.get("items") or all(
+            i.get("receipt_synced") is True for i in cur["items"] if i.get("path")
+        ):
+            cur["receipts_synced"] = True
+        if enrolled:
+            cur["explain"] = {"enrolled_at": records.iso()}
+
+    run, _ = update_run(path, _mark_finished)
     card_ids = read_json(path / "cards.json")
+    run_paths = list(dict.fromkeys(item["path"] for item in run["items"] if item.get("path")))
+    mine = ([r for _, r in read_rulings(cfg, paths=run_paths) if (r.get("written") or {}).get("run") == run["run"]]
+            if run_paths else [])
+    seen_ids = {r["id"] for r in mine}
+    extra_ids = list(dict.fromkeys(
+        rid for rid in [*(item.get("ruling") for item in run["items"]), *card_ids]
+        if isinstance(rid, str) and l45_files.RULING_ID_RE.fullmatch(rid) and rid not in seen_ids
+    ))
+    if extra_ids:
+        mine.extend(r for _, r in read_rulings(cfg, ruling_ids=extra_ids)
+                    if (r.get("written") or {}).get("run") == run["run"])
     cards = [r for r in mine if r["id"] in card_ids and r["state"] == "active"]
     # What the Desk did itself that Dan should see; a card or a pass-up reaches the Manager on its own.
     shown = [r for r in mine if r.get("show_dan") is True and r["outcome"] not in records.CARDS]
-    if (run.get("card_notice") or {}).get("state") == "failed":
-        run["card_notice"]["state"] = send_state(1, run["card_notice"].get("output") or "")
-    if (cards or shown) and (not run.get("card_notice") or run["card_notice"].get("state") == "failed"):
+    card_notice = deepcopy(run.get("card_notice"))
+    if (card_notice or {}).get("state") == "failed":
+        card_notice["state"] = send_state(1, card_notice.get("output") or "")
+        update_run(path, lambda cur: cur.__setitem__("card_notice", card_notice))
+        run["card_notice"] = card_notice
+    if (cards or shown) and (not card_notice or card_notice.get("state") == "failed"):
         notice = records.card_notice(run, cards, sum(i.get("outcome") in records.WITHOUT_DAN for i in run["items"]),
                                      shown)
         notice_path = path / "cards.message.txt"
         notice_path.write_text(notice, encoding="utf-8")
         try:
             rc, output = (steer_fn or steer)(manager_argv(run["desk"], notice_path))
-            run["card_notice"] = {"state": send_state(rc, output), "output": output}
+            card_notice = {"state": send_state(rc, output), "output": output}
         except Exception as error:
             output = str(error)
-            run["card_notice"] = {"state": "failed", "output": output}
+            card_notice = {"state": "failed", "output": output}
         if re.search(r"log(?:ged)? only", output, re.I):
             print("The card notice was logged only; cards wait in oc.sh desk cards --open.")
-    write_json(path / "run.json", run)
+        run, _ = update_run(path, lambda cur: cur.__setitem__("card_notice", card_notice))
     if enrolled:
         try:
             import oc_usage_wake
@@ -582,9 +1592,24 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
     return 1 if (run.get("card_notice") or {}).get("state") in ("failed", "uncertain") else 0
 
 
+# @beacon[
+#   id=opc-memory@desk_cards,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Read-only desk cards [--open]: --open reads memory/rulings/open-cards.json at HEAD and fetches only its named active card rulings in one cat-file --batch (falling back to a full batched read when open-cards.json is absent); without --open reads all non-wiped cards through read_rulings.,
+# ]
 def cmd_cards(args, cfg):
-    cards = [r for _, r in read_rulings(cfg) if r["outcome"] in records.CARDS and r["state"] != "wiped"
-             and (not args.open or r["state"] == "active")]
+    if args.open:
+        open_ids = l45_files.read_open_cards(cfg["nexus_data"], git_fn=git)
+        if open_ids is not None:
+            cards = ([r for _, r in read_rulings(cfg, ruling_ids=open_ids, outcomes=records.CARDS,
+                                                 states=("active",), exclude_states=("wiped",))]
+                     if open_ids else [])
+        else:
+            cards = [r for _, r in read_rulings(cfg, outcomes=records.CARDS, states=("active",),
+                                                exclude_states=("wiped",))]
+    else:
+        cards = [r for _, r in read_rulings(cfg, outcomes=records.CARDS, exclude_states=("wiped",))]
     if args.json:
         emit(cards, args)
     else:
@@ -611,10 +1636,17 @@ def written_ms(ruling):
         return None
 
 
+# @beacon[
+#   id=opc-memory@desk_settled,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Read-only desk settled [--since]: queries read_rulings with since_day floor (listing only those day folders on uncached reads and reading in one cat-file --batch) and outcome in WITHOUT_DAN (settled, going-ahead, decided), excluding wiped, then filters written.at >= cutoff in Python.,
+# ]
 def cmd_settled(args, cfg):
     cutoff = since_cutoff(args.since)
-    rulings = [r for _, r in read_rulings(cfg) if r["outcome"] in records.WITHOUT_DAN
-               and r["state"] != "wiped" and records.millis(r["written"]["at"]) >= cutoff]
+    rulings = [r for _, r in read_rulings(cfg, since_day=_since_day(cutoff),
+                                          outcomes=records.WITHOUT_DAN, exclude_states=("wiped",))
+               if records.millis(r["written"]["at"]) >= cutoff]
     if args.json:
         emit(rulings, args)
     else:
@@ -632,7 +1664,7 @@ def cmd_settled(args, cfg):
 
 # @beacon[
 #   id=opc-memory@desk_history,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Read-only history by window or exact committed id; lists unreadable rulings and enriches only mapping report fields on copies with three-state sidecar status lead and nullable address through the same helper as explain. No report-free ruling or text output changes and no ruling is written.,
 # ]
@@ -641,8 +1673,7 @@ def cmd_history(args, cfg):
     if ruling_id is not None:
         ruling_id = ruling_id.strip().upper()
     cutoff = None if ruling_id is not None else since_cutoff(args.since, everything=True)
-    since_day = None if cutoff is None else (
-        datetime.fromtimestamp(cutoff / 1000, timezone.utc) - timedelta(days=1)).strftime("%Y%m%d")
+    since_day = _since_day(cutoff)
     unreadable = []
     rulings = [r for _, r in read_rulings(cfg, errors=unreadable, since_day=since_day, ruling_id=ruling_id)
                if cutoff is None or (written_ms(r) or 0) >= cutoff]
@@ -668,7 +1699,7 @@ def cmd_history(args, cfg):
 
 # @beacon[
 #   id=opc-memory@report_view,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=The shared read-time report projection for history and explain: sidecar presence wins over stored errors then writing; reads lead JSON only and isolates directory sidecar and address failures without changing the ruling.,
 # ]
@@ -786,7 +1817,7 @@ def _explain_line(result):
 
 # @beacon[
 #   id=opc-memory@ExplainCard,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=One card's recovery visit under the caller's card lock: read back before minting find socket sessions confirm first input and commit only report through the locked memory writer. Automatic writers carry MGR_TOOL.desk_report so shared launch admission and helpers cannot use Neon; failed manual retries preserve the old field until a new session exists.,
 # ]
@@ -803,16 +1834,18 @@ class _ExplainCard:
 
     def persist(self, outcome):
         message = commit_message(f"L5 · {self.rid} · report {outcome}", "oc.sh desk explain", "desk explain")
-        def prepare(repo):
-            text = repo.show(self.path)
-            if text is None:
-                raise ValueError("ruling not found: " + self.rid)
-            current = formats.parse_ruling_file(text)
-            self.last_report = deepcopy(current.get("report"))
-            current["report"] = self.report
-            updated = formats.render_ruling(current)
-            return ({self.path: updated.encode()} if updated != text else {}), message
-        (self.writer or MemoryWriter(self.cfg["nexus_data"], self.cfg["state_dir"])).commit(prepare, message)
+        mw = self.writer or MemoryWriter(self.cfg["nexus_data"], self.cfg["state_dir"])
+        req = mw.submit(
+            "report",
+            f"report:{self.rid}",
+            {
+                "ruling_id": self.rid,
+                "path": self.path,
+                "report": deepcopy(self.report),
+                "message": message,
+            },
+        )
+        mw.complete(req["id"])
         self.last_report = deepcopy(self.report)
 
     def fail(self, reason):
@@ -970,9 +2003,9 @@ class _ExplainCard:
 
 # @beacon[
 #   id=opc-memory@desk_explain,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Explains explicit ruling ids or the enrolled owed backlog through the existing report door and writer; serializes each card with an inherited door lock reconciles pages and sessions confirms first input and merges only report under the repository lock. No cap poller or live Docket dependency.,
+#   comment=Explains explicit ruling ids (ruling_id lookup) or the enrolled owed backlog (globs and parses every DK run.json under desk/runs ever written and spawns Repo.show per item) through the existing report door and writer; serializes each card with an inherited door lock reconciles pages and sessions confirms first input and merges only report under writer.lock. No cap poller or live Docket dependency.,
 # ]
 def cmd_explain(args, cfg, *, caller_details=None, writer=None, door=None, start=None, dock_pages=None,
                 socket_sessions=None, first_input=None) -> int:
@@ -1028,9 +2061,7 @@ def cmd_explain(args, cfg, *, caller_details=None, writer=None, door=None, start
                         rows.append(one(ruling["id"], item["path"]))
                 results.extend(rows)
                 if all(row["result"] in ("started", "already") for row in rows):
-                    current = read_json(run_file)
-                    current["explain"]["done_at"] = records.iso()
-                    write_json(run_file, current)
+                    update_run(run_file.parent, lambda cur: cur.setdefault("explain", {}).__setitem__("done_at", records.iso()))
     for row in results:
         _explain_log(cfg, _explain_line(row))
     if args.json:
@@ -1065,7 +2096,7 @@ def cmd_conversation(args, cfg, *, select=None):
     return 0
 
 
-def cmd_mode(args, cfg, *, caller_details=None, writer=None):
+def cmd_mode(args, cfg, *, caller_details=None, writer=None, lock_wait_s: float = 900.0):
     modes = records.load_modes(cfg["nexus_data"])
     if args.show:
         print(json.dumps(modes, ensure_ascii=False) if args.json else formats.write_modes(modes), end="\n")
@@ -1075,54 +2106,132 @@ def cmd_mode(args, cfg, *, caller_details=None, writer=None):
         return 1
     if not args.program or not (args.bar or args.grill):
         raise ValueError('mode requires a program and --bar or --grill; use --show to read')
+    parsed_bar = parse_bar(args.bar) if args.bar else None
     selected = records.mode_for(modes, args.program)
-    if args.bar:
-        selected["bar"] = parse_bar(args.bar)
+    if parsed_bar is not None:
+        selected["bar"] = parsed_bar
     if args.grill:
         selected["grill"] = args.grill
-    selected.update(set_by=(caller_details or seats.caller_details)()["identity"].get("label") or "terminal",
-                    at=records.iso())
-    modes.setdefault("programs", {})[args.program] = selected
-    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(
-        {"memory/desk-modes.yaml": formats.write_modes(modes).encode()},
-        commit_message(f"desk-modes · {args.program} bar {','.join(map(str, selected['bar']))} · grill {selected['grill']}",
-                       "oc.sh desk mode", selected["set_by"], "-"))
-    emit(selected, args)
+    set_by = (caller_details or seats.caller_details)()["identity"].get("label") or "terminal"
+    at_iso = records.iso()
+    selected.update(set_by=set_by, at=at_iso)
+    mw = writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    req = mw.submit(
+        "mode",
+        f"mode:{args.program}",
+        {
+            "program": args.program,
+            "bar": parsed_bar,
+            "grill": args.grill,
+            "set_by": set_by,
+            "at": at_iso,
+            "message": commit_message(
+                f"desk-modes · {args.program} bar {','.join(map(str, selected['bar']))} · grill {selected['grill']}",
+                "oc.sh desk mode", set_by, "-",
+            ),
+        },
+    )
+    try:
+        done = mw.complete(req["id"], wait_s=lock_wait_s)
+    except Queued as queued:
+        print(f"queued · {queued.identity}")
+        return 4
+    emit(done.get("result") or selected, args)
     return 0
 
 
 # @beacon[
 #   id=opc-memory@desk_fate,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=desk close, confirm, overrule, wipe: finds its ruling by reading every committed ruling (read_rulings with no selector: one git show per ruling ever written) and picking the id, then merges only its state, selected fate key and note inside MemoryWriter's locked prepare (writer.lock, a try every 2 s up to 900 s), re-read at HEAD, preserving receipts, reports and other fate keys; emits the merged state and fate.,
+#   comment=desk close, confirm, overrule, wipe: finds its ruling through read_rulings(ruling_id=...) (one day folder listed, one file read via cat-file --batch), submits a durable S10.2 fate request through MemoryWriter whose pure applier merges only state, selected fate key and note at HEAD (updating open-cards.json in the same commit for card outcomes), and emits the merged state and fate (exit 4 queued on wait expiry).,
 # ]
-def cmd_fate(args, cfg, *, caller_details=None, writer=None):
-    """Change only this command's fate fields in the locked current ruling."""
+def cmd_fate(args, cfg, *, caller_details=None, writer=None, lock_wait_s: float = 900.0):
+    """Change only this command's fate fields through a durable fate request."""
     if reason := caller_allowed(caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
-    found = next(((p, r) for p, r in read_rulings(cfg) if r["id"] == args.ruling), None)
+    if l45_files.RULING_ID_RE.fullmatch(args.ruling):
+        found = next(((p, r) for p, r in read_rulings(cfg, ruling_id=args.ruling) if r["id"] == args.ruling), None)
+    else:
+        found = None
     if found is None:
         raise ValueError("ruling not found: " + args.ruling)
     path, _ = found
     state, key = {"close": ("answered", "answered_by"), "confirm": ("confirmed", "confirmed_by"),
                   "overrule": ("overruled", "overruled_by"), "wipe": ("wiped", "wiped")}[args.command]
     message = commit_message(f"L5 · {args.ruling} · fate {state}", "oc.sh desk " + args.command, "desk fate command")
-    ruling = None
-    def prepare(repo):
-        nonlocal ruling
-        text = repo.show(path)
-        if text is None:
-            raise ValueError("ruling not found: " + args.ruling)
-        ruling = formats.parse_ruling_file(text)
-        ruling["state"] = state
-        ruling["fate"][key] = args.by_turn or records.iso()
-        ruling["fate"]["note"] = args.note
-        updated = formats.render_ruling(ruling)
-        return ({path: updated.encode()} if updated != text else {}), message
-    (writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])).commit(prepare, message)
-    emit({"ruling": args.ruling, "state": ruling["state"], "fate": ruling["fate"]}, args)
+    fate_value = args.by_turn or records.iso()
+    mw = writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    req = mw.submit(
+        "fate",
+        f"fate:{args.ruling}",
+        {
+            "ruling_id": args.ruling,
+            "path": path,
+            "command": args.command,
+            "state": state,
+            "fate_key": key,
+            "fate_value": fate_value,
+            "note": args.note,
+            "message": message,
+        },
+    )
+    try:
+        done = mw.complete(req["id"], wait_s=lock_wait_s)
+    except Queued as queued:
+        print(f"queued · {queued.identity}")
+        return 4
+    except RequestFailed as failed:
+        raise ValueError(failed.error) from None
+    result = done.get("result")
+    if not isinstance(result, dict):
+        # Fallback if a previously committed request was adopted via ancestry lookup.
+        reloaded = next((r for _, r in read_rulings(cfg, ruling_id=args.ruling) if r["id"] == args.ruling), None)
+        result = {"ruling": args.ruling, "state": reloaded["state"], "fate": reloaded["fate"]} if reloaded else {
+            "ruling": args.ruling, "state": state, "fate": {key: fate_value, "note": args.note}
+        }
+    emit(result, args)
+    return 0
+
+
+def cmd_resolve_delivery(args, cfg, *, caller_details=None, writer=None, standing_fn=None, lock_wait_s: float = 900.0):
+    """Operator resolution of an uncertain delivery (--confirmed or --resend-to <sid>)."""
+    if reason := caller_allowed(caller_details=caller_details, categories=("manager", "terminal")):
+        print("REFUSED: " + reason)
+        return 1
+    res = gitwriter.resolve_delivery(
+        Path(cfg["nexus_data"]), Path(cfg["state_dir"]), args.request_id,
+        confirmed=bool(args.confirmed),
+        resend_to=args.resend_to,
+        note=getattr(args, "note", None),
+        standing_fn=standing_fn,
+    )
+    if args.confirmed:
+        mw = writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+        try:
+            mw.drain_now(wait_s=lock_wait_s)
+        except Queued:
+            pass
+    emit({
+        "request_id": res.get("id"),
+        "state": res.get("state"),
+        "ruling": (res.get("payload") or {}).get("ruling_id"),
+        "argv": ((res.get("delivery") or {}).get("argv") if args.resend_to else None),
+    }, args)
+    return 0
+
+
+def cmd_deliver_request(args, cfg, *, steer_fn=None, adapter_for=None, standing_fn=None):
+    """Detached oc-desk-deliver-<id> entry point: claim exclusively and deliver or reconcile once."""
+    state, rec = deliver_rule_request(
+        cfg, args.request_id,
+        steer_fn=steer_fn,
+        unit=f"{gitwriter.DELIVER_UNIT_PREFIX}{args.request_id}",
+        adapter_for=adapter_for,
+        standing_fn=standing_fn,
+    )
+    emit({"request_id": args.request_id, "state": state, "request_state": (rec or {}).get("state")}, args)
     return 0
 
 
@@ -1150,6 +2259,12 @@ def validate_round(round_):
     return round_
 
 
+# @beacon[
+#   id=opc-memory@desk_proxy_context,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Builds Grill Me proxy opening context from horizon.md, last-24h L1 turns (index + live), and the program CARD.md located by scanning the full nexus-data index with git ls-files across programs and quick folders.,
+# ]
 def proxy_context(cfg, db, round_, *, live_turns=None, now_ms=None):
     """Horizon, recent chat words and a committed card, with explicit omissions."""
     now_ms = now_ms or int(time.time() * 1000)
@@ -1273,12 +2388,12 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
                 else:
                     with contextlib.redirect_stdout(io.StringIO()):
                         (follow_up or oc_claude.follow_up)(run["proxy_session"], formats._dump(round_))
-                write_json(path / "run.json", run)
+                update_run(path, lambda cur: cur.update(proxy_session=run["proxy_session"],
+                                                        proxy_round=run.get("proxy_round")))
             buf = []
             rc = (wait or oc_claude.wait)(run["proxy_session"], max_s=args.max, result_text=buf, out=lambda *_: None)
         except oc_claude.SeatError as error:
-            run.update(state="failed", why=str(error))
-            write_json(path / "run.json", run)
+            update_run(path, lambda cur: cur.update(state="failed", why=str(error)))
             print("Proxy could not start or continue: " + str(error))
             return 3
         if rc:
@@ -1290,8 +2405,7 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
         view, answers = proxy_answers("\n\n".join(buf), round_, index, fresh_days=cfg.get("fresh_days", 30))
         base = path / "rounds" / f"round-{round_['round']}"
         base.with_suffix(".answers.txt").write_text(view + "\n", encoding="utf-8")
-        run["proxy_round_completed"] = round_["round"]
-        write_json(path / "run.json", run)
+        update_run(path, lambda cur: cur.__setitem__("proxy_round_completed", round_["round"]))
         if args.json:
             emit({"round": round_["round"], "answers": answers, "view": view}, args)
         else:
@@ -1313,6 +2427,9 @@ def build_parser():
     source.add_argument("--item-file", help="one hand-authored item: a UTF-8 file, or - for stdin")
     run.add_argument("--program")
     run.add_argument("--from", dest="from_")
+    run.add_argument("--offer-token", default=None)
+    run.add_argument("--offer-role", default=None)
+    run.add_argument("--offer-batch", default=None)
     run.add_argument("--dry-run", action="store_true")
     status = commands.add_parser("status")
     status.add_argument("--run")
@@ -1350,6 +2467,14 @@ def build_parser():
     mode.add_argument("--show", action="store_true")
     mode.add_argument("--bar")
     mode.add_argument("--grill", choices=("off", "auto", "required"))
+    resolve = commands.add_parser("resolve-delivery")
+    resolve.add_argument("request_id")
+    resolve_how = resolve.add_mutually_exclusive_group(required=True)
+    resolve_how.add_argument("--confirmed", action="store_true")
+    resolve_how.add_argument("--resend-to", metavar="SID")
+    prose_flag(resolve, "--note")
+    deliver = commands.add_parser("deliver-request")
+    deliver.add_argument("request_id")
     for command in ("close", "confirm", "overrule", "wipe"):
         fate = commands.add_parser(command)
         fate.add_argument("ruling")
@@ -1362,28 +2487,29 @@ def build_parser():
 
 # @beacon[
 #   id=opc-memory@desk_main,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches the live Desk commands with the shared memory config and explicit exits for done refusal bad input and seat launch failure (a MemoryWriter Busy is an exit 1 FAILED). Before any command but the read-only ones (desk run included) by a Desk, Manager or terminal caller (a keeper-started child is terminal: no execution id, no runtime ancestor) it reads the run.json of every Desk run folder ever written and syncs each finished, unsynced run through MemoryWriter, a writer.lock wait before the command's own; never for the read-only ones (status cards settled history conversation, mode --show) or a dry run.,
+#   comment=Dispatches live Desk commands with the shared memory config and explicit exits (0 done, 1 refusal/failure, 2 bad input, 3 seat launch failure, 4 queued with durable request standing). Runs no repair scan of other run folders and takes no nexus-data lock before the command's own work (P4 §11c S10.2).,
 # ]
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         cfg = config.load()
-        # Read-only commands and explicit dry runs remain read-only. A subsequent
-        # writing command repairs a run interrupted during its finish sync.
-        if args.command not in ("status", "cards", "settled", "history", "conversation") and not getattr(
-                args, "dry_run", False) and not (args.command == "mode" and args.show):
-            if seats.caller_category() in ("desk", "manager", "terminal"):
-                for path in (Path(cfg["state_dir"]) / "desk/runs").glob("DK-*/run.json"):
-                    run = read_json(path)
-                    if run["state"] == "finished" and not run.get("receipts_synced"):
-                        sync_receipts(cfg, path.parent, run)
         fn = {"run": cmd_run, "status": cmd_status, "rule": cmd_rule, "ask-proxy": cmd_ask_proxy,
               "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "history": cmd_history,
-              "conversation": cmd_conversation, "mode": cmd_mode, "explain": cmd_explain}.get(
+              "conversation": cmd_conversation, "mode": cmd_mode, "explain": cmd_explain,
+              "resolve-delivery": cmd_resolve_delivery, "deliver-request": cmd_deliver_request}.get(
                   args.command, cmd_fate)
         return fn(args, cfg)
+    except Queued as queued:
+        print(f"queued · {queued.identity}")
+        return 4
+    except RequestFailed as failed:
+        if failed.withdrawn:
+            print("REFUSED: offer withdrawn; this Desk run no longer owns its batch")
+        else:
+            print("FAILED: " + failed.error, file=sys.stderr)
+        return 1
     except (ValueError, KeyError, TypeError, yaml.YAMLError, FileNotFoundError) as error:
         print("BAD INPUT: " + str(error), file=sys.stderr)
         return 2

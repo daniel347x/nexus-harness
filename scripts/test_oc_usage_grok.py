@@ -367,14 +367,15 @@ def test_default_cli_adds_grok_without_changing_legacy_readings(monkeypatch, cap
     monkeypatch.setattr(oc_usage, "http_json", lambda *a, **kw: BILLING)
     assert oc_usage.main(["--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert ({"claude", "chatgpt", "claude_frame_line", "claude_accounts", "kimi", "zai", "grok", "subscriptions"}
-            | set(api.active_providers())) == set(data)
-    assert data["claude"] == {**claude, "login": login}
-    assert data["chatgpt"] == chatgpt and data["claude_frame_line"] is None
-    assert data["grok"]["ok"] and data["grok"]["capabilities"]["at_limit"] == "stop"
+    assert set(data) == {"subscriptions"}
+    grok_row = next(row for row in data["subscriptions"]["accounts"] if row["provider"] == "grok")
+    assert grok_row["ok"] and grok_row["capabilities"]["at_limit"] == "stop"
     assert oc_usage.main([]) == 0
     text = capsys.readouterr().out
-    assert "🛸 Grok subscription" in text and "at 100% Grok refuses (overage off)" in text
+    assert "grok:main" in text and "wk 5%" in text
+    assert oc_usage.main(["--verbose"]) == 0
+    verbose = capsys.readouterr().out
+    assert "🛸 Grok subscription" in verbose and "at 100% Grok refuses (overage off)" in verbose
 
 
 def test_focused_cli_failure_exit_and_help(monkeypatch, capsys):

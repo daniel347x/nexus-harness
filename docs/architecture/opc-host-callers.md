@@ -3,8 +3,8 @@
 - **Beacon tags:** `opc-host-callers`; related views: `opc-seat-lifecycle`,
   `opc-engine`, `opc-manager`, `opc-history` and `opc-rows`.
 - **Scope:** Existing clients of the Claude host and the three session runtimes,
-  their polling owners, and the difference between stored inventory and live
-  lifecycle observation. This is current architecture, not a polling redesign.
+  their polling owners, and stored reads separated from native boundary
+  observation. H1 ([ap:NQ6Z23]) changes the host path, not these polling cadences.
 - **Lifecycle decisions:** [Seat lifecycle](opc-seat-lifecycle.md).
 - **Resident versus published code:** [Runtime code](opc-runtime-code.md).
 
@@ -18,12 +18,10 @@ flowchart TD
         LANE["ClaudeList.lookup: exact-row lookup lane on the asking request"]
         FACADE["ClaudeFacade request readers and controls"]
         TELEMETRY_MEMO["PaneTelemetry: immediate memo answer and pure live marking; no source read"]
-        SWEEP["HistorySweep thread"]
         BROWSER --> LIST
         BROWSER --> LANE
         BROWSER --> FACADE
         BROWSER --> TELEMETRY_MEMO
-        SWEEP --> HISTORY
     end
 
     subgraph COMMANDS["Separate CLI processes"]
@@ -34,6 +32,7 @@ flowchart TD
         SOCKET["oc_socket_wait.watch: note and holder reads every 90 s"]
         BOOM["oc_socket_wait.boom_wait: local receipt every 5 s"]
         HISTORY["oc_history capture / sweep / archive"]
+        SWEEP["oc-history-sweep.timer: the daily sweep, without the App"]
         CHECK["oc_engine check: system timer every minute"]
         TELEMETRY["oc.sh telemetry --pane-batch --json: one niced batch child"]
         WAIT --> CW
@@ -41,6 +40,7 @@ flowchart TD
         WAIT --> OW
         WAIT --> SOCKET
         WAIT --> BOOM
+        SWEEP --> HISTORY
     end
 
     subgraph ENGINE["One keeper process"]
@@ -59,13 +59,17 @@ flowchart TD
     end
 
     IPC["Unix socket: one request per connection<br/>method, params and the caller label"]
-    FRONT["Host front door"]
-    READER["Claude Reader process: catalog, state and replay reads"]
+    FRONT["Host front door: reader_bound(packet)"]
+    READER["Reader processes: Claude catalog, state and replay; stored Neon reads"]
     CORE["Host core asyncio loop"]
-    AGY["antigravity Runtime.dispatch"]
-    STORED["changes / select / inputs / events / turn_reply<br/>stored facts, not Runtime.state"]
-    LIVE["state: transcript, delivery and background reconciliation<br/>context and usage projection"]
-    MANY["list: Runtime.state for each selected execution"]
+    AGY["Runtime.dispatch: native mutations and bound context"]
+    STORED["agy_reads.answer: state, card, filtered list, changes, select,<br/>inputs, events, turn_reply, receipt, resolve, export_original, unbound context"]
+    OWNED["Runtime.reconcile_owned: one sequence at native boundaries"]
+    OBSERVER["Owner-side observer worker: same sequence on a shadow snapshot;<br/>core applies version-checked frames"]
+    RECORDS["agy_records: one core writer; changed records mark the card"]
+    PUBLISH["Runtime.card_publisher: card_body off the loop;<br/>core compare-and-set publication"]
+    CARDS["Published agy_cards and kept event/receipt order"]
+    PREFIX["oc_agy.resolve_id: exact ID locally; prefix is one resolve request"]
     OC["OpenCode service API"]
     WF["Workflowy node reads"]
     LOCAL["Local receipt files"]
@@ -91,18 +95,34 @@ flowchart TD
     OW --> OC
     META --> OC
     IPC --> FRONT
-    FRONT -->|"supported Claude reads"| READER
-    FRONT -->|"antigravity and core operations"| CORE
+    PREFIX --> IPC
+    FRONT -->|"reader_bound and Reader on"| READER
+    FRONT -->|"mutations, bound context; stored fallback only with Reader off"| CORE
     CORE --> AGY
-    AGY --> STORED
-    AGY --> LIVE
-    AGY --> MANY
+    READER --> STORED
+    CORE -->|"same stored answer when Reader off"| STORED
+    STORED -->|"read only, pages bounded by rows and bytes"| CARDS
+    AGY --> OWNED
+    OWNED --> RECORDS
+    CORE -->|"one candidate a tick"| OBSERVER
+    OBSERVER -->|"checked frames applied by core"| RECORDS
+    RECORDS --> PUBLISH --> CARDS
 ```
 
 An `antigravity` request count is **not** a `state` count. It combines stored
-feeds, live state, context, hooks, receipts and native controls. Even stored
-operations enter the host core rather than the Claude Reader. `list` is one
-wire request with potentially many live state observations inside it.
+feeds, stored state, bound context, hooks, receipts and native controls. Stored
+Neon operations use the Reader while its switch is on and attached; with it off,
+the core calls the same `agy_reads.answer`, never an observing fallback. `list`
+requires a socket or execution ID filter and pages stored states. A prefix is
+one keyed `resolve`, never a feed walk; exact reply IDs make no resolution call.
+`seat_turn.read_state` maps the host's `prefix_ambiguous` to its existing
+ambiguous-handle error and `prefix_not_found` to gone. The resolver itself
+preserves the host's coded `SeatError`.
+
+The `delivery` page contract is routed but not implemented or advertised by
+the combined host yet. C1 asks for it only when advertised; until then its
+display reads the stored report and its counts. This does not add a scan,
+change a wait decision or restore the retired prefix pager.
 
 ## The observation owners
 
@@ -137,7 +157,7 @@ browser page, archive child or keeper has its own budget and cursor.
 | Unresolved Door intent, `Keeper._settle` / `Door.settle` | Exact receipt; absent trace additionally asks lifecycle | Each pass after the 60 s settlement threshold, per unresolved message | Up to 0.4 Neon requests/s per unresolved intent, not per seat |
 | Door delivery, `AgyAdapter.send` | Receipt, live state admission, send or same-execution resume | Due wake, nudge, batch, alert or direct Antigravity inbox arrival (`oc_steer.run_inbox`); unsent busy duty, batch, standing-role relay (`seats.batch._settle`) and inbox-arrival (`seats.clock.retry_arrivals` via `clock.nudge`) retries wait 30 s | No request without something due; retained retry work (including queued `arrival_retry` items) can persist while holders rest |
 | Switchboard watches and return lanes | Mainly Meta index/events; detached return children use fresh lifecycle snapshots; detached fork-lane children (`conductor_forks.ForkLane.step_action`) read Claude base `state` and fork `turn_end` | Ordinary watches do not unconditionally read each native session; hang/context checks run on their own five-minute eligibility; `reconcile_warmth` runs after `arm` and at route-child end, never in the keeper pass | No native Neon stall reader; the context watchdog currently lacks an `agy-` route and falls through to OpenCode |
-| History, `Sources` / `archive` / `reduce_antigravity` | Claude catalog questions, OpenCode API, Neon changes then stored events/inputs/receipts | Capture timer at minutes 10, 25, 40 and 55; delayed daily sweep and explicit/seal archive children; session and page fan-out | Scheduled capture runs without the App and includes open conversations |
+| History, `Sources` / `archive` / `reduce_antigravity` | Claude catalog questions, OpenCode API, Neon changes then stored events/inputs/receipts | Capture timer at minutes 10, 25, 40 and 55; daily sweep timer `oc-history-sweep` (00:00 local); explicit/seal archive children; session and page fan-out | Scheduled capture and the daily sweep run without the App (its sweep thread is gone); capture includes open conversations |
 | Engine external check, `oc_engine` | Host health, OpenCode info and other component health | System timer every minute; not the keeper's 5 s pass | Continues without active sessions; health is separate from native session state |
 | Neon native hooks, `agy_hooks.main` | `antigravity _hook` and, unless duplicate response owner, `_hook_emitted` | Native hook events; ordinarily two host calls per invocation, no polling interval | No model activity means no event traffic, except late native callbacks |
 | Neon context MCP, `agy_context_mcp.handle` | `antigravity context` | One host call per explicit bound `context_status` tool request | An idle MCP process is not a polling process |
@@ -154,8 +174,9 @@ demand is approximately:
   `Handler._claude_route` → `ClaudeFacade.target_info` after rendering;
 - one selected Manager state every 2 s from the independent composer.
 
-That is about **6.5 Neon requests/s**, including about **3.83 live state
-observations/s**. This is a static example, not an attribution of any measured
+That is about **6.5 Neon requests/s**, including about **3.83 stored state
+reads/s**. None observes or reconciles a transcript. This is a static example,
+not an attribution of any measured
 host total. Latency, in-flight sharing and browser scheduling reduce the actual
 rate; page continuation and extra actions can add bursts. Phone Chat can add up
 to four Neon operations per second for its own conversation and selected state,
@@ -224,15 +245,17 @@ flowchart LR
     CENSUS["Sources.antigravity_list<br/>changes from version 0, pages of 200"]
     EACH["Each selected Neon execution"]
     EVENTS["reduce_antigravity<br/>events pages of 200 to the first committed total"]
-    INPUTS["inputs once"]
+    INPUTS["inputs: complete receipt interval, following continuation if present"]
     RECEIPTS["receipt for each automation-stamped input"]
     REDUCE["Classify stored rows and compute witness"]
     SAVE["Compare previous witness and publish changed archive"]
     TRIGGER --> CENSUS --> EACH --> EVENTS --> INPUTS --> RECEIPTS --> REDUCE --> SAVE
 ```
 
-For a selected execution with `R` stored rows and `A` automation-stamped inputs,
-the reducer makes `max(1, ceil(R / 200)) + 1 + A` host requests. An unchanged
+For a selected execution with `R` stored rows, `P` input pages and `A` automation-stamped inputs,
+the reducer makes the event-page count plus `P + A` host requests. Event pages hold
+at most 200 rows and 1 MiB (at least one row), so bytes can add pages beyond
+`max(1, ceil(R / 200))`. An unchanged
 archive witness is recognized **after** those stored reads and reduction.
 The Neon loop does not apply the sweep's idle cutoff before reduction: the
 shared `save` function applies it afterward. Thus a quiet or excluded session
@@ -271,15 +294,15 @@ by operation (`health.verbs_by_operation`: `antigravity.<operation>` for an
 advertised Neon operation) and by caller (`health.verbs_by_caller`; a missing
 label is `(unlabelled)`, a malformed one `(invalid)`), each map at most 64 keys.
 The peer PID (`SO_PEERCRED`) is kept only on `health.slow_steps` entries, beside
-their `operation` and `caller`. Reader handoffs have separate aggregate counters,
-not per-caller rates. Native model `call_timing.py` measures model calls and is
+their `operation` and `caller`. Reader answers have their own
+`health.reader.verbs_by_operation` and `verbs_by_caller` maps with the same keys and fields.
+Native model `call_timing.py` measures model calls and is
 not a host-IPC caller log. This counting is host code: a host started before it
 has none, and a process started before the labels counts as `(unlabelled)`.
 
-Two host-health samples on a labelling host therefore establish core deltas per
+Two host-health samples on an H1 host therefore establish core and Reader deltas per
 operation and per caller, while `ps` identifies resident processes and their
-loaded commit paths. They still cannot assign Reader-answered reads to a caller,
-or anything before the host loaded the counters. A process count is not a
-request-rate measurement. Any census must label those gaps,
+loaded commit paths. They cannot attribute anything before that host loaded the
+counters. A process count is not a request-rate measurement. Any census must label those gaps,
 keep source-derived ceilings separate from live measurements, and compare
 resident files with published source before claiming the live code is current.

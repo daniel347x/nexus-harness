@@ -152,12 +152,12 @@ def _model(s: dict) -> str:
 
 
 UNKNOWN = "UNKNOWN"
-DELETABLE = ("idle", "ended")   # the readings --delete accepts: never busy, waiting (a running shell) or UNKNOWN
+DELETABLE = ("idle", "ended", "attention")   # the readings --delete accepts: never busy, waiting (a running shell) or UNKNOWN
 
 
 def _reading(sid: str, states: dict[str, str]) -> str:
     """Meta's reading of a session's state as the snapshot holds it (one ``meta.sessions()`` batch): busy · waiting ·
-    idle · ended · UNKNOWN; a session the batch did not answer reads UNKNOWN, never idle."""
+    idle · ended · attention · UNKNOWN; a session the batch did not answer reads UNKNOWN, never idle."""
     return states.get(sid) or UNKNOWN
 
 
@@ -1415,7 +1415,7 @@ def run_delete(handles: list[str], sessions: list[dict], progs: list[Program], s
                dry_run: bool, force: bool = False, *, meta=None) -> tuple[int, int]:
     """→ (sessions deleted, failures + refusals). Prints the plan, then acts on it unless dry_run: each plan's sessions
     are read again just before their delete, fresh from their backend through Meta (``sessions(ids, fresh=True)``),
-    and skipped unless every one still reads idle or ended."""
+    and skipped unless every one still reads idle, ended or attention."""
     plans, refused = delete_plan(handles, sessions, progs, states, force)
     print(f"{'DRY RUN — ' if dry_run else ''}delete: {len(plans)} session(s) named → "
           f"{sum(len(o) for _, o, _ in plans)} to delete (children included)")

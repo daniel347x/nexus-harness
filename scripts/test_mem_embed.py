@@ -346,7 +346,7 @@ def test_source_shape_rebuild_and_meaning_header(db, cfg, monkeypatch):
     assert len(second["lists"][1][0]) == 2
     assert json.loads(metadata_path.read_text())["generation"] != generation
     answer = search.search(db, search.Query("completely unrelated vocabulary", levels=[1]), cfg)
-    assert answer["levels"]["1"] and "meaning #1" in search.render_text(answer)
+    assert answer["levels"]["1"] and answer["levels"]["1"][0]["ranks"]["meaning"] == 1
     assert "meaning ✓ fixture · contextual" in search.render_text(answer)
 
 

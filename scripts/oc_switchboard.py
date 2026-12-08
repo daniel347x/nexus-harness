@@ -51,7 +51,10 @@ def _since(text: str | None) -> float | None:
 
 
 def _caller() -> str | None:
-    return os.environ.get("CC_CONTEXT_EXECUTION_ID") or os.environ.get("OPENCODE_SESSION_ID")
+    return (os.environ.get("CC_CONTEXT_EXECUTION_ID")
+            or os.environ.get("AGY_CONTEXT_EXECUTION_ID")
+            or os.environ.get("OPENCODE_SESSION_ID")
+            or None)
 
 
 VERB = None   # test seam: (argv) → (exit code, stdout); production None runs the verb as its own child process

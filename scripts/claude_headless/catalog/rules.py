@@ -164,17 +164,42 @@ def is_waiting(record):
                 or record.get("native_wake_pending"))
 
 
+def _unresolved_envelope_reasons(envelope):
+    """Stored envelope reasons still refusing after re-judging unknown_env_names against today's lists."""
+    reasons = envelope.get('reasons')
+    if not isinstance(reasons, list) or not reasons:
+        return ['no qualified envelope']
+    from ..launch import ENVELOPE_REVIEWED_PROFILE_ENV, _PARENT_SESSION_ENV_NAMES
+    known = ENVELOPE_REVIEWED_PROFILE_ENV | frozenset(_PARENT_SESSION_ENV_NAMES)
+    remaining = []
+    for entry in reasons:
+        if isinstance(entry, str) and entry.startswith('unknown_env_names:'):
+            names = [part.strip() for part in entry.split(':', 1)[1].split(',') if part.strip()]
+            if not names:
+                remaining.append(entry)
+                continue
+            unknown = [name for name in names if name not in known]
+            if unknown:
+                remaining.append('unknown_env_names: ' + ', '.join(unknown))
+            continue
+        remaining.append(entry)
+    return remaining
+
+
 # @beacon[
 #   id=opc@rules.collection_refusal,
 #   slice_labels=opc-basic,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Version-independent collector admission: the plain reason one live process may not be collected (a missing or malformed native capability signal in its record), or None; generation is the live session's own (collection.collection_refusal(session) passes it).,
+#   comment=Version-independent collector admission: the plain reason one live process may not be collected (a missing or malformed native capability signal in its record), or None; stored unknown_env_names are re-judged against today's reviewed and parent-stripped env lists so adopted sessions drain after a fix, while every unreviewed name and native proof check keeps refusing; generation is the live session's own (collection.collection_refusal(session) passes it).,
 # ]
 def collection_refusal(record, generation=None):
     """Why this process may not be collected, or None: its own native capability evidence.
 
     Never a version check. Every signal is read from this generation's own native output, so a
     Claude Code release that drops or renames one refuses exactly the processes that lack it.
+    Stored ``unknown_env_names`` envelope reasons are re-judged against today's reviewed and
+    parent-stripped lists so already-launched sessions adopted across a warm restart become
+    collectable once a leaked parent-session name is stripped, without weakening native proof.
     ``generation`` is the live session's generation (the record's own when not given).
     """
     generation = record.get('generation') if generation is None else generation
@@ -182,9 +207,12 @@ def collection_refusal(record, generation=None):
     if not isinstance(launch, dict):
         return 'launch record malformed'
     envelope = launch.get('collector_envelope') or {}
-    if not isinstance(envelope, dict) or envelope.get('eligible') is not True:
-        return 'launch envelope not collectable: ' + '; '.join(
-            (envelope.get('reasons') if isinstance(envelope, dict) else None) or ['no qualified envelope'])
+    if not isinstance(envelope, dict):
+        return 'launch envelope not collectable: no qualified envelope'
+    if envelope.get('eligible') is not True:
+        remaining = _unresolved_envelope_reasons(envelope)
+        if remaining:
+            return 'launch envelope not collectable: ' + '; '.join(remaining)
     settings = record.get('native_effective_settings')
     if not isinstance(settings, dict) or record.get('native_effective_settings_generation') != generation:
         return 'no native effective-settings readback for this generation'

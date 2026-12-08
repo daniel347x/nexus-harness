@@ -1,5 +1,26 @@
 # transcription-pane: Transcription Control for OpenCode / Claude
 
+> **Activation & live-snapshot verification:**
+> The Manager App server executes loaded Python from the published `origin/main` snapshot bound at
+> startup (`companion_source` `C0`, `nexus_source` `N0`; `docs/architecture/opc-runtime-code.md`),
+> while HTML routes and their commit-addressed `/src/companion/<C>/` and `/src/nexus/<N>/` assets
+> follow the **newest locally published `refs/remotes/origin/main` snapshot** whenever server-executing
+> Python is unchanged between `C0` and `C1`.
+> - **Browser-only changes** (`transcription-pane/static/*`, Help content, shared watcher JS, or
+>   already-local NEXUS `workflowy-glimpse-cache/*`): push to `origin/main`, then **reload** the
+>   desktop App and `/m` — no server restart needed. (A merge made directly on GitHub reaches local
+>   `refs/remotes/origin/main` at the next `--refresh` activation fetch.)
+> - **Server-executing Python changes** (`transcription-pane/*.py` or imported `scripts/**/*.py`),
+>   and any browser/NEXUS change paired with them: the server holds the startup `(C0, N0)` pair and
+>   shows a compact expandable amber title-bar notice (`↻ App restart needed ▾`, or a warning row on
+>   `/m`) until `bash transcription-pane/start.sh restart --max 1800` runs, followed by a desktop
+>   and `/m` reload.
+> - **Verification:** never accept a landed change as live until confirming
+>   `git merge-base --is-ancestor <commit> <active_commit>` against `GET /api/pane-quiet`
+>   (`companion_source.commit` / `nexus_source.commit` for server restarts;
+>   `page_source.served_companion_commit` / `served_nexus_commit` with `restart_required: false`
+>   for browser-only reloads).
+
 ## Claude Manager / live history — the terminal cockpit is gone
 
 Choose **Claude / live and history** on the same pane origin. In a full-width tab
@@ -30,14 +51,24 @@ shows View, and View's Show in conversation shows a hidden conversation again. E
 nothing else uses) over a thin rule across the pane, all seven in one line (`.pane-title`, the same in `style.css` and
 `sessions.css`; the sessions frame starts at its top for it; Rounds and ★ Starred's lists keep their own headings off there).
 **agy acp --login (WSL)**, under the desktop header's title and always visible, copies the Neon sign-in command
-in one click; paste it in a WSL terminal. The separate **#** button immediately to its left counts the machine's
-live processes whose executable is exactly `agy` or a path ending `/agy`, through `oc.sh neon_close --open --json`.
-It shows **0 Neon sessions open: safe to sign in**, or the nonzero count and **not safe to sign in**, in large text,
-then names each process by program handle and phrase, a known standing role, or **quick session**. An unmatched
-process says **not on the host's list**; host records enrich names but never decide the count. Each press reads
-again without a cache or timeout; an unreadable count is unavailable, never zero. Copy remains a separate plain
-copy, with no confirmation or state gate. This census endpoint needs the guarded pane-server restart after
-publication, then a desktop page reload. **Usage**, right of the header's **Status**, shows or hides the Claude
+in one click; paste it in a WSL terminal. Reading the existing cached Neon account batch (no extra poll), it turns
+orange on a gradient—growing slightly larger and glowing brighter, and pulsing at ≥90% used with ≥50% shortfall—when
+the active Neon account's weekly use is ≥60% and its week-average pace would run out before the deterministic weekly
+reset; safe pace, brief spikes, unknown, stale and erroring readings stay quiet, and the hover text reports room left,
+reset, pace run-out, the 5h window, or why no warning is shown (browser-only; activate with a guarded pane-server restart, then a desktop page reload). The separate
+**#** button immediately to its left reads open Neon and Claude sessions together, with independent results and
+reading times together above collapsed session details in one popover. Neither reads until clicked; each press reads again without a cache or timeout,
+shows **Checking…** while waiting and **unavailable** on failure, never an invented zero. The button keeps its
+original title-bar slot, without moving the panes. Neon reuses `oc.sh neon_close --open --json`:
+the session figure counts distinct execution ids among exact live `agy` executables; each process with an
+unreadable id counts separately. The raw process count remains secondary detail, with each session's PIDs,
+program phrase or standing role and any **not on the host's list** warning. Host records enrich names but never
+decide either Neon count. **Safe to sign in** means zero live `agy` processes, not zero host records or readable
+ids; otherwise it says **not safe to sign in**. Claude reuses `oc.sh unbog show --json`, paging the existing live
+host list and counting sessions not proved closed, including idle sessions; unknown ownership stays labelled.
+No new host API or automatic closer is involved. Copy remains separate and ungated.
+Activate with the guarded pane-server restart after publication, then desktop and `/m` page reloads.
+**Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
 Claude switch in progress marks the button (**· switching…**). **❓ Help**, the header's last button (on `/m`, **?** after ☀
 at the end of the top row), opens one wide modal (`static/help.js`, `help.css`); its content is data, `static/help-content.js`.
@@ -125,7 +156,7 @@ or `config/session-history.json`, the archive scripts (`oc_archive_daily.py`, `o
 and 📦 ARCHIVING [ap:8AWIWO], updates that tab, its Glossary terms and `checked` too; the test reads the unit files and
 the three config files, so a changed schedule or limit fails it until the tab says the same.
 Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
-Activation for Help content: a page reload, no server restart. The tool inspector lives in
+Activation for Help content: once pushed to `origin/main`, reload the desktop App and `/m` (Help content is a browser-only static asset and follows the newest compatible published snapshot without a server restart; if server-executing Python also changed, run `transcription-pane/start.sh restart --max 1800` first). The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
@@ -214,7 +245,7 @@ the top of Programs, even with Programs hidden. Click (or focus it and press Ent
 Manager row's existing conversation/validated Send and Refine selection path, with no confirmation.
 Before a Manager is known it keeps **Choose a session**; selecting a conversation restores the ordinary
 bar, and losing the selection brings the offer back. The phone already has its newest-first Manager
-chips and is unchanged. A page reload activates this browser-only change.
+chips and is unchanged. Activate this browser-only change with a guarded pane-server restart, then a desktop page reload.
 It is the only status line always shown: the
 session details, scope/leaf, target, paging controls, Tools only, preview lines, status
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
@@ -378,7 +409,7 @@ red with indigo, with a violet left bar when read and a redder rose bar and back
 The Rounds list uses the same idea from its stronger red; its unread rings stay. The existing read
 dots and star icons are unchanged, notes add no color state, and both views repaint from the same
 read and item-star marks immediately on a toggle. Prose beside tools uses the tint too; tool bodies
-stay blue. Reload the desktop App and `/m` to activate; no server restart.
+stay blue. Activate with a guarded pane-server restart, then reload the desktop App and `/m`.
 Turns are told apart: your messages green, final answers (assistant prose with no tool
 call before the next user turn) red, prose inside a tool-using round an orange bar on a
 dim red ground, tool calls a gentle blue. Hovering a block lights its left bar bright blue. Claude Code stores every tool result as a `user` record whose
@@ -443,7 +474,7 @@ new tab with noopener/noreferrer. Thinking and tool previews are unchanged; the
 inspector's own Markdown reading view is described with Readable text below. Display formatting never changes stored text or Refine context.
 Phone Markdown table cells keep a font-relative minimum width (8ch), so long identifiers beside prose wrap in readable
 chunks instead of stacked letters. Notes and Starred/whole-message readers share that floor; genuinely wide tables still
-scroll sideways inside their own box, never widening the page. No setting is needed; a page reload loads the CSS.
+scroll sideways inside their own box, never widening the page. No setting is needed; a guarded pane-server restart followed by a page reload loads the CSS.
 **Game boards:** a fenced block in the language `fen` (one FEN line; an optional second line is
 the last move, e.g. `e7e5`, which is highlighted) renders as a static chessboard, White at the
 bottom, with a "Black to move" caption, in the desktop viewer and on the phone alike. The board is
@@ -451,8 +482,8 @@ built after sanitization from DOM nodes and text only (CSS grid, Unicode pieces,
 block that does not parse stays the ordinary code block. Another game is one more renderer in the
 `boards` map of `message-markdown.js` (e.g. `sgf` for Go); a `pgn` block would need a move
 generator and is not drawn.
-Unchanged prose is not reparsed on polling/metadata updates. Activate with a pane
-page reload only (save unsaved dictation first); no pane/Claude host restart.
+Unchanged prose is not reparsed on polling/metadata updates. Activate with a guarded pane-server
+restart (`start.sh restart --max 1800`), then a pane page reload (save unsaved dictation first); no Claude host restart.
 The same banner carries the session's context figure as of the **last completed model
 call** — its input only (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`;
 output is never occupancy) with an honest time, e.g. `context 348K / 1M (35%) · as of 15:29`.
@@ -1096,7 +1127,7 @@ where it says more than the code). The server adds `launchRow {code, label, sour
 ledger's `session_rows` view, so backfilled history has it too); no recorded row shows nothing. Conductors and
 Managers have none. Every entry, program rows and nested entries alike, sits in a thin orange frame on a slightly
 lighter shade, a little apart; ★, selection and an active program's flattened rows recolour the frame. Desktop and
-phone alike; the role line needs the pane-server restart, the rest a page reload.
+phone alike; activate with a guarded pane-server restart, then a desktop and `/m` page reload.
 
 **Freestanding quick workers.** A quick worker a Manager starts outside any program (`oc_seat quick` without
 `--program`), and its helpers, on either backend, sit in **Quick workers and helpers** as one forest built by
@@ -1977,9 +2008,9 @@ Pins and successful launch choices are shared between desktop and phone through 
 `model-choices` kind (`app-marks/model-choices.json` in the Manager Library, WSL lock, the same ten-second refresh
 cadence). They survive reloads and restarts, with no age expiry or automatic deletion; only the top recent group
 is limited to twelve. Pinning and recording a use update independent fields under the store's existing lock.
-A failed preference save never holds a launch or changes its receipt. **Activation:** reload desktop and `/m`
-for filtering and labels; the new shared marks kind also needs one guarded pane-server restart, owned by the
-Conversation view program's restart queue. No OpenCode or Claude-host restart is needed for this picker.
+A failed preference save never holds a launch or changes its receipt. **Activation:** guarded pane-server
+restart (`start.sh restart --max 1800`), then reload desktop and `/m` (for both the shared marks kind and the
+browser filtering/label assets). No OpenCode or Claude-host restart is needed for this picker.
 
 Existing genuine OpenCode Managers share **Manager Sessions** on desktop and the phone's chip
 strip with Claude Managers. Select one to read and target that same Manager. Selection is GET-only:
@@ -2035,7 +2066,7 @@ are never collected. On a quota error, the owning page frees finished journals o
 the exact write once; drafts, Last original and note recovery are untouched. If it still fails, Send
 does not POST and Status messages keeps the copy-your-draft guidance plus sizes by storage kind
 (UTF-16 key + value estimates, not message text). No new Send limit or confirmation is added.
-Browser assets activate on reload, with no server restart. The phone core uses only `pane_composer_v1`
+Browser assets activate after a guarded pane-server restart (which refreshes the immutable `/src/companion/<C>/` snapshot), then a desktop and `/m` reload. The phone core uses only `pane_composer_v1`
 for its words and Undo, leaves old storage untouched, and never collects finished phone journals.
 Snapshot failure stays visible without blocking typing or Send; if a delivered id was not saved, reload
 can restore old words without it and a later explicit Send can duplicate them. No site-storage clear is a recovery step.
@@ -2428,7 +2459,7 @@ plain text; so does a conversion that lost half the plain text's letters (a safe
 The insertion is the box's ordinary input (`execCommand('insertText')`, undoable), so draft saving, Refine/Send state
 and size checks run as for typing. Ctrl+V still pastes plain text. A copy that pastes oddly: in DevTools on the pane,
 `copy(opcPasteMarkdown.last().html)` copies the raw clipboard HTML of the last Paste MD, ready to become a
-`paste-markdown.html` fixture case. Activation: a page reload.
+`paste-markdown.html` fixture case. Activation: a guarded pane-server restart, then a page reload.
 
 ### Several drafts, each refining in the background (desktop and phone)
 
@@ -2520,8 +2551,7 @@ Refine is still bound at submit time to the Manager selected then, and waits for
 to that Manager instead of stopping. Until that migration, a desktop Reply to a non-Manager OpenCode
 follow/manual session transfers its joined words to the legacy owner after accepted staging, with no
 retained-id guarantee, and the desktop Recent-root inline note keeps its old owner. The phone writes none of
-the old `pane_m_v1:drafts` keys. Activation for every composer surface: a desktop and `/m` page reload; no
-pane-server restart. The ElevenLabs Scribe tooltip is kept on the Reply and launch microphones.
+the old `pane_m_v1:drafts` keys. Activation for every composer surface: a guarded pane-server restart, then a desktop and `/m` page reload. The ElevenLabs Scribe tooltip is kept on the Reply and launch microphones.
 
 ### The banner on an older Manager (desktop and phone)
 
@@ -2553,7 +2583,7 @@ Manager works exactly as before, with no confirmation and no extra tap.
   dictation column, above the draft chips; a column under 420 px uses the short numbers, and the button drops under the words.
 
 Code: `static/older-manager.js` (the decisions and the paint), `older-manager.css`, `olderManagerView`/`renderOlderManager`
-(`app.js`), `olderView`/`renderOlder` (`m.js`), `currentManager`/`openCurrentManager` (`sessions.js`). Activation: a page reload.
+(`app.js`), `olderView`/`renderOlder` (`m.js`), `currentManager`/`openCurrentManager` (`sessions.js`). Activation: a guarded pane-server restart, then a desktop and `/m` page reload.
 Checks: `older-manager.test.cjs`, and the `older-manager` and `phone-older-manager` suites.
 
 ### ▾ Running: what is running, at the top of the dictation pane (desktop and `/m`)
@@ -2687,14 +2717,12 @@ Code: `static/running-strip.js` (`mount`, `spanText`, `progressParts`, `ageText`
 `runningItems`/`openRunning`/`recentItems`/`loadProgramProgress` (`sessions.js`; each item's
 `ledger` and `started` are the gauges' keys, `firstAt` and `lastAt` are the activity span's seconds, and `progress` is the card's line), the progress route
 `GET /api/program-cards/progress` (`pane_program_cards.progress`), the bar `columnDivider` (`app.js`); the gauges are `static/running-gauges.js`
-(`matchEntry`, `gaugeBars`, `sharedScale`, `barPixels`, `roleColor`, `finishedRequest`, `mount` with `fit` and `keyCard`) on `tokens-core.js`. Activation: a page reload
-(the gauges' and progress routes: one guarded pane restart). Checks: `tests/running-strip.test.cjs`, `tests/running-gauges.test.cjs`, the
+(`matchEntry`, `gaugeBars`, `sharedScale`, `barPixels`, `roleColor`, `finishedRequest`, `mount` with `fit` and `keyCard`) on `tokens-core.js`. Activation: one guarded pane-server restart, then a desktop and `/m` page reload. Checks: `tests/running-strip.test.cjs`, `tests/running-gauges.test.cjs`, the
 progress route's cases in `tests/test_program_cards_routes.py`, the
 `Running strip:` cases in `tests/claude-live-sessions.test.cjs`, the gauges cases of `test_pane_tokens.py`, the Running
 section's checks in the `claude-manager` suite and `--suite running-gauges` (the page's own markup and styles: every bar
 pixel for pixel, the key, the range, the hover, and that nothing below the section moves).
-The finished gauges, activity spans, entry menus and hosted bulk selection use the existing routes unchanged: a page
-reload only, no new pane-server restart. `node --test transcription-pane/tests/running-menu.test.cjs` checks the adapter's
+The finished gauges, activity spans, entry menus and hosted bulk selection use the existing routes unchanged; they still require a guarded pane-server restart followed by a page reload to serve the updated static snapshot. `node --test transcription-pane/tests/running-menu.test.cjs` checks the adapter's
 delegation, and browser `--suite running-menu` drives both device layouts against the real Programs and marks owners:
 single actions, shared selection, exact mark batches, Clear / Undo, the seal queue's progress / Cancel / refusals, and
 menus in the visible document while their source frame has no size.
@@ -2744,14 +2772,19 @@ the Claude host 5 s for its running-account counts; a slower host reads as *Runn
 never as unknown sign-ins. Code: `GRACE_MS` in `static/claude-renewal.js`, `HOST_STATUS_BUDGET` in
 `scripts/oc_claude_accounts.py`.
 
-**💾 The backup box.** Under the same header, desktop and phone, an amber **WSL backup needs attention** box
-appears when `oc.sh backup status` has been red, or History's 15-minute capture failed or stale, for five
-minutes without a break: no good run since a time, an alarm latched (check the sources, then `oc.sh backup ack`),
-a verify that failed or is overdue, a Library copy missing. It names the problem and the one command,
-`oc.sh backup status`, and goes at the first good reading. A failed or late reading shows nothing; the
-Windows watchdog covers WSL itself being down (`docs/backup.md`). The page reads `GET /api/backup/status`
-once a minute (`backup_status.py`: the two `oc.sh` children, bounded to 60 s, a good reading reused 45 s);
-code: `static/backup-warning.js`; checks: `node --test transcription-pane/tests/backup-warning.test.cjs`,
+**💾 The backup box.** On desktop, a compact one-line amber **💾 Backup needs attention ▾** item appears
+in the title bar to the right of the pane toggles—taking no vertical space and never pushing the panes
+down—when `oc.sh backup status` has been red, or History's 15-minute capture failed or stale, for five
+minutes without a break; clicking it expands the full amber **WSL backup needs attention** details
+(the problem lines, "and N more", and `oc.sh backup status`) in a fixed overlay over the panes, and
+clicking again, clicking away or pressing Escape closes it. On the phone (`/m`), the same amber box stays
+under the header (joining the phone warning stack's bell when other warnings are present). Either way it
+reports no good run since a time, an alarm latched (check the sources, then `oc.sh backup ack`), a verify
+that failed or is overdue, or a Library copy missing, names the one command `oc.sh backup status`, and
+goes at the first good reading. A failed or late reading shows nothing; the Windows watchdog covers WSL
+itself being down (`docs/backup.md`). The page reads `GET /api/backup/status` once a minute
+(`backup_status.py`: the two `oc.sh` children, bounded to 60 s, a good reading reused 45 s); code:
+`static/backup-warning.js`; checks: `node --test transcription-pane/tests/backup-warning.test.cjs`,
 browser `--suite backup-warning`, `tests/test_backup_status.py`.
 
 `GET /api/claude/accounts` includes both separate readings. One guarded JSON `POST` route
@@ -2937,7 +2970,7 @@ blocks verbatim; a saved system-prompt override needs **Restore default** (or th
 
 `static/teams-break.js` / `teams-break.css` are self-contained: they attach to any `data-teams-break` box and
 `data-teams-break-for="‹box id›"` opener, and insert as the box's ordinary input, so the page's own draft
-saving runs. Activation: a page reload.
+saving runs. Activation: a guarded pane-server restart, then a page reload.
 
 ## Which session
 
@@ -2984,13 +3017,12 @@ is labelled; an OpenCode write shows its new content under *new content; previou
 call says *Shell command; no structured edit diff recorded (it may have edited files).* (alone: a diff with no files
 shows no Layout/Wrap/count row); other tools show no Diff
 region. Raw Input/Output, their Copy and sizes are unchanged. The Diff scrolls inside its own share of the panel
-(at most 55%); a changed diff waits while text in it is selected. It arrives with a page reload once the pane
-server is serving the `diff` field.
+(at most 55%); a changed diff waits while text in it is selected. It arrives after a guarded pane-server restart and a page reload once the running snapshot contains the commit.
 
 Raw OpenCode V2 results are stored in `state.content`, not CodeNomad's normalized `state.output` field.
 The reader preserves text blocks in order as plain text, retains non-text blocks as readable JSON,
 distinguishes empty content from unavailable output, and uses legacy `output` only when `content` is absent.
-Browser-reader updates activate with a pane page reload; they do not require a server or extension restart.
+Browser-reader updates activate with a guarded pane-server restart, then a pane page reload; they do not require an OpenCode or extension restart.
 
 New calls, native row remounts, virtual scrolling, completion, heartbeats and followed/manual session changes
 do **not** close or retarget it. Only another deliberate Inspect click replaces the held identity. It retains
@@ -3121,11 +3153,10 @@ not been performed by the implementation job; isolated fixtures are not a live C
 For **Readable text and raw snapshot sizes**, activate extension **0.1.10** with extension + CodeNomad reload,
 then **stop/start the Pane server when no Send/Refine is in flight**, and reload the Pane page. Server code now
 preserves the validated backend wire part once (without duplicating its body) and serves the shared helper.
-No OpenCode/proxy restart. The older Pretty JSON-only update needed only a Pane page reload.
+No OpenCode/proxy restart. (Historically, before startup-pinned published-source snapshots, browser-only inspector updates needed only a Pane page reload; today every Manager App change — including static assets — requires a guarded pane-server restart first, then a page reload.)
 
-For **Word wrap and size emphasis (0.1.11)**, reload the unpacked extension, CodeNomad and the Pane page.
-The 0.1.10 inspector server/shared-helper route must already be installed; if active, **no Pane server restart
-is required**. Only browser assets changed in this follow-up. Save any unsaved dictation externally before reload.
+For **Word wrap and size emphasis (0.1.11)**, reload the unpacked extension and CodeNomad, run a guarded pane-server
+restart (`start.sh restart --max 1800`) to bind the updated static snapshot, and reload the Pane page (save any unsaved dictation externally before reload).
 
 ## CodeNomad thinking level on Send
 
@@ -3192,7 +3223,7 @@ closes. Save and Delete use the captured operation's acknowledgement. New Manage
 mounted words. Wispr remains available.
 All recorders share one Read Aloud microphone handoff. Reply and note pills are views of the page's one composer
 snapshot, not additional unsent-words stores; the deferred desktop main draft strip is unchanged.
-Browser assets only: reload the desktop App and `/m`, including View. No pane-server restart is needed.
+Browser assets require a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`) first, then reload the desktop App and `/m`, including View.
 
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
 the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, now the source of truth, edited
@@ -3254,8 +3285,8 @@ Quoting, highlighting or discussing a phrase keeps it too.
 "we've got to wait"), unless the word itself is being quoted or discussed. The note writer and the reply writer's
 drafts of Dan's own words apply them too.
 Other informality stays, including "so", "whatever", "frankly", enthusiasm and asides;
-this is cleanup, never a formalized rewrite or permission to act on requests. Reload desktop and `/m` for the
-new default; no restart. A saved `localStorage.refine_system_prompt` overrides it: in desktop **⚙ → 📜 Prompt →
+this is cleanup, never a formalized rewrite or permission to act on requests. Run a guarded pane-server
+restart, then reload desktop and `/m` for the new default. A saved `localStorage.refine_system_prompt` overrides it: in desktop **⚙ → 📜 Prompt →
 System prompt (cleanup behavior)** choose **Restore default**, or merge section 2 into your own and Save.
 Storage is browser/profile/origin-local; the phone honours its own saved/imported override too.
 
@@ -3479,8 +3510,7 @@ of the cause of any particular missing brain dump** without its original/provide
 clipping, stored-message integrity, model context windows, and explicit saved tool-output stubs are distinct.
 These tests prove the offline pane transport, not what a dictation tool typed or a provider saw in a past incident.
 
-**Activate this safety update:** reload the pane page after saving any unsaved text externally. Only static assets
-changed; no pane/OpenCode/proxy server restart or extension reload is required for these changes.
+**Activate this safety update:** run a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`), then reload the pane page after saving any unsaved text externally (no OpenCode/proxy server restart or extension reload is required).
 
 ## ☆ Starred items (one message or tool call)
 
@@ -3622,7 +3652,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   so reading can continue down the list; the head's own toggle still closes in place. The menu is a native top-layer
   popover, not clipped by the list: another item's update, or a failed list read, does not close it. A tap outside or
   Escape still closes it. Arrow keys move between its actions. A failed read keeps the last good list and shows
-  **Starred list unavailable**. Narrow desktop columns still wrap the row. These button changes need only a page reload.
+  **Starred list unavailable**. Narrow desktop columns still wrap the row. These button changes require a guarded pane-server restart, then a page reload.
   A never-starred call still needs its ☆ first; Star again keeps the retained note readable while saving. **An unstarred item that
   still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
   `retainedNoted`, in the selected Manager-session or date order), in the same scope and text filter; it opens
@@ -3698,7 +3728,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   keyed rounds painter; there is no per-row request or new poll. **Activation for rounds tagging and the removed
   32-tag bound:** the Manager's guarded pane-server restart, then a reload of desktop and `/m`; no worker restart.
   A failed save says so on the page's status line and the list reads back the store. **Activation:** NOT,
-  multi-select and click-only tagging need only a reload of the desktop App and `/m`, no new server restart. The original
+  multi-select and click-only tagging require a guarded pane-server restart, then a reload of the desktop App and `/m`. The original
   `item-tags` kind must already be served; an older server's 404 hides tags for that page until reloaded after its restart.
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
@@ -3714,7 +3744,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   position is not transferred between live host, native transcript and History readers; a whole-conversation scan
   has no page or elapsed-time cutoff. If the item is truly absent, it says so (on the desktop in Status messages too, for Programs hidden); a conversation no longer live (including
   a still-listed Claude trim tombstone) opens its 📦 History copy. Found nowhere, the saved copy remains. A locate whose tab has already gone still answers; it does not fail the server.
-- **Activation:** server routes and stamping need the pane-server restart; the page parts need a reload.
+- **Activation:** guarded pane-server restart (`start.sh restart --max 1800`, required for both server routes and static browser assets), then a desktop and `/m` page reload.
 
 ### The Edit Note window (session notes and starred items)
 
@@ -4102,7 +4132,7 @@ and read by ElevenLabs in a pop-over player.
   an accepted receiver sink from a missing or refused one; none of these APIs detects where sound actually comes out.
   **Loud speaker** clears any explicit receiver sink and requests `playback`; connected headphones or Bluetooth can take priority. A missing API or a refused request is
   stated in those details, never disguised as confirmed physical routing and never a refusal to play. Both choices
-  remain available. Reload `/m` for these browser assets; no server restart is needed.
+  remain available. Run a guarded pane-server restart, then reload `/m` for these browser assets.
 - **Live voice audition:** the named account dropdown sits to the right of **Loud speaker / Earpiece requested** on
   the phone, replacing its caption, and below the transport on desktop. Choose while listening to hear the same saved
   words in that voice after synthesis, without closing, rewriting or seeking manually. It keeps the current block and
@@ -4129,7 +4159,7 @@ and read by ElevenLabs in a pop-over player.
   A rewrite pass's existing time budget counts visible-page time, not a locked or backgrounded page's suspended time;
   the same producer continues its next pass rather than regenerating earlier speech. Visible stalls still time out,
   and Cancel/Regenerate still abort deliberately. This cannot recover a page iOS has evicted or a provider stream it
-  has actually destroyed; saved partial readings and their error remain available. Reload the phone or desktop page
+  has actually destroyed; saved partial readings and their error remain available. Run a guarded pane-server restart, then reload the phone and desktop pages
   to activate; real iPhone app-switch and lock/unlock behavior still needs device acceptance.
 - **Contents:** at least two saved `##` topics/useful indented `###` subsections add a 44 px bar below the title with
   the current position/title. Its sheet covers the text, not the transport; rows are at least 56 px, with Play from
@@ -4415,8 +4445,9 @@ and read by ElevenLabs in a pop-over player.
   with 54 KB of context, cold, **30.7 s → 9.7 s**, 4 passes done by 31 s. First audio is now the first pass (about 3.3 s
   warm) plus the first part's synthesis (4.3–6.1 s). Cost: a few cents more per long turn (each pass re-reads the cached
   history and sees the message once more): $0.090 vs $0.087 warm, $0.32 vs $0.25 cold.
-- **Activation:** browser/player/native-admission asset updates need a page reload on desktop and phone. Server changes
-  still use the guarded pane restart (`start.sh restart`); loading A4 alone is not a live View activation.
+- **Activation:** every Manager App change — browser/player/native-admission assets and server changes alike —
+  requires a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`) first, then a page reload
+  on desktop and phone; loading A4 alone is not a live View activation.
 
 ## Running it
 
@@ -4424,14 +4455,26 @@ and read by ElevenLabs in a pop-over player.
     bash transcription-pane/start.sh stop|status
     bash transcription-pane/start.sh restart [--max SECONDS]
 
-**`start.sh restart` is how the pane server is restarted.** It waits for a quiet moment
-(`tools/pane_quiet.py`): no Send, Refine, control, reconnect or launch in flight in the pane
-(`/api/pane-quiet`), and every live Manager's reply finished (host records: turn closed, no Send
-unanswered; a Manager only waiting on a background task is quiet), two checks a second apart. Then it stops,
-starts and checks that the page answers. Open pane tabs resync by themselves; reload the page only for
-browser-side changes. From a Manager's own turn, run it in the background: it restarts once that turn ends.
-`--max` gives up (exit 3, nothing restarted). A pane server older than the quiet check is waited on only
-for the Managers' replies, once.
+**`start.sh restart` is how the pane server is restarted — required for server-executing Python changes
+(and any browser/NEXUS change paired with them) and to fetch GitHub-side merges.** Pure browser-only
+companion changes (`transcription-pane/static/*`, Help content, shared watcher JS) and already-local
+NEXUS renderer updates go live on a desktop and `/m` page reload without restarting the server, because
+HTML routes select the newest locally published `refs/remotes/origin/main` snapshot when the server's
+executing Python closure (`transcription-pane/*.py` and imported `scripts/**/*.py`) is unchanged
+(`docs/architecture/opc-runtime-code.md`). When server-executing Python and browser/NEXUS assets both
+change, the server holds the working startup `(C0, N0)` pair and displays a compact expandable amber
+title-bar notice (`page-source.js`) until restarted. `start.sh restart` refreshes both companion and
+NEXUS `origin/main`, waits for a quiet moment (`tools/pane_quiet.py`: no Send, Refine, control,
+reconnect or launch in flight in the pane on `/api/pane-quiet`, and every live Manager's reply finished
+— host records: turn closed, no Send unanswered; a Manager only waiting on a background task is quiet —
+two checks a second apart), then stops, starts on the new bound snapshots, and verifies
+`companion_source` and `nexus_source` on `GET /api/pane-quiet` (which also reports additive
+`page_source`). Once restarted, open pane tabs resync by themselves for server-only changes, and
+desktop + `/m` browser reloads load updated browser-side assets and clear any restart notice. Never
+accept a change as live until confirming `git merge-base --is-ancestor <commit> <active_commit>`
+against `GET /api/pane-quiet`. From a Manager's own turn, run it in the background (`--max 1800`): it
+restarts once that turn ends. `--max` gives up (exit 3, nothing restarted). A pane server older than
+the quiet check is waited on only for the Managers' replies, once.
 
 `~/.local/state/opencode-companion/transcription-pane.log` uses the same 4 MiB diagnostic bound, keeping a
 recent 2 MiB tail on overflow. `start.sh` trims an already-oversized log before launching the server and drains
@@ -4573,7 +4616,7 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   without a new daemon render. The host keeps one temporary return point in memory (`static/view-frame.js`,
   `glimpse.js` `returnPoint` / `restorePoint`, the existing `view-history.js` snapshot); it reads no cross-origin history,
   changes no links and creates no report catalogue or persistent store. A later departure replaces that one point.
-  Reload the desktop App and `/m` to activate these browser assets; no server restart.
+  Run a guarded pane-server restart, then reload the desktop App and `/m` to activate these browser assets.
 - **Layout (2026-11-01, one header row):** one row of controls at the very top, in every mode and width: ‹ · *the name of
   what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
   up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) · **⋯** · maximize (below, under *View history*).
@@ -4672,7 +4715,7 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   catalog and the error say so); a pasted Node or Subtree works without one. A missing renderer file
   is named at the top with the `pane-glimpse.json` setting and the pane's own diagnostic; there is
   no fallback renderer.
-- **Activation:** a page reload once the pane serves the landed files; `pane-glimpse.json` must
+- **Activation:** a guarded pane-server restart (`start.sh restart --max 1800`, which refreshes both companion and NEXUS published snapshots), then a page reload; `pane-glimpse.json` must
   point at a NEXUS checkout that has `glimpse-md-render.js` (tonight the B1 worktree, a local
   setting only). After Dan merges NEXUS, point it back at main (or remove it) and restart the pane.
   The row list needs a daemon with `include_rows` (Dan merges the NEXUS branch and restarts the
@@ -4838,8 +4881,8 @@ Reading the history writes nothing. Its one action, **Generate report**, starts 
   reading is reused 15 s (↻ skips that); identical reads in flight share one child; 502 with a plain error for anything
   unusable. History reads write nothing. The one action is `POST /api/desk/explain`, running the fixed
   `oc.sh desk explain DR-… --json` through the same `DeskHistory` owner and changing only the `report` field.
-- **Activation:** loading the **Generate report** route needs one guarded pane-server restart; until it is loaded, the
-  card says “Generate report needs the pane server restarted once”. Reload the desktop page and `/m` for the icons,
+- **Activation:** loading the **Generate report** route and browser assets needs one guarded pane-server restart (`start.sh restart --max 1800`); until it is loaded, the
+  card says “Generate report needs the pane server restarted once”. After that restart, reload the desktop page and `/m` for the icons,
   filter, fold and report slot. Report configuration and automatic coverage: [Manager memory](../docs/memory.md#grill-me-and-explanation-reports).
   Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `desk-explain.test.cjs`, `desk-attention.test.cjs`,
   `tests/test_desk_history.py` and `tests/test_desk_explain_route.py` (the pane runner),
@@ -4976,7 +5019,7 @@ whole page; Close or Escape returns to everything as it was. The same pane is a 
   tokens-view` (desktop width, a 390 px frame, the pivot's codes and key, the pop-up by colour, following the ledger on a clock moved by hand,
   the subscription-burn overlay down to its pixels, the line under each pill, the band docked on the actual desktop page, the phone's sheet), whose
   answers are `pane_tokens`' own for that ledger (`fixtures/tokens/answers.json`; with meter readings, `burn.json`).
-  The band, the pivot's codes and the follower are browser assets: a page reload activates them. `buildSeconds` is the
+  The band, the pivot's codes and the follower are browser assets: a guarded pane-server restart followed by a page reload activates them. `buildSeconds` is the
   route's: until the pane server has restarted once, the page takes the nominal 15 minutes as the pace.
 
 ### View: images, the lightbox and side by side
@@ -5206,8 +5249,8 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
   This selects Saved for that opening only: Recent roots keeps its remembered All/Saved choice. The switch inside the
   panel still remembers explicit choices as before. ★ switches an open Recent-roots list to Saved; pressed again while
   Saved is open, it closes the panel. Only the header door for the displayed mode lights. These doors remain with no
-  saved views yet (the panel explains how to save one when the list is known). A failed first read shows unavailable there, not that there are none, and a save pressed then reads the list first. The doors stay while the kind is unavailable; they hide only while it is still loading or the server does not serve it. A page reload
-  loads these browser-only controls; no restart.
+  saved views yet (the panel explains how to save one when the list is known). A failed first read shows unavailable there, not that there are none, and a save pressed then reads the list first. The doors stay while the kind is unavailable; they hide only while it is still loading or the server does not serve it. A guarded pane-server restart followed by a page reload
+  loads these browser-only controls.
 - **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
   `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
   the desktop sidebar page load it), else the card's note box. A ★ copies the card's note once; after that the two are
@@ -5682,8 +5725,7 @@ Chart and color-key taps still open their own details. Close, a second tap, an o
 An existing freestanding session note adds one yellow, ellipsized line under its progress, in both Running and Recently
 finished, desktop and phone; empty notes take no line. Programs currently have no separate program-level note store:
 their sessions' notes remain on those sessions, never substituted for the program's note. The shared strip and its
-lazy desktop-inventory frame stop new reads while hidden; the phone Programs frame is unchanged. Reload `/m` to activate;
-no server restart is needed. Reload the desktop too for the note previews.
+lazy desktop-inventory frame stop new reads while hidden; the phone Programs frame is unchanged. Run a guarded pane-server restart, then reload `/m` and the desktop App to activate (including the note previews).
 
 **Outdoor glare mode: tap ☀.** For reading in the sun: every dim grey on every view turns bright,
 near white, and the small print grows (role labels and times, tool names and previews, status lines,
@@ -5744,7 +5786,7 @@ prose, a tool), so a block folding or growing above it in the same row moves not
 what is on screen (with the keyboard up the conversation's box begins above the shell's frame), and for a conversation
 read (which may bring your own message, whose round fold closes every open thinking block since your last one) an
 open thinking block there gives way to the next part in view: the reply you read under it stays put through the fold.
-This browser-only change activates with a `/m` reload, no server restart. Each message shows its time
+This browser-only change activates with a guarded pane-server restart, then a `/m` reload. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; the **Rounds** pill is always
 on screen at the bottom right of the conversation (grey "Rounds" while nothing is new: a tap shows the rounds list; the
 conversation ends in room for it, so at the newest message it covers nothing), lit as below while finished **rounds**
@@ -5759,7 +5801,7 @@ count is the whole conversation's from the start (`seen-latest.js` `noted`, `pai
 at every ★ store change; no request of its own). A tap shows the ★ Starred pane or tab at This conversation with 📝 lit,
 where every one of them is listed with its note whole. Session notes (Programs) have no place in the conversation and are not counted.
 Starred-and-noted entries are not counted apart. Both are a little larger than before (desktop 15.5 px, phone 15 px,
-16 px in ☀ glare). Activation: a page reload.
+16 px in ☀ glare). Activation: a guarded pane-server restart, then a page reload.
 A round is **each assistant message with visible text**, whether or not it also makes tool calls, with no length
 filter. A long answer beside a tool and a short closing answer are separate entries, each with its own ☆, notes,
 read mark, whole-message reader and jump target. Tool-only, thinking-only and metadata rows add no reply entry;
@@ -5783,7 +5825,7 @@ centred on that last line (its line-height is the line's own, `1lh`, so a closin
 than the line, but the visible ● stays inside it. The reply is no taller and no line rewraps; only when that last line
 already runs to the right edge does the dot take a line of its own (one line taller), as it does below a closing code
 block, table, board or rule (never inside its scroll area). On the phone its target is 48 px wide and a line and 12 px
-tall, the lower 12 px lent by the row's padding; activation is a page reload. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
+tall, the lower 12 px lent by the row's padding; activation is a guarded pane-server restart, then a page reload. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
 switching devices never change it; it is the same in 📦 History (the same reply item keys), survives a reload, and the
 other device reads it within about 10 s. Rounds whose reply is older than the store's baseline (`since`, written the
 first time the pane served it) count as read. **Only Manager conversations have read state**, and only from the
@@ -5941,7 +5983,7 @@ it except its **Copy**, which puts the whole report on the clipboard to paste to
 finger, busy, work and paint, the rows as they filled, the conversation's reads, frame-clock stalls during it, in the 30 s
 before an open and while the sheet stayed open, viewport and mutation counts, the outline's state and the device's facts. It
 only watches (capture-phase listeners, observers, a frame clock, Resource Timing) and changes nothing the page does; off,
-nothing runs. Code: `static/rounds-timing.js` (`roundsTiming`), loaded after `m.js`. Activation: a page reload.
+nothing runs. Code: `static/rounds-timing.js` (`roundsTiming`), loaded after `m.js`. Activation: a guarded pane-server restart, then a page reload.
 
 The phone loads the existing **`/tool-preview-core.js`**, now served under the **same origin policy
 as `/m`**, including the configured Serve origin (no inline fork), the shared size helper
@@ -6187,7 +6229,7 @@ nothing is resent and no draft is deleted. Validation, holds and receipt matchin
 Setup, New Manager, Sub-session and model-sheet
 status text also copies on a tap or through its adjacent **Copy** button. Credential fields and private
 login-renewal forms do not opt into message copying. Native press-and-hold selection remains available.
-These browser-only changes activate with a page reload after merge, no server restart.
+These browser-only changes activate with a guarded pane-server restart after push, then a desktop and `/m` page reload.
 
 **The text box under every view.** The one text box (the same box, drafts, chips and buttons) is the last block
 of the page, under **Chat, Programs, ★, View and Context**, so you can talk about what is on screen without going
@@ -6292,7 +6334,7 @@ leaves "🧱 what changed · ↶" above it, the headings it wrote named ("🧱 2
 then "+N more"; ↶: the text from before the pass, chunks added since kept). Its prompt is the
 normal Refine's system prompt (a saved override too), the conversation, then the fixed `REFINE_STRUCTURE_*` of
 `refine-defaults.js`, so its prefix is cached as Refine's is; the standard Refine request is unchanged
-(`tests/structure-pass.test.cjs`, a golden recorded from main). Browser-only: a `/m` reload. On the desktop (Leg 10)
+(`tests/structure-pass.test.cjs`, a golden recorded from main). Browser-only: guarded pane-server restart, then a `/m` reload. On the desktop (Leg 10)
 the main box gets the same pass about 9 s after a region Refine (a selection or After ---) that applied, never after a
 whole-box Refine; Send, its keys and RA&S's Send wait for a running pass in the bar under the box (Send now, ✕ Cancel
 send), which then shows what changed with ↶ (`app.js` `desktopStructure`, `tests/desktop-structure.test.cjs`; a desktop

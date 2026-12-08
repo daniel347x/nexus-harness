@@ -373,11 +373,24 @@ def test_p22_seat_state_cli_handle_resolution_and_json_contract(monkeypatch, cap
     assert amb_cc["error"]["category"] == "ambiguous_handle" and cc_a in amb_cc["error"]["text"]
 
     agy_a, agy_b = "agy-22222222-1111-4111-8111-111111111111", "agy-22222222-2222-4222-8222-222222222222"
+    def ambiguous_agy(method, **params):
+        assert method == "antigravity" and params == {"operation": "resolve", "prefix": "22222222"}
+        raise oc_backend.SeatError(f"The prefix is ambiguous: {agy_a}, {agy_b}", code="prefix_ambiguous")
+
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: SimpleNamespace(
-        call=lambda m, **p: [{"execution_id": agy_a}, {"execution_id": agy_b}]))
+        call=ambiguous_agy))
     assert oc_seat.main(["state", "agy-22222222", "--json"]) == 1
     amb_agy = json.loads(capsys.readouterr().out.strip())
     assert amb_agy["error"]["category"] == "ambiguous_handle" and agy_a in amb_agy["error"]["text"]
+
+    def missing_agy(method, **params):
+        assert method == "antigravity" and params == {"operation": "resolve", "prefix": "33333333"}
+        raise oc_backend.SeatError("No execution matches this prefix", code="prefix_not_found")
+
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: SimpleNamespace(call=missing_agy))
+    assert oc_seat.main(["state", "agy-33333333", "--json"]) == 0
+    missing_prefix = json.loads(capsys.readouterr().out.strip())
+    assert missing_prefix["phase"] == "gone" and missing_prefix["error"] is None
 
 
 def test_p22_opencode_fail_closed_shells_0msg_grace_archived_and_do_wait_honesty(monkeypatch):

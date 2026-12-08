@@ -1,6 +1,6 @@
 {
-  "revision": "P4-2.7-2-S6",
-  "about": "P4 [ap:4DPUFC] rev 2.6 limits with the rev 2.7 section 4.1 activation clocks: the one limits table. Decimal GB and MB, binary GiB and MiB. Missing activation evidence means measured, pending activation. After the destination keeper declares arrival, set after_arrival to true on the affected lines and bump revision; the producer then carries that literal flag in item detail. It is absent today.",
+  "revision": "P4-2.8-1",
+  "about": "P4 [ap:4DPUFC] rev 2.8 limits table plus [ap:YPAYMJ] Amendment 3 and [ap:PYL0DZ] item 5 (kept M1 windows e6f397d3): the one limits table. Decimal GB and MB, binary GiB and MiB. Missing activation evidence means measured, pending activation. After the destination keeper declares arrival, set after_arrival to true on the affected lines and bump revision; the producer then carries that literal flag in item detail. It is absent today.",
   "roots": [
     "~/.local/state/opencode-companion",
     "~/.local/state/opencode",
@@ -9,7 +9,9 @@
     "~/.cache/opencode",
     "~/.local/share/opencode",
     "~/.claude/projects",
-    "~/.gemini/antigravity-cli"
+    "~/.gemini/antigravity-cli",
+    "~/oc-worktrees",
+    "/var/lib/opencode-companion/runtime"
   ],
   "entry_default": {
     "id": "store:unclassed:{path}",
@@ -108,8 +110,29 @@
     {
       "id": "store:memory-index", "kind": "sqlite",
       "paths": ["~/.cache/opencode-companion/memory/index.sqlite3"], "backup_group": "M",
-      "way": "windowed", "line": 16000000000, "judged_from": "now",
-      "owner": "b196a429", "basis": "rev 3 section 5.8, Manager memory owns M1 and Dan's veto"
+      "way": "windowed", "line": 42000000000, "judged_from": "now",
+      "owner": "b196a429", "basis": "Dan's windows L1 none, L2 2y, L3 180d, L4 none, L5 2y, L6 none kept on main e6f397d3 ([ap:ATDPHG], [ap:PYL0DZ] item 5, Desk-404 DR-20261207-117)"
+    },
+    {
+      "id": "store:memory-vectors", "kind": "tree",
+      "paths": ["~/.cache/opencode-companion/memory/vectors"],
+      "way": "windowed", "line": 10000000000, "judged_from": "now",
+      "owner": "b196a429", "basis": "Dan's windows L1 none, L2 2y, L3 180d, L4 none, L5 2y, L6 none kept on main e6f397d3 ([ap:ATDPHG], [ap:PYL0DZ] item 5, Desk-404 DR-20261207-117)"
+    },
+    {
+      "id": "store:memory-state", "kind": "tree",
+      "paths": ["~/.local/state/opencode-companion/memory"],
+      "way": "windowed", "line": 1000000000,
+      "judged_from": {"activation": "M1:trim", "after_days": 14},
+      "rule": "memory:trim", "owner": "b196a429",
+      "basis": "P4 section 4.2, 4.4, 11b: desk/runs, ingest.log, claims; 80 MB on 12-07, about 18 MB a day"
+    },
+    {
+      "id": "memory:trim", "kind": "status",
+      "source": {"type": "daily_record", "path": "~/.local/state/opencode-companion/memory/trim-status.json", "activation": "M1:trim"},
+      "way": "windowed", "line": {"stale_seconds": 129600},
+      "judged_from": {"activation": "M1:trim", "after_days": 0},
+      "owner": "b196a429", "basis": "P4 section 4.1, 4.2, 11b: M1 state-folder trim status record"
     },
     {
       "id": "store:view-summaries", "kind": "tree",
@@ -269,6 +292,108 @@
       "way": "alarm", "line": 86400,
       "judged_from": {"activation": "C11.1", "after_days": 0},
       "owner": "[ap:2250HK]", "basis": "rev 3 section 5.9; oldest unrefreshed first-parent commit on main, C11.1"
+    },
+    {
+      "id": "store:neon-index", "kind": "sqlite",
+      "paths": ["~/.gemini/antigravity-cli/conversation_summaries.db"],
+      "source": {"type": "neon_index", "conversations_path": "~/.gemini/antigravity-cli/conversations"},
+      "way": "windowed", "line": 2000000000,
+      "judged_from": {"activation": "N1", "after_days": 7},
+      "owner": "[ap:AK9X3T]",
+      "basis": "P4 section 4.2, N1: physical bytes, WAL bytes, live vs free pages from header, saved conversation count ([ap:2CF1GK])"
+    },
+    {
+      "id": "store:first-inputs", "kind": "tree",
+      "paths": ["~/.local/state/opencode-companion/first-inputs"],
+      "way": "windowed", "line": 300000000,
+      "judged_from": {"activation": "S1:first_trim", "after_days": 30},
+      "rule": "history:trim", "owner": "[ap:2250HK]",
+      "basis": "P4 section 4.2, 4.4, S2: 74 MB in 1,756 files on 12-07; each file leaves with its conversation's forget"
+    },
+    {
+      "id": "store:nexus-data", "kind": "tree",
+      "source": {
+        "type": "nexus_data",
+        "settings_path": "~/.config/opencode-companion/export.json",
+        "default_path": "/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data",
+        "status_path": "~/.local/state/opencode-companion/export/status.json"
+      },
+      "way": "archive", "line": 40000000000, "churn_7d_limit": 50000000, "judged_from": "now",
+      "owner": "[ap:2250HK]",
+      "basis": "P4 section 4.2, 4.4, S10.6: writable copy .git and working tree (weekly on E:, daily on ~/nexus-data after S10.5); 50 MB 7-day churn check"
+    },
+    {
+      "id": "nexus:write", "kind": "status",
+      "source": {"type": "nexus_write", "path": "~/.local/state/opencode-companion/export/status.json", "activation": "S10"},
+      "way": "alarm",
+      "line": {"foreground_wait_s": 10, "oldest_request_s": 300, "apply_s_p50": 1, "stale_seconds": 3600},
+      "judged_from": {"activation": "S10", "after_days": 0},
+      "owner": "[ap:2250HK]",
+      "basis": "P4 section 4.1, 4.2, S10.6: foreground wait > 10 s, pending request > 5 min, median apply > 1 s (from S10.5), stale > 1 h"
+    },
+    {
+      "id": "nexus:view", "kind": "status",
+      "source": {"type": "nexus_view", "path": "~/.local/state/opencode-companion/export/status.json", "activation": "S10.5"},
+      "way": "alarm",
+      "line": {"view_behind_s": 900, "stale_seconds": 3600},
+      "judged_from": {"activation": "S10.5", "after_days": 0},
+      "owner": "[ap:2250HK]",
+      "basis": "P4 section 4.2, S10.5: E: clone more than 15 minutes behind Linux copy, or publication blocked"
+    },
+    {
+      "id": "store:runtime-source", "kind": "tree",
+      "paths": ["/var/lib/opencode-companion/runtime"],
+      "way": "alarm", "line": 2000000000, "judged_from": "now",
+      "owner": "[ap:2250HK]",
+      "basis": "[ap:YPAYMJ] Amendment 3, [ap:PYL0DZ] item 5: per-commit published-source trees and hardlinked blob store; no pruner exists yet"
+    },
+    {
+      "id": "scratch:oc-scratch", "kind": "tree",
+      "paths": ["/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch"],
+      "source": {"type": "weekly_tree"},
+      "way": "archive", "line": null, "judged_from": "now",
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.4: weekly on 9P; watch line to be set to twice the first weekly reading"
+    },
+    {
+      "id": "scratch:worktrees", "kind": "tree",
+      "paths": ["~/oc-worktrees"],
+      "weekly_paths": ["/mnt/e/__daniel347x/__Dan_Root/__repos/oc-worktrees"],
+      "source": {"type": "hybrid_tree"},
+      "way": "archive", "line": null, "judged_from": "now",
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.4 and [ap:YPAYMJ] Amendment 3: ~/oc-worktrees measured daily on ext4; E: oc-worktrees measured weekly on 9P (2.19 GB on 12-07); watch line to be set to twice the first combined weekly reading"
+    },
+    {
+      "id": "scratch:c-tmp", "kind": "tree",
+      "paths": ["/mnt/c/tmp"],
+      "source": {"type": "weekly_tree"},
+      "way": "archive", "line": null, "judged_from": "now",
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.4: weekly on 9P; watch line to be set to twice the first weekly reading"
+    },
+    {
+      "id": "store:workflowy-daemon", "kind": "tree",
+      "paths": ["/mnt/c/Users/*/AppData/Local/workflowy-mcp"],
+      "source": {"type": "weekly_tree"},
+      "way": "archive", "line": 6000000000, "judged_from": "now",
+      "owner": "the Manager on duty",
+      "basis": "P4 section 4.4: Windows %LOCALAPPDATA%\\workflowy-mcp (weekly on 9P); 2.67 GB on 12-07; NEXUS [ap:ECOT1S] owns log rotation and job cleanup"
+    },
+    {
+      "id": "store:claude-side", "kind": "tree",
+      "paths": ["~/.claude"],
+      "exclude": ["~/.claude/projects"],
+      "way": "alarm", "line": 1000000000, "judged_from": "now",
+      "owner": "[ap:2250HK]",
+      "basis": "P4 section 4.4, S0: ~/.claude excluding projects (plugins, skills, session-env, shell-snapshots, sessions); alarm only, no pruner built yet"
+    },
+    {
+      "id": "log:journal", "kind": "status",
+      "source": {"type": "journal_usage"},
+      "way": "archive", "line": null, "judged_from": "now",
+      "owner": "[ap:2250HK]",
+      "basis": "P4 section 4.4: reported on purpose; journald's own cap bounds system and user journals"
     }
   ]
 }

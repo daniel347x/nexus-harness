@@ -152,12 +152,19 @@ def test_without_delivery_the_summary_is_todays_output_byte_for_byte():
     assert host.calls == []   # the summary asks nothing of today's host
 
 
-def test_without_delivery_info_is_todays_output_byte_for_byte():
+def test_without_delivery_info_is_concise_by_default_and_diagnostics_keeps_golden_block():
     row = today_record()
     host, out = TodayHost(row), []
     assert oc_agy.info(EID, host=host, out=out.append) is row
-    assert out == GOLDEN_INFO
+    assert out[0] == GOLDEN_INFO[0] and out[1] == GOLDEN_INFO[1]
+    assert "--- diagnostics ---" not in out and not any(line.startswith("delivery: {") for line in out)
+    assert any("delivery: incomplete (1/5: delivered=4, retained=1)" in line for line in out)
     assert [p["operation"] for _, p in host.calls] == ["state"]
+
+    host2, diag = TodayHost(row), []
+    assert oc_agy.info(EID, host=host2, out=diag.append, diagnostics=True) is row
+    assert diag[diag.index("--- diagnostics ---"):] == GOLDEN_INFO[GOLDEN_INFO.index("--- diagnostics ---"):]
+    assert [p["operation"] for _, p in host2.calls] == ["state"]
 
 
 def test_info_from_a_held_turn_opens_no_connection_for_todays_whole_report(monkeypatch):
@@ -168,8 +175,8 @@ def test_info_from_a_held_turn_opens_no_connection_for_todays_whole_report(monke
         raise AssertionError("info connected to the host for a report that already holds its results")
     monkeypatch.setattr(oc_agy, "connect", forbidden)
     out = []
-    oc_agy.info(EID, turn=TurnEnd("attention", evidence={"record": row}), out=out.append)
-    assert out == GOLDEN_INFO[GOLDEN_INFO.index("--- diagnostics ---"):]
+    oc_agy.info(EID, turn=TurnEnd("attention", evidence={"record": row}), out=out.append, diagnostics=True)
+    assert out[out.index("--- diagnostics ---"):] == GOLDEN_INFO[GOLDEN_INFO.index("--- diagnostics ---"):]
 
 
 def test_with_delivery_the_wait_summary_is_complete_from_the_pages():
@@ -189,19 +196,20 @@ def test_with_delivery_the_wait_summary_is_complete_from_the_pages():
                        for n in (99, 199, 299, 399))]
 
 
-def test_with_delivery_a_wait_prints_the_complete_summary_and_decides_on_the_scalars():
+def test_with_delivery_a_wait_is_concise_and_decides_on_the_scalars():
     row, results = h1_record(), h1_results()
     host, out = H1Host(row, results), []
     assert oc_agy.wait(EID, host=host, out=out.append, max_s=0) == oc_backend.EXIT_ATTENTION
     text = "\n".join(out)
-    assert "required incomplete count 250" in text and "showing 3 of 450" in text
-    assert [p["operation"] for _, p in host.calls] == ["state"] + ["delivery"] * 5
+    assert "NEEDS ATTENTION" in text and "delivery: incomplete (250/450)" in text
+    assert f"info {EID} --diagnostics" in text and "native settlement:" not in text
+    assert [p["operation"] for _, p in host.calls] == ["state"]
 
 
 def test_with_delivery_info_shows_every_result_and_the_counts():
     row, results = h1_record(), h1_results()
     host, out = H1Host(row, results), []
-    assert oc_agy.info(EID, host=host, out=out.append) is row
+    assert oc_agy.info(EID, host=host, out=out.append, diagnostics=True) is row
     line = next(x for x in out if x.startswith("delivery: "))
     shown = json.loads(line[len("delivery: "):])
     assert [r["result_id"] for r in shown["results"]] == [r["result_id"] for r in results]
@@ -215,7 +223,7 @@ def test_info_from_a_held_turn_reads_the_pages_of_a_host_that_advertises_deliver
     host = H1Host(row, results)
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **kw: host)
     out = []
-    oc_agy.info(EID, turn=TurnEnd("attention", evidence={"record": row}), out=out.append)
+    oc_agy.info(EID, turn=TurnEnd("attention", evidence={"record": row}), out=out.append, diagnostics=True)
     shown = json.loads(next(x for x in out if x.startswith("delivery: "))[len("delivery: "):])
     assert len(shown["results"]) == 450
     assert [p["operation"] for _, p in host.calls] == ["delivery"] * 5

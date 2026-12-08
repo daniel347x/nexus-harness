@@ -12,6 +12,65 @@ from test_agy_context import model_row, record_at, source_at
 from test_agy_delivery import post
 
 
+@pytest.mark.parametrize('route', ['inline', 'injected'])
+def test_post_delivery_checkpoint_keeps_success_with_summary_only_residency(tmp_path, route, monkeypatch):
+    """The real proof and lifecycle owners distinguish delivery from current residency."""
+    import oc_agy
+    from claude_headless.antigravity import phase
+    store = Store(tmp_path / 'store')
+    try:
+        record, owner, observer, _ = pending_delivery(tmp_path, store, route)
+        rows = observer.rows()
+        receipt = copy.deepcopy(owner.results()[0]['delivered_at_invocation'])
+        rows.append({'cursor': 'later native checkpoint', 'step_index': rows[-1]['step_index'] + 1,
+                     'type': 'CHECKPOINT', 'source': 'SYSTEM', 'content_texts': [], 'model': None})
+        record['context_epoch'] = 1
+        owner.reconcile(rows, {'ok': True})
+        source = store.agy_get('source', record['host_uuid'], record['generation'])
+        source.update(ok=True, pending=False)
+        store.agy_put('source', record['host_uuid'], source, record['generation'])
+        result = owner.results()[0]
+        assert result['state'] == 'delivered' and result['residency'] == 'summary only'
+        assert result['delivered_at_invocation'] == receipt
+        report = owner.report()
+        assert report['complete'] and not report['required_incomplete']
+        record.update(own_turn='idle', active_response=None, pending_inputs=[],
+                      tasks={'coverage': 'complete', 'items': []}, wake_pending=False, fully_idle=True,
+                      final_response={'stopReason': 'end_turn'}, delivery=report)
+        record['phase'] = phase(record, report)
+        assert record['phase'] == 'done'
+        monkeypatch.setattr(oc_agy, 'state', lambda *a: record)
+        monkeypatch.setattr(oc_agy, '_owned_watches', lambda _: 0)
+        monkeypatch.setattr(oc_agy, 'turn_reply', lambda *a: {'completed': True, 'text': 'The completed report.'})
+        assert oc_agy.wait_turn(record['execution_id'], host=object(), max_s=0, out=lambda _: None) == 0
+    finally:
+        store.db.close()
+
+
+def test_inline_checkpoint_before_consumption_remains_incomplete(tmp_path):
+    store = Store(tmp_path / 'store')
+    try:
+        record = record_at(tmp_path)
+        owner = Delivery(store, record)
+        payload = post(tmp_path, record, step=1)
+        payload['result'] = 'The complete inline result.'
+        owner.retain(payload, 1)
+        rows = [
+            {'cursor': 'inline boundary', 'step_index': 1, 'type': 'GENERIC', 'source': 'MODEL',
+             'content_texts': [payload['result']], 'model': None},
+            {'cursor': 'intervening checkpoint', 'step_index': 2, 'type': 'CHECKPOINT', 'source': 'SYSTEM',
+             'content_texts': [], 'model': None},
+            {'cursor': 'later model', 'step_index': 3, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+             'content_texts': [], 'model': 'gemini-4-neon-xhigh'},
+        ]
+        owner.reconcile(rows, {'ok': True})
+        result = owner.results()[0]
+        assert result['state'] == 'compacted' and not result.get('delivered_at_invocation')
+        assert owner.report()['required_incomplete'] and not owner.report()['complete']
+    finally:
+        store.db.close()
+
+
 def pending_delivery(tmp_path, store, route):
     """Use the actual insertion and transcript owners, not an invented delivered flag."""
     record = record_at(tmp_path)

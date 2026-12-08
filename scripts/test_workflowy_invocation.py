@@ -40,6 +40,8 @@ class Peer:
         params = json.loads(params) if isinstance(params, str) else deepcopy(params)
         carrier = params.pop('_nexus', None)
         key = carrier['invocation_id'] if carrier else None
+        if carrier is not None:
+            I.validate_invocation_id(key)
         recover = carrier and carrier['intent'] == 'recover'
         fault = self.fault if not self.fault_on or self.fault_on == (request['params']['name'], args['verb']) else None
         if fault == '404' and not self.tool_faults:
@@ -675,3 +677,46 @@ def test_call_with_recovery_ignores_prose_only_forbidden_parameter():
     answer = asyncio.run(I.call_with_recovery(client, 'node', 'read', {'node_handle': 'a'}))
     assert len(sent) == 1 and client._invocation_capable is True
     assert I.tool_error_code(answer) == 'forbidden_parameter'
+
+
+@pytest.mark.parametrize('bad_key', [
+    f"nxi1-{uuid.uuid5(uuid.NAMESPACE_URL, 'opencode-companion/u2/k/capture')}",
+    f"nxi1-{str(uuid.uuid4()).upper()}",
+    'nxi1-11111111-2222-4333-0444-555555555555',  # bad variant nibble (0, not 8/9/a/b)
+    'nxi1-11111111-2222-4333-c444-555555555555',  # bad variant nibble (c)
+    f"nxi1-{uuid.uuid4()}\n",
+    str(uuid.uuid4()),
+    'one-key',
+    '',
+    12345,
+])
+def test_malformed_invocation_id_fails_before_the_wire_and_in_peer(bad_key):
+    with pytest.raises(ValueError, match='invalid Workflowy invocation_id'):
+        I.validate_invocation_id(bad_key)
+    with pytest.raises(ValueError, match='invalid Workflowy invocation_id'):
+        I.arguments('edit', {'node_handle': 'x'}, bad_key)
+
+    called = []
+
+    class Client:
+        _invocation_capable = False
+        _session_generation = 0
+
+        async def _wait_connected(self):
+            called.append('wait')
+
+        async def _send_tool(self, family, args):
+            called.append('send')
+            return result({'success': True})
+
+    with pytest.raises(ValueError, match='invalid Workflowy invocation_id'):
+        asyncio.run(I.call_with_recovery(Client(), 'anchor', 'point.capture', {'name': 'x'}, invocation_id=bad_key))
+    assert called == []
+
+    peer = Peer()
+    with pytest.raises(ValueError, match='invalid Workflowy invocation_id'):
+        peer.tool({'params': {'name': 'anchor', 'arguments': {
+            'verb': 'point.capture',
+            'params': {'_nexus': {'protocol': 1, 'invocation_id': bad_key, 'intent': 'invoke'}},
+        }}})
+    assert peer.effects == []

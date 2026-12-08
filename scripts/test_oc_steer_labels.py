@@ -46,22 +46,22 @@ ROWS = [  # (message, sender, kind, under, dan, reply)
     (program_message(FORK, True), None, None, None, "rules", None),
     (program_message(FORK, False), "session cc-1234abcd", "writes", None, None, None),
     (program_message(CONDUCTOR, False), "Conductor -020 of [ap:PROG01]", "writes", None, None,
-     'oc.sh steer "[ap:PROG01]"'),
+     'oc.sh steer "program:[ap:PROG01]"'),
     (program_message(CONDUCTOR, True, to_worker=True), "Conductor -020 of [ap:PROG01]", "rules", None, None,
-     'oc.sh steer "[ap:PROG01]"'),
+     'oc.sh steer "program:[ap:PROG01]"'),
     (program_message(WORKER, False), "worker on [ap:SOCK01]", "writes", None, None,
-     'oc.sh steer "[ap:PROG01]" --sid cc-1234abcd'),
+     'oc.sh steer "socket:[ap:SOCK01]"'),
     (program_message(LEAD, True, to_worker=True), "lead seat on [ap:SOCK02]", "rules", None, None,
-     'oc.sh steer "[ap:PROG01]" --sid cc-1234abcd'),
+     'oc.sh steer "socket:[ap:SOCK02]"'),
     (program_message(HELPER, False), "helper on [ap:HELP01]", "writes", None, None,
-     'oc.sh steer "[ap:HELP01]" --sid cc-1234abcd'),
+     'oc.sh steer "socket:[ap:HELP01]"'),
     (oc_steer.compose_manager(TEXT, False, "260-a"), "Manager-Session-260-a", "writes", None, None,
      "oc.sh steer --manager 260-a"),
     (oc_steer.compose_manager(TEXT, True, "260"), None, None, None, "rules", "oc.sh steer --manager 260"),
     (oc_steer.compose_manager(TEXT, True, "260-a", under="[ap:9YT8P2]"), "Manager-Session-260-a", "rules",
      "[ap:9YT8P2]", None, "oc.sh steer --manager 260-a"),
     (oc_steer.compose_manager(TEXT, False, None, label=CONDUCTOR["label"], reply=CONDUCTOR["reply"]),
-     "Conductor -020 of [ap:PROG01]", "writes", None, None, 'oc.sh steer "[ap:PROG01]"'),
+     "Conductor -020 of [ap:PROG01]", "writes", None, None, 'oc.sh steer "program:[ap:PROG01]"'),
     (oc_steer.compose_manager("line one\nline two", False, None, label=FORK["label"]), "session cc-1234abcd", "writes",
      None, None, None),
 ]
@@ -160,13 +160,16 @@ def test_default_record_keeps_existing_non_program_target_policy(manager, standi
 def test_the_exact_strings():
     assert program_message(MANAGER, True) == f"Dan rules: {TEXT} (relayed by Manager-Session-261)"
     assert program_message(CONDUCTOR, False) == (f"Conductor -020 of [ap:PROG01] writes: {TEXT} (from Conductor -020 of "
-                                                 '[ap:PROG01], not Dan; reply with oc.sh steer "[ap:PROG01]")')
+                                                 '[ap:PROG01], not Dan; reply with oc.sh steer "program:[ap:PROG01]")')
     assert program_message(MANAGER, True, nnn="261-a", under="[ap:9YT8P2]") == (
         f"Manager-Session-261-a rules, under [ap:9YT8P2]: {TEXT} (from Manager-Session-261-a, not Dan; reply with "
         "oc.sh steer --manager 261-a)")
     assert program_message(CONDUCTOR, True, to_worker=True) == (
         f"Conductor -020 of [ap:PROG01] rules: {TEXT}\n\n{oc_steer.OWNER_REMINDER}\n(from Conductor -020 of "
-        '[ap:PROG01], not Dan; reply with oc.sh steer "[ap:PROG01]")')
+        '[ap:PROG01], not Dan; reply with oc.sh steer "program:[ap:PROG01]")')
+    assert program_message(WORKER, False) == (
+        f"worker on [ap:SOCK01] writes: {TEXT} (from worker on [ap:SOCK01], not Dan; reply with "
+        'oc.sh steer "socket:[ap:SOCK01]")')
     assert program_message(MANAGER, False, to_worker=True) == (
         f"Manager-Session-261 writes: {TEXT}\n\n{oc_steer.WORKER_REMINDER}\n(from Manager-Session-261, not Dan)")
     assert program_message(UNKNOWN, False) == f"Dan writes: {TEXT} (relayed by Manager-Session-261)"

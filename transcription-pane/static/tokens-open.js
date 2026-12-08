@@ -7,7 +7,7 @@
   const sheet = document.getElementById('tokens-sheet'), frame = sheet?.querySelector('iframe');
   if (!sheet || !frame) return;
   function show(on) {
-    if (on && !frame.getAttribute('src')) frame.setAttribute('src', '/tokens.html?embedded=1');
+    if (on && !frame.getAttribute('src')) frame.setAttribute('src', globalThis.opcSource?.frameUrl?.('/tokens.html?embedded=1') ?? '/tokens.html?embedded=1');
     sheet.hidden = !on;
     for (const button of document.querySelectorAll('[data-tokens-open]')) button.setAttribute('aria-pressed', String(on));
     if (on) { try { frame.contentWindow?.opcTokensView?.shown?.(); } catch (_) { /* not loaded yet: it reads by itself */ } }

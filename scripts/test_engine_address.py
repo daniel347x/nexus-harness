@@ -1,0 +1,587 @@
+"""Unit U06-L2 tests: unified engine address resolver (engine/seats/address.py), Meta explicit read modes
+(index_only / fresh overlay / default cold adoption), and Switchboard._resolve / _wake / _deferred_wakes
+including real os._exit(99) crash recovery and overlapping-drain wake_claim controls.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+
+from engine.door import Door, Native
+from engine.meta import Meta, index
+from engine.meta.feeds import (
+    HostAntigravity,
+    MemoryAntigravity,
+    MemoryClaude,
+    MemoryHistory,
+    MemoryJournal,
+    MemoryOpenCode,
+    MemoryRecords,
+)
+from engine.meta.views import coverage_entry
+from engine.seats import Seats, address as addr_mod
+from engine.store import Store
+from engine.switchboard import Switchboard, actions, commitments, digest, return_actions
+
+SCRIPTS = Path(__file__).resolve().parent
+T0 = 1_900_000_000.0
+PROG = "[ap:PROG01]"
+PROG2 = "[ap:PROG02]"
+SOCK = "[ap:SOCK01]"
+A_ALLOC = "cc-0b902e77-1111-4000-8000-000000000127"
+B_ALLOC = "cc-0b902e77-2222-4000-8000-000000000128"
+COND1 = "cc-c0000000-0000-4000-8000-000000000001"
+COND2 = "cc-c0000000-0000-4000-8000-000000000002"
+WORK_A = "cc-a0000000-0000-4000-8000-00000000000a"
+WORK_B = "agy-b0000000-0000-4000-8000-00000000000b"
+WORK_C = "ses_workerC01"
+
+
+class FakeAdapter:
+    def __init__(self, backend="claude", state="delivered"):
+        self.backend = backend
+        self.state = state
+        self.sent = []
+        self.seen = {}
+
+    def mint(self):
+        return f"mid-{len(self.sent) + len(self.seen) + 1}"
+
+    def send(self, session, message, *, message_id, stamp, when):
+        self.sent.append((session, message, message_id))
+        self.seen[message_id] = Native(self.state, "ok", message)
+        return self.seen[message_id]
+
+    def look(self, session, message_id):
+        return self.seen.get(message_id)
+
+
+def make_feeds(*, agy_feed=True):
+    claude = MemoryClaude()
+    opencode = MemoryOpenCode()
+    agy_host = MemoryAntigravity(feed=agy_feed)
+    agy = HostAntigravity(agy_host)
+    journal = MemoryJournal()
+    records = MemoryRecords()
+    history = MemoryHistory()
+    return {
+        "claude": claude,
+        "opencode": opencode,
+        "antigravity": agy,
+        "journal": journal,
+        "records": records,
+        "history": history,
+    }, agy_host
+
+
+def reg_row(number, sid, *, backend="claude", state="running"):
+    return {"number": number, "execution": {"backend": backend, "id": sid}, "state": state}
+
+
+def claude_card(sid, *, program=None, socket=None, created=100.0, archived=False, busy=False, role="worker", kind=None):
+    labels = {"title": f"seat {sid}"}
+    if kind:
+        labels["kind"] = kind
+    return {
+        "id": sid,
+        "role": role,
+        "program": program,
+        "socket": socket,
+        "agent": "conductor" if role == "conductor" else "quick-haiku55-high",
+        "model": "claude-opus",
+        "effort": "high",
+        "created": created,
+        "recency": created,
+        "archived": archived,
+        "busy": busy,
+        "owner": "host" if not archived else "gone",
+        "state": "ready" if not archived else "exited",
+        "native_session_state": "running" if busy else "idle",
+        "labels": labels,
+    }
+
+
+def make_env(*, store=None, agy_feed=True):
+    store = store or Store.memory()
+    feeds, agy_host = make_feeds(agy_feed=agy_feed)
+    door = Door(store, {"claude": FakeAdapter("claude"), "antigravity": FakeAdapter("antigravity"),
+                        "opencode": FakeAdapter("opencode")})
+    seats = Seats(store, door=door)
+    meta = Meta(store, seats, feeds=feeds, clock=lambda: T0)
+    return store, seats, meta, feeds, agy_host
+
+
+# ------------------------------------------------------------------ 1. ResolveStatus + standing roles (Case 1)
+
+def test_resolve_status_default_unresolved_without_meta_and_session_prefix_standing():
+    store, seats, _, _, _ = make_env()
+    seats.hand_over("allocator", to=A_ALLOC, page="[ap:ALLOC1]", now=1_000, tell=False)
+    seats.hand_over("allocator", to=B_ALLOC, page="[ap:ALLOC2]", now=19_080, tell=False)
+
+    # Without meta, non-standing targets MUST return UNRESOLVED, session=None (NEVER LIVE).
+    for raw in ("[ap:PROG01]", "program:[ap:PROG01]", "socket:[ap:SOCK01]", f"session:{WORK_A}", WORK_A):
+        res = seats.resolve(raw)
+        assert res.status == addr_mod.ResolveStatus.UNRESOLVED
+        assert res.session is None
+
+    # Standing role: bare id and session:<id> take the EXACT same Step 3 path with visible .redirect (Case 1).
+    bare = seats.resolve(A_ALLOC)
+    prefixed = seats.resolve(f"session:{A_ALLOC}")
+    for res in (bare, prefixed):
+        assert res.kind == "role"
+        assert res.role == "allocator"
+        assert res.status == addr_mod.ResolveStatus.LIVE
+        assert res.session == B_ALLOC
+        assert res.canonical == "role:allocator"
+        assert res.redirect and "Allocator-001" in res.redirect and "Allocator-002" in res.redirect
+
+    # Unheld role -> UNHELD, session=None.
+    unheld = seats.resolve("role:inbox")
+    assert unheld.status == addr_mod.ResolveStatus.UNHELD
+    assert unheld.session is None
+    assert unheld.canonical == "role:inbox"
+
+
+# ------------------------------------------------------------------ 2. Step 5: socket partial coverage & ended-B non-revival
+
+def test_step5_partial_coverage_returns_unknown_never_routes_to_older_live_worker():
+    store, seats, meta, feeds, agy_host = make_env()
+    feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
+    feeds["records"].roots[SOCK] = {"name": "worker socket", "note": "session_role: IMPLEMENTER", "id": "u-sock"}
+    agy_host.down = True   # Antigravity backend silent while Claude holds live WORK_A
+
+    res = seats.resolve(f"socket:{SOCK}", meta=meta, fresh=True)
+    assert res.status == addr_mod.ResolveStatus.UNKNOWN
+    assert res.session is None
+    assert "antigravity" in res.reason.lower()
+
+
+def test_step5_ended_newer_b_missing_from_fresh_select_never_revives_older_a():
+    store, seats, meta, feeds, agy_host = make_env()
+    # Program has live Conductor COND1.
+    feeds["records"].roots[PROG] = {
+        "name": "Prog",
+        "note": "",
+        "id": "u-prog",
+        "registry": [reg_row(1, COND1)],
+    }
+    feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
+    # Socket initially has older live Claude worker A (created=100) and newer Neon worker B (created=200).
+    feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
+    agy_host.put(WORK_B, program=PROG, socket=SOCK, created=200.0, owner="owned", occupied=True, phase="done",
+                 busy=False, labels={"title": "B", "program": PROG, "socket": SOCK})
+    meta.step(T0)
+
+    # Now B is pruned/removed from Antigravity host while A is still live on Claude!
+    del agy_host.cards[WORK_B]
+    res = seats.resolve(f"socket:{SOCK}", meta=meta, fresh=True)
+    # B (newest, created=200) must be marked gone from the index overlay -> fallback to COND1, NEVER revive A!
+    assert res.status == addr_mod.ResolveStatus.LIVE
+    assert res.session == COND1
+    assert res.canonical == f"program:{PROG}"
+    assert res.redirect and SOCK in res.redirect and "-001" in res.redirect
+
+
+def test_step5_both_live_picks_newest_and_raw_id_of_a_redirects_to_b_and_conflict():
+    store, seats, meta, feeds, agy_host = make_env()
+    feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
+    agy_host.put(WORK_B, program=PROG, socket=SOCK, created=200.0, owner="owned", occupied=True, phase="done",
+                 busy=False, labels={"title": "B", "program": PROG, "socket": SOCK})
+    meta.step(T0)
+
+    res_sock = seats.resolve(f"socket:{SOCK}", meta=meta, fresh=True)
+    assert res_sock.status == addr_mod.ResolveStatus.LIVE
+    assert res_sock.session == WORK_B
+    assert res_sock.canonical == f"socket:{SOCK}"
+    assert res_sock.redirect is None
+
+    # Raw session ID of older worker A delegates to Step 5 and redirects visibly to newer live worker B!
+    res_a = seats.resolve(WORK_A, meta=meta, fresh=True)
+    assert res_a.status == addr_mod.ResolveStatus.LIVE
+    assert res_a.session == WORK_B
+    assert res_a.canonical == f"socket:{SOCK}"
+    assert res_a.redirect and WORK_B in res_a.redirect
+
+    # Conflicting programs on one socket -> CONFLICT (session=None).
+    feeds["claude"].put(claude_card(WORK_A, program=PROG2, socket=SOCK, created=100.0))
+    res_conflict = seats.resolve(f"socket:{SOCK}", meta=meta, fresh=True)
+    assert res_conflict.status == addr_mod.ResolveStatus.CONFLICT
+    assert res_conflict.session is None
+
+
+# ------------------------------------------------------------------ 3. Step 6 & Step 7: unreadable registry, Conductor canonicalization
+
+def test_step6_unreadable_program_registry_returns_unknown_never_passthrough():
+    store, seats, meta, feeds, _ = make_env()
+    feeds["claude"].put(claude_card(COND1, program=PROG, role="worker", created=100.0))
+    feeds["records"].roots[PROG] = {
+        "name": "Prog",
+        "note": "",
+        "id": "u-prog",
+        "registry": [reg_row(1, COND1)],
+    }
+    meta.step(T0)
+
+    # Make Workflowy fail on fresh read -> Step 6 MUST return UNKNOWN, NEVER fall through to LIVE COND1!
+    def boom(*a, **k):
+        raise RuntimeError("workflowy unreachable")
+
+    feeds["records"].root = boom
+    res = seats.resolve(f"session:{COND1}", meta=meta, fresh=True)
+    assert res.status == addr_mod.ResolveStatus.UNKNOWN
+    assert res.session is None
+
+
+def test_step6_conductor_canonicalizes_to_program_and_retired_redirects_and_sealed_refuses():
+    store, seats, meta, feeds, _ = make_env()
+    feeds["records"].roots[PROG] = {
+        "name": "Prog",
+        "note": "",
+        "id": "u-prog",
+        "registry": [
+            reg_row(1, COND1, state="stopped"),
+            reg_row(2, COND2, state="running"),
+        ],
+    }
+    feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=100.0))
+    feeds["claude"].put(claude_card(COND2, program=PROG, role="conductor", kind="conductor", created=200.0))
+    meta.step(T0)
+
+    # Current Conductor raw sid -> canonicalizes to program:[ap:PROG01], NEVER session:<id>!
+    cur = seats.resolve(COND2, meta=meta, fresh=True)
+    assert cur.status == addr_mod.ResolveStatus.LIVE
+    assert cur.kind == "program"
+    assert cur.session == COND2
+    assert cur.canonical == f"program:{PROG}"
+    assert cur.redirect is None
+
+    # Retired Conductor raw sid -> redirects visibly to COND2!
+    old = seats.resolve(f"session:{COND1}", meta=meta, fresh=True)
+    assert old.status == addr_mod.ResolveStatus.LIVE
+    assert old.kind == "program"
+    assert old.session == COND2
+    assert old.canonical == f"program:{PROG}"
+    assert old.redirect and COND2 in old.redirect
+
+    # Forgotten/pruned session with fallback_program -> falls back to current Conductor COND2!
+    pruned = seats.resolve("session:cc-dead0000-0000-4000-8000-000000000099", meta=meta, fresh=True,
+                           fallback_program=PROG)
+    assert pruned.status == addr_mod.ResolveStatus.LIVE
+    assert pruned.session == COND2
+    assert pruned.canonical == f"program:{PROG}"
+    assert pruned.redirect
+
+    # Sealed program -> SEALED, session=None.
+    feeds["records"].seals[PROG] = {"outcome": "completed", "seal": "[ap:SEAL01]", "sealed_at": T0 * 1000}
+    sealed = seats.resolve(f"program:{PROG}", meta=meta, fresh=True)
+    assert sealed.status == addr_mod.ResolveStatus.SEALED
+    assert sealed.session is None
+
+
+def test_step7_bare_ap_distinguishes_program_and_socket():
+    store, seats, meta, feeds, _ = make_env()
+    feeds["records"].roots[PROG] = {
+        "name": "Prog",
+        "note": "",
+        "id": "u-prog",
+        "registry": [reg_row(1, COND1)],
+    }
+    feeds["records"].roots[SOCK] = {"name": "Worker socket", "note": "session_role: IMPLEMENTER", "id": "u-sock"}
+    feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
+    feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
+    meta.step(T0)
+
+    r_prog = seats.resolve(PROG, meta=meta, fresh=True)
+    assert (r_prog.status, r_prog.kind, r_prog.session, r_prog.canonical) == (
+        addr_mod.ResolveStatus.LIVE, "program", COND1, f"program:{PROG}"
+    )
+
+    r_sock = seats.resolve(SOCK, meta=meta, fresh=True)
+    assert (r_sock.status, r_sock.kind, r_sock.session, r_sock.canonical) == (
+        addr_mod.ResolveStatus.LIVE, "socket", WORK_A, f"socket:{SOCK}"
+    )
+
+
+# ------------------------------------------------------------------ 4. Meta index_only=True zero-I/O & cold default
+
+def test_meta_index_only_does_zero_feed_io_and_default_cold_adopts_unindexed():
+    store, seats, meta, feeds, _ = make_env()
+    feeds["records"].roots[PROG] = {
+        "name": "Prog",
+        "note": "",
+        "id": "u-prog",
+        "registry": [reg_row(1, COND1)],
+    }
+    feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
+    feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
+    meta.step(T0)
+
+    # Replace every feed method with a failing spy (local seal remains pure in-memory dict).
+    class SpyFeed:
+        def __init__(self, name):
+            self.name = name
+
+        def __getattr__(self, attr):
+            if self.name == "records" and attr == "seal":
+                return lambda h: None
+            raise AssertionError(f"index_only=True touched feed {self.name}.{attr}")
+
+    spy_meta = Meta(
+        store,
+        seats,
+        feeds={k: SpyFeed(k) for k in ("claude", "opencode", "antigravity", "journal", "records", "history")},
+        clock=lambda: T0,
+    )
+
+    # Mutual exclusion check.
+    with pytest.raises(ValueError):
+        spy_meta.program(PROG, fresh=True, index_only=True)
+    with pytest.raises(ValueError):
+        spy_meta.socket(SOCK, fresh=True, index_only=True)
+    with pytest.raises(ValueError):
+        spy_meta.session(COND1, fresh=True, index_only=True)
+
+    # Indexed hits succeed with zero feed I/O.
+    assert seats.resolve(f"program:{PROG}", meta=spy_meta, index_only=True).session == COND1
+    assert seats.resolve(f"socket:{SOCK}", meta=spy_meta, index_only=True).session == WORK_A
+    assert seats.resolve(f"session:{COND1}", meta=spy_meta, index_only=True).session == COND1
+
+    # Unindexed misses return UNKNOWN with zero feed I/O.
+    assert seats.resolve("program:[ap:UNSEEN]", meta=spy_meta, index_only=True).status == addr_mod.ResolveStatus.UNKNOWN
+    assert seats.resolve("socket:[ap:UNSEEN]", meta=spy_meta, index_only=True).status == addr_mod.ResolveStatus.UNKNOWN
+    assert seats.resolve("session:cc-unseen00-0000-4000-8000-000000000001", meta=spy_meta,
+                         index_only=True).status == addr_mod.ResolveStatus.UNKNOWN
+
+    # Default fresh=False, index_only=False still cold-reads an unindexed live native session (for actions._sessions_on).
+    NEW_SOCK = "[ap:NEWSK1]"
+    NEW_SID = "cc-new00000-0000-4000-8000-000000000099"
+    feeds["claude"].put(claude_card(NEW_SID, program=PROG, socket=NEW_SOCK, created=300.0))
+    cold_sv = meta.socket(NEW_SOCK)
+    assert [s.id for s in cold_sv.sessions] == [NEW_SID]
+
+
+# ------------------------------------------------------------------ 5. Switchboard._resolve, _wake, _deferred_wakes + real os._exit(99)
+
+def test_switchboard_resolve_unreadable_never_passes_through_and_wake_defers():
+    store, seats, meta, feeds, _ = make_env()
+    sb = Switchboard(store, seats, meta, world={"note": lambda h: "", "restarts": lambda: []})
+
+    # Unindexed session under index_only=True -> ResolveStatus.UNKNOWN, NEVER raw sid!
+    res = sb._resolve(f"session:{WORK_A}")
+    assert res != WORK_A   # pre-fix Switchboard._resolve passed raw WORK_A straight through!
+    assert res.status == addr_mod.ResolveStatus.UNKNOWN
+    assert res.session is None
+
+    # _wake on UNKNOWN writes state='deferred' with immutable evidence["wake"], ZERO engine_once, ZERO digest taken.
+    digest.add(store, PROG, "queued digest line", now=T0)
+    got = sb._wake(f"conductor:{PROG}", "Wake text for deferred delivery.", event=101, program=PROG, rule="r1", now=T0)
+    assert got["state"] == "deferred"
+    assert got["evidence"]["wake"] == {"text": "Wake text for deferred delivery.", "prepared": None}
+    with store.once(got["key"]) as act:
+        assert act.intent is None and act.outcome is None
+    assert len(digest.queued(store, PROG)) == 1   # digest untouched!
+    assert not any(e["kind"] == "action.done" and e.get("state") == "failed" for e in store.events())
+
+    # Now index the program & live Conductor, advance step with ZERO new events -> _deferred_wakes delivers once!
+    feeds["records"].roots[PROG] = {
+        "name": "Prog",
+        "note": "",
+        "id": "u-prog",
+        "registry": [reg_row(1, COND1)],
+    }
+    feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
+    meta.step(T0 + 5)
+
+    rep = sb.step(T0 + 5)
+    row = actions._view(store.read("SELECT * FROM sb_actions WHERE key=?", (got["key"],))[0])
+    assert row["state"] == "done"
+    assert len(seats.door._adapters["claude"].sent) == 1
+    assert "Wake text for deferred delivery." in seats.door._adapters["claude"].sent[0][1]
+    assert "queued digest line" in seats.door._adapters["claude"].sent[0][1]
+    assert len(digest.queued(store, PROG)) == 0   # digest taken on delivery!
+    assert any("deferred wake" in line for line in rep["did"])
+
+
+def test_overlapping_drain_live_wake_claim_yields_across_io():
+    store, seats, meta, feeds, _ = make_env()
+    feeds["records"].roots[PROG] = {
+        "name": "Prog",
+        "note": "",
+        "id": "u-prog",
+        "registry": [reg_row(1, COND1)],
+    }
+    feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
+    meta.step(T0)
+
+    # Row already transitioned to state='intended' with a LIVE PID+start-ticks wake_claim (another drain mid-I/O).
+    live_claim = return_actions._witness(os.getpid())
+    assert live_claim is not None
+    row = actions.intend(
+        store,
+        "wake",
+        event=202,
+        rule="r-overlap",
+        program=PROG,
+        target=f"conductor:{PROG}",
+        state="intended",
+        evidence={"wake": {"text": "In flight on another drain.", "prepared": None}, "wake_claim": live_claim},
+        now=T0,
+    )
+    assert row is not None
+    sb = Switchboard(store, seats, meta, world={"note": lambda h: "", "restarts": lambda: []})
+    sb._deferred_wakes(T0 + 5)
+    # Concurrent drain yielded: zero Door sends, row remains intended with original claim.
+    assert seats.door._adapters["claude"].sent == []
+    after = actions._view(store.read("SELECT * FROM sb_actions WHERE id=?", (row["id"],))[0])
+    assert after["state"] == "intended"
+    assert after["evidence"]["wake_claim"] == live_claim
+
+
+def test_quiet_system_deferred_wake_real_os_exit_pre_door_and_post_door_controls(tmp_path):
+    """Real subprocess os._exit(99) crash controls on a real file-backed SQLite Store:
+    (A) Pre-Door crash after deferred->intended CAS (zero engine_once): next quiet pass recovers & delivers once.
+    (B) Post-Door crash after engine_once intent committed (outcome=None): next quiet pass skips (query-only!).
+    """
+    db_path = tmp_path / "engine.db"
+    helper = tmp_path / "crash_helper.py"
+    helper.write_text(
+        f"""
+import os, sys
+sys.path.insert(0, {str(SCRIPTS)!r})
+from engine.door import Door, Native
+from engine.meta import Meta, index
+from engine.meta.feeds import HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords
+from engine.seats import Seats
+from engine.store import Store
+from engine.switchboard import Switchboard
+
+mode = sys.argv[1]
+db_path = sys.argv[2]
+PROG = {PROG!r}
+COND1 = {COND1!r}
+T0 = {T0!r}
+
+class CrashBeforeDoor(Door):
+    def send(self, session, message, *, key, label, when="now"):
+        os._exit(99)
+
+class CrashAfterEngineOnceAdapter:
+    backend = "claude"
+    def mint(self):
+        return "mid-crash-after-once"
+    def send(self, session, message, *, message_id, stamp, when):
+        # Door.send has ALREADY committed engine_once.intend before calling adapter.send!
+        os._exit(99)
+    def look(self, session, message_id):
+        return None
+
+class OkAdapter:
+    backend = "claude"
+    def __init__(self):
+        self.sent = []
+    def mint(self):
+        return "mid-ok-1"
+    def send(self, session, message, *, message_id, stamp, when):
+        self.sent.append((session, message, message_id))
+        return Native("delivered", "ok", message)
+    def look(self, session, message_id):
+        return None
+
+def make_meta(store, seats, *, live_conductor):
+    claude = MemoryClaude()
+    opencode = MemoryOpenCode()
+    agy = HostAntigravity(MemoryAntigravity(feed=True))
+    records = MemoryRecords()
+    if live_conductor:
+        records.roots[PROG] = {{"name": "Prog", "note": "", "id": "u-prog",
+                               "registry": [{{"number": 1, "execution": {{"backend": "claude", "id": COND1}}, "state": "running"}}]}}
+        claude.put({{"id": COND1, "role": "conductor", "program": PROG, "socket": None, "agent": "conductor",
+                     "model": "claude-opus", "effort": "high", "created": 50.0, "recency": 50.0, "archived": False,
+                     "busy": False, "owner": "host", "state": "ready", "native_session_state": "idle",
+                     "labels": {{"title": "C1", "kind": "conductor"}}}})
+    feeds = {{"claude": claude, "opencode": opencode, "antigravity": agy,
+              "journal": MemoryJournal(), "records": records, "history": MemoryHistory()}}
+    meta = Meta(store, seats, feeds=feeds, clock=lambda: T0)
+    if live_conductor:
+        meta.step(T0 + 5)
+    return meta
+
+with Store.open(db_path) as store:
+    if mode == "phase1_defer":
+        seats = Seats(store, door=Door(store, {{"claude": OkAdapter()}}))
+        meta = make_meta(store, seats, live_conductor=False)
+        sb = Switchboard(store, seats, meta, world={{"note": lambda h: "", "restarts": lambda: []}})
+        sb.step(T0 - 10)
+        got = sb._wake(f"conductor:{{PROG}}", "Pre-door crash wake", event=501, program=PROG, rule="r-pre", now=T0)
+        assert got["state"] == "deferred"
+        sb.step(T0)
+    elif mode == "phase2_crash_pre_door":
+        seats = Seats(store, door=CrashBeforeDoor(store, {{"claude": OkAdapter()}}))
+        meta = make_meta(store, seats, live_conductor=True)
+        sb = Switchboard(store, seats, meta, world={{"note": lambda h: "", "restarts": lambda: []}})
+        sb.step(T0 + 5)
+        sys.exit(1)  # should have exited 99 inside CrashBeforeDoor.send
+    elif mode == "phase2_crash_post_door":
+        seats = Seats(store, door=Door(store, {{"claude": CrashAfterEngineOnceAdapter()}}))
+        meta = make_meta(store, seats, live_conductor=True)
+        sb = Switchboard(store, seats, meta, world={{"note": lambda h: "", "restarts": lambda: []}})
+        got = sb._wake(f"conductor:{{PROG}}", "Post-door crash wake", event=502, program=PROG, rule="r-post", now=T0 + 10)
+        sys.exit(1)  # should have exited 99 inside CrashAfterEngineOnceAdapter.send
+""",
+        encoding="utf-8",
+    )
+
+    # Phase 1: subprocess defers wake under silent/unindexed Meta and advances cursor.
+    r1 = subprocess.run([sys.executable, str(helper), "phase1_defer", str(db_path)], capture_output=True, text=True)
+    assert r1.returncode == 0, r1.stderr
+
+    # Phase 2A: subprocess restores coverage, CAS-claims deferred->intended (writing wake_claim + preserving evidence["wake"]),
+    # then abruptly exits via os._exit(99) BEFORE Door.send writes engine_once.
+    r2a = subprocess.run([sys.executable, str(helper), "phase2_crash_pre_door", str(db_path)], capture_output=True, text=True)
+    assert r2a.returncode == 99, (r2a.returncode, r2a.stderr)
+
+    with Store.open(db_path) as store:
+        pre_row = actions._view(store.read("SELECT * FROM sb_actions WHERE rule='r-pre'")[0])
+        assert pre_row["state"] == "intended"
+        assert pre_row["evidence"]["wake"] == {"text": "Pre-door crash wake", "prepared": None}
+        assert return_actions.claimant_alive(pre_row["evidence"]["wake_claim"]) is False
+        with store.once(pre_row["key"]) as act:
+            assert act.intent is None and act.outcome is None
+
+        # Phase 3A: quiet pass (zero new events) proves dead claimant, CAS-claims, delivers ONCE, marks done!
+        adapter = FakeAdapter("claude")
+        seats = Seats(store, door=Door(store, {"claude": adapter}))
+        feeds, _ = make_feeds()
+        meta = Meta(store, seats, feeds=feeds, clock=lambda: T0 + 15)
+        sb = Switchboard(store, seats, meta, world={"note": lambda h: "", "restarts": lambda: []})
+        sb.step(T0 + 15)
+        done_row = actions._view(store.read("SELECT * FROM sb_actions WHERE rule='r-pre'")[0])
+        assert done_row["state"] == "done"
+        assert len(adapter.sent) == 1
+        assert "Pre-door crash wake" in adapter.sent[0][1]
+
+    # Phase 2B: paired real-exit check AFTER Door.send commits engine_once (outcome=None, uncertain native send).
+    r2b = subprocess.run([sys.executable, str(helper), "phase2_crash_post_door", str(db_path)], capture_output=True, text=True)
+    assert r2b.returncode == 99, (r2b.returncode, r2b.stderr)
+
+    with Store.open(db_path) as store:
+        post_row = actions._view(store.read("SELECT * FROM sb_actions WHERE rule='r-post'")[0])
+        assert post_row["state"] == "intended"
+        with store.once(post_row["key"]) as act:
+            assert act.intent is not None and act.outcome is None
+        adapter2 = FakeAdapter("claude")
+        seats2 = Seats(store, door=Door(store, {"claude": adapter2}))
+        feeds2, _ = make_feeds()
+        meta2 = Meta(store, seats2, feeds=feeds2, clock=lambda: T0 + 25)
+        sb2 = Switchboard(store, seats2, meta2, world={"note": lambda h: "", "restarts": lambda: []})
+        sb2.step(T0 + 25)
+        # MUST be skipped unconditionally (query-only via Door.receipt/settle), ZERO replay!
+        assert adapter2.sent == []
+        still = actions._view(store.read("SELECT * FROM sb_actions WHERE rule='r-post'")[0])
+        assert still["state"] == "intended"

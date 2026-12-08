@@ -1000,7 +1000,7 @@ function renderClaudeLayout(native) {
   document.body?.classList?.toggle('claude-mode', native);
   const viewer = $('claude-viewer'), frame = $('claude-sessions-frame');
   if (viewer) viewer.hidden = !native;
-  if (native && frame && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/sessions?embedded=1');
+  if (native && frame && !frame.getAttribute?.('src')) frame.setAttribute?.('src', globalThis.opcSource?.frameUrl?.('/sessions?embedded=1') ?? '/sessions?embedded=1');
   if (placeToolInspector(native)) readers.forEach((r, i) => { if (r) { r.scrollTop = kept[i][0] || 0; r.scrollLeft = kept[i][1] || 0; } });
   paneToggles();
 }
@@ -1064,7 +1064,7 @@ function tokensDock(flip = false) {
   if (!button || !dock || !frame) return;
   let on = ls.get(K.tokensPane, 'hidden') === 'shown';
   if (flip) { on = !on; try { ls.set(K.tokensPane, on ? 'shown' : 'hidden'); } catch (_) { /* display preference only */ } }
-  if (on && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/tokens.html?embedded=1&live=1');
+  if (on && !frame.getAttribute?.('src')) frame.setAttribute?.('src', globalThis.opcSource?.frameUrl?.('/tokens.html?embedded=1&live=1') ?? '/tokens.html?embedded=1&live=1');
   dock.hidden = !on; if (divider) divider.hidden = !on;
   document.body?.classList?.toggle('tokens-docked', on);
   button.setAttribute?.('aria-pressed', String(on));
@@ -4318,7 +4318,8 @@ function desktopOpenInView(handle = null, origin = null) {
   if (!frame.getAttribute('src')) {
     const query = new URLSearchParams(handle ? { handle } : {});
     if (handle) for (const key of ['from', 'where']) if (typeof origin?.[key] === 'string' && origin[key]) query.set(key, origin[key]);
-    frame.setAttribute('src', '/glimpse.html' + (handle ? '?' + query : ''));
+    const viewUrl = '/glimpse.html' + (handle ? '?' + query : '');
+    frame.setAttribute('src', globalThis.opcSource?.frameUrl?.(viewUrl) ?? viewUrl);
   } else if (handle) { if (view()) open(); else frame.addEventListener('load', open, { once: true }); }
   else if (sheet.hidden) void view()?.resume?.();
   sheet.hidden = false;
@@ -4346,10 +4347,205 @@ globalThis.opcOpenInView = (handle, context) => {
 };
 
 // @beacon[
+//   id=opc-pane@neonLoginRisk,
+//   slice_labels=opc-pane,opc-neon-usage,
+//   kind=ast,
+//   comment=Scores the active Neon account's weekly quota risk for the desktop login chip: requires a current non-pooled reading with a deterministic future weekly reset, computes week-average pace b=U/E and shortfall s=(H-T)/H so late-week safe use and brief spikes stay quiet, ramps glow from 60% used when shortfall>0, pulses at >=90% used with s>=0.5, and builds the hover text (weekly room, reset, pace run-out, 5h window, or why unknown/stale/erroring).,
+// ]
+function neonLoginRisk(neon, now) {
+  const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+  const copyHint = 'Click to copy agy acp --login (paste in a WSL terminal)';
+  const fmtPct = p => Math.abs(p - Math.round(p)) < 0.05 ? Math.round(p) + '%' : p.toFixed(1) + '%';
+  const fmtSpan = sec => {
+    const mins = Math.max(0, Math.round(sec / 60));
+    if (mins < 60) return mins + 'm';
+    if (mins < 1440) {
+      const h = Math.floor(mins / 60), m = mins % 60;
+      return m ? h + 'h ' + m + 'm' : h + 'h';
+    }
+    const d = Math.floor(mins / 1440), h = Math.floor((mins % 1440) / 60);
+    return h ? d + 'd ' + h + 'h' : d + 'd';
+  };
+  const fmtStamp = sec => {
+    try { return new Date(sec * 1000).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); }
+    catch (_) { return ''; }
+  };
+  const fmtAgo = sec => !Number.isFinite(sec) ? 'age unknown' : sec < 45 ? 'just now' :
+    sec < 3600 ? Math.round(sec / 60) + ' min old' : (Math.round(sec / 360) / 10) + ' h old';
+  const quiet = (reason, detail, account = null) => ({
+    glow: 0, pulse: false, reason, account, title: detail + '\n' + copyHint,
+  });
+
+  if (!neon || typeof neon !== 'object') {
+    return quiet('unknown', 'Neon quota: unknown (no Neon reading from pane server) · no glow');
+  }
+  const accounts = Array.isArray(neon.accounts) ? neon.accounts : [];
+  const nextRead = sec => Number.isFinite(sec)
+    ? ' · next read ' + (sec > now ? fmtStamp(sec) + ' (in ' + fmtSpan(sec - now) + ')' : 'due now') : '';
+  const batchNext = Number.isFinite(neon.next_read_at) ? neon.next_read_at : null;
+  if (neon.error && !accounts.length) {
+    return quiet('error', 'Neon quota: meter error (' + neon.error + ')' + nextRead(batchNext) + ' · no glow');
+  }
+  if (!accounts.length) {
+    return quiet(neon.refreshing ? 'waiting' : 'unknown',
+      (neon.refreshing ? 'Neon quota: reading cached quota…' : 'Neon quota: unknown (no Neon account reading yet)') +
+      nextRead(batchNext) + ' · no glow');
+  }
+  const isPooled = row => row.id === 'neon:host' ||
+    row.provider_data?.measurement === 'pooled_estimate' ||
+    row.provider_data?.observation_state === 'pooled';
+  const named = accounts.filter(r => r && typeof r === 'object' && !isPooled(r));
+  let target = named.find(r => r.account?.active === true) || null;
+  if (!target) {
+    // Only use a sole non-pooled account when no explicit active/inactive declarations exist.
+    const hasInactive = named.some(r => r.account?.active === false);
+    if (!hasInactive && named.length === 1) target = named[0];
+  }
+  if (!target) {
+    return quiet('unknown', 'Neon quota: active signed-in account unknown' + nextRead(batchNext) + ' · no glow');
+  }
+  const label = String(target.account?.label || target.account?.identity || target.id || 'Neon');
+  const pd = target.provider_data && typeof target.provider_data === 'object' ? target.provider_data : {};
+  const nextAt = Number.isFinite(pd.next_read_at) ? pd.next_read_at : batchNext;
+  if (neon.error) {
+    return quiet('error', 'Neon (' + label + '): meter error (' + neon.error + ')' + nextRead(nextAt) + ' · no glow', label);
+  }
+  const measurement = pd.measurement;
+  const obsState = pd.observation_state;
+  if (obsState === 'missing' || measurement === 'unknown' || measurement === 'pooled_estimate') {
+    return quiet('unknown', 'Neon (' + label + '): room unknown (' + (target.error || 'no observation yet') + ')' +
+      nextRead(nextAt) + ' · no glow', label);
+  }
+  const observed = Number.isFinite(target.observed_at) ? target.observed_at : null;
+  const maxAge = measurement === 'manual' ? 900 : 3600;
+  const age = observed !== null && now >= observed ? now - observed
+    : (Number.isFinite(target.age_seconds) ? target.age_seconds : null);
+  const stale = target.stale === true || target.status === 'stale' || obsState === 'historical' ||
+    target.ok !== true || (age !== null && age > maxAge);
+  if (stale) {
+    const why = target.error ? fmtAgo(age) + ', ' + target.error : fmtAgo(age);
+    return quiet('stale', 'Neon (' + label + '): reading stale (' + why + ')' + nextRead(nextAt) + ' · no glow', label);
+  }
+  const windows = (Array.isArray(target.windows) ? target.windows : []).filter(w => w && typeof w === 'object');
+  const expired = new Set(Array.isArray(pd.expired_windows) ? pd.expired_windows.map(String) : []);
+  const weekly = windows.find(w => w.kind === 'weekly' || w.id === 'weekly');
+  if (!weekly) {
+    return quiet('unknown', 'Neon (' + label + '): weekly window unknown' + nextRead(nextAt) + ' · no glow', label);
+  }
+  const weeklyReset = Number.isFinite(weekly.resets_at) && weekly.resets_at > 0 && weekly.reset_semantics !== 'unknown'
+    ? weekly.resets_at : null;
+  if (weeklyReset === null) {
+    return quiet('unknown', 'Neon (' + label + '): weekly reset time unknown' + nextRead(nextAt) + ' · no glow', label);
+  }
+  if (expired.has(String(weekly.id || '')) || expired.has('weekly') || weeklyReset <= now) {
+    return quiet('reset-passed', 'Neon (' + label + '): weekly reset passed — waiting for new reading' +
+      nextRead(nextAt) + ' · no glow', label);
+  }
+  const pctOf = w => {
+    if (!w || typeof w !== 'object') return null;
+    if (Number.isFinite(w.percent_used)) return clamp(w.percent_used, 0, 100);
+    if (w.unit === 'percent' && Number.isFinite(w.used)) return clamp(w.used, 0, 100);
+    if (w.unit === 'percent' && Number.isFinite(w.remaining)) return clamp(100 - w.remaining, 0, 100);
+    return null;
+  };
+  const usedPct = pctOf(weekly);
+  if (usedPct === null) {
+    return quiet('unknown', 'Neon (' + label + '): weekly usage unknown' + nextRead(nextAt) + ' · no glow', label);
+  }
+  const leftPct = 100 - usedPct;
+  const U = usedPct / 100;
+  const weekHours = Number.isFinite(weekly.seconds) && weekly.seconds > 0 ? weekly.seconds / 3600 : 168;
+  const H = (weeklyReset - now) / 3600;
+  const E = Math.max(1 / 60, weekHours - H);
+  const b = U > 0 ? U / E : 0;
+  const T = U >= 1 ? 0 : (b > 0 ? (1 - U) / b : Infinity);
+  const s = clamp((H - T) / H, 0, 1);
+  const glow = U < 0.60 || s <= 0 ? 0 : clamp(s * (0.85 + 0.35 * clamp((U - 0.60) / 0.40, 0, 1)), 0, 1);
+  const pulse = U >= 0.90 && s >= 0.5;
+
+  const lines = [
+    'Neon (' + label + ') weekly: ' + fmtPct(leftPct) + ' left (' + fmtPct(usedPct) + ' used) · resets ' +
+      fmtStamp(weeklyReset) + ' (in ' + fmtSpan(H * 3600) + ')',
+    U >= 1
+      ? 'At current pace: weekly quota exhausted before reset'
+      : !Number.isFinite(T)
+        ? 'At current pace: no weekly burn yet — reaches reset'
+        : T >= H
+          ? 'At current pace: reaches reset (would run out in ~' + fmtSpan(T * 3600) + ', after reset)'
+          : 'At current pace: runs out ~' + fmtStamp(now + T * 3600) + ' (in ~' + fmtSpan(T * 3600) +
+            ', ' + fmtSpan((H - T) * 3600) + ' before reset)',
+  ];
+  const shortWin = windows.find(w => w.kind === 'rolling_5h' || w.id === '5h' || w.id === 'five_hour');
+  if (shortWin) {
+    const shortReset = Number.isFinite(shortWin.resets_at) && shortWin.resets_at > 0 ? shortWin.resets_at : null;
+    const shortExpired = expired.has(String(shortWin.id || '')) || expired.has('5h') ||
+      (shortReset !== null && shortReset <= now);
+    const shortUsed = shortExpired ? null : pctOf(shortWin);
+    if (shortExpired) lines.push('5h window: reset passed — new reading needed');
+    else if (shortUsed !== null) {
+      lines.push('5h window: ' + fmtPct(100 - shortUsed) + ' left' +
+        (shortReset !== null ? ' · resets ' + fmtStamp(shortReset) + ' (in ' + fmtSpan(shortReset - now) + ')' : ''));
+    }
+  }
+  lines.push(copyHint);
+  return {
+    glow, pulse, reason: glow > 0 ? (pulse ? 'pulse' : 'warn') : 'ok', account: label,
+    usedPct, leftPct, hoursToReset: H, hoursToEmpty: T, shortfall: s, title: lines.join('\n'),
+  };
+}
+
+function paintNeonLoginChip(button, neon, now, waitingDetail) {
+  if (!button) return null;
+  const risk = waitingDetail
+    ? { glow: 0, pulse: false, reason: 'waiting', title: waitingDetail + '\nClick to copy agy acp --login (paste in a WSL terminal)' }
+    : neonLoginRisk(neon, now);
+  button.dataset.neonGlow = risk.glow > 0 ? 'true' : 'false';
+  button.dataset.neonPulse = risk.pulse ? 'true' : 'false';
+  button.dataset.neonReason = risk.reason;
+  if (risk.glow > 0) button.style.setProperty('--neon-glow', risk.glow.toFixed(3));
+  else button.style.removeProperty('--neon-glow');
+  button.title = risk.title;
+  return risk;
+}
+
+function wireNeonLoginChip() {
+  const button = $('neon-login-copy');
+  if (!button) return null;
+  const sync = () => {
+    const account = window.OCAccounts?.get?.($('claude-account'))?.state;
+    let newest = null;
+    if (account?.quotas) {
+      for (const data of account.quotas.values()) {
+        if (!newest || (data.receivedAt || 0) > (newest.receivedAt || 0)) newest = data;
+      }
+    }
+    if (!newest) {
+      const err = account?.quotaErrors?.size ? account.quotaErrors.values().next().value : account?.error;
+      const detail = err ? 'Neon quota: unavailable (' + err + ') · no glow'
+        : 'Neon quota: waiting for cached reading · no glow';
+      return paintNeonLoginChip(button, null, Date.now() / 1000, detail);
+    }
+    const now = Number.isFinite(newest.now)
+      ? newest.now + Math.max(0, (Date.now() - newest.receivedAt) / 1000) : Date.now() / 1000;
+    return paintNeonLoginChip(button, newest.neon, now);
+  };
+  if (typeof MutationObserver === 'function') {
+    const observer = new MutationObserver(sync);
+    const rows = document.querySelector('[data-neon-rows]');
+    const block = document.querySelector('[data-neon-accounts]');
+    if (rows) observer.observe(rows, { childList: true });
+    if (block) observer.observe(block, { attributes: true, attributeFilter: ['data-stale'] });
+  }
+  setInterval(sync, 30000);
+  sync();
+  return sync;
+}
+
+// @beacon[
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The header's Neon copy button remains plain copyText/status; a separate count button waits without a timer for the exact live process census and shows its count before stored program or standing-role names. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery goes directly through its retained-id adapter without staging desktop words. Only non-Manager OpenCode follow/manual transfers to the legacy owner until desktop migration. Main RA&S held Send and dictation actions stay unchanged.,
+//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The header keeps plain Neon login copy plus its existing cached quota glow; its unchanged count-button slot reads Neon and Claude concurrently only on click, with independent results in one popover and stale replies rejected. Neon groups live execution ids with unidentified processes separate; raw process count alone decides sign-in. Claude reads the host's open inventory. Failures show unavailable, never zero. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery uses its retained-id adapter. Only non-Manager OpenCode transfers use the legacy owner; main RA&S and dictation stay unchanged.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -4458,39 +4654,67 @@ function wire() {
     button.dataset.paneToggle === 'view' && !document.body?.classList?.contains('claude-mode') ? desktopOpenInView() : paneToggles(button.dataset.paneToggle);
   $('claude-sessions-frame')?.addEventListener?.('load', () => paneToggles()); // a (re)loaded sessions page gets its hide-*/view-on marks again
   if ($('usage-toggle')) { $('usage-toggle').onclick = () => usageToggle(true); usageToggle(); }
-  if ($('neon-login-copy')) $('neon-login-copy').onclick = async () => {  // the header's Neon sign-in command, copied for a WSL terminal
-    const command = $('neon-login-copy').dataset.copy;
-    const copied = await copyText(command);
-    status(copied ? 'copied: ' + command + ' · paste it in a WSL terminal' : 'clipboard unavailable: type ' + command + ' in a WSL terminal', copied ? 'ok' : 'err');
-  };
-  let neonCountRequest = 0;
-  if ($('neon-open-check')) $('neon-open-check').onclick = async () => {
-    const request = ++neonCountRequest, summary = $('neon-session-summary'), list = $('neon-session-list'), checked = $('neon-session-checked');
-    summary.textContent = 'Checking Neon sessions…';
-    checked.textContent = 'Waiting for the machine process count. Copy stays available.';
-    list.replaceChildren();
-    try {
-      // Deliberate reading: no timeout, polling, cached zero, or dependency on the copy button.
-      const response = await fetch('/api/neon/sessions', {cache: 'no-store'});
-      const reading = await response.json();
-      if (request !== neonCountRequest) return;
-      if (!response.ok || reading.ok !== true || !Number.isInteger(reading.count) || reading.count < 0 ||
-          !Array.isArray(reading.sessions) || reading.sessions.length !== reading.count) throw Error(reading.error || 'The census did not return a complete reading');
-      summary.textContent = `${reading.count} Neon sessions open: ${reading.count === 0 ? 'safe to sign in' : 'not safe to sign in'}`;
-      checked.textContent = reading.readAt ? 'Checked ' + new Date(reading.readAt).toLocaleTimeString() : '';
-      for (const session of reading.sessions) {
-        const item = document.createElement('li');
-        item.textContent = (session.program ? session.program + ' · ' : '') + session.label + ' · PID ' + session.pid +
-          (session.onHostList === false ? ' · not on the host’s list' : '') +
-          (session.namingError ? ' · ' + session.namingError : '');
-        list.append(item);
+  if ($('neon-login-copy')) {
+    $('neon-login-copy').onclick = async () => {  // the header's Neon sign-in command, copied for a WSL terminal
+      const command = $('neon-login-copy').dataset.copy;
+      const copied = await copyText(command);
+      status(copied ? 'copied: ' + command + ' · paste it in a WSL terminal' : 'clipboard unavailable: type ' + command + ' in a WSL terminal', copied ? 'ok' : 'err');
+    };
+    wireNeonLoginChip();
+  }
+  let sessionCountRequest = 0;
+  if ($('neon-open-check')) $('neon-open-check').onclick = () => {
+    const request = ++sessionCountRequest;
+    return Promise.all([
+      ['Neon', 'neon', '/api/neon/sessions'], ['Claude', 'claude', '/api/claude/open-sessions'],
+    ].map(async ([backend, id, url]) => {
+      const neon = backend === 'Neon';
+      const summary = $(id + '-session-summary'), list = $(id + '-session-list'), checked = $(id + '-session-checked');
+      summary.textContent = `Checking ${backend} sessions…`;
+      checked.textContent = 'Waiting for a fresh census. Neon login copy stays available.';
+      list.replaceChildren();
+      try {
+        // Deliberate reading: no timeout, polling, cached zero, or dependency on the copy button.
+        const response = await fetch(url, {cache: 'no-store'});
+        const reading = await response.json();
+        if (request !== sessionCountRequest) return;
+        const count = neon ? reading.sessionCount : reading.count;
+        if (!response.ok || reading.schemaVersion !== 1 || reading.ok !== true ||
+            !Number.isInteger(count) || count < 0 || !Number.isInteger(reading.count) || reading.count < 0 ||
+            !Array.isArray(reading.sessions) || reading.sessions.length !== reading.count ||
+            !reading.sessions.every(row => row && typeof row.label === 'string' &&
+              (neon ? Number.isInteger(row.pid) && row.pid > 0 &&
+                (row.execution_id == null || typeof row.execution_id === 'string') : typeof row.execution_id === 'string')))
+          throw Error(reading.error || 'The census did not return a complete reading');
+        const groups = new Map();
+        for (const row of reading.sessions) {
+          const key = row.execution_id || row.pid;
+          if (!groups.has(key)) groups.set(key, {...row, pids: []});
+          if (row.pid) groups.get(key).pids.push(row.pid);
+        }
+        if (groups.size !== count) throw Error('The census session identities are incomplete');
+        const asOf = reading.readAt ? 'Checked ' + new Date(reading.readAt).toLocaleTimeString() : 'Fresh reading';
+        summary.textContent = `${count} ${backend} sessions open` +
+          (neon ? `: ${reading.count === 0 ? 'safe to sign in' : 'not safe to sign in'}` : '');
+        checked.textContent = asOf + (neon ? ` · ${reading.count} native agy processes` :
+          ' · Host sessions not proved closed; unknown ownership is labelled below.');
+        for (const session of groups.values()) {
+          const item = document.createElement('li');
+          item.textContent = (session.program ? session.program + ' · ' : '') + session.label +
+            ' · ' + (session.execution_id || 'execution id unavailable; counted separately') +
+            (session.pids.length ? ' · PID' + (session.pids.length === 1 ? ' ' : 's ') + session.pids.join(', ') : '') +
+            (neon && session.onHostList === false ? ' · not on the host’s list' : '') +
+            (session.namingError ? ' · ' + session.namingError : '') +
+            (!neon && session.owner ? ' · owner ' + session.owner : '');
+          list.append(item);
+        }
+      } catch (error) {
+        if (request !== sessionCountRequest) return;
+        summary.textContent = `${backend} session count unavailable`;
+        checked.textContent = error.message || 'The census did not finish. Click the count button to try again.';
+        status(summary.textContent + ': ' + checked.textContent, 'err');
       }
-    } catch (error) {
-      if (request !== neonCountRequest) return;
-      summary.textContent = 'Neon session count unavailable';
-      checked.textContent = error.message || 'The machine process count did not finish. Click # to try again.';
-      status('Neon session count unavailable: ' + checked.textContent, 'err');
-    }
+    }));
   };
   // 📊 Tokens docks under every pane; its bar is the band's top edge, so dragging it up makes the band taller (fromRight).
   columnDivider($('tokens-divider'), document.body, '--tokens-split', K.tokensSplit, 40, 10, 85, true, {axis: 'y', pane: $('tokens-dock')});

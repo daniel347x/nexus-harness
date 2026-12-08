@@ -106,7 +106,7 @@ flowchart TB
 | `scripts/source_entry.sh --prepare` | Creates user-owned `/var/lib/opencode-companion/runtime` and `blobs/` before any Git lookup | Idempotent directory ownership (`0755`); zero runtime `sudo` afterwards |
 | `oc.sh claude_restart` / `claude_restart.sh` | Refreshes companion `origin/main` on physical restart; binds `recipe['target_source']` once before any stop (`--status`/`--operations`/`--recover` stay local) | `Host.__init__`, `host-start-receipt.json` and `health` attest `source`; `service_evidence` rejects missing or mismatched commits; `--recover` materializes recorded target commit; warm adoption preserves native `launch.json` snapshots |
 | `claude_host.sh`, `oc_seat.sh`, `oc_measure.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`, `start_after_reboot.sh` | Local `origin/main` (zero per-tick network coupling); seat/measure/self-resume/map wrappers keep canonical checkout cwd while execing absolute bound `$_BOUND_SCRIPTS/oc_*.py` | `start_after_reboot.sh` calls canonical NEXUS `Start-WorkflowyNexusDaemon.ps1`; `seat_prompt.py` emits canonical `stable_entry` paths |
-| `transcription-pane/start.sh restart` | Refreshes both companion (`C`) and NEXUS (`N`) `origin/main` before quiet wait or stop; passes `--nexus-commit N` | `GET /api/pane-quiet` attests `companion_source` and `nexus_source`; `pane_quiet.py --expect-companion --expect-nexus` verifies both; HTML stamps `/src/companion/<C>/` and `/src/nexus/<N>/`; retained tabs still fetch already-materialized `C1`/`N1` (404 for unknown commits) |
+| `transcription-pane/start.sh restart` | Refreshes both companion (`C`) and NEXUS (`N`) `origin/main` before quiet wait or stop; passes `--nexus-commit N`. Required for server-executing Python changes (and any browser/NEXUS change paired with them) and to fetch GitHub-side merges; pure browser-only companion changes (`transcription-pane/static/*`, shared watcher JS, Help content) and local NEXUS renderer updates go live on reload without restarting the server | `GET /api/pane-quiet` attests startup `companion_source` (`C0`) and `nexus_source` (`N0`) plus additive `page_source` (`served_*`, `latest_*`, `restart_required`, `changed_server_files`); `pane_quiet.py --expect-companion --expect-nexus` verifies startup commits; HTML routes select newest compatible `(C1, N1)` or hold paired `(C0, N0)` with a compact expandable amber title-bar notice (`page-source.js`); retained tabs fetch already-materialized commits immutably (404 for unknown commits) |
 | `restart_oc_server.sh` (`--activate`, `--warm`, guarded) & `oc_upgrade.sh` (real upgrade / `--rollback`) | Refreshes companion `origin/main` (`--check` stays checkout-local with zero tracked writes; `oc_upgrade.sh --check` stays local); renders manager agents in memory; removes the 11 legacy copied companion plugins; configures `<C>/plugins` directory package in `opencode.json` | Throwaway probe and live activation/replacement verify `POST /api/rpc/opencode-companion.source/status` (all 11 plugins, `plugin_dir`, `companion_source.commit`, plus honest `mcp_fetch_wrapper_source` lag reporting) |
 | `proxy/oc_payload_proxy.sh restart` | Refreshes companion `origin/main` before SO_REUSEPORT handoff; cross-commit `owned()` recognizes prior commit and legacy paths | `GET http://127.0.0.1:4097/_proxy/status` attests successor `source.commit`; draining predecessors retain their startup source |
 | `oc.sh engine restart` & keeper (`oc-engine.service`) | Refreshes companion `origin/main` before capture and `systemctl restart`; all 13 systemd unit generators emit canonical `stable_entry` `oc.sh` | Keeper heartbeat `steps` JSON and `oc.sh engine status --json` report `source` cross-checked against `/proc/<MainPID>/cmdline` |
@@ -114,9 +114,120 @@ flowchart TB
 | `oc.sh tripwire install` & `oc-tripwire.service` | Refreshes `origin/main` and installs self-contained `/usr/local/lib/oc-tripwire/commits/<C>/oc_tripwire.py` (updating unit `ExecStart`, `sentinels.toml` `trip_script`, and Windows `.ps1`, deleting legacy unversioned script) | `watch()` stays 100% self-contained without `published_source` imports; `oc.sh tripwire status` reports live cmdline commit and Windows `.ps1` SHA-256 |
 | Windows NEXUS daemon | Unchanged `deploy/<sha>/venv` + `selected.json` deployment | Independent `system.ping` `package_commit`; untouched by companion restarts |
 
+## Use-time file reads in resident services (newest published snapshot)
+
+**Deliberate amendment to published-source spec `[ap:3J3E9E]` Invariant 4 (*"Total root locality"*):**
+Previously, Invariant 4 pinned every committed config, prompt, and browser asset served by a
+resident process to its startup snapshot `C0` / `N0`. Per Dan's ruling (Manager-Session-376,
+`[ap:EW9074]`):
+
+- **Loaded code and code-/schema-coupled tables stay startup-pinned to `C0`** (requiring a service restart).
+- **Uncoupled use-time files follow the newest locally published `refs/remotes/origin/main`
+  materialized snapshot (`C1` / `N1`)** through one shared helper in `scripts/published_source.py`
+  (`SourceStore.latest_published(repository)` and single-parameter `latest_published_root(origin)`),
+  never falling back to the primary checkout or a worktree (dirty or clean).
+- **Immutable commit-addressed URLs (`/src/companion/<C>/`, `/src/nexus/<N>/`) and honest
+  startup-vs-served readback remain intact:** `GET /api/pane-quiet` keeps startup `companion_source`
+  (`C0`) and `nexus_source` (`N0`) unchanged and exposes additive `page_source`.
+- **Old-server / new-page rule:** `Handler._page_source_plan` compares the running server's exact
+  server-executing Python closure (`transcription-pane/*.py` in `C0`/`C1` plus transitive static AST
+  imports under `scripts/**/*.py` reachable from `C0/transcription-pane/*.py` plus loaded
+  `sys.modules` under `C0`). When unchanged, HTML routes serve `(C1, N1)` with no notice. When
+  changed and neither companion browser assets nor NEXUS `workflowy-glimpse-cache/**` changed, HTML
+  routes hold `(C0, N0)` with no notice. When changed and either companion browser assets or NEXUS
+  renderer assets also changed, HTML routes hold **both** companion and NEXUS at startup pair
+  `(C0, N0)` (never mixing `C0` with `N1`) and stamp `<meta>` restart-notice tags rendered by
+  `transcription-pane/static/page-source.js` (compact amber toggle right of `#pane-toggles` on
+  desktop; `.claude-login-warning[data-login-mode="app-restart"]` inside `#m-warning-list` on `/m`;
+  never a banner and zero duplicate notices in iframes).
+- **Iframe generation coherence and interim states:** post-activation pages pass `?_c=<40-hex>&_n=<40-hex>`
+  on embedded iframes via `opcSource.frameUrl(url)` (`app.js`, `m.js`, `sessions.js`, `tokens-open.js`,
+  `view-frame.js`, `standing-agents.js`); `Handler._page_source_plan` honors already-materialized,
+  server-compatible pins with zero Git materialization and cleanly ignores invalid, unmaterialized,
+  or incompatible pins (HTTP 200). Pre-activation tabs retained across activation (no `frameUrl`) or
+  post-activation tabs retained across a server-incompatible restart can temporarily mix parent and
+  newly lazy-loaded iframe generations until one top-level reload realigns them.
+
+```mermaid
+flowchart TB
+    O["Local refs/remotes/origin/main<br/>companion C1 · NEXUS N1<br/>(updated by local pushes & --refresh activations;<br/>zero per-request git fetch, zero timer)"]
+    HLP["One use-time helper: scripts/published_source.py<br/>SourceStore.latest_published() & latest_published_root(origin)<br/>shared _resolve_origin_main (loose ref -> packed-refs -> rev-parse)<br/>ref-keyed bounded cache; adopts materialized store or materializes lock-free; zero checkout fallback"]
+    S0["Startup-bound snapshot C0 (loaded code & coupled tables)<br/>/var/lib/opencode-companion/runtime/opencode-companion/C0"]
+    S1["Newest materialized snapshot C1<br/>/var/lib/opencode-companion/runtime/opencode-companion/C1"]
+    N1["Newest materialized NEXUS N1<br/>/var/lib/opencode-companion/runtime/workflowy-nexus-mcp-tools/N1"]
+
+    O --> HLP
+    HLP --> S1 & N1
+
+    subgraph App["Manager App (transcription-pane/server.py :9911)"]
+        AStart["main(): pins startup httpd.companion_source=C0<br/>httpd.nexus_source=N0, httpd.source_store"]
+        APlan["Handler._dispatch -> _page_source_plan (HTML_ROUTE_MAP)<br/>compares server Python closure (transcription-pane/*.py + transitive scripts/**/*.py + sys.modules) C0 vs C1<br/>unchanged -> serve (C1, N1) | server+UI/NEXUS changed -> hold (C0, N0) + meta notice<br/>honors materialized compatible ?_c=&_n= for post-activation iframe coherence"]
+        ANotice["page-source.js (desktop title bar / /m warning stack)<br/>compact amber restart notice on meta mismatch; frameUrl() pins iframes"]
+        AAsset["_companion_asset_file & _nexus_md_file<br/>_resolve_commit_root serves C1/N1 and retained C0/N0 immutably"]
+        AQuiet["/api/pane-quiet: reports startup C0/N0 + additive page_source"]
+        APinnedApp["Pinned to C0: in-process manager.py (+ New Manager)<br/>& child CLI bridges"]
+    end
+
+    subgraph Engine["Engine Keeper (oc-engine.service) & Memory/Engine Seats"]
+        EStart["oc_engine.main(): SourceKeeper pins C0"]
+        EBatch["batch._offer -> offer_wrapper -> batch._desk<br/>LAUNCHER = stable_entry('scripts/oc.sh', origin=__file__)<br/>re-enters source_entry.sh -> C1 oc_desk.py"]
+        ESeats["Use-time readers via latest_published_root(__file__):<br/>memory.seats.start_seat (desk, proxy, claim-writer, engine-daily)<br/>memory.claims._start_run (claim-extract.md)<br/>oc_optimizer.fleet_prompt (fleet-optimizer.md)<br/>memory.config.load (config/memory.json)"]
+        ETables["Pinned to C0: schema-coupled engine TOMLs/JSON<br/>& non-Desk executable child spawns"]
+    end
+
+    subgraph HostProxy["Claude Host, Payload Proxy, OpenCode Plugins & Watchers (code & coupled config pinned)"]
+        HPinned["Pinned to C0: launch.py (settings/roles), delete_guard.py & delete-guard.ts<br/>(live mode.json external; no asyncio-loop I/O), root_search.py (_ENV),<br/>allocator_providers.py (lru_cache), seat_prompt.py (CLI enters C1)"]
+        Zero["External live state only: oc-phone-links · oc-memory-cap · oc-tripwire · quick-worker/AGENTS.md"]
+    end
+
+    S0 --> AStart & EStart & HPinned
+    AStart --> APlan & AAsset & AQuiet & APinnedApp
+    HLP --> APlan & ESeats
+    S1 -->|"browser-only reload (C1, N1)"| APlan
+    S0 -->|"server+UI/NEXUS mismatch (C0, N0 + notice)"| APlan
+    N1 -->|"when server closure unchanged"| APlan
+    APlan --> ANotice
+    APlan -->|"rewritten /src/companion/C & /src/nexus/N"| AAsset
+    EStart --> EBatch & ETables
+    EBatch -->|"canonical oc.sh -> C1"| ESeats
+    S1 --> ESeats
+```
+
+| Resident service / caller | Snapshot file(s) read | Owning symbol / path | Disposition | Mechanism / reason |
+|---|---|---|---|---|
+| **Manager App** (`server.py`) | `transcription-pane/static/{index,m,m-programs,sessions,tokens,glimpse}.html` | `Handler._dispatch` via `_page_source_plan` | **Covered** | Resolves `(C1, N1)` via `source_store.latest_published`; serves `(C1, N1)` when running `C0`'s server-executing Python closure is unchanged, or holds paired `(C0, N0)` with `<meta>` notice when server and browser/NEXUS assets both changed; honors compatible materialized `?_c=&_n=` iframe pins |
+| **Manager App** (`server.py`) | `transcription-pane/static/*` (incl. `help-content.js`, `page-source.js`, CSS/JS, `dictation-worklet.js`, `m.webmanifest`) & shared watcher JS (`tool-record-text.js`, `tool-preview-core.js`) | `Handler._companion_asset_file` via `_resolve_commit_root` | **Covered** | Follows HTML's stamped `/src/companion/<C>/` commit; `_resolve_commit_root` serves any materialized commit immutably with zero Git I/O |
+| **Manager App** (`server.py`) | `workflowy-glimpse-cache/*` (allowlisted `NEXUS_MD_FILES` + `katex/fonts/*`) | `Handler._nexus_md_file` via `_resolve_commit_root` | **Covered** | Follows HTML's stamped `/src/nexus/<N>/` commit from `latest_published("workflowy-nexus-mcp-tools")`, paired with companion on server mismatch (`NEXUS_MD_FILES` allowlist stays in `server.py`, so adding an allowlist entry triggers the server-closure gate) |
+| **Engine keeper → Desk offer** | `scripts/oc.sh` → `oc_desk.py` | `scripts/engine/seats/batch.py::LAUNCHER` (`_desk`) | **Covered** | Uses `published_source.stable_entry("scripts/oc.sh", origin=__file__)` so detached Desk offers re-enter `source_entry.sh` → newest local `origin/main` (`C1`) |
+| **Memory / Engine seats** | `agents/memory/<kind>.md` (`desk`, `proxy`, `claim-writer`, `engine-daily`) | `scripts/memory/seats.py::start_seat` | **Covered** | Resolves via `published_source.latest_published_root(__file__)` when `repo_root` is omitted |
+| **Claim writer** | `agents/memory/claim-extract.md` | `scripts/memory/claims.py::_start_run` | **Covered** | Resolves via `published_source.latest_published_root(__file__)` (honoring test-monkeypatched `REPO`) |
+| **Fleet optimizer** | `agents/memory/fleet-optimizer.md` | `scripts/oc_optimizer.py::fleet_prompt` | **Covered** | Resolves via `published_source.latest_published_root(__file__)` (honoring test-monkeypatched `FLEET_DOCTRINE`) |
+| **Memory defaults** | `config/memory.json` (under `~/.config/opencode-companion/memory.json`) | `scripts/memory/config.py::load` | **Covered** | Resolves via `published_source.latest_published_root(__file__)` (honoring explicit `path` or monkeypatched `DEFAULT_FILE`) |
+| **Manager App (`+ New Manager`) & CLI** | `agents/agent/manager.md` | `claude_headless.manager.compose_manager_prompt` / `compose_agy_manager_prompt` | **Pinned (`C0`)** | Tight code coupling: exact-anchor `BODY_OVERRIDES`/`AGY_MANAGER_OVERRIDES` and in-code `NATIVE_RUNTIME`/`AGY_MANAGER_RUNTIME` co-change with `manager.md` (CLI `oc.sh` launches already enter `C1`) |
+| **CLI seat launchers** | `agents/agent/<agent>.md`, `agents/AGENTS.md`, `agents/agent/conductor.md` | `claude_headless.seat_prompt` | **Pinned (`C0`)** | Same exact-anchor `apply_overrides` coupling; fresh CLI runs (`oc.sh`/`oc_seat.sh`) already start on newest local `origin/main` via `source_entry.sh` |
+| **Claude host** (`claude_host.py`) | `config/claude-headless-settings.json`, `config/claude-headless-roles.json` (fresh launches only) | `launch.py::_profile_bytes`, `launch.py::role_policy` | **Pinned (`C0`)** | Strict code/schema coupling to `ENVELOPE_REVIEWED_PROFILE_KEYS` and exact 3-field `role_policy` set (resume/fork reuse recorded `<run_dir>` bytes) |
+| **Claude host & OpenCode plugin** | `config/delete-guard.json` | `delete_guard.py::settings`, `plugins/delete-guard.ts::readMode` | **Pinned (`C0`)** | Live `mode` (`off`/`shadow`/`enforce`) is already external in `~/.local/state/opencode-companion/delete-guard/mode.json`; avoids cold materialization on the Claude host `asyncio` loop and avoids duplicating `published_source` in TypeScript |
+| **Claude host** (`claude_host.py`) | `config/claude-headless-root-search.json` | `root_search.py::configured_roots` | **Pinned (`C0`)** | Process-lifetime `_ENV` singleton invoked on every Bash/Grep/Glob on the host `asyncio` loop |
+| **Engine keeper** (`oc-engine`) | `config/delivery.toml`, `standing_roles.toml`, `switchboard_rules.toml`, `record_kinds.toml`, `conductor_loads.json` | `policy.load`, `roles.load`, `rules.load`, `kinds.load_kinds`, `conductor_forks` | **Pinned (`C0`)** | Strict closed-vocabulary validation against in-memory Python enums/grammar (`policy.load` forbids a table newer than running code) |
+| **Payload proxy** (`:4097`) | `config/allocator-providers.json`, optional `proxy/features.json` | `allocator_providers.load_provider_data`, `oc_payload_proxy.py` | **Pinned (`C0`)** | `@lru_cache`d / import-time; strict `_validate` (`allocator-providers/1`) paired with hardcoded `ROUTES` and `RETRY_DEFAULTS` |
+| **App bridges & non-Desk keeper spawns** | Child `oc.sh`, `oc_seat.sh`, `oc_usage.py` | `boom_bridge`, `backup_status`, `standing_agents`, `desk_history`, `seal_queue`, `pane_telemetry`, `claude_accounts`, `keeper.py::LAUNCHER`, `actions.py::SEAT_SH`, `handover.py`, `return_actions.py`, `conductor_forks.py` | **Pinned (`C0`)** | Executable code boundaries, not use-time data files |
+| **Phone links / Memory cap / Tripwire & external live files** | External state (`nexus-data`, `oc-scratch`, SQLite, `sentinels.toml`, `quick-worker/AGENTS.md`) | `phone_links_server`, `oc_memory_cap`, `oc_tripwire`, `quick_agent.py` | **External (N/A)** | Zero companion-repository snapshot data reads at use time; already live external state/files |
+
 ## Honest boundaries
 
-- Already-running resident processes keep their startup commit until replaced and report
+- **Live-acceptance verification:** never accept a landed change as live (nor clear its Owed
+  item) until confirming the active snapshot contains the landed commit
+  (`git merge-base --is-ancestor <commit> <active_commit>`): for server/code restarts check
+  startup `companion_source.commit` / `nexus_source.commit` on `GET /api/pane-quiet` (or the
+  component's startup readback seam in the table above); for browser-only Manager App changes
+  confirm `page_source.served_companion_commit` (or `served_nexus_commit`) and `restart_required: false`
+  on `GET /api/pane-quiet`.
+- **Local tracking-ref boundary:** "newest published" reads local `refs/remotes/origin/main`
+  with zero per-request `git fetch`. Every push from this machine (primary checkout or linked
+  worktree) updates `refs/remotes/origin/main` immediately; a merge made directly on GitHub
+  reaches local `refs/remotes/origin/main` at the next activation `--refresh` fetch (or manual
+  `git fetch origin main`).
+- Already-running resident processes keep their startup code commit until replaced and report
   that commit honestly.
 - Warm Claude host adoption retains running native Claude and Antigravity sessions with
   their original `launch.json` snapshots (`companion_source` and `quick_worker_agents_sha256`
@@ -127,7 +238,8 @@ flowchart TB
   (`~/.config/opencode-companion/*.json`), and live `quick-worker/AGENTS.md` keep their
   own identities.
 
-There is one maintained diagram for `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`).
+There is one maintained architecture document for `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`),
+carrying both the publication/loading diagram and the as-built resident use-time file-read diagram.
 The shell entry adapters above are documented here because the Cartographer map tracks
-Python and TypeScript AST symbols. The dynamic beacon slice (`opc-runtime-code`) marks the
-29 curated Python/TypeScript selection, loading, installation and readback entry points.
+Python, JavaScript and TypeScript AST symbols. The dynamic beacon slice (`opc-runtime-code`) marks the
+47 curated Python/JavaScript/TypeScript selection, loading, installation, use-time read and readback entry points.

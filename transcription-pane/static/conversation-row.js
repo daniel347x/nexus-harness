@@ -51,7 +51,7 @@
   //   id=opc-conversation@projectEvent,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=The one pure browser row projection: server C2 semanticKind/prose verbatim when present, a line-for-line mirror of conversation_rows otherwise; today's desktop facts plus prose/thinking/call availability, live item and call stars, display policy and round facts; no DOM, storage or network.,
+  //   comment=The one pure browser row projection: server C2 semanticKind/prose verbatim when present, a line-for-line mirror of conversation_rows otherwise; today's desktop facts plus prose/thinking/call availability, live item and call stars, display policy (folding empty tool-result user and metadata frames silently) and round facts; no DOM, storage or network.,
   // ]
   function projectEvent(record, descriptor) {
     const result = record.kind === 'result';
@@ -99,7 +99,7 @@
     const display = {
       markdown:prosaic && record.partial !== true,
       copy:!result && prosaic && typeof record.text === 'string' && !!record.text.trim(),
-      silent:empty && record.kind === 'user' && facts.toolResults !== 0,
+      silent:empty && ((record.kind === 'user' && facts.toolResults !== 0) || (record.kind === 'metadata' && facts.toolResults > 0)),
       role:empty ? 'flag' : result ? 'receipt' :
         semanticKind === 'user' ? 'user' : semanticKind === 'meta' ? 'meta' : semanticKind === 'toolCarrier' ? 'toolCarrier' :
         semanticKind === 'assistant' ? 'assistant' : semanticKind === 'task' ? 'task' : 'other',

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 import copy
+import uuid
 
 import pytest
 
 import oc_agy
+import oc_backend
 import oc_seat
 from test_neon_manager_cli import EID, EID2, ManagerHost, manager_record
 from test_oc_doorbells import Host
@@ -22,6 +24,8 @@ def test_native_fork_prompt_and_launch_doctrine_reuse_the_shared_worker_contract
     assert "native subagent and swarm tools unused" in prompt and "tracked background" in prompt
     assert "role worker, Antigravity" in prompt and "[ap:NATIVE99]" in prompt
     assert "Never run it, or any `--fork-self`, again" in prompt
+    assert "A reading plan is commentary, not a final answer" in prompt
+    assert "make its tool calls in the same turn" in prompt
     assert "the Claude Manager conversation" not in prompt and "In one Bash call" not in prompt
     doctrine = oc_seat.launch_doctrine(sid=EID2, session="260", title="Check the route",
                                       forklift=False, bell="auto", runtime="antigravity")
@@ -75,7 +79,191 @@ def test_native_manager_fork_bell_uses_existing_socketless_turn_reply_wait(monke
 
     monkeypatch.setattr(oc_agy, "wait_turn", wait)
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=1, caller=None) == 0
-    assert waited[0][0] == EID2 and waited[0][1]["max_s"] == 1
+    assert waited[0][0] == EID2 and waited[0][1]["max_s"] == pytest.approx(1, abs=0.1)
+
+
+@pytest.mark.parametrize("reply", [
+    "**Reading plan (Round 1):**\nRead the map, then the code.",
+    "[ap:RESULT99]\nROUTE: PROCEED\nWorker: native worker",
+    "ROUTE: PROCEED\nWorker: native worker\nPrograms:\n- none · No program was needed.",
+    "[ap:RESULT99]\n**Reading plan:**\nI will read the map and report later.",
+    "[ap:RESULT99]\nROUTE: PROCEED\nWorker: native worker\nPrograms:\n",
+])
+def test_native_bell_rejects_prose_or_incomplete_report_headers(monkeypatch, native_bell, capsys, reply):
+    def wait(eid, **kwargs):
+        kwargs["result_text"].append(reply)
+        return 0
+    monkeypatch.setattr(oc_agy, "wait_turn", wait)
+    host = ManagerHost(manager_record(id=EID2, execution_id=EID2,
+                                     hook_coverage={"state": "observed", "counts": {"PreToolUse": 1}}))
+    monkeypatch.setattr(oc_agy, "connect", lambda: host)
+    assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=1, caller=None) == 4
+    assert not host.sent and "fork done" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("body", [
+    "\nThe quick program is running.\n\nROUTE: PROCEED+NOTE\nComparison.\nWorker: native worker\n",
+    "\nThe independent audit is running. Its answer will arrive when the program stops.\n",
+    "ROUTE: PROCEED\n",
+])
+def test_native_bell_accepts_narrative_reports_with_optional_metadata(monkeypatch, native_bell, body):
+    report = "[ap:RESULT99]\n" + body + "\nPrograms:\n- none · The fork completed the job itself."
+
+    def wait(eid, **kwargs):
+        kwargs["result_text"].append(report)
+        return 0
+    monkeypatch.setattr(oc_agy, "wait_turn", wait)
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: pytest.fail("a reported fork needs no continuation"))
+    assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=1, caller=None) == 0
+
+
+@pytest.mark.parametrize("followup", ["report", "another plan", "still running"])
+def test_zero_tool_native_fork_gets_one_receipt_keyed_continue_then_an_honest_bell(
+        monkeypatch, native_bell, capsys, followup):
+    host = ManagerHost(manager_record(
+        id=EID2, execution_id=EID2, labels={"kind": "fork", "fork_source": "manager"},
+        hook_coverage={"state": "observed", "counts": {"PreToolUse": 0}},
+        delivery={"required_incomplete": False, "complete": True, "results": []},
+        last_input_uuid=str(uuid.uuid4())))
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
+    waits = []
+
+    def wait(eid, **kwargs):
+        waits.append(kwargs)
+        if len(waits) == 1:
+            kwargs["result_text"].append("**Reading plan (Round 1):**")
+        elif followup == "still running":
+            return 2
+        else:
+            kwargs["result_text"].append(native_bell if followup == "report" else "Another reading plan.")
+        return 0
+    monkeypatch.setattr(oc_agy, "wait_turn", wait)
+    expected = {"report": 0, "another plan": 4, "still running": 2}[followup]
+    assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == expected
+    assert len(host.sent) == 1 and len(waits) == 2
+    assert host.sent[0]["only_if_idle"] is True
+    assert waits[1]["message_uuid"] == host.sent[0]["message_uuid"]
+    output = capsys.readouterr().out
+    assert output.count("continuing once") == 1 and "✅" not in output
+    assert ("fork done:" in output) == (followup == "report")
+    if followup != "report":
+        # Re-arming follows the existing continuation instead of treating its receipt as attention.
+        waits.clear()
+        assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == expected
+        assert len(host.sent) == 1 and len(waits) == 2
+        assert waits[1]["message_uuid"] == host.sent[0]["message_uuid"]
+
+
+@pytest.mark.parametrize("outcome", ["reported", "pending", "another plan"])
+def test_native_rearm_follows_admitted_continuation_after_collecting_an_older_plan(
+        monkeypatch, native_bell, outcome):
+    continuation = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{EID2}:manager fork plan continuation"))
+    host = ManagerHost(manager_record(
+        id=EID2, execution_id=EID2, labels={"kind": "fork", "fork_source": "manager"},
+        hook_coverage={"state": "observed", "counts": {"PreToolUse": 0}},
+        last_input_uuid=continuation))
+    host.receipts[(EID2, continuation)] = {"status": "accepted", "completed": False}
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
+    waited = []
+
+    def wait(eid, **kwargs):
+        waited.append(kwargs["message_uuid"])
+        if kwargs["message_uuid"] is None:
+            kwargs["result_text"].append("**Reading plan (Round 1):**")
+            return 0
+        assert kwargs["message_uuid"] == continuation
+        if outcome == "pending":
+            return 2
+        kwargs["result_text"].append(native_bell if outcome == "reported" else "Another reading plan.")
+        return 0
+    monkeypatch.setattr(oc_agy, "wait_turn", wait)
+    assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == {
+        "reported": 0, "pending": 2, "another plan": 4,
+    }[outcome]
+    assert waited == [None, continuation] and host.sent == []
+
+
+def test_targeted_native_turn_wait_does_not_collect_an_older_settled_card(monkeypatch, capsys):
+    host = ManagerHost(manager_record(
+        id=EID2, execution_id=EID2, last_input_uuid=str(uuid.uuid4()),
+        delivery={"required_incomplete": False, "complete": True, "results": []}))
+    mid = str(uuid.uuid4())
+    monkeypatch.setattr(oc_agy, "_turn_end", lambda *a, **k: SimpleNamespace(phase="done"))
+    clock = [0]
+    reply = {"completed": False, "text": None}
+    monkeypatch.setattr(oc_agy, "turn_reply", lambda h, eid, target: reply.copy())
+
+    def sleep(seconds):
+        clock[0] += seconds
+        reply.update(completed=True, text="The requested turn's reply.")
+    final = []
+    assert oc_agy.wait_turn(EID2, host=host, max_s=10, message_uuid=mid, result_text=final,
+                            sleep=sleep, clock=lambda: clock[0]) == 0
+    assert final == ["The requested turn's reply."] and clock[0] == 5
+    assert "✅" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("reported", [False, True])
+def test_native_bell_uses_real_turn_wait_without_an_early_success_announcement(
+        monkeypatch, native_bell, capsys, reported):
+    mid = str(uuid.uuid4())
+    host = ManagerHost(manager_record(
+        id=EID2, execution_id=EID2, last_input_uuid=mid,
+        labels={"fork_source": "manager"}, hook_coverage={"state": "observed", "counts": {"PreToolUse": 1}},
+        delivery={"complete": True, "required_incomplete": False, "results": []}))
+    host.replies[(EID2, mid)] = {"completed": True,
+                                "text": native_bell if reported else "**Reading plan (Round 1):**"}
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
+    monkeypatch.setattr(oc_agy, "_owned_watches", lambda _: 0)
+    assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=0, caller=None) == (0 if reported else 4)
+    output = capsys.readouterr().out
+    assert "✅" not in output and f"{EID2} done" not in output
+    assert ("fork done:" in output) == reported
+
+
+def test_real_native_turn_wait_continues_plan_only_fork_to_its_report(monkeypatch, native_bell, capsys):
+    mid = str(uuid.uuid4())
+    host = ManagerHost(manager_record(
+        id=EID2, execution_id=EID2, last_input_uuid=mid,
+        labels={"kind": "fork", "fork_source": "manager"},
+        hook_coverage={"state": "observed", "counts": {"PreToolUse": 0}},
+        delivery={"complete": True, "required_incomplete": False, "results": []}))
+    host.replies[(EID2, mid)] = {"completed": True, "text": "**Reading plan (Round 1):**"}
+    original = host.call
+
+    def call(method, **params):
+        answer = original(method, **params)
+        if params.get("operation") == "send":
+            host.replies[(EID2, params["message_uuid"])] = {"completed": True, "text": native_bell}
+            host.records[EID2]["hook_coverage"]["counts"]["PreToolUse"] = 3
+        return answer
+    host.call = call
+    monkeypatch.setattr(oc_agy, "connect", lambda **kw: host)
+    monkeypatch.setattr(oc_agy, "_owned_watches", lambda _: 0)
+    assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == 0
+    assert len(host.sent) == 1
+    output = capsys.readouterr().out
+    assert output.count("continuing once") == 1 and output.count("fork done:") == 1
+    assert f"✅ {EID2} done" not in output and native_bell in output
+
+
+def test_claude_final_text_collection_leaves_report_success_to_the_fork_bell(monkeypatch):
+    import oc_claude
+    from seat_turn import TurnEnd
+    eid = "cc-12345678-1234-4234-8234-123456789abc"
+    record = {"labels": {"fork_source": "manager"}, "generation": 1}
+    monkeypatch.setattr(oc_claude, "_read_turn", lambda *a, **k: TurnEnd(
+        "done", evidence={"record": record, "result": {"result": "A reading plan."}}))
+    monkeypatch.setattr(oc_claude, "describe", lambda _: "test worker")
+    monkeypatch.setattr(oc_claude, "_quota", lambda *a: "Quota fixture.")
+    monkeypatch.setattr(oc_claude, "fork_cache", lambda _: None)
+    monkeypatch.setattr(oc_claude, "fork_notice_line", lambda _: None)
+    monkeypatch.setattr(oc_claude, "_escalation_lines", lambda *a: [])
+    monkeypatch.setattr(oc_claude, "_result_lines", lambda *a: [])
+    output, final = [], []
+    assert oc_claude.wait(eid, host=object(), max_s=0, out=output.append, result_text=final) == 0
+    assert final == ["A reading plan."]
+    assert "turn ended" in output[0] and "✅" not in output[0] and "done" not in output[0]
 
 
 def test_native_fork_wait_preserves_the_existing_running_rearm_and_handover_codes(monkeypatch, native_bell, capsys):
@@ -147,6 +335,21 @@ def test_public_native_manager_fork_reuses_transport_packet_result_and_one_call_
     with pytest.raises(SystemExit, match="already made or attempted"):
         oc_seat.start_manager_fork(title=rig.title, row="IMPL.repair", environ=rig.env)
     assert len(rig.forks) == 1 and rig.dropped == []
+
+
+def test_native_manager_fork_normalizes_unsupported_inherited_effort(native_manager_start, capsys):
+    rig = native_manager_start
+    rig.host.records[EID]["effort"] = "high"
+    oc_seat.start_manager_fork(title=rig.title, row="IMPL.repair", environ=rig.env)
+    assert rig.forks[0][1]["effort"] == "xhigh"
+    assert "inherited thinking level 'high'" in capsys.readouterr().out
+
+
+def test_native_manager_fork_preserves_explicit_unsupported_variant_refusal(native_manager_start):
+    rig = native_manager_start
+    with pytest.raises(oc_backend.SeatError, match="thinking level 'high'.*not supported"):
+        oc_seat.start_manager_fork(title=rig.title, row="IMPL.repair", variant="high", environ=rig.env)
+    assert rig.forks == [] and rig.sends == []
 
 
 def test_native_original_title_mismatch_never_launches(native_manager_start):

@@ -39,7 +39,7 @@
     "default": 40,
     "6h": 120,
     "daily": 60,
-    "library": 60,
+    "library": 180,
     "verify": 90
   },
   "daily_lock_wait_seconds": 900,

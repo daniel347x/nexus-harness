@@ -180,7 +180,9 @@ def test_superseding_and_id_allocation_share_one_commit(env):
         "memory/claims/audits-and-findings.md", "memory/claims/fixing.md"]
 
 
-def test_claim_ids_follow_recovered_intent_without_reusing_or_losing_claims(env, monkeypatch, capsys):
+def test_claim_ids_follow_recovered_request_without_reusing_or_losing_claims(env, monkeypatch, capsys):
+    from memory import gitwriter
+
     assert add(env, draft()) == 0
     before = env.repo.head()
     original_add = Repo.add
@@ -194,9 +196,8 @@ def test_claim_ids_follow_recovered_intent_without_reusing_or_losing_claims(env,
         with pytest.raises(RuntimeError, match="simulated crash"):
             add(env, draft(heading="Interrupted claim in the existing topic"),
                 draft(topic="recovered-topic", heading="Interrupted claim in a new topic"))
-    intent = Path(env.cfg["state_dir"]) / "git-intent.json"
-    assert json.loads(intent.read_text())["paths"] == [
-        "memory/claims/audits-and-findings.md", "memory/claims/recovered-topic.md"]
+    active = gitwriter.list_requests(Path(env.cfg["state_dir"]))["active"]
+    assert len(active) == 1 and active[0]["state"] == "pending" and active[0]["kind"] == "claim"
     assert env.repo.head() == before
     assert [item["id"] for item in contents(env)] == ["CLM-20261202-001"]
     capsys.readouterr()
@@ -206,11 +207,11 @@ def test_claim_ids_follow_recovered_intent_without_reusing_or_losing_claims(env,
     data = json.loads(capsys.readouterr().out)
     recovered = env.repo.git("rev-parse", "HEAD^").strip()
     assert env.repo.git("rev-parse", f"{recovered}^").strip() == before
-    assert env.repo.git("show", "-s", "--format=%s", recovered).strip() == "memory · recovered · 2 files"
     recovered_claims = [
         item
         for rel in ("memory/claims/audits-and-findings.md", "memory/claims/recovered-topic.md")
         for item in formats.parse_topic_file(env.repo.git("show", f"{recovered}:{rel}"))["claims"]
+        if item["id"] != "CLM-20261202-001"
     ]
     recovered_ids = {item["id"] for item in recovered_claims}
     new_ids = [item["id"] for item in data["written"]]
@@ -221,7 +222,7 @@ def test_claim_ids_follow_recovered_intent_without_reusing_or_losing_claims(env,
         f"CLM-20261202-{n:03d}" for n in range(1, 6)]
     assert {item["id"]: item for item in final if item["id"] in recovered_ids} == {
         item["id"]: item for item in recovered_claims}
-    assert not intent.exists()
+    assert gitwriter.list_requests(Path(env.cfg["state_dir"]))["active"] == []
 
 
 def test_inventory_and_ids_ignore_uncommitted_files(env):
@@ -445,7 +446,7 @@ def test_run_files_first_message_agents_and_own_id(env, monkeypatch, capsys):
     assert "--parent-seat " + record["session"] in prompt
     assert "quick-ds41ollama-flash" in prompt and "quick-haiku55-high" in prompt
     assert "[ap:U3KYEY]" in prompt
-    assert str(claims.REPO / "scripts/oc.sh") in prompt
+    assert str(claims.stable_entry("scripts/oc.sh", origin=claims.__file__)) in prompt
     assert "mem claim add --run " + data["run"] in prompt
     assert "mem claims horizon --run " + data["run"] in prompt
     assert "mem claims finish --run " + data["run"] in prompt

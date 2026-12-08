@@ -209,3 +209,152 @@ def test_the_step_tells_turn_ends_from_cards_and_writes_opencode_cards():
     assert sc.phase(sc.from_meta_row(row, index_identity="i")) == "done" and row["facts"]["card1"]["runtime"] == "opencode"
     neon = index.session(meta.store, agy)["facts"]
     assert neon["card1"]["turn"]["state"] == "idle" and neon["context"] == {"used": 12, "window": 100}
+
+
+def test_flat_only_production_claude_row_ingests_through_meta_without_unknown():
+    """DR-111 Condition 2 (H2.1-wire 226d22d8 / [ap:W43TUI]): real flat-only production Claude Catalog rows (derived by
+    catalog.cards.derive + catalog.questions._card_row with the five flat currency keys and NO nested 'card' key) ingest
+    through session_card.from_claude_row and merged Meta without reading UNKNOWN, while stale record_rowid != session_rowid
+    still reads UNKNOWN (FA-5.2) and a real agy_reads.tombstone_card reads ended/gone."""
+    import json
+    from claude_headless import agy_reads
+    from claude_headless.catalog import cards as cat_cards, questions as cat_questions
+    from engine.meta import _antigravity_row, _claude_row
+    from engine.meta.feeds import HostAntigravity, MemoryAntigravity
+
+    def flat_claude(sid: str, *, busy: bool, version: int, record_rowid: int, session_rowid: int,
+                    role: str = "manager", title: str = "Manager-Session-377") -> dict:
+        rec = copy.deepcopy(part2.CLAUDE_BASE)
+        rec.update(
+            id=sid, execution_id=sid, role=role, owner="host", state="ready",
+            native_session_state="running" if busy else "idle",
+            busy=busy, labels={"title": title, "kind": role},
+        )
+        live = (1, None if busy else T0 - 10, 0, 0)
+        cols, body = cat_cards.derive(rec, live=live)
+        entry = {
+            "version": version, "record_rowid": record_rowid, "resident": cols["resident"],
+            "settled_at": cols["settled_at"], "card": json.dumps(body),
+        }
+        row = cat_questions._card_row(entry, session_rowid)
+        row["writer"] = {"tick_age_ms": 120.0, "stalled": False}
+        assert "card" not in row, "production Catalog row must be flat-only (no nested 'card' key)"
+        assert set(cat_questions.CURRENCY).issubset(row.keys())
+        return row
+
+    mgr_id = "cc-501a72a0-dd4a-4e74-afbe-02c605a47e4e"
+    cond_id = "cc-599f6be4-1def-4591-9e94-8ea8925bb631"
+    stale_id = "cc-99999999-1def-4591-9e94-8ea8925bb699"
+    mgr_flat = flat_claude(mgr_id, busy=False, version=101, record_rowid=501, session_rowid=501,
+                           role="manager", title="Manager-Session-377")
+    cond_flat = flat_claude(cond_id, busy=True, version=102, record_rowid=502, session_rowid=502,
+                            role="conductor", title="[ap:2250HK]-010")
+    stale_flat = flat_claude(stale_id, busy=False, version=103, record_rowid=503, session_rowid=504,
+                             role="worker", title="stale card")
+
+    # 1. Direct adapter check on strictly flat-only rows
+    assert sc.phase(sc.from_claude_row(mgr_flat, store_identity="live-store")) == "done"
+    assert sc.phase(sc.from_claude_row(cond_flat, store_identity="live-store")) == "running"
+    stale_c1 = sc.from_claude_row(stale_flat, store_identity="live-store")
+    assert stale_c1["writer"]["behind"] is True and sc.phase(stale_c1) == "unknown"
+
+    # 2. Through merged Meta step + indexed + fresh reads using a strictly flat-only feed double
+    class FlatOnlyClaudeFeed:
+        def __init__(self, rows: dict[str, dict]):
+            self.rows = rows
+
+        def changes(self, since, limit):
+            items = [r for r in self.rows.values() if since is None or r["version"] > int(since)]
+            items.sort(key=lambda r: r["version"])
+            return {"rows": items[:limit], "version": max((r["version"] for r in self.rows.values()), default=0),
+                    "store": "live-store", "has_more": False}
+
+        def session(self, sid: str):
+            return copy.deepcopy(self.rows.get(sid))
+
+        def select(self, by: str, value: str):
+            return [copy.deepcopy(r) for r in self.rows.values() if r.get(by) == value]
+
+        def inputs(self, sid, seen, newest, *, after=None):
+            return [], True
+
+    agy_id = "agy-12345678-1234-4123-8123-123456789abc"
+    tomb = agy_reads.tombstone_card({
+        "execution_id": agy_id, "host_uuid": agy_id[4:], "native_session_id": "nat-tomb", "generation": 1,
+        "owner": "gone", "occupied": False, "state": "exited", "own_turn": "idle", "fully_idle": True,
+        "labels": {"title": "vanished neon", "kind": "seat"}, "created_at": T0 - 200, "updated_at": T0 - 100,
+        "forgotten": {"at": T0 - 50, "decider": {"kind": "history", "ref": "prune"}, "pending": False},
+    })
+    tomb_row = {**tomb, "id": agy_id, "version": 7, "card_version": 7, "card_pending": False}
+    assert rules.reading(_antigravity_row(tomb_row, store_identity="live-store")["facts"]["card1"]) == "ended"
+    assert rules.turn_ended(_antigravity_row(tomb_row, store_identity="live-store")["facts"]["card1"]) == "gone"
+
+    flat_rows = {mgr_id: mgr_flat, cond_id: cond_flat, stale_id: stale_flat}
+    feeds = {
+        "claude": FlatOnlyClaudeFeed(flat_rows),
+        "opencode": MemoryOpenCode(),
+        "antigravity": HostAntigravity(host=MemoryAntigravity()),
+        "journal": MemoryJournal(),
+        "records": MemoryRecords(),
+    }
+    meta = Meta(Store.memory(), None, feeds=feeds, clock=lambda: T0)
+    assert meta.step(T0)["errors"] == []
+    assert meta.session(mgr_id).state.value == "idle"
+    assert meta.session(cond_id).state.value == "busy"
+    assert meta.session(stale_id).state.value == "UNKNOWN"
+    assert meta.session(mgr_id, fresh=True).state.value == "idle"
+    assert meta.session(cond_id, fresh=True).state.value == "busy"
+    batch = meta.sessions([mgr_id, cond_id, stale_id], fresh=True)
+    assert {k: v.state.value for k, v in batch.items()} == {mgr_id: "idle", cond_id: "busy", stale_id: "UNKNOWN"}
+    assert _claude_row(mgr_flat, store_identity="live-store")["busy"] == 0
+
+
+def test_socket_fresh_overlay_uses_card1_for_gone_and_opencode_workers():
+    """U06-L2 + E2.1 reconciliation: Meta.socket(fresh=True) writes a gone card1 when an indexed session disappears from
+    an ok backend (so _reading reads ended rather than stale indexed card1) and observes fresh OpenCode card1 via
+    port.card on socket/session cold reads so live OpenCode workers never degrade to UNKNOWN."""
+    from engine.meta.feeds import HostAntigravity, MemoryAntigravity
+    from engine.seats import Seats, address as addr_mod
+
+    sock = "[ap:SOCKOC]"
+    oc_live = "ses_oc_live_socket_1"
+    oc_cold = "ses_oc_cold_socket_2"
+    agy_gone = "agy-88888888-0000-4000-8000-000000000088"
+    oc_feed = MemoryOpenCode([
+        {"id": oc_live, "title": "OC live worker", "time": {"created": (T0 - 50) * 1000, "updated": T0 * 1000},
+         "metadata": {"kind": "seat", "socket": sock}},
+    ])
+    agy_host = MemoryAntigravity()
+    agy_host.put(agy_gone, socket=sock, created=T0 - 10, phase="done", busy=False,
+                 owner="owned", occupied=True, labels={"title": "Neon newer", "socket": sock})
+    feeds = {
+        "claude": MemoryClaude(),
+        "opencode": oc_feed,
+        "antigravity": HostAntigravity(host=agy_host),
+        "journal": MemoryJournal(),
+        "records": MemoryRecords(),
+    }
+    store = Store.memory()
+    seats = Seats(store)
+    meta = Meta(store, seats, feeds=feeds, clock=lambda: T0)
+    assert meta.step(T0)["errors"] == []
+
+    # Live OpenCode worker indexed on socket: fresh socket read keeps real card1 (never UNKNOWN)
+    sv_both = meta.socket(sock, fresh=True)
+    by_sid = {s.id: s.state for s in sv_both.sessions}
+    assert by_sid[oc_live] == "idle" and by_sid[agy_gone] == "idle"
+
+    # Vanished newer Neon worker: overlay marks gone card1 -> reads ended, never stale idle
+    del agy_host.cards[agy_gone]
+    sv_after = meta.socket(sock, fresh=True)
+    by_sid_after = {s.id: s.state for s in sv_after.sessions}
+    assert by_sid_after[agy_gone] == "ended" and by_sid_after[oc_live] == "idle"
+
+    # Cold unindexed OpenCode worker: socket(fresh=True) and cold session() both build card1 -> LIVE, not UNKNOWN
+    sock2 = "[ap:SOCKC2]"
+    oc_feed.write({"id": oc_cold, "title": "OC cold", "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                   "metadata": {"kind": "seat", "socket": sock2}})
+    oc_feed.busy.add(oc_cold)
+    res = seats.resolve(f"socket:{sock2}", meta=meta, fresh=True)
+    assert res.status == addr_mod.ResolveStatus.LIVE and res.session == oc_cold
+    assert meta.session(oc_cold).state.value == "busy"

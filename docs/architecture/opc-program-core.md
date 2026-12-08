@@ -152,8 +152,8 @@ flowchart LR
     WQ -->|"new for 24 h, hold_orphaned: keeper, orphaned:24h"| HOST
     WQ -->|"OpenCode item at its deadline: OpenCode's own abort, keeper final:reason"| OC["OpenCode service"]
     WQ -->|"stay ends or dan / owner / steer / todo reaches 7 days<br/>cause still indexed"| WQ
-    K --> HOUR["Hourly housekeeping"]
-    HOUR --> PRUNE["index.prune: quiet session rows"]
+    K --> HOUR["Stepped housekeeping: one step or piece per pass (P3 E3.2)"]
+    HOUR --> PRUNE["index.prune_step: <=500 of <=2,000 indexed quiet sessions"]
     HOUR --> HIST["_history_facts: session.captured and session.forgotten, decider history"]
     HOUR --> RK
 ```
@@ -264,13 +264,18 @@ The SQLite store uses WAL and `synchronous=FULL`; `Store.write` commits its
 transaction. The kind tables survive `meta rebuild`. Every session row written
 takes the next version of one store-wide sequence, and the index carries an
 identity that is new after a drop, so `index.session_changes` is a feed a reader
-can follow and must reset on a new identity. Hourly index pruning removes quiet
-session rows older than thirty days when their program is absent or its stored
-status is neither `running` nor `halted`. The SQL does not additionally check
-native phase or archived state. Engine events have a thirty-day window. Neither
-operation reaps native sessions. Durable kinds and retype history have no automatic
-retention deletion here. Per-program diary and shape files are rebuildable exports,
-not decision inputs.
+can follow and must reset on a new identity. Index pruning runs in bounded steps (P3 E3.2), at most one step or hourly piece per
+keeper pass: `index.prune_step` examines at most 2,000 entries of the expression index
+on `COALESCE(recency, created, 0)` in `(age, rowid)` order and deletes at most 500 quiet
+session rows older than thirty days whose program is absent or neither `running` nor
+`halted`, judged inside the deleting transaction; the scan restarts from the oldest key
+when it reaches its end and sleeps an hour after a zero-delete cycle. The SQL does not
+additionally check native phase or archived state. Engine events (30 days), settled
+once-only records, deliveries and recoveries (7 days) follow the same 500-of-2,000
+stepped rule. Neither operation reaps native sessions. Durable kinds and retype history
+have no automatic retention deletion here; Meta's hourly kinds-and-carriers writes commit
+in 500-row `ap`-ordered steps over one hourly snapshot's compact carrier map. Per-program
+diary and shape files are rebuildable exports, not decision inputs.
 
 Sources: `scripts/engine/keeper.py:Keeper.run_pass,run,_housekeeping`;
 `scripts/engine/meta/__init__.py:Meta.step,_plan,_parked,_forgotten_outside_history,_history_facts,_records,_read_children,_read_socket,_judge_landing,_reattribute,_rebind,_rehydrate,_fresh_program,claims,admit_holds,housekeeping,_close_fact,_socket_legs`;
@@ -393,7 +398,8 @@ makes comes from the session's `card/1` (P3 E2.1): `rules.reading` and
 whose episode failed, and `waiting` for a done session that owns open watches (their
 count from the Switchboard's one reader, `owned_watch_counts`, kept beside a host card as
 `facts.watched`; an OpenCode card carries it itself).
-Claude's and Neon's cards ride on their feeds' rows through part 2's adapters;
+Claude's flat Catalog card rows (H1 R4 + H2.1-wire) and Neon's stored cards ride on
+their feeds' rows through part 2's adapters (`from_claude_row`, `from_neon_body`);
 OpenCode's is written by Program Core's card writer (`opencode.observe`, which a
 waiter's `oc_seat.wait_phase` shares) and stored as the row's `facts.card1`. Every runtime's start that names a socket stamps
 `oc_landing.result_boundary` on the input it sends, its id chosen before the send:
@@ -413,11 +419,6 @@ Not built yet, and so not drawn above as behaviour:
   interface would follow, and `meta_cursors.opencode.at` its OpenCode age bound.
 - **Host items activate with H2.** The watch intake and census verbs are built and
   additive on older cards with no items.
-- **No `card/1` on host cards until H2's warm restart.** Until then every Claude and
-  Neon card reads `UNKNOWN` (pending, behind its record or without `card1`), which is
-  why Meta on `card/1` activates with H2. The Catalog answers Claude's card rows flat
-  (H1 R4), and the merged `session_card.from_claude_row` can read them. H2 readiness
-  and the production flat-only integration proof remain activation requirements.
 
 The existing source still does not join exact native completion, a complete socket
 Result revision, Program Core ingestion and conversation archive / row durability

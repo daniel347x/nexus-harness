@@ -43,11 +43,13 @@ from contextlib import closing
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 import statistics
 import threading
 import time
+import weakref
 from usage_db_store import totals_source
 
 SCHEMA = 1
@@ -276,18 +278,22 @@ class Directory:
             else:
                 self.lines_note = (f"the ledger's line labels carry rules {', '.join(found)}; "
                                    f'this pane reads rules {lines.LINES_VERSION}')
-        row = 'r.row_code' if 'session_rows' in have else 's.stamp_row'
+        use_read_table = 'session_rows_read' in have
+        row = ('coalesce(s.stamp_row, r.code)' if use_read_table
+               else 'r.row_code' if 'session_rows' in have else 's.stamp_row')
         labels = ('l.program_shape, l.launched_quick, l.line, l.line_basis, l.serves, l.kind, l.component'
                   if self.lines_ok else 'NULL, NULL, NULL, NULL, NULL, NULL, NULL')
         sql = (f'SELECT s.id, s.backend, s.program_root, s.stamp_program, p.kind, p.name, s.seat_role, s.title, '
                f's.parent_session, s.stamp_launcher, s.first_call, s.last_call, s.model, {row}, {labels} '
                'FROM sessions s LEFT JOIN programs p ON p.id = s.program_root '
-               + ('LEFT JOIN session_rows r ON r.session_id = s.id ' if 'session_rows' in have else '')
+               + ('LEFT JOIN session_rows_read r ON r.session_id = s.id ' if use_read_table
+                  else 'LEFT JOIN session_rows r ON r.session_id = s.id ' if 'session_rows' in have else '')
                + ('LEFT JOIN session_lines l ON l.session_id = s.id' if self.lines_ok else ''))
         raw = conn.execute(sql).fetchall()
         forks = {usage._fork_id(r[2]) for r in raw} - {None}
         self.links = usage.forklift_programs(conn, forks) if 'programs' in have else {}
         self.sessions, self.shapes, self.root_names, self.attached = {}, {}, {}, 0
+        self._by_program = collections.defaultdict(list)
         for (sid, backend, root, stamp_program, pkind, pname, role, title, parent, launcher, first, last, model, code,
              shape, quick, line, basis, serves, kind, component) in raw:
             program = usage._program(root, stamp_program, pkind)
@@ -309,17 +315,21 @@ class Directory:
                 'title': title, 'parent': parent, 'first': first, 'last': last, 'model': model, 'shape': shape,
                 'grown': bool(quick) and shape == 'full', 'line': line, 'basis': basis, 'serves': serves,
                 'kind': kind or 'unknown', 'component': component}
+            self._by_program[program].append(sid)
         self.unknown = {'id': None, 'program': 'lane:unattributed', 'via': None, 'root': None, 'backend': None,
                         'role': None, 'row': None, 'title': None, 'parent': None, 'first': None, 'last': None,
                         'model': None, 'shape': None, 'grown': False, 'line': None, 'serves': None,
                         'basis': 'no session row in the ledger', 'kind': 'unknown', 'component': None}
+        self._daily_life = {}
         if 'daily' in have:
             # Sessions stay whole. Resolve a retired ownership root through the
             # same current directory as its live suffix, not a frozen UI lane.
             representatives = {(e['root'], e['role'] or ''): e for e in self.sessions.values()}
-            for root, role, first, last in conn.execute(
-                    'SELECT program_root,seat_role,min(first_call),max(last_call) FROM daily '
-                    'WHERE calls>0 GROUP BY program_root,seat_role'):
+            daily_tok = ('coalesce(input_uncached,0)+coalesce(cache_read,0)+coalesce(cache_write,0)'
+                         '+coalesce(output,0)+coalesce(reasoning,0)')
+            for root, role, first, last, trips, tokens in conn.execute(
+                    f'SELECT program_root,seat_role,min(first_call),max(last_call),sum(calls),sum({daily_tok}) '
+                    'FROM daily WHERE calls>0 GROUP BY program_root,seat_role'):
                 sid = 'daily:' + json.dumps([root, role], ensure_ascii=False, separators=(',', ':'))
                 original = representatives.get((root, role)) or representatives.get((root or None, role)) or self.unknown
                 e = dict(original)
@@ -327,25 +337,102 @@ class Directory:
                          line=None, basis=HISTORY_NOTE, kind='unknown', component=None, row=None,
                          title=HISTORY_NOTE, parent=None, model=None)
                 self.sessions[sid] = e
-        self._life = None
+                prog = e['program']
+                slot = self._daily_life.get(prog)
+                if slot is None:
+                    self._daily_life[prog] = [trips or 0, tokens or 0, first, last]
+                else:
+                    slot[0] += trips or 0
+                    slot[1] += tokens or 0
+                    if first is not None:
+                        slot[2] = first if slot[2] is None else min(slot[2], first)
+                    if last is not None:
+                        slot[3] = last if slot[3] is None else max(slot[3], last)
+        self._life = {}
+        self._life_done = set()
+        self._life_all = False
+        self._ghosts = None
         self.marks = self._marks(conn) if 'quota_readings' in have else {}
 
     def entry(self, sid):
         return self.sessions.get(sid) or self.unknown
 
-    def life(self, conn):
-        """Exact lifetime totals from the daily-plus-detail seam; read once per build, on first need."""
-        if self._life is None:
-            life = collections.defaultdict(lambda: [0, 0, None, None])
-            for sid, trips, tokens, first, last in conn.execute(
-                    f'SELECT c.session_id, sum(c.call_count), sum({TOKENS}), min(c.first_call), max(c.last_call) '
-                    f'FROM {totals_source(conn)} c GROUP BY c.session_id'):
-                slot = life[self.entry(sid)['program']]
-                slot[0] += trips
+    def _merge_life_rows(self, target, rows):
+        for sid, trips, tokens, first, last in rows:
+            prog = self.entry(sid)['program']
+            slot = target.get(prog)
+            if slot is None:
+                target[prog] = [trips or 0, tokens or 0, first, last]
+            else:
+                slot[0] += trips or 0
                 slot[1] += tokens or 0
-                slot[2] = first if slot[2] is None else min(slot[2], first)
-                slot[3] = last if slot[3] is None else max(slot[3], last)
-            self._life = dict(life)
+                if first is not None:
+                    slot[2] = first if slot[2] is None else min(slot[2], first)
+                if last is not None:
+                    slot[3] = last if slot[3] is None else max(slot[3], last)
+
+    def _merge_daily_life(self, target, programs=None):
+        for prog, dslot in self._daily_life.items():
+            if programs is not None and prog not in programs:
+                continue
+            slot = target.get(prog)
+            if slot is None:
+                target[prog] = list(dslot)
+            else:
+                slot[0] += dslot[0]
+                slot[1] += dslot[1]
+                if dslot[2] is not None:
+                    slot[2] = dslot[2] if slot[2] is None else min(slot[2], dslot[2])
+                if dslot[3] is not None:
+                    slot[3] = dslot[3] if slot[3] is None else max(slot[3], dslot[3])
+
+    def life(self, conn, programs=None):
+        """Exact lifetime totals from the daily-plus-detail seam; targeted per requested program when small."""
+        if self._life_all:
+            return self._life
+        has_view = 'usage_totals' in self.tables
+        if programs is not None:
+            missing = set(programs) - self._life_done
+            if not missing:
+                return self._life
+            if len(missing) <= 150:
+                sids = [sid for prog in missing for sid in self._by_program.get(prog, ())]
+                if 'lane:unattributed' in missing:
+                    if self._ghosts is None:
+                        self._ghosts = [r[0] for r in conn.execute(
+                            'SELECT DISTINCT c.session_id FROM calls c '
+                            'WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = c.session_id)')]
+                    sids.extend(self._ghosts)
+                found = {}
+                if sids:
+                    if has_view:
+                        sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
+                               'FROM calls c LEFT JOIN sessions s ON s.id=c.session_id '
+                               'WHERE c.session_id IN (SELECT value FROM json_each(?)) '
+                               'AND (s.folded_through IS NULL OR c.timestamp>=s.folded_through) '
+                               'GROUP BY c.session_id')
+                    else:
+                        sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
+                               'FROM calls c WHERE c.session_id IN (SELECT value FROM json_each(?)) '
+                               'GROUP BY c.session_id')
+                    self._merge_life_rows(found, conn.execute(sql, (json.dumps(sids),)))
+                self._merge_daily_life(found, missing)
+                self._life.update(found)
+                self._life_done.update(missing)
+                return self._life
+        whole = {}
+        if has_view:
+            sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
+                   'FROM calls c LEFT JOIN sessions s ON s.id=c.session_id '
+                   'WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through '
+                   'GROUP BY c.session_id')
+        else:
+            sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
+                   'FROM calls c GROUP BY c.session_id')
+        self._merge_life_rows(whole, conn.execute(sql))
+        self._merge_daily_life(whole)
+        self._life = whole
+        self._life_all = True
         return self._life
 
     @staticmethod
@@ -538,7 +625,7 @@ class Fold:
                 + f', min(c.first_at), max(c.last_at) FROM {totals_source(self.conn)} c WHERE {where} '
                 f'GROUP BY 1, 2, 3{group}')
 
-    def run(self, grid, *, pieces=False, ids=None, charts=True):
+    def run(self, grid, *, pieces=False, ids=None, charts=True, collect_base=False):
         """Fold one read. `grid` is (t0, size, count, lo): the bucket origin, width, count and the clamp's floor."""
         t0, size, count, lo = grid
         args = {'f': self.f, 't': self.t, 't0': t0, 'size': size, 'lo': lo, 'hi': self.t - 0.001,
@@ -550,6 +637,9 @@ class Fold:
         group, rates, want = self.plan['group'], self.rates, self.plan['family']
         entry, selects, value, family_of = self.dir.entry, self.selects, self.value, self.family
         chosen = {}
+        base_spend = collections.defaultdict(self.spend) if collect_base else None
+        base_programs = {} if collect_base else None
+        base_tokens = 0
         for row in self.conn.execute(self.sql(pieces, ids), args):
             sid = row[1]
             ok = chosen.get(sid)
@@ -577,6 +667,14 @@ class Fold:
             acc.add(row, base, family, sid, bucket if charts else None, points)
             self.total.add(row, base, family, sid, bucket if charts else None, points)
             tokens = sum(row[base + i] or 0 for i in (FRESH, CACHE_READ, CACHE_WRITE, OUTPUT, REASONING))
+            if collect_base:
+                base_spend[family].add({'calls': row[base + TRIPS], 'unpriced_calls': row[base + UNPRICED] or 0,
+                                        'api_proxy_usd': row[base + USD], 'glm_credits': row[base + CREDITS]})
+                slot = base_programs.setdefault(e['program'], [0, 0, set()])
+                slot[0] += row[base + TRIPS]
+                slot[1] += tokens
+                slot[2].add(sid)
+                base_tokens += tokens
             if pieces and row[3 + n]:
                 for target in (acc, self.total):
                     target.pre[0] += row[base + TRIPS]
@@ -603,6 +701,8 @@ class Fold:
                     self.span[sid] = [bucket, bucket]
                 else:
                     span[0], span[1] = min(span[0], bucket), max(span[1], bucket)
+        if collect_base:
+            self.collected_base = {'spend': base_spend, 'programs': base_programs, 'tokens': base_tokens}
         return self
 
 
@@ -708,6 +808,7 @@ class Cache:
         self.bases, self.rates = collections.OrderedDict(), {}
         self.burns = collections.OrderedDict()           # (origin, end, window end, cell, step) → the grid's subscription burn
         self.names, self.names_at = {}, 0.0
+        self.cards = None                                # reused ProgramCards instance for title fallbacks
 
     def turn(self, asof):
         if asof != self.asof:
@@ -726,9 +827,26 @@ def _retention_key(conn):
         "FROM sessions WHERE folded_through IS NOT NULL").fetchone())
 
 
+def _newest_call(conn):
+    """Newest round-trip timestamp across the daily-plus-detail seam via O(log N) index lookup."""
+    has_view = conn.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='usage_totals'").fetchone()
+    if has_view:
+        live = conn.execute(
+            'SELECT c.timestamp FROM calls c LEFT JOIN sessions s ON s.id=c.session_id '
+            'WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through '
+            'ORDER BY c.timestamp DESC LIMIT 1'
+        ).fetchone()
+        daily = (conn.execute('SELECT max(last_call) FROM daily WHERE calls>0').fetchone()
+                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily'").fetchone() else None)
+        candidates = [row[0] for row in (live, daily) if row and row[0] is not None]
+        return max(candidates) if candidates else None
+    row = conn.execute('SELECT max(timestamp) FROM calls').fetchone()
+    return row[0] if row else None
+
+
 def _frontier(conn):
     """(asOf, how it is known, the build's completion, the newest round trip): the ledger's edge."""
-    newest = conn.execute(f'SELECT max(last_call) FROM {totals_source(conn)}').fetchone()[0]
+    newest = _newest_call(conn)
     have = conn.execute("SELECT 1 FROM sqlite_master WHERE name='builds' AND type='table'").fetchone()
     row = conn.execute('SELECT until, completed_at FROM builds WHERE completed_at IS NOT NULL AND until IS NOT NULL '
                        'ORDER BY until DESC LIMIT 1').fetchone() if have else None
@@ -768,6 +886,60 @@ def _base(conn, lib, directory, f, t):
     return {'spend': spend, 'programs': programs, 'tokens': tokens}
 
 
+def _fast_program_names(conn, handles, cache):
+    """Same title precedence as oc_view_usage.program_names (roots -> card -> history -> ledger programs),
+    without invoking program_index() -> program_cards.pauses() -> meta.overview() or uncached NTFS card scans."""
+    import oc_view_find
+    from oc_running import program_handle
+    from program_cards import ProgramCards, core_of, program_title
+
+    def words(title, handle):
+        name = program_title(str(title or ''))
+        if (name.casefold() in {'(untitled)', 'untitled', 'name unavailable', 'title unavailable'}
+                or program_handle(name) == handle or name.startswith(('job:', 'session:', 'manager:'))):
+            return ''
+        return ' '.join(name.split())
+
+    names = {key: words(name, key) for raw, name in conn.execute('SELECT id, name FROM programs')
+             if (key := program_handle(raw) or raw) in handles}
+    cores = {}
+    for handle in handles:
+        try:
+            cores[core_of(handle)] = handle
+        except ValueError:
+            continue
+    if cores:
+        roots = oc_view_find.cached_roots()
+        need_card = []
+        for core, handle in cores.items():
+            title = (roots.get(core) or {}).get('title')
+            if title:
+                if name := words(title, handle):
+                    names[handle] = name
+                continue
+            need_card.append(core)
+        need_history = []
+        if need_card:
+            if cache.cards is None:
+                cache.cards = ProgramCards()
+            for core in need_card:
+                card = cache.cards.load(core)
+                title = (card or {}).get('title')
+                if title:
+                    if name := words(title, cores[core]):
+                        names[cores[core]] = name
+                    continue
+                need_history.append(core)
+        if need_history:
+            history, _ = oc_view_find.read_history()
+            for core in need_history:
+                title = (history.get(core) or {}).get('title')
+                if title:
+                    if name := words(title, cores[core]):
+                        names[cores[core]] = name
+    return {handle: names.get(handle) or 'Title unavailable' for handle in handles}
+
+
 def _names(conn, lib, cache, handles, clock, refresh):
     """Program titles from the boom's saved index (program_names), kept NAMES_SECONDS; a failed read keeps handles."""
     if refresh or clock() - cache.names_at > NAMES_SECONDS:
@@ -775,7 +947,11 @@ def _names(conn, lib, cache, handles, clock, refresh):
     missing = {h for h in handles if h not in cache.names}
     if missing:
         try:
-            cache.names.update(lib.usage.program_names(conn, missing))
+            fn = getattr(lib.usage, 'program_names', None)
+            if getattr(fn, '__module__', None) == 'oc_view_usage' and getattr(fn, '__qualname__', None) == 'program_names':
+                cache.names.update(_fast_program_names(conn, missing, cache))
+            else:
+                cache.names.update(fn(conn, missing))
         except Exception:  # noqa: BLE001 — a title index that cannot be read never fails the numbers
             for handle in missing:
                 cache.names.setdefault(handle, None)
@@ -1332,21 +1508,16 @@ def _outside(entry):
 #   id=opc-pane@_gauges,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Running list's gauges (the answer asked with gauges true: a window and a bucket, nothing else): one run of the pane's own Fold by program and seat role over the window, so every figure is the Tokens view's for the same window (tokens with cache reads; a round trip in the window that holds its recorded time, in the bucket of its start; program by _program, forklift_programs, _lane). It gives the fold whole, whatever is running, for the keys that may be running now (recent: a program or lane with a round trip in the last GAUGE_PROGRAM_DAYS before the window's end, a session outside a program in the last GAUGE_SESSION_DAYS): roles (every seat role with tokens in the window, largest first; unknown tagged missing), programs (each recent program handle and lane with tokens in the window: tokens, round trips, those of unknown usage, and sparse cells [bucket, role index, tokens]), sessions (the recent ones outside a program of their own, the lanes' and a forklift's: the ledger's program key, via, role index, tokens and cells [bucket, tokens], for an entry that is a session tree), models (every model with tokens in the window, largest first, unknown tagged missing; each program's models [role index, model index, tokens] and each session's [model index, tokens]: the same round trips, bucket clamp and session cut as the fold, split by the model that spent them, from one more grouped read of the window, so the gauge's hover can split each seat role by model), standing (the lanes that are one standing agent: the inbox agent, the allocator), and known (the recent keys with no round trip in this window: a program's or lane's newest round trip, an outside session's with its program key), so the page can tell an entry with no tokens in the range from one the ledger does not hold. With the frontier (asOf, builtAt, buildSeconds) like every answer; no titles, rates or lifetime totals are read. The page matches rows to keys and draws (static/running-gauges.js). Reads only; kept by build like any answer.,
+#   comment=The Running list's gauges (the answer asked with gauges true: a window and a bucket, nothing else): one single-pass grouped SQL read over totals_source by bucket, session and model computes both the program-by-role fold and the per-model split together, so every figure matches the Tokens view for the same window while halving query work. Gives roles, recent programs (within GAUGE_PROGRAM_DAYS), outside sessions (within GAUGE_SESSION_DAYS), models, standing lanes, known recent keys without window traffic, total and frontier without reading titles, rates or lifetime totals. Reads only; kept by build like any answer.,
 # ]
 def _gauges(conn, lib, directory, plan_, window, frontier):
-    """One answer for every gauge of the Running list; see the beacon above."""
+    """One answer for every gauge of the Running list, computed in one SQL pass; see the beacon above."""
     f, t = window
     asof, source, built, newest = frontier
     off = _offset(t)
     size, adjusted = choose_bucket(t - f, plan_['bucket'])
     t0 = math.floor((f + off) / size) * size - off
     count = max(1, math.ceil((t - t0) / size))
-    fold = Fold(conn, lib, directory, GAUGE_PLAN, (f, t), {}).run((t0, size, count, f))
-    tags = fold.infos.get('~ptags', {})
-    order = sorted(fold.columns, key=lambda key: (-fold.columns[key].tokens(), key))
-    index = {key: n for n, key in enumerate(order)}
-    lanes = lib.usage.LANE_NAMES
     program_cut, session_cut = t - GAUGE_PROGRAM_DAYS * 86400, t - GAUGE_SESSION_DAYS * 86400
     recent_programs, recent_sessions = {}, {}                # what the ledger holds that may be running now
     for sid, e in directory.sessions.items():
@@ -1357,60 +1528,103 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
             recent_programs[e['program']] = last
         if last >= session_cut and _outside(e):
             recent_sessions[sid] = last
-    programs, older = {}, 0
-    for key, acc in fold.rows.items():
-        if key not in recent_programs and (acc.last or 0) < program_cut:
-            older += 1                                       # in a long window only: nothing of it since the cut
-            continue
-        programs[key] = {'lane': key.startswith('lane:'), 'label': lanes.get(key[5:], key[5:]) if key.startswith('lane:') else None,
-                         'tokens': acc.tokens(), 'trips': int(acc.t[TRIPS]), 'usageUnknown': int(acc.t[USAGE_UNKNOWN]), 'cells': []}
-    for (program, role), cell in fold.cells.items():
-        if program in programs:
-            for bucket, slot in cell.buckets.items():
-                tokens = slot[1] + slot[2] + slot[3] + slot[4] + slot[5]
-                if tokens:
-                    programs[program]['cells'].append([bucket, index[role], tokens])
-    for entry in programs.values():
-        entry['cells'].sort()
-    sessions = {}
-    for bucket, peak in fold.peaks.items():
-        for sid, tokens in peak.items():
-            if sid is None or not tokens:
-                continue
-            e = directory.entry(sid)
-            if not _outside(e) or (sid not in recent_sessions and t0 + (bucket + 1) * size < session_cut):
-                continue
-            mine = sessions.get(sid)
-            if mine is None:
-                mine = sessions[sid] = {'program': e['program'], 'via': e['via'], 'role': index[fold.value('role', e, None, None)[0]],
-                                        'tokens': 0, 'cells': []}
-            mine['tokens'] += tokens
-            mine['cells'].append([bucket, tokens])
-    for entry in sessions.values():
-        entry['cells'].sort()
-    # The models: the same round trips (window, bucket clamp, tokens) read once more by session and model, and filed as the
-    # fold files them, so each program's role tokens and each outside session's tokens split exactly into their models.
-    models, by_program, by_session = collections.Counter(), {}, {}
-    query = (f'SELECT CAST((min(max({START}, :lo), :hi) - :t0) / :size AS INTEGER), c.session_id, c.model, sum({TOKENS}) '
+
+    entry_of = directory.entry
+    role_totals = {}            # role -> [tokens, trips]
+    prog_totals = {}            # program -> [tokens, trips, unknown, last]
+    prog_cells = {}             # program -> {(bucket, role): tokens}
+    prog_models = {}            # program -> {(role, model): tokens}
+    sess_buckets = {}           # sid -> {bucket: tokens}
+    sess_models_by_bucket = {}  # sid -> [(bucket, model, tokens)]
+    models = collections.Counter()
+    total_tokens = 0
+    total_trips = 0
+    total_sessions = set()
+    query = (f'SELECT CAST((min(max({START}, :lo), :hi) - :t0) / :size AS INTEGER), c.session_id, c.model, '
+             f'sum(c.call_count), sum(c.unknown_usage), sum({TOKENS}), max(c.last_at) '
              f'FROM {totals_source(conn)} c WHERE c.timestamp >= :f AND c.timestamp < :t GROUP BY 1, 2, 3')
-    for bucket, sid, model, tokens in conn.execute(query, {'f': f, 't': t, 't0': t0, 'size': size, 'lo': f, 'hi': t - 0.001}):
-        key = model or '~none'
-        models[key] += tokens or 0                     # every model the view names, a round trip of unknown usage's too
-        if not tokens:
-            continue
-        e, bucket = directory.entry(sid), min(max(int(bucket), 0), count - 1)
-        role = index.get(fold.value('role', e, None, None)[0])
-        if e['program'] in programs and role is not None:
-            by_program.setdefault(e['program'], collections.Counter())[role, key] += tokens
-        if sid in sessions and (sid in recent_sessions or t0 + (bucket + 1) * size >= session_cut):
-            by_session.setdefault(sid, collections.Counter())[key] += tokens
+    for raw_bucket, sid, model, trips, unknown, tokens, last_at in conn.execute(
+            query, {'f': f, 't': t, 't0': t0, 'size': size, 'lo': f, 'hi': t - 0.001}):
+        trips = int(trips or 0)
+        unknown = int(unknown or 0)
+        tokens = int(tokens or 0)
+        mkey = model or '~none'
+        models[mkey] += tokens
+        bucket = min(max(int(raw_bucket), 0), count - 1)
+        e = entry_of(sid)
+        prog = e['program']
+        role = e['role'] or 'unknown'
+
+        total_tokens += tokens
+        total_trips += trips
+        total_sessions.add(sid)
+
+        rt = role_totals.get(role)
+        if rt is None:
+            role_totals[role] = [tokens, trips]
+        else:
+            rt[0] += tokens
+            rt[1] += trips
+
+        pt = prog_totals.get(prog)
+        if pt is None:
+            prog_totals[prog] = [tokens, trips, unknown, last_at]
+        else:
+            pt[0] += tokens
+            pt[1] += trips
+            pt[2] += unknown
+            if last_at is not None and (pt[3] is None or last_at > pt[3]):
+                pt[3] = last_at
+
+        if tokens:
+            pc = prog_cells.setdefault(prog, {})
+            pc[bucket, role] = pc.get((bucket, role), 0) + tokens
+            pm = prog_models.setdefault(prog, {})
+            pm[role, mkey] = pm.get((role, mkey), 0) + tokens
+            if sid is not None and _outside(e):
+                sb = sess_buckets.setdefault(sid, {})
+                sb[bucket] = sb.get(bucket, 0) + tokens
+                sess_models_by_bucket.setdefault(sid, []).append((bucket, mkey, tokens))
+
+    order = sorted(role_totals, key=lambda key: (-role_totals[key][0], key))
+    index = {key: n for n, key in enumerate(order)}
     model_order = sorted(models, key=lambda key: (-models[key], key))
     model_index = {key: n for n, key in enumerate(model_order)}
-    for key, entry in programs.items():
-        entry['models'] = sorted([role, model_index[model], tokens] for (role, model), tokens in by_program.get(key, {}).items())
-    for sid, entry in sessions.items():
-        entry['models'] = sorted([model_index[model], tokens] for model, tokens in by_session.get(sid, {}).items())
-    known = {'programs': {key: int(last) for key, last in sorted(recent_programs.items()) if key not in fold.rows},
+    lanes = lib.usage.LANE_NAMES
+
+    programs, older = {}, 0
+    for key, (ptok, ptrips, punknown, plast) in prog_totals.items():
+        if key not in recent_programs and (plast or 0) < program_cut:
+            older += 1
+            continue
+        cells = sorted([bucket, index[role], tok] for (bucket, role), tok in prog_cells.get(key, {}).items() if tok)
+        pmods = sorted([index[role], model_index[mkey], tok] for (role, mkey), tok in prog_models.get(key, {}).items() if tok)
+        programs[key] = {
+            'lane': key.startswith('lane:'),
+            'label': lanes.get(key[5:], key[5:]) if key.startswith('lane:') else None,
+            'tokens': ptok, 'trips': ptrips, 'usageUnknown': punknown,
+            'cells': cells, 'models': pmods,
+        }
+
+    sessions = {}
+    for sid, buckets in sess_buckets.items():
+        e = entry_of(sid)
+        is_recent = sid in recent_sessions
+        kept_cells = [[bucket, tok] for bucket, tok in sorted(buckets.items())
+                      if tok and (is_recent or t0 + (bucket + 1) * size >= session_cut)]
+        if not kept_cells:
+            continue
+        smods = collections.Counter()
+        for bucket, mkey, tok in sess_models_by_bucket.get(sid, ()):
+            if is_recent or t0 + (bucket + 1) * size >= session_cut:
+                smods[mkey] += tok
+        sessions[sid] = {
+            'program': e['program'], 'via': e['via'], 'role': index[e['role'] or 'unknown'],
+            'tokens': sum(c[1] for c in kept_cells), 'cells': kept_cells,
+            'models': sorted([model_index[mkey], tok] for mkey, tok in smods.items() if tok),
+        }
+
+    known = {'programs': {key: int(last) for key, last in sorted(recent_programs.items()) if key not in prog_totals},
              'sessions': {sid: [int(last), directory.sessions[sid]['program']] for sid, last in sorted(recent_sessions.items())
                           if sid not in sessions},
              'programDays': GAUGE_PROGRAM_DAYS, 'sessionDays': GAUGE_SESSION_DAYS, 'olderPrograms': older}
@@ -1423,30 +1637,47 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
                    'asked': plan_['bucket'] or None},
         'gauges': {
             'measure': 'tokens',
-            'roles': [{'key': key, 'label': key, 'tag': tags[key], 'tokens': fold.columns[key].tokens(),
-                       'trips': int(fold.columns[key].t[TRIPS])} for key in order],
+            'roles': [{'key': key, 'label': key, 'tag': MISSING if key == 'unknown' else 'value',
+                       'tokens': role_totals[key][0], 'trips': role_totals[key][1]} for key in order],
             'programs': programs, 'sessions': sessions,
             'models': [{'key': key, 'label': 'model unknown' if key == '~none' else key, 'tag': MISSING if key == '~none' else 'value',
                         'tokens': models[key]} for key in model_order],
             'standing': {'lane:' + lane: lanes[lane] for lane in sorted(set(lib.usage.STANDING_ROOTS.values()))},
             'known': known,
-            'total': {'tokens': fold.total.tokens(), 'trips': int(fold.total.t[TRIPS]), 'sessions': len(fold.total.sessions)},
+            'total': {'tokens': total_tokens, 'trips': total_trips, 'sessions': len(total_sessions)},
         },
     }
+
+
+def _rates_for(conn, lib, cache, t, families):
+    """Cache point_rates per window end `t` across family subsets so one build reads logins once."""
+    if not families:
+        return {}
+    entry = cache.rates.get(t)
+    if entry is not None and families <= entry[0]:
+        return {f: entry[1][f] for f in families if f in entry[1]}
+    fn = lib.usage.point_rates
+    is_default = getattr(fn, '__module__', None) == 'oc_view_usage' and getattr(fn, '__qualname__', None) == 'point_rates'
+    prev_asked = entry[0] if entry is not None else frozenset()
+    ask_families = families | prev_asked | (set(FAMILY_ORDER) if is_default else set())
+    got = fn(conn, t, ask_families)
+    cache.rates[t] = (frozenset(ask_families), got)
+    return {f: got[f] for f in families if f in got}
 
 
 # @beacon[
 #   id=opc-pane@tokens_compute,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One read-only Tokens answer through the shared daily-plus-detail totals seam. Lifetime program and account totals stay exact; pieces and per-call dimensions past 30 days visibly say daily totals. Retains the existing window, Spend and points owners, pivot, quota grids, gauges and build frontier without a new store or writer.,
+#   comment=One read-only Tokens answer through the shared daily-plus-detail totals seam. Reuses supplied frontier/retention, fuses unfiltered window base+fold into one pass, caches point_rates per window end across family subsets, targets Directory.life to window programs, and resolves titles without meta.overview. Lifetime totals stay exact without adding any store or writer.,
 # ]
-def compute(conn, plan_, cache=None, lib=None, clock=time.time):
+def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None, retention=None):
     """One read-only answer, with exact lifetime totals and visibly coarse retired detail."""
     lib = lib or _Lib()
     cache = cache if cache is not None else Cache()
-    asof, source, built, newest = _frontier(conn)
-    cache.turn((asof, _retention_key(conn)))
+    asof, source, built, newest = frontier if frontier is not None else _frontier(conn)
+    ret = retention if retention is not None else _retention_key(conn)
+    cache.turn((asof, ret))
     if cache.directory is None:
         cache.directory = Directory(conn, lib, asof)
     directory = cache.directory
@@ -1457,54 +1688,60 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time):
         f, t = plan_['from'], plan_['to']
     if plan_.get('gauges'):                              # the Running list's gauges: another, smaller answer
         return _gauges(conn, lib, directory, plan_, (f, t), (asof, source, built, newest))
-    base_key = (f, t)
-    base = cache.bases.get(base_key)
-    if base is None:
-        base = cache.bases[base_key] = _base(conn, lib, directory, f, t)
-        while len(cache.bases) > 24:
-            cache.bases.popitem(last=False)
-    families = set(base['spend'])
-    rate_key = (t, tuple(sorted(families)))
-    if rate_key not in cache.rates:
-        cache.rates[rate_key] = lib.usage.point_rates(conn, t, families)
-    rates = cache.rates[rate_key]
-    project = lambda spend: lib.usage._project(spend, rates)  # noqa: E731
-
     group = plan_['group']
     unavailable = [dim for dim in group + list(plan_['filters']) if dim in LINE_DIMENSIONS and not directory.lines_ok]
-    fold = Fold(conn, lib, directory, plan_, (f, t), rates)
-    narrow = None
-    if isinstance(plan_['programs'], list) and t - f > 3 * 86400:
-        narrow = {sid for sid, e in directory.sessions.items() if e['program'] in fold.program_set}
     off = _offset(t)
-    pieces, extent = None, f
-    if plan_['mode'] == 'pieces':
-        probe = Fold(conn, lib, directory, plan_, (f, t), rates).run((f, max(t - f, 1.0), 1, f), ids=narrow, charts=False)
-        seeds, touched, members = set(probe.session_tokens), set(), set()
-        whole, several = lib.lines.WHOLE, lib.lines.SEVERAL
-        for sid in seeds:
-            e = directory.entry(sid)
-            if e['root'] is not None and e['line'] not in (None, whole, several):
-                touched.add((e['root'], e['line']))
-            else:
-                members.add(sid)
-        loose = len(members)
-        if touched:
-            members |= {sid for sid, e in directory.sessions.items() if (e['root'], e['line']) in touched}
-        programs = {directory.entry(sid)['program'] for sid in members}
-        members |= {sid for sid, e in directory.sessions.items()
-                    if sid.startswith('daily:') and e['program'] in programs}
-        starts = [directory.entry(sid)['first'] for sid in members if directory.entry(sid)['first'] is not None]
-        extent = min(starts + [f])
-        pieces = {'lines': len(touched), 'sessions': loose, 'from': extent,
-                  'windowTrips': int(probe.total.t[TRIPS]), 'windowTokens': probe.total.tokens()}
-    size, adjusted = choose_bucket(t - extent, plan_['bucket'])
-    t0 = math.floor((extent + off) / size) * size - off
-    count = max(1, math.ceil((t - t0) / size))
-    if pieces is not None:
-        fold.run((t0, size, count, extent), pieces=True, ids=members)
+    base_key = (f, t)
+    base = cache.bases.get(base_key)
+    fuse_base = (base is None and plan_['programs'] == 'all' and not plan_['filters']
+                 and plan_['mode'] == 'window' and plan_['measure'] != 'points')
+    pieces, extent, narrow = None, f, None
+    if fuse_base:
+        size, adjusted = choose_bucket(t - f, plan_['bucket'])
+        t0 = math.floor((f + off) / size) * size - off
+        count = max(1, math.ceil((t - t0) / size))
+        fold = Fold(conn, lib, directory, plan_, (f, t), {}).run((t0, size, count, f), collect_base=True)
+        base = cache.bases[base_key] = fold.collected_base
+        while len(cache.bases) > 24:
+            cache.bases.popitem(last=False)
+        rates = _rates_for(conn, lib, cache, t, set(base['spend']))
     else:
-        fold.run((t0, size, count, f), ids=narrow)
+        if base is None:
+            base = cache.bases[base_key] = _base(conn, lib, directory, f, t)
+            while len(cache.bases) > 24:
+                cache.bases.popitem(last=False)
+        rates = _rates_for(conn, lib, cache, t, set(base['spend']))
+        fold = Fold(conn, lib, directory, plan_, (f, t), rates)
+        if isinstance(plan_['programs'], list) and t - f > 3 * 86400:
+            narrow = {sid for sid, e in directory.sessions.items() if e['program'] in fold.program_set}
+        if plan_['mode'] == 'pieces':
+            probe = Fold(conn, lib, directory, plan_, (f, t), rates).run((f, max(t - f, 1.0), 1, f), ids=narrow, charts=False)
+            seeds, touched, members = set(probe.session_tokens), set(), set()
+            whole, several = lib.lines.WHOLE, lib.lines.SEVERAL
+            for sid in seeds:
+                e = directory.entry(sid)
+                if e['root'] is not None and e['line'] not in (None, whole, several):
+                    touched.add((e['root'], e['line']))
+                else:
+                    members.add(sid)
+            loose = len(members)
+            if touched:
+                members |= {sid for sid, e in directory.sessions.items() if (e['root'], e['line']) in touched}
+            programs = {directory.entry(sid)['program'] for sid in members}
+            members |= {sid for sid, e in directory.sessions.items()
+                        if sid.startswith('daily:') and e['program'] in programs}
+            starts = [directory.entry(sid)['first'] for sid in members if directory.entry(sid)['first'] is not None]
+            extent = min(starts + [f])
+            pieces = {'lines': len(touched), 'sessions': loose, 'from': extent,
+                      'windowTrips': int(probe.total.t[TRIPS]), 'windowTokens': probe.total.tokens()}
+        size, adjusted = choose_bucket(t - extent, plan_['bucket'])
+        t0 = math.floor((extent + off) / size) * size - off
+        count = max(1, math.ceil((t - t0) / size))
+        if pieces is not None:
+            fold.run((t0, size, count, extent), pieces=True, ids=members)
+        else:
+            fold.run((t0, size, count, f), ids=narrow)
+    project = lambda spend: lib.usage._project(spend, rates)  # noqa: E731
 
     tags, ptags = fold.infos.get('~tags', {}), fold.infos.get('~ptags', {})
     handles = {key for key in set(base['programs']) | {e['program'] for e in (directory.entry(s) for s in fold.session_tokens)}
@@ -1569,7 +1806,7 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time):
                                 'component': e['component'], 'role': e['role'], 'model': e['model'],
                                 'program': labels.program(e['program'])}
 
-    life = directory.life(conn)
+    life = directory.life(conn, set(base['programs']))
     program_rows = []
     for key, (trips, tokens, sids) in sorted(base['programs'].items(), key=lambda kv: -kv[1][1]):
         shape, whole = directory.shapes.get(key), life.get(key) or [0, 0, None, None]
@@ -1771,7 +2008,7 @@ class _Job:
 #   id=opc-pane@PaneTokens,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One worker owns read-only Tokens answers and coalesces identical requests. Cache identity includes the completed build and a revision derived from per-session fold marks, so a committed session fold never reuses a pre-fold directory. Burn and gauges stay in the request key; no poller, store, writer or provider read is added.,
+#   comment=One worker owns read-only Tokens answers, coalesces identical in-flight requests, and checks SQLite PRAGMA data_version on an unlocked mode=ro connection so cache hits skip full ledger scans. Cache identity includes the completed build and per-session fold marks; frontier and retention are computed once per miss and passed into compute. Burn and gauges stay in the request key; no poller, store, writer or provider read is added.,
 # ]
 class PaneTokens:
     def __init__(self, *, path=None, clock=time.time, start=None, lib=None):
@@ -1785,6 +2022,10 @@ class PaneTokens:
         self.cache = Cache()                             # worker thread only
         self.worker = False
         self.reads = 0                                   # ledger reads done (tests)
+        self._conn = None                                # worker thread only: mode=ro, isolation_level=None
+        self._conn_id = None
+        self._data_version = None
+        self._last_revision = None
 
     @property
     def lib(self):
@@ -1822,6 +2063,7 @@ class PaneTokens:
             except TokensError as error:
                 reply = (error.code, self._failure(str(error)), False)
             except sqlite3.Error as error:
+                self._close_conn()
                 reply = (502, self._failure(f'cannot read the usage ledger: {error}'), False)
             except Exception as error:  # noqa: BLE001 — a failed read is answered, never kept
                 reply = (502, self._failure(f'the ledger read failed: {type(error).__name__}: {error}'[:400]), False)
@@ -1831,21 +2073,63 @@ class PaneTokens:
             job.reply = reply
             job.done.set()
 
+    def _close_conn(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = None
+            self._conn_id = None
+            self._data_version = None
+
+    def _connection(self, path):
+        resolved = path.resolve()
+        st = os.stat(resolved)
+        cid = (str(resolved), st.st_dev, st.st_ino)
+        if self._conn is None or self._conn_id != cid:
+            self._close_conn()
+            conn = sqlite3.connect(resolved.as_uri() + '?mode=ro', uri=True, timeout=20,
+                                   isolation_level=None, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            weakref.finalize(self, conn.close)
+            self._conn, self._conn_id = conn, cid
+        return self._conn
+
     def _read(self, plan_):
         path = Path(self.path or self.lib.quota.default_db()).expanduser()
         if not path.is_file():
+            self._close_conn()
             return 502, self._failure(f'no usage ledger at {path}'), False
-        with closing(open_ledger(path)) as conn:
-            asof = _frontier(conn)[0]
-            revision = (asof, _retention_key(conn))
+        conn = self._connection(path)
+        dv = conn.execute('PRAGMA data_version').fetchone()[0]
+        if not plan_['refresh'] and dv == self._data_version and self._last_revision is not None:
+            kept_key = (self._last_revision, plan_['key'])
+            if kept_key in self.kept:
+                self.kept.move_to_end(kept_key)
+                return 200, self.kept[kept_key], True
+        conn.execute('BEGIN')
+        try:
+            dv_in_tx = conn.execute('PRAGMA data_version').fetchone()[0]
+            frontier = _frontier(conn)
+            retention = _retention_key(conn)
+            revision = (frontier[0], retention)
+            self._data_version = dv_in_tx
+            self._last_revision = revision
             kept_key = (revision, plan_['key'])
             if not plan_['refresh'] and kept_key in self.kept:
                 self.kept.move_to_end(kept_key)
                 return 200, self.kept[kept_key], True
             started = time.monotonic()
-            answer = compute(conn, plan_, self.cache, self.lib, self.clock)
+            answer = compute(conn, plan_, self.cache, self.lib, self.clock, frontier=frontier, retention=retention)
             answer['readSeconds'] = round(time.monotonic() - started, 3)
             self.reads += 1
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                self._close_conn()
         for old in [k for k in self.kept if k[0] != revision]:
             del self.kept[old]
         self.kept[kept_key] = answer

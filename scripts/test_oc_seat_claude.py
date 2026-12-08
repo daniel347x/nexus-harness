@@ -112,7 +112,7 @@ def test_claude_quick_worker_start(host, monkeypatch):
                          "note is your prompt. Read it in full and follow it, as your instructions say."
                          + attributed(sid)]
     assert f"⚡ QUICK WORKER {sid} · quick-opus55-high (anthropic/claude-opus-5-5#high · Claude Code on Max)" in out
-    assert "acknowledged by Claude" in out and "🔋 Max quota" in out
+    assert "🔋 Max quota" in out and "acknowledged by Claude" not in out
     assert oc_claude.HINT != oc_seat.SEAT_HINT                                # hints restored after the start
 
 
@@ -438,7 +438,9 @@ def test_wait_and_info_route_cc_ids_and_name_oc_seat_in_their_hints(host, monkey
     code, out = cli(monkeypatch, "wait", done["execution_id"])
     assert code == 0 and "ALL DONE" in out
     code, out = cli(monkeypatch, "info", done["execution_id"])
-    assert code == 0 and out.startswith(f"✅ {done['execution_id']} · done · settled · claude (owner=host)") and "ALL DONE" in out
+    assert code == 0 and out.startswith(f"✅ {done['execution_id']} · done · settled · claude (owner=host)") and "ALL DONE" not in out
+    code, out_tail = cli(monkeypatch, "info", done["execution_id"], "--tail", "1500")
+    assert code == 0 and "ALL DONE" in out_tail
     code, out = cli(monkeypatch, "wait", eid_of(9))
     assert code == 1                                                           # unknown id: a SeatError, reported
 

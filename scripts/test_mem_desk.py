@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import sqlite3
 import threading
 
 import pytest
@@ -372,17 +373,31 @@ def write_draft(directory, run, draft, *, outcome="settled"):
     return path
 
 
+def _seed_commit(cfg, files: dict[str, bytes], message: str) -> str:
+    """Seed fixture files directly into the test nexus-data repo (bypassing request queue)."""
+    repo = Repo(Path(cfg["nexus_data"]))
+    with repo.foreground():
+        paths = sorted(files)
+        for rel in paths:
+            repo.write(rel, files[rel])
+        repo.add(paths)
+        return repo.commit(message)
+
+
 def test_rule_commit_exists_before_send_and_finish_syncs(tmp_path, cfg, db, draft, capsys):
     directory, run, _ = launch(tmp_path, cfg)
     file = write_draft(directory, run, draft)
     events = []
     real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
     class Writer:
-        def commit(self, files, message):
-            sha = real.commit(files, message)
+        def submit(self, kind, key, payload, **kw):
+            return real.submit(kind, key, payload, **kw)
+        def complete(self, request_id, **kw):
+            done = real.complete(request_id, **kw)
             events.append("commit")
-            assert "Reason:" in message and "Level: 5" in message and "Written-By: desk cc-fake" in message
-            return sha
+            msg = oc_desk.git(cfg["nexus_data"], "show", "-s", "--format=%B", done["commit"])
+            assert "Reason:" in msg and "Level: 5" in msg and "Written-By: desk cc-fake" in msg
+            return done
     def send(argv):
         assert events == ["commit"]
         paths = oc_desk.ruling_files(cfg)
@@ -457,11 +472,11 @@ def test_cards_finish_fates_and_modes(tmp_path, cfg, db, draft, capsys):
 def test_desk_target_worker_and_counter_seed(tmp_path, cfg):
     item = {"ref": "B1.1", "text": "A question.", "reply": 'oc.sh steer "[ap:31RYU5]" --sid cc-worker'}
     argv = oc_desk.steer_argv(item, "Desk-014", "returned", tmp_path / "message.txt")
-    assert "--sid" in argv and "--force" in argv and "--asks" in argv
-    assert "--queue" in argv
-    real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    assert argv[0] == "session:cc-worker" and "--asks" in argv and "--queue" in argv
+    assert "--fallback-program" in argv and argv[argv.index("--fallback-program") + 1] == "[ap:31RYU5]"
+    assert "--sid" not in argv and "--force" not in argv
     rel = "memory/rulings/2026/12/02/DR-20261202-005--none--seed.md"
-    real.commit({rel: b"written: {desk: Desk-023}\n"}, "Seed.")
+    _seed_commit(cfg, {rel: b"written: {desk: Desk-023}\n"}, "Seed.")
     assert oc_desk.allocate(cfg, "desk") == 24
     assert oc_desk.allocate(cfg, "DR-20261202", day="20261202") == 6
     path = Path(cfg["nexus_data"]) / "memory/rulings/2026/12/02/DR-20261202-009--none--other.md"
@@ -578,8 +593,8 @@ def commit_ruling(cfg, draft, *, rid, outcome, at_ms, state="active", program="[
         ruling_id=rid, desk="Desk-001", run="DK-test", session="cc-fake", now=at_ms)
     ruling["state"] = state
     path = formats.ruling_path(rid, program, shaped["title"])
-    MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit({path: formats.render_ruling(ruling).encode()},
-        oc_desk.commit_message(f"L5 · {rid} · {outcome}", "test", "desk cc-fake"))
+    _seed_commit(cfg, {path: formats.render_ruling(ruling).encode()},
+                 oc_desk.commit_message(f"L5 · {rid} · {outcome}", "test", "desk cc-fake"))
     return path
 
 
@@ -603,7 +618,7 @@ def h1_merge_case(cfg, draft):
                             note="Earlier fate note.")
     original["sent"].update(to="primary", label="Desk-001 asks", receipt="Earlier receipt.")
     real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
-    real.commit({path: formats.render_ruling(original).encode()}, "Seed unrelated fields.")
+    _seed_commit(cfg, {path: formats.render_ruling(original).encode()}, "Seed unrelated fields.")
     directory = oc_desk.run_dir(cfg, "DK-20261202-113000")
     run = {"run": directory.name, "session": "cc-fake", "receipts_synced": False,
            "items": [{"path": path, "sent": "delivered", "sent_at": records.iso(NOW + 1000),
@@ -613,15 +628,13 @@ def h1_merge_case(cfg, draft):
               "writer": "cc-report-test", "error": None}
 
     def write_report(writer=None):
-        # H1 has no product report writer: this participant owns only the report key.
+        # Participant owns only the report key, applied under writer.lock via durable report request.
         message = oc_desk.commit_message(f"L5 · {rid} · report started", "test report merge", "test")
-        def prepare(repo):
-            text = repo.show(path)
-            assert text is not None
-            current = formats.parse_ruling_file(text)
-            current["report"] = deepcopy(report)
-            return {path: formats.render_ruling(current).encode()}, message
-        return (writer or real).commit(prepare, message)
+        w = writer or real
+        req = w.submit("report", f"report:{rid}:test",
+                       {"ruling_id": rid, "path": path, "report": deepcopy(report), "message": message},
+                       dedupe=False)
+        return w.complete(req["id"])["commit"]
 
     def apply(operation, writer=None):
         if operation == "sync":
@@ -646,7 +659,7 @@ def h1_merge_case(cfg, draft):
 
 @pytest.fixture
 def h1_interleave(cfg):
-    """Gate A before the real commit, finish B, then release A; never rely on sleeps."""
+    """Gate A before the real durable submit/commit, finish B, then release A; never rely on sleeps."""
     real = MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
 
     def interleave(first, second):
@@ -654,11 +667,14 @@ def h1_interleave(cfg):
         calls, values, errors = [], [], []
 
         class GatedWriter:
-            def commit(self, files, message):
-                calls.append((files, message))
+            def submit(self, kind, key, payload, **kw):
+                calls.append((kind, payload.get("message", "")))
                 entered.set()
                 assert release.wait(30), "The test did not release operation A."
-                return real.commit(files, message)
+                return real.submit(kind, key, payload, **kw)
+
+            def complete(self, request_id, **kw):
+                return real.complete(request_id, **kw)
 
         def run_first():
             try:
@@ -688,13 +704,13 @@ def h1_interleave(cfg):
 @pytest.mark.parametrize("operation,state,key", H1_OPERATIONS, ids=[row[0] for row in H1_OPERATIONS])
 def test_h1_gated_fate_or_receipts_keep_the_intervening_report(
         cfg, h1_merge_case, h1_interleave, operation, state, key, capsys):
-    """Five stale-copy directions: behaviorally red at base because A erases B's report."""
+    """Five stale-copy directions: S10.2 pure appliers read HEAD under writer.lock and keep B's report."""
     case = h1_merge_case
-    first, _, (prepared, message) = h1_interleave(
+    first, _, (kind, message) = h1_interleave(
         lambda writer: case["apply"](operation, writer), case["write_report"])
     actual = formats.parse_ruling_file(Repo(Path(cfg["nexus_data"])).show(case["path"]))
     assert actual == case["expected"](operation, state, key)
-    assert callable(prepared), "The ruling must be read inside the real writer's locked prepare."
+    assert kind == ("receipts" if operation == "sync" else "fate")
     if operation == "sync":
         assert first is None
         assert case["run"]["receipts_synced"] is True
@@ -712,13 +728,13 @@ def test_h1_gated_fate_or_receipts_keep_the_intervening_report(
 @pytest.mark.parametrize("operation,state,key", H1_OPERATIONS, ids=[row[0] for row in H1_OPERATIONS])
 def test_h1_gated_report_keeps_the_intervening_fate_or_receipts_preserved_green_at_base(
         cfg, h1_merge_case, h1_interleave, operation, state, key):
-    """Preserved, green at base: the test report participant already reads inside the lock."""
+    """Preserved: report applier reads HEAD inside writer.lock and keeps intervening fate/receipts."""
     case = h1_merge_case
-    report_commit, second, (prepared, _) = h1_interleave(
+    report_commit, second, (kind, _) = h1_interleave(
         case["write_report"], lambda: case["apply"](operation))
     actual = formats.parse_ruling_file(Repo(Path(cfg["nexus_data"])).show(case["path"]))
     assert actual == case["expected"](operation, state, key)
-    assert report_commit and callable(prepared)
+    assert report_commit and kind == "report"
     if operation == "sync":
         assert second is None and case["run"]["receipts_synced"] is True
         assert oc_desk.read_json(case["directory"] / "run.json") == case["run"]
@@ -732,7 +748,7 @@ def test_history_reads_every_outcome_newest_first_read_only_and_names_an_unreada
     commit_ruling(cfg, draft, rid="DR-20261201-001", outcome="settled", at_ms=NOW - 30 * 3600000)
     commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 2 * 3600000, state="answered")
     commit_ruling(cfg, draft, rid="DR-20261202-002", outcome="parked", at_ms=NOW - 3600000, program=None)
-    MemoryWriter(cfg["nexus_data"], cfg["state_dir"]).commit(
+    _seed_commit(cfg,
         {"memory/rulings/2026/12/02/DR-20261202-003--none--damaged.md": b"# not a ruling\n"},
         oc_desk.commit_message("L5 · damaged", "test", "test"))
     with pytest.raises(formats.FormatError):
@@ -939,20 +955,34 @@ def rule(cfg, db, directory, run, draft, outcome, **extra):
 
 
 def test_rule_sends_decided_to_the_program_and_a_pass_up_to_the_primary_at_once(tmp_path, cfg, db, draft):
-    directory, run, _ = launch(tmp_path, cfg)
+    batch = {"format": "desk-batch/1", "batch": "B0901", "source": "engine", "items": [
+        {"ref": "B0901.1", "text": "Merge and restart?", "program": "[ap:31RYU5]"},
+        {"ref": "B0901.2", "text": "Show Dan first?", "program": "[ap:31RYU5]"}]}
+    batch_file = tmp_path / "two-item-batch.json"
+    batch_file.write_text(json.dumps(batch))
+    assert oc_desk.cmd_run(args("run", "--batch-file", str(batch_file)), cfg,
+                           start_seat=lambda *a, **k: {"execution_id": "cc-fake"}, caller_details=caller()) == 0
+    directory, run = oc_desk.read_run(cfg)
     sent = rule(cfg, db, directory, run, draft, "decided", notes=[], ruling="Merge and restart.")
     assert sent[0][0] == "[ap:31RYU5]" and sent[0][sent[0].index("--under") + 1] == oc_desk.DESK_PERMISSION
     assert "--rules" in sent[0] and "--record" in sent[0]
     assert "--queue" in sent[0]
     assert "Decided by the Desk, acting as the Manager" in Path(sent[0][sent[0].index("--file") + 1]).read_text()
-    sent = rule(cfg, db, directory, run, draft, "to-manager", recommend="Show Dan first: he asked to hear of "
-                "restarts today.")
-    assert sent[0][:4] == ["--manager", "primary", "--desk", "001"] and "--asks" in sent[0]
-    assert "--record" not in sent[0]
-    assert "--queue" in sent[0]
+    item2_draft = {**draft, "item": run["items"][1]["ref"], "outcome": "to-manager",
+                   "recommend": "Show Dan first: he asked to hear of restarts today."}
+    file2 = directory / "drafts/2.yaml"
+    file2.write_text(formats._dump(item2_draft))
+    sent2 = []
+    assert oc_desk.cmd_rule(args("rule", "--run", run["run"], "--file", str(file2)), cfg, db=db,
+                            caller_details=caller("desk", run["run"]),
+                            steer_fn=lambda argv: (sent2.append(argv), (0, "delivered"))[1],
+                            ingest=lambda c: {"exit": 0}) == 0
+    assert sent2[0][:4] == ["--manager", "primary", "--desk", "001"] and "--asks" in sent2[0]
+    assert "--record" not in sent2[0]
+    assert "--queue" in sent2[0]
     passed = [r for _, r in oc_desk.read_rulings(cfg) if r["outcome"] == "to-manager"][0]
     assert passed["sent"]["to"] == "primary" and passed["sent"]["label"] == "Desk-001 asks"
-    assert oc_desk.read_run(cfg, run["run"])[1]["items"][0]["sent"] == "delivered"
+    assert oc_desk.read_run(cfg, run["run"])[1]["items"][1]["sent"] == "delivered"
 
 
 def test_finish_tells_the_manager_what_dan_should_see_and_cards_list_pass_ups(tmp_path, cfg, db, draft, capsys):
@@ -1060,3 +1090,465 @@ def test_conversation_command_is_read_only_and_takes_its_budgets(tmp_path, cfg, 
     assert kwargs["program_chars"] == 5000 and kwargs["programs_chars"] == 10000 and kwargs["per_turn"] == 0
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["programs"] == {}
     assert not Path(cfg["state_dir"]).exists()
+
+
+def test_read_rulings_no_selector_uses_one_batch_not_per_file_git_show(cfg, draft, monkeypatch):
+    for day, base_ms in (("20261201", NOW - 3 * 86400000), ("20261202", NOW - 86400000), ("20261203", NOW)):
+        for n, outcome in ((1, "settled"), (2, "to-dan"), (3, "decided")):
+            commit_ruling(cfg, draft, rid=f"DR-{day}-{n:03d}", outcome=outcome, at_ms=base_ms + n * 1000)
+    original, calls = oc_desk.git, []
+
+    def spy(nexus, *argv, **kw):
+        calls.append((argv, kw))
+        return original(nexus, *argv, **kw)
+
+    monkeypatch.setattr(oc_desk, "git", spy)
+    all_rows = oc_desk.read_rulings(cfg)
+    assert len(all_rows) == 9
+    assert [argv[0] for argv, _ in calls] == ["ls-tree", "cat-file"]
+    assert all(argv[0] != "show" for argv, _ in calls)
+    assert len(calls[1][1]["input_bytes"].splitlines()) == 9
+
+    calls.clear()
+    recent = oc_desk.read_rulings(cfg, since_day="20261203")
+    assert [r["id"] for _, r in recent] == ["DR-20261203-001", "DR-20261203-002", "DR-20261203-003"]
+    assert [argv[0] for argv, _ in calls] == ["ls-tree", "ls-tree", "cat-file"]
+    assert "memory/rulings/2026/12/03" in calls[1][0]
+    assert "memory/rulings/2026/12/01" not in calls[1][0] and "memory/rulings/2026/12/02" not in calls[1][0]
+    assert len(calls[2][1]["input_bytes"].splitlines()) == 3
+
+
+def test_read_rulings_cache_syncs_incrementally_and_preserves_yaml_and_error_semantics(
+        tmp_path, cfg, draft, capsys, monkeypatch):
+    cfg = {**cfg, "cache_dir": str(tmp_path / "cache")}
+    p1 = commit_ruling(cfg, draft, rid="DR-20261201-001", outcome="settled", at_ms=NOW - 86400000)
+    p2 = commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 3600000)
+    # Differently formatted flow-style YAML card must still parse and match cards --open.
+    flow_path = "memory/rulings/2026/12/02/DR-20261202-002--31RYU5--flow.md"
+    flow_body = (
+        "# DR-20261202-002 · Flow card\n\n```yaml\n"
+        '{id: "DR-20261202-002", outcome: "to-manager", state: "active", question: "Flow?", '
+        'ruling: "Check.", recommend: "Act.", item: {ref: "B1.2", program: "[ap:31RYU5]"}, '
+        'written: {by: "desk cc-fake", desk: "Desk-001", run: "DK-test", at: "2026-12-02T11:00:00Z"}, '
+        'fate: {answered_by: null, confirmed_by: null, overruled_by: null, wiped: null, note: null}}\n'
+        "```\n"
+    )
+    _seed_commit(cfg, {flow_path: flow_body.encode()}, "Add flow card.")
+
+    original, calls = oc_desk.git, []
+
+    def spy(nexus, *argv, **kw):
+        calls.append((argv, kw))
+        return original(nexus, *argv, **kw)
+
+    monkeypatch.setattr(oc_desk, "git", spy)
+
+    # Cold fill: rev-parse + ls-tree + 1 cat-file --batch of all 3 blobs.
+    open_ids = [r["id"] for _, r in oc_desk.read_rulings(cfg, outcomes=records.CARDS, states=("active",),
+                                                         exclude_states=("wiped",))]
+    assert open_ids == ["DR-20261202-001", "DR-20261202-002"]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse", "ls-tree", "cat-file"]
+    assert len(calls[2][1]["input_bytes"].splitlines()) == 3
+
+    # Warm hit at same tree: only rev-parse.
+    calls.clear()
+    assert [r["id"] for _, r in oc_desk.read_rulings(cfg, outcomes=records.CARDS, states=("active",),
+                                                     exclude_states=("wiped",))] == ["DR-20261202-001", "DR-20261202-002"]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse"]
+
+    # Unrelated commit outside memory/rulings: tree SHA unchanged -> still only rev-parse.
+    repo = Repo(Path(cfg["nexus_data"]))
+    repo.write("programs/unrelated.md", b"# Unrelated\n")
+    repo.add(["programs/unrelated.md"])
+    repo.commit("unrelated program export")
+    calls.clear()
+    assert [r["id"] for _, r in oc_desk.read_rulings(cfg, outcomes=records.CARDS, states=("active",),
+                                                     exclude_states=("wiped",))] == ["DR-20261202-001", "DR-20261202-002"]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse"]
+
+    # Close one card: incremental sync fetches ONLY the 1 modified blob and immediately drops it from active cards.
+    assert oc_desk.cmd_fate(args("close", "DR-20261202-001", "--note", "Done."), cfg, caller_details=caller()) == 0
+    capsys.readouterr()
+    calls.clear()
+    assert [r["id"] for _, r in oc_desk.read_rulings(cfg, outcomes=records.CARDS, states=("active",),
+                                                     exclude_states=("wiped",))] == ["DR-20261202-002"]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse", "ls-tree", "cat-file"]
+    assert len(calls[2][1]["input_bytes"].splitlines()) == 1
+
+    # Malformed committed files: never silently excluded by full reads, scoped properly by since_day.
+    bad_old = "memory/rulings/2026/12/01/DR-20261201-099--none--bad.md"
+    bad_new = "memory/rulings/2026/12/02/DR-20261202-099--none--bad.md"
+    _seed_commit(cfg,
+        {bad_old: b"# broken old\n", bad_new: b"# broken new\n"}, "Commit damaged rulings.")
+    with pytest.raises(formats.FormatError):
+        oc_desk.cmd_cards(args("cards"), cfg)
+    errors_since = []
+    rows_since = oc_desk.read_rulings(cfg, errors=errors_since, since_day="20261202")
+    assert [p for p, _ in rows_since] == [p2, flow_path]
+    assert [e["path"] for e in errors_since] == [bad_new]
+    errors_all = []
+    rows_all = oc_desk.read_rulings(cfg, errors=errors_all)
+    assert [p for p, _ in rows_all] == [p1, p2, flow_path]
+    assert [e["path"] for e in errors_all] == [bad_old, bad_new]
+
+    # Corrupt cache file falls back cleanly to uncached batch read with identical results and errors.
+    (Path(cfg["cache_dir"]) / "desk-rulings.sqlite3").write_bytes(b"not a sqlite db")
+    fallback_errors = []
+    fallback_rows = oc_desk.read_rulings(cfg, errors=fallback_errors)
+    assert [p for p, _ in fallback_rows] == [p1, p2, flow_path]
+    assert [e["path"] for e in fallback_errors] == [bad_old, bad_new]
+
+
+def test_fate_finish_and_settled_narrow_their_ruling_reads(tmp_path, cfg, db, draft, capsys, monkeypatch):
+    # Older rulings from 10 days ago and today's rulings.
+    commit_ruling(cfg, draft, rid="DR-20261122-001", outcome="settled", at_ms=NOW - 10 * 86400000)
+    commit_ruling(cfg, draft, rid="DR-20261122-002", outcome="decided", at_ms=NOW - 10 * 86400000)
+    commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="settled", at_ms=NOW - 2 * 3600000)
+    directory, run, _ = launch(tmp_path, cfg)
+    rule(cfg, db, directory, run, draft, "decided", notes=[], ruling="Done for run.", show_dan=True)
+    run_after_rule = oc_desk.read_run(cfg, run["run"])[1]
+    run_path = run_after_rule["items"][0]["path"]
+    run_rid = run_after_rule["items"][0]["ruling"]
+
+    original, calls = oc_desk.git, []
+
+    def spy(nexus, *argv, **kw):
+        calls.append((argv, kw))
+        return original(nexus, *argv, **kw)
+
+    monkeypatch.setattr(oc_desk, "git", spy)
+
+    # cmd_settled (--since 24h) lists only matching day folders and never reads blobs from 10 days ago.
+    capsys.readouterr()
+    monkeypatch.setattr(oc_desk.time, "time", lambda: NOW / 1000)
+    assert oc_desk.cmd_settled(args("settled", "--since", "24h", "--json"), cfg) == 0
+    settled_ids = [r["id"] for r in json.loads(capsys.readouterr().out)]
+    assert "DR-20261202-001" in settled_ids and "DR-20261122-001" not in settled_ids
+    assert [argv[0] for argv, _ in calls] == ["ls-tree", "ls-tree", "cat-file"]
+    assert "memory/rulings/2026/11/22" not in calls[1][0]
+    assert len(calls[2][1]["input_bytes"].splitlines()) < 4
+
+    # cmd_finish reads only its own run's path(s), never the whole rulings tree.
+    calls.clear()
+    notices = []
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg,
+                              caller_details=caller(),
+                              steer_fn=lambda argv: notices.append(argv) or (0, "delivered")) == 0
+    assert len(notices) == 1
+    assert [argv[0] for argv, _ in calls] == ["ls-tree", "cat-file"]
+    assert calls[0][0][-1] == run_path
+    assert len(calls[1][1]["input_bytes"].splitlines()) == 1
+
+    # cmd_fate lists only its ruling's day folder and reads only that one file via cat-file --batch.
+    calls.clear()
+    assert oc_desk.cmd_fate(args("confirm", run_rid, "--note", "Confirmed."), cfg, caller_details=caller()) == 0
+    assert len(calls) == 2
+    assert calls[0][0][:4] == ("ls-tree", "-r", "-z", "HEAD")
+    assert calls[0][0][-1].startswith("memory/rulings/")
+    assert calls[1][0][:2] == ("cat-file", "--batch")
+    assert len(calls[1][1]["input_bytes"].splitlines()) == 1
+
+    # Non-DR id still raises ValueError("ruling not found: ...") with zero git calls.
+    calls.clear()
+    with pytest.raises(ValueError, match="ruling not found: not-a-ruling"):
+        oc_desk.cmd_fate(args("close", "not-a-ruling", "--note", "No."), cfg, caller_details=caller())
+    assert calls == []
+
+
+def test_formats_csafeloader_keeps_iso_timestamps_as_strings():
+    sample = (
+        "# DR-20261207-001 · Timestamp check\n\n```yaml\n"
+        "id: DR-20261207-001\noutcome: settled\nstate: active\n"
+        "written:\n  at: 2026-12-07T12:42:51Z\n  day: 2026-12-07\n"
+        "```\n"
+    )
+    parsed = formats.parse_ruling_file(sample)
+    assert type(parsed["written"]["at"]) is str and parsed["written"]["at"] == "2026-12-07T12:42:51Z"
+    assert type(parsed["written"]["day"]) is str and parsed["written"]["day"] == "2026-12-07"
+
+
+def _inspect_rulings_cache(cache_dir: Path) -> tuple[dict[str, str], dict[str, dict]]:
+    conn = sqlite3.connect(str(cache_dir / "desk-rulings.sqlite3"))
+    try:
+        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        rows = {path: json.loads(raw) for path, raw in conn.execute("SELECT path, record_json FROM rulings")}
+        return meta, rows
+    finally:
+        conn.close()
+
+
+def test_read_rulings_cache_pins_sampled_tree_when_head_advances_mid_read(tmp_path, cfg, draft, monkeypatch):
+    cfg = {**cfg, "cache_dir": str(tmp_path / "cache")}
+    p1 = commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 3600000)
+    t0 = oc_desk.git(cfg["nexus_data"], "rev-parse", "--verify", "HEAD:memory/rulings").strip()
+
+    original_git = oc_desk.git
+    state = {"advanced": False, "p2": None}
+
+    def drift_after_rev_parse(nexus, *argv, **kw):
+        result = original_git(nexus, *argv, **kw)
+        if not state["advanced"] and argv[:3] == ("rev-parse", "--verify", "-q"):
+            state["advanced"] = True
+            # Advance HEAD between rev-parse(T0) and ls-tree: reader must list T0, never HEAD(T1).
+            monkeypatch.setattr(oc_desk, "git", original_git)
+            state["p2"] = commit_ruling(cfg, draft, rid="DR-20261202-002", outcome="to-dan", at_ms=NOW)
+            monkeypatch.setattr(oc_desk, "git", drift_after_rev_parse)
+        return result
+
+    monkeypatch.setattr(oc_desk, "git", drift_after_rev_parse)
+    rows_a = oc_desk.read_rulings(cfg)
+    assert state["advanced"] and state["p2"] is not None
+    assert [p for p, _ in rows_a] == [p1]
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert meta["tree"] == t0
+    assert list(cached) == [p1]
+
+    # Next read at HEAD=T1 incrementally fetches only the new ruling and stamps T1.
+    calls = []
+    monkeypatch.setattr(oc_desk, "git", lambda nexus, *argv, **kw: (calls.append((argv, kw)), original_git(nexus, *argv, **kw))[1])
+    rows_b = oc_desk.read_rulings(cfg)
+    t1 = original_git(cfg["nexus_data"], "rev-parse", "--verify", "HEAD:memory/rulings").strip()
+    assert [p for p, _ in rows_b] == [p1, state["p2"]]
+    assert [argv[0] for argv, _ in calls] == ["rev-parse", "ls-tree", "cat-file"]
+    assert len(calls[2][1]["input_bytes"].splitlines()) == 1
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert meta["tree"] == t1 and sorted(cached) == [p1, state["p2"]]
+
+
+def test_read_rulings_cache_concurrent_generation_interleaving_never_mixes_trees(tmp_path, cfg, draft, capsys, monkeypatch):
+    cfg = {**cfg, "cache_dir": str(tmp_path / "cache")}
+    p1 = commit_ruling(cfg, draft, rid="DR-20261201-001", outcome="to-dan", at_ms=NOW - 86400000)
+    p2 = commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 7200000)
+    # Seed warm cache at generation P.
+    assert [p for p, _ in oc_desk.read_rulings(cfg)] == [p1, p2]
+
+    # Part A: Reader A computes delta from P -> T0 (adding R3 active); before A commits, commit T1 closes R3
+    # and adds R4, and Reader B publishes T1. Without transactional reconciliation, A would overwrite R3 back
+    # to active while leaving B's R4 in place and stamping T0 (a literal T0+T1 mix). Since HEAD is still T1,
+    # A adopts clean T1 instead of mixing T0+T1 or regressing the cache.
+    p3 = commit_ruling(cfg, draft, rid="DR-20261202-002", outcome="to-dan", at_ms=NOW - 3600000)
+    original_batch = oc_desk._batch_blobs
+    interleaved_a = {"ran": False, "p4": None, "t1": None}
+
+    def interleave_adopt_t1(nexus, entries):
+        result = original_batch(nexus, entries)
+        if not interleaved_a["ran"]:
+            interleaved_a["ran"] = True
+            monkeypatch.setattr(oc_desk, "_batch_blobs", original_batch)
+            assert oc_desk.cmd_fate(args("close", "DR-20261202-002", "--note", "Answered."), cfg,
+                                    caller_details=caller()) == 0
+            capsys.readouterr()
+            interleaved_a["p4"] = commit_ruling(cfg, draft, rid="DR-20261202-003", outcome="to-dan", at_ms=NOW - 1800000)
+            interleaved_a["t1"] = oc_desk.git(cfg["nexus_data"], "rev-parse", "--verify", "HEAD:memory/rulings").strip()
+            rows_b = oc_desk.read_rulings(cfg)
+            assert {r["id"]: r["state"] for _, r in rows_b} == {
+                "DR-20261201-001": "active",
+                "DR-20261202-001": "active",
+                "DR-20261202-002": "answered",
+                "DR-20261202-003": "active",
+            }
+        return result
+
+    monkeypatch.setattr(oc_desk, "_batch_blobs", interleave_adopt_t1)
+    rows_a = oc_desk.read_rulings(cfg)
+    assert interleaved_a["ran"]
+    assert {r["id"]: r["state"] for _, r in rows_a} == {
+        "DR-20261201-001": "active",
+        "DR-20261202-001": "active",
+        "DR-20261202-002": "answered",
+        "DR-20261202-003": "active",
+    }
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert meta["tree"] == interleaved_a["t1"]
+    assert {r["id"]: r["state"] for r in cached.values()} == {
+        "DR-20261201-001": "active",
+        "DR-20261202-001": "active",
+        "DR-20261202-002": "answered",
+        "DR-20261202-003": "active",
+    }
+    # Next reader gets a pure warm hit on T1.
+    calls, original_git = [], oc_desk.git
+    monkeypatch.setattr(oc_desk, "git", lambda nexus, *argv, **kw: (calls.append(argv), original_git(nexus, *argv, **kw))[1])
+    warm_ids = [r["id"] for _, r in oc_desk.read_rulings(cfg, outcomes=records.CARDS, states=("active",),
+                                                         exclude_states=("wiped",))]
+    assert warm_ids == ["DR-20261201-001", "DR-20261202-001", "DR-20261202-003"]
+    assert [argv[0] for argv in calls] == ["rev-parse"]
+    monkeypatch.setattr(oc_desk, "git", original_git)
+
+    # Part B: Reader A computes delta for T0b (adding R5 active); before A commits, T1b closes R4,
+    # deletes R1, adds R6, Reader B publishes T1b, and HEAD advances again to T2b (adds R7) so A
+    # cannot adopt T1b and must reconcile T0b onto the T1b-populated cache without mixing T0b and T1b.
+    p5 = commit_ruling(cfg, draft, rid="DR-20261202-004", outcome="to-dan", at_ms=NOW - 900000)
+    t0b = oc_desk.git(cfg["nexus_data"], "rev-parse", "--verify", "HEAD:memory/rulings").strip()
+    interleaved_b = {"ran": False, "p6": None, "p7": None}
+
+    def interleave_reconcile_t0b(nexus, entries):
+        result = original_batch(nexus, entries)
+        if not interleaved_b["ran"]:
+            interleaved_b["ran"] = True
+            monkeypatch.setattr(oc_desk, "_batch_blobs", original_batch)
+            # Modify R4 (close), delete R1 from Git, and add R6 -> T1b.
+            assert oc_desk.cmd_fate(args("close", "DR-20261202-003", "--note", "Closed in T1b."), cfg,
+                                    caller_details=caller()) == 0
+            capsys.readouterr()
+            repo = Repo(Path(cfg["nexus_data"]))
+            oc_desk.git(cfg["nexus_data"], "rm", "-f", "--", p1)
+            repo.commit("Remove R1 in T1b.")
+            interleaved_b["p6"] = commit_ruling(cfg, draft, rid="DR-20261202-005", outcome="to-dan", at_ms=NOW - 600000)
+            rows_b = oc_desk.read_rulings(cfg)
+            assert {r["id"]: r["state"] for _, r in rows_b} == {
+                "DR-20261202-001": "active",
+                "DR-20261202-002": "answered",
+                "DR-20261202-003": "answered",
+                "DR-20261202-004": "active",
+                "DR-20261202-005": "active",
+            }
+            # Advance HEAD again to T2b so A's HEAD re-check sees T2b != live_tree(T1b).
+            interleaved_b["p7"] = commit_ruling(cfg, draft, rid="DR-20261202-006", outcome="to-dan", at_ms=NOW - 300000)
+        return result
+
+    monkeypatch.setattr(oc_desk, "_batch_blobs", interleave_reconcile_t0b)
+    rows_a2 = oc_desk.read_rulings(cfg)
+    assert interleaved_b["ran"]
+    expected_t0b = {
+        "DR-20261201-001": "active",
+        "DR-20261202-001": "active",
+        "DR-20261202-002": "answered",
+        "DR-20261202-003": "active",
+        "DR-20261202-004": "active",
+    }
+    assert {r["id"]: r["state"] for _, r in rows_a2} == expected_t0b
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert meta["tree"] == t0b
+    assert {r["id"]: r["state"] for r in cached.values()} == expected_t0b
+    assert sorted(cached) == sorted([p1, p2, p3, interleaved_a["p4"], p5])
+
+    # Next reader at HEAD=T2b syncs cleanly from pure T0b to pure T2b.
+    rows_c = oc_desk.read_rulings(cfg)
+    assert {r["id"]: r["state"] for _, r in rows_c} == {
+        "DR-20261202-001": "active",
+        "DR-20261202-002": "answered",
+        "DR-20261202-003": "answered",
+        "DR-20261202-004": "active",
+        "DR-20261202-005": "active",
+        "DR-20261202-006": "active",
+    }
+
+
+def test_read_rulings_cache_warm_read_snapshot_and_error_generation_isolation(tmp_path, cfg, draft, monkeypatch):
+    cfg = {**cfg, "cache_dir": str(tmp_path / "cache")}
+    p1 = commit_ruling(cfg, draft, rid="DR-20261202-001", outcome="to-dan", at_ms=NOW - 3600000)
+    p2 = commit_ruling(cfg, draft, rid="DR-20261202-002", outcome="to-dan", at_ms=NOW - 1800000)
+    valid_p2 = oc_desk.git(cfg["nexus_data"], "show", "HEAD:" + p2).encode()
+    # Warm cache at T0 = {p1, p2}.
+    assert [p for p, _ in oc_desk.read_rulings(cfg)] == [p1, p2]
+
+    # Part A: Warm reader A checks meta['tree'] == T0; before A's SELECT runs, T1 corrupts p2 and
+    # Reader B deletes p2 and clears meta['tree']. A's WAL read transaction still sees exact T0.
+    original_query = oc_desk._query_cached_rulings
+    warm_state = {"ran": False, "b_errors": []}
+
+    def interleave_during_warm_read(conn, **kw):
+        if not warm_state["ran"]:
+            warm_state["ran"] = True
+            monkeypatch.setattr(oc_desk, "_query_cached_rulings", original_query)
+            _seed_commit(cfg, {p2: b"# broken p2\n"}, "Break p2 in T1.")
+            rows_b = oc_desk.read_rulings(cfg, errors=warm_state["b_errors"])
+            assert [p for p, _ in rows_b] == [p1]
+            assert [e["path"] for e in warm_state["b_errors"]] == [p2]
+        return original_query(conn, **kw)
+
+    monkeypatch.setattr(oc_desk, "_query_cached_rulings", interleave_during_warm_read)
+    rows_warm = oc_desk.read_rulings(cfg)
+    assert warm_state["ran"]
+    assert [p for p, _ in rows_warm] == [p1, p2]
+
+    # Part B: Reader A observes broken T1 (p2 fails to parse); before A commits, T2 fixes p2 and B
+    # publishes T2. When HEAD stays at T2, A adopts clean T2 with no stale T1 parse error.
+    original_batch = oc_desk._batch_blobs
+    fix_adopt = {"ran": False}
+
+    def interleave_fix_adopt(nexus, entries):
+        result = original_batch(nexus, entries)
+        if not fix_adopt["ran"]:
+            fix_adopt["ran"] = True
+            monkeypatch.setattr(oc_desk, "_batch_blobs", original_batch)
+            _seed_commit(cfg, {p2: valid_p2}, "Fix p2 in T2.")
+            assert [p for p, _ in oc_desk.read_rulings(cfg)] == [p1, p2]
+        return result
+
+    monkeypatch.setattr(oc_desk, "_batch_blobs", interleave_fix_adopt)
+    errs_adopt = []
+    rows_adopt = oc_desk.read_rulings(cfg, errors=errs_adopt)
+    assert fix_adopt["ran"]
+    assert [p for p, _ in rows_adopt] == [p1, p2]
+    assert errs_adopt == []
+
+    # Part C: When T1b breaks p2, Reader A observes T1b, then T2b fixes p2 and B publishes T2b,
+    # and HEAD advances again to T3b (so A reconciles T1b): A removes T2b's p2 from rulings,
+    # leaves tree unstamped, returns only [p1], and reports p2 in errors (never p2 in both).
+    _seed_commit(cfg, {p2: b"# broken again\n"}, "Break p2 in T1b.")
+    reconcile_err = {"ran": False}
+
+    def interleave_fix_then_advance(nexus, entries):
+        result = original_batch(nexus, entries)
+        if not reconcile_err["ran"]:
+            reconcile_err["ran"] = True
+            monkeypatch.setattr(oc_desk, "_batch_blobs", original_batch)
+            _seed_commit(cfg, {p2: valid_p2}, "Fix p2 in T2b.")
+            assert [p for p, _ in oc_desk.read_rulings(cfg)] == [p1, p2]
+            commit_ruling(cfg, draft, rid="DR-20261202-003", outcome="to-dan", at_ms=NOW)
+        return result
+
+    monkeypatch.setattr(oc_desk, "_batch_blobs", interleave_fix_then_advance)
+    errs_reconcile = []
+    rows_reconcile = oc_desk.read_rulings(cfg, errors=errs_reconcile)
+    assert reconcile_err["ran"]
+    assert [p for p, _ in rows_reconcile] == [p1]
+    assert [e["path"] for e in errs_reconcile] == [p2]
+    meta, cached = _inspect_rulings_cache(Path(cfg["cache_dir"]))
+    assert "tree" not in meta and list(cached) == [p1]
+
+
+# ------------------------------------------------------------------ U06-L2 · canonical addresses & allocator offer
+
+def test_u06_target_of_precedence_and_steer_argv_socket_and_allocator_offer(tmp_path, cfg, capsys):
+    # Precedence: role: > socket:[ap:S] > session:<sid> > program:[ap:P], keeping fallback_program.
+    sock_item = {
+        "ref": "B0300.1", "text": "Worker asks.", "program": "[ap:31RYU5]",
+        "reply": "socket:[ap:SOCK01]", "sid": "cc-stale-worker",
+    }
+    addr = oc_desk.target_of(sock_item)
+    assert addr == {"target": "socket:[ap:SOCK01]", "sid": None, "socket": "[ap:SOCK01]",
+                    "fallback_program": "[ap:31RYU5]"}
+    argv = oc_desk.steer_argv(sock_item, "Desk-014", "returned", tmp_path / "message.txt")
+    assert argv[0] == "socket:[ap:SOCK01]"
+    assert "--fallback-program" in argv and argv[argv.index("--fallback-program") + 1] == "[ap:31RYU5]"
+    assert "--sid" not in argv and "--force" not in argv
+
+    # Offered allocator's own notice (sender_kind == "allocator", reply == "role:allocator") IS accepted by cmd_run
+    # and steer_argv emits ["role:allocator", ...] with zero --sid/--force; non-allocator messages to role:allocator
+    # stay unaccepted!
+    alloc_own = {
+        "ref": "B0300.2", "text": "Pool quota notice.", "sender_kind": "allocator", "reply": "role:allocator",
+    }
+    alloc_other = {
+        "ref": "B0300.3", "text": "Someone else asks allocator.", "reply": "role:allocator",
+    }
+    alloc_argv = oc_desk.steer_argv(alloc_own, "Desk-014", "returned", tmp_path / "message.txt")
+    assert alloc_argv[0] == "role:allocator"
+    assert "--sid" not in alloc_argv and "--force" not in alloc_argv
+    with pytest.raises(ValueError, match="role target"):
+        oc_desk.steer_argv(alloc_other, "Desk-014", "returned", tmp_path / "message.txt")
+
+    batch_path = tmp_path / "batch_u06.json"
+    batch_path.write_text(json.dumps({
+        "format": "desk-batch/1", "batch": "B0300", "source": "engine",
+        "items": [alloc_own, alloc_other],
+    }))
+    rc = oc_desk.cmd_run(args("run", "--batch-file", str(batch_path), "--json"), cfg,
+                         start_seat=lambda *a, **k: {"execution_id": "cc-fake"}, caller_details=caller())
+    assert rc == 0
+    run_doc = json.loads(capsys.readouterr().out)
+    assert run_doc["items"][0]["accepted"] is True
+    assert run_doc["items"][1]["accepted"] is False

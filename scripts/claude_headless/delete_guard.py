@@ -289,6 +289,12 @@ def write_json(path, value):
     os.replace(tmp, path)
 
 
+# @beacon[
+#   id=delete-guard@settings,
+#   slice_labels=opc-claude-seats,opc-runtime-code,
+#   kind=ast,
+#   comment=Reads repository defaults from startup-pinned config/delete-guard.json under the live external state switch mode.json on each delete-token Bash call, ignoring unrecognized keys (stays pinned because live mode is already external and to avoid cold materialization on the Claude host asyncio loop).,
+# ]
 def settings(config_path=None):
     """The repository's defaults (config/delete-guard.json) under the live switch (state mode.json), read now."""
     merged = dict(DEFAULTS)

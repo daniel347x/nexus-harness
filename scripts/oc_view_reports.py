@@ -317,7 +317,7 @@ def report_messages(sid):
 #   id=oc-view@program_reports,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Last registry conductors with handoff-turn closing text before the next incoming message and collapsed wake-ups plus program-wide worker/human accounts.,
+#   comment=Last registry conductors with handoff-turn closing text before the next incoming message and collapsed wake-ups plus program-wide worker/human accounts, omitting internal Workflowy account-budget diagnostics.,
 # ]
 async def program_reports(inventory, entry, info, args, status_ok, status, messages, ago, wf=None):
     rows = sorted((r for r in (info or {}).get("registry", []) if isinstance(r, dict)),
@@ -419,9 +419,4 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
             excerpt(f"socket human account {account['source']} ← {socket}", account["text"])
         else:
             excerpt("last assistant (account unavailable)" if sid not in errors else "UNKNOWN", errors.get(sid) or last_worker_text(worker, histories.get(sid, [])))
-    lines.append(f"  Workflowy accounts: {accounts['calls']} calls (cap {ACCOUNT_CALLS}, {ACCOUNT_BYTES // 1024} KiB, {ACCOUNT_SECONDS}s deadline)")
-    for note in accounts["notes"][:3]:
-        lines.append("    note: " + note)
-    if len(accounts["notes"]) > 3:
-        lines.append(f"    … {len(accounts['notes']) - 3} further account lookup failures; fallbacks shown")
     return lines, emitted

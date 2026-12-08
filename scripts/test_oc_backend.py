@@ -89,6 +89,20 @@ def test_antigravity_provider_routing_and_agy_launch_choice():
             B.agy_launch_choice(bad_model, bad_variant)
 
 
+def test_antigravity_inherited_level_is_normalized_but_explicit_levels_still_refuse(capsys):
+    chosen = B.agy_launch_choice("antigravity/gemini-4-neon", inherited_variant="high")
+    assert chosen["effort"] == chosen["variant"] == "xhigh"
+    assert capsys.readouterr().out.splitlines() == [
+        "ℹ️ inherited thinking level 'high' is unsupported for antigravity/gemini-4-neon; using its supported level 'xhigh'."]
+    for model, variant in (("antigravity/gemini-4-neon", "high"),
+                           ("antigravity/gemini-4-neon#high", None)):
+        with pytest.raises(SeatError, match="thinking level 'high'.*not supported"):
+            B.agy_launch_choice(model, variant, inherited_variant="xhigh")
+    assert B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", inherited_variant="high") == chosen
+    assert B.agy_launch_choice("antigravity/gemini-4-neon", inherited_variant="xhigh") == chosen
+    assert capsys.readouterr().out == ""
+
+
 def test_global_switch_is_loud_env_wins_and_bad_values_refuse(capsys):
     B._announced.clear()
     s = S({"claude_backend": "opencode"})

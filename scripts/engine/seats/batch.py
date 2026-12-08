@@ -84,33 +84,52 @@ tick --now`` runs the same step by hand. ``compose_batch`` and ``parse_reply`` a
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import signal
+import subprocess
+import sys
 import tempfile
 import time
+import uuid
 
+from published_source import stable_entry
 from workflowy_invocation import (ClaudeHostUnreachable, WorkflowyUnreachable, host_missed_since, missed_since,
                                   pass_host_mark, pass_mark)
 
 from ..door import SEND_BUSY, SENDS_ENV
+from ..store import STORE_DIR_ENV, Store
 from . import policy, queue
 from .address import Unheld, elsewhere
 from .clock import RETRY_AFTER
 
 DESK = "desk"            # an item the Desk accepted, and a batch whose every item it accepted
-OFFERING = "offering"    # the batch's Desk record while its offer runs: the claim another pass waits behind
+OFFERING = "offering"    # the batch's Desk record while its offer child runs (with token, dir, unit)
+CLAIMED = "claimed"      # cmd_run claimed the batch before calling start_seat (session + first_input_uuid recorded)
+ACCEPTED = "accepted"    # the Desk seat launched and owns the batch (monotonic, preserved across reconciliation)
+RELEASED = "released"    # cmd_run failed to start a seat (SeatError, exit 3); reconciler hands batch to primary
+WITHDRAWN = "withdrawn"  # reconciler withdrew a dead claimed offer after two positive absent host reads
 OWED = "owed"            # an urgent batch's Desk record once its at-once copy is written: the offer follows the send
-DESK_TIMEOUT = 120.0     # one `oc.sh desk run` gets this long (it returns once the Desk's seat has started)
-DESK_CLAIM = DESK_TIMEOUT + 60.0   # an offer still `offering` after this died with its process: its outcome is unknown
+DESK_TIMEOUT = 120.0     # one offer wrapper gets this long (reconcile_offers stops a live unit past this)
+DESK_CLAIM = DESK_TIMEOUT + 60.0   # an offering row with no `started` (or legacy tokenless) past this goes unknown
+OFFER_UNIT_PREFIX = "oc-desk-offer-"
+OFFERS_DIR_NAME = "desk-offers"
+ORPHAN_OFFER_AGE = 86400.0         # hourly housekeeping removes unnamed offer folders older than one day
+LAUNCHER = str(stable_entry("scripts/oc.sh", origin=__file__))
+WRAPPER = str(Path(__file__).resolve().with_name("offer_wrapper.py"))
+REPO = Path(__file__).resolve().parents[3]
 DESK_FIELDS = ("sender", "sender_kind", "program", "reply", "sid", "verb", "under", "summary", "recommends", "asked")
 DELIVERED = "the steer WAS delivered"   # oc_steer's words when a steer went out and only its --record capture failed
 TOKEN = "📥"
 ARROW = r"(?:→|->|⟶|=>)"
-TARGET = r"\[ap:[A-Za-z0-9]+\]|(?:role:)?[a-z][a-z0-9_]*"
+TARGET = r"(?:(?:program|socket):)?\[ap:[A-Za-z0-9]+\]|session:\S+|(?:role:)?[a-z][a-z0-9_]*"
 REPLY_LINE = re.compile(
     rf"^[\s>*•`-]*(?P<batch>B\d{{4,}})(?:\.(?P<item>\d+))?[*`]*\s*(?:"
     rf"{ARROW}\s*(?P<target>{TARGET})\s*"
@@ -128,19 +147,105 @@ def ap_core(handle) -> str | None:
     return m.group(1).upper() if m else None
 
 
+def _reply_spec_raw(item: dict) -> dict:
+    """Internal normalizer for ``reply_spec`` and ``reply_target``."""
+    route = str(item.get("reply") or "").strip()
+    prog_raw = str(item.get("program") or "").strip()
+    sock_field = str(item.get("socket") or "").strip() or None
+    sid_field = str(item.get("sid") or "").strip() or None
+
+    # 1. Explicit role target (role: > everything else)
+    for raw in (route, prog_raw):
+        if raw.lower().startswith("role:"):
+            role = raw.split(":", 1)[1].strip().lower()
+            return {"target": f"role:{role}", "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+    if re.search(rf"{ARROW}\s*(?:role:)?allocator\b", route):
+        return {"target": "role:allocator", "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+
+    # Parse legacy `oc.sh steer ...` command strings when present.
+    steer_prog = steer_sid = steer_sock = steer_fb = None
+    if "steer" in route:
+        m_mgr = re.search(r"(?:^|\s)--manager(?:\s+(\S+))?", route)
+        if m_mgr:
+            role = (m_mgr.group(1) or "manager").strip().strip("\"'").lower()
+            return {"target": f"role:{role}", "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+        m_sock_pos = re.search(r'oc\.sh steer\s+"?(socket:\[ap:[A-Za-z0-9]+\])"?', route)
+        if m_sock_pos:
+            steer_sock = m_sock_pos.group(1).split(":", 1)[1]
+        else:
+            m_pos = re.search(r'oc\.sh steer\s+"?(?:program:)?(\[ap:[A-Za-z0-9]+\])"?', route)
+            if m_pos:
+                steer_prog = m_pos.group(1)
+        m_sid = re.search(r"(?:^|\s)--sid\s+(\S+)", route)
+        if m_sid:
+            steer_sid = m_sid.group(1).strip("\"'")
+        m_sock = re.search(r'(?:^|\s)--socket\s+"?(\[ap:[A-Za-z0-9]+\])"?', route)
+        if m_sock:
+            steer_sock = m_sock.group(1)
+        m_fb = re.search(r'(?:^|\s)--fallback-program\s+"?(\[ap:[A-Za-z0-9]+\])"?', route)
+        if m_fb:
+            steer_fb = m_fb.group(1)
+
+    item_prog = prog_raw[len("program:"):].strip() if prog_raw.lower().startswith("program:") else (prog_raw or None)
+    fb_prog = item_prog or steer_prog or steer_fb
+
+    # 2. socket:[ap:S] (preserving program as fallback_program; NEVER strips socket: prefix!)
+    if route.lower().startswith("socket:"):
+        sock = route.split(":", 1)[1].strip()
+        fb = fb_prog if fb_prog and ap_core(fb_prog) != ap_core(sock) else None
+        return {"target": f"socket:{sock}", "sid": None, "fallback_program": fb, "legacy_steer_sid": False}
+    if steer_sock:
+        fb = fb_prog if fb_prog and ap_core(fb_prog) != ap_core(steer_sock) else None
+        return {"target": f"socket:{steer_sock}", "sid": None, "fallback_program": fb, "legacy_steer_sid": False}
+    if sock_field:
+        sock = sock_field.split(":", 1)[1].strip() if sock_field.lower().startswith("socket:") else sock_field
+        fb = fb_prog if fb_prog and ap_core(fb_prog) != ap_core(sock) else None
+        return {"target": f"socket:{sock}", "sid": None, "fallback_program": fb, "legacy_steer_sid": False}
+
+    # 3. session:<sid> / legacy --sid (preserving program as fallback_program)
+    if route.lower().startswith("session:"):
+        sid = route.split(":", 1)[1].strip()
+        return {"target": f"session:{sid}", "sid": sid, "fallback_program": fb_prog, "legacy_steer_sid": False}
+    if steer_sid:
+        return {"target": f"session:{steer_sid}", "sid": steer_sid, "fallback_program": fb_prog,
+                "legacy_steer_sid": True, "steer_prog": steer_prog}
+    if sid_field:
+        return {"target": f"session:{sid_field}", "sid": sid_field, "fallback_program": fb_prog,
+                "legacy_steer_sid": False}
+
+    # 4. program:[ap:P] / legacy program handle
+    if route.lower().startswith("program:"):
+        prog = route.split(":", 1)[1].strip()
+        return {"target": f"program:{prog}", "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+    if steer_prog:
+        return {"target": steer_prog, "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+    if item_prog:
+        return {"target": item_prog, "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+    return {"target": None, "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+
+
+def reply_spec(item: dict) -> dict:
+    """Normalize an inbox/Desk item's reply address with precedence ``role:`` > ``socket:[ap:S]`` > ``session:<sid>``
+    > ``program:[ap:P]``, preserving ``fallback_program`` for socket/session targets and keeping canonical prefixes
+    intact. Returns ``{"target", "sid", "fallback_program"}``."""
+    raw = _reply_spec_raw(item)
+    return {"target": raw["target"], "sid": raw["sid"], "fallback_program": raw["fallback_program"]}
+
+
+# @beacon[
+#   id=engine-seats@reply_target,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Extracts (target, sid) from an inbox item's reply address with precedence role: > socket:[ap:S] > session:<sid> > program:[ap:P], preserving canonical prefixes (never stripping socket: into bare [ap:S]) while retaining legacy steer-string compatibility.,
+# ]
 def reply_target(item: dict) -> tuple[str | None, str | None]:
     """(where the answer to this item goes, an exact worker session) from its reply address, else its program.
-    An address is ``role:allocator``, ``program:[ap:P]``, ``socket:[ap:S]``; an item admitted before the engine
-    carries an ``oc.sh steer "[ap:…]" [--sid S]`` line, read the same way."""
-    route = str(item.get("reply") or "")
-    if route.startswith("role:"):
-        return route[len("role:"):], None
-    if route.startswith(("program:", "socket:")):
-        return route.split(":", 1)[1], None
-    m = re.search(r'oc\.sh steer "(\[ap:[A-Za-z0-9]+\])"(?:\s+--sid\s+(\S+))?', route)
-    if m:
-        return m.group(1), m.group(2)
-    return (item.get("program"), None) if item.get("program") else (None, None)
+    Precedence: ``role:`` > ``socket:[ap:S]`` > ``session:<sid>`` > ``program:[ap:P]``. Preserves canonical
+    ``role:`` / ``socket:`` / ``session:`` / ``program:`` prefixes so the socket discriminator is never lost."""
+    spec = _reply_spec_raw(item)
+    if spec.get("legacy_steer_sid") and spec.get("steer_prog"):
+        return spec["steer_prog"], spec["sid"]
+    return spec["target"], spec["sid"]
 
 
 # @beacon[
@@ -160,7 +265,13 @@ def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, u
     details, hints = [], []
     for k, item in zip(numbers or range(1, len(items) + 1), items):
         who = item.get("sender") or "?"
-        target = reply_target(item)[0]
+        raw_target = reply_target(item)[0]
+        if raw_target and raw_target.startswith("role:"):
+            target = raw_target[len("role:"):]
+        elif raw_target and raw_target.startswith("program:"):
+            target = raw_target[len("program:"):]
+        else:
+            target = raw_target
         where = f" → {target}" if target else ""
         again = f" · asked {item['asked']}× before" if item.get("asked") else ""
         rec = f" Recommends: {item['recommends']}" if item.get("recommends") else ""
@@ -240,42 +351,60 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Advance the inbox batch state once per keeper pass or explicit tick: settle replied lines, offer and send composed work through the current primary, read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends, busy standing-role relays and relays to a Claude target still starting retry after 30 seconds; a held relay line never holds back the composed, urgent or read steps (a replied batch is no longer with the primary), and past its delivery window from the reply it fails and its item rides the next batch; unanswered work expires by the delivery window. Preserve Desk-first questions, urgent at-once copies, once-only relays and visible log-publication failures.,
+#   comment=Advance the inbox batch state once per keeper pass or explicit tick: reconcile in-flight detached Desk offers first (batch.reconcile_offers), settle replied lines, offer and send composed work through the current primary (an offer child never blocks the pass), read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends, busy standing-role relays and relays to a Claude target still starting retry after 30 seconds; a held relay line never holds back the composed, urgent or read steps (a replied batch is no longer with the primary), and past its delivery window from the reply it fails and its item rides the next batch; unanswered work expires by the delivery window. Preserve Desk-first questions, urgent at-once copies, once-only relays and visible log-publication failures.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
-            primary=None, reader=None, relay=None, log=None, publisher=None, desk=None) -> str | None:
+            primary=None, reader=None, relay=None, log=None, publisher=None,
+            spawn=None, launcher=None, offers_dir=None, alive=None, stop_unit=None,
+            host_receipt=None) -> str | None:
     """One step. ``force``: compose now whatever the window (`tick --now`). The world, injectable for tests:
     ``primary() → Tenure | None`` (a fresh adoption of the current primary; default oc_managers.adopt_primary, else
     the last adopted tenure), ``reader(conversation, message_id) → (verdict, text)`` (one read, no waiting),
     ``relay(**line) → (rc, output)`` (a program's line through oc_steer), ``log(event, **fields)``, ``publisher()``,
-    ``desk(batch_file) → (exit code | None, stdout, stderr)`` (one ``oc.sh desk run --batch-file F --json``; the
-    default is off while ``OC_ENGINE_SENDS=off``, the test suite's switch)."""
+    ``spawn(argv, **kw)`` (default ``oc_usage_wake._SPAWN``; off while ``OC_ENGINE_SENDS=off``), ``launcher``,
+    ``offers_dir``, ``alive``, ``stop_unit``, ``host_receipt``."""
     now = time.time() if now is None else now
     log = log or _log
+    reconciled = reconcile_offers(seats, role, now=now, log=log, alive=alive, stop_unit=stop_unit,
+                                  host_receipt=host_receipt)
     doc = queue.read(seats.store, role)
     out = sorted((b for b in doc["batches"].values() if b.get("state") in queue.OUT),
                  key=lambda b: (b.get("created_at") or 0, b["id"]))
-    world = dict(now=now, primary=primary, reader=reader, relay=relay, log=log, publisher=publisher, desk=desk)
+    world = dict(now=now, primary=primary, reader=reader, relay=relay, log=log, publisher=publisher,
+                 spawn=spawn, launcher=launcher, offers_dir=offers_dir)
+
+    def combine(said: str | None) -> str | None:
+        if reconciled and said:
+            return "; ".join([*reconciled, said])
+        if said:
+            return said
+        return "; ".join(reconciled) if reconciled else None
+
     for batch in (b for b in out if b["state"] == "replied"):   # a replied batch whose relay line is held (a busy
         said = _settle(seats, role, batch, **world)              # holder, a target still starting) waits on its own
         if said is not None:                                     # retry and holds nothing else back
-            return said
-    batch = next((b for b in out if b["state"] == "composed"), None)
-    if batch is not None:
-        return _send(seats, role, batch, **world)
+            return combine(said)
+    for batch in (b for b in out if b["state"] == "composed"):   # an offer running in a child (None) never blocks
+        said = _send(seats, role, batch, **world)                # another composed urgent batch, reads, or compose
+        if said is not None:
+            return combine(said)
+    reconciled_ids = {line.split(" ", 1)[0] for line in reconciled}
     for batch in (b for b in out if b["state"] == "sent"):   # each batch out is read: an urgent one may sit beside
         if _desk_owed(batch):   # an urgent batch's offer (and any note it owes) follows its copy: never read before it
-            said = offer_to_desk(seats, role, batch, now=now, log=log, desk=desk)
+            said = offer_to_desk(seats, role, batch, now=now, log=log, spawn=spawn, launcher=launcher,
+                                 offers_dir=offers_dir)
             if said is not None:
-                return said
-            continue            # its offer runs in another pass, or its note waits: its reply is read after
+                return combine(said)
+            continue            # its offer runs in a detached child, or its note waits: its reply is read after
+        if batch["id"] in reconciled_ids:
+            continue            # its offer just settled on this pass: read its reply on the next pass
         said = _read(seats, role, batch, **world)
         if said is not None:
-            return said
+            return combine(said)
     with_primary = [b for b in out if b["state"] != "replied"]   # a replied batch has its answer: only relays remain
     if with_primary and not any(i["state"] == "urgent" for i in queue.waiting(doc)):
-        return None   # one batch out at a time, except what the delivery table sends at once: it never waits for one
-    return _compose(seats, role, now=now, force=force, log=log)
+        return combine(None)   # one batch out at a time, except what the delivery table sends at once
+    return combine(_compose(seats, role, now=now, force=force, log=log))
 
 
 # ---------------------------------------------------------------------------------------------- the four steps
@@ -316,12 +445,13 @@ def _compose(seats, role, *, now, force, log) -> str | None:
     return f"{batch_id} composed ({len(items)} item{'' if len(items) == 1 else 's'})"
 
 
-def _send(seats, role, batch, *, now, primary, log, desk=None, **_) -> str | None:
+def _send(seats, role, batch, *, now, primary, log, spawn=None, launcher=None, offers_dir=None, **_) -> str | None:
     if now < float(batch.get("retry_at") or 0):
         return None   # refused a moment ago (the primary's turn in progress): tried again after RETRY_AFTER
-    offered = offer_to_desk(seats, role, batch, now=now, log=log, desk=desk)
+    offered = offer_to_desk(seats, role, batch, now=now, log=log, spawn=spawn, launcher=launcher,
+                            offers_dir=offers_dir)
     if not isinstance(offered, dict):
-        return offered   # another pass is offering it (None), or the Desk took every item: nothing for the primary
+        return offered   # offer child runs (None), or the Desk took every item: nothing for the primary
     batch = offered      # what goes to the primary now: what the Desk left, or an urgent batch's at-once copy
     first = (batch.get("desk") or {}).get("state") == OWED   # Dan's at-once rule: the copy goes before the Desk runs
     taken = [] if first else list((batch.get("desk") or {}).get("items") or [])
@@ -355,111 +485,145 @@ def _send(seats, role, batch, *, now, primary, log, desk=None, **_) -> str | Non
         **({"desk_after": list(_held_refs(batch.get("desk") or {}))} if first else {}))
     said = (f"{batch['id']} sent to {found.title} ({receipt.state})"
             + (f"; {len(taken)} with the Desk" if taken else ""))
-    if first:   # the copy is out: now the offer, which no Desk run could hold the copy behind
+    if first:   # the copy is out: now start the offer in a detached child, never holding the pass
         after = offer_to_desk(seats, role, queue.read(seats.store, role)["batches"][batch["id"]], now=now, log=log,
-                              desk=desk)
-        said += f"; {after}" if after else "; its offer runs in another pass"
+                              spawn=spawn, launcher=launcher, offers_dir=offers_dir)
+        said += f"; {after}" if after else "; its offer runs in a child"
     return said
+
+
+def _is_pending_offer(held: dict) -> bool:
+    """True while an offer child is still running or awaiting reconciliation on its row."""
+    state = held.get("state")
+    if state in (OFFERING, CLAIMED):
+        return True
+    return bool(held.get("token")) and held.get("reconciled") is not True
 
 
 # @beacon[
 #   id=engine-seats@offer_to_desk,
-#   slice_labels=opc-engine,opc-memory,opc-desk-delivery,
+#   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
-#   comment=The inbox batch's offer to the Desk (spec UPUFQU §8.10), once per batch: its open items that carry a program or reply address and are no standing role's (role:…, → allocator, a role holder's page), and the allocator's own notices (sender_kind allocator, Dan's ruling F8AWGW; a message another sender addresses to the allocator stays with the primary), are written as desk-batch/1 (refs by batch position; an urgent one marked, and primary_copy, a delivery fact: whether the primary was sent it at once; an allocator notice readdressed to its holder's page, `oc.sh steer "[ap:PAGE]"`, which the Desk can take and answer, recorded as routed, the stored item keeping role:allocator; nobody holding the allocator: not offered, _as_offered) and handed to `oc.sh desk run --batch-file F --json` through _offer and _desk, synchronously inside the keeper's pass (DESK_TIMEOUT, 120 s: every program's pass waits for the Desk seat to start). A batch with no at-once copy (nothing urgent in it but what is the Desk's first, _desk_first: the allocator's own notices, a message the inbox held by the table's hold row, a watch's question ring; Dan's rule C7XHYT, a question reaches the Desk before him) is offered before the primary sees it: exit 0, the items the Desk accepted are its own (state desk) and the text is recomposed without them; all of them: the batch ends desk, nothing for the primary; any other outcome: the rest at once. A batch with another urgent item (the delivery table sends it at once: a finish, HALT, PARTIAL, death or error stop Dan waits on) goes first, so no Desk run can hold it (Dan's at-once rule): its at-once copy, never empty and never carrying an item that is the Desk's first, is written and owed (_copy_first, _left_to_desk), _send sends it, and this offer then runs on the sent batch; an urgent item the Desk accepts is its own, the copy for Dan's eyes. Whatever the copy left to the Desk that the Desk did not take (exit 3, any other exit, no answer, an offer that died) is owed to the primary as one more message (_owe_note, _desk_note): the whole batch as composed when it took none. The batch row is claimed first (offering), so a second pass waits, and an offer whose process died is unknown and goes whole to the primary; never retried.,
+#   comment=The inbox batch's offer to the Desk (P3 rev 2.6 §E3.1, spec UPUFQU §8.10), once per batch: decides what is offered (_as_offered, _left_to_desk) and Dan's at-once copy order (_copy_first) inside the pass, then commits the offering claim with a UUID token, folder and unit name before writing desk-batch/1 and starting the detached wrapper unit (oc-desk-offer-<token> through _offer and oc_usage_wake._SPAWN). Returns None immediately while the offer runs so the keeper pass never waits on a Desk start; batch.reconcile_offers settles the outcome on a later pass. OC_ENGINE_SENDS=off starts no child.,
 # ]
-def offer_to_desk(seats, role: str, batch: dict, *, now: float, log, desk=None) -> dict | None | str:
-    """A composed batch → the batch row as it now goes to the primary (its ``desk`` record says what the offer came
-    to, or ``owed``: an urgent batch's at-once copy, written for ``_send``, the offer to follow the send), None while
-    another pass's offer runs, or what this step did when the Desk took every item. A sent batch whose at-once copy
-    is out → the offer that follows it and any note it owes the primary: what it did, or None while another pass's
-    offer runs or the note waits. ``desk(path) → (exit code | None, stdout, stderr)`` runs one offer (default
-    ``_desk``). Every item reaches the primary on any outcome but exit 0, and the items the Desk did not accept reach
-    it on exit 0: nothing is dropped, nothing is refused, and no outcome is retried (the Desk's side keeps its own
-    record of a run it started)."""
+def offer_to_desk(seats, role: str, batch: dict, *, now: float, log,
+                  spawn=None, launcher=None, offers_dir=None) -> dict | None | str:
+    """Decide and launch one batch's Desk offer in a detached child.
+
+    A composed batch → the batch row as it now goes to the primary (already reconciled, skipped, sends-off, or
+    ``owed``: an urgent batch's at-once copy written for ``_send``) or None while its detached offer child runs.
+    A sent batch whose at-once copy is out → starts its detached offer (None) or sends any note it owes the primary
+    once reconciled."""
     bid = batch["id"]
     after = batch.get("state") == "sent"   # an urgent batch whose at-once copy is out: the offer follows it
     held = batch.get("desk") or {}
-    if after and held.get("state") not in (OWED, OFFERING):
-        return _desk_note(seats, role, batch, now=now, log=log)   # offered: only its note may still be owed
-    if not after and held and held.get("state") != OFFERING:
-        return batch   # offered before, or its at-once copy written (owed): that stands
+    if _is_pending_offer(held):
+        return None
+    if after and held.get("state") != OWED:
+        return _desk_note(seats, role, batch, now=now, log=log)   # offered & reconciled: only its note may still be owed
+    if not after and held:
+        return batch   # offered & reconciled before, or its at-once copy written (owed): that stands
+
+    action = None
+    final = None
+    token = unit = None
+    offer_dir: Path | None = None
+    payload: dict | None = None
+    refs: dict = {}
+    copy_keep: list[int] = []
     with queue.edit(seats.store, role) as doc:
         row = doc["batches"].get(bid)
         if row is None or row.get("state") != batch.get("state"):
-            return None   # another pass moved it on since this one read it (sent, settled, or all with the Desk)
+            return None   # another pass moved it on since this one read it
         held = row.get("desk") or {}
-        if (held and held.get("state") not in (OWED, OFFERING)) or (held.get("state") == OWED and not after):
-            return None if after else row   # another pass offered it, or wrote its copy, since this one read it
-        if held.get("state") == OFFERING and now - float(held.get("at") or 0) < DESK_CLAIM:
-            return None   # another pass is offering it now: this one waits
-        if held.get("state") == OFFERING:   # the claim outlived any offer: its process ended without an outcome
-            row["desk"] = {**held, "state": "unknown", "done_at": now,
-                           "why": "the offer's process ended before it recorded what the Desk said: the whole batch "
-                                  "goes to the primary"}
-            if after:
-                _owe_note(doc, row)
-            outcome, items = row["desk"], None
+        if _is_pending_offer(held):
+            return None
+        if after and held.get("state") != OWED:
+            action = "note"
+        elif not after and held:
+            return dict(row)
         else:
-            row["desk"] = {**held, "state": OFFERING, "at": now}
-            outcome, items = None, {n: dict(doc["items"].get(str(n)) or {}) for n in row.get("items") or []}
-    if outcome is not None:
-        log("desk", batch=bid, **{k: v for k, v in outcome.items() if k not in ("at", "note")})
+            items = {n: dict(doc["items"].get(str(n)) or {}) for n in row.get("items") or []}
+            if after:
+                refs = {ref: n for ref, n in _held_refs(held).items()
+                        if (items.get(n) or {}).get("state") in queue.OPEN}
+                offered = [(ref, n, _as_offered(seats, items[n]) or items[n]) for ref, n in refs.items()]
+            else:
+                offered, refs = [], {}
+                for k, n in enumerate(items, 1):
+                    given = _as_offered(seats, items[n]) if items[n].get("state") in queue.OPEN else None
+                    if given is not None:
+                        refs[f"{bid}.{k}"] = n
+                        offered.append((f"{bid}.{k}", n, given))
+                left = _left_to_desk(items, refs)
+                if (offered and any(i.get("state") == "urgent" and n not in left for n, i in items.items())
+                        and not _desk_off(spawn)):
+                    final, copy_keep = _write_copy_first(doc, row, refs, now=now)
+                    action = "owed"
+            if action is None:
+                if not offered:
+                    row["desk"] = {
+                        "state": "skipped", "items": [], "at": now, "reconciled": True,
+                        "why": "nothing in it is the Desk's: each item is a standing role's (the allocator's own "
+                               "notices too, while nobody holds it), has no address, or is settled",
+                        **({"refs": held.get("refs") or {}} if after else {}),
+                    }
+                    if after:
+                        _owe_note(doc, row)
+                    final, action = dict(row), "skipped"
+                elif _desk_off(spawn):
+                    row["desk"] = {
+                        "state": "failed", "exit": None, "items": [], "at": now, "reconciled": True,
+                        "why": f"not offered: the engine's live sends are off ({SENDS_ENV}=off)",
+                        **({"refs": held.get("refs") or {}} if after else {}),
+                    }
+                    if after:
+                        _owe_note(doc, row)
+                    final, action = dict(row), "off"
+                else:
+                    routed = {ref: given["reply"] for ref, n, given in offered
+                              if given.get("reply") != items[n].get("reply")}
+                    token = str(uuid.uuid4())
+                    unit = f"{OFFER_UNIT_PREFIX}{token}"
+                    offer_dir = offers_root(seats.store, offers_dir=offers_dir) / token
+                    row["desk"] = {
+                        "state": OFFERING, "at": now, "token": token, "dir": str(offer_dir),
+                        "unit": unit, "refs": refs,
+                        **({"routed": routed} if routed else {}),
+                        **({"after": True} if after else {}),
+                    }
+                    payload = desk_batch(bid, offered, now=now)
+                    action = "spawn"
+
+    if action == "note":
         row = queue.read(seats.store, role)["batches"][bid]
-        return _desk_note(seats, role, row, now=now, log=log) if after else row
-    if after:   # exactly what the at-once copy left to the Desk, still open (as stored, if no longer readdressable)
-        refs = {ref: n for ref, n in _held_refs(held).items() if (items.get(n) or {}).get("state") in queue.OPEN}
-        offered = [(ref, n, _as_offered(seats, items[n]) or items[n]) for ref, n in refs.items()]
-    else:
-        offered, refs = [], {}
-        for k, n in enumerate(items, 1):   # the batch's items in its own order: each ref is its position
-            given = _as_offered(seats, items[n]) if items[n].get("state") in queue.OPEN else None
-            if given is not None:
-                refs[f"{bid}.{k}"] = n
-                offered.append((f"{bid}.{k}", n, given))
-        left = _left_to_desk(items, refs)
-        if (offered and any(i.get("state") == "urgent" and n not in left for n, i in items.items())
-                and not _desk_off(desk)):   # an urgent item the copy keeps: the copy goes first; the offer follows
-            return _copy_first(seats, role, bid, refs, now=now, log=log)
-    routed = {ref: given["reply"] for ref, n, given in offered if given.get("reply") != items[n].get("reply")}
-    if offered:
-        rc, out, err = _offer(desk or _desk, desk_batch(bid, offered, now=now))
-        outcome = {**_outcome(rc, out, err, refs), **({"routed": routed} if routed else {})}
-    else:
-        outcome = {"state": "skipped", "why": "nothing in it is the Desk's: each item is a standing role's (the "
-                                              "allocator's own notices too, while nobody holds it), has no address, "
-                                              "or is settled"}
-    with queue.edit(seats.store, role) as doc:
-        row = doc["batches"][bid]
-        taken = [n for n in outcome.get("items") or [] if (doc["items"].get(str(n)) or {}).get("state") in queue.OPEN]
-        run = outcome.get("run") or outcome.get("label") or "the Desk"
-        for n in taken:
-            doc["items"][str(n)].update(state=DESK, batch=bid, settled_at=now, desk_run=run)
-        rest = [n for n in row.get("items") or [] if n not in taken]
-        row["desk"] = {**outcome, "items": taken, "at": now,
-                       **({"refs": (row.get("desk") or {}).get("refs") or {}} if after else {})}
-        if after:   # the copy is out: what it left to the Desk and the Desk did not take is owed to the primary
-            _owe_note(doc, row)
-        elif taken and rest:
-            position = {n: k for k, n in enumerate(row["items"], 1)}
-            row["text"] = compose_batch(
-                bid, [doc["items"].get(str(n)) or {"n": n, "at": row.get("created_at") or now} for n in rest],
-                title=row.get("sender") or "Inbox", now=float(row.get("created_at") or now),
-                urgent=bool(row.get("urgent")), numbers=[position[n] for n in rest],
-                desk=f"{len(taken)} more with the Desk ({run})")
-        elif taken:
-            row.update(state=DESK, answered_at=now, left=[])
-        final = dict(row)
-    log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")}, left=rest)
-    if after:
-        said = (f"{bid} offered after its at-once copy: {len(taken)} with the Desk ({run})" if taken else
-                f"{bid} offered after its at-once copy: the Desk took none ({outcome.get('state')})")
-        noted = _desk_note(seats, role, final, now=now, log=log)
-        return said + (f"; {noted}" if noted else "")
-    if taken and not rest:
-        return (f"{bid} with the Desk: all {len(taken)} item{'' if len(taken) == 1 else 's'} ({run}), "
-                "none for the primary")
-    return final
+        return _desk_note(seats, role, row, now=now, log=log)
+    if action == "owed":
+        log("desk", batch=bid, state=OWED, refs=list(refs), left=copy_keep)
+        return final
+    if action in ("skipped", "off"):
+        log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")},
+            left=list(final.get("items") or []))
+        return _desk_note(seats, role, final, now=now, log=log) if after else final
+    store_dir = Path(seats.store.path).parent if getattr(seats.store, "path", None) is not None else None
+    _offer(offer_dir, payload, token=token, role=role, batch_id=bid, unit=unit,
+           store_dir=store_dir, spawn=spawn, launcher=launcher)
+    return None
+
+
+def _write_copy_first(doc: dict, row: dict, refs: dict, *, now: float) -> tuple[dict, list[int]]:
+    """Write an urgent batch's at-once copy inside an open queue.edit transaction → (final row, kept items)."""
+    bid = row["id"]
+    withheld = _left_to_desk({n: doc["items"].get(str(n)) or {} for n in row["items"]}, refs)
+    named = [ref for ref, n in refs.items() if n not in withheld]
+    keep = [n for n in row["items"] if n not in withheld]
+    position = {n: k for k, n in enumerate(row["items"], 1)}
+    row["text"] = compose_batch(
+        bid, [doc["items"].get(str(n)) or {"n": n, "at": row.get("created_at") or now} for n in keep],
+        title=row.get("sender") or "Inbox", now=float(row.get("created_at") or now), urgent=True,
+        numbers=[position[n] for n in keep], desk=_copy_head(named, len(withheld)))
+    row["desk"] = {"state": OWED, "at": now, "refs": refs}
+    return dict(row), keep
 
 
 def _copy_first(seats, role: str, bid: str, refs: dict, *, now: float, log) -> dict:
@@ -470,17 +634,7 @@ def _copy_first(seats, role: str, bid: str, refs: dict, *, now: float, log) -> d
     for Dan's eyes. ``offer_to_desk`` writes it only when it keeps an urgent item, so it is never empty. The batch's
     Desk record becomes ``owed``, with exactly the refs the offer will carry → the row, for ``_send``."""
     with queue.edit(seats.store, role) as doc:
-        row = doc["batches"][bid]
-        withheld = _left_to_desk({n: doc["items"].get(str(n)) or {} for n in row["items"]}, refs)
-        named = [ref for ref, n in refs.items() if n not in withheld]   # offered, urgent, and not the allocator's
-        keep = [n for n in row["items"] if n not in withheld]
-        position = {n: k for k, n in enumerate(row["items"], 1)}
-        row["text"] = compose_batch(
-            bid, [doc["items"].get(str(n)) or {"n": n, "at": row.get("created_at") or now} for n in keep],
-            title=row.get("sender") or "Inbox", now=float(row.get("created_at") or now), urgent=True,
-            numbers=[position[n] for n in keep], desk=_copy_head(named, len(withheld)))
-        row["desk"] = {"state": OWED, "at": now, "refs": refs}
-        final = dict(row)
+        final, keep = _write_copy_first(doc, doc["batches"][bid], refs, now=now)
     log("desk", batch=bid, state=OWED, refs=list(refs), left=keep)
     return final
 
@@ -555,16 +709,16 @@ def _held_refs(held: dict) -> dict:
 
 
 def _desk_owed(batch: dict) -> bool:
-    """A sent batch whose Desk step is unfinished: an urgent batch's offer that follows its at-once copy (owed or
-    offering), or the note that offer owes the primary."""
+    """A sent batch whose Desk step is unfinished: an urgent batch's offer that follows its at-once copy (owed,
+    offering, claimed, or unreconciled), or the note that offer owes the primary."""
     held = batch.get("desk") or {}
-    return held.get("state") in (OWED, OFFERING) or (held.get("note") or {}).get("state") == "owed"
+    return held.get("state") == OWED or _is_pending_offer(held) or (held.get("note") or {}).get("state") == "owed"
 
 
 def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: float) -> dict:
     """The Desk's input, ``desk-batch/1`` (spec [ap:UPUFQU] §2.8): ``offered`` is each (ref, item number, item) the
     batch offers, its ref the item's position in the batch (``B0141.2``), the number the primary's text gives it, the
-    item as the offer carries it (``_as_offered``: an allocator's own notice under its holder's page). ``urgent``: the
+    item as the offer carries it (``_as_offered``: an allocator's own notice with ``reply: "role:allocator"``). ``urgent``: the
     delivery table sends it at once; ``primary_copy``: the primary was sent it at once too (an urgent item that is not
     the Desk's first, which no offer is made before), a delivery fact for the Desk, never a sign that Dan read it."""
     items = []
@@ -578,17 +732,22 @@ def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: floa
     return {"format": "desk-batch/1", "batch": batch_id, "source": "engine", "made_at": _iso(now), "items": items}
 
 
+# @beacon[
+#   id=engine-seats@as_offered,
+#   slice_labels=opc-engine,opc-desk-delivery,opc-addressing,
+#   kind=ast,
+#   comment=Shapes one inbox item for offer_to_desk: passes an allocator's own notice directly with reply 'role:allocator' (no [ap:<page>] materialization workaround; requires a live allocator holder) while stripping any stray program/sid and keeping non-allocator role targets with the primary.,
+# ]
 def _as_offered(seats, item: dict) -> dict | None:
     """The item as the Desk's offer carries it, or None when it is not the Desk's. An item with an address (a program or
     a reply address) that no standing role answers (``_role_of``) goes as stored. The allocator's own notice, whose
-    answer goes to the allocator role, goes too (Dan's ruling [ap:F8AWGW]), under the allocator holder's page now as its
-    reply address (``oc.sh steer "[ap:PAGE]"``, [ap:IOIC99]): the Desk's command keeps a role target for the Manager
-    (spec [ap:UPUFQU] §8.10), and ``oc.sh steer`` delivers a holder's page to the holder now, so the Desk can take it
-    and answer the allocator. Only the offer's copy is readdressed, the page its only address (no ``program`` or
-    ``sid`` beside it, which the Desk would answer instead); the stored item keeps ``role:allocator``. With nobody
-    holding the allocator, its notice is not offered and stays with the primary. A message another sender addresses to
-    the allocator (``role:allocator``, the allocator's page) is no notice of the allocator's own: it stays with the
-    primary, as every item another standing role answers does."""
+    answer goes to the allocator role, goes too (Dan's ruling [ap:F8AWGW]), carrying ``reply: "role:allocator"`` directly
+    (no ``[ap:PAGE]`` materialization workaround; ``oc_desk`` accepts offered allocator own notices and routes rulings to
+    ``role:allocator``, resolved to the current holder at delivery time). Any stray ``program`` or ``sid`` is omitted on
+    the offer's copy so ``role:allocator`` is its only address; the stored item stays untouched. With nobody holding the
+    allocator (or an unreadable holder), its notice is not offered and stays with the primary. A message another sender
+    addresses to the allocator (``role:allocator``, the allocator's page) is no notice of the allocator's own: it stays
+    with the primary, as every item another standing role answers does."""
     if not (item.get("program") or item.get("reply")):
         return None
     answered_by = _role_of(seats, item)
@@ -596,20 +755,13 @@ def _as_offered(seats, item: dict) -> dict | None:
         return item
     if answered_by != "allocator" or not _allocator_notice(item):
         return None
-    page = _allocator_page(seats)
-    if not page:
-        return None
-    return {**{k: v for k, v in item.items() if k not in ("program", "sid")}, "reply": f'oc.sh steer "{page}"'}
-
-
-def _allocator_page(seats) -> str | None:
-    """The allocator holder's page now, or None: nobody holds the allocator, its tenure has no page, or the holder
-    cannot be read (its notices then keep the primary's path)."""
     try:
         holder = seats.holder("allocator")
     except Exception:  # noqa: BLE001 — an unreadable holder offers nothing of the allocator's: the primary's path
         return None
-    return holder.page if holder is not None and holder.page else None
+    if holder is None:
+        return None
+    return {**{k: v for k, v in item.items() if k not in ("program", "sid")}, "reply": "role:allocator"}
 
 
 def _allocator_notice(item: dict) -> bool:
@@ -664,21 +816,716 @@ def _role_of(seats, item: dict) -> str | None:
     return found.role if found.kind == "role" else None
 
 
-def _offer(runner, payload: dict) -> tuple[int | None, str, str]:
-    """Write ``payload`` (desk-batch/1) to a file of its own, hand the file to ``runner``, remove it after: the Desk
-    keeps its own copy in its run (``batch.json``). A runner that raises is an offer that failed (exit None)."""
-    fd, path = tempfile.mkstemp(prefix=f"desk-batch-{payload['batch']}-", suffix=".json")
+def offers_root(store, *, offers_dir: str | os.PathLike | None = None) -> Path:
+    """Directory holding detached Desk offer folders (beside the engine store on WSL ext4)."""
+    if offers_dir is not None:
+        return Path(offers_dir)
+    path = getattr(store, "path", None)
+    if path is not None:
+        return Path(path).parent / OFFERS_DIR_NAME
+    return Path(tempfile.gettempdir()) / "opencode-companion-desk-offers"
+
+
+def _write_json_atomic(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-        return runner(path)
-    except Exception as error:  # noqa: BLE001 — an offer that could not be made: the whole batch goes to the primary
-        return None, "", f"{type(error).__name__}: {error}"
-    finally:
+            fh.write(text)
+        os.replace(name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
+
+
+# @beacon[
+#   id=engine-seats@_offer,
+#   slice_labels=opc-desk-delivery,opc-engine,
+#   kind=ast,
+#   comment=Writes desk-batch/1 atomically into the offer folder and starts offer_wrapper.py as its own detached transient systemd user unit (oc-desk-offer-<token>) through oc_usage_wake._SPAWN so the keeper pass never waits on oc.sh desk run.,
+# ]
+def _offer(offer_dir: Path, payload: dict, *, token: str, role: str, batch_id: str, unit: str,
+           store_dir: Path | None = None, spawn=None, launcher: str | None = None) -> None:
+    """Write ``payload`` (desk-batch/1) into ``offer_dir`` and start the detached wrapper in its own transient
+    systemd user unit (``oc-desk-offer-<token>`` via ``oc_usage_wake._SPAWN``). Never waits for ``desk run``."""
+    batch_file = offer_dir / "batch.json"
+    _write_json_atomic(batch_file, payload)
+    argv = [
+        sys.executable, WRAPPER,
+        "--dir", str(offer_dir),
+        "--batch-file", str(batch_file),
+        "--offer-token", token,
+        "--offer-role", role,
+        "--offer-batch", batch_id,
+        "--unit", unit,
+    ]
+    use_launcher = launcher if launcher is not None else LAUNCHER
+    if use_launcher:
+        argv += ["--launcher", str(use_launcher)]
+    import oc_usage_wake
+    import service_env
+    env = service_env.clean_env()[0]
+    if store_dir is not None:
+        env[STORE_DIR_ENV] = str(store_dir)
+    (spawn or oc_usage_wake._SPAWN)(
+        argv, env=env, cwd=str(REPO), unit_prefix=OFFER_UNIT_PREFIX, unit_name=unit,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True,
+    )
+
+
+# ------------------------------------------------------------------ monotonic offer ownership & reconciliation (P3 E3.1)
+
+def _user_env() -> dict:
+    """Match oc_engine._user_env locally: a system service (oc-engine.service) lacks XDG_RUNTIME_DIR."""
+    return {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"}
+
+
+def _proc_start(pid: int) -> int | None:
+    """Process start time in clock ticks (/proc/<pid>/stat field 22), or None if absent/zombie/dead."""
+    try:
+        text = Path(f"/proc/{int(pid)}/stat").read_bytes().decode("utf-8", "replace")
+        fields = text[text.rfind(")") + 2:].split()
+        if fields and fields[0] in ("Z", "X"):
+            return None
+        return int(fields[19])
+    except Exception:  # noqa: BLE001 — gone or unreadable
+        return None
+
+
+def _proc_alive(started: dict | None) -> bool:
+    if not isinstance(started, dict) or not started.get("pid"):
+        return False
+    cur = _proc_start(int(started["pid"]))
+    if cur is None:
+        return False
+    if started.get("start") is not None:
+        return cur == int(started["start"])
+    return True
+
+
+def _unit_active(unit: str | None) -> bool | None:
+    """True if systemd user unit is active/activating/deactivating, False if inactive/failed, None if unreadable."""
+    if not unit or not shutil.which("systemctl"):
+        return False
+    name = unit if unit.endswith(".service") else f"{unit}.service"
+    try:
+        done = subprocess.run(["systemctl", "--user", "is-active", name], capture_output=True, text=True,
+                              timeout=10, env=_user_env(), check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    state = (done.stdout or "").strip().splitlines()
+    word = state[0].strip() if state else ""
+    if word in ("active", "activating", "reloading", "deactivating"):
+        return True
+    if word in ("inactive", "failed", "dead"):
+        return False
+    return None
+
+
+def _wrapper_alive(held: dict, started: dict | None, *, alive=None) -> bool | None:
+    if alive is not None:
+        return alive(held, started)
+    if started is not None:
+        if started.get("unit"):
+            u = _unit_active(started["unit"])
+            if u is True:
+                return True
+            if u is None:
+                return None
+            return _proc_alive(started)
+        return _proc_alive(started)
+    if os.environ.get("INVOCATION_ID") and held.get("unit"):
+        return _unit_active(held["unit"])
+    return False
+
+
+def _stop_wrapper(unit: str | None, started: dict | None, *, stop_unit=None) -> None:
+    if stop_unit is not None:
+        stop_unit(unit, started)
+        return
+    if unit and (started is None or started.get("unit") or os.environ.get("INVOCATION_ID")) and shutil.which("systemctl"):
+        name = unit if unit.endswith(".service") else f"{unit}.service"
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["systemctl", "--user", "stop", name], capture_output=True, text=True,
+                           timeout=15, env=_user_env(), check=False)
+    if started and _proc_alive(started):
+        pid = int(started["pid"])
         try:
-            os.unlink(path)
-        except OSError:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGTERM)
+
+
+def _read_started(offer_dir: Path | None) -> dict | None:
+    if offer_dir is None:
+        return None
+    try:
+        data = json.loads((offer_dir / "started").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _read_exit(offer_dir: Path | None) -> dict | None:
+    if offer_dir is None:
+        return None
+    try:
+        data = json.loads((offer_dir / "exit").read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "code" in data:
+            return data
+        if isinstance(data, int) or data is None:
+            return {"code": data}
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _read_text_quiet(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _reclaim_folder(offer_dir: Path | None) -> None:
+    if offer_dir is not None:
+        shutil.rmtree(offer_dir, ignore_errors=True)
+
+
+def _host_receipt(session: str | None, first_input_uuid: str | None) -> str:
+    """Ask the Claude host for ``(session, first_input_uuid)``'s receipt → 'accepted' | 'absent' | 'error'."""
+    if not session or not first_input_uuid:
+        return "absent"
+    try:
+        import oc_claude
+        from oc_backend import SeatError
+        from claude_headless.errors import EXECUTION_NOT_FOUND
+        host = oc_claude.connect(require_seats=False, wait=False)
+        receipt = host.call("receipt", execution_id=session, message_uuid=first_input_uuid, wait=False)
+    except Exception as error:  # noqa: BLE001
+        try:
+            from oc_backend import SeatError
+            from claude_headless.errors import EXECUTION_NOT_FOUND
+            if isinstance(error, SeatError) and not error.lost and error.code == EXECUTION_NOT_FOUND:
+                return "absent"
+        except Exception:  # noqa: BLE001
             pass
+        return "error"
+    if receipt is None:
+        return "absent"
+    if isinstance(receipt, dict):
+        if (receipt.get("withheld") or receipt.get("status") in ("withheld", "cancelled")) and not any(
+                receipt.get(k) for k in ("acknowledged", "delivered", "started", "completed")):
+            return "absent"
+        return "accepted"
+    return "error"
+
+
+def claim_offer(store: Store, *, role: str, batch_id: str, token: str, run: str, label: str,
+                session: str, first_input_uuid: str, accepted_refs: list[str] | set[str],
+                now: float | None = None) -> bool | str:
+    """One monotonic CAS inside ``queue.edit``: ``offering(T) → claimed(T)``.
+
+    Returns True on claim success, False if the row moved or token mismatched (caller starts no seat),
+    or ``'none'`` when none of the offered refs were accepted."""
+    at = time.time() if now is None else now
+    accepted_set = set(accepted_refs)
+    with queue.edit(store, role) as doc:
+        row = doc["batches"].get(batch_id)
+        held = (row or {}).get("desk") or {}
+        if row is None or held.get("state") != OFFERING or held.get("token") != token:
+            return False
+        taken = [n for ref, n in _held_refs(held).items() if ref in accepted_set]
+        if not taken:
+            return "none"
+        row["desk"] = {
+            **held,
+            "state": CLAIMED,
+            "run": run,
+            "label": label,
+            "session": session,
+            "first_input_uuid": first_input_uuid,
+            "items": taken,
+            "claimed_at": at,
+        }
+        return True
+
+
+def accept_offer(store: Store, *, role: str, batch_id: str, token: str, run: str,
+                 now: float | None = None) -> bool:
+    """One monotonic CAS inside ``queue.edit``: ``claimed(T) → accepted(T)`` after Desk seat launch succeeds."""
+    at = time.time() if now is None else now
+    with queue.edit(store, role) as doc:
+        row = doc["batches"].get(batch_id)
+        held = (row or {}).get("desk") or {}
+        if row is None or held.get("token") != token or held.get("run") != run:
+            return False
+        if held.get("state") == CLAIMED:
+            row["desk"] = {**held, "state": ACCEPTED, "accepted_at": at, "exit": 0}
+            return True
+        if held.get("state") == ACCEPTED:
+            held.setdefault("exit", 0)
+            held.setdefault("accepted_at", at)
+            return True
+        return False
+
+
+def release_offer(store: Store, *, role: str, batch_id: str, token: str, run: str, why: str,
+                  exit_code: int = 3, now: float | None = None) -> bool:
+    """One monotonic CAS inside ``queue.edit``: ``claimed(T) → released(T)`` after ``SeatError``."""
+    at = time.time() if now is None else now
+    with queue.edit(store, role) as doc:
+        row = doc["batches"].get(batch_id)
+        held = (row or {}).get("desk") or {}
+        if row is None or held.get("state") != CLAIMED or held.get("token") != token or held.get("run") != run:
+            return False
+        row["desk"] = {**held, "state": RELEASED, "exit": exit_code, "why": why, "released_at": at}
+        return True
+
+
+# @beacon[
+#   id=engine-seats@confirm_offer,
+#   slice_labels=opc-desk-delivery,opc-engine,
+#   kind=ast,
+#   comment=The one shared linearization point (P3 E3.1 + P4 S10.2) serializing Desk rulings/finish against offer withdrawal inside queue.edit on seats_batches(role, batch): returns 'ok' if accepted for (token, run), atomically promotes claimed -> accepted and returns 'ok', else returns 'withdrawn'. Transient engine-store lock errors propagate so S10.2 gitwriter.drain leaves pending requests retryable.,
+# ]
+def confirm_offer(store: Store | None, offer: Mapping | None, *, now: float | None = None) -> str:
+    """Verify (and promote ``claimed → accepted``) Desk offer ownership inside one ``queue.edit`` transaction.
+
+    Enforced at ``oc_desk.cmd_rule``, P4 S10.2 ``gitwriter.drain`` before commit, and ``oc_desk.cmd_finish``.
+    Returns ``'ok'`` or ``'withdrawn'``. Transient store lock errors propagate unmodified."""
+    if not isinstance(offer, Mapping):
+        return WITHDRAWN
+    role, batch_id, token, run = (offer.get(k) for k in ("role", "batch", "token", "run"))
+    if not all(isinstance(v, str) and v for v in (role, batch_id, token, run)):
+        return WITHDRAWN
+
+    def check(st: Store) -> str:
+        with queue.edit(st, role) as doc:
+            row = doc["batches"].get(batch_id)
+            desk = (row or {}).get("desk") or {}
+            if row is not None and desk.get("token") == token and desk.get("run") == run:
+                if desk.get("state") == ACCEPTED:
+                    return "ok"
+                if desk.get("state") == CLAIMED:
+                    desk["state"] = ACCEPTED
+                    desk["accepted_at"] = time.time() if now is None else now
+                    return "ok"
+            return WITHDRAWN
+
+    if store is not None:
+        return check(store)
+    with Store.open() as opened:
+        return check(opened)
+
+
+def _settle_accepted(doc: dict, row: dict, cur: dict, *, now: float) -> tuple[list[int], list[int], str, bool]:
+    """Inside ``queue.edit``: apply an accepted offer's items while preserving ``state == 'accepted'``, ``token`` and
+    ``run`` so subsequent ``confirm_offer`` calls keep authorizing rulings."""
+    bid = row["id"]
+    after = bool(cur.get("after")) or row.get("state") == "sent"
+    taken = [n for n in cur.get("items") or [] if (doc["items"].get(str(n)) or {}).get("state") in queue.OPEN]
+    run = cur.get("run") or cur.get("label") or "the Desk"
+    for n in taken:
+        doc["items"][str(n)].update(state=DESK, batch=bid, settled_at=now, desk_run=run)
+    rest = [n for n in row.get("items") or [] if n not in taken]
+    row["desk"] = {
+        **cur,
+        "state": ACCEPTED,
+        "items": taken,
+        "reconciled": True,
+        "reconciled_at": now,
+    }
+    if after:
+        _owe_note(doc, row)
+    elif taken and rest:
+        position = {n: k for k, n in enumerate(row["items"], 1)}
+        row["text"] = compose_batch(
+            bid, [doc["items"].get(str(n)) or {"n": n, "at": row.get("created_at") or now} for n in rest],
+            title=row.get("sender") or "Inbox", now=float(row.get("created_at") or now),
+            urgent=bool(row.get("urgent")), numbers=[position[n] for n in rest],
+            desk=f"{len(taken)} more with the Desk ({run})")
+    elif taken:
+        row.update(state=DESK, answered_at=now, left=[])
+    return taken, rest, run, after
+
+
+def _accepted_summary(bid: str, taken: list[int], rest: list[int], run: str, after: bool, desk: dict) -> str | None:
+    if after:
+        if taken:
+            return f"{bid} offered after its at-once copy: {len(taken)} with the Desk ({run})"
+        return None
+    if taken and not rest:
+        return f"{bid} with the Desk: all {len(taken)} item{'' if len(taken) == 1 else 's'} ({run}), none for the primary"
+    return None
+
+
+def _after_none_summary(bid: str, desk: dict) -> str:
+    why = _tail(desk.get("why"), 120)
+    return (f"{bid} offered after its at-once copy: the Desk took none "
+            f"({desk.get('state')}{': ' + why if why else ''})")
+
+
+# @beacon[
+#   id=engine-seats@reconcile_offers,
+#   slice_labels=opc-desk-delivery,opc-engine,
+#   kind=ast,
+#   comment=Reconciles every unreconciled Desk offer row each keeper pass before compose or send (P3 rev 2.6 §E3.1): settles accepted (preserving state='accepted', token and run for confirm_offer), settles released, applies offering exits once by CAS, withdraws timed-out/dead offering rows, stops hung claimed wrappers past DESK_TIMEOUT and queries host receipts for dead/stopped claimed wrappers (two positive absences -> withdrawn), handles legacy tokenless offering rows, stops wrapper units by name and removes settled offer folders.,
+# ]
+def reconcile_offers(seats, role: str = "inbox", *, now: float | None = None, log=None,
+                     alive=None, stop_unit=None, host_receipt=None) -> list[str]:
+    """Reconcile all Desk offer rows for ``role`` before composing or sending → list of settled summary lines."""
+    now = time.time() if now is None else now
+    log = log or _log
+    doc = queue.read(seats.store, role)
+    did: list[str] = []
+    batches = sorted(doc["batches"].values(), key=lambda b: (b.get("created_at") or 0, b["id"]))
+    for batch_row in batches:
+        bid = batch_row["id"]
+        held = batch_row.get("desk") or {}
+        if not held:
+            continue
+        token = held.get("token")
+        # Activation rule: a legacy token-less `offering` row follows today's DESK_CLAIM → unknown rule.
+        if held.get("state") == OFFERING and not token:
+            if now - float(held.get("at") or 0) < DESK_CLAIM:
+                continue
+            final = None
+            with queue.edit(seats.store, role) as d:
+                row = d["batches"].get(bid)
+                cur = (row or {}).get("desk") or {}
+                if row is not None and cur.get("state") == OFFERING and not cur.get("token"):
+                    row["desk"] = {
+                        **cur, "state": "unknown", "items": [], "done_at": now,
+                        "reconciled": True, "reconciled_at": now,
+                        "why": "the offer's process ended before it recorded what the Desk said: the whole batch "
+                               "goes to the primary",
+                    }
+                    if row.get("state") == "sent":
+                        _owe_note(d, row)
+                    final = dict(row)
+            if final is not None:
+                log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")})
+            continue
+        if not token:
+            continue
+
+        offer_dir = Path(held["dir"]) if held.get("dir") else None
+        unit = held.get("unit") or f"{OFFER_UNIT_PREFIX}{token}"
+
+        # Already reconciled: clean up any lingering folder or late exit (logged once).
+        if held.get("reconciled") is True:
+            if offer_dir is not None and offer_dir.exists():
+                exit_info = _read_exit(offer_dir)
+                if exit_info is not None and not held.get("late_exit_logged"):
+                    log("desk-late-exit", batch=bid, token=token, state=held.get("state"), exit=exit_info.get("code"))
+                    with queue.edit(seats.store, role) as d:
+                        row = d["batches"].get(bid)
+                        if row is not None and (row.get("desk") or {}).get("token") == token:
+                            row["desk"]["late_exit_logged"] = True
+                _stop_wrapper(unit, _read_started(offer_dir), stop_unit=stop_unit)
+                _reclaim_folder(offer_dir)
+            continue
+
+        state = held.get("state")
+
+        if state == ACCEPTED:
+            _reconcile_accepted_row(seats, role, bid, token, unit, offer_dir, now=now, log=log,
+                                    stop_unit=stop_unit, did=did)
+            continue
+
+        if state == RELEASED:
+            _reconcile_released_row(seats, role, bid, token, unit, offer_dir, now=now, log=log,
+                                    stop_unit=stop_unit, did=did)
+            continue
+
+        if state == OFFERING:
+            exit_info = _read_exit(offer_dir)
+            if exit_info is not None:
+                _reconcile_offering_exit(seats, role, bid, token, unit, offer_dir, exit_info, now=now, log=log,
+                                         stop_unit=stop_unit, did=did)
+                continue
+            started = _read_started(offer_dir)
+            age = now - float(held.get("at") or 0)
+            if started is None:
+                if age < DESK_CLAIM:
+                    continue
+                why = f"the offer wrapper never started within {DESK_CLAIM:.0f} s: the whole batch goes to the primary"
+                need_stop = True
+            else:
+                is_alive = _wrapper_alive(held, started, alive=alive)
+                if is_alive is None:
+                    continue
+                if is_alive is True and age < DESK_TIMEOUT:
+                    continue
+                if is_alive is False:
+                    # Re-check `exit` in case the wrapper wrote it right before exiting.
+                    exit_info = _read_exit(offer_dir)
+                    if exit_info is not None:
+                        _reconcile_offering_exit(seats, role, bid, token, unit, offer_dir, exit_info, now=now,
+                                                 log=log, stop_unit=stop_unit, did=did)
+                        continue
+                    why = "the offer wrapper exited without recording an outcome: the whole batch goes to the primary"
+                    need_stop = False
+                else:
+                    why = (f"the offer wrapper did not finish in {DESK_TIMEOUT:.0f} s and was stopped: "
+                           "the whole batch goes to the primary")
+                    need_stop = True
+            final = None
+            with queue.edit(seats.store, role) as d:
+                row = d["batches"].get(bid)
+                cur = (row or {}).get("desk") or {}
+                if row is not None and cur.get("state") == OFFERING and cur.get("token") == token and cur.get("reconciled") is not True:
+                    row["desk"] = {
+                        **cur, "state": "unknown", "items": [], "done_at": now,
+                        "reconciled": True, "reconciled_at": now, "why": why,
+                    }
+                    if bool(cur.get("after")) or row.get("state") == "sent":
+                        _owe_note(d, row)
+                    final = dict(row)
+            if final is not None:
+                log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")})
+                if need_stop:
+                    _stop_wrapper(unit, started, stop_unit=stop_unit)
+                _reclaim_folder(offer_dir)
+            continue
+
+        if state == CLAIMED:
+            started = _read_started(offer_dir)
+            is_alive = _wrapper_alive(held, started, alive=alive)
+            if is_alive is None:
+                continue
+            claimed_at = float(held.get("claimed_at") or held.get("at") or 0)
+            if is_alive is True:
+                if now - claimed_at < DESK_TIMEOUT:
+                    continue
+                verdict = (host_receipt or _host_receipt)(held.get("session"), held.get("first_input_uuid"))
+                if verdict == "accepted":
+                    _promote_claimed_accepted(seats, role, bid, token, unit, offer_dir, started, now=now,
+                                              log=log, stop_unit=stop_unit, did=did, stop_now=True)
+                else:
+                    # Stop the hung wrapper unit by name; retain the folder until the dead-wrapper check settles.
+                    _stop_wrapper(unit, started, stop_unit=stop_unit)
+                continue
+            # Wrapper unit is confirmed inactive/gone: query host receipt for (session, first_input_uuid).
+            verdict = (host_receipt or _host_receipt)(held.get("session"), held.get("first_input_uuid"))
+            if verdict == "error":
+                continue   # host unreachable/error: unknown; wait without incrementing absent_passes
+            if verdict == "accepted":
+                _promote_claimed_accepted(seats, role, bid, token, unit, offer_dir, started, now=now,
+                                          log=log, stop_unit=stop_unit, did=did, stop_now=False)
+                continue
+            # Positive host absence: serialize withdrawal CAS against confirm_offer inside queue.edit.
+            outcome_kind = "noop"
+            final = None
+            settled_info = None
+            with queue.edit(seats.store, role) as d:
+                row = d["batches"].get(bid)
+                cur = (row or {}).get("desk") or {}
+                if row is None or cur.get("token") != token or cur.get("reconciled") is True:
+                    outcome_kind = "noop"
+                elif cur.get("state") == ACCEPTED:
+                    # confirm_offer (or cmd_run) won the CAS race! Settle as accepted; never withdraw.
+                    taken, rest, run, after = _settle_accepted(d, row, cur, now=now)
+                    final = dict(row)
+                    settled_info = (taken, rest, run, after)
+                    outcome_kind = "accepted"
+                elif cur.get("state") == CLAIMED:
+                    misses = int(cur.get("absent_passes") or 0) + 1
+                    if misses < 2:
+                        cur["absent_passes"] = misses
+                        outcome_kind = "wait"
+                    else:
+                        row["desk"] = {
+                            **cur, "state": WITHDRAWN, "items": [], "absent_passes": misses, "done_at": now,
+                            "reconciled": True, "reconciled_at": now,
+                            "why": "claimed wrapper gone and host confirmed no first-input receipt on two passes: "
+                                   "the whole batch goes to the primary",
+                        }
+                        if bool(cur.get("after")) or row.get("state") == "sent":
+                            _owe_note(d, row)
+                        final = dict(row)
+                        outcome_kind = "withdrawn"
+            if outcome_kind == "accepted" and final is not None and settled_info is not None:
+                taken, rest, run, after = settled_info
+                log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")}, left=rest)
+                _reclaim_folder(offer_dir)
+                if line := _accepted_summary(bid, taken, rest, run, after, final["desk"]):
+                    did.append(line)
+            elif outcome_kind == "withdrawn" and final is not None:
+                log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")})
+                _reclaim_folder(offer_dir)
+    return did
+
+
+def _reconcile_accepted_row(seats, role: str, bid: str, token: str, unit: str, offer_dir: Path | None,
+                            *, now: float, log, stop_unit, did: list[str]) -> None:
+    final = None
+    settled_info = None
+    with queue.edit(seats.store, role) as d:
+        row = d["batches"].get(bid)
+        cur = (row or {}).get("desk") or {}
+        if row is not None and cur.get("state") == ACCEPTED and cur.get("token") == token and cur.get("reconciled") is not True:
+            taken, rest, run, after = _settle_accepted(d, row, cur, now=now)
+            final = dict(row)
+            settled_info = (taken, rest, run, after)
+    if final is not None and settled_info is not None:
+        taken, rest, run, after = settled_info
+        log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")}, left=rest)
+        _stop_wrapper(unit, _read_started(offer_dir), stop_unit=stop_unit)
+        _reclaim_folder(offer_dir)
+        if line := _accepted_summary(bid, taken, rest, run, after, final["desk"]):
+            did.append(line)
+
+
+def _reconcile_released_row(seats, role: str, bid: str, token: str, unit: str, offer_dir: Path | None,
+                            *, now: float, log, stop_unit, did: list[str]) -> None:
+    final = None
+    after = False
+    with queue.edit(seats.store, role) as d:
+        row = d["batches"].get(bid)
+        cur = (row or {}).get("desk") or {}
+        if row is not None and cur.get("state") == RELEASED and cur.get("token") == token and cur.get("reconciled") is not True:
+            final_state = "not started" if cur.get("exit") == 3 else "failed"
+            row["desk"] = {
+                **cur, "state": final_state, "items": [], "reconciled": True, "reconciled_at": now,
+                "why": cur.get("why") or "the Desk could not start",
+            }
+            after = bool(cur.get("after")) or row.get("state") == "sent"
+            if after:
+                _owe_note(d, row)
+            final = dict(row)
+    if final is not None:
+        log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")})
+        _stop_wrapper(unit, _read_started(offer_dir), stop_unit=stop_unit)
+        _reclaim_folder(offer_dir)
+        if after:
+            did.append(_after_none_summary(bid, final["desk"]))
+
+
+def _reconcile_offering_exit(seats, role: str, bid: str, token: str, unit: str, offer_dir: Path | None,
+                             exit_info: dict, *, now: float, log, stop_unit, did: list[str]) -> None:
+    out = _read_text_quiet(offer_dir / "stdout") if offer_dir else ""
+    err = _read_text_quiet(offer_dir / "stderr") if offer_dir else ""
+    rc = exit_info.get("code")
+    final = None
+    settled_info = None
+    late_exit = False
+    moved_state = None
+    with queue.edit(seats.store, role) as d:
+        row = d["batches"].get(bid)
+        cur = (row or {}).get("desk") or {}
+        if row is None or cur.get("token") != token:
+            return
+        if cur.get("reconciled") is True:
+            if not cur.get("late_exit_logged"):
+                cur["late_exit_logged"] = True
+                late_exit = True
+                moved_state = cur.get("state")
+        elif cur.get("state") == OFFERING:
+            outcome = _outcome(rc, out, err, _held_refs(cur))
+            if outcome.get("state") == ACCEPTED:
+                taken, rest, run, after = _settle_accepted(d, row, {**cur, **outcome}, now=now)
+                final = dict(row)
+                settled_info = (taken, rest, run, after)
+            else:
+                row["desk"] = {**cur, **outcome, "items": [], "reconciled": True, "reconciled_at": now}
+                if bool(cur.get("after")) or row.get("state") == "sent":
+                    _owe_note(d, row)
+                final = dict(row)
+        elif cur.get("state") == ACCEPTED:
+            taken, rest, run, after = _settle_accepted(d, row, cur, now=now)
+            final = dict(row)
+            settled_info = (taken, rest, run, after)
+        elif cur.get("state") == RELEASED:
+            final_state = "not started" if cur.get("exit") == 3 else "failed"
+            row["desk"] = {
+                **cur, "state": final_state, "items": [], "reconciled": True, "reconciled_at": now,
+                "why": cur.get("why") or "the Desk could not start",
+            }
+            if bool(cur.get("after")) or row.get("state") == "sent":
+                _owe_note(d, row)
+            final = dict(row)
+    if late_exit:
+        log("desk-late-exit", batch=bid, token=token, state=moved_state, exit=rc)
+        _stop_wrapper(unit, _read_started(offer_dir), stop_unit=stop_unit)
+        _reclaim_folder(offer_dir)
+    elif final is not None:
+        rest = settled_info[1] if settled_info is not None else list(final.get("items") or [])
+        log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")}, left=rest)
+        _stop_wrapper(unit, _read_started(offer_dir), stop_unit=stop_unit)
+        _reclaim_folder(offer_dir)
+        if settled_info is not None:
+            taken, rest, run, after = settled_info
+            if line := _accepted_summary(bid, taken, rest, run, after, final["desk"]):
+                did.append(line)
+        elif bool((final.get("desk") or {}).get("after")) or final.get("state") == "sent":
+            did.append(_after_none_summary(bid, final["desk"]))
+
+
+def _promote_claimed_accepted(seats, role: str, bid: str, token: str, unit: str, offer_dir: Path | None,
+                              started: dict | None, *, now: float, log, stop_unit, did: list[str],
+                              stop_now: bool) -> None:
+    final = None
+    settled_info = None
+    with queue.edit(seats.store, role) as d:
+        row = d["batches"].get(bid)
+        cur = (row or {}).get("desk") or {}
+        if (row is not None and cur.get("token") == token and cur.get("reconciled") is not True
+                and cur.get("state") in (CLAIMED, ACCEPTED)):
+            promoted = {**cur, "state": ACCEPTED, "accepted_at": cur.get("accepted_at") or now}
+            taken, rest, run, after = _settle_accepted(d, row, promoted, now=now)
+            final = dict(row)
+            settled_info = (taken, rest, run, after)
+    if final is not None and settled_info is not None:
+        taken, rest, run, after = settled_info
+        log("desk", batch=bid, **{k: v for k, v in final["desk"].items() if k not in ("at", "note")}, left=rest)
+        if stop_now:
+            _stop_wrapper(unit, started, stop_unit=stop_unit)
+        _reclaim_folder(offer_dir)
+        if line := _accepted_summary(bid, taken, rest, run, after, final["desk"]):
+            did.append(line)
+
+
+def prune_offer_folders(store: Store, *, now: float | None = None, max_age: float = ORPHAN_OFFER_AGE,
+                        offers_dir: str | os.PathLike | None = None) -> int:
+    """Hourly housekeeping: remove detached offer folders older than ``max_age`` (1 day) that no batch row names."""
+    root = offers_root(store, offers_dir=offers_dir)
+    if not root.is_dir():
+        return 0
+    now = time.time() if now is None else now
+    queue.ensure(store)
+    live_tokens: set[str] = set()
+    live_dirs: set[str] = set()
+    for row in store.read("SELECT body FROM seats_batches"):
+        try:
+            body = json.loads(row["body"])
+        except (TypeError, ValueError):
+            continue
+        desk = body.get("desk") if isinstance(body, dict) else None
+        if isinstance(desk, dict):
+            if desk.get("token"):
+                live_tokens.add(str(desk["token"]))
+            if desk.get("dir"):
+                live_dirs.add(str(Path(desk["dir"]).resolve()))
+    removed = 0
+    for entry in root.iterdir():
+        if not entry.is_dir():
+            continue
+        if entry.name in live_tokens or str(entry.resolve()) in live_dirs:
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        if now - mtime >= max_age:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 def _outcome(rc: int | None, out: str, err: str, refs: dict) -> dict:
@@ -893,6 +1740,12 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
             + (" (held by the primary)" if hold_all else ""))
 
 
+# @beacon[
+#   id=engine-seats@relay_one,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Relays one Manager batch reply line once: standing role: addresses go through seats.deliver (Door), while program/socket/session targets preserve canonical socket: discriminators and fallback_program when calling oc_inbox_agent.relay_send.,
+# ]
 def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     """One answer line to its target, once: a standing role's address through seats.deliver (the Door), anything
     else (a program, a worker's socket) through oc_steer's relay, under the store's once-only key. A standing holder
@@ -939,8 +1792,21 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
         return {**entry, "rc": 0 if ok else 1, "to": got.session, "redirect": got.resolved.redirect,
                 "sent": "sent" if ok else "not sent" if got.state == "refused" else "unknown",
                 **({} if ok else {"output": got.receipt.detail})}
-    program, sid = reply_target(item) if item else (None, None)
-    sid = sid if program and ap_core(program) == ap_core(target) else None
+    spec = reply_spec(item) if item else {"target": None, "sid": None, "fallback_program": None}
+    spec_target = spec.get("target")
+    same_target = bool(
+        spec_target
+        and (spec_target == target
+             or (ap_core(spec_target) and ap_core(spec_target) == ap_core(target))
+             or (spec.get("fallback_program") and ap_core(spec["fallback_program"]) == ap_core(target)))
+    )
+    if same_target and spec_target and spec_target.startswith("socket:") and not target.startswith(("socket:", "program:", "session:", "role:")):
+        target = spec_target
+    sid = spec.get("sid") if same_target and not target.startswith("socket:") else None
+    relay_target = target
+    if relay is None and relay_target.startswith("session:") and spec.get("fallback_program") and sid:
+        # oc_inbox_agent.relay_send takes (target, sid); pairing program:[ap:P] + --sid S preserves fallback_program.
+        relay_target = f"program:{spec['fallback_program']}"
     before = _relayed(seats, key)
     if before is not None:   # an earlier attempt of this very line: what it came to, never a second send
         return {**entry, "sid": sid, **before}
@@ -953,7 +1819,7 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
                         "message_id": info.get("message_id"), "target": target, "text": line["text"]})
 
     mark = pass_mark()
-    rc, out = (relay or _relay)(target=target, sid=sid, text=line["text"], kind=line["kind"],
+    rc, out = (relay or _relay)(target=relay_target, sid=sid, text=line["text"], kind=line["kind"],
                                 under=line.get("under"), number=batch.get("number"), via=via,
                                 adds=line.get("adds"), on_dispatch=dispatched,
                                 on_delivered=lambda info: seen.setdefault("delivered", info))
@@ -1068,32 +1934,34 @@ def _relay(**line) -> tuple[int, str]:
     return oc_inbox_agent.relay_send(**line)
 
 
-def _desk_off(desk) -> bool:
+def _desk_off(spawn) -> bool:
     """No Desk can start: the default offer while the engine's live sends are off (``OC_ENGINE_SENDS=off``, the test
     suite's switch). An urgent batch then has no offer to put its copy before: it goes as composed, at once."""
-    return desk is None and os.environ.get(SENDS_ENV) == "off"
+    return spawn is None and os.environ.get(SENDS_ENV) == "off"
 
 
 # @beacon[
 #   id=engine-seats@_desk,
-#   slice_labels=opc-engine,opc-desk-delivery,
+#   slice_labels=opc-engine,opc-desk-delivery,opc-runtime-code,
 #   kind=ast,
-#   comment=The engine's Desk start, the one wait in the keeper's pass on the Desk: subprocess.run of oc.sh desk run --batch-file F --json with timeout DESK_TIMEOUT (120 s), blocking the pass until the Desk seat has started. Exit None when it timed out and was stopped, could not start, or OC_ENGINE_SENDS=off.,
+#   comment=Runs oc.sh desk run --batch-file F --json (with --offer-token/--offer-role/--offer-batch when offered) inside the detached offer wrapper child (offer_wrapper.py), never blocking the keeper's pass. Default LAUNCHER resolves via published_source.stable_entry('scripts/oc.sh', origin=__file__), re-entering source_entry.sh -> newest local origin/main. Returns (exit code | None, stdout, stderr); exit None when OC_ENGINE_SENDS=off or the command could not start.,
 # ]
-def _desk(path: str) -> tuple[int | None, str, str]:
-    """One ``oc.sh desk run --batch-file PATH --json`` (the Desk's own command, unchanged), bounded by DESK_TIMEOUT →
-    (its exit code, stdout, stderr). Exit None: it gave no exit (timed out and stopped, or could not start), or the
-    engine's live sends are off (``OC_ENGINE_SENDS=off``, the test suite's switch: no test starts a real Desk)."""
+def _desk(path: str, *, offer_token: str | None = None, offer_role: str | None = None,
+          offer_batch: str | None = None, launcher: str | None = None,
+          timeout: float | None = None) -> tuple[int | None, str, str]:
+    """Run ``oc.sh desk run --batch-file PATH --json`` (with offer claim arguments when provided) inside the
+    detached wrapper → (exit code, stdout, stderr). Exit None when ``OC_ENGINE_SENDS=off`` or it could not start."""
     if os.environ.get(SENDS_ENV) == "off":
         return None, "", f"not offered: the engine's live sends are off ({SENDS_ENV}=off)"
-    import subprocess
-    oc_sh = Path(__file__).resolve().parents[2] / "oc.sh"
-    command = ["bash", str(oc_sh), "desk", "run", "--batch-file", path, "--json"]
+    command = ["bash", str(launcher or LAUNCHER), "desk", "run", "--batch-file", path, "--json"]
+    if offer_token is not None:
+        command += ["--offer-token", offer_token, "--offer-role", offer_role or "inbox",
+                    "--offer-batch", offer_batch or ""]
     try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=DESK_TIMEOUT, check=False,
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False,
                               stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        return None, "", f"`oc.sh desk run` gave no answer in {DESK_TIMEOUT:.0f} s and was stopped"
+        return None, "", f"`oc.sh desk run` gave no answer in {timeout or DESK_TIMEOUT:.0f} s and was stopped"
     except OSError as error:
         return None, "", f"`oc.sh desk run` could not start: {error}"
     return done.returncode, done.stdout or "", done.stderr or ""

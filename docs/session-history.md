@@ -10,7 +10,7 @@ Neon keys are `antigravity:agy-<host UUID>`. The shared reducer reads committed
 Host conversation pages, also used by live Manager memory, rather than parsing
 native transcripts again. Exact row UUIDs, native clocks and first-source resume
 identity are retained; meta, thinking and injected tool-result bodies are omitted.
-The current native conversation projection carries no tool previews. Its witness
+The native History reduction still carries no tool previews. Its witness
 identifies the Store, conversation epoch, generation and hashed committed prefix;
 an older overlapping capture cannot replace a longer prefix.
 

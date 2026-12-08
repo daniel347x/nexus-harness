@@ -129,7 +129,14 @@ Native compaction's requested 100 percent override still has no verified effecti
 History archiving and Desk transcript-memory indexing remain outside this trial.
 
 Fresh launches compose from disk. Native host changes need its documented warm activation;
-App server changes use the App's guarded quiet restart, and browser assets need a page reload.
+browser-only Manager App changes (JS/CSS/HTML and Help content, with server-executing Python
+unchanged) go live on a desktop and `/m` page reload from the newest locally published
+`refs/remotes/origin/main` snapshot, while server-executing Python changes — and any browser or
+NEXUS change paired with them — hold the startup page with a compact amber title-bar notice until
+the App's guarded quiet restart (`transcription-pane/start.sh restart --max 1800`) runs, followed
+by a reload. Confirm `git merge-base --is-ancestor <commit> <active_commit>` via `GET /api/pane-quiet`
+(`companion_source` / `nexus_source` for server restarts; `page_source` for served browser assets)
+before treating any Manager App change as live.
 
 After those replacements the composer also checks a short residual watchlist: `OpenCode's own`,
 `OpenCode gotcha`, the `subagent` tool, `manager-quick`, and `--fork-from`. New unsupported mechanics

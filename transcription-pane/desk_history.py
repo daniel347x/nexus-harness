@@ -53,7 +53,7 @@ def slim(ruling):
 
 # @beacon[
 #   id=opc-pane@DeskHistory,
-#   slice_labels=opc-pane,opc-memory,
+#   slice_labels=opc-pane,opc-memory,opc-desk-rulings,
 #   kind=ast,
 #   comment=Owns fixed Desk history reads and the one explicit-id report action through the existing worker-thread runner. History keeps its 90 s deadline and 15 s reuse per window or exact id. Explain shares in-flight starts per id without an App deadline; every completion clears and generation-fences history caches while detached old jobs still answer their own waiters. Only B2's command writes the report field; the decision stays unchanged.,
 # ]

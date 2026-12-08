@@ -1492,3 +1492,102 @@ def test_the_inbox_seats_opened_on_an_executor_thread_were_closed_when_its_test_
     if not _EXECUTOR_STORE:
         pytest.skip("runs after its pair, test_the_inbox_seats_opened_on_an_executor_thread_admit_on_the_event_loops")
     assert _open_under(_EXECUTOR_STORE[-1]) == []
+
+
+# ------------------------------------------------------------------------------------ bounded inbox_agent log (W1-B)
+
+def test_log_cli_bounds_default_window_caps_tail_and_drops_heartbeats_and_record_only(tmp_path, monkeypatch, capsys):
+    """Default `inbox_agent log` shows the newest 50 inbox + watch-outcome events from the last 6h with oc_common's
+    cap line; drops return_clock heartbeats and RECORD_ONLY rows everywhere (never raw-JSON fallback); hides
+    high-volume engine journal chatter unless -v/--verbose; and keeps --json uncapped for the App."""
+    now = T0 + 12 * 3600
+    monkeypatch.setattr(inbox.time, "time", lambda: now)
+
+    # 1. Older than 6h (excluded by default --since 6h, included by --since 24h)
+    inbox.log_event("in", now=now - 10 * 3600, n=1, sender="Conductor -001 of [ap:OLD001]", text="Old item 10h ago")
+    # 2. 60 inbox items inside the last 6h (default --limit 50 keeps newest 50, omits oldest 10)
+    for idx in range(2, 62):
+        inbox.log_event("in", now=now - (70 - idx) * 60, n=idx, sender="Conductor -001 of [ap:ACT001]",
+                        text=f"Item #{idx:02d}")
+    inbox.log_event("composed", now=now - 5 * 60, batch="B0100", items=[60, 61], urgent=False)
+    inbox.log_event("desk", now=now - 4 * 60, batch="B0100", label="Desk-10", state="accepted",
+                    items=[60, 61], left=[], run="DK-20261207-120000")
+
+    # 3. Journal rows inside the last 6h:
+    #    - return_clock heartbeat (ALWAYS dropped, even under -v and --json)
+    #    - RECORD_ONLY (ALWAYS dropped, never falls through to raw JSON)
+    #    - high-volume chatter (omitted by default, shown under -v)
+    #    - watch outcome (shown by default)
+    store = inbox.seats().store
+    store.event("sb", "timer.fired", at=now - 3 * 60, subject="return_clock", rule="return_clock",
+                programs=["[ap:ACT001]"])
+    store.event("sb", "timer.fired", at=now - 2 * 60, subject="context_watchdog", rule="context_watchdog",
+                programs=["[ap:ACT001]"])
+    store.event("meta", "session.captured", at=now - 2 * 60, program="[ap:ACT001]", session=COND,
+                archive_version=3, backend="antigravity")
+    store.event("meta", "seat.ended", at=now - 2 * 60, program="[ap:ACT001]", session=COND, phase="done")
+    store.event("sb", "seat.waiting", at=now - 90, program="[ap:ACT001]", session=COND,
+                cause="notice", delivery="log only", said="2 background task(s)")
+    store.event("sb", "socket.landed", at=now - 60, program="[ap:ACT001]", session=COND,
+                cause="notice", delivery="batch", item=61, to="inbox",
+                summary="[ap:ACT001] finished, Result ready: [ap:RES061]")
+
+    # Default text call: last 6h, newest 50, cap line at end; 60 in + composed + desk + socket.landed = 63 events -> 13 omitted
+    assert inbox.main(["log"]) == 0
+    out = capsys.readouterr().out
+    assert "Old item 10h ago" not in out
+    assert "Item #02" not in out and "Item #14" not in out and "Item #15" in out and "Item #61" in out
+    assert "📦 B0100 composed · items 60, 61" in out
+    assert "⚖️ B0100 → Desk-10 · accepted · items 60, 61 · DK-20261207-120000" in out
+    assert "🔔 [ap:ACT001] rang · socket.landed" in out
+    assert "return_clock" not in out and "session.captured" not in out
+    assert "context_watchdog" not in out and "turn ended" not in out and "seat.waiting" not in out
+    assert out.strip().splitlines()[-1] == "+13 more events · --all"
+
+    # --all removes the 50-row cap within the 6h window (still excludes >6h, return_clock, RECORD_ONLY, verbose chatter)
+    assert inbox.main(["log", "--all"]) == 0
+    out_all = capsys.readouterr().out
+    assert "Item #02" in out_all and "Item #61" in out_all and "Old item 10h ago" not in out_all
+    assert "+13 more events" not in out_all
+    assert "return_clock" not in out_all and "session.captured" not in out_all and "turn ended" not in out_all
+
+    # --since 24h --all includes the 10h-old event
+    assert inbox.main(["log", "--since", "24h", "--all"]) == 0
+    assert "Old item 10h ago" in capsys.readouterr().out
+
+    # -v / --verbose includes low-level engine journal chatter, but STILL drops return_clock and RECORD_ONLY
+    assert inbox.main(["log", "-v", "--all"]) == 0
+    out_v = capsys.readouterr().out
+    assert "timer context_watchdog came due" in out_v
+    assert "turn ended · done" in out_v
+    assert "seat.waiting: logged, not rung" in out_v
+    assert "return_clock" not in out_v and "session.captured" not in out_v
+
+    # --json stays a machine contract: uncapped across --since 24h (standing_agents.py), dropping heartbeats & RECORD_ONLY
+    assert inbox.main(["log", "--json", "--since", "24h"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert isinstance(rows, list) and len(rows) == 64  # 1 old + 60 in + composed + desk + socket.landed
+    assert not any(e.get("event") in inbox.RECORD_ONLY for e in rows)
+    assert not any(e.get("rule") == "return_clock" for e in rows)
+    assert not any(e.get("event") in inbox.VERBOSE_JOURNAL for e in rows)
+
+    # Explicit --limit caps --json when asked; negative --limit exits 2
+    assert inbox.main(["log", "--json", "--limit", "5"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 5
+    assert inbox.main(["log", "--limit", "-1"]) == 2
+    assert "--limit must be >= 0" in capsys.readouterr().err
+
+
+def test_render_log_skips_record_only_and_return_clock_without_orphan_date_headings():
+    """RECORD_ONLY and return_clock events must never fall through to render_event JSON or leave an empty date header."""
+    events = [
+        {"at": T0, "journal": True, "event": "session.captured", "backend": "antigravity"},
+        {"at": T0 + 5, "journal": True, "event": "timer.fired", "rule": "return_clock", "key": "return_clock"},
+    ]
+    assert inbox.render_journal(events[1]) is None
+    assert inbox.render_log(events) == "(no inbox history yet)"
+    assert inbox.render_log(events, verbose=True) == "(no inbox history yet)"
+    # Only the day with an actual renderable event gets a date heading
+    events.append({"at": T0 + 86400, "event": "start", "title": "Inbox-099", "agent": "quick-grok", "page": "[ap:P1]"})
+    rendered = inbox.render_log(events)
+    assert rendered.count("## ") == 1 and "▶ started Inbox-099 · quick-grok · page [ap:P1]" in rendered
