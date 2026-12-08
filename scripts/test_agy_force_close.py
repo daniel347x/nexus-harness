@@ -17,7 +17,7 @@ import session_card
 from claude_headless import antigravity, close_task
 from claude_headless.agy_lifecycle import agy_attach_blockers
 from claude_headless.antigravity import Native, Runtime
-from claude_headless.errors import FORCE_CLOSED, error_code
+from claude_headless.errors import OPERATOR_FORCE_CLOSED, error_code
 from claude_headless.store import Store, private_dir
 from test_agy_context import record_at
 
@@ -178,7 +178,7 @@ def test_a_force_closed_execution_refuses_resume_and_load_with_force_closed(tmp_
     _stub_attach(monkeypatch)  # a bug that proceeded would create a generation, never spawn agy here
     with pytest.raises(RuntimeError) as raised:
         asyncio.run(getattr(runtime, operation)(execution_id=record['execution_id']))
-    assert error_code(raised.value) == FORCE_CLOSED
+    assert error_code(raised.value) == OPERATOR_FORCE_CLOSED
     assert 'force-closed' in str(raised.value) and 'reopen' in str(raised.value)
     assert raised.value.extra['execution_id'] == record['execution_id']
     assert raised.value.extra['operator_force_closed']['decider']['kind'] == 'dan'

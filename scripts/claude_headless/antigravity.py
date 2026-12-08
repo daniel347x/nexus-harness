@@ -35,10 +35,10 @@ from .errors import (
     ACCOUNT_NOT_EXPECTED,
     ACCOUNT_UNKNOWN,
     EVENT_NOT_RETAINED,
-    FORCE_CLOSED,
     LOGIN_CHANGED,
     NEON_GATE_CLOSED,
     NOT_QUIET,
+    OPERATOR_FORCE_CLOSED,
     QUOTA_UNREAD,
     VALIDATION_REQUIRED,
     coded,
@@ -5824,7 +5824,7 @@ class Runtime:
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Refuse a forgotten execution with code forgotten (P4 N1.2), refuse an operator force-closed execution with code force_closed unless reopen is explicit and carries a dan or manager decider (the operator's manual escape hatch, archiving the latch and its reopener in generation_history and clearing the latch on the new generation), and admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: build any owed kept order and verify the prior committed prefix in a worker thread, retain the prior generation's account, close and release proof, reconcile history on the increment without replaying native rows, create the new frontend and binding, and scan retained schedule prefixes off the loop.,
+    #   comment=Refuse a forgotten execution with code forgotten (P4 N1.2), refuse an operator force-closed execution with code operator_force_closed unless reopen is explicit and carries a dan or manager decider (the operator's manual escape hatch, archiving the latch and its reopener in generation_history and clearing the latch on the new generation), and admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: build any owed kept order and verify the prior committed prefix in a worker thread, retain the prior generation's account, close and release proof, reconcile history on the increment without replaying native rows, create the new frontend and binding, and scan retained schedule prefixes off the loop.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None, reopen: bool = False,
                       decider=None):
@@ -5865,7 +5865,7 @@ class Runtime:
                 raise coded(
                     RuntimeError(f"cannot {mode} {execution_id}: this execution was force-closed by the operator"
                                  f" ({who}{' ' + str(ref) if ref else ''}); an explicit reopen is required"),
-                    FORCE_CLOSED,
+                    OPERATOR_FORCE_CLOSED,
                     {'execution_id': record['execution_id'], 'operator_force_closed': copy.deepcopy(forced)})
             admitted = await self.admit_generation(mode, record)
             live_session = self.sessions.get(sid)
