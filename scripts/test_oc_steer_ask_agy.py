@@ -144,13 +144,15 @@ class FakeAgyHost:
             return {"card": self.stored_card(eid), "store": "fixture", "version": self.version,
                     "card_version": self.version, "writer": {"tick_age_ms": 1}}
         if op == "select":
-            return {"rows": [self.records[eid]] if eid in self.records else [], "has_more": False}
+            from claude_headless import agy_reads
+            return {"rows": [agy_reads._record_fields(self.records[eid])] if eid in self.records else [], "has_more": False}
         if op == "state":
             if self.states_queue:
                 rec = self.states_queue.pop(0)
                 self.records[eid] = rec
-                return rec
-            return self.records.get(eid)
+                return {**rec, "version": self.version, "card_version": self.version}
+            rec = self.records.get(eid)
+            return None if rec is None else {**rec, "version": self.version, "card_version": self.version}
         if op == "context":
             if self.context_override is not None:
                 return self.context_override
@@ -438,7 +440,7 @@ def test_steer_run_agy_queue_uses_follow_and_delivers_when_idle(monkeypatch, tmp
     busy_rec = make_record(own_turn="running", active_response="rpc-busy", phase="running")
     idle_rec = make_record(own_turn="idle", active_response=None, phase="done")
     host = FakeAgyHost(busy_rec)
-    host.states_queue = [busy_rec, busy_rec, idle_rec]
+    host.states_queue = [busy_rec, busy_rec, busy_rec, idle_rec]
     wf = FakeWF(f"{PROG} Neon", _agy_root_note())
     wait_calls = []
 
@@ -476,6 +478,8 @@ def test_steer_run_agy_queue_uses_follow_and_delivers_when_idle(monkeypatch, tmp
         code = asyncio.run(oc_steer.run(args))
     assert code == 0, out.getvalue()
     assert len(wait_calls) >= 1 and wait_calls[0][0] == EID
+    assert any(op == "changes" for op, _ in host.calls)
+    assert not any(op == "select" for op, _ in host.calls)
     assert len(host.sent) == 1 and host.sent[0]["only_if_idle"] is True
 
 

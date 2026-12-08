@@ -200,18 +200,45 @@ def test_ask_unknown_receipt_at_deadline_keeps_its_golden_answer(monkeypatch, pr
     assert p.followed == [(AGY, 10)]
 
 
-def test_steer_unknown_card_at_deadline_keeps_its_golden_answer(presentation):
+def test_steer_unknown_card_at_deadline_keeps_its_golden_answer(monkeypatch, presentation):
+    import session_card
     p, out = presentation, []
     p.selected["phase"] = "unknown"
+
+    def follow_read_unavailable(sid, *, deadline):
+        p.followed.append((sid, deadline))
+        yield session_card.unknown_card(id=sid, runtime="neon", store={"kind": "host_neon"},
+                                        codes=["read_unavailable"])
+        p.now[0] = deadline
+
+    monkeypatch.setattr(st, "follow", follow_read_unavailable)
     assert oc_steer.agy_queue(p.host, AGY, deadline=10, out=out.append, clock=p.clock, sleep=p.sleep) == (
         "unknown", "Fixture reason.", {})
     assert out == ["   ❓ 12:00:00 UNKNOWN: the Antigravity host does not answer (Fixture reason.); "
                    "the message is still held HERE, watching until --max"]
     assert p.followed == [(AGY, 10)]
 
+    out_behind = []
+    p.followed.clear()
+    p.now[0] = 0.0
+
+    def follow_behind(sid, *, deadline):
+        p.followed.append((sid, deadline))
+        yield session_card.unknown_card(id=sid, runtime="neon", store={"kind": "host_neon"},
+                                        behind=True, codes=["card_stale"])
+        p.now[0] = deadline
+
+    monkeypatch.setattr(st, "follow", follow_behind)
+    assert oc_steer.agy_queue(p.host, AGY, deadline=10, out=out_behind.append, clock=p.clock, sleep=p.sleep) == (
+        "unknown", "Fixture reason.", {})
+    assert out_behind == ["   ❓ 12:00:00 UNKNOWN: card updating, message held (Fixture reason.); "
+                          "watching until --max"]
+    assert all("does not answer" not in line for line in out_behind)
+    assert p.followed == [(AGY, 10)]
+
 
 def test_steer_writer_stalling_during_an_empty_hold_is_unknown(monkeypatch, presentation):
-    p = presentation
+    p, out = presentation, []
     p.selected["phase"] = "running"
     def follow(sid, *, deadline):
         current = phase_card("running", "neon", sid)
@@ -220,8 +247,10 @@ def test_steer_writer_stalling_during_an_empty_hold_is_unknown(monkeypatch, pres
         p.now[0] = deadline
     monkeypatch.setattr(st, "follow", follow)
     monkeypatch.setattr(st, "_card_turn", REAL_CARD_TURN)
-    got = oc_steer.agy_queue(p.host, AGY, deadline=10, out=lambda *_: None, clock=p.clock, sleep=p.sleep)
+    got = oc_steer.agy_queue(p.host, AGY, deadline=10, out=out.append, clock=p.clock, sleep=p.sleep)
     assert got is not None and got[0] == "unknown"
+    assert any("card updating, message held" in line for line in out)
+    assert all("does not answer" not in line for line in out)
 
 
 @pytest.mark.parametrize("gap", ["Fixture receipt gap", ""])

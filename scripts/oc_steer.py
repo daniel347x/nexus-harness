@@ -1698,22 +1698,85 @@ def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
     return "open", "idle: it reads the message now"
 
 
+def _agy_card_unknown(current: dict | None, turn) -> tuple[str, str]:
+    """Classify an unknown card/1 verdict into ('host' | 'card' | 'state', reason) without claiming
+    a host transport outage when the host answered with a behind, stalled, or observation-pending card."""
+    codes = tuple(current.get("unknown") or ()) if isinstance(current, dict) else ()
+    writer = current.get("writer") if isinstance(current, dict) and isinstance(current.get("writer"), dict) else {}
+    reasons = tuple(getattr(turn, "reasons", ()) or ())
+    joined = "; ".join(reasons)
+    if "read_unavailable" in codes:
+        if joined in ("", "process ownership is unknown; the turn state is unknown",
+                      "the card's writer has not ticked for None ms"):
+            return "host", "read_unavailable"
+        return "host", joined
+    if writer.get("behind") is True or "card_pending" in codes or "card_stale" in codes:
+        return "card", joined or ("card_pending" if "card_pending" in codes else "card_stale")
+    if writer.get("stalled") is True or "observation_pending" in codes:
+        return "card", joined or ("observation_pending" if "observation_pending" in codes else "card writer stalled")
+    return "state", joined or "turn state unknown"
+
+
+def _agy_card_uncurrent(current: dict | None, turn) -> tuple[str, str] | None:
+    """Pre-state currency and transport check on a card/1 yielded by seat_turn.follow; returns
+    ('host' | 'card', reason) when the card is unreadable, behind, or stalled, else None."""
+    if not isinstance(current, dict):
+        return _agy_card_unknown(current, turn)
+    codes = tuple(current.get("unknown") or ())
+    writer = current.get("writer") if isinstance(current.get("writer"), dict) else {}
+    if ("read_unavailable" in codes
+            or writer.get("behind") is True
+            or "card_pending" in codes
+            or "card_stale" in codes
+            or writer.get("stalled") is True
+            or current.get("format") != "card/1"):
+        return _agy_card_unknown(current, turn)
+    return None
+
+
+def _agy_unknown_line(kind: str, why: str) -> str:
+    stamp = time.strftime("%H:%M:%S")
+    if kind == "host":
+        return (f"   ❓ {stamp} UNKNOWN: the Antigravity host does not answer ({why}); "
+                "the message is still held HERE, watching until --max")
+    if kind == "card":
+        return f"   ❓ {stamp} UNKNOWN: card updating, message held ({why}); watching until --max"
+    return f"   ❓ {stamp} UNKNOWN: turn state unknown, message held ({why}); watching until --max"
+
+
+def _agy_deadline_unknown_line(max_s: float, why: str) -> str:
+    low = str(why or "").lower()
+    if any(tok in low for tok in ("card_stale", "card_pending", "behind its record",
+                                  "writer has not ticked", "observation_pending", "not card/1")):
+        return (f"❓ UNKNOWN after {max_s:.0f}s: card updating, message held at the deadline ({why}). "
+                "NOTHING SENT: the message was never handed to the host. Run the same command again once the card catches up.")
+    if any(tok in low for tok in ("read_unavailable", "host", "socket", "reader", "connection",
+                                  "broken pipe", "timed out", "eof", "not running",
+                                  "did not answer", "does not answer", "unreachable")):
+        return (f"❓ UNKNOWN after {max_s:.0f}s: the Antigravity host is unavailable at the deadline, so its "
+                f"current turn could not be read ({why}). NOTHING SENT: the message was never handed to the "
+                "host. Run the same command again when it is back.")
+    return (f"❓ UNKNOWN after {max_s:.0f}s: its current turn could not be read at the deadline ({why}). "
+            "NOTHING SENT: the message was never handed to the host. Run the same command again when it is clear.")
+
+
 # @beacon[
 #   id=oc_steer@agy_queue,
 #   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,opc-addressing,
 #   kind=ast,
-#   comment=Native queue admission follows stored card versions through seat_turn.follow with Desk-408 logical re-resolution on each hold and before admission (switching live on handover, refusing retired/sealed targets, and holding on the target card's current cursor while UNKNOWN) and typed SendBusy handling via agy_gate.,
+#   comment=Native queue admission follows stored card/1 versions via seat_turn.follow, fails closed on behind/stalled/unreadable cards with distinct card-updating vs host-outage wording, reads the full admission record via oc_agy.state (closing the follow-to-state currency race) for agy_gate parity, and preserves Desk-408 logical re-resolution per hold and before admission.,
 # ]
 def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
               clock=None, manager: bool = False, reresolve=None) -> tuple[str, str, dict] | None:
-    """Follow until agy_gate opens, preserving route authority, Desk-408 logical re-resolution, and deadline answers.
-    When `reresolve` is supplied (logical address, Desk-408), re-resolves per hold and right before admission:
-    switches live on handover (raising `_RetargetBackend` across backends) and refuses retired/sealed targets with
-    nothing sent."""
+    """Follow card/1 versions through seat_turn.follow until agy_gate over the full oc_agy.state record opens.
+    Checks card currency and transport health first (distinguishing card updates from host outages), closes the
+    follow-to-state currency race, and preserves Desk-408 logical re-resolution per hold and before admission
+    (switching live on handover, raising `_RetargetBackend` across backends, and refusing retired/sealed targets
+    with nothing sent)."""
     from engine.seats import ResolveStatus
     import seat_turn
     clock = clock or time.monotonic
-    seen, was_unknown = None, False
+    seen, unknown_kind = None, None
     t0 = clock()
     unreachable = "Antigravity host unavailable at deadline"
 
@@ -1724,6 +1787,14 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
         def __init__(self, reason: str):
             super().__init__(reason)
             self.reason = reason
+
+    def _record_unknown(kind: str, why: str) -> None:
+        nonlocal unreachable, seen, unknown_kind
+        unreachable = why
+        if ("unknown", kind, why) != seen:
+            seen = ("unknown", kind, why)
+            out(_agy_unknown_line(kind, why))
+        unknown_kind = kind
 
     def _check_logical():
         nonlocal eid, seen
@@ -1764,12 +1835,12 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
         return {"antigravity": {"store": ident, "version": ver}}
 
     def _hold_unknown(why: str):
-        nonlocal unreachable, seen, was_unknown, unknown_cursor
+        nonlocal unreachable, seen, unknown_kind, unknown_cursor
         unreachable = why
-        if ("unknown", why) != seen:
-            seen = ("unknown", why)
+        if ("unknown", "logical", why) != seen:
+            seen = ("unknown", "logical", why)
             out(f"   ❓ {time.strftime('%H:%M:%S')} UNKNOWN: {why}; the message is still held HERE, watching until --max")
-        was_unknown = True
+        unknown_kind = "logical"
         if clock() >= deadline:
             return "unknown", why, {}
         ag = (unknown_cursor or {}).get("antigravity") or {}
@@ -1786,7 +1857,7 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
         unknown_cursor = answer["cursor"]
         return None
 
-    current = turn = None
+    current = None
     unknown_cursor = None
     logical_fresh = False
     with seat_turn._watch_holds(None, host=host, clock=clock):
@@ -1804,31 +1875,41 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
             logical_unknown = None
             try:
                 for current in seat_turn.follow(eid, deadline=deadline):
+                    turn = seat_turn._card_turn(current, watched=0)
+                    pre = _agy_card_uncurrent(current, turn)
+                    if pre is not None:
+                        _record_unknown(*pre)
+                        logical_fresh = False
+                        continue
                     try:
-                        turn = seat_turn.turn_end(eid, host=host, record=current)
-                        record = turn.evidence.get("record")
-                        if record is not None:
-                            verdict, reason = agy_gate(record, manager=manager)
-                            if verdict == "refuse":
-                                raise SystemExit(f"REFUSED while waiting: {eid}: {reason}. Nothing sent.")
-                        if turn.phase == "unknown":
-                            raise oc_backend.SeatError("; ".join(turn.reasons), oc_backend.EXIT_UNKNOWN)
-                        if record is None:
-                            raise SystemExit(f"REFUSED while waiting: {eid}: no Antigravity host session {eid}. Nothing sent.")
+                        record = oc_agy.state(host, eid)
                     except oc_backend.SeatError as e:
                         if not _host_gap(e):
                             raise
-                        unreachable = str(e).splitlines()[0][:200]
-                        if ("unknown", unreachable) != seen:
-                            seen = ("unknown", unreachable)
-                            out(f"   ❓ {time.strftime('%H:%M:%S')} UNKNOWN: the Antigravity host does not answer ({unreachable}); "
-                                "the message is still held HERE, watching until --max")
-                        was_unknown = True
+                        _record_unknown("host", str(e).splitlines()[0][:200])
                         logical_fresh = False
                         continue
-                    if was_unknown:
-                        out(f"   ▶ {time.strftime('%H:%M:%S')} the Antigravity host answers again; still watching its turn")
-                        was_unknown = False
+                    except OSError as e:
+                        _record_unknown("host", str(e).splitlines()[0][:200] or "Antigravity host socket error")
+                        logical_fresh = False
+                        continue
+                    if record is None:
+                        raise SystemExit(f"REFUSED while waiting: {eid}: no Antigravity host session {eid}. Nothing sent.")
+                    if record.get("card_pending"):
+                        _record_unknown("card", "card_pending")
+                        logical_fresh = False
+                        continue
+                    if record.get("version") is not None and record.get("card_version") != record.get("version"):
+                        _record_unknown("card", "card_stale")
+                        logical_fresh = False
+                        continue
+                    verdict, reason = agy_gate(record, manager=manager)
+                    if verdict == "refuse":
+                        raise SystemExit(f"REFUSED while waiting: {eid}: {reason}. Nothing sent.")
+                    if turn.phase == "unknown":
+                        _record_unknown(*_agy_card_unknown(current, turn))
+                        logical_fresh = False
+                        continue
                     if verdict in ("open", "resume"):
                         if not logical_fresh:
                             # Desk-408 pre-admission re-resolution right before returning to agy_send.
@@ -1838,10 +1919,16 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
                                 raise _LogicalSwitch()
                             if pre_st == "unknown":
                                 raise _LogicalUnknown(pre_why)
+                        if unknown_kind == "host":
+                            out(f"   ▶ {time.strftime('%H:%M:%S')} the Antigravity host answers again; still watching its turn")
+                        unknown_kind = None
                         out(f"   ▶ {time.strftime('%H:%M:%S')} its turn is over after {clock() - t0:.0f}s of watching: {reason}")
                         return verdict, reason, record
-                    if verdict == "refuse":
-                        raise SystemExit(f"REFUSED while waiting: {eid}: {reason}. Nothing sent.")
+                    if unknown_kind == "host":
+                        out(f"   ▶ {time.strftime('%H:%M:%S')} the Antigravity host answers again; still watching its turn")
+                    elif unknown_kind == "card":
+                        out(f"   ▶ {time.strftime('%H:%M:%S')} card updated; still watching its turn")
+                    unknown_kind = None
                     if reason != seen:
                         seen = reason
                         out(f"   ⏳ {time.strftime('%H:%M:%S')} still {reason}; sending the moment it ends")
@@ -1849,6 +1936,7 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
                 break
             except _LogicalSwitch:
                 current = None
+                unknown_kind = None
                 continue
             except _LogicalUnknown as err:
                 logical_unknown = err.reason
@@ -1861,14 +1949,12 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
                 if done is not None:
                     return done
                 continue
-    if current is not None and turn is not None:
-        final = seat_turn._card_turn(current, evidence=turn.evidence, watched=seat_turn._watched(eid))
-        if final.phase == "unknown" and not was_unknown:
-            unreachable = "; ".join(final.reasons)
-            out(f"   ❓ {time.strftime('%H:%M:%S')} UNKNOWN: the Antigravity host does not answer ({unreachable}); "
-                "the message is still held HERE, watching until --max")
-            was_unknown = True
-    return ("unknown", unreachable, {}) if was_unknown else None
+    if current is not None:
+        final = seat_turn._card_turn(current, watched=0)
+        if final.phase == "unknown" and unknown_kind is None:
+            kind, why = _agy_card_unknown(current, final)
+            _record_unknown(kind, why)
+    return ("unknown", unreachable, {}) if unknown_kind is not None else None
 
 
 # @beacon[
@@ -2041,9 +2127,7 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
                 notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
                 return oc_doorbell.Outcome(oc_doorbell.normal_code(2, notifying), headline)
             if got[0] == "unknown":
-                print(f"❓ UNKNOWN after {args.max:.0f}s: the Antigravity host is unavailable at the deadline, so its "
-                      f"current turn could not be read ({got[1]}). NOTHING SENT: the message was never handed to the "
-                      "host. Run the same command again when it is back.")
+                print(_agy_deadline_unknown_line(args.max, got[1]))
                 return oc_backend.EXIT_UNKNOWN
             verdict, reason, record = got
             if record.get("execution_id") and record["execution_id"] != eid:

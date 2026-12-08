@@ -164,7 +164,7 @@ def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monke
     now = [0.0]
 
     class FakeAgyHost:
-        health = {"antigravity_operations": ["send_only_if_idle", "card", "changes", "select", "receipt"]}
+        health = {"antigravity_operations": ["send_only_if_idle", "card", "changes", "select", "state", "receipt"]}
 
         def _stored(self, eid):
             rec = records[eid]
@@ -173,6 +173,7 @@ def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monke
             return {**rec, "card1": c, "version": 1, "card_version": 1}
 
         def call(self, method, **params):
+            from claude_headless import agy_reads
             assert method == "antigravity"
             op = params["operation"]
             if op == "card":
@@ -185,7 +186,11 @@ def test_u06_desk408_agy_queue_reresolves_per_lap_and_switches_on_handover(monke
                         "has_more": False, "writer": {"tick_age_ms": 1}}
             if op == "select":
                 eid = params["value"]
-                return {"rows": [records[eid]] if eid in records else [], "has_more": False}
+                return {"rows": [agy_reads._record_fields(records[eid])] if eid in records else [], "has_more": False}
+            if op == "state":
+                eid = params["execution_id"]
+                rec = records.get(eid)
+                return None if rec is None else {**rec, "version": 1, "card_version": 1}
             if op == "receipt":
                 return None
             raise AssertionError(f"unexpected call {method} {params}")
@@ -247,7 +252,7 @@ def test_wo1_agy_queue_unknown_reresolve_holds_on_card_cursor_without_spinning()
         changes_calls = []
 
         class QuietCardHost:
-            health = {"antigravity_operations": ["send_only_if_idle", "card", "changes", "select", "receipt"]}
+            health = {"antigravity_operations": ["send_only_if_idle", "card", "changes", "select", "state", "receipt"]}
 
             def _stored(self):
                 c = phase_card(rec["phase"], "neon", AGY1)
@@ -255,6 +260,7 @@ def test_wo1_agy_queue_unknown_reresolve_holds_on_card_cursor_without_spinning()
                 return {**rec, "card1": c, "version": version, "card_version": version}
 
             def call(self, method, **params):
+                from claude_headless import agy_reads
                 assert method == "antigravity"
                 op = params["operation"]
                 if op == "card":
@@ -274,7 +280,9 @@ def test_wo1_agy_queue_unknown_reresolve_holds_on_card_cursor_without_spinning()
                     return {"rows": [], "store": "fixture", "version": version,
                             "has_more": False, "writer": {"tick_age_ms": 1}}
                 if op == "select":
-                    return {"rows": [rec] if params["value"] == AGY1 else [], "has_more": False}
+                    return {"rows": [agy_reads._record_fields(rec)] if params["value"] == AGY1 else [], "has_more": False}
+                if op == "state":
+                    return {**rec, "version": version, "card_version": version} if params["execution_id"] == AGY1 else None
                 if op == "receipt":
                     return None
                 raise AssertionError(f"unexpected call {method} {params}")
