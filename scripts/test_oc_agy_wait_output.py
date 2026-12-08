@@ -51,6 +51,10 @@ class Host:
             return {"rows": [self.record] if self.record is not None else [], "has_more": False}
         if operation == "receipt":
             return {"message_uuid": MID, "completed": True}
+        if operation == "delivery":
+            return None if self.record is None else {
+                "results": list((self.record.get("delivery") or {}).get("results") or []),
+                "has_more": False, "next_after": None, "version": self.version}
         if operation == "changes":
             if self.held:
                 self.held(params["hold_ms"] / 1000)

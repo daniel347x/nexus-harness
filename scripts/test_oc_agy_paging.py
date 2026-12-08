@@ -1,6 +1,6 @@
-"""C1 (P1 [ap:NQ6Z23] §6 R6): `oc_agy.select`, `records` and `sessions_on_socket` follow H1's pages
-(`{rows, has_more, next_after, version}`) and pass today's answers through unchanged, with today's requests.
-Synthetic host doubles only; no host socket is touched."""
+"""Post-R7 (P1 [ap:NQ6Z23] §5.8, Ledger CF-12): `oc_agy.select`, `records` and `sessions_on_socket` follow H1's
+paged dict contract (`{rows, has_more, next_after, version}`), and `records` rejects retired bare-array `list`
+answers as malformed. Synthetic host doubles only; no host socket is touched."""
 import re
 import uuid
 from pathlib import Path
@@ -88,10 +88,13 @@ def test_todays_select_is_one_unchanged_request_and_its_rows():
     assert host.calls == [("select", {"by": "program", "value": PROGRAM})]
 
 
-def test_todays_array_shaped_list_passes_through_unchanged():
-    cards = [card(n) for n in range(450)]
+def test_array_shaped_list_is_rejected_as_malformed():
+    """Ledger CF-12: C1's temporary bare-array `list` transition branch is deleted; only `{rows, ...}` is accepted."""
+    cards = [card(n) for n in range(5)]
     host = TodayHost(cards)
-    assert oc_agy.records(host, socket=SOCKET) == host.answers[0]
+    with pytest.raises(oc_backend.SeatError) as raised:
+        oc_agy.records(host, socket=SOCKET)
+    assert raised.value.exit_code == oc_backend.EXIT_UNKNOWN
     assert host.calls == [("list", {"socket": SOCKET})]
 
 
@@ -104,11 +107,10 @@ def test_a_paged_list_returns_every_row_in_order():
 
 def test_sessions_on_socket_follows_the_pages_and_keeps_its_order():
     cards = [card(n) for n in range(450)]
-    paged, today = PagedHost(cards), TodayHost(cards)
+    paged = PagedHost(cards)
     newest_first = sorted(cards, key=lambda c: c["created_at"], reverse=True)
     assert oc_agy.sessions_on_socket(SOCKET, host=paged) == newest_first
-    assert oc_agy.sessions_on_socket(SOCKET, host=today) == newest_first
-    assert len(paged.calls) == 3 and today.calls == [("list", {"socket": SOCKET})]
+    assert len(paged.calls) == 3
 
 
 def test_the_unfiltered_list_refusal_belongs_to_the_host():

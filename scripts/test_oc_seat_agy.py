@@ -88,10 +88,18 @@ class RecordingHost:
             if not params:
                 raise oc_backend.SeatError("An unfiltered list needs a filter", code="unfiltered_list")
             assert set(params) <= {"socket", "execution_ids"} and params, "never an unfiltered list"
-            return [r for r in self.rows.values() if
+            rows = [r for r in self.rows.values() if
                     (not params.get("socket") or oc_backend.same_socket(r.get("socket"), params["socket"])) and
                     (not params.get("execution_ids") or r["execution_id"] in params["execution_ids"])]
+            return {"rows": rows, "has_more": False, "next_after": None, "version": 1}
         eid = params["execution_id"]
+        if op == "delivery":
+            assert set(params) <= {"execution_id", "after", "limit"}
+            row = self.rows.get(eid)
+            if row is None:
+                return None
+            return {"results": list((row.get("delivery") or {}).get("results") or []),
+                    "has_more": False, "next_after": None, "version": 1}
         if op == "state":
             assert set(params) == {"execution_id"}
             return self.rows.get(eid)

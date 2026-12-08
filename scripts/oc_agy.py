@@ -82,16 +82,15 @@ def call(host, operation: str, **params):
 #   id=oc-agy@pages,
 #   slice_labels=opc-host-callers,
 #   kind=ast,
-#   comment=C1's one page follower for the stored Neon reads the host pages (select, list, inputs, delivery; P1 NQ6Z23 §5.8): the first request carries no cursor, so a host that does not page sees today's request; it follows has_more with after = next_after and stops at an answer without has_more (today's whole answers, the array list). No retry, cache or limit of its own; a page that does not advance its cursor is malformed.,
+#   comment=One page follower for the stored Neon reads the host pages (select, list, inputs, delivery; P1 NQ6Z23 §5.8): sends no cursor on the first request, follows has_more with after = next_after, and stops when has_more is false or absent. No retry, cache or limit of its own; a page that does not advance its cursor is malformed.,
 # ]
 def pages(read):
-    """Yield every answer of one paged stored Antigravity read, in order (P1 [ap:NQ6Z23] §5.8; C1 of its R6).
+    """Yield every answer of one paged stored Antigravity read, in order (P1 [ap:NQ6Z23] §5.8).
 
-    `read(**cursor)` asks for one page: the first with no cursor at all, so a host that does not page sees exactly the
-    request it always saw; then `after=next_after` for as long as an answer says `has_more`. An answer without
-    `has_more` is the last: today's host answers `select` and `inputs` whole and a filtered `list` as an array, and
-    H1's last page says `has_more: false`. Each page is bounded by the host's own limit. A page that says `has_more`
-    without a new `next_after` is malformed: following it would repeat forever."""
+    `read(**cursor)` asks for one page: the first with no cursor, then `after=next_after` for as long as an answer
+    says `has_more`. An answer without `has_more` is the last (`has_more: false`, or an unpaged whole answer such as
+    `inputs`). Each page is bounded by the host's own limit. A page that says `has_more` without a new `next_after`
+    is malformed: following it would repeat forever."""
     cursor: dict = {}
     while True:
         answer = read(**cursor)
@@ -105,11 +104,11 @@ def pages(read):
 
 
 def records(host, **params) -> list[dict]:
-    """Every stored `list` page. The host owns filter admission and its coded `unfiltered_list` refusal."""
+    """Every stored `list` page (`{rows, has_more, next_after, version}`). The host owns filter admission and its
+    coded `unfiltered_list` refusal."""
     rows = []
     for answer in pages(lambda **cursor: call(host, "list", **params, **cursor)):
-        # R7 deletes the array branch: today's host answers a filtered `list` as one array; H1 pages it.
-        page = answer if isinstance(answer, list) else answer.get("rows") if isinstance(answer, dict) else None
+        page = answer.get("rows") if isinstance(answer, dict) else None
         if not isinstance(page, list) or not all(isinstance(r, dict) for r in page):
             raise SeatError("❓ Antigravity inventory is unavailable or malformed, not an empty list", EXIT_UNKNOWN)
         rows.extend(page)
@@ -597,7 +596,7 @@ def _owned_watches(execution_id: str | None) -> int:
 
 def delivery_results(host, eid: str) -> list[dict]:
     """Every stored delivery result of one execution, from the host's `delivery` pages (P1 §5.8): the detail behind
-    the stored card's capped delivery summary. Only for a host that advertises `delivery`; display, never a decision."""
+    the stored card's capped delivery summary. Display, never a decision."""
     results = []
     for answer in pages(lambda **cursor: call(host, "delivery", execution_id=eid, **cursor)):
         page = answer.get("results") if isinstance(answer, dict) else None
@@ -608,16 +607,21 @@ def delivery_results(host, eid: str) -> list[dict]:
 
 
 def delivery_lines(record: dict, *, host=None) -> list[str]:
-    """Explicit info inspection keeps the complete host delivery report, not ordinary wait output. Where the host
-    advertises `delivery`, the stored report (id lists capped, full lengths under `*_count`, no results) is shown with
-    its results read from those pages; R7 deletes the other branch, today's host returning every result in `state`."""
+    """Explicit info inspection keeps the complete host delivery report, not ordinary wait output. The stored report
+    (id lists capped, full lengths under `*_count`, no results) is shown with its results read from the host's
+    `delivery` pages."""
     report, unread = record.get("delivery"), []
-    # R7 deletes the old-host branch (no `delivery` advertised): today's host returns every result in `state`.
-    if isinstance(report, dict) and host is not None and supports_operation(host, "delivery"):
-        try:
-            report = {**report, "results": delivery_results(host, record["execution_id"])}
-        except (SeatError, OSError) as error:
-            unread = [f"delivery results: unread from the host's delivery pages ({_wait_scalar(str(error))})"]
+    if isinstance(report, dict):
+        base_report = {k: v for k, v in report.items() if k != "results"} if "results" in report else report
+        if host is None:
+            report = base_report
+            unread = ["delivery results: unread from the host's delivery pages (host unavailable)"]
+        else:
+            try:
+                report = {**base_report, "results": delivery_results(host, record["execution_id"])}
+            except (SeatError, OSError) as error:
+                report = base_report
+                unread = [f"delivery results: unread from the host's delivery pages ({_wait_scalar(str(error))})"]
     return ["delivery: " + (json.dumps(report, ensure_ascii=False, sort_keys=True)
                             if report is not None else "unknown; no host delivery report")] + unread
 
@@ -645,11 +649,11 @@ def _wait_reasons(reasons) -> str:
 #   id=oc-agy@wait_summary,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Format one bounded ordinary wait settlement from existing host facts with delivery counts three priority samples and retained artifact or explicit info pointers; never classify lifecycle or serialize bulk proof arrays. Where the host advertises delivery, results and proofs come from its delivery pages and the incomplete count from incomplete_result_ids_count; otherwise today's output byte for byte (R7 deletes that branch).,
+#   comment=Format one bounded ordinary wait settlement from existing host facts with delivery counts three priority samples and retained artifact or explicit info pointers; never classify lifecycle or serialize bulk proof arrays. Reads delivery results and proofs exclusively from the host's delivery pages and the incomplete count from incomplete_result_ids_count.,
 # ]
 def wait_summary(record: dict, *, socket_collection: str, host=None) -> list[str]:
     """Presentation only: exact identities, qualified host facts and at most three result samples. `host`: the
-    connection the wait read through; where it advertises `delivery`, the results are read from those pages."""
+    connection used to read per-result details from the host's `delivery` pages."""
     scalar = _wait_scalar
     tasks = record.get("tasks")
     tasks = tasks if isinstance(tasks, dict) else {}
@@ -671,22 +675,24 @@ def wait_summary(record: dict, *, socket_collection: str, host=None) -> list[str
     if not isinstance(report, dict):
         lines.append("delivery: unknown; no usable host delivery report")
     else:
-        results = report.get("results")
-        incomplete = report.get("incomplete_result_ids")
-        incomplete_count = len(incomplete) if isinstance(incomplete, list) else "unknown"
+        if "incomplete_result_ids_count" in report:
+            count = report["incomplete_result_ids_count"]
+            incomplete_count = count if type(count) is int else "unknown"
+        else:
+            incomplete = report.get("incomplete_result_ids")
+            incomplete_count = len(incomplete) if isinstance(incomplete, list) else "unknown"
+        results: list = []
         unread = None
-        if host is not None and supports_operation(host, "delivery"):
-            # The stored report caps its id lists (full lengths under `*_count`) and carries no results: they are read
-            # from the host's `delivery` pages. R7 deletes the other branch: today's host returns them all in `state`.
-            count = report.get("incomplete_result_ids_count")
-            incomplete_count = count if type(count) is int else incomplete_count
+        if host is None:
+            unread = "delivery results: unread from the host's delivery pages (host unavailable)"
+        else:
             try:
                 results = delivery_results(host, record["execution_id"])
             except (SeatError, OSError) as error:
                 unread = f"delivery results: unread from the host's delivery pages ({scalar(str(error))})"
-        results = results if isinstance(results, list) else []
+        total_results = report.get("total_results", None if unread else len(results))
         lines.append(
-            f"delivery: total {scalar(report.get('total_results', len(results)))}"
+            f"delivery: total {scalar(total_results)}"
             f" · required_incomplete: {scalar(report.get('required_incomplete'))}"
             f" · required incomplete count {incomplete_count}"
             f" · complete {scalar(report.get('complete'))}"
@@ -707,40 +713,41 @@ def wait_summary(record: dict, *, socket_collection: str, host=None) -> list[str
         for key in ("reason", "observation_reason"):
             if report.get(key):
                 lines.append(f"delivery {key}: {scalar(report[key])}")
-        # Prioritize required unresolved results even when they are late in a large
-        # inventory, then show the latest remaining results. This is selection for
-        # display, not another verdict on required delivery or native settlement.
-        selected = []
-        for result in results:
-            if (isinstance(result, dict) and result.get("required") and
-                    (result.get("state") != "delivered" or result.get("observation_pending"))):
-                selected.append(result)
+        if not unread:
+            # Prioritize required unresolved results even when they are late in a large
+            # inventory, then show the latest remaining results. This is selection for
+            # display, not another verdict on required delivery or native settlement.
+            selected = []
+            for result in results:
+                if (isinstance(result, dict) and result.get("required") and
+                        (result.get("state") != "delivered" or result.get("observation_pending"))):
+                    selected.append(result)
+                    if len(selected) == 3:
+                        break
+            for result in reversed(results):
                 if len(selected) == 3:
                     break
-        for result in reversed(results):
-            if len(selected) == 3:
-                break
-            if isinstance(result, dict) and not any(result is item for item in selected):
-                selected.append(result)
-        lines.append(f"delivery result sample: showing {len(selected)} of {len(results)}; "
-                     "details omitted from ordinary wait; full inventory and proofs via info below")
-        for result in selected:
-            keys = ("result_id", "native_session_id", "tool_call_id", "tool_name", "state", "required",
-                    "source_bytes", "source_sha256", "reason", "residency",
-                    "observation_pending", "observation_reason")
-            lines.append("  result: " + " · ".join(f"{key} {scalar(result[key])}" for key in keys if key in result))
-            proof = result.get("proof")
-            if isinstance(proof, dict):
-                lines.append("    proof: " + " · ".join(
-                    f"{key} {scalar(proof.get(key))}" for key in ("accepted", "delivered", "intervening_checkpoint")))
-            invocation = result.get("delivered_at_invocation") or (
-                proof.get("next_invocation") if isinstance(proof, dict) else None)
-            if isinstance(invocation, dict):
-                lines.append("    historical consuming invocation: " + " · ".join(
-                    f"{key} {scalar(invocation.get(key))}" for key in ("cursor", "step_index", "model")))
-            for key in ("artifact_path", "manifest_path"):
-                if isinstance(result.get(key), str):
-                    lines.append(f"    {key}: {result[key]}")
+                if isinstance(result, dict) and not any(result is item for item in selected):
+                    selected.append(result)
+            lines.append(f"delivery result sample: showing {len(selected)} of {len(results)}; "
+                         "details omitted from ordinary wait; full inventory and proofs via info below")
+            for result in selected:
+                keys = ("result_id", "native_session_id", "tool_call_id", "tool_name", "state", "required",
+                        "source_bytes", "source_sha256", "reason", "residency",
+                        "observation_pending", "observation_reason")
+                lines.append("  result: " + " · ".join(f"{key} {scalar(result[key])}" for key in keys if key in result))
+                proof = result.get("proof")
+                if isinstance(proof, dict):
+                    lines.append("    proof: " + " · ".join(
+                        f"{key} {scalar(proof.get(key))}" for key in ("accepted", "delivered", "intervening_checkpoint")))
+                invocation = result.get("delivered_at_invocation") or (
+                    proof.get("next_invocation") if isinstance(proof, dict) else None)
+                if isinstance(invocation, dict):
+                    lines.append("    historical consuming invocation: " + " · ".join(
+                        f"{key} {scalar(invocation.get(key))}" for key in ("cursor", "step_index", "model")))
+                for key in ("artifact_path", "manifest_path"):
+                    if isinstance(result.get(key), str):
+                        lines.append(f"    {key}: {result[key]}")
     lines.append(f"retained run artifacts: {record.get('run_dir') or 'unavailable in this host record'}")
     lines.append(f"full retained details (explicit inspection): `{HINT} info {record['execution_id']}`")
     return lines
@@ -1345,9 +1352,7 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
             out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
         report = record.get("delivery")
         diag_host = host
-        if diag_host is None and isinstance(report, dict) and "results" not in report:
-            # A stored report without its results (H1): ask the host whether it pages them. Today's report holds every
-            # result, so today's info opens no connection for it (R7 deletes this check with the old-host branch).
+        if diag_host is None and isinstance(report, dict):
             try:
                 diag_host = connect(wait=False)
             except (SeatError, OSError):
