@@ -66,7 +66,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_ask import OC_SH, RECENT, context_reading  # noqa: E402
 
 WORKERS_SHOWN = 8
+TEXT_WORKERS_SHOWN = 5
 ASKED_SHOWN = 5
+TEXT_ASKED_SHOWN = 3
 LIVE = ("mid-turn", "background", "idle", "attention", "live")
 MOVES = ("read", "ask", "boom", "tell", "follow-up", "offer", "resume", "reopen", "new")
 _AP = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
@@ -351,16 +353,17 @@ def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms,
             "variant": execution.get("variant") or row.get("variant"), "room": room}
 
 
-def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms) -> tuple[list[dict], int]:
+def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms, *, limit: int | None = WORKERS_SHOWN) -> tuple[list[dict], int]:
     """The program's other sessions across all three backends still on the host or the server, newest first:
-    (the first WORKERS_SHOWN, the count of the rest). Each: session, socket, role, askable (True | False | None)
-    and why, room."""
+    (the first `limit` — or all when None — and the count of the rest). Each: session, socket, role, askable
+    (True | False | None) and why, room."""
     from oc_common import row_binding
     numbers = {row_binding(r)[1]: r.get("number") for r in look.get("rows") or [] if row_binding(r)}
     others = [s for s in sessions if not is_conductor(s, numbers)]
     others.sort(key=lambda s: -int(((s.get("time") or {}).get("updated")) or 0))
+    selected = others if limit is None else others[:limit]
     out = []
-    for session in others[:WORKERS_SHOWN]:
+    for session in selected:
         md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
         status, why = _worker_status(window, session)
         room = room_of(*rooms.reading(session)) if status in LIVE else None
@@ -377,7 +380,7 @@ def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms) -> tuple[
         out.append({"session": session["id"], "socket": md.get("socket"),
                     "role": "helper" if md.get("kind") == "helper" else None,
                     "status": status, "askable": askable, "why": why, "room": room})
-    return out, max(0, len(others) - WORKERS_SHOWN)
+    return out, max(0, len(others) - len(selected))
 
 
 # ----------------------------------------------------------------------------- the judgment: state and moves
@@ -546,7 +549,7 @@ def moves_of(card: dict) -> list[dict]:
 #   comment=One program's engagement card from its Workflowy look, one Meta ProgramView (single 3-backend liveness authority), and the 3-backend NOW inventory (window.claude + window.agy + window.sessions), populating Conductor, 3-backend workers, state, and open moves.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
-               questions=None, view=None, view_error: str | None = None) -> dict:
+               questions=None, view=None, view_error: str | None = None, all_workers: bool = False) -> dict:
     """The card for one resolved look (read_program) → the --json object; `questions(uuid)` → slim records; `view` is
     Meta's ProgramView of the program (None, with `view_error`, when Meta could not answer)."""
     from oc_view_research import company_facing
@@ -563,7 +566,8 @@ def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: 
         conductor["why"] = window_error
     unknown = window_error if window is None else (None if view is not None else
                                                    f"Meta could not answer ({view_error or 'not read'})")
-    workers, more = workers_of(look, window, sessions, rooms) if window is not None and view is not None else ([], 0)
+    workers, more = (workers_of(look, window, sessions, rooms, limit=None if all_workers else WORKERS_SHOWN)
+                     if window is not None and view is not None else ([], 0))
     card = {"handle": look["ap"], "uuid": look.get("uuid"), "title": look["title"], "kind": look["kind"],
             "root": "archived" if look["archived"] else "live", "sealed": look["seal"], "conductor": conductor,
             "workers": workers, "workers_more": more, "workers_unknown": unknown,
@@ -597,54 +601,152 @@ def part_line(name: str, part: dict | None) -> str:
     return f"{head}: {crop(part.get('text'), 1400)}"
 
 
-def card_lines(card: dict) -> list[str]:
-    """§2.8's lines, in its order."""
+def _compact_room(room: dict | None, *, keep_unknown_why: bool = False) -> str | None:
+    if not room:
+        return None
+    if room.get("used") is None:
+        return room.get("text") if keep_unknown_why else "room ?"
+    return f"{room['used']:.0%}/{room['land_by']:.0%}" + (" over" if room.get("past") else "")
+
+
+def _compact_worker_state(w: dict) -> str:
+    if w.get("askable") is True:
+        return "askable (bg)" if w.get("status") == "background" else "askable"
+    if w.get("status") == "mid-turn":
+        return "mid-turn"
+    if (w.get("room") or {}).get("past"):
+        return "over (--force-context)"
+    if w.get("askable") is None:
+        return "unknown"
+    return str(w.get("status") or "not askable")
+
+
+def _compact_move_note(card: dict, m: dict) -> str:
+    move = m["move"]
+    c = card["conductor"]
+    if move == "read":
+        return "standing account; stored: `oc.sh view --answer ‹run id›`"
+    if move == "ask":
+        if c.get("live") and not (c.get("room") or {}).get("past"):
+            bits = ["stdin"]
+            if c.get("status") == "mid-turn":
+                bits.append("mid-turn: --when-idle waits")
+            elif c.get("status") == "live":
+                bits.append("turn phase unknown")
+            if any(w.get("askable") for w in card.get("workers") or []):
+                bits.append("or worker id")
+            return "; ".join(bits)
+        return "stdin; worker only (Conductor over land-by)" if c.get("live") else "stdin; worker only (no live Conductor)"
+    if move == "boom":
+        return "stdin, bg ~15m" + ("; company-facing" if card.get("company_facing") else "")
+    if move == "tell":
+        return "stdin (--rules Dan's words; --asks otherwise)"
+    if move == "follow-up":
+        halted = "; behind halt" if (card.get("state") or {}).get("word") == "waiting" else ""
+        if c.get("live"):
+            return ("stdin: follow-up [ap:‹F›]: ‹words›" if card.get("kind") == "quick" else "stdin") + halted
+        return "Dan's words in file A" + halted
+    if move == "offer":
+        return "stdin Offer → TAKE/DECLINE ([ap:FWSV8B] §5)"
+    if move == "resume":
+        return "Dan's words in file A (work only, not just an answer)"
+    if move == "reopen":
+        return "Dan's words in A, then follow-up and resume"
+    if move == "new":
+        return f"T=title, A=Dan's words, P=purpose; cite {card['handle']} in Materials"
+    return m.get("note") or ""
+
+
+def _compact_move_first(card: dict, m: dict) -> str:
+    if not m.get("first"):
+        return ""
+    if card.get("kind") == "quick":
+        job = card.get("job") or "‹the job›"
+        return f"`↪ Follow-up · ‹what›` under {job}"
+    return str(m["first"])
+
+
+def _card_part_lines(parts: dict) -> list[str]:
+    from datetime import datetime
+    from program_cards import EASTERN
+    out = []
+    purpose = parts.get("purpose")
+    if purpose and str(purpose.get("text") or "").strip():
+        out.append(f"  Purpose: {crop(purpose.get('text'), 180)}")
+    result = parts.get("result")
+    if result and str(result.get("text") or "").strip():
+        stamp = datetime.fromtimestamp(result["at"], EASTERN).strftime("%m-%d") if result.get("at") else None
+        meta = " · ".join(x for x in (result.get("state"), stamp) if x)
+        out.append("  Result" + (f" ({meta})" if meta else "") + f": {crop(result.get('text'), 220)}")
+    owed = parts.get("owed")
+    items = ([str(i).strip() for i in (owed.get("items") or []) if str(i).strip() and str(i).strip().lower() != "none"]
+             if owed else [])
+    if items:
+        out.append("  Owed: " + " | ".join(crop(i, 200) for i in items[:3])
+                   + (f" (+{len(items) - 3})" if len(items) > 3 else ""))
+    return out or ["  (empty)"]
+
+
+def card_lines(card: dict, *, show_all: bool = False, show_launcher: bool = True) -> list[str]:
+    """Concise text projection of a build_card object (card['moves'] and --json stay untouched)."""
+    from oc_common import cap_line, cap_list
     c = card["conductor"]
     lines = [f"{card['handle']} · {crop(card['title'], 160)} · {card['kind']}", f"state: {card['state']['text']}"]
     if c.get("session") is None:   # none, or unknown with no session to name (Meta could not answer)
         lines.append(f"conductor: {c['status']} · {c['why']}")
     else:
-        tail = c["room"]["text"] if c.get("room") else c["why"]
-        lines.append(f"conductor: {c['session']} · -{c['number']:03d} · {c['status']} · {tail}"
-                     + (f" ({crop(c['why'], 140)})" if c.get("room") and c["status"] != "idle" else ""))
+        room_s = _compact_room(c.get("room"), keep_unknown_why=True)
+        tail = room_s if room_s is not None else c["why"]
+        extra = (f" ({crop(c['why'], 120)})"
+                 if c.get("room") and c["status"] not in ("idle", "mid-turn", "background")
+                 and c.get("why") and c["why"] != c["status"] else "")
+        lines.append(f"conductor: {c['session']} · -{c['number']:03d} · {c['status']} · {tail}{extra}")
     if card["workers_unknown"]:
         lines.append(f"workers: unknown ({card['workers_unknown']})")
     elif not card["workers"]:
-        lines.append("workers: none on the host or the server")
+        lines.append("workers: none")
     else:
+        shown_w, _ = cap_list(card["workers"], None if show_all else TEXT_WORKERS_SHOWN)
+        more_w = card["workers_more"] + (len(card["workers"]) - len(shown_w))
         lines.append("workers:")
-        for w in card["workers"]:
-            ask = {True: "yes", False: "no", None: "unknown"}[w["askable"]]
-            why = "" if w["askable"] else f" ({crop(w['why'], 140)})"
-            room = w["room"]["text"] if w.get("room") else "—"
-            lines.append(f"  - {w['session']} · {w['socket'] or '—'}" + (f" ({w['role']})" if w.get("role") else "")
-                         + f" · askable now {ask}{why} · {room}")
-        if card["workers_more"]:
-            lines.append(f"  - … {card['workers_more']} older (`{OC_SH} view \"{card['handle']}\" -v` lists every "
-                         "session)")
+        for w in shown_w:
+            parts = [w["session"], (w["socket"] or "—") + (f" ({w['role']})" if w.get("role") else ""),
+                     _compact_worker_state(w)]
+            room_s = _compact_room(w.get("room"), keep_unknown_why=False)
+            if room_s:
+                parts.append(room_s)
+            lines.append("  - " + " · ".join(parts))
+        if more_w:
+            lines.append("  " + cap_line(more_w, flag="--all", noun="workers"))
     cd = card["card"]
     parts = cd.get("parts")
     if parts is None:
         lines.append("card: none" if cd.get("source") == "none" else f"card: unknown ({cd.get('error')})")
     else:
-        lines.append("card:" + (f" (the Library's local copy: {cd['error']})" if cd.get("source") == "local copy" else ""))
-        lines += [part_line("Purpose", parts.get("purpose")), part_line("Result", parts.get("result")),
-                  part_line("Owed", parts.get("owed"))]
+        lines.append("card:" + (f" (local copy: {cd['error']})" if cd.get("source") == "local copy" else ""))
+        lines += _card_part_lines(parts)
     if card["asked_error"]:
         lines.append(f"asked: unknown ({card['asked_error']})")
     elif not card["asked"]:
-        lines.append("asked: none yet")
+        lines.append("asked: none")
     else:
+        shown_a, cap_a = cap_list(card["asked"], None if show_all else TEXT_ASKED_SHOWN, flag="--all", noun="asked")
         lines.append("asked:")
-        lines += [f"  - {row['row']}" for row in card["asked"]]
+        lines += [f"  - {row['row']}" for row in shown_a]
+        if cap_a:
+            lines.append("  " + cap_a)
     lines.append(f"company-facing: {'yes' if card['company_facing'] else 'no'}")
     lines.append("You can, now:")
+    if show_launcher:
+        lines.append(f"  oc.sh = {OC_SH}")
     for m in card["moves"]:
-        if m["open"]:
-            lines.append(f"  {m['move']} · " + (f"first {m['first']}; then " if m.get("first") else "")
-                         + f"`{m['command']}`" + (f" · {m['note']}" if m.get("note") else ""))
-        else:
-            lines.append(f"  closed · {m['move']} · {m['why']}")
+        if not m["open"]:
+            continue
+        short_cmd = m["command"].replace(OC_SH, "oc.sh")
+        first = _compact_move_first(card, m)
+        note = _compact_move_note(card, m)
+        lines.append(f"  {m['move']} · " + (f"first {first}; then " if first else "")
+                     + f"`{short_cmd}`" + (f" · {note}" if note else ""))
     return lines
 
 
@@ -652,14 +754,15 @@ def card_lines(card: dict) -> list[str]:
 #   id=oc-engage@main,
 #   slice_labels=opc-engage,
 #   kind=ast,
-#   comment=oc.sh engage: one look at each named program, read by code in seconds; one Workflowy read pass, one shared session inventory, then each card; text by default, --json one object per program. A handle that cannot be read prints one line and never sinks the rest (exit 1); bad use exit 2.,
+#   comment=oc.sh engage: one look at each named program, read by code in seconds; one Workflowy read pass, one shared session inventory, then each card; concise text by default (--all lifts worker/asked caps; open moves only in short oc.sh form after one launcher line), --json one object per program unchanged. An unreadable handle prints one line and never sinks the rest (exit 1); bad use exit 2.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh engage", description="One look at each program before you engage it: "
-                                 "its state, Conductor, workers, card, questions asked, company-facing, and every move "
-                                 "open now with its exact command (PROGRAM ENGAGEMENT [ap:FWSV8B] §2). Sends nothing, "
-                                 "writes nothing. Exit 0 all printed · 1 a handle could not be read · 2 bad use.")
+                                 "state, Conductor, workers, card, recent asked, company-facing, and open moves "
+                                 "(PROGRAM ENGAGEMENT [ap:FWSV8B] §2). Sends nothing, writes nothing. "
+                                 "Exit 0 all printed · 1 unreadable handle · 2 bad use.")
     ap.add_argument("programs", nargs="+", metavar="[ap:PROG]", help="program root handles: [ap:CORE], CORE or UUID")
+    ap.add_argument("--all", action="store_true", help="show every worker and fetched asked row")
     ap.add_argument("--json", action="store_true", help="one JSON object per program, in a list")
     a = ap.parse_args(argv)
     handles = list(dict.fromkeys(normal_handle(h) for h in a.programs))
@@ -690,14 +793,18 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as error:  # noqa: BLE001 — this program's Conductor reads unknown, with why
                 view_error = crop(error, 160)
         out.append({"resolved": True, **build_card(look, window, rooms=rooms, window_error=window_error, view=view,
-                                                   view_error=view_error)})
+                                                   view_error=view_error, all_workers=bool(a.all and not a.json))})
     if a.json:
         print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
     else:
         blocks = []
+        shown_launcher = False
         for card in out:
-            blocks.append("\n".join(card_lines(card)) if card["resolved"] else
-                          f"{card['handle']} · unresolved · {card['error']}")
+            if card["resolved"]:
+                blocks.append("\n".join(card_lines(card, show_all=a.all, show_launcher=not shown_launcher)))
+                shown_launcher = True
+            else:
+                blocks.append(f"{card['handle']} · unresolved · {card['error']}")
         print("\n\n".join(blocks))
     return 1 if failed else 0
 
