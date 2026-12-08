@@ -23,6 +23,8 @@ import math
 from pathlib import Path
 import time
 
+import native_surface
+
 from session_card import (
     CAPS,
     CLASSES,
@@ -803,6 +805,17 @@ class Collector:
         claude_refusal = None
         if kind == 'claude':
             unreviewed = rules.unreviewed_envelope_names(record)
+            # P5 §5.2 sites 3 and 4: the record's own evidence enters the register with no new frame. No transaction is
+            # open here (`_deferred` is the only writer below), so each write is its own and confirms at once. The item
+            # path that follows (and collector.py's claim) is untouched.
+            for surface, name in rules.unreviewed_envelope_pairs(record):
+                self.host.native_register.observe('claude', surface, name, effect='recorded', session=eid,
+                                                  version=record.get('native_cli_version'))
+            for subtype in record.get('unknown_system_subtypes') or ():
+                if not (isinstance(subtype, str) and native_surface.known('claude', 'system_subtype', subtype)):
+                    self.host.native_register.observe('claude', 'system_subtype', str(subtype),
+                                                      effect='refuses_collection', session=eid,
+                                                      version=record.get('native_cli_version'))
             unreviewed_set = set(unreviewed)
             if end_items_on_record(
                 record,

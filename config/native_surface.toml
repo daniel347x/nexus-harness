@@ -129,3 +129,116 @@ OPENCODE = { status = "session" }
 OPENCODE_SESSION_ID = { status = "session" }
 OPENCODE_TERMINAL = { status = "session" }
 OPENCODE_PTY_HANDOFF = { status = "session", why = "a restart's ticket, for the one server it was issued to" }
+
+# The maintained launch profile's settings keys and env names (V2a): the collector's feature envelope reviews these as
+# inert, and `launch.ENVELOPE_REVIEWED_PROFILE_KEYS` / `ENVELOPE_REVIEWED_PROFILE_ENV` are views of them.
+[surface.claude.profile_key]
+autoCompactEnabled = { status = "set" }
+autoMemoryEnabled = { status = "set" }
+idleCompaction = { status = "set" }
+fastMode = { status = "set" }
+attribution = { status = "set" }
+includeGitInstructions = { status = "set" }
+bashOutputMaxChars = { status = "set" }
+env = { status = "set" }
+cleanupPeriodDays = { status = "set" }
+
+[surface.claude.profile_env]
+API_FORCE_IDLE_TIMEOUT = { status = "set" }
+API_TIMEOUT_MS = { status = "set" }
+BASH_DEFAULT_TIMEOUT_MS = { status = "set" }
+BASH_MAX_TIMEOUT_MS = { status = "set" }
+CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS = { status = "set" }
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = { status = "set" }
+CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS = { status = "set" }
+CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS = { status = "set" }
+CLAUDE_CODE_FORK_SUBAGENT = { status = "set" }
+CLAUDE_CODE_GLOB_NO_IGNORE = { status = "set" }
+CLAUDE_CODE_GLOB_TIMEOUT_SECONDS = { status = "set" }
+CLAUDE_CODE_MAX_CONTEXT_TOKENS = { status = "set" }
+CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH = { status = "set" }
+CLAUDE_CODE_MAX_OUTPUT_TOKENS = { status = "set" }
+CLAUDE_CODE_MAX_RETRIES = { status = "set" }
+CLAUDE_CODE_MCP_ALLOWLIST_ENV = { status = "set" }
+CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS = { status = "set" }
+CLAUDE_CODE_MCP_STARTUP_WAIT_MS = { status = "set" }
+CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT = { status = "set" }
+CLAUDE_CODE_OAUTH_TOKEN = { status = "set" }
+CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS = { status = "set" }
+CLAUDE_CODE_RETRY_WATCHDOG = { status = "set" }
+CLAUDE_CODE_SDK_READS_SESSION_STATE = { status = "set" }
+CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS = { status = "set" }
+CLAUDE_CODE_SHELL = { status = "set" }
+CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS = { status = "set" }
+CLAUDE_CODE_WEBFETCH_DEADLINE_MS = { status = "set" }
+CLAUDE_CONFIG_DIR = { status = "set" }
+CLAUDE_ENABLE_BYTE_WATCHDOG = { status = "set" }
+CLAUDE_ENABLE_STREAM_WATCHDOG = { status = "set" }
+CLAUDE_STREAM_IDLE_TIMEOUT_MS = { status = "set" }
+DISABLE_AUTOUPDATER = { status = "set" }
+DISABLE_AUTO_COMPACT = { status = "set" }
+DISABLE_COMPACT = { status = "set" }
+DISABLE_CRON = { status = "set" }
+DISABLE_ERROR_REPORTING = { status = "set" }
+DISABLE_TELEMETRY = { status = "set" }
+ENABLE_TOOL_SEARCH = { status = "set" }
+MAX_MCP_OUTPUT_TOKENS = { status = "set" }
+MCP_CONNECT_TIMEOUT_MS = { status = "set" }
+MCP_TIMEOUT = { status = "set" }
+MCP_TOOL_TIMEOUT = { status = "set" }
+
+# Claude Code's stdout frame types (host.KNOWN_TYPES) and `system` subtypes (host.SYSTEM_SUBTYPES).
+[surface.claude.frame_type]
+assistant = { status = "consumed" }
+auth_status = { status = "consumed" }
+command_lifecycle = { status = "consumed" }
+control_cancel_request = { status = "consumed" }
+control_request = { status = "consumed" }
+control_response = { status = "consumed" }
+rate_limit_event = { status = "consumed" }
+result = { status = "consumed" }
+stream_event = { status = "consumed" }
+system = { status = "consumed" }
+tool_progress = { status = "consumed" }
+tool_use_summary = { status = "consumed" }
+user = { status = "consumed" }
+
+[surface.claude.system_subtype]
+api_retry = { status = "consumed" }
+background_tasks_changed = { status = "consumed" }
+compact_boundary = { status = "consumed" }
+init = { status = "consumed" }
+local_command_output = { status = "consumed" }
+permission_denied = { status = "consumed" }
+session_state_changed = { status = "consumed" }
+status = { status = "consumed" }
+task_notification = { status = "consumed" }
+task_progress = { status = "consumed" }
+task_started = { status = "consumed" }
+task_updated = { status = "consumed" }
+thinking_tokens = { status = "consumed" }
+turn_duration = { status = "consumed" }
+vcs_state_changed = { status = "consumed" }
+
+# Antigravity's registered hook events (antigravity.HOOK_EVENTS).
+[surface.antigravity.hook_event]
+PostInvocation = { status = "consumed" }
+PostToolUse = { status = "consumed" }
+PreInvocation = { status = "consumed" }
+PreToolUse = { status = "consumed" }
+SessionStart = { status = "consumed" }
+Stop = { status = "consumed" }
+
+# The ACP `sessionUpdate` kinds the host reads. The ignored ones are retained in raw frames and read by nothing, so a
+# review of one changes no behaviour.
+[surface.antigravity.session_update]
+usage_update = { status = "consumed" }
+config_option_update = { status = "consumed" }
+tool_call = { status = "consumed" }
+tool_call_update = { status = "consumed" }
+agent_message_chunk = { status = "consumed" }
+agent_thought_chunk = { status = "ignored", why = "thought text is retained in the raw frame and drives no record" }
+plan = { status = "ignored", why = "the plan list is retained in the raw frame; no branch reads it" }
+available_commands_update = { status = "ignored", why = "a command catalog notice; no branch reads it" }
+current_mode_update = { status = "ignored", why = "a mode notice; choices are verified from config_option_update instead" }
+user_message_chunk = { status = "ignored", why = "a replayed echo of the user's own input seen during session/load; nothing is delivered from it" }

@@ -27,6 +27,8 @@ import time
 import threading
 import uuid
 
+import native_surface
+
 from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS, EXECUTION_NOT_FOUND,
                      FORK_UNAVAILABLE, INPUT_PENDING, INVALID_LIST_CURSOR, NATIVE_NOT_READY, OPERATION_FAILED,
                      OWN_TURN_BUSY, QUESTIONS_NOT_READY, RECOVERY_ACTIVE, REPLY_CHANNEL_CLOSED, RETRY_ACTIVE,
@@ -50,6 +52,7 @@ from .root_search import judge as judge_root_search
 from .delete_guard import check as check_delete
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
 from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
+from .native_register import Register  # P5 §5: the host's register of native items outside the inventory
 from . import syncer  # line R2 ([ap:GVRRGJ]): group sync, the store's syncs off this thread
 from . import adoption, channels
 from . import agenda, catalog, frontdoor, metrics, reader  # contract rev 1 §10's seams
@@ -67,9 +70,12 @@ ROW_YIELD_TURNS = 8  # Let socket accept/read/dispatch/write finish before anoth
 LOOP_LAG_TICK_SECONDS = 1
 LOOP_LAG_WINDOW_SECONDS = 60
 HOST_DRAIN_SECONDS = 30
-KNOWN_TYPES = {'user', 'assistant', 'result', 'system', 'stream_event', 'control_request',
-               'control_response', 'control_cancel_request', 'command_lifecycle',
-               'rate_limit_event', 'tool_progress', 'tool_use_summary', 'auth_status'}
+KNOWN_TYPES = native_surface.names('claude', 'frame_type')
+"""The Claude Code stdout frame types this host reads: a view of the inventory (config/native_surface.toml)."""
+SYSTEM_SUBTYPES = native_surface.names('claude', 'system_subtype')
+"""The `system` subtypes this host reads: a view of the inventory."""
+TASK_SUBTYPES = ('task_started', 'task_updated', 'task_progress', 'background_tasks_changed', 'task_notification')
+"""The `system` subtypes that carry native task lifetime; one tuple, so `subtype` is only ever a membership test."""
 ROOT_SEARCH_HOOK = 'root-search-guard'
 INITIALIZE_HOOKS = {'PreToolUse': [{'matcher': 'Bash|Grep|Glob', 'hookCallbackIds': [ROOT_SEARCH_HOOK],
                                     'timeout': 3600}]}
@@ -1420,11 +1426,17 @@ class NativeSession:
                         **self.dated('malformed_frame', detail, raw_ref))
             return
         typ = event.get('type')
-        kind = 'native_frame' if typ in KNOWN_TYPES else 'unknown_frame'
+        # A JSON object or array is unknown without asking the inventory: `known` is asked only about strings.
+        known_type = isinstance(typ, str) and typ in KNOWN_TYPES
+        kind = 'native_frame' if known_type else 'unknown_frame'
         detail = {key: event.get(key) for key in ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}
         if kind == 'native_frame':
             detail['source_index'] = stream_header(text, event)
         cursor = self.event(kind, detail, _frame=data, _task_frame=event, **raw_ref)
+        if kind == 'unknown_frame':
+            # Inside the frame's own transaction: the event above and this record commit together or not at all.
+            self.host.native_register.observe('claude', 'frame_type', typ, effect='holds_settlement',
+                                              session=self.sid, version=self.record.get('native_cli_version'))
         if activity_event(kind, detail):
             self.boundary_mono = self.host.monotonic()
             from .collector import end_items_on_record
@@ -1490,8 +1502,7 @@ class NativeSession:
         # Native Agent emits child frames on the PRIMARY stdout too. Retain them in
         # the lossless feed, but never let child usage/model/results/echoes mutate the
         # Manager's own context, receipt, history leaf or applied-model witness.
-        task_lifecycle = typ == 'system' and event.get('subtype') in (
-            'task_started', 'task_updated', 'task_progress', 'task_notification', 'background_tasks_changed')
+        task_lifecycle = typ == 'system' and event.get('subtype') in TASK_SUBTYPES
         if (typ == 'system' and event.get('subtype') == 'background_tasks_changed' and
                 (event.get('parent_tool_use_id') is not None or event.get('isSidechain') is True)):
             # A child-scoped empty registry is never initialize's PRIMARY snapshot.
@@ -1832,7 +1843,7 @@ class NativeSession:
             self.host.supervisor.incident(self.record, 'native_retry', source_cursor=cursor,
                                           detail=self.record['last_retry'])
             self.host.supervisor.quota_lockout(self, cursor)
-        if typ == 'system' and event.get('subtype') in ('task_started', 'task_updated', 'task_progress', 'task_notification', 'background_tasks_changed'):
+        if typ == 'system' and event.get('subtype') in TASK_SUBTYPES:
             if getattr(self.host, 'observations', None) is not None:
                 self.host.observations.task_event(self, event, cursor)
             if event['subtype'] == 'task_notification':
@@ -1916,19 +1927,19 @@ class NativeSession:
                     and (self.record.get('native_session_state') == 'idle'
                          or self.record.get('primary_turn_open') is False)):
                 self.update(native_wake_pending=True, native_wake_cursor=cursor)
-        if typ == 'system' and event.get('subtype') not in (
-                'init', 'status', 'session_state_changed', 'api_retry', 'task_started', 'task_updated',
-                'task_progress', 'task_notification', 'background_tasks_changed', 'permission_denied',
-                'compact_boundary', 'local_command_output', 'turn_duration',
-                'thinking_tokens', 'vcs_state_changed'):
+        sub = event.get('subtype')
+        if typ == 'system' and not (isinstance(sub, str) and sub in SYSTEM_SUBTYPES):
             # A system frame is a status notice: it carries no input, result or effect. An unknown
             # subtype is retained and logged, never a settlement hold (nothing can be lost by it).
             # Only the automatic collector refuses this generation: a new native notice may
             # announce work its readback does not cover (collection.collection_refusal).
-            self.event('unknown_system_subtype', {'frame_cursor': cursor, 'subtype': event.get('subtype')})
+            self.event('unknown_system_subtype', {'frame_cursor': cursor, 'subtype': sub})
             seen = list(self.record.get('unknown_system_subtypes') or [])
-            if str(event.get('subtype')) not in seen:
-                self.update(unknown_system_subtypes=seen + [str(event.get('subtype'))])
+            if str(sub) not in seen:
+                self.update(unknown_system_subtypes=seen + [str(sub)])
+            # Recorded inside the frame's own transaction: the event above and this record commit together.
+            self.host.native_register.observe('claude', 'system_subtype', str(sub), effect='refuses_collection',
+                                              session=self.sid, version=self.record.get('native_cli_version'))
         if typ == 'system' and event.get('subtype') in ('task_started', 'task_notification', 'permission_denied'):
             if event.get('subtype') == 'permission_denied':
                 self.host.supervisor.incident(self.record, 'permission_denied', source_cursor=cursor,
@@ -2720,6 +2731,9 @@ class Host:
                     self.store.db.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)',
                                          (login_expiry_key(binding), ANNUAL_AUTH_FAILED))
         self.startup.update(self.store.startup_timings)
+        # P5 §5.1: after the startup migration batch above (outside any transaction, so its load-time prune and
+        # clean persist never sit in someone else's), and before any session exists.
+        self.native_register = Register(self.store)
         self.sessions = {}
         # Line E (slice 6): no record is held at open. Under group sync the store keeps the last write of each session
         # this core holds (line R2's comparison base), and only those (lifecycle_tick lets go of the rest).
@@ -5353,6 +5367,14 @@ class Host:
                     record['channels'] = 1
                 elif stdio is not None:
                     record['channels_off_reason'] = stdio.get('reason') or 'stdio proof unavailable'
+                # P5 §5.2: an environment name the child rule dropped that no `env` entry accounts for. Outside any
+                # transaction (the journal below opens the launch's own), so the write is its own and confirms at once;
+                # the version is stamped only after initialize, so it is None at launch.
+                for dropped in spec['safe'].get('removed_env_names') or ():
+                    owner = native_surface.env_runtime(dropped) if isinstance(dropped, str) else None
+                    if owner is not None and not native_surface.known(owner, 'env', dropped):
+                        self.native_register.observe(owner, 'env', dropped, effect='dropped', session=sid,
+                                                     version=record.get('native_cli_version'))
                 # Line R2 (ruling [ap:IYPVIN] 4, R2.5 rule 3): the launch's journal is one deferred scope with no await,
                 # and no process (either lane) is started before the barrier says it is on disk.
                 with self.store.deferred():
@@ -5716,6 +5738,8 @@ class Host:
         close_task.release_tick(self)
         if getattr(self, 'antigravity', None) is not None:
             close_task.release_tick(self.antigravity)
+        # P5 §5.1: a record whose site's transaction rolled back is healed here, with no new frame.
+        self.native_register.flush()
         # Line E (slice 6, [ap:BQKQDF] 89, 95 and 116): the start's notes (and an old-path inventory a test or stand-in
         # filled) live only while the Catalog cannot answer; once it serves with no build or restage owed they go, and
         # the heap pages they freed go back to the system once. That same moment stamps the cards' settled as judged by
@@ -6454,6 +6478,8 @@ class Host:
                     # Any Claude Code version: each process's own native proof, never a version pin.
                     'collection_gate': 'native_capabilities',
                     'collection_native_proof': list(NATIVE_PROOF),
+                    # P5 §5.3: the register of native items the loaded inventory does not know, served from memory.
+                    'native_surface': self.native_register.health(),
                     # The current binary's verdict on the fork notice fix (None until its first fork).
                     'fork_notice_proof': self.fork_notice_proof,
                     'stdio_proof': self.stdio_proof,

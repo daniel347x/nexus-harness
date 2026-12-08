@@ -158,6 +158,71 @@ def test_a_host_without_its_register_is_unread_until_v2a(monkeypatch):
     assert 'host:native_surface' in value['unread']
 
 
+def host_health(*, unknown=(), overflow=0, inventory=None):
+    return {'host_pid': HOST_PID, 'native_surface': {
+        'inventory': native_surface.revision() if inventory is None else inventory,
+        'unknown': list(unknown), 'overflow': {'count': overflow}}}
+
+
+def test_the_host_register_opens_items_the_inventory_lacks(monkeypatch):
+    """P5 §7.1: a key in health.native_surface.unknown is one unknown item, its source the host."""
+    item = next(i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[{
+        'key': 'claude/frame_type/future', 'runtime': 'claude', 'surface': 'frame_type', 'name': 'future',
+        'effect': 'holds_settlement', 'first_at': 1.0, 'last_at': 2.0, 'count': 3,
+        'first_session': 'cc-1', 'versions': ['2.1.340']}]))['items'] if i['kind'] == 'unknown')
+    assert item['key'] == 'unknown:claude/frame_type/future' and item['source'] == 'host'
+    assert item['effect'] == 'holds_settlement' and item['count'] == 3 and item['versions'] == ['2.1.340']
+    assert item['first_at'] == 1.0 and 'future' in item['say']
+
+
+
+def test_the_hosts_item_wins_over_a_verdict_sighting_of_the_same_key(monkeypatch, tmp_path):
+    pin_artifact(monkeypatch, tmp_path, 'claude', verdict={
+        'state': 'items', 'version': '9.9.9', 'at': '2026-12-08T00:00:00Z',
+        'items': [{'surface': 'frame_type', 'name': 'future', 'change': 'new', 'check': 'session_lists'}]})
+    items = [i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[{
+        'key': 'claude/frame_type/future', 'runtime': 'claude', 'surface': 'frame_type', 'name': 'future',
+        'effect': 'holds_settlement', 'first_at': 1.0, 'last_at': 1.0, 'count': 1,
+        'first_session': 'cc-1', 'versions': []}]))['items'] if i['key'] == 'unknown:claude/frame_type/future']
+    assert len(items) == 1 and items[0]['source'] == 'host'
+
+
+def test_a_reviewed_blocking_name_waits_for_the_hosts_next_restart(monkeypatch):
+    known = {'key': 'claude/system_subtype/status', 'runtime': 'claude', 'surface': 'system_subtype',
+             'name': 'status', 'effect': 'refuses_collection', 'first_at': 1.0, 'last_at': 2.0, 'count': 1,
+             'first_session': 'cc-1', 'versions': []}
+    waited = next(i for i in inject(monkeypatch, environ={},
+                                    health=host_health(unknown=[known], inventory='000000000000'))['items']
+                  if i['kind'] == 'unknown')
+    assert "reviewed; takes effect at the host's next warm restart" in waited['say']
+    # The same name and effect at the host's own revision: nothing waits, so nothing is open.
+    assert [i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[known]))['items']
+            if i['kind'] == 'unknown'] == []
+    # A non-blocking effect on a name the inventory knows, at a stale revision: nothing waits on a restart.
+    recorded = {**known, 'effect': 'recorded'}
+    assert [i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[recorded],
+                                                                        inventory='000000000000'))['items']
+            if i['kind'] == 'unknown'] == []
+
+
+def test_an_overflowed_host_register_is_one_overflow_item(monkeypatch):
+    item = next(i for i in inject(monkeypatch, environ={}, health=host_health(overflow=2))['items']
+                if i['kind'] == 'overflow')
+    assert item['key'] == 'overflow:host' and item['count'] == 2 and 'restart' in item['say']
+    assert [i for i in inject(monkeypatch, environ={}, health=host_health(overflow=0))['items']
+            if i['kind'] == 'overflow'] == []
+
+
+def test_a_host_item_carries_no_environment_value(monkeypatch):
+    """NP8: names only, never a value, even when the host's own record were to carry one."""
+    marker = 'planted-value-4f19'
+    item = next(i for i in inject(monkeypatch, environ={}, health=host_health(unknown=[{
+        'key': 'claude/env/FUTURE_X', 'runtime': 'claude', 'surface': 'env', 'name': 'FUTURE_X',
+        'effect': 'dropped', 'first_at': 1.0, 'last_at': 1.0, 'count': 1, 'first_session': 'cc-1',
+        'versions': [], 'value': marker}]))['items'] if i['kind'] == 'unknown')
+    assert marker not in json.dumps(item)
+
+
 def test_an_unreadable_manager_judges_no_service(monkeypatch):
     value = inject(monkeypatch, environ={'FOO': 'f'}, manager=None)
     assert value['unread'] == ['host:native_surface', 'manager']

@@ -63,6 +63,7 @@ from .seat_prompt import (
     adapt,
     compose_agy_conductor_prompt,
 )
+import native_surface
 from .store import ORDER_STEP_S, private_dir, private_file
 from .wire import member_raw
 from .workflowy import WorkflowyInvocations, probe_workflowy_invocation
@@ -70,7 +71,8 @@ from .workflowy import WorkflowyInvocations, probe_workflowy_invocation
 
 CLI = '/home/daniel347x/.local/bin/agy'
 SCRIPTS = Path(__file__).resolve().parents[1]
-HOOK_EVENTS = ('SessionStart', 'PreToolUse', 'PostToolUse', 'PreInvocation', 'PostInvocation', 'Stop')
+HOOK_EVENTS = tuple(sorted(native_surface.names('antigravity', 'hook_event')))
+"""The registered hook events this runtime answers: a view of the inventory, sorted so the tuple is stable."""
 CHANNELS_PROTOCOL = 1
 GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
 CARD_WORKERS = 2  # card computations at once, each in a worker thread ([ap:NQ6Z23] §5.7)
@@ -1365,6 +1367,13 @@ class Native:
                 config = await config
             self.config = config
             self.record['launch'] = config.get('safe', {})
+            # P5 §5.2: a dropped environment name no `env` entry accounts for. `binary_version` is stamped only after
+            # initialize, so the version is None here.
+            register = getattr(self.host, 'native_register', None)
+            for dropped in self.record['launch'].get('removed_env_names') or () if register is not None else ():
+                owner = native_surface.env_runtime(dropped) if isinstance(dropped, str) else None
+                if owner is not None and not native_surface.known(owner, 'env', dropped):
+                    register.observe(owner, 'env', dropped, effect='dropped', session=self.sid, version=None)
             transport = config.get('safe', {}).get('transport', 'channels')
             snapshot = {'argv': config['argv'], 'cwd': self.record['cwd'],
                         'mcp_servers': _redacted({'params': {
@@ -2008,6 +2017,13 @@ class Native:
             self.record['load_replay_updates'] = self.record.get('load_replay_updates', 0) + 1
             self.save()
             return
+        register = getattr(self.host, 'native_register', None)
+        if (register is not None and kind is not None
+                and not (isinstance(kind, str) and native_surface.known('antigravity', 'session_update', kind))):
+            # P5 §5.2: a kind the inventory does not know is recorded once, in the frame's own transaction, and
+            # changes nothing (after the replay return, so history never logs new vocabulary).
+            register.observe('antigravity', 'session_update', kind, effect='recorded',
+                             session=self.sid, version=self.record.get('binary_version'))
         if kind == 'usage_update':
             size = update.get('size')
             if type(size) is int and size > 0:
@@ -5240,7 +5256,12 @@ class Runtime:
         session = self.sessions.get(sid)
         payload = json.loads(raw)
         event = payload.get('hookEventName')
-        if event not in HOOK_EVENTS:
+        if not (isinstance(event, str) and event in HOOK_EVENTS):
+            # P5 §5.2: the refusal stands as today; the name is recorded first, with the effect it had.
+            register = getattr(self.host, 'native_register', None)
+            if register is not None:
+                register.observe('antigravity', 'hook_event', event, effect='refused',
+                                 session=execution_id, version=(record or {}).get('binary_version'))
             raise ValueError('unsupported native hook event')
         if record.get('native_session_id') is None and event == 'SessionStart' and session:
             session.record['setup_native_candidate'] = payload.get('conversationId')

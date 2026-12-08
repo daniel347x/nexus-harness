@@ -435,7 +435,7 @@ def _artifacts_and_verdicts(items: list[dict], unread: set, surface, at: float) 
 #   id=oc-native@reading,
 #   slice_labels=opc-runtime-compat,opc-engine,
 #   kind=ast,
-#   comment=The one reading of open runtime-compatibility items, each judged from its own source at every look: a service whose process holds a name outside its accounted set, an inventory this process could not load, an installed binary with no conclusive verdict, and the verdict's own unknown and missing names. A source it could not read (the host, the manager, a service's /proc entry) is unread, never clean; `runtimes` carries each installed binary's version, sha12 and verdict. A runtime without a static binary check (OpenCode) reads its newest source-tree UP-19 verdict as-is and never emits an unchecked check item.,
+#   comment=The one reading of open runtime-compatibility items, each judged from its own source at every look: the host register of unknown native names (an item while the inventory this process loaded does not know it, or while a blocking effect waits on the host's next warm restart), a register that overflowed, a service whose process holds a name outside its accounted set, an inventory this process could not load, an installed binary with no conclusive verdict, and the verdict's own unknown and missing names. A source it could not read (the host, the manager, a service's /proc entry) is unread, never clean; `runtimes` carries each installed binary's version, sha12 and verdict. A runtime without a static binary check (OpenCode) reads its newest source-tree UP-19 verdict as-is and never emits an unchecked check item.,
 # ]
 def reading(*, host_health: dict | None = None, now: float | None = None) -> dict:
     """→ the locked six-key reading: {schema, at, inventory, items, unread, runtimes}. Names only, never a value."""
@@ -495,9 +495,53 @@ def reading(*, host_health: dict | None = None, now: float | None = None) -> dic
                           "say": f"{DISPLAY_NAMES[name]} (pid {pid}) holds {len(unaccounted)} name(s) its declaration "
                                  f"does not account for, {agent_names} of them in a runtime's namespace."})
     runtimes = _artifacts_and_verdicts(items, unread, surface, at)
+    if surface is not None and isinstance((host_health or {}).get("native_surface"), dict):
+        host_items = _host_surface_items(host_health, surface, inventory_revision)
+        if host_items:
+            # One item per key: the host's own record wins over a verdict's sighting of the same name.
+            host_keys = {item["key"] for item in host_items}
+            items = [item for item in items if not (item["key"] in host_keys and item["kind"] == "unknown")]
+            items.extend(host_items)
     items.sort(key=lambda item: item["key"])
     return {"schema": SCHEMA, "at": at, "inventory": inventory_revision, "items": items,
             "unread": sorted(unread), "runtimes": runtimes}
+
+
+def _host_surface_items(host_health, surface, inventory_revision) -> list[dict]:
+    """The host register's open items: unknown native names and an overflow (P5 §7.1, §5.3). Names only, never a value."""
+    host_ns = (host_health or {}).get("native_surface")
+    if not isinstance(host_ns, dict):
+        return []
+    host_inventory = host_ns.get("inventory")
+    items: list[dict] = []
+    for entry in host_ns.get("unknown") or []:
+        if not isinstance(entry, dict):
+            continue
+        runtime, surface_name, name = entry.get("runtime"), entry.get("surface"), entry.get("name")
+        if not (isinstance(runtime, str) and isinstance(surface_name, str) and isinstance(name, str)):
+            continue
+        effect = entry.get("effect")
+        versions = list(entry.get("versions") or [])
+        known_here = surface.known(runtime, surface_name, name)
+        waiting = effect in ("refuses_collection", "holds_settlement", "refused") and host_inventory != inventory_revision
+        if known_here and not waiting:
+            continue  # the inventory this process loaded knows it and nothing waits on a restart
+        if waiting:
+            say = (f"{runtime}/{surface_name}/{name} ({effect}) was unknown to the host; the inventory now knows it: "
+                   "reviewed; takes effect at the host's next warm restart.")
+        else:
+            say = (f"The host recorded an unknown native item, {runtime}/{surface_name}/{name} ({effect}); "
+                   "the inventory this reading loaded does not know it.")
+        items.append({"key": f"unknown:{runtime}/{surface_name}/{name}", "kind": "unknown",
+                      "runtime": runtime, "surface": surface_name, "name": name, "effect": effect,
+                      "versions": versions, "first_at": entry.get("first_at"), "count": entry.get("count"),
+                      "source": "host", "say": say})
+    overflow = (host_ns.get("overflow") or {}).get("count", 0)
+    if isinstance(overflow, int) and overflow > 0:
+        items.append({"key": "overflow:host", "kind": "overflow", "count": overflow,
+                      "say": f"The host native-surface register overflowed ({overflow} record(s) evicted past cap); "
+                             "review open items and restart the host."})
+    return items
 
 
 def _probe_accounted(surface) -> set[str]:

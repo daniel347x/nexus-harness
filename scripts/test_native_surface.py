@@ -45,6 +45,63 @@ def test_names_are_a_frozenset_per_surface_and_status():
     assert native_surface.names('claude', 'no-surface', 'session') == frozenset()
 
 
+PROFILE_KEYS = {
+    "autoCompactEnabled", "autoMemoryEnabled", "idleCompaction", "fastMode", "attribution",
+    "includeGitInstructions", "bashOutputMaxChars", "env", "cleanupPeriodDays",
+}
+PROFILE_ENV = {
+    "API_FORCE_IDLE_TIMEOUT", "API_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS",
+    "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_FORK_SUBAGENT", "CLAUDE_CODE_GLOB_NO_IGNORE", "CLAUDE_CODE_GLOB_TIMEOUT_SECONDS",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_RETRIES", "CLAUDE_CODE_MCP_ALLOWLIST_ENV",
+    "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "CLAUDE_CODE_MCP_STARTUP_WAIT_MS",
+    "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+    "CLAUDE_CODE_RETRY_WATCHDOG", "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+    "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS", "CLAUDE_CODE_SHELL", "CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS",
+    "CLAUDE_CODE_WEBFETCH_DEADLINE_MS", "CLAUDE_CONFIG_DIR", "CLAUDE_ENABLE_BYTE_WATCHDOG",
+    "CLAUDE_ENABLE_STREAM_WATCHDOG", "CLAUDE_STREAM_IDLE_TIMEOUT_MS", "DISABLE_AUTOUPDATER",
+    "DISABLE_AUTO_COMPACT", "DISABLE_COMPACT", "DISABLE_CRON", "DISABLE_ERROR_REPORTING",
+    "DISABLE_TELEMETRY", "ENABLE_TOOL_SEARCH", "MAX_MCP_OUTPUT_TOKENS", "MCP_CONNECT_TIMEOUT_MS",
+    "MCP_TIMEOUT", "MCP_TOOL_TIMEOUT",
+}
+FRAME_TYPES = {
+    "assistant", "auth_status", "command_lifecycle", "control_cancel_request", "control_request",
+    "control_response", "rate_limit_event", "result", "stream_event", "system", "tool_progress",
+    "tool_use_summary", "user",
+}
+SYSTEM_SUBTYPES = {
+    "api_retry", "background_tasks_changed", "compact_boundary", "init", "local_command_output",
+    "permission_denied", "session_state_changed", "status", "task_notification", "task_progress",
+    "task_started", "task_updated", "thinking_tokens", "turn_duration", "vcs_state_changed",
+}
+HOOK_EVENTS = {"PostInvocation", "PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"}
+SESSION_UPDATES_CONSUMED = {"usage_update", "config_option_update", "tool_call", "tool_call_update",
+                            "agent_message_chunk"}
+SESSION_UPDATES_IGNORED = {"agent_thought_chunk", "plan", "available_commands_update",
+                           "current_mode_update", "user_message_chunk"}
+
+
+def test_the_v2a_surfaces_are_the_literals_their_module_views_replace():
+    """Each view equals the hand list it replaced, and that list is deleted (NP4, P5 §4.4)."""
+    from claude_headless import antigravity, host, launch
+
+    assert native_surface.names('claude', 'profile_key') == PROFILE_KEYS
+    assert native_surface.names('claude', 'profile_env') == PROFILE_ENV
+    assert native_surface.names('claude', 'frame_type') == FRAME_TYPES
+    assert native_surface.names('claude', 'system_subtype') == SYSTEM_SUBTYPES
+    assert set(native_surface.names('antigravity', 'hook_event')) == HOOK_EVENTS
+    assert native_surface.names('antigravity', 'session_update', 'consumed') == SESSION_UPDATES_CONSUMED
+    assert native_surface.names('antigravity', 'session_update', 'ignored') == SESSION_UPDATES_IGNORED
+    # The module constants are those views: one definition, never two.
+    assert set(host.KNOWN_TYPES) == FRAME_TYPES
+    assert set(host.SYSTEM_SUBTYPES) == SYSTEM_SUBTYPES
+    assert set(antigravity.HOOK_EVENTS) == HOOK_EVENTS
+    assert launch.ENVELOPE_REVIEWED_PROFILE_KEYS == PROFILE_KEYS
+    assert launch.ENVELOPE_REVIEWED_PROFILE_ENV == PROFILE_ENV
+
+
 def test_env_runtime_answers_by_the_most_specific_prefix_then_a_session_name():
     assert native_surface.env_runtime('CLAUDE_CODE_ANYTHING') == 'claude'
     assert native_surface.env_runtime('ANTHROPIC_API_KEY') == 'claude'

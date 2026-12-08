@@ -176,12 +176,14 @@ ENVELOPE_UNREVIEWED_REASONS = frozenset({'unknown_profile_keys', 'unknown_env_na
 """Stored launch-envelope reason prefixes that only mark an unfamiliar name; these stop refusing collection."""
 
 
-def unreviewed_envelope_names(record):
-    """Unreviewed settings keys and env names in this launch's stored envelope, re-judged against today's lists.
+def unreviewed_envelope_pairs(record):
+    """``(surface, name)`` for every unreviewed envelope name, re-judged against today's lists.
 
-    A name listed in ``launch.ENVELOPE_REVIEWED_PROFILE_KEYS``, ``launch.ENVELOPE_REVIEWED_PROFILE_ENV`` or in any
-    runtime's ``env`` session entries is reviewed without a relaunch and omitted here (P2 §4.10, P5 §3.4): the
-    session names come from the one inventory, so a name the child rule strips is never reported unreviewed.
+    ``surface`` is ``profile_key`` for a settings key and ``profile_env`` for an environment name the profile itself
+    sets, so the host records each under the surface it came from (P5 §5.2). A name listed in
+    ``launch.ENVELOPE_REVIEWED_PROFILE_KEYS``, ``launch.ENVELOPE_REVIEWED_PROFILE_ENV`` or in any runtime's ``env``
+    session entries is reviewed without a relaunch and omitted here (P2 §4.10, P5 §3.4): the session names come from
+    the one inventory, so a name the child rule strips is never reported unreviewed.
     """
     launch = record.get('launch') if isinstance(record, dict) else None
     envelope = launch.get('collector_envelope') if isinstance(launch, dict) else None
@@ -214,14 +216,20 @@ def unreviewed_envelope_names(record):
     for name in facts.get('unknown_env_names') or ():
         if isinstance(name, str) and name.strip():
             env_names.add(name.strip())
-    return sorted((profile_names - reviewed_keys) | (env_names - reviewed_env))
+    return sorted([('profile_key', name) for name in profile_names - reviewed_keys] +
+                  [('profile_env', name) for name in env_names - reviewed_env])
+
+
+def unreviewed_envelope_names(record):
+    """The names of :func:`unreviewed_envelope_pairs`, sorted and deduplicated: one reader serves both."""
+    return sorted({name for _surface, name in unreviewed_envelope_pairs(record)})
 
 
 # @beacon[
 #   id=opc@rules.collection_refusal,
 #   slice_labels=opc-basic,opc-claude-host-sessions,opc-runtime-compat,
 #   kind=ast,
-#   comment=Version-independent collector admission returning typed {code, text} or None; the unreviewed-name envelope reasons (unknown_profile_keys, unknown_env_names) stop refusing and are re-judged against today's reviewed and parent-stripped lists (including stripped starter env names), while every idle-proof check keeps refusing with its typed code.,
+#   comment=Version-independent collector admission returning typed {code, text} or None; the unreviewed-name envelope reasons (unknown_profile_keys, unknown_env_names) stop refusing and are re-judged against today's reviewed and parent-stripped lists (including stripped starter env names), an unknown system subtype refuses only while the loaded inventory still rejects it (a review cures its generations at the next pass), and every idle-proof check keeps refusing with its typed code.,
 # ]
 def collection_refusal(record, generation=None):
     """Why this process may not be collected as ``{code, text}``, or None: its own native capability evidence.
@@ -286,9 +294,14 @@ def collection_refusal(record, generation=None):
     if turned and record.get('native_state_push_cursor') is None:
         return {'code': 'state_push_missing',
                 'text': 'ran a turn but never pushed session_state_changed (session-state events missing)'}
-    if record.get('unknown_system_subtypes'):
+    # P5 §5.4: only a subtype the inventory still rejects refuses. A reviewed one (an entry on this commit) is
+    # judged again at every pass, so its generation is collected with no relaunch and no close by hand.
+    import native_surface
+    still_unknown = [name for name in (record.get('unknown_system_subtypes') or ())
+                     if not (isinstance(name, str) and native_surface.known('claude', 'system_subtype', name))]
+    if still_unknown:
         return {'code': 'unknown_subtype',
-                'text': 'unrecognised native system subtype(s): ' + ', '.join(record['unknown_system_subtypes'])}
+                'text': 'unrecognised native system subtype(s): ' + ', '.join(str(name) for name in still_unknown)}
     return None
 
 

@@ -51,6 +51,7 @@ import uuid as uuid_module
 from urllib.parse import urlsplit
 
 from memory_cap_exec import CLAUDE_ID, CLAUDE_PREVIOUS, CLAUDE_SHELL, INSTALL_DIR, REAL_SHELL
+import native_surface
 import service_env
 
 
@@ -360,13 +361,8 @@ def _load_profile(raw: bytes, where: str | None = None, *, warnings: list | None
 # The collector feature envelope
 # ---------------------------------------------------------------------------------------------
 
-ENVELOPE_REVIEWED_PROFILE_KEYS = frozenset({
-    "autoCompactEnabled", "autoMemoryEnabled", "idleCompaction", "fastMode",
-    "attribution", "includeGitInstructions", "bashOutputMaxChars", "env",
-    # Transcript retention: governs a startup housekeeping sweep, starts no model or tool work.
-    *FORCED_PROFILE_SETTINGS,
-})
-"""Settings keys the feature envelope has reviewed as inert for hidden native work."""
+ENVELOPE_REVIEWED_PROFILE_KEYS = native_surface.names('claude', 'profile_key')
+"""Settings keys the feature envelope has reviewed as inert for hidden native work: the inventory's view."""
 
 ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV = frozenset({
     "DISABLE_AUTOUPDATER", "DISABLE_ERROR_REPORTING", "DISABLE_TELEMETRY",
@@ -385,31 +381,7 @@ Every other ``DISABLE_``/``ENABLE_`` review candidate must be added here explici
 reason it is inert.
 """
 
-ENVELOPE_REVIEWED_PROFILE_ENV = frozenset({
-    # Selected login/storage and MCP child custody only; none starts hidden work.
-    "CLAUDE_CONFIG_DIR", _ANNUAL_TOKEN_ENV, _ANNUAL_MCP_ENV,
-    "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "ENABLE_TOOL_SEARCH", "API_TIMEOUT_MS",
-    "API_FORCE_IDLE_TIMEOUT", "CLAUDE_ENABLE_BYTE_WATCHDOG", "CLAUDE_ENABLE_STREAM_WATCHDOG",
-    "CLAUDE_STREAM_IDLE_TIMEOUT_MS", "CLAUDE_CODE_RETRY_WATCHDOG", "CLAUDE_CODE_MAX_RETRIES",
-    "MCP_TIMEOUT", "MCP_CONNECT_TIMEOUT_MS", "CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "MCP_TOOL_TIMEOUT",
-    "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS",
-    "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
-    "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS", "CLAUDE_CODE_GLOB_TIMEOUT_SECONDS",
-    # Glob honours .gitignore (false): narrows a search, starts no hidden work.
-    "CLAUDE_CODE_GLOB_NO_IGNORE",
-    "CLAUDE_CODE_WEBFETCH_DEADLINE_MS", "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS",
-    "CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS", "DISABLE_AUTO_COMPACT", "MAX_MCP_OUTPUT_TOKENS",
-    "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-    "CLAUDE_CODE_SDK_READS_SESSION_STATE",
-    # Shell selection only. The installed adapter delegates the same argv to the original shell.
-    CLAUDE_SHELL,
-    # The Manager's pinned-off native fork subagent: '0' removes a feature, it starts no hidden work.
-    *MANAGER_REQUEST_ENV,
-    *FORCED_LAUNCH_ENV,
-    # The window of a model Claude Code does not recognize, and compaction off (already off): no hidden work.
-    *UNRECOGNIZED_MODEL_ENV,
-    *ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV,
-})
+ENVELOPE_REVIEWED_PROFILE_ENV = native_surface.names('claude', 'profile_env')
 """Environment names the envelope has reviewed: deadlines, gates and display, not features."""
 
 ENVELOPE_FEATURE_GATE_NAMESPACES = ("CLAUDE_", "ANTHROPIC_", "ENABLE_", "DISABLE_")
