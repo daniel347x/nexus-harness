@@ -987,26 +987,39 @@ def send_agy(host, eid: str, message: str, *, deadline: float, when_idle: float 
 #   id=oc_ask@agy_answer,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Evaluate one Antigravity question receipt and read its completed turn reply exclusively through oc_agy.turn_reply (committed host Store PLANNER_RESPONSE rows; never reads ~/.gemini directly).,
+#   comment=Evaluate one Antigravity question receipt and read its reply exclusively through oc_agy.turn_reply (committed host Store PLANNER_RESPONSE rows; never reads ~/.gemini directly), returning at CF-32 Stop(fullyIdle=False) own_turn_stopped and bounding steps by own_turn_stop_step + 1 even after a later wake turn.,
 # ]
 def agy_answer(host, eid: str, receipt: dict, mid: str, *, record: dict | None = None) -> tuple[str, str] | None:
     """One look at an Antigravity question receipt -> ("answered", text) | ("attention", why) | None (still open).
-    Reads completed assistant text exclusively through oc_agy.turn_reply (never ~/.gemini)."""
+    Reads committed assistant text exclusively through oc_agy.turn_reply (never ~/.gemini), returning once wire
+    completed or CF-32 own_turn_stopped (bounded by own_turn_stop_step + 1 without concatenating a later wake)."""
     rstate = oc_agy.receipt_state(receipt)
     if rstate in AGY_ENDED or receipt.get("status") in AGY_ENDED:
         extra = receipt.get("consumption_unknown") or receipt.get("reason")
         why = f"{rstate}: {extra}" if extra else rstate
         return "attention", f"the question's receipt is {why} before any reply (it was not resent)"
-    if rstate == "completed":
+    stop_step = receipt.get("own_turn_stop_step")
+    if type(stop_step) is not int:
+        stop_step = None
+    own_stopped = bool(receipt.get("own_turn_stopped") and receipt.get("consumed") and stop_step is not None)
+    if rstate == "completed" or own_stopped:
         reply = oc_agy.turn_reply(host, eid, mid)
         if not isinstance(reply, dict):
             return "attention", f"no committed turn reply found for {mid}"
-        if not reply.get("completed"):
+        if not reply.get("completed") and not (own_stopped and reply.get("own_turn_stopped")):
             return None
+        if stop_step is None:
+            raw_stop = reply.get("own_turn_stop_step")
+            if type(raw_stop) is int:
+                stop_step = raw_stop
         steps = reply.get("steps")
         if isinstance(steps, list) and steps:
+            bounded_steps = [
+                s for s in steps if isinstance(s, dict)
+                and (stop_step is None or type(s.get("step_index")) is not int or s["step_index"] < stop_step + 1)
+            ]
             per_step = ["\n".join(t for t in (s.get("texts") or []) if isinstance(t, str) and t).strip()
-                        for s in steps if isinstance(s, dict)]
+                        for s in bounded_steps]
             answer = combined(per_step)
         else:
             texts = reply.get("texts")

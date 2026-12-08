@@ -970,12 +970,14 @@ def inputs_page(conn, execution_id, seen=None, newest=None, after=None, limit=LI
 #   id=opc@agy_turn_reply,
 #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
 #   kind=ast,
-#   comment=A completed turn's assistant text from the kept order's range between its receipt's consumption step and the next same-generation receipt's (found by the receipt index), committed DONE planner rows of the receipt's generation only; order_pending for a completed turn until the first build; never observes, mutates a receipt or replays.,
+#   comment=A turn's assistant text from the kept order's range between its receipt's consumption step and min(next same-generation receipt's step, own_turn_stop_step + 1) (CF-32), serving both wire-completed turns and positively consumed own_turn_stopped Stop(fullyIdle=False) turns while keeping wire completed truthful and bounding replies even after a later wake turn; committed DONE planner rows of the receipt's generation only; order_pending until the first build; never observes, mutates a receipt or replays.,
 # ]
 def turn_reply_page(conn, execution_id, message_uuid=None):
-    """One completed turn's assistant text (the pin's ``Runtime.turn_reply``), read by range: the next receipt of the
-    same generation by the receipt index, then the order's identity range of that generation's native session from
-    the consumption step to that receipt's bound, each row read by its key."""
+    """One turn's assistant text (the pin's ``Runtime.turn_reply``), read by range: the next receipt of the
+    same generation by the receipt index (bounded by ``own_turn_stop_step + 1`` when CF-32 stamped), then the
+    order's identity range of that generation's native session from the consumption step to that bound, each row
+    read by its key. Serves both wire-completed receipts and positively consumed ``own_turn_stopped`` receipts at
+    ``Stop(fullyIdle=False)`` while keeping wire ``completed`` truthful."""
     from .antigravity import host_id
     sid = host_id(execution_id)
     fields = _execution_fields(conn, sid)
@@ -994,8 +996,12 @@ def turn_reply_page(conn, execution_id, message_uuid=None):
     start_step = receipt.get('consumption_step')
     stop_reason = ((receipt.get('response') or {}).get('stopReason')
                    if isinstance(receipt.get('response'), dict) else None)
-    if (not receipt.get('completed') or not receipt.get('consumed') or not receipt.get('responded')
-            or type(start_step) is not int):
+    wire_completed = bool(receipt.get('completed') and receipt.get('consumed') and receipt.get('responded'))
+    own_stop_step = receipt.get('own_turn_stop_step')
+    has_own_stop_step = (type(own_stop_step) is int and type(start_step) is int
+                         and own_stop_step >= start_step)
+    own_stopped = bool(receipt.get('own_turn_stopped') and receipt.get('consumed') and has_own_stop_step)
+    if (not wire_completed and not own_stopped) or type(start_step) is not int:
         return {
             'execution_id': fields[0], 'generation': generation, 'message_uuid': mid,
             'completed': False, 'status': receipt.get('status'), 'stop_reason': stop_reason,
@@ -1012,6 +1018,9 @@ def turn_reply_page(conn, execution_id, message_uuid=None):
             end_step = nxt['consumption_step']
         elif type(nxt.get('native_before_step')) is int and nxt['native_before_step'] >= start_step:
             end_step = nxt['native_before_step'] + 1
+    if has_own_stop_step:
+        stop_bound = own_stop_step + 1
+        end_step = stop_bound if end_step is None else min(end_step, stop_bound)
     # The receipt's generation's rows in the step range: one identity-index range per native session (a generation
     # observes one), the generation filtered before any body is read.
     sql = ('SELECT o.step_index, r.body FROM agy_event_order AS o LEFT JOIN agy_records AS r '
@@ -1032,15 +1041,20 @@ def turn_reply_page(conn, execution_id, message_uuid=None):
         if texts:
             steps.append({'step_index': row['step_index'], 'cursor': row['cursor'],
                           'model': row.get('model'), 'texts': texts})
-    return {
+    result = {
         'execution_id': fields[0], 'generation': generation, 'message_uuid': mid,
-        'completed': True, 'status': receipt.get('status'), 'stop_reason': stop_reason,
+        'completed': wire_completed, 'status': receipt.get('status'), 'stop_reason': stop_reason,
         'consumption_step': start_step,
         'end_step': steps[-1]['step_index'] if steps else None,
         'text': '\n'.join(steps[-1]['texts']) if steps else '',
         'texts': [text for step in steps for text in step['texts']], 'steps': steps,
         'source': 'committed native PLANNER_RESPONSE rows',
     }
+    if own_stopped:
+        result['own_turn_stopped'] = True
+    if has_own_stop_step:
+        result['own_turn_stop_step'] = own_stop_step
+    return result
 
 
 class StoredRecords:

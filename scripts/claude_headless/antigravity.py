@@ -942,7 +942,7 @@ def _sync_active_mirrors(record):
 #   id=opc@agy_idle_blocker,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Delegate to card/1 predicates (session_card.may_send for Send admission; session_card.may_close mode='operator' when include_tasks=True) over card_writer.neon_card so session_card.py remains the sole gate authority (N1).,
+#   comment=Delegate to card/1 predicates (session_card.may_send for Send admission; session_card.may_close mode='operator' when include_tasks=True) over card_writer.neon_card so session_card.py remains the sole gate authority (N1); strips only stored_state's redundant pending_message_uuids mirror of pending_inputs when H4.1 unconsumed_inputs is present so client-side state checks match the host's card/1 while pre-H4 records still fail closed.,
 # ]
 def idle_blocker(record, *, include_tasks=False, process_exited=False, bg_prompt_supported=None):
     """Delegate to card/1's one send/close gate (session_card.may_send / may_close, N1)."""
@@ -956,6 +956,14 @@ def idle_blocker(record, *, include_tasks=False, process_exited=False, bg_prompt
         # Keep Stop(fullyIdle=False) background waits and pre-observer fresh setups send-admissible
         # without weakening may_close (include_tasks=True stays raw fail-closed on wake_pending=None).
         projected['wake_pending'] = False
+    if (isinstance(projected.get('unconsumed_inputs'), list)
+            and isinstance(projected.get('pending_message_uuids'), list)):
+        # agy_reads.stored_state mirrors pending_inputs into pending_message_uuids for legacy callers;
+        # drop only mirrored ids already accounted for in pending_inputs so neon_card matches the host's
+        # raw-record card/1 without recounting consumed inputs as unconsumed (unmirrored ids stay fail-closed).
+        pending_set = set(projected.get('pending_inputs') or ())
+        projected['pending_message_uuids'] = [
+            mid for mid in projected['pending_message_uuids'] if mid not in pending_set]
     card = neon_card(projected, source={})
     gate = (may_close(card, mode='operator') if include_tasks
             else may_send(card, only_if_idle=True, bg_prompt_supported=bg_prompt_supported))
@@ -2515,7 +2523,7 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Linearize only_if_idle admission through a single synchronous pre_write_gate in Native.writer after the final durable() with zero awaits before stdin.write; maintain unconsumed_inputs and active_responses; preserve running tasks on M9-A concurrent prompts; strictly pre-input SendBusy with exact duplicate re-admission after not-admitted rollback.,
+    #   comment=Linearize only_if_idle admission through a single synchronous pre_write_gate in Native.writer after the final durable() with zero awaits before stdin.write; reconcile the transcript before capturing native_before_step on parked-wait sends (Condition 4a) so turn_reply(mid_1) never reads empty; maintain unconsumed_inputs and active_responses; preserve running tasks on concurrent prompts; strictly pre-input SendBusy with exact duplicate re-admission after not-admitted rollback.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None):
@@ -2593,6 +2601,11 @@ class Native:
                                 parsed_label, self.record['execution_id'], message_uuid)
                     except (ValueError, TypeError):
                         boundary = None
+            if (self.last_hook_reference
+                    and (bool(_ensure_active_responses(self.record)) or has_background_work(self.record))):
+                # Condition 4a ([ap:K1FFX4], [ap:OA9HAW]): reconcile the transcript before capturing
+                # native_before_step on a parked-wait send so turn_reply(mid_1) never reads empty.
+                self.runtime.reconcile_owned(self.view())
             before_step = self.transcript.source().get('last_step', -1)
             identity = str(uuid.uuid4())
             receipt = {'backend': 'antigravity', 'execution_id': self.record['execution_id'],
@@ -2835,7 +2848,7 @@ class Native:
     #   id=opc-neon-host@Native.prompt_response,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Correlate an ACP prompt reply by (generation, rpc_id), pop only that entry from active_responses and refresh C18 scalar mirrors, validate hooks against that RPC's own hook_baseline (setting own_turn unknown only when active_responses is empty and no close is admitted), update final_response monotonically by seq, latch terminal_error on non-positive reply (recording interrupted without a missing-Stop protocol defect during an admitted close) without clobbering siblings or running tasks, and reconcile delivery and receipts.,
+    #   comment=Correlate an ACP prompt reply by (generation, rpc_id), pop only that entry from active_responses and refresh C18 scalar mirrors, validate hooks against that RPC's own hook_baseline (a superseded early end_turn while active_responses is non-empty never ends the turn, poisons hook_coverage or sets own_turn unknown), update final_response monotonically by seq, latch terminal_error on non-positive reply (recording interrupted without a missing-Stop protocol defect during an admitted close) without clobbering siblings or running tasks, and reconcile delivery and receipts.,
     # ]
     def prompt_response(self, identity, frame, cursor):
         """Commit a correlated prompt response, including after the awaiting observer left."""
@@ -2917,7 +2930,8 @@ class Native:
         if self.record.get('origin_operation', 'launch') == 'launch' and not counts.get('SessionStart'):
             missing.append('SessionStart')
         if missing:
-            self.record['hook_coverage'].update(state='incomplete', missing=missing)
+            if not (positive and active):
+                self.record['hook_coverage'].update(state='incomplete', missing=missing)
             if 'Stop' in missing and not active and not closing:
                 self.record.update(own_turn='unknown',
                     protocol_unknown_reason='native prompt response has no current Stop hook witness')
@@ -5210,7 +5224,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, stamp turned_generation and attribute PreInvocation and Stop, raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together; callback emission is separate from native acceptance.,
+    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, stamp turned_generation and attribute PreInvocation and Stop (stamping CF-32 own_turn_stopped + reconciled own_turn_stop_step on positively consumed active receipts at clean post-admission Stop(fullyIdle=False) while keeping wire responded/completed truthful), raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together; callback emission is separate from native acceptance.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         """Keep the existing response owner by keyed generation and raw SHA, and update open calls at tool hooks."""
@@ -5343,6 +5357,9 @@ class Runtime:
                     response = session.delivery.prepare(payload, key, continuity=source, watermark=cursor)
                 elif event == 'Stop':
                     session.record.update(own_turn='idle', fully_idle=payload.get('fullyIdle'))
+                    interrupted = payload.get('terminationReason') in (
+                        'INTERRUPTED', 'CANCELLED', 'CANCELED', 'USER_CANCELLED', 'USER_CANCELED')
+                    stop_error = interrupted or payload.get('terminationReason') == 'ERROR' or bool(payload.get('error'))
                     if payload.get('fullyIdle') is True:
                         session.record.update(
                             tasks={'coverage': 'complete', 'items': []},
@@ -5352,14 +5369,54 @@ class Runtime:
                         )
                     else:
                         session.record.update(wake_pending=None)
+                        closing_now = (session.record.get('state') in ('closing', 'closed')
+                                       or (session.record.get('close') or {}).get('state') in ('closing', 'closed'))
+                        stored_source = session.transcript.source() if isinstance(source, dict) else {}
+                        stop_step = stored_source.get('last_step')
+                        source_reconciled = (
+                            isinstance(source, dict) and source.get('ok') is True
+                            and stored_source.get('reconciled') is True
+                            and stored_source.get('prefix_ok') is not False
+                            and not stored_source.get('continuity_lost')
+                            and type(stop_step) is int and stop_step >= 0
+                        )
+                        if (payload.get('fullyIdle') is False and not stop_error
+                                and not closing_now and source_reconciled):
+                            # CF-32 ([ap:OA9HAW] 2(iv)): stamp own_turn_stopped + reconciled own_turn_stop_step
+                            # once per positively consumed active receipt past its Stop hook baseline, keeping
+                            # wire responded/completed truthful while bounding turn_reply before any later wake.
+                            active_map = _ensure_active_responses(session.record)
+                            stop_count = counts.get('Stop', 0)
+                            for rpc_id, entry in active_map.items():
+                                if not isinstance(entry, dict):
+                                    continue
+                                baseline = entry.get('hook_baseline') or {}
+                                if stop_count <= baseline.get('Stop', 0):
+                                    continue
+                                mid = entry.get('message_uuid')
+                                if not isinstance(mid, str) or not mid:
+                                    continue
+                                receipt = self.store.agy_get('receipt', sid, mid)
+                                if (not isinstance(receipt, dict)
+                                        or receipt.get('generation') != generation
+                                        or receipt.get('rpc_id') != rpc_id
+                                        or receipt.get('consumed') is not True
+                                        or type(receipt.get('consumption_step')) is not int
+                                        or stop_step < receipt['consumption_step']
+                                        or receipt.get('responded')
+                                        or receipt.get('completed')
+                                        or receipt.get('consumption_unknown')
+                                        or _is_terminal_prewrite_refusal(receipt)
+                                        or receipt.get('own_turn_stopped')):
+                                    continue
+                                receipt.update(own_turn_stopped=True, own_turn_stop_step=stop_step)
+                                self.store.agy_put('receipt', sid, receipt, mid)
                     if session.record.get('protocol_unknown_reason') == (
                             'native prompt response has no current Stop hook witness'):
                         session.record.pop('protocol_unknown_reason')
                         session.record['hook_coverage'].pop('missing', None)
                         session.record['hook_coverage']['state'] = 'observed'
-                    interrupted = payload.get('terminationReason') in (
-                        'INTERRUPTED', 'CANCELLED', 'CANCELED', 'USER_CANCELLED', 'USER_CANCELED')
-                    if interrupted or payload.get('terminationReason') == 'ERROR' or payload.get('error'):
+                    if stop_error:
                         session.record['terminal_error'] = terminal_error(
                             payload.get('error') or payload.get('terminationReason'),
                             'interrupted' if interrupted else 'runtime')
