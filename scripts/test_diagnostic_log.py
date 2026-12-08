@@ -16,6 +16,9 @@ from test_published_source_fixture import write_bound_snapshot_manifest
 from test_service_env import stage_host_launcher
 
 
+STUB = '#!/bin/sh\n# A controlled user manager for this fixture: it re-emits the fixture\'s own context, so the builder is the only thing\n# that decides what a service gets and every other name here stays behind.\nfor name in HOME PATH XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME LANG TMPDIR \\\n            OC_PROXY_PORT OC_PROXY_UPSTREAM OC_STREAM_NATIVE_ROOT OC_CLAUDE_HOST_SOCKET OC_DOORBELL_DIR \\\n            TEST_START_FAILURE TEST_LEGACY_LISTENER TEST_NO_FD_BROKER \\\n            LEGACY_FIXTURE_DIR LEGACY_HOLD_AT LEGACY_FAIL_AT LEGACY_NO_FD_BROKER \\\n            COLLECTOR_PIDS QUIET_CALLS REFUSE; do\n  eval "value=\\${$name-}"\n  [ -n "$value" ] && printf \'%s=%s\\n\' "$name" "$value"\ndone\nexit 0\n'
+
+
 def test_startup_trim_keeps_recent_lines_and_same_inode(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "MAX_BYTES", 80)
     monkeypatch.setattr(D, "KEEP_BYTES", 40)
@@ -125,6 +128,13 @@ def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):
     stage_host_launcher(scripts)
     manifest = write_bound_snapshot_manifest(pane.parent)
     shutil.copy2(repo / "scripts" / "service_env.py", scripts / "service_env.py")
+    shutil.copy2(repo / "scripts" / "native_surface.py", scripts / "native_surface.py")
+    (pane.parent / "config").mkdir(exist_ok=True)
+    shutil.copy2(repo / "config" / "native_surface.toml", pane.parent / "config" / "native_surface.toml")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "systemctl").write_text(STUB, encoding="utf-8")
+    (bin_dir / "systemctl").chmod(0o755)
     shutil.copy2(repo / "transcription-pane" / "start.sh", pane / "start.sh")
     logger = Path(D.__file__).read_text().replace("    log = DiagnosticLog(args[-1])", """    if not trim_only:
         with open(os.environ['COLLECTOR_PIDS'], 'a') as pids:
@@ -144,7 +154,8 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
 """)
     home = tmp_path / "home"
     env = dict(os.environ, HOME=str(home), QUIET_CALLS=str(tmp_path / "quiet"),
-               REFUSE=str(tmp_path / "refuse"), COLLECTOR_PIDS=str(tmp_path / "collectors"))
+               REFUSE=str(tmp_path / "refuse"), COLLECTOR_PIDS=str(tmp_path / "collectors"),
+               PATH=f"{tmp_path}/bin:" + os.environ.get("PATH", "/usr/bin:/bin"))
     state = home / ".local/state/opencode-companion"
     state.mkdir(parents=True)
     log = state / "transcription-pane.log"

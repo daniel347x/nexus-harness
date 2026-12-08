@@ -577,7 +577,8 @@ def test_finish_enrolls_the_transition_and_spawns_once_with_clean_identity(
     spawns = []
     monkeypatch.setattr(wake, "_SPAWN", lambda *a, **kw: spawns.append((a, kw)))
     import service_env
-    monkeypatch.setattr(service_env, "clean_env", lambda: ({"HOME": "/fixture"}, ["OPENCODE_SESSION_ID"]))
+    monkeypatch.setattr(service_env, "child_environment",
+                        lambda: ({"HOME": "/fixture"}, ["OPENCODE_SESSION_ID"]))
     ns = args("finish", "--run", run["run"], "--json")
     assert oc_desk.cmd_finish(ns, cfg, caller_details=caller()) == 0
     emitted = json.loads(capsys.readouterr().out)

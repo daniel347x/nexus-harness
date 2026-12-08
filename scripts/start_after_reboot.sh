@@ -15,8 +15,8 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [ ! -f "$HERE/../.published-source.json" ]; then
   exec /bin/bash "$HERE/source_entry.sh" scripts/start_after_reboot.sh -- "$@"
 fi
-# The proxy and the OpenCode service start without the caller's session identity (an agent's shell may run this).
-CLEAN=(python3 "$HERE/memory_cap_host.py" python3 "$HERE/service_env.py")
+# The proxy, the OpenCode service and the standing call build their own environments at their own start lines: no
+# name of the caller's session (an agent's shell may run this) reaches them, and none is copied here.
 
 up() { curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$1/"; }
 
@@ -41,14 +41,16 @@ else echo "Workflowy daemon: NOT reachable at ${WIN_HOST:-?}:8766; selected Star
 # The payload proxy: every OpenCode provider's baseURL but xai's points at it, so without it those model calls fail.
 # Nothing starts it at boot (the OpenCode restart script restarts it; a reboot does not run that script).
 if up 4097; then echo "Payload proxy: already up (4097)"
-else rm -f "$HOME/.local/state/opencode-payload-proxy/proxy.pid"; "${CLEAN[@]}" bash "$HERE/../proxy/oc_payload_proxy.sh" start; fi
+else rm -f "$HOME/.local/state/opencode-payload-proxy/proxy.pid"; bash "$HERE/../proxy/oc_payload_proxy.sh" start; fi
 
 # No unit starts the OpenCode service at boot (`opencode service start` runs it detached), so start it when 4096 is
 # dark. Its binary is not on a login shell's PATH, so call it by its install path.
 OPENCODE_BIN="$HOME/.opencode/bin/opencode"; [ -x "$OPENCODE_BIN" ] || OPENCODE_BIN="$(command -v opencode || true)"
 if up 4096; then echo "OpenCode service: up (4096)"
 elif [ -n "$OPENCODE_BIN" ]; then
-  "${CLEAN[@]}" "$OPENCODE_BIN" service start >/dev/null 2>&1
+  # OpenCode is a vendor binary, so its start line is here: the env builder, then the binary, inside the memory cap.
+  python3 "$HERE/memory_cap_host.py" python3 "$HERE/service_env.py" --service opencode \
+    "$OPENCODE_BIN" service start >/dev/null 2>&1
   for _ in $(seq 1 20); do up 4096 && break; sleep 2; done
   if up 4096; then echo "OpenCode service: started (4096)"
   else echo "OpenCode service: still DOWN (4096) after '$OPENCODE_BIN service start'"; fi
@@ -146,5 +148,5 @@ wait_for_claude_host
 
 # Recover only the standing roles, once their runtimes and a real Workflowy tab answer.
 WORKFLOWY_MCP_HTTP_DIAL_HOST="${WORKFLOWY_MCP_HTTP_DIAL_HOST:-$WIN_HOST}" \
-  "${CLEAN[@]}" bash "$HERE/oc.sh" standing ensure --wait-ready ||
+  python3 "$HERE/service_env.py" --child bash "$HERE/oc.sh" standing ensure --wait-ready ||
   echo "Standing agents: recovery incomplete; see the output above and retry oc.sh standing ensure." >&2

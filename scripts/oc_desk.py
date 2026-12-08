@@ -745,7 +745,7 @@ def ingest_level5(cfg, *, spawn=None, argv=None):
            ["bash", str(REPO / "scripts/oc.sh"), "mem", "ingest", "--levels", "5", "--no-embed"])
     (spawn or oc_usage_wake._SPAWN)(
         cmd,
-        env=service_env.clean_env()[0], cwd=str(REPO),
+        env=service_env.child_environment()[0], cwd=str(REPO),
         unit_prefix=INGEST_UNIT_PREFIX, unit_name=unit,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True, close_fds=True,
@@ -1582,7 +1582,7 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
             import service_env
             (spawn or oc_usage_wake._SPAWN)(
                 ["bash", str(REPO / "scripts/oc.sh"), "desk", "explain"],
-                env=service_env.clean_env()[0], cwd=str(REPO), unit_prefix="oc-desk-explain-",
+                env=service_env.child_environment()[0], cwd=str(REPO), unit_prefix="oc-desk-explain-",
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True, close_fds=True)
         except Exception as error:

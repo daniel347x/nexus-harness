@@ -33,10 +33,10 @@ PTY handoff (OpenCode 2.3+, an experimental route), the old server is asked for 
 service settings (port, hostname, UV_PROJECT_ENVIRONMENT) are checked and `opencode service start` hands the process
 daemon, with every shell idle sessions still run, to the new server; otherwise today's path: the settings, then
 `opencode service restart`, which ends those shells (the strand sweep wakes their owners). One line says which path
-ran. Every service and proxy command runs without the caller's session identity (service_env.py: a Claude Code
-session's CLAUDECODE, CLAUDE_CODE_SESSION_ID, CC_CONTEXT_* …, an OpenCode session's OPENCODE_SESSION_ID), so the new
-server and its shells never carry it; one line names what was dropped. The script then waits for a new server process
-and a connected Workflowy MCP.
+ran. Every service and proxy command runs on an environment built from named sources (service_env.py: the systemd
+user manager's names, the inventory's names for `opencode`, a built PATH), so no name of the calling session reaches the
+new server or its shells; one names-only line records the build. The script then waits for a new server process and a
+connected Workflowy MCP.
 
   --check      the config check alone: installs nothing, restarts nothing. A foreign plugin that fails to load
                is moved aside, as on the restart, so the check is not blocked by one.
@@ -97,7 +97,7 @@ PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import published_source  # noqa: E402
 from oc_client import oc_call, oc_get, oc_info, oc_status  # noqa: E402  — service auth and OPENCODE_BASE override
-from service_env import clean_env  # noqa: E402  — the service's and the proxy's environment, minus session identity
+import service_env as service_env_module  # noqa: E402  — the one builder of a service's environment (P5 §3.4)
 from memory_cap_host import host_argv  # noqa: E402
 
 COMPANION_LEGACY_PLUGIN_FILES = frozenset({
@@ -488,9 +488,9 @@ def probe_candidate_config() -> str | None:
             initialized = subprocess.run(['git', 'init', '--quiet', str(root)], capture_output=True, text=True, timeout=30)
             if initialized.returncode:
                 return f'the private snapshot proof repository could not be initialized: {initialized.stderr.strip()}'
-        env = dict(os.environ, XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
-                   XDG_STATE_HOME=str(root / 'state'), OPENCODE_PASSWORD=password)
-        env.pop('OPENCODE_SERVER_PASSWORD', None)
+        env = service_env_module.service_environment("opencode", extra={
+            'XDG_CONFIG_HOME': str(root / 'config'), 'XDG_DATA_HOME': str(root / 'data'),
+            'XDG_STATE_HOME': str(root / 'state'), 'OPENCODE_PASSWORD': password}).env
         with (root / 'probe.log').open('wb') as out:
             proc = subprocess.Popen([str(BINARY), 'serve', '--hostname', '127.0.0.1', '--port', str(PROBE_PORT),
                                      '--print-logs', '--log-level', 'warn'],
@@ -870,11 +870,16 @@ def install_files() -> bool:
     return config_changed
 
 
+def service_built() -> service_env_module.Built:
+    """The one build of the service's environment (P5 §3.4): the user manager's names, the inventory's names for
+    `opencode`, and a built PATH; nothing from the caller. A throwaway check patches this to add its own folders."""
+    return service_env_module.service_environment("opencode")
+
+
 def service_env() -> dict[str, str]:
-    """The environment of every command that starts, restarts or reconfigures the service, and of the proxy restart:
-    ours without the caller's session identity (service_env.SESSION_IDENTITY_ENV). The new server inherits it under
-    its registered env (SERVICE_ENV), and every OpenCode shell inherits the server's."""
-    return clean_env()[0]
+    """The environment of every command that starts, restarts or reconfigures the service, and of the proxy restart.
+    The new server inherits it under its registered env (SERVICE_ENV), and every OpenCode shell inherits the server's."""
+    return service_built().env
 
 
 def ensure_service_settings() -> None:
@@ -909,13 +914,13 @@ def restart_proxy(cfg: dict) -> None:
     Restart activates current proxy code via the shell's warm handoff and unbounded accepted-call drain.
     Legacy stop/start waits for whole-incarnation release and exact newcomer readiness.
     Preserve the shell's actual unchanged-or-DOWN outcome on failure; no native session action here.
-    The new proxy starts in service_env(), without the caller's session identity."""
+    The new proxy builds its own environment at its start line (`service_env.py --service payload-proxy`)."""
     bases = [((p or {}).get('settings') or {}).get('baseURL', '') for p in (cfg.get('providers') or {}).values()]
     proxied = [b for b in bases if '127.0.0.1' in b or 'localhost' in b]
     if not proxied:
         return
     proxy_sh = REPO / 'proxy/oc_payload_proxy.sh'
-    r = subprocess.run(['bash', str(proxy_sh), 'restart'], capture_output=True, text=True, env=service_env())
+    r = subprocess.run(['bash', str(proxy_sh), 'restart'], capture_output=True, text=True)
     last = (r.stdout or r.stderr).strip().splitlines()
     print(f"Payload proxy ({len(proxied)} provider(s) routed): {last[-1] if last else 'no output'}", flush=True)
     if r.returncode != 0:
@@ -964,7 +969,7 @@ def maintain_stopped_store(cfg: dict, *, compact_store: bool = False) -> None:
 #   id=oc-server@replace_service,
 #   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-pty,opc-runtime-compat,
 #   kind=ast,
-#   comment=Replace the service in proxy-before-handoff exact-stop settings offline-maintenance ticket-publication and start order, stripping caller identity. Snapshot removal or a requested VACUUM gets a stopped interval even without a handoff; a maintenance failure is reported but never leaves the service down. Warm keeps the proxy and native boot resumes turns.,
+#   comment=Replace the service in proxy-before-handoff exact-stop settings offline-maintenance ticket-publication and start order, on the environment service_built builds for it (the user manager, the inventory's names, a built PATH; reported by name only). Snapshot removal or a requested VACUUM gets a stopped interval even without a handoff; a maintenance failure is reported but never leaves the service down. Warm keeps the proxy and native boot resumes turns.,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
                     compact_store: bool = False) -> tuple[int, set[str] | None]:
@@ -972,9 +977,8 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
     old server's process daemon, and every shell it runs, passes to the new server. → (new pid, the background shell
     jobs handed over, or None when no handoff ran). Requested offline maintenance stays inside this stopped interval."""
     label = 'Warm' if warm else 'Restart'
-    if dropped := clean_env()[1]:
-        print(f"Environment: the caller's session identity is not passed to the service or the proxy "
-              f"({', '.join(dropped)}).", flush=True)
+    built = service_built()
+    print(f"Environment: {service_env_module.summary_line(built.record)}", flush=True)
     if not warm:
         # Before the handoff is asked: the proxy's accepted-call drain has no deadline, the ticket lives 120 s.
         restart_proxy(cfg)

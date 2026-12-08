@@ -183,6 +183,7 @@ launch() {
   before="$(listener_inodes)"
   ready=$(mktemp "$STATE/proxy-ready.XXXXXX")
   OC_PROXY_READY_FILE="$ready" setsid nohup python3 "$HERE/../scripts/memory_cap_host.py" \
+    python3 "$HERE/../scripts/service_env.py" --service payload-proxy \
     python3 "$HERE/oc_payload_proxy.py" --port "$PORT" "${handoff[@]}" \
     9>&- </dev/null >>"$LOGF" 2>&1 &
   NEW=$!
@@ -208,6 +209,10 @@ case "${1:-status}" in start|restart|stop) exec 9>"$STATE/proxy.control.lock"; f
 case "${1:-status}" in
   start|restart)
     mode="$1"; old="$(cat "$PIDF" 2>/dev/null || true)"; stopped_old=""
+    if [[ "$mode" == restart ]]; then
+      # P5 §3.4: a restart checks the snapshot it is about to start before it stops anything; a start does not.
+      python3 "$HERE/../scripts/service_env.py" --check --service payload-proxy || exit $?
+    fi
     if ! owned "$old" || ! listening "$old"; then
       owned "$old" && remember_drainer "$old"
       old=""

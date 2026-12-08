@@ -866,7 +866,7 @@ def _offer(offer_dir: Path, payload: dict, *, token: str, role: str, batch_id: s
         argv += ["--launcher", str(use_launcher)]
     import oc_usage_wake
     import service_env
-    env = service_env.clean_env()[0]
+    env = service_env.child_environment()[0]
     if store_dir is not None:
         env[STORE_DIR_ENV] = str(store_dir)
     (spawn or oc_usage_wake._SPAWN)(

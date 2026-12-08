@@ -18,4 +18,11 @@ if [ ! -f "$HERE/../.published-source.json" ]; then
   fi
   exec /bin/bash "$HERE/source_entry.sh" scripts/claude_restart.sh -- "$@"
 fi
+# P5 §3.4: every restarting invocation checks the snapshot it is about to start before the old host is stopped; the
+# read-only verbs (help, status, operations) and no-argument use still reach the engine, which explains itself.
+case "${1:-}" in
+  -h|--help|--status|--status=*|--operations) ;;
+  *) python3 "$HERE/service_env.py" --check --service claude-host || exit $? ;;
+esac
+
 exec env PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" python3 -m claude_headless.restart "$@"

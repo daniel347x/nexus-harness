@@ -1,4 +1,4 @@
-# Runtime compatibility today: the environment each runtime gets, how each is updated, and what an unknown native item does
+# Runtime compatibility: the environment each runtime gets, how each is updated, and what an unknown native item does
 
 **Beacon tag:** `opc-runtime-compat`.
 Related tags: `opc-runtime-code` (which code a process runs), `opc-claude-restart` (the host's
@@ -16,89 +16,104 @@ emits, its hook events, settings keys, tool names and command-line flags. Paths 
 ## 1. The environment each process gets
 
 A service's environment is fixed when it starts and held until its next restart. A native child's
-environment is built from its service's at each launch. No service and no production session
-launch builds its environment from named sources: each copies its caller's and removes names it
-has been taught. A few probes do build theirs from named names (1.1).
+environment is built from its service's at each launch. Since V1a every service start builds its
+own environment from named sources, at the one process boundary every start of that service passes:
+the systemd user manager's environment, the names `config/native_surface.toml` declares for that
+service, a built `PATH`, and what the start itself passes (`service_env.service_environment`,
+§1.1). Nothing else is copied, so no name of a calling session reaches a service, whatever a future
+version calls it. The other half of this picture — the rule every native child is started with — is
+V1b, and reads as §1.3 describes until it lands.
 
 ```mermaid
 flowchart TB
     subgraph WHO["Who runs a start command"]
-        BOOT["Windows logon task → a WSL login shell<br/>start_after_reboot.sh"]
-        AGENT["An agent's own tool shell<br/>(Claude Code Bash, an OpenCode shell, a Neon run_command)<br/>oc.sh claude_restart · oc.sh restart · start.sh restart · oc_upgrade.sh"]
-        SYSD["systemd (system and user units)"]
+        BOOT["Windows logon task → start_after_reboot.sh"]
+        AGENT["An agent's own tool shell: oc.sh claude_restart · oc.sh restart · start.sh restart · oc_upgrade.sh"]
+        HAND["A start by hand"]
     end
 
-    subgraph SVC["Long-lived services"]
-        HOST["Claude host (claude_host.py serve)<br/>it also owns every Neon frontend"]
-        OCS["OpenCode service (4096)"]
-        PROXY["Payload proxy (4097)"]
-        APP["Manager App (server.py, 9911)"]
-        KEEP["Engine keeper, minute check, timers"]
+    INV[("config/native_surface.toml<br/>runtime prefixes · service.starter and own · surface env")]
+
+    subgraph BUILD["service_env.service_environment(service): the one builder"]
+        M["1 manager: systemctl --user show-environment"]
+        S["2 starter: only the names the service declares"]
+        B["3 built: PATH"]
+        X["4 set: what this start passes"]
+        M --> S --> B --> X
     end
+    INV -.-> BUILD
 
-    AGENT -->|"no env= on the whole path:<br/>the caller's entire environment"| HOST
-    BOOT -->|"bash claude_host.sh start:<br/>the boot shell's entire environment"| HOST
-    AGENT -->|"service_env.clean_env:<br/>the caller's, minus the named session identity"| OCS
-    BOOT -->|"service_env.py wrapper"| OCS
-    AGENT -->|"clean_env"| PROXY
-    BOOT -->|"service_env.py wrapper"| PROXY
-    AGENT -->|"service_env.py wrapper"| APP
-    BOOT -->|"start.sh, service_env.py wrapper"| APP
-    SYSD -->|"the unit's own environment,<br/>then oc.sh and _oc_wsl_env.sh"| KEEP
+    BOOT --> HOSTMAIN
+    AGENT --> HOSTMAIN
+    HAND --> HOSTMAIN
+    HOSTMAIN["claude_host.main: start passes the built env and --env-built;<br/>serve without it re-executes once"]
+    HOSTMAIN --> BUILD
+    BOOT --> WRAP
+    AGENT --> WRAP
+    WRAP["service_env.py --service NAME, at each service's own start line:<br/>oc_payload_proxy.sh · start.sh start_server · opencode service commands"]
+    WRAP --> BUILD
 
-    subgraph KIDS["Native children"]
-        CC["claude -p<br/>(one per Claude session generation)"]
-        AGY["agy acp<br/>(one per Neon frontend generation)"]
-        OCSH["OpenCode shells, terminals and MCP children"]
-    end
+    BUILD --> HOST["Claude host"]
+    BUILD --> PROXY["Payload proxy"]
+    BUILD --> APP["Manager App"]
+    BUILD --> OCS["OpenCode service"]
 
-    HOST -->|"launch.build_launch: the host's os.environ<br/>sanitize_environment drops the named parent and auth names, keeps the rest<br/>+ profile env, forced gates, login, bearer; Host.launch adds CC_CONTEXT_*"| CC
-    HOST -->|"antigravity.build_launch: the host's os.environ<br/>minus the same parent names, CC_CONTEXT_*, AGY_CONTEXT_*, seven Google key names<br/>+ AGY_CONTEXT_*, AGY_SCRIPTS, AGY_CLI_AUTO_COMPACT_OVERRIDE<br/>(ANTIGRAVITY_* and AI_AGENT pass through)"| AGY
-    OCS -->|"OpenCode's own rule: the server's environment + its registered env;<br/>its shell tool adds AGENT, OPENCODE, OPENCODE_SESSION_ID, OPENCODE_TERMINAL"| OCSH
+    CHILD["service_env.child_environment: the parent's environment<br/>minus every runtime's prefixes and session names"]
+    INV -.-> CHILD
+    HOST --> CHILD
+    CHILD -->|"launch.sanitize_environment, then the profile env, the forced gates,<br/>the login, the bearer, a fresh CC_CONTEXT_*"| CC["claude -p"]
+    CHILD -->|"antigravity.build_launch, then _QUOTA_STRIP_ENV,<br/>a fresh AGY_CONTEXT_*, AGY_SCRIPTS"| AGY["agy acp"]
+    AGENT -->|"detached children of a command: oc_desk, gitwriter, batch"| CHILD
 
-    CC -->|"Claude Code marks each tool shell with its session context<br/>(CLAUDECODE, CLAUDE_CODE_SESSION_ID, CLAUDE_PID, AI_AGENT, messaging token …)"| AGENT
-    AGY -->|"agy marks each tool shell with ANTIGRAVITY_*<br/>(conversation id, language-server address, CSRF token …)"| AGENT
-    OCSH --> AGENT
+    CC -->|"marks its tool shells with its session context"| AGENT
+    AGY -->|"marks its tool shells with ANTIGRAVITY_*"| AGENT
 ```
 
-The loop at the bottom is the point of the picture. An agent's tool shell carries its runtime's
-session context and its service's whole environment. When that shell runs a restart, the new
-service keeps whatever the removal list does not name, and every child the service starts
-afterwards inherits it.
+The loop at the bottom is still there: an agent's shell carries its runtime's context. It no longer
+reaches a service, because the builder takes only declared names from it.
 
 ### 1.1 Each service's start paths
 
-| Service | Start path | Its environment |
+| Service | The one site | What changes |
 |---|---|---|
-| Claude host, queued restart | `oc.sh claude_restart` → `oc_claude_restart.main` (a detached `--_worker`, `env=os.environ.copy()`) → `worker` → `claude_restart.sh` (`exec env PYTHONPATH=… python3 -m claude_headless.restart`) → `restart.start_host_fresh` → `claude_host.py start` → `claude_host.main` (`Popen(host_argv([… 'serve']))`). The App's account switch enters the same path (`transcription-pane/claude_accounts.py`, `os.environ.copy()`). | The restarter's entire environment, plus `PYTHONPATH`. No step on the path strips a session name or builds anything. |
-| Claude host, direct | `claude_host.sh start` or `serve`, by hand or from `start_after_reboot.sh` | The caller's entire environment. |
-| OpenCode service | `oc.sh restart` → `oc_restart.main` (a detached worker, `env=os.environ.copy()`) → `restart_oc_server.sh` → `opencode_server.replace_service` → `opencode service start` with `env=service_env()`. At boot, `start_after_reboot.sh` through the `service_env.py` wrapper. An upgrade, `oc_upgrade.sh` → `restart_oc_server.sh --warm`. | The caller's, minus `service_env.SESSION_IDENTITY_ENV`. OpenCode's client then starts the server with that plus its registered env (`opencode_server.SERVICE_ENV`). |
-| Payload proxy | `opencode_server.restart_proxy` (`env=service_env()`); at boot the same wrapper. `proxy/oc_payload_proxy.sh` itself removes nothing. | The same rule when one of those two callers starts it; the operator's whole environment when the script is run by hand. |
-| Manager App | `transcription-pane/start.sh` `start_server`: `memory_cap_host.py` → `service_env.py` → `server.py` | The same rule. |
-| Engine keeper, minute check, every timer | systemd units written from `scripts/systemd/` (`oc_engine.unit_text`, `published_source.stable_entry`) → `oc.sh` → `_oc_wsl_env.sh` | The unit's environment (the system units set `HOME` and `PYTHONDONTWRITEBYTECODE`; no unit names an environment file), plus what `_oc_wsl_env.sh` exports (`PY` and the two Workflowy locators) for the verbs that source it. No caller's. |
-| The Desk's detached children, the inbox's offer to the Desk; standing recovery at boot | `oc_desk.ingest_level5`, the Desk's explain start, `memory/gitwriter.py` and `engine/seats/batch.py` (`service_env.clean_env()`); `oc.sh standing ensure` through the wrapper | The caller's, minus `SESSION_IDENTITY_ENV`. |
+| Claude host | `claude_host.main` | `start` builds `service_environment("claude-host")` (inside its start admission, before the lock), runs the host on the `python3` the built `PATH` resolves, and passes that environment with the private `--env-built`. A `serve` started by any other route re-executes itself once with the built environment, first thing and before any lock, fork or socket. Every route converges here: the queued restart, the App's account switch, the boot script, a start by hand, a scratch host. |
+| OpenCode service | `opencode_server.service_env()` | Returns `service_environment("opencode").env`; the throwaway probe server builds the same way with its own four `extra` folders; the boot script's `service start` line and the upgrade's smoke call run `service_env.py --service opencode`. A `service start` typed by hand is the one route no wrapper covers, and `oc.sh native status` names it. |
+| Payload proxy | `proxy/oc_payload_proxy.sh`, its launch line | `… memory_cap_host.py python3 ../scripts/service_env.py --service payload-proxy python3 oc_payload_proxy.py …`. Its two callers stop wrapping it, and a `restart` checks the inventory before it stops anything. |
+| Manager App | `transcription-pane/start.sh` `start_server` | The wrapper it already had, now `--service manager-app`; a `restart` checks the inventory before it stops the server. |
+| The Desk's detached children, the inbox's offer; the boot script's standing call | `oc_desk.py` twice, `memory/gitwriter.py`, `engine/seats/batch.py`; `oc.sh standing ensure` | `service_env.child_environment()`, or `service_env.py --child`: the caller's environment without any runtime's names. |
+| Engine keeper, minute check, every timer | systemd units written from `scripts/systemd/` | Unchanged: the unit's environment, plus what `_oc_wsl_env.sh` exports. No caller's. |
 
 `memory_cap_host.py` sits on several of these paths. It only moves the new process out of the
 tools control group (`escape_host`) and passes its environment on unchanged. `source_entry.sh`,
 the bound entry every production launcher passes through, unsets `PYTHONPATH` and `AGY_SCRIPTS`
 and exports `OPC_TARGET_NEXUS_COMMIT`; it removes nothing else.
 
+A restart checks before it stops anything: `service_env.py --check --service NAME` loads the
+inventory and builds that service's environment without starting anything (exit 0, or the error and
+exit 2). `claude_restart.sh` runs it for every restarting invocation, `transcription-pane/start.sh
+restart` and `proxy/oc_payload_proxy.sh restart` run it first, and `opencode_server.py` imports
+`service_env` at module import. Each runs in the snapshot it is about to start, and a snapshot does
+not change, so what was checked is what starts. This adds no operational refusal: a snapshot that
+cannot load its inventory could never have started the service, and today that class is found after
+the old process is stopped.
+
 A few probes and one-off children do build their environment from named names and nothing else
 (`history_restore_proof.py`, `oc_prose_probe.py`, `claude_headless/stdio_probe.py`,
 `fork_notice.py`, `annual_enrollment.py`, the tripwire's `runuser` call). No service does.
 
-`oc_warm_handoff_check.main` is the one live proof of this rule: on a throwaway OpenCode service
-it plants a fake value for every `SESSION_IDENTITY_ENV` name and reads the new server's
-`/proc/‹pid›/environ` to see that none arrived. Nothing checks a running service's environment.
+`oc_warm_handoff_check.main` is the one live proof of this rule: on a throwaway OpenCode service it
+plants one fake value per runtime prefix and per session name of the inventory, and the new server,
+read from `/proc/‹pid›/environ`, must carry none of them, keep the built `PATH`, `HOME` and XDG
+homes, and take the registered `UV_PROJECT_ENVIRONMENT` over the caller's.
 
 ### 1.2 The hand-kept name lists
 
-Every removal and every judgement reads a list written by hand. A name absent from a list is
-kept and passed on.
+Every judgement reads a list written by hand — one reviewed inventory for the services, and, until
+V1b, the launch's own lists. A name absent from a list is kept and passed on.
 
 | List | Where | Holds | Read by |
 |---|---|---|---|
-| `SESSION_IDENTITY_ENV` | `service_env.py` | A Claude session's own context names, the host's `CC_CONTEXT_*` binding, `AI_AGENT`, `OPENCODE_SESSION_ID` | `clean_env`: the OpenCode service, the proxy, the App, the Desk's children, the inbox's offer, `oc_warm_handoff_check` |
+| `[runtime.*]` `env_prefixes`, surface `env` | `config/native_surface.toml`, read by `scripts/native_surface.py` | Each runtime's namespaces and every environment name a runtime sets for one session | `service_environment` (a manager name in a namespace is dropped), `child_environment`, `oc.sh native probe` |
 | `_CLAUDE_PARENT_ENV_NAMES`, `_OPENCODE_PARENT_ENV_NAMES`, joined as `_PARENT_SESSION_ENV_NAMES` | `claude_headless/launch.py` | The same Claude context names; OpenCode's shell markers and its stale handoff ticket | `sanitize_environment` (Claude children, `claude auth` calls, `host.subscription_preflight`), `antigravity.build_launch`, `Runtime.quota_read`, `rules.unreviewed_envelope_names` |
 | `_REMOVED_ENV_NAMES`, `_REMOVED_ENV_PREFIXES`, `_REMOVED_ENV_SUFFIXES` | `launch.py` | The binding names, the shell adapter's names, auth, provider, base-URL, minimal-mode, budget and turn caps | `sanitize_environment`; `_load_profile` refuses a profile that carries one |
 | `ENVELOPE_REVIEWED_PROFILE_KEYS`, `ENVELOPE_REVIEWED_PROFILE_ENV`, `ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV`, `ENVELOPE_FEATURE_GATE_NAMESPACES` | `launch.py` | The settings keys and environment names reviewed as starting no hidden work; the four namespaces (`CLAUDE_`, `ANTHROPIC_`, `ENABLE_`, `DISABLE_`) whose unreviewed names count as unknown | `collector_envelope`, `rules.unreviewed_envelope_names` |
@@ -106,11 +121,12 @@ kept and passed on.
 | `_STRIPPED_ENV_PREFIXES` | `claude_headless/census.py` | `AGY_CONTEXT_`, `CC_CONTEXT_` | `_child_env`, for the census child |
 | `_clear_caller_session_env` | `scripts/conftest.py` | Three caller-identity names and every `AGY_CONTEXT_*` | the test suite's doorbell fixture |
 
-`SESSION_IDENTITY_ENV` and `_PARENT_SESSION_ENV_NAMES` write the Claude names twice and differ on
-the rest. `scripts/test_service_env.py` fails when a Claude parent name or a `CC_CONTEXT_*` name is
-missing from the service list; nothing ties either list to what a runtime actually sets. Neither
-names an `ANTIGRAVITY_*` or `AGY_*` name, so a restart run from a Neon session's shell passes that
-session's context, its `AGY_CONTEXT_*` binding included, through both. Of the two production
+A service's names are one reviewed inventory: a name a runtime's namespace claims is dropped from
+the manager's environment, and a name a service needs is declared for it or not present at all. The
+launch's lists are V1b's to fold into the same inventory: `_PARENT_SESSION_ENV_NAMES` writes the
+Claude names a second time, and neither it nor the inventory's `env` surface names an
+`ANTIGRAVITY_*` or `AGY_*` name, so a launch from a Neon session's shell still passes that session's
+context, its `AGY_CONTEXT_*` binding included, until the child rule lands. Of the two production
 session launches, `sanitize_environment` keeps that binding in every Claude child and
 `antigravity.build_launch` removes it. `Runtime.quota_read` and the census child also remove it,
 for their own one-shot children.
@@ -119,7 +135,7 @@ for their own one-shot children.
 
 **A Claude child** (`launch.build_launch`, then `Host.launch`), in this order:
 
-1. The host's own `os.environ`, whatever its starter had.
+1. The built host environment (§1.1), whatever its starter had.
 2. `sanitize_environment` drops the parent-session names and the removed names, and records the
    dropped names (never values) as `removed_env_names`. Every other name is kept.
 3. The maintained profile's `env` block (`config/claude-headless-settings.json`; a resume or a
@@ -269,9 +285,6 @@ flowchart TB
 
 ## 5. The faults today
 
-- **The Claude host has no environment of its own.** It is whatever shell last restarted it. A
-  restart from an agent's shell gives the host that agent's session identity, and gives every
-  child anything the removal lists do not name.
 - **The lists are maintained by incident.** A new session-context name from a runtime update is
   unknown to every list until someone adds it to each one, in two files that must agree.
 - **The removal is by exact name, and one runtime's family is missing.** `CLAUDE*` names are
