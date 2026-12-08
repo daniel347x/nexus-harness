@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -35,10 +36,10 @@ def overlay(base: dict, extra: dict) -> dict:
 #   id=memory-config@load,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Loads config/memory.json via published_source.latest_published_root(__file__) (honoring explicit path or test-monkeypatched DEFAULT_FILE) overlaid by ~/.config/opencode-companion/memory.json and expands local path settings.,
+#   comment=Load published memory defaults then crunch seat choices then the selected user overlay; OC_MEMORY_CONFIG can name an isolated overlay without changing other callers. Explicit paths and local path expansion remain supported.,
 # ]
 def load(path: Path | str | None = None, *, user_path: Path | str | None = None) -> Config:
-    """Read config/memory.json overlaid by ~/.config/opencode-companion/memory.json.
+    """Read defaults, temporary crunch seat choices, then ~/.config/opencode-companion/memory.json.
 
     Explicit paths are test seams, not alternate production defaults. Path settings
     are expanded strings, usable by both Path and subprocess callers.
@@ -51,7 +52,11 @@ def load(path: Path | str | None = None, *, user_path: Path | str | None = None)
         from published_source import latest_published_root
         default_path = latest_published_root(__file__) / "config/memory.json"
     data = json.loads(default_path.read_text(encoding="utf-8"))
-    user = Path(user_path or USER_FILE).expanduser()
+    from claude_crunch import policy
+    choices = policy().get("memory_seats")
+    if isinstance(choices, dict):
+        data["seats"] = overlay(data.get("seats") or {}, choices)
+    user = Path(user_path or os.environ.get("OC_MEMORY_CONFIG") or USER_FILE).expanduser()
     if user.is_file():
         data = overlay(data, json.loads(user.read_text(encoding="utf-8")))
     for key in ("index_path", "cache_dir", "state_dir", "nexus_data"):

@@ -1637,10 +1637,10 @@ def quick_prompt(*, sid: str, socket: str, program: str | None, helper: bool,
 #   id=oc-seat@wait_quick_mcp,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Wait for the shared quick location's Workflowy MCP before any quick prompt; poll every 2 s within max_s and repair only failed connections with the same-location connect POST. A repair owes a full 5 s catalog settle and status recheck; this is location readiness rather than per-session MCP ownership.,
+#   comment=Wait for Workflowy MCP at the quick location or an explicitly supplied inline seat directory before first input; keep the same bounded polling connection repair and catalog settle. This is location readiness rather than per-session ownership.,
 # ]
-def wait_quick_mcp(max_s: int = 90) -> None:
-    """Wait until the Workflowy MCP server is connected for QUICK_DIR. A folder's first request starts its OpenCode
+def wait_quick_mcp(max_s: int = 90, *, directory: str | None = None) -> None:
+    """Wait until Workflowy MCP is connected for the supplied directory, else QUICK_DIR. A folder's first request starts its OpenCode
     instance, and a prompt sent before its MCP servers connect runs with no Workflowy tools (seen live, 161-a).
     A `failed` status is the repairable one: POST the experimental connect route for the same folder (no request body;
     the route answers 204), re-observe, and retry no faster than the existing 2 s poll and only while max_s remains.
@@ -1648,7 +1648,8 @@ def wait_quick_mcp(max_s: int = 90) -> None:
     OpenCode's tool catalog lags its connected status (DF-01). Connecting/pending keep waiting; every other status,
     and a failing connect route, refuse visibly with nothing sent."""
     import urllib.parse
-    query = urllib.parse.urlencode({"location[directory]": QUICK_DIR})
+    directory = directory or QUICK_DIR
+    query = urllib.parse.urlencode({"location[directory]": directory})
     list_path = "/api/mcp?" + query
     connect_path = "/api/experimental/mcp/workflowy/connect?" + query
     t0 = time.time()
@@ -1659,7 +1660,7 @@ def wait_quick_mcp(max_s: int = 90) -> None:
     settled = False          # that catalog settle was taken and the connection re-observed
     while True:
         if time.time() >= deadline:
-            raise SystemExit(f"❌ Workflowy MCP for {QUICK_DIR} not connected after {max_s}s (GET → {code}): nothing sent")
+            raise SystemExit(f"❌ Workflowy MCP for {directory} not connected after {max_s}s (GET → {code}): nothing sent")
         code, servers = oc_request("GET", list_path)
         if code == 200 and isinstance(servers, list):
             wf = next((s for s in servers if s.get("name") == "workflowy"), None)
@@ -1686,7 +1687,7 @@ def wait_quick_mcp(max_s: int = 90) -> None:
             elif st and st not in ("connecting", "pending"):
                 raise SystemExit(f"❌ Workflowy MCP for the quick folder is '{st}', not connected: nothing sent")
         if time.time() >= deadline:
-            raise SystemExit(f"❌ Workflowy MCP for {QUICK_DIR} not connected after {max_s}s (GET → {code}): nothing sent")
+            raise SystemExit(f"❌ Workflowy MCP for {directory} not connected after {max_s}s (GET → {code}): nothing sent")
         time.sleep(min(2, max(0.0, deadline - time.time())))
 
 
@@ -2113,12 +2114,11 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 
 # @beacon[
 #   id=oc-seat@start_quick,
-#   role=start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start through the selected backend after refusing Neon standing or background roles including helpers of a background parent regardless of posture. Preserve exact first-input identities result attribution optional file-only results cached socket reads and native labels; report allocation before delivery through the existing backend owners.,
+#   comment=Start through the existing backend owners and launch stamps with unchanged socket defaults; an inline OpenCode memory seat can supply its doctrine first message directory metadata and preallocated native ids. Install doctrine through public instruction entries before exact first-input delivery and retain background admission and allocation receipts.,
 # ]
-def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
+def start_quick(*, agent: str, socket: str | None, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
                 parent_seat: str | None = None, helper: bool = False, force: bool = False,
                 lookup_conductor: bool = True, conductor_n: int | None = None,
@@ -2126,7 +2126,10 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                 default_row: str | None = None, attachment: str | None = None,
                 allow_gpt62: bool = False, line: str | None = None, allocated=None,
                 socket_result: bool = True, standing_role: str | None = None, socket_source=None,
-                map_levels: int | None = None) -> str:
+                map_levels: int | None = None, system_prompt: str | None = None,
+                first_message: str | Callable[[str], str] | None = None, directory: str | None = None,
+                extra_metadata: dict | None = None, session_id: str | None = None,
+                message_id: str | None = None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Both ids are the
     starter's own: the session id (new_session_id; the server creates the session under it) and the first message's,
@@ -2151,7 +2154,11 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     A worker never comes there.
     Dan's model ruling precedes admission; Kimi Code admission covers creation and the accepted first input.
     The host-only Neon alias uses start_quick_agy before any OpenCode agent/provider admission.
-    Optional allocated(session=…, socket=…, agent=…) records identity after creation and before delivery."""
+    Optional allocated(session=…, socket=…, agent=…) records identity after creation and before delivery.
+    An inline OpenCode seat supplies first_message instead of a socket job. Its system_prompt becomes an API-managed
+    instruction entry before delivery, its directory is the tool location, and native ids may be allocated by the
+    existing offer owner. Extra metadata carries that owner's kind and run facts; ordinary starts are unchanged."""
+    inline = first_message is not None
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if attachment is not None and not isinstance(attachment, str):
@@ -2197,8 +2204,9 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
         parent_seat, parent_program = parent
     if helper and not default_row:
         default_row = _HELPER_ROWS.get(parent_seat, "HELPER")
-    run_number = None if helper else SocketRunNumber(socket)
-    guard_socket(socket, force)
+    run_number = None if helper or inline else SocketRunNumber(socket)
+    if not inline:
+        guard_socket(socket, force)
     model_ref = parse_model_ref(model or agent_model(agent))
     embedded = model_ref.get("variant")
     if embedded and variant and embedded != variant:
@@ -2215,7 +2223,10 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     numbered = seat_number(program, cond, conductor_n)
     kind = "helper" if helper else "seat"
     facts: dict = {}
-    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True, run_number=run_number, facts=facts, role_read=not helper, socket_source=socket_source)}".strip()
+    detail = title if inline else socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper,
+                                               quick=True, run_number=run_number, facts=facts, role_read=not helper,
+                                               socket_source=socket_source)
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {detail or agent}".strip()
     if target is not None and not 0 < target <= 1:
         raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
     line = vocab.clean_line(line) or facts.get("line")
@@ -2224,22 +2235,38 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
                                       program=program, socket=socket, line=line, parent=parent_seat,
                                       conductor=numbered, quick=True, manager_session=manager_session()),
                           agent=agent, model=model_str, variant=variant, context_target=target)
-    wait_quick_mcp()
-    sid = new_session_id()
-    mid = new_message_id(time.time() * 1000)            # the input id, chosen before the send (P3 E1.3)
-    boundary, result_attachment = result_stamp(sid, socket, mid, attachment, socket_result=socket_result)
-    first = record_first_input(sid, "opencode", quick_prompt(sid=sid, socket=socket, program=program, helper=helper,
-                                                             map_handles=map_handles, attachment=result_attachment,
-                                                             map_levels=map_levels),
+    if extra_metadata:
+        meta.update(extra_metadata)
+    if directory is None:
+        wait_quick_mcp()
+    else:
+        wait_quick_mcp(directory=directory)
+    sid = session_id or new_session_id()
+    mid = message_id or new_message_id(time.time() * 1000)  # chosen before create and send
+    if inline:
+        boundary = None
+        text = first_message(sid) if callable(first_message) else first_message
+    else:
+        boundary, result_attachment = result_stamp(sid, socket, mid, attachment, socket_result=socket_result)
+        text = quick_prompt(sid=sid, socket=socket, program=program, helper=helper, map_handles=map_handles,
+                            attachment=result_attachment, map_levels=map_levels)
+    first = record_first_input(sid, "opencode", text,
                                send_stamp_for("launch", leg=1, socket=socket, line=line), socket=socket,
-                               message_id=mid, result_boundary=boundary)
+                               message_id=mid, result_boundary=boundary,
+                               **({"system_prompt": system_prompt, "directory": directory} if inline else {}))
     with oc_kimi_seats.launch_gate(model_ref, agent=agent, variant=variant):
-        code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta, directory=QUICK_DIR,
+        code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta,
+                                    directory=directory or QUICK_DIR,
                                     id=sid)
         if code != 200 or not isinstance(s, dict) or s.get("id") != sid:
             raise SystemExit(f"❌ creating the quick session → {code}: {str(s)[:300]}")
         if allocated is not None:
             allocated(session=sid, socket=socket, agent=agent)
+        if system_prompt is not None:
+            code, _ = oc_request("PUT", f"/api/experimental/session/{sid}/instructions/entries/memory-doctrine",
+                                 {"value": system_prompt})
+            if code != 204:
+                raise oc_backend.SeatError(f"❌ {sid}: memory doctrine was not installed ({code}); no input sent")
         print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(variant, agent)}) · "
               f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
         send(sid, first["text"], stamp=first["stamp"], id=first["message_id"])
@@ -2658,10 +2685,11 @@ def result_stamp(session: str, socket: str, input_id: str, attachment: str | Non
 #   id=oc-seat@record_first_input,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Persist the exact first input and its session/message ids before the send (fresh quick starts before creation). Every runtime's start that names a socket keeps its result boundary (P3 E1.3) in that same record; Antigravity requires the record before host contact; existing backend behavior stays unchanged.,
+#   comment=Persist the exact first input and native ids before creation or delivery; retain socket result boundaries and an inline memory seat's doctrine and directory for same-id recovery. Existing ordinary backend behavior stays unchanged.,
 # ]
 def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *, socket: str,
-                       message_id: str | None = None, result_boundary: dict | None = None) -> dict:
+                       message_id: str | None = None, result_boundary: dict | None = None,
+                       system_prompt: str | None = None, directory: str | None = None) -> dict:
     """Record one fresh start's first message before its session `sid` is created → the record, whose `message_id`
     is pinned here (new_message_id for OpenCode, a UUID for either native host backend), so the start sends exactly
     this message under exactly this id and a later finish_first_input can send the same. Written whole (a .part file,
@@ -2676,6 +2704,10 @@ def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *,
               "text": text, "stamp": stamp, "recorded_at": time.time()}
     if result_boundary is not None:
         record["result_boundary"] = result_boundary
+    if system_prompt is not None:
+        record["system_prompt"] = system_prompt
+    if directory is not None:
+        record["directory"] = directory
     path = first_input_path(sid)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2702,7 +2734,7 @@ def record_first_input(sid: str, backend: str, text: str, stamp: dict | None, *,
 #   id=oc-seat@finish_first_input,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Reconcile an interrupted fresh quick start on its recorded session and input UUID. Existing backend receipts and Antigravity durable receipts prevent a possible Send from being repeated; only an absent first admission may be finished.,
+#   comment=Reconcile an interrupted start on its recorded native input identity; present receipts prevent resend and an absent inline memory input reinstalls its recorded doctrine at its original directory before the existing send owner admits it.,
 # ]
 def finish_first_input(sid: str, *, host=None, out: Callable = print) -> dict:
     """Finish the first message of a session a fresh quick start created (start_quick, start_quick_claude), by the
@@ -2775,7 +2807,15 @@ def finish_first_input(sid: str, *, host=None, out: Callable = print) -> dict:
                 raise SystemExit(f"❌ {sid} has had another input, so its recorded first message would not be first: "
                                  "nothing sent")
             model = session.get("model") or {}
-            wait_quick_mcp()
+            if record.get("directory"):
+                wait_quick_mcp(directory=record["directory"])
+            else:
+                wait_quick_mcp()
+            if record.get("system_prompt") is not None:
+                code, _ = oc_request("PUT", f"/api/experimental/session/{sid}/instructions/entries/memory-doctrine",
+                                     {"value": record["system_prompt"]})
+                if code != 204:
+                    raise SystemExit(f"❌ {sid}: recorded memory doctrine was not installed ({code}); nothing sent")
             with oc_kimi_seats.launch_gate(model, agent=session.get("agent"), variant=model.get("variant")):
                 send(sid, text, stamp=stamp, id=mid)
             state, _ = confirm_prompt(sid, mid)

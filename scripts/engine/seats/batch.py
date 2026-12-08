@@ -996,11 +996,21 @@ def _reclaim_folder(offer_dir: Path | None) -> None:
         shutil.rmtree(offer_dir, ignore_errors=True)
 
 
+# @beacon[
+#   id=engine-seats-batch@_host_receipt,
+#   slice_labels=opc-desk-delivery,
+#   kind=ast,
+#   comment=Reconcile the claimed Desk offer by its exact Claude or OpenCode input receipt; pending or delivered native evidence accepts the offer while only positive absence permits withdrawal and read failures remain errors.,
+# ]
 def _host_receipt(session: str | None, first_input_uuid: str | None) -> str:
-    """Ask the Claude host for ``(session, first_input_uuid)``'s receipt → 'accepted' | 'absent' | 'error'."""
+    """Read the exact native input receipt on Claude or OpenCode; unread is never positive absence."""
     if not session or not first_input_uuid:
         return "absent"
     try:
+        if session.startswith("ses_"):
+            from oc_client import prompt_evidence
+            state, _ = prompt_evidence(session, first_input_uuid)
+            return "accepted" if state in ("pending", "delivered") else "absent" if state == "missing" else "error"
         import oc_claude
         from oc_backend import SeatError
         from claude_headless.errors import EXECUTION_NOT_FOUND

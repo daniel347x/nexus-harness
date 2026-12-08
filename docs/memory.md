@@ -12,6 +12,26 @@ and program modes. The complete command contract is spec [ap:UPUFQU] §10,
 not duplicated here. The Desk's standing permission is [ap:9CZAZP].
 The Slice Catalog topic is `opc-memory`.
 
+Memory seats accept a registered quick `agent` as well as the existing Claude
+`model` form. During the Claude crunch, `memory_seats` in
+`config/claude-crunch.json` chooses Grok 4.7 for the Desk and proxy; the user's
+`~/.config/opencode-companion/memory.json` overlay wins. Removing those choices
+returns to the committed Claude defaults, or set a seat's `agent` to `null` in
+the user overlay to use its `model`. GPT is not a Desk or proxy choice, and
+the existing Neon background exclusion remains.
+
+On OpenCode, `memory.seats.start_seat` uses `oc_seat.start_quick` with the same
+memory doctrine installed through the public instruction-entry API before its
+first input. Native session and input ids, run metadata and the existing
+first-input recovery record stay together. Proxy follow-ups use the existing
+steer and cross-backend seat wait owners; caller authorization reads native
+metadata and still limits a Desk to its own run. CLI starts pick up pushed
+code immediately. The resident engine needs `oc.sh engine restart` to load
+OpenCode receipt reconciliation for an interrupted Desk offer.
+For an isolated run, `OC_MEMORY_CONFIG=/absolute/overlay.json` selects another
+user overlay for that caller only; it can name a scratch index, state directory
+and Git repository without redirecting any other Desk run.
+
 ## Meaning search and historical questions
 
 All levels use Perplexity's contextual 9B at its native 2,048 dimensions in

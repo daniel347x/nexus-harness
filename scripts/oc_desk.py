@@ -348,7 +348,7 @@ def _with_engine_store(engine_store, fn):
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=desk run, the Desk's start (run inside the detached offer wrapper oc-desk-offer-<token>, P3 rev 2.6 §E3.1): validates a batch, accepts offered allocator own notices (sender_kind allocator, role:allocator) while keeping non-allocator role targets unaccepted, reads modes and Dan's recent Manager turns, allocates Desk-NNN, writes the run folder and starts one real fresh Desk seat with CAS offer tracking and lifetime_class job. Explicit dry run prints the first message and writes nothing.,
+#   comment=Start one Desk with existing batch validation modes conversation feed and CAS offer tracking; preallocate the selected backend's session and first-input ids before a claim and retain run metadata. Explicit dry run writes nothing.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
             engine_store=None, new_execution_id=None):
@@ -393,11 +393,10 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
     offer = None
     if offer_in is not None:
         if new_execution_id is None:
-            import oc_claude
-            eid = oc_claude.new_execution_id()
+            eid, first_input_uuid = seats.new_input_ids(cfg["seats"]["desk"].get("agent"))
         else:
             eid = new_execution_id()
-        first_input_uuid = str(uuid.uuid4())
+            first_input_uuid = str(uuid.uuid4())
         offer = {**offer_in, "run": run}
     run_record = {"format": "desk-run/1", "run": run, "desk": label, "session": eid, "state": "starting",
                   "batch": batch.get("batch"), "started_at": records.iso(), "finished_at": None, "items": items,
@@ -2390,7 +2389,7 @@ def proxy_answers(reply, round_, db, *, fresh_days=30, now_ms=None):
 #   id=opc-memory@desk_ask_proxy,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Starts one proxy for a run or follows up with a later Grill Me frontier waits or collects without resending then verifies the last YAML answers against their refs and the round bar; only the checked view returns to the Desk.,
+#   comment=Start or follow up the run's Grill Me proxy through the existing memory launcher and backend-neutral steer and seat wait owners; collect without resending then verify the final YAML against refs and the round bar before returning the checked view.,
 # ]
 def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=None, wait=None,
                   db=None, live_turns=None):
@@ -2423,11 +2422,24 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
                     run["proxy_session"] = receipt["execution_id"]
                 else:
                     with contextlib.redirect_stdout(io.StringIO()):
-                        (follow_up or oc_claude.follow_up)(run["proxy_session"], formats._dump(round_))
+                        if follow_up:
+                            follow_up(run["proxy_session"], formats._dump(round_))
+                        else:
+                            import oc_steer
+                            argv = ["--sid", run["proxy_session"], "--asks", "--force", "--no-reminder",
+                                    "--file", str(path / "rounds" / f"round-{round_['round']}.yaml")]
+                            code = asyncio.run(oc_steer.run(oc_steer.build_parser().parse_args(argv)))
+                            if code:
+                                raise oc_claude.SeatError(f"Proxy follow-up returned {code}.")
                 update_run(path, lambda cur: cur.update(proxy_session=run["proxy_session"],
                                                         proxy_round=run.get("proxy_round")))
             buf = []
-            rc = (wait or oc_claude.wait)(run["proxy_session"], max_s=args.max, result_text=buf, out=lambda *_: None)
+            if wait:
+                rc = wait(run["proxy_session"], max_s=args.max, result_text=buf, out=lambda *_: None)
+            else:
+                import oc_seat
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = oc_seat.wait_any(run["proxy_session"], max_s=args.max, result_text=buf)
         except oc_claude.SeatError as error:
             update_run(path, lambda cur: cur.update(state="failed", why=str(error)))
             print("Proxy could not start or continue: " + str(error))

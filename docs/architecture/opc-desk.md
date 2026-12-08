@@ -59,7 +59,7 @@ sequenceDiagram
   `confirm_offer` calls stay authorized. An `offering` child waits while alive up to `DESK_TIMEOUT` (120 s), or
   `DESK_CLAIM` (180 s) if it never wrote `started`; past that or on a dead wrapper without `exit`, it becomes
   `unknown` and the whole batch goes to the primary. A `claimed` child waits up to `DESK_TIMEOUT` from `claimed_at`;
-  if still live past that, the reconciler queries the Claude host receipt for `(session, first_input_uuid)`
+   if still live past that, the reconciler queries the native Claude or OpenCode receipt for `(session, first_input_uuid)`
   (accepted → promotes to `accepted`, stops the hung unit and removes the folder; else stops the hung unit by name
   and retains the folder). For an inactive/dead `claimed` wrapper, the reconciler queries the same host receipt
   (error waits without incrementing the absence count; two positive absences with the unit inactive CAS

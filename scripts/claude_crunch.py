@@ -10,6 +10,7 @@ there means "as before", and a failed read is an empty policy.
     seat_ladders         role ladders of the seat ladders page [ap:UM3CSW] replaced whole for the crunch
                          (`ladders`): the boom's seat choice then runs unchanged on them
     desk_reports_auto    false while a Desk finish starts no automatic report writer (`desk_reports_auto`)
+    memory_seats         temporary registered quick-agent choices below the memory user's overlay
 """
 from __future__ import annotations
 

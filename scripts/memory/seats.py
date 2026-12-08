@@ -1,4 +1,4 @@
-"""Launch the memory's three Claude seats without host or config changes (§8.2)."""
+"""Memory seats use the existing Claude or OpenCode quick-seat owner and native caller identity."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,29 +6,85 @@ from typing import Callable
 
 
 # @beacon[
+#   id=memory-seats@new_input_ids,
+#   slice_labels=opc-memory,opc-desk-delivery,
+#   kind=ast,
+#   comment=Preallocate the memory seat and first-input identities in the selected backend before an engine offer claim; use the existing native id generators without creating or sending anything.,
+# ]
+def new_input_ids(agent: str | None = None) -> tuple[str, str]:
+    """The offer owner and launcher use the same backend's native identity forms."""
+    import uuid
+    import time
+    import oc_backend
+    if agent and oc_backend.backend_for(agent) == "opencode":
+        from oc_seat import new_session_id
+        from oc_client import new_message_id
+        return new_session_id(), new_message_id(time.time() * 1000)
+    import oc_claude
+    return oc_claude.new_execution_id(), str(uuid.uuid4())
+
+
+# @beacon[
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Start a memory or daily-engine background seat from agents/memory/<kind>.md (resolved via published_source.latest_published_root(__file__) when repo_root is omitted) and native context with explicit model effort target and preallocated identity (and optional first-input message_uuid); refuse Neon before reading doctrine minting an identity or calling the backend.,
+#   comment=Start a memory seat with its live doctrine and run metadata through the existing Claude owner or registered OpenCode quick agent; preserve preallocated native ids caller attribution and context target. Neon background exclusion and Dan's no-GPT Desk ruling apply before launch effects.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
-               model: str, effort: str, context_target: float, extra_labels: dict | None = None,
+               model: str | None = None, effort: str | None = None, context_target: float = 0.65,
+               agent: str | None = None, extra_labels: dict | None = None,
                repo_root: Path | None = None, start: Callable | None = None,
                new_execution_id: Callable[[], str] | None = None,
                launch_choice: Callable | None = None,
-               message_uuid: str | None = None) -> dict:
-    """Return oc_claude.start's receipt unchanged; SeatError propagates.
+               message_uuid: str | None = None, quick_start: Callable | None = None) -> dict:
+    """Return the native launch identity; the existing starter owns admission and exact first input.
 
     A string first_message gets an id preface. A callable also receives that id
     so its own text can name it wherever useful (for example --parent-seat).
     All settings are arguments; this module never loads memory.config.
     """
     from background_seat_policy import check_launch
-    from oc_backend import SeatError
+    from oc_backend import SeatError, agent_front_matter, backend_for
     try:
-        check_launch(model=model, launcher=f"memory.{kind}")
+        check_launch(agent=agent, model=None if agent else model, launcher=f"memory.{kind}")
     except ValueError as error:
         raise SeatError(f"❌ {error}") from None
+    selected = agent_front_matter(agent).get("model") if agent else model
+    if kind in ("desk", "proxy") and selected:
+        from oc_client import parse_model_ref
+        ref = parse_model_ref(selected)
+        if ref["providerID"] == "openai" or ref["id"].startswith(("openai/", "gpt-")):
+            raise SeatError("❌ Dan forbids GPT for the Desk and its proxy; choose Grok or Kimi.")
+    if repo_root is not None:
+        root = Path(repo_root)
+    else:
+        from published_source import latest_published_root
+        root = latest_published_root(__file__)
+    system = (root / "agents" / "memory" / f"{kind}.md").read_text(encoding="utf-8")
+    if agent and backend_for(agent) == "opencode":
+        import oc_seat
+        eid, mid = new_input_ids(agent)
+        eid = new_execution_id() if new_execution_id is not None else eid
+        mid = message_uuid or mid
+        def prompt(sid):
+            body = first_message(sid) if callable(first_message) else first_message
+            return f"You are the {kind} (session {sid}).\n\n" + body
+        # No quick-worker socket job is substituted for the memory doctrine.
+        system = ("This is a memory seat, not an ordinary quick worker. The following doctrine is your role and "
+                  "your first message is your assignment; no Workflowy reporting socket is required.\n\n" + system +
+                  "\n\nUse your native context_status tool with no arguments. Run oc_* commands through "
+                  "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh. "
+                  "Your run folder is the working directory. Preserve normal word spacing in prose.")
+        try:
+            sid = (quick_start or oc_seat.start_quick)(
+                agent=agent, socket=None, title=(extra_labels or {}).get("desk") or f"Memory {kind}",
+                variant=effort, target=context_target, lookup_conductor=False, launcher=f"memory.{kind}",
+                default_row="MGR_TOOL", first_message=prompt, system_prompt=system, directory=str(run_dir),
+                session_id=eid, message_id=mid, socket_result=False,
+                extra_metadata={**(extra_labels or {}), "kind": kind, "memory_role": kind, "lifetime_class": "job"})
+        except SystemExit as error:
+            raise SeatError(str(error)) from error
+        return {"execution_id": sid, "message_uuid": mid}
     if start is None or new_execution_id is None or launch_choice is None:
         import oc_claude
         start = oc_claude.start if start is None else start
@@ -36,17 +92,11 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
         launch_choice = oc_claude.claude_launch_choice if launch_choice is None else launch_choice
     from claude_headless.context import RUNTIME
 
-    if repo_root is not None:
-        root = Path(repo_root)
-    else:
-        from published_source import latest_published_root
-        root = latest_published_root(__file__)
-    system = (root / "agents" / "memory" / f"{kind}.md").read_text(encoding="utf-8")
     system += "\n\n---\n\n" + RUNTIME
     eid = new_execution_id()
     body = first_message(eid) if callable(first_message) else first_message
     prompt = f"You are the {kind} (session {eid}).\n\n" + body
-    choice = launch_choice(model=model, variant=effort)
+    choice = launch_choice(model=selected, variant=effort)
     return start(model=choice["model"], effort=choice["effort"], system_prompt=system,
                  prompt=prompt, role="worker", cwd=str(run_dir), execution_id=eid,
                  context_target=context_target,
@@ -55,12 +105,18 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
                  **({"message_uuid": message_uuid} if message_uuid is not None else {}))
 
 
+# @beacon[
+#   id=memory-seats@caller_details,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Read the actual caller through the existing identity owner and its native labels or OpenCode metadata; preserve the Desk's own-run authorization and never infer a memory role from title text.,
+# ]
 def caller_details(*, identity_reader: Callable | None = None,
                    record_reader: Callable | None = None) -> dict:
     """Return {category, run, labels, identity} with exactly §8.2's category rule.
 
     The run label is exposed for desk rule's own-run check (§8.5). This is not a
-    second identity test: the existing caller reader and Claude labels decide.
+    second identity test: the existing caller reader and native launch facts decide.
     """
     if identity_reader is None:
         import oc_managers
@@ -71,12 +127,13 @@ def caller_details(*, identity_reader: Callable | None = None,
         category = "terminal"
     elif who.get("kind") == "manager":
         category = "manager"
-    elif who.get("backend") == "claude":
+    elif who.get("backend") in ("claude", "opencode"):
         if record_reader is None:
             import oc_managers
             record_reader = oc_managers.read_own
-        record = record_reader("claude", who["conversation"]) or {}
-        labels = record.get("labels") or {}
+        backend = who["backend"]
+        record = record_reader(backend, who["conversation"]) or {}
+        labels = record.get("metadata" if backend == "opencode" else "labels") or {}
         category = labels.get("kind") or "other"
     else:
         category = "other"
@@ -87,9 +144,9 @@ def caller_details(*, identity_reader: Callable | None = None,
 #   id=memory-seats@caller_category,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Returns terminal manager or a Claude caller's kind label and otherwise other using only the spec's caller-category rule.,
+#   comment=Return terminal manager or the native caller's launch kind through caller_details including OpenCode memory seats; retain other for missing role evidence.,
 # ]
 def caller_category(*, identity_reader: Callable | None = None,
                     record_reader: Callable | None = None) -> str:
-    """Return terminal, manager, Claude labels.kind, or other (§8.2)."""
+    """Return terminal, manager, native launch kind, or other (§8.2)."""
     return caller_details(identity_reader=identity_reader, record_reader=record_reader)["category"]

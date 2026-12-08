@@ -561,6 +561,38 @@ def test_proxy_round_start_follow_up_timeout_collect_and_saved_view(tmp_path, cf
                                 db=db, caller_details=caller("proxy")) == 1
 
 
+def test_proxy_default_owners_support_opencode_start_follow_up_and_wait(tmp_path, cfg, db, monkeypatch):
+    import oc_seat
+    directory, run, _ = launch(tmp_path, cfg)
+    round_ = {"round": 1, "bar": [1, 2], "program": "[ap:31RYU5]", "context": "Live or shadow?",
+              "questions": [{"n": 1, "q": "Bring it live?", "recommended": "Yes."}]}
+    file = directory / "rounds/round-1.yaml"
+    file.write_text(formats._dump(round_))
+    follows, waits = [], []
+    monkeypatch.setattr(oc_desk.seats, "start_seat", lambda *a, **k: {"execution_id": "ses_proxy"})
+    async def steer(ns):
+        follows.append(ns)
+        return 0
+    monkeypatch.setattr(oc_steer, "run", steer)
+    def wait(sid, *, result_text, **kw):
+        waits.append(sid)
+        result_text.append("```yaml\n" + formats._dump({"answers": [{
+            "n": 1, "status": "answered", "answer": "Bring it live.", "quote": WORDS, "ref": REF}]}) + "```")
+        return 0
+    monkeypatch.setattr(oc_seat, "wait_any", wait)
+    def call(file):
+        return oc_desk.cmd_ask_proxy(args("ask-proxy", "--run", run["run"], "--round-file", str(file)),
+            cfg, db=db, live_turns=lambda *a, **kw: [], caller_details=caller("desk", run["run"]))
+    assert call(file) == 0
+    round_["round"] = 2
+    file = directory / "rounds/round-2.yaml"
+    file.write_text(formats._dump(round_))
+    assert call(file) == 0
+    assert waits == ["ses_proxy", "ses_proxy"]
+    assert len(follows) == 1 and follows[0].sid == "ses_proxy"
+    assert follows[0].file == str(file) and follows[0].no_reminder
+
+
 def test_rule_send_failure_is_recorded_without_retry(tmp_path, cfg, db, draft):
     directory, run, _ = launch(tmp_path, cfg)
     file = write_draft(directory, run, draft)

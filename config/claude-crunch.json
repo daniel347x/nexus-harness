@@ -12,5 +12,9 @@
       "last_resort": []
     }
   },
-  "desk_reports_auto": false
+  "desk_reports_auto": false,
+  "memory_seats": {
+    "desk": {"agent": "quick-grok47sub-xhigh", "effort": "xhigh"},
+    "proxy": {"agent": "quick-grok47sub-high", "effort": "high"}
+  }
 }
