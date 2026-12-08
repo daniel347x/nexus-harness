@@ -16,8 +16,9 @@ emits, its hook events, settings keys, tool names and command-line flags. Paths 
 ## 1. The environment each process gets
 
 A service's environment is fixed when it starts and held until its next restart. A native child's
-environment is built from its service's at each launch. No process here builds an environment
-from named sources: each one copies its caller's and removes names it has been taught.
+environment is built from its service's at each launch. No service and no production session
+launch builds its environment from named sources: each copies its caller's and removes names it
+has been taught. A few probes do build theirs from named names (1.1).
 
 ```mermaid
 flowchart TB
@@ -101,13 +102,16 @@ kept and passed on.
 | `_CLAUDE_PARENT_ENV_NAMES`, `_OPENCODE_PARENT_ENV_NAMES`, joined as `_PARENT_SESSION_ENV_NAMES` | `claude_headless/launch.py` | The same Claude context names; OpenCode's shell markers and its stale handoff ticket | `sanitize_environment` (Claude children, `claude auth` calls, `host.subscription_preflight`), `antigravity.build_launch`, `Runtime.quota_read`, `rules.unreviewed_envelope_names` |
 | `_REMOVED_ENV_NAMES`, `_REMOVED_ENV_PREFIXES`, `_REMOVED_ENV_SUFFIXES` | `launch.py` | The binding names, the shell adapter's names, auth, provider, base-URL, minimal-mode, budget and turn caps | `sanitize_environment`; `_load_profile` refuses a profile that carries one |
 | `ENVELOPE_REVIEWED_PROFILE_KEYS`, `ENVELOPE_REVIEWED_PROFILE_ENV`, `ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV`, `ENVELOPE_FEATURE_GATE_NAMESPACES` | `launch.py` | The settings keys and environment names reviewed as starting no hidden work; the four namespaces (`CLAUDE_`, `ANTHROPIC_`, `ENABLE_`, `DISABLE_`) whose unreviewed names count as unknown | `collector_envelope`, `rules.unreviewed_envelope_names` |
-| Seven Google and Gemini key names, written three times | `antigravity.build_launch` (inline), `antigravity._QUOTA_STRIP_ENV`, `oc_usage_neon._native_command` (inline) | API-key and base-URL overrides | the Neon launch; the host's and the command line's `agy usage` |
+| Seven Google and Gemini key names, written twice | `antigravity.build_launch` (inline) and `antigravity._QUOTA_STRIP_ENV` | API-key and base-URL overrides | the Neon launch; the host's `agy usage` (`Runtime.quota_read`), which the command line reaches only through the host verb (`oc_usage_neon._native_command` starts no `agy`) |
 | `_STRIPPED_ENV_PREFIXES` | `claude_headless/census.py` | `AGY_CONTEXT_`, `CC_CONTEXT_` | `_child_env`, for the census child |
 | `_clear_caller_session_env` | `scripts/conftest.py` | Three caller-identity names and every `AGY_CONTEXT_*` | the test suite's doorbell fixture |
 
-`SESSION_IDENTITY_ENV` and `_PARENT_SESSION_ENV_NAMES` overlap on the Claude names and differ on
-the rest. Neither names an `ANTIGRAVITY_*` or `AGY_*` name, so a restart run from a Neon session's
-shell passes that session's context through both.
+`SESSION_IDENTITY_ENV` and `_PARENT_SESSION_ENV_NAMES` write the Claude names twice and differ on
+the rest. `scripts/test_service_env.py` fails when a Claude parent name or a `CC_CONTEXT_*` name is
+missing from the service list; nothing ties either list to what a runtime actually sets. Neither
+names an `ANTIGRAVITY_*` or `AGY_*` name, so a restart run from a Neon session's shell passes that
+session's context, its `AGY_CONTEXT_*` binding included, through both. `sanitize_environment` then
+keeps that binding in every Claude child; only `antigravity.build_launch` removes it.
 
 ### 1.3 What a native child is given
 
@@ -167,8 +171,9 @@ flowchart LR
 | | OpenCode | Claude Code | Antigravity |
 |---|---|---|---|
 | Wrapper | `oc_upgrade.sh` with `oc_upgrade_checks.py` | `claude_version.sh` → `claude_version.py`: `status`, `mark-good`, `unmark`, `rollback`, `freeze`, `unfreeze`. It has no `update` and no `check`: the install is a bare `claude install VERSION`. | None. |
-| Checked before the new version runs | The contract rows (`UP-…`, `WR-…`), every one read from the target's source and its OpenAPI file as text; `probe_candidate_config` on the new binary | Nothing | Nothing: it has already replaced itself |
-| Checked after | The smoke; by hand `oc.sh cache_check`, `mcp_silence_test`, `prose_probe` | At the first launch after the launcher's target changes, the host re-proves two capabilities for that binary identity (path, size, modification time): `Host.prove_stdio` (the channel transport) and `Host.prove_fork_notice` (a fork's source-alive notice). By hand: a quick seat, a fork, a steer, the root-search and delete guards. | `antigravity.check_login_structure` on the first generation of a version this host run has not checked (also `oc.sh neon_switch check`): the login file's key names, the enrolled account, the binary's program name |
+| Checked before it is installed | The contract rows (`UP-…`, `WR-…`), every one read from the target's source and its OpenAPI file as text. Nothing runs the candidate. | Nothing | Nothing: it has already replaced itself |
+| First run, and what is checked before it carries production work | After the install, before the service is replaced: `probe_candidate_config` starts the new binary on a throwaway server. A config or plugin it rejects refuses the restart; the old server keeps running while the new binary is already on disk. | Under the launch lock, before the first generation on a changed binary identity, `Host.prove_stdio` runs the new binary in a credential-free probe (`Host.prove_fork_notice` before a fork). Whatever the verdict, that generation then starts on the new binary. | Nothing: its first run is a production frontend or the host's `agy usage` |
+| Checked once it is in production | The smoke; by hand `oc.sh cache_check`, `mcp_silence_test`, `prose_probe` | Each generation proves itself: the launch preflight, the `initialize` and effective-settings readback that `rules.collection_refusal` requires, and `NativeSession.root_search_witness` (was the hook called for a `Bash`, `Grep` or `Glob` call). By hand: a quick seat, a fork, a steer, the root-search and delete guards. | Each launch requires the `systemPrompt.append` capability. After the first `initialize` reply of a version this host run has not checked, `antigravity.check_login_structure` (also `oc.sh neon_switch check`): the login file's key names, the enrolled account, the binary's program name |
 | A red check | Refuses the upgrade unless `--force`; a red smoke warns | A failed proof falls back to pipes and raises one warning incident (`Host.warn_stdio`); it refuses nothing | Shown in `health.lifecycle.neon.login_check`, which nothing reads. Separately, the start gate refuses a launch whose login account it cannot identify. |
 | Rollback | `oc_upgrade.sh --rollback` (within a major, or `--binary` with a kept copy) | `claude_version.sh rollback`: freezes updates, repoints the launcher to a version marked good | None |
 | Updates by itself | No, as deployed: it moves only when `oc_upgrade.sh` runs | Only from the interactive UI, which the headless host never runs | Yes |
@@ -225,9 +230,10 @@ flowchart TB
     WQ -->|"collection_refused: close the session, or tell its owner"| BATCH["The owner is told, or the session is closed.<br/>A card for Dan, and the 24-hour rule, go to the inbox's 15-minute batch"]
     I2 --> HL["health.lifecycle: past_grace, causes_open"]
 
-    CHECK["Engine minute check, claude-host row (oc_engine.answer):<br/>counts overdue sessions only among collection-eligible rows"]
+    CHECK["Engine minute check, claude-host row (oc_engine.answer), one live inventory.<br/>Leaks: unowned processes, eligible sessions overdue for collection, and<br/>ineligible sessions settled past their threshold with no blocker,<br/>named with their top two collection_refusal reasons"]
+    I2 -->|"each row's collection_refusal"| CHECK
     HL -.->|"not read"| CHECK
-    CHECK --> SEND["oc_engine.send → oc_steer.run_manager under the Engine check label<br/>config/delivery.toml: at once, straight to the primary Manager"]
+    CHECK -->|"at CLAUDE_PROCESS_EXCESS leaks, and again at each further step"| SEND["oc_engine.send → oc_steer.run_manager under the Engine check label<br/>config/delivery.toml: at once, straight to the primary Manager"]
 
     BAR["Manager App title bar: compact amber items beside the pane toggles,<br/>each expanding into an overlay (/m: rows in the phone warning strip)<br/>💾 backup-warning.js over GET /api/backup/status · ↻ page-source.js over stamped meta tags"]
     WQ -.->|"no path"| BAR
@@ -241,9 +247,13 @@ flowchart TB
 - **The watch queue** gives `envelope_unreviewed` the default `todo`, with no term
   (`watch.DEFAULTS`, `watch.NO_TERM`), so it is never reopened or escalated.
 - **The minute check** is drawn in `opc-engine-check.md`. It runs from a systemd timer outside the
-  host and the keeper, and its send goes at once to the primary Manager. Its Claude row skips
-  every row the host reports as not collection-eligible, so sessions held by a refusal are not
-  counted. It reads no item, no `health.lifecycle` key and no version.
+  host and the keeper, and its send goes at once to the primary Manager. Its Claude row reads one
+  live inventory and counts as leaks the unowned processes, the eligible sessions overdue for
+  collection, and the ineligible sessions that have settled past their threshold and one cadence
+  with no settlement blocker, naming the top two `collection_refusal` reasons. So an unknown that
+  refuses collection is counted once the sessions it holds have outstayed their grace, and told
+  when the leaks reach `CLAUDE_PROCESS_EXCESS`. It reads no item, no `health.lifecycle` key and no
+  version, and an unknown that refuses nothing never reaches it.
 - **The delivery table** (`config/delivery.toml`, `engine/seats/policy.py`) sends a notice at once
   only for a sender in the closed list `NOTICE_SENDERS` that a row names. It is drawn in
   `opc-desk.md`.
@@ -260,8 +270,13 @@ flowchart TB
   unknown to every list until someone adds it to each one, in two files that must agree.
 - **The removal is by exact name, and one runtime's family is missing.** `CLAUDE*` names are
   removed one at a time; `ANTIGRAVITY_*` and `AGY_*` (other than the binding) are never removed.
-- **An unknown is quiet.** The strongest signal today is a to-do that nothing escalates, or one
-  item per session with no fleet-wide count. Several unknowns leave no trace at all.
+- **An unknown is quiet until it strands sessions.** An unreviewed name is a to-do that nothing
+  escalates. An unknown that refuses collection is one item per session, and reaches the Manager
+  at once only as the minute check's leak count, after those sessions have outstayed their grace
+  and number `CLAUDE_PROCESS_EXCESS`. Several unknowns leave no trace at all.
+- **A recorded unknown subtype is not re-judged.** An unreviewed name in a stored envelope is
+  judged again against today's lists on every pass; a subtype once written to a session's
+  `unknown_system_subtypes` refuses that session whatever the reader has learned since.
 - **Two runtimes are updated with no check of their names or vocabulary.** After a Claude Code
   update the host re-proves two capabilities and nothing else; the rest is real work. Antigravity
   updates itself and only its login file's shape is looked at, in a result nothing reads.
