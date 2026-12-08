@@ -34,6 +34,9 @@ STALL_BUSY = 10800     # stalled:own_turn while a turn is in progress or backgro
 PAST_GRACE_SLACK = 300
 FINAL_S = 172800       # the collector's final bound, with no native boundary, no hold and not a Manager
 WRITER_STALL_MS = {'host_claude': 10000, 'host_neon': 10000, 'engine': 30000}  # by store.kind: an older tick reads unknown
+# Set from committed Measurement M9 verdict (docs/measurements/host-reaper/m9-neon-bg-prompt.json; P2 §7 M9).
+# Initially True in scratch-probe mode on branch 2250HK/h4-1 until M9 commits its verdict.
+NEON_BG_PROMPT_SUPPORTED = True
 
 DECIDER_KINDS = ('collector', 'keeper', 'watch_seat', 'manager', 'dan', 'history', 'session', 'unknown')
 HOLD_CLASSES = ('tenure', 'base', 'stays')
@@ -60,7 +63,7 @@ FINISHED_BY = (None, 'reply', 'rpc_bound', 'sigterm', 'sigkill', 'natural_exit',
 STATE_GROUPS = ('process', 'turn', 'episode', 'work', 'schedule')
 IDENTITY_KEYS = ('program', 'socket', 'parent', 'role', 'agent')
 SEND_CODES = ('forgotten', 'closing', 'unknown', 'account_unknown', 'not_ready', 'own_turn', 'pending_input',
-              'wake_due', 'retry')
+              'wake_due', 'retry', 'bg_rpc_open', 'episode_open')
 CLOSE_CODES = ('card_behind', 'gone', 'closing', 'owner_uncertain', 'not_ready', 'own_turn', 'pending_input',
                'wake_due', 'retry', 'work_unknown', 'schedule', 'schedule_unknown', 'advisory', 'class_unknown',
                'never_started', 'held', 'not_settled', 'grace')
@@ -278,9 +281,11 @@ def _turn(given):
 
 def _episode(given):
     given = given if isinstance(given, dict) else {}
+    consumed = given.get('consumed')
     return {'state': _one_of('episode.state', given.get('state', 'unknown'), EPISODE_STATES),
             'input': _text(given.get('input')),
-            'outcome': _one_of('episode.outcome', given.get('outcome'), OUTCOMES)}
+            'outcome': _one_of('episode.outcome', given.get('outcome'), OUTCOMES),
+            'consumed': consumed if type(consumed) is bool else None}
 
 
 def _capped(group, name, rows, normalize):
@@ -306,9 +311,15 @@ def _work(given):
     advisories = given.get('advisories') or []
     if not isinstance(advisories, list) or not all(isinstance(code, str) and code for code in advisories):
         raise ValueError('card/1 work.advisories is a list of codes')
+    pending = _count(given.get('pending_inputs'))
+    raw_unconsumed = given.get('unconsumed_inputs') if 'unconsumed_inputs' in given else None
+    unconsumed = (_count(raw_unconsumed)
+                  if type(raw_unconsumed) is int and raw_unconsumed >= 0 else pending)
     work.update({'running': _count(given.get('running')),
                  'wake': _one_of('work.wake', given.get('wake', 'unknown'), WAKES),
-                 'pending_inputs': _count(given.get('pending_inputs')), 'retry': given.get('retry') is True,
+                 'pending_inputs': pending,
+                 'unconsumed_inputs': unconsumed,
+                 'retry': given.get('retry') is True,
                  'recovery': given.get('recovery') is True,
                  'native_idle': native_idle if native_idle in (True, False) else None,
                  'advisories': list(advisories)})
@@ -619,18 +630,22 @@ def phase_reasons(card):
 #   id=opc@session_card.may_send,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Send admission over card/1; background work admits a Send only when the episode is closed (rule 5 refuses own_turn while it is open, as for a Neon session whose outer ACP prompt is still unanswered during a background wait); a closed Neon session with no stamped account is never resumed, while recorded launch-blocked or launch-failed faults refuse input without refusing an operator close.,
+#   comment=Sole only_if_idle Send admission over card/1 for Claude and Neon; separates own_turn, turn unknown, bg_rpc_open (or M9-A bg-wait admission when prior inputs are consumed) and episode_open; strictly pre-input.,
 # ]
-def may_send(card, *, only_if_idle=True):
-    """``{ok, code, resume}``: may an input be sent now (§3.3)? ``code`` is ``SendBusy``'s (``not_ready``,
-    ``own_turn``, ``pending_input``, ``wake_due``, ``retry``, ``unknown``) or ``closing`` / ``forgotten`` /
-    ``account_unknown``; ``resume`` is true when the next input resumes a new generation of a closed session. A closed
-    Neon session with no stamped account answers ``account_unknown`` and is never resumed (rev 2.5 §3.3 rule 3).
-    Background tasks admit a Send when the episode is closed; an open episode (for Neon, an unanswered outer ACP prompt,
-    which can span a background wait) answers ``own_turn``. Recorded launch faults refuse Send only; neither close predicate nor the settled
-    clock reads those faults."""
+def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
+    """``{ok, code, resume}``: sole ``only_if_idle`` Send admission predicate over ``card/1`` for Claude and Neon
+    (P2 rev 2.7 §3.3). ``code`` is in ``SEND_CODES`` (``not_ready``, ``own_turn``, ``pending_input``, ``wake_due``,
+    ``retry``, ``unknown``, ``bg_rpc_open``, ``episode_open``, ``closing``, ``forgotten``, ``account_unknown``);
+    ``resume`` is true when the next input resumes a new generation of a closed session. Every refusal is strictly
+    pre-input (zero bytes written to the runtime before refusal). Background tasks admit a Send when ``turn.state``
+    is ``idle`` and no earlier input is unconsumed (directly on Claude/OpenCode and on Neon under M9-A; under M9-B
+    Neon refuses open background-wait RPCs truthfully as ``bg_rpc_open``)."""
+    if bg_prompt_supported is None:
+        bg_prompt_supported = NEON_BG_PROMPT_SUPPORTED
+
     def no(code):
         return {'ok': False, 'code': code, 'resume': False}
+
     if isinstance(card, dict) and card.get('forgotten'):
         return no('forgotten')
     if _get(card, 'close', 'state') == 'closing':
@@ -650,15 +665,41 @@ def may_send(card, *, only_if_idle=True):
     if process in ('starting', 'draining', 'unknown') or _get(card, 'process', 'ready') is not True:
         return no('not_ready')
     if only_if_idle:
-        if _get(card, 'turn', 'state') != 'idle' or _get(card, 'episode', 'state') == 'open':
+        turn_state = _get(card, 'turn', 'state')
+        episode = card.get('episode') if isinstance(card.get('episode'), dict) else {}
+        episode_state = episode.get('state')
+        work = card.get('work') if isinstance(card.get('work'), dict) else {}
+        pending = _count(work.get('pending_inputs'))
+        raw_unconsumed = work.get('unconsumed_inputs') if 'unconsumed_inputs' in work else None
+        unconsumed = (_count(raw_unconsumed)
+                      if type(raw_unconsumed) is int and raw_unconsumed >= 0 else pending)
+        # Rule 5: active model turn only.
+        if turn_state == 'in_progress':
             return no('own_turn')
-        if _count(_get(card, 'work', 'pending_inputs')) > 0:
+        # Rule 5a: unknown turn state.
+        if turn_state == 'unknown':
+            return no('unknown')
+        # Rule 5b: idle turn with an open episode.
+        if turn_state == 'idle' and episode_state == 'open':
+            if unconsumed > 0 or episode.get('consumed') is False:
+                return no('pending_input')
+            if _count(work.get('running')) > 0 or work.get('native_idle') is False:
+                if card.get('runtime') == 'neon' and not bg_prompt_supported:
+                    return no('bg_rpc_open')
+                # Admitted past rules 5b and 6; rules 7 (wake_due), 8 (retry), and 9 (wake unknown) still apply.
+            else:
+                return no('episode_open')
+        # Rule 6: unconsumed inputs, or non-open episode with pending inputs.
+        if unconsumed > 0 or (episode_state != 'open' and pending > 0):
             return no('pending_input')
-        if _get(card, 'work', 'wake') == 'pending':
+        # Rule 7: due wake-up turn.
+        if work.get('wake') == 'pending':
             return no('wake_due')
-        if _get(card, 'work', 'retry'):
+        # Rule 8: unsettled native retry.
+        if work.get('retry'):
             return no('retry')
-        if _get(card, 'turn', 'state') == 'unknown' or _get(card, 'work', 'wake') == 'unknown':
+        # Rule 9: unknown wake state.
+        if work.get('wake') == 'unknown':
             return no('unknown')
     return {'ok': True, 'code': None, 'resume': False}
 

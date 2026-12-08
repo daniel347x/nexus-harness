@@ -50,7 +50,7 @@ def _forgotten(record):
 #   id=opc@card_writer.claude_card,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The one Claude writer of card/1 from stored facts: map settlement holds and advisories, the current input's last_outcome and record-only attention faults; faults never add a work hold, and a proved-gone process keeps only what outlives it.,
+#   comment=The one Claude writer of card/1 from stored facts: map settlement holds and advisories, emit additive episode.consumed and work.unconsumed_inputs (P2 rev 2.7), keep turn.state idle after primary_turn_open=False background waits, map last_outcome and record-only attention faults, and keep only what outlives a proved-gone process.,
 # ]
 def claude_card(record, *, live):
     """``card/1`` for one Claude session record. ``live`` is the Catalog's live fields, ``(resident, settled_at,
@@ -87,7 +87,8 @@ def claude_card(record, *, live):
         process['released'] = release.get('released_at') is not None  # the release checklist (H2.3); null while alive
     turn ={'state': 'idle', 'started_by': None,
             'boundary_at': {'mono': None, 'boot_id': None, 'at': record.get('last_activity_at')}}
-    work = {'coverage': 'complete', 'tasks': [], 'running': 0, 'wake': 'none', 'pending_inputs': 0, 'retry': False,
+    work = {'coverage': 'complete', 'tasks': [], 'running': 0, 'wake': 'none', 'pending_inputs': 0,
+            'unconsumed_inputs': 0, 'retry': False,
             'recovery': 'pending_recovery' in codes, 'native_idle': None, 'advisories': []}
     faults = ([{'code': 'infrastructure_error', 'detail': str(record['infrastructure_error'])}]
               if 'infrastructure_error' in codes else [])
@@ -108,6 +109,7 @@ def claude_card(record, *, live):
     if gone:
         process['state'] = 'absent'
         work['pending_inputs'] = _length(record.get('pending_message_uuids'))
+        work['unconsumed_inputs'] = work['pending_inputs']
     else:
         operator = {code for code, _text, _advisory in _settlement_holds(record, automatic=False)}
         advisories = [code for code in codes if code not in operator and code not in _STATED]
@@ -122,6 +124,7 @@ def claude_card(record, *, live):
             process['state'] = 'alive'
         process['ready'] = not ({'transport_not_ready', 'infrastructure_error'} & mapped)
         work['pending_inputs'] = sum(_length(record.get(code)) for code in _PENDING if code in mapped)
+        work['unconsumed_inputs'] = work['pending_inputs']
         work['retry'] = 'native_retry_active' in mapped
         if 'background_tasks' in mapped:
             work['tasks'] = _tasks(record)
@@ -129,9 +132,9 @@ def claude_card(record, *, live):
         if {'background_unsettled', 'background_level_unknown', 'protocol_attention'} & mapped:
             work['coverage'] = 'unknown'
         work['wake'] = 'pending' if 'native_wake_pending' in mapped else 'none'
-        if 'native_turn_active' in mapped:
+        if 'native_turn_active' in mapped and record.get('primary_turn_open') is not False:
             turn['state'] = 'in_progress'
-        elif 'native_not_idle' in mapped:
+        elif 'native_not_idle' in mapped and 'native_turn_active' not in mapped:
             turn['state'] = 'unknown'
         if native == 'idle':
             work['native_idle'] = True
@@ -144,14 +147,16 @@ def claude_card(record, *, live):
             process['state'] = 'unknown'
 
     if record.get('primary_turn_open') is True:
-        episode = {'state': 'open', 'input': record.get('last_input_uuid'), 'outcome': None}
+        episode = {'state': 'open', 'input': record.get('last_input_uuid'), 'outcome': None,
+                   'consumed': not bool(record.get('pending_message_uuids'))}
     elif record.get('last_input_uuid'):
         last = record.get('last_outcome') or {}
         outcome = last.get('outcome') if last.get('input') == record['last_input_uuid'] else None
         episode = {'state': 'closed', 'input': record['last_input_uuid'],
-                   'outcome': outcome if outcome in ('succeeded', 'failed', 'interrupted') else 'unknown'}
+                   'outcome': outcome if outcome in ('succeeded', 'failed', 'interrupted') else 'unknown',
+                   'consumed': None}
     else:
-        episode = {'state': 'none', 'input': None, 'outcome': None}
+        episode = {'state': 'none', 'input': None, 'outcome': None, 'consumed': None}
     since = record.get('settled_since')
     settled_since = ({'mono': since, 'boot_id': boot_id, 'at': settled_at}
                      if type(since) in (int, float) and not isinstance(since, bool) else None)
@@ -207,7 +212,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon, from the stored execution and current generation source: rev 2.6 process.state, turn.state from own_turn alone, stamped account, positive end_turn episode outcomes with inherited-input unknown, shared never_turned_record native_idle guard, permanent-over-transient observation_pending dominance, whole witness/census absence proof, per-generation release, schedule coverage, and choices_unverified/delivery_incomplete faults without a file or clock read.,
+#   comment=The one writer of card/1 for Neon from stored execution and source (zero DB reads): emits additive episode.consumed and work.unconsumed_inputs (fail-closed on pre-H4 records, P2 rev 2.7), multi-RPC active_responses, turn.state from own_turn alone, stamped account, positive end_turn outcomes, shared never_turned_record guard, permanent-over-transient observation_pending, absence proof, release, schedule coverage, and delivery faults.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5, rev 2.6), never observe, reconcile or decide a phase.
@@ -263,6 +268,16 @@ def neon_card(record, *, source, delivery=None):
                   'idle' if record.get('own_turn') == 'idle' else 'unknown')
     pending = list(dict.fromkeys([*(record.get('pending_inputs') or ()),
                                   *(record.get('pending_message_uuids') or ())]))
+    raw_unconsumed = record.get('unconsumed_inputs')
+    if isinstance(raw_unconsumed, list):
+        unconsumed = list(dict.fromkeys([*raw_unconsumed, *(record.get('pending_message_uuids') or ())]))
+        unconsumed_count = len(unconsumed)
+        episode_consumed = (unconsumed_count == 0)
+    else:
+        unconsumed_count = len(pending)
+        episode_consumed = False  # Fail closed on pre-H4 records lacking unconsumed_inputs (C2/C6).
+    active_responses = record.get('active_responses')
+    has_active_rpc = bool(isinstance(active_responses, dict) and active_responses) or bool(record.get('active_response'))
     final_response = record.get('final_response')
     positive_final = isinstance(final_response, dict) and final_response.get('stopReason') == 'end_turn'
     current = record.get('last_input_uuid')
@@ -271,14 +286,16 @@ def neon_card(record, *, source, delivery=None):
     inherited_input = bool(current and prev_entry is not None and current == prev_entry.get('last_input_uuid'))
     outcome = ('interrupted' if error and error['category'] == 'interrupted' else
                'failed' if error or not positive_final else 'succeeded')
-    if record.get('active_response') or pending:
-        episode = {'state': 'open', 'input': current or (pending[0] if pending else None), 'outcome': None}
+    if has_active_rpc or pending:
+        episode = {'state': 'open', 'input': current or (pending[0] if pending else None),
+                   'outcome': None, 'consumed': episode_consumed}
     elif current:
-        episode = {'state': 'closed', 'input': current, 'outcome': 'unknown' if inherited_input else outcome}
+        episode = {'state': 'closed', 'input': current,
+                   'outcome': 'unknown' if inherited_input else outcome, 'consumed': None}
     elif positive_final:
-        episode = {'state': 'closed', 'input': None, 'outcome': outcome}
+        episode = {'state': 'closed', 'input': None, 'outcome': outcome, 'consumed': None}
     else:
-        episode = {'state': 'none', 'input': None, 'outcome': None}
+        episode = {'state': 'none', 'input': None, 'outcome': None, 'consumed': None}
 
     tasks = record.get('tasks') or {}
     task_items = []
@@ -295,7 +312,8 @@ def neon_card(record, *, source, delivery=None):
             'running': running_tasks,
             'wake': 'pending' if record.get('wake_pending') is True else
                     'none' if record.get('wake_pending') is False else 'unknown',
-            'pending_inputs': len(pending), 'retry': bool(record.get('native_retry_active')),
+            'pending_inputs': len(pending), 'unconsumed_inputs': unconsumed_count,
+            'retry': bool(record.get('native_retry_active')),
             'recovery': False, 'native_idle': native_idle, 'advisories': []}
     unknown = []
     if episode['outcome'] == 'unknown':

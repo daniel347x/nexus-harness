@@ -834,6 +834,8 @@ def _scan_schedule_prefix(path, sid):
 _IDLE_BLOCKER_DETAIL = {
     'not_ready': 'native frontend is not ready',
     'own_turn': 'the native session is working on its own turn',
+    'bg_rpc_open': 'the native session is idle in a background wait, but its outer ACP prompt is still open; send cannot enter until fully idle',
+    'episode_open': 'the previous turn ended, but its prompt response has not closed yet',
     'pending_input': 'an earlier input is still unresolved',
     'wake_due': 'a background task or wake-up turn is unsettled',
     'retry': 'native retry unsettled',
@@ -849,13 +851,89 @@ _IDLE_BLOCKER_DETAIL = {
 }
 
 
+def _has_running_task(record):
+    """True when any recorded task in ``record['tasks']['items']`` is still running."""
+    tasks = record.get('tasks')
+    items = tasks.get('items') if isinstance(tasks, dict) else None
+    if not isinstance(items, list):
+        return False
+    return any(
+        isinstance(t, dict)
+        and str(t.get('state', 'running')).strip().lower() not in _TERMINAL_TASK_STATES
+        and str(t.get('state', 'running')).strip().lower() != 'ended'
+        for t in items
+    )
+
+
+def _stdin_is_open(process):
+    """True iff ``process`` is alive with an open writable stdin transport (channels.Input or StreamWriter)."""
+    if process is None or getattr(process, 'returncode', None) is not None:
+        return False
+    stdin = getattr(process, 'stdin', None)
+    if stdin is None:
+        return False
+    if getattr(stdin, 'closed', False):
+        return False
+    is_closing = getattr(stdin, 'is_closing', None)
+    if callable(is_closing):
+        return not is_closing()
+    if hasattr(stdin, 'writer'):
+        writer = stdin.writer
+        if writer is None:
+            return False
+        w_closing = getattr(writer, 'is_closing', None)
+        return not (callable(w_closing) and w_closing())
+    return True
+
+
+def _is_terminal_prewrite_refusal(receipt):
+    """Terminal pre-write-refused receipt excluded from pending_inputs / unconsumed_inputs (P2 §5.3 rule 4)."""
+    return (isinstance(receipt, dict)
+            and receipt.get('status') in ('not admitted', 'never written')
+            and not receipt.get('write_intent'))
+
+
+def _ensure_active_responses(record):
+    """Return ``record['active_responses']`` dict, migrating legacy scalar ``active_response`` in place if needed."""
+    active = record.get('active_responses')
+    if isinstance(active, dict):
+        return active
+    active = {}
+    legacy_id = record.get('active_response')
+    if isinstance(legacy_id, str) and legacy_id:
+        seq = record.get('latest_prompt_seq')
+        if type(seq) is not int or seq < 1:
+            seq = 1
+            record['latest_prompt_seq'] = seq
+        active[legacy_id] = {
+            'message_uuid': record.get('last_input_uuid'),
+            'seq': seq,
+            'admitted_at': record.get('last_input_at') or 0.0,
+            'hook_baseline': dict(record.get('prompt_hook_baseline') or {}),
+        }
+    record['active_responses'] = active
+    return active
+
+
+def _sync_active_mirrors(record):
+    """Maintain C18 rollback mirrors: scalar ``active_response`` (newest by seq) and ``prompt_hook_baseline`` (earliest)."""
+    active = _ensure_active_responses(record)
+    if active:
+        newest_id = max(active, key=lambda k: (active[k].get('seq', 0), k))
+        oldest_id = min(active, key=lambda k: (active[k].get('seq', 0), k))
+        record['active_response'] = newest_id
+        record['prompt_hook_baseline'] = dict(active[oldest_id].get('hook_baseline') or {})
+    else:
+        record['active_response'] = None
+
+
 # @beacon[
 #   id=opc@agy_idle_blocker,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-session-lifecycle,
 #   kind=ast,
 #   comment=Delegate to card/1 predicates (session_card.may_send for Send admission; session_card.may_close mode='operator' when include_tasks=True) over card_writer.neon_card so session_card.py remains the sole gate authority (N1).,
 # ]
-def idle_blocker(record, *, include_tasks=False, process_exited=False):
+def idle_blocker(record, *, include_tasks=False, process_exited=False, bg_prompt_supported=None):
     """Delegate to card/1's one send/close gate (session_card.may_send / may_close, N1)."""
     from session_card import may_close, may_send
     from .card_writer import neon_card
@@ -868,7 +946,8 @@ def idle_blocker(record, *, include_tasks=False, process_exited=False):
         # without weakening may_close (include_tasks=True stays raw fail-closed on wake_pending=None).
         projected['wake_pending'] = False
     card = neon_card(projected, source={})
-    gate = may_close(card, mode='operator') if include_tasks else may_send(card, only_if_idle=True)
+    gate = (may_close(card, mode='operator') if include_tasks
+            else may_send(card, only_if_idle=True, bg_prompt_supported=bg_prompt_supported))
     return None if gate['ok'] else (gate['code'], _IDLE_BLOCKER_DETAIL.get(gate['code'], gate['code']))
 
 
@@ -1490,7 +1569,7 @@ class Native:
                                   'readback_cursor': self.record.get('last_rpc_cursor')}
         self.save()
 
-    async def rpc(self, method, params, *, redact=False, rpc_id=None):
+    async def rpc(self, method, params, *, redact=False, rpc_id=None, message_uuid=None):
         identity = rpc_id or str(uuid.uuid4())
         frame = {'jsonrpc': '2.0', 'id': identity, 'method': method, 'params': params}
         future = asyncio.get_running_loop().create_future()
@@ -1499,44 +1578,137 @@ class Native:
         raw = (canonical(frame) + '\n').encode()
         retained = (canonical(safe) + '\n').encode()
         offset = self.store.append_raw(Path(self.record['run_dir']) / 'stdin.bin', 'stdin', retained)
-        self.store.agy_put('control', self.sid, {
+        control_body = {
             'rpc_id': identity, 'method': method, 'request': safe, 'status': 'write intent',
             'generation': self.record['generation'], 'offset': offset, 'bytes': len(retained),
-            'redacted_bootstrap': redact}, identity)
+            'redacted_bootstrap': redact}
+        if message_uuid is not None:
+            control_body['message_uuid'] = message_uuid
+        self.store.agy_put('control', self.sid, control_body, identity)
         await self.durable()
         self.writes.put_nowait((identity, raw))
         return await asyncio.shield(future)
 
+    # @beacon[
+    #   id=opc-neon-host@Native.writer,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Sole FIFO stdin writer for a Neon generation (P2 §5.3 rule 4): marks control possible_write and awaits final durable(), then executes pre_write_gate synchronously with zero awaits before stdin.write(raw); rolls back refused prompts pre-input to not admitted + SendBusy, and fails unresolved futures on exit so command_lock never deadlocks.,
+    # ]
     async def writer(self):
-        while True:
-            identity, raw = await self.writes.get()
-            self.writer_busy = True
-            try:
-                control = self.store.agy_get('control', self.sid, identity)
-                control.update(possible_write=True)
-                self.store.agy_put('control', self.sid, control, identity)
-                await self.durable()
-                self.process.stdin.write(raw)
-                await self.process.stdin.drain()
-                control = self.store.agy_get('control', self.sid, identity)
-                control.update(written=True, written_at=time.time())
-                if control.get('status') != 'responded':
-                    control.update(status='written')
-                self.store.agy_put('control', self.sid, control, identity)
-                receipt = next((r for r in self.store.agy_records('receipt', self.sid)
-                                if r.get('rpc_id') == identity), None)
-                if receipt:
-                    receipt.update(written=True, written_at=time.time())
-                    self.store.agy_put('receipt', self.sid, receipt, receipt['message_uuid'])
-            except Exception as error:
-                self.record.update(durability='unknown', protocol_unknown_reason=type(error).__name__ + ': ' + str(error))
+        from .host import SendBusy
+
+        def _rollback_prewrite(identity, control, mid, code):
+            with self.store.batch(defer_sync=True):
+                if mid:
+                    self.record['pending_inputs'] = [
+                        x for x in (self.record.get('pending_inputs') or ()) if x != mid]
+                    if isinstance(self.record.get('unconsumed_inputs'), list):
+                        self.record['unconsumed_inputs'] = [
+                            x for x in self.record['unconsumed_inputs'] if x != mid]
+                    rec = self.store.agy_get('receipt', self.sid, mid)
+                    if rec is not None:
+                        rec.update(status='not admitted', accepted=False, admitted=False,
+                                   write_intent=False, written=False, possible_write=False,
+                                   reason=code)
+                        self.store.agy_put('receipt', self.sid, rec, mid)
+                ctrl = self.store.agy_get('control', self.sid, identity) or control
+                if ctrl is not None:
+                    ctrl.update(status='not admitted', possible_write=False, written=False)
+                    self.store.agy_put('control', self.sid, ctrl, identity)
                 self.save()
-                future = self.pending.get(identity)
-                if future and not future.done():
-                    future.set_exception(RuntimeError('native write is uncertain; inspect the same receipt, never replay'))
-            finally:
-                self.writer_busy = False
-                self.writes.task_done()
+
+        try:
+            while True:
+                item = await self.writes.get()
+                if len(item) == 2:
+                    identity, raw = item
+                    pre_write_gate = on_commit = done_future = None
+                else:
+                    identity, raw, pre_write_gate, on_commit, done_future = item
+                self.writer_busy = True
+                wrote_stdin = False
+                control = None
+                try:
+                    control = self.store.agy_get('control', self.sid, identity)
+                    control.update(possible_write=True)
+                    self.store.agy_put('control', self.sid, control, identity)
+                    await self.durable()
+                    if pre_write_gate is not None:
+                        # Linearized pre-write admission (P2 §5.3 rule 4): ZERO awaits before stdin.write(raw).
+                        refused = pre_write_gate()
+                        if refused is not None:
+                            code, detail = refused
+                            _rollback_prewrite(identity, control, control.get('message_uuid'), code)
+                            await self.durable()
+                            if not done_future.done():
+                                done_future.set_exception(SendBusy(code, detail))
+                            continue
+                        commit_result = on_commit()
+                        self.process.stdin.write(raw)
+                        wrote_stdin = True
+                        if not done_future.done():
+                            done_future.set_result(commit_result)
+                    else:
+                        self.process.stdin.write(raw)
+                        wrote_stdin = True
+                    await self.process.stdin.drain()
+                    control = self.store.agy_get('control', self.sid, identity)
+                    control.update(written=True, written_at=time.time())
+                    if control.get('status') != 'responded':
+                        control.update(status='written')
+                    self.store.agy_put('control', self.sid, control, identity)
+                    mid = control.get('message_uuid')
+                    receipt = self.store.agy_get('receipt', self.sid, mid) if mid else None
+                    if receipt is None:
+                        receipt = next((r for r in self.store.agy_records('receipt', self.sid)
+                                        if r.get('rpc_id') == identity), None)
+                    if receipt:
+                        receipt.update(written=True, written_at=time.time())
+                        self.store.agy_put('receipt', self.sid, receipt, receipt['message_uuid'])
+                except asyncio.CancelledError:
+                    if done_future is not None and not done_future.done():
+                        if wrote_stdin:
+                            done_future.set_exception(RuntimeError(
+                                'native write is uncertain; inspect the same receipt, never replay'))
+                        else:
+                            mid = control.get('message_uuid') if isinstance(control, dict) else None
+                            _rollback_prewrite(identity, control, mid, 'gone')
+                            err = SendBusy('gone', _IDLE_BLOCKER_DETAIL['gone'])
+                            err._needs_durable_rollback = True
+                            done_future.set_exception(err)
+                    raise
+                except Exception as error:
+                    self.record.update(durability='unknown',
+                                       protocol_unknown_reason=type(error).__name__ + ': ' + str(error))
+                    self.save()
+                    if done_future is not None and not done_future.done():
+                        done_future.set_exception(RuntimeError(
+                            'native write is uncertain; inspect the same receipt, never replay'))
+                    future = self.pending.get(identity)
+                    if future and not future.done():
+                        future.set_exception(RuntimeError(
+                            'native write is uncertain; inspect the same receipt, never replay'))
+                finally:
+                    self.writer_busy = False
+                    self.writes.task_done()
+        finally:
+            while not self.writes.empty():
+                try:
+                    queued = self.writes.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                try:
+                    if len(queued) == 5 and queued[4] is not None and not queued[4].done():
+                        q_id = queued[0]
+                        q_ctrl = self.store.agy_get('control', self.sid, q_id)
+                        q_mid = q_ctrl.get('message_uuid') if isinstance(q_ctrl, dict) else None
+                        _rollback_prewrite(q_id, q_ctrl, q_mid, 'gone')
+                        err = SendBusy('gone', _IDLE_BLOCKER_DETAIL['gone'])
+                        err._needs_durable_rollback = True
+                        queued[4].set_exception(err)
+                finally:
+                    self.writes.task_done()
 
     # @beacon[
     #   id=opc-neon-host@Native.stdout,
@@ -1854,7 +2026,7 @@ class Native:
     #   id=opc-neon-host@Native.exited,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Witness frontend exit, retain final projection and unresolved RPC facts, then start the generation's census and idempotent release checklist on every terminal path; the registry and readers are released, never retained as live history.,
+    #   comment=Witness frontend exit, cancel unstarted unwritten prompt_tasks, clear active_responses without marking unresponded receipts responded, fail pending RPC futures, and start census and idempotent release checklist on every terminal path.,
     # ]
     async def exited(self):
         from . import close_task
@@ -1865,9 +2037,35 @@ class Native:
         self.record.update(exit_code=None if getattr(self.process, 'exit_code_unknown', False) else code,
                            exit_code_unknown=getattr(self.process, 'exit_code_unknown', False),
                            exited_at=time.time(), owner='gone')
+        # §5.3 rule 5 / §6 H4.1: cancel unstarted prompt_tasks whose control row was never written.
+        for mid, task in list(self.prompt_tasks.items()):
+            if task.done():
+                continue
+            rec = self.store.agy_get('receipt', self.sid, mid)
+            rpc_id = rec.get('rpc_id') if isinstance(rec, dict) else None
+            ctrl = self.store.agy_get('control', self.sid, rpc_id) if rpc_id else None
+            if ctrl is None or (not ctrl.get('written') and not ctrl.get('possible_write')):
+                task.cancel()
+                if (isinstance(rec, dict) and rec.get('generation') == self.record.get('generation')
+                        and not rec.get('admitted') and not rec.get('written') and not rec.get('possible_write')
+                        and not _is_terminal_prewrite_refusal(rec)):
+                    rec.update(status='never written', admitted=False, written=False, possible_write=False,
+                               write_intent=False, reason='native process exited before prompt write')
+                    failure = self.record.get('start_failure')
+                    if failure and (failure.get('code') == 'mcp_preload_failed'
+                                    or str(failure.get('code', '')).startswith('setup_refused:')):
+                        rec['start_failure'] = copy.deepcopy(failure)
+                    self.store.agy_put('receipt', self.sid, rec, mid)
+                    self.record['pending_inputs'] = [
+                        x for x in (self.record.get('pending_inputs') or ()) if x != mid]
+                    if isinstance(self.record.get('unconsumed_inputs'), list):
+                        self.record['unconsumed_inputs'] = [
+                            x for x in self.record['unconsumed_inputs'] if x != mid]
         close_task.begin_release(self.runtime, self)
         found = await close_task.census_once(self.runtime, self)
         await asyncio.gather(*self.tasks[1:3], return_exceptions=True)
+        self.record['active_responses'] = {}
+        self.record['active_response'] = None
         if not self.record.get('setup_complete') or self.record.get('pending_inputs'):
             self.record['protocol_unknown_reason'] = 'native frontend exited with unresolved setup or input facts'
         if self.lock_fd is not None:
@@ -2139,9 +2337,9 @@ class Native:
 
     # @beacon[
     #   id=opc-neon-host@Native.reconcile_receipts,
-    #   slice_labels=opc-neon-host,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Read only the current generation's unsettled receipts and each unconsumed receipt's bounded native step range via agy_event_order; preserve completed receipts, update pending inputs and save the execution.,
+    #   comment=Read unsettled current-generation receipts (skipping terminal not-admitted and never-written pre-write refusals) and each unconsumed receipt's bounded native step range via agy_event_order; maintain both pending_inputs and unconsumed_inputs and save the execution.,
     # ]
     def reconcile_receipts(self):
         """Reconcile only unsettled current-generation receipts inside each receipt's bounded turn step range."""
@@ -2150,11 +2348,13 @@ class Native:
         overlay = getattr(self.store, 'overlay', None) or {}
         if db is None:
             receipts = sorted(
-                (r for r in self.store.agy_records('receipt', self.sid) if r['generation'] == generation),
+                (r for r in self.store.agy_records('receipt', self.sid)
+                 if r['generation'] == generation and not _is_terminal_prewrite_refusal(r)),
                 key=lambda r: (r.get('accepted_at', 0), r['message_uuid']))
             unsettled = [(idx, r) for idx, r in enumerate(receipts) if not r.get('completed')]
             rows = self.transcript.rows() if any(not r.get('consumed') for _, r in unsettled) else []
             pending = []
+            unconsumed = []
             for idx, receipt in unsettled:
                 snapshot = copy.deepcopy(receipt)
                 if not receipt.get('consumed'):
@@ -2184,14 +2384,17 @@ class Native:
                     receipt['status'] = 'consumed'
                 if not receipt['completed']:
                     pending.append(receipt['message_uuid'])
+                    if not receipt.get('consumed'):
+                        unconsumed.append(receipt['message_uuid'])
                 if receipt != snapshot:
                     self.store.agy_put('receipt', self.sid, receipt, receipt['message_uuid'])
             self.record['pending_inputs'] = pending
+            self.record['unconsumed_inputs'] = unconsumed
             self.save()
             return
 
         # Indexed selection of unsettled current-generation receipts (completed=0/NULL) plus any pending/active ids
-        # and ShadowStore overlay puts; completed historical receipts are never decoded.
+        # and ShadowStore overlay puts; completed historical receipts and terminal pre-write refusals are skipped.
         unsettled_map = {}
         for (mid,) in db.execute(
             "SELECT record_key FROM agy_records INDEXED BY agy_receipts_by_acceptance "
@@ -2201,49 +2404,63 @@ class Native:
             (self.sid, generation),
         ).fetchall():
             rec = self.store.agy_get('receipt', self.sid, mid)
-            if rec is not None and rec.get('generation') == generation and not rec.get('completed'):
+            if (rec is not None and rec.get('generation') == generation
+                    and not rec.get('completed') and not _is_terminal_prewrite_refusal(rec)):
                 unsettled_map[rec['message_uuid']] = rec
         for mid in (*(self.record.get('pending_inputs') or ()), *(self.record.get('pending_message_uuids') or ())):
             if isinstance(mid, str) and mid not in unsettled_map:
                 rec = self.store.agy_get('receipt', self.sid, mid)
-                if rec is not None and rec.get('generation') == generation and not rec.get('completed'):
+                if (rec is not None and rec.get('generation') == generation
+                        and not rec.get('completed') and not _is_terminal_prewrite_refusal(rec)):
                     unsettled_map[rec['message_uuid']] = rec
         if overlay:
             for (kind, owner, key), (_pos, text) in overlay.items():
                 if kind == 'receipt' and owner == self.sid:
                     rec = json.loads(text)
                     if rec.get('generation') == generation:
-                        if rec.get('completed'):
+                        if rec.get('completed') or _is_terminal_prewrite_refusal(rec):
                             unsettled_map.pop(rec.get('message_uuid', key), None)
                         else:
                             unsettled_map[rec['message_uuid']] = rec
 
         unsettled = sorted(unsettled_map.values(), key=lambda r: (r.get('accepted_at', 0), r['message_uuid']))
         if not unsettled:
-            if self.record.get('pending_inputs') != []:
+            if self.record.get('pending_inputs') != [] or self.record.get('unconsumed_inputs') != []:
                 self.record['pending_inputs'] = []
+                self.record['unconsumed_inputs'] = []
             self.save()
             return
 
         def next_receipt(receipt):
             pos = (receipt.get('accepted_at', 0), receipt['message_uuid'])
-            following = agy_reads._receipts_after(db, self.sid, pos, generation=generation, limit=1)
+            after_pos = pos
             best = None
-            if following:
-                cand = self.store.agy_get('receipt', self.sid, following[0]['message_uuid'])
-                if cand is not None and cand.get('generation') == generation:
-                    best = cand
+            while True:
+                following = agy_reads._receipts_after(db, self.sid, after_pos, generation=generation, limit=8)
+                if not following:
+                    break
+                for row in following:
+                    cand = self.store.agy_get('receipt', self.sid, row['message_uuid'])
+                    if (cand is not None and cand.get('generation') == generation
+                            and not _is_terminal_prewrite_refusal(cand)):
+                        best = cand
+                        break
+                if best is not None or len(following) < 8:
+                    break
+                last = following[-1]
+                after_pos = (last.get('accepted_at', 0), last['message_uuid'])
             if overlay:
                 for (kind, owner, _key), (_pos, text) in overlay.items():
                     if kind == 'receipt' and owner == self.sid:
                         rec = json.loads(text)
-                        if rec.get('generation') == generation:
+                        if rec.get('generation') == generation and not _is_terminal_prewrite_refusal(rec):
                             rpos = (rec.get('accepted_at', 0), rec['message_uuid'])
                             if rpos > pos and (best is None or rpos < (best.get('accepted_at', 0), best['message_uuid'])):
                                 best = rec
             return best
 
         pending = []
+        unconsumed = []
         for receipt in unsettled:
             snapshot = copy.deepcopy(receipt)
             if not receipt.get('consumed'):
@@ -2275,21 +2492,25 @@ class Native:
                 receipt['status'] = 'consumed'
             if not receipt['completed']:
                 pending.append(receipt['message_uuid'])
+                if not receipt.get('consumed'):
+                    unconsumed.append(receipt['message_uuid'])
             if receipt != snapshot:
                 self.store.agy_put('receipt', self.sid, receipt, receipt['message_uuid'])
         self.record['pending_inputs'] = pending
+        self.record['unconsumed_inputs'] = unconsumed
         self.save()
 
     # @beacon[
     #   id=opc-manager@Native.send,
-    #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
+    #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Admit one exact input durably before ACP: duplicate lookup precedes admission, closing refuses SendBusy, the generation's account stamp is compared against the active login before writing any receipt (account_mismatch or account_unknown), then receipt commits before Syncer.durable and prompt.,
+    #   comment=Linearize only_if_idle admission through a single synchronous pre_write_gate in Native.writer after the final durable() with zero awaits before stdin.write; maintain unconsumed_inputs and active_responses; preserve running tasks on M9-A concurrent prompts; strictly pre-input SendBusy with exact duplicate re-admission after not-admitted rollback.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None):
         """Durably admit exact input once; return its receipt before any claim of native consumption."""
         from .host import SendBusy, validate_stamp
+        import session_card
         if type(generation) is not int or generation != self.record['generation']:
             raise ValueError('Antigravity generation does not match')
         if str(uuid.UUID(message_uuid)) != message_uuid:
@@ -2306,23 +2527,49 @@ class Native:
                     raise ValueError('same message UUID has different exact input')
                 if boundary is not None and previous.get('result_boundary') != boundary:
                     raise ValueError('same message UUID has different result boundary')
-                return previous
+                if not (previous.get('status') == 'not admitted'
+                        and not previous.get('write_intent')
+                        and not previous.get('written')
+                        and not previous.get('possible_write')):
+                    return previous
             if (self.record.get('state') == 'closing' or self.record.get('close_pending')
                     or (self.record.get('close') or {}).get('state') == 'closing'):
                 raise SendBusy('closing', 'the native frontend is closing; the next input resumes a new generation')
             await self.runtime.verify_send_account(self)
             if self.record.get('owner') != 'owned':
+                if only_if_idle and self.record.get('owner') == 'gone':
+                    raise SendBusy('gone', _IDLE_BLOCKER_DETAIL['gone'])
                 raise RuntimeError('native ownership is uncertain; no input was sent')
             if self.record.get('durability') != 'verified':
                 raise RuntimeError('native logging durability is unknown; no durable input can be admitted')
             if only_if_idle:
+                if not self.ready.is_set():
+                    raise SendBusy('not_ready', _IDLE_BLOCKER_DETAIL['not_ready'])
+                if not self.tasks or self.tasks[0].done():
+                    code = ('gone' if self.record.get('owner') == 'gone'
+                            or (self.process is not None and self.process.returncode is not None)
+                            else 'not_ready')
+                    raise SendBusy(code, _IDLE_BLOCKER_DETAIL[code])
                 blocker = idle_blocker(
                     self.record,
                     process_exited=bool(self.process is not None and self.process.returncode is not None))
                 if blocker is not None:
                     raise SendBusy(*blocker)
-            if self.record.get('pending_inputs'):
-                raise RuntimeError('another exact input is unresolved; inspect its receipt')
+            else:
+                raw_unc = self.record.get('unconsumed_inputs')
+                unconsumed = (raw_unc if isinstance(raw_unc, list)
+                              else (self.record.get('pending_inputs') or []))
+                if unconsumed:
+                    raise RuntimeError('another exact input is unresolved; inspect its receipt')
+                active = _ensure_active_responses(self.record)
+                if active:
+                    if self.record.get('own_turn') != 'idle':
+                        raise RuntimeError('another exact input is unresolved; inspect its receipt')
+                    if not session_card.NEON_BG_PROMPT_SUPPORTED:
+                        code = 'bg_rpc_open' if has_background_work(self.record) else 'episode_open'
+                        raise SendBusy(code, _IDLE_BLOCKER_DETAIL[code])
+                    if not has_background_work(self.record):
+                        raise SendBusy('episode_open', _IDLE_BLOCKER_DETAIL['episode_open'])
             if boundary is None:
                 raw_label = (self.record.get('labels') or {}).get('result_boundary')
                 if isinstance(raw_label, str):
@@ -2336,22 +2583,130 @@ class Native:
                     except (ValueError, TypeError):
                         boundary = None
             before_step = self.transcript.source().get('last_step', -1)
+            identity = str(uuid.uuid4())
             receipt = {'backend': 'antigravity', 'execution_id': self.record['execution_id'],
                        'message_uuid': message_uuid, 'generation': generation,
                        'original': original, 'submitted': submitted,
                        'original_sha256': sha(original.encode()), 'submitted_sha256': sha(submitted.encode()),
-                       'stamp': validate_stamp(stamp), 'rpc_id': str(uuid.uuid4()),
+                       'stamp': validate_stamp(stamp), 'rpc_id': identity,
                        'accepted': True, 'durable': True, 'admitted': False, 'write_intent': True,
-                       'written': False, 'consumed': False, 'responded': False, 'completed': False,
-                       'status': 'accepted', 'accepted_at': time.time(),
+                       'written': False, 'possible_write': False, 'consumed': False, 'responded': False,
+                       'completed': False, 'status': 'accepted', 'accepted_at': time.time(),
                        'native_before_step': before_step}
             if only_if_idle:
                 receipt['only_if_idle'] = True
             if boundary is not None:
                 receipt['result_boundary'] = boundary
-            with self.store.batch(defer_sync=True):  # the input receipt commits deferred (R5) ...
+
+            if only_if_idle:
+                # Linearized pre-write handoff through Native.writer() (P2 §5.3 rule 4):
+                # commit receipt + stdin.bin + control in one batch without mutating last_input_uuid,
+                # own_turn, or active_responses yet; await writer()'s synchronous pre_write_gate + stdin.write.
+                frame = {'jsonrpc': '2.0', 'id': identity, 'method': 'session/prompt',
+                         'params': {'sessionId': self.record['native_session_id'],
+                                    'prompt': [{'type': 'text', 'text': receipt['submitted']}]}}
+                raw = (canonical(frame) + '\n').encode()
+                with self.store.batch(defer_sync=True):
+                    self.store.agy_put('receipt', self.sid, receipt, message_uuid)
+                    offset = self.store.append_raw(Path(self.record['run_dir']) / 'stdin.bin', 'stdin', raw)
+                    self.store.agy_put('control', self.sid, {
+                        'rpc_id': identity, 'method': 'session/prompt', 'request': frame,
+                        'status': 'write intent', 'generation': generation, 'offset': offset,
+                        'bytes': len(raw), 'redacted_bootstrap': False, 'possible_write': False,
+                        'message_uuid': message_uuid}, identity)
+                    pending_list = list(self.record.get('pending_inputs') or ())
+                    if message_uuid not in pending_list:
+                        pending_list.append(message_uuid)
+                    raw_unc = self.record.get('unconsumed_inputs')
+                    unc_list = (list(raw_unc) if isinstance(raw_unc, list)
+                                else list(self.record.get('pending_inputs') or ()))
+                    if message_uuid not in unc_list:
+                        unc_list.append(message_uuid)
+                    self.record['pending_inputs'] = pending_list
+                    self.record['unconsumed_inputs'] = unc_list
+                    self.save()
+
+                def pre_write_gate():
+                    if (self.record.get('state') == 'closing' or self.record.get('close_pending')
+                            or (self.record.get('close') or {}).get('state') == 'closing'):
+                        return ('closing', 'the native frontend is closing; the next input resumes a new generation')
+                    if (self.record.get('generation') != generation
+                            or self.record.get('owner') == 'gone'
+                            or not _stdin_is_open(self.process)):
+                        return ('gone', _IDLE_BLOCKER_DETAIL['gone'])
+                    if self.record.get('owner') != 'owned':
+                        return ('owner_uncertain', _IDLE_BLOCKER_DETAIL['owner_uncertain'])
+                    if self.record.get('durability') != 'verified':
+                        return ('unknown', 'native logging durability is unknown; no durable input can be admitted')
+                    if not self.record.get('setup_complete') or not self.ready.is_set():
+                        return ('not_ready', _IDLE_BLOCKER_DETAIL['not_ready'])
+                    cand_pending = [x for x in (self.record.get('pending_inputs') or ()) if x != message_uuid]
+                    raw_u = self.record.get('unconsumed_inputs')
+                    cand_unc = ([x for x in raw_u if x != message_uuid]
+                                if isinstance(raw_u, list) else list(cand_pending))
+                    candidate = {**self.record, 'pending_inputs': cand_pending, 'unconsumed_inputs': cand_unc}
+                    return idle_blocker(candidate, include_tasks=False)
+
+                def on_commit():
+                    rpc_future = asyncio.get_running_loop().create_future()
+                    self.pending[identity] = rpc_future
+                    rec = self.store.agy_get('receipt', self.sid, message_uuid) or receipt
+                    rec.update(admitted=True, status='admitted')
+                    self.store.agy_put('receipt', self.sid, rec, message_uuid)
+                    active = _ensure_active_responses(self.record)
+                    was_empty = not active
+                    has_running = _has_running_task(self.record)
+                    seq = (self.record.get('latest_prompt_seq') or 0) + 1
+                    self.record['latest_prompt_seq'] = seq
+                    self.record.update(
+                        last_input_uuid=message_uuid,
+                        last_input_at=rec['accepted_at'],
+                        current_turn_before_step=before_step,
+                        own_turn='running',
+                        turned_generation=generation,
+                        fully_idle=None,
+                        fully_idle_step=None,
+                        wake_pending=None,
+                    )
+                    if was_empty:
+                        self.record['final_response'] = None
+                    if was_empty and not has_running:
+                        self.record.update(tasks={'coverage': 'unknown', 'items': []}, tasks_cleared={})
+                    active[identity] = {
+                        'message_uuid': message_uuid,
+                        'seq': seq,
+                        'admitted_at': time.time(),
+                        'hook_baseline': dict(self.record['hook_coverage']['counts']),
+                    }
+                    _sync_active_mirrors(self.record)
+                    self.native_boundary()
+                    self.save()
+                    return copy.deepcopy(rec), rpc_future
+
+                done_future = asyncio.get_running_loop().create_future()
+                self.writes.put_nowait((identity, raw, pre_write_gate, on_commit, done_future))
+                try:
+                    committed_receipt, rpc_future = await done_future
+                except SendBusy as refused_err:
+                    if getattr(refused_err, '_needs_durable_rollback', False):
+                        await self.durable()
+                    raise
+                self.prompt_tasks[message_uuid] = asyncio.create_task(
+                    self._watch_prompt_rpc(message_uuid, identity, rpc_future, generation))
+                return committed_receipt
+
+            with self.store.batch(defer_sync=True):  # non-idle send: receipt commits deferred (R5) ...
                 self.store.agy_put('receipt', self.sid, receipt, message_uuid)
-                self.record.update(pending_inputs=[message_uuid], last_input_uuid=message_uuid,
+                pending_list = list(self.record.get('pending_inputs') or ())
+                if message_uuid not in pending_list:
+                    pending_list.append(message_uuid)
+                raw_unc = self.record.get('unconsumed_inputs')
+                unc_list = (list(raw_unc) if isinstance(raw_unc, list)
+                            else list(self.record.get('pending_inputs') or ()))
+                if message_uuid not in unc_list:
+                    unc_list.append(message_uuid)
+                self.record.update(pending_inputs=pending_list, unconsumed_inputs=unc_list,
+                                   last_input_uuid=message_uuid,
                                    last_input_at=receipt['accepted_at'],
                                    current_turn_before_step=before_step)
                 self.native_boundary()
@@ -2361,54 +2716,133 @@ class Native:
             self.prompt_tasks[message_uuid] = task
             return copy.deepcopy(receipt)
 
+    async def _watch_prompt_rpc(self, mid, identity, rpc_future, generation):
+        """Observe one linearized prompt RPC future solely for failure/cancellation without clobbering siblings."""
+        try:
+            await asyncio.shield(rpc_future)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if self.record.get('generation') != generation:
+                return
+            active = _ensure_active_responses(self.record)
+            active.pop(identity, None)
+            _sync_active_mirrors(self.record)
+            rec = self.store.agy_get('receipt', self.sid, mid)
+            if rec is not None and not rec.get('responded') and not rec.get('response_error'):
+                rec['response_error'] = {'message': type(error).__name__ + ': ' + str(error)}
+                self.store.agy_put('receipt', self.sid, rec, mid)
+            if not self.record.get('terminal_error'):
+                self.record['terminal_error'] = terminal_error(
+                    f'{type(error).__name__}: {error} (message_uuid={mid}, rpc_id={identity})')
+            self.save()
+
+    # @beacon[
+    #   id=opc-neon-host@Native.prompt,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Deliver a non-idle (launch/pre-ready) prompt after ready.wait() with §5.3 rule 5 pre-rpc generation/owner/closing/M9-B guards (marking refused receipts never written without mutating a newer generation), multi-RPC active_responses registration, and running-task preservation.,
+    # ]
     async def prompt(self, mid):
+        import session_card
         await self.ready.wait()
         receipt = self.store.agy_get('receipt', self.sid, mid)
-        if not self.record.get('setup_complete') or self.record.get('owner') != 'owned':
-            receipt.update(status='not admitted', reason=self.record.get('terminal_error', 'native setup unavailable'))
-            failure = self.record.get('start_failure')
+        if receipt is None:
+            return
+        generation = receipt.get('generation')
+        wrong_gen = self.record.get('generation') != generation
+        closing = (not wrong_gen and (
+            self.record.get('state') == 'closing' or self.record.get('close_pending')
+            or (self.record.get('close') or {}).get('state') == 'closing'))
+        active = _ensure_active_responses(self.record) if not wrong_gen else {}
+        m9b_blocked = bool(not wrong_gen and active and not session_card.NEON_BG_PROMPT_SUPPORTED)
+        if (wrong_gen or not self.record.get('setup_complete') or self.record.get('owner') != 'owned'
+                or closing or m9b_blocked):
+            failure = self.record.get('start_failure') if not wrong_gen else None
+            reason = ('bg_rpc_open' if m9b_blocked and has_background_work(self.record)
+                      else 'episode_open' if m9b_blocked
+                      else 'generation changed before prompt write' if wrong_gen
+                      else 'closing before prompt write' if closing
+                      else self.record.get('terminal_error', 'native setup unavailable'))
+            receipt.update(status='never written', admitted=False, written=False, possible_write=False,
+                           write_intent=False, reason=reason)
             if failure and (failure.get('code') == 'mcp_preload_failed'
                             or str(failure.get('code', '')).startswith('setup_refused:')):
-                receipt.update(status='never written', admitted=False, written=False, possible_write=False,
-                               write_intent=False, start_failure=copy.deepcopy(failure))
+                receipt['start_failure'] = copy.deepcopy(failure)
             self.store.agy_put('receipt', self.sid, receipt, mid)
+            if not wrong_gen:
+                self.record['pending_inputs'] = [x for x in (self.record.get('pending_inputs') or ()) if x != mid]
+                if isinstance(self.record.get('unconsumed_inputs'), list):
+                    self.record['unconsumed_inputs'] = [x for x in self.record['unconsumed_inputs'] if x != mid]
+                self.save()
             return
         receipt.update(admitted=True, status='admitted')
         self.store.agy_put('receipt', self.sid, receipt, mid)
-        self.record.update(own_turn='running', active_response=receipt['rpc_id'], final_response=None,
+        was_empty = not active
+        has_running = _has_running_task(self.record)
+        seq = (self.record.get('latest_prompt_seq') or 0) + 1
+        self.record['latest_prompt_seq'] = seq
+        self.record.update(own_turn='running',
                            fully_idle=None, fully_idle_step=None, wake_pending=None,
-                           turned_generation=self.record['generation'],
-                           tasks={'coverage': 'unknown', 'items': []}, tasks_cleared={})
-        self.record['prompt_hook_baseline'] = dict(self.record['hook_coverage']['counts'])
+                           turned_generation=generation)
+        if was_empty:
+            self.record['final_response'] = None
+        if was_empty and not has_running:
+            self.record.update(tasks={'coverage': 'unknown', 'items': []}, tasks_cleared={})
+        identity = receipt['rpc_id']
+        active[identity] = {
+            'message_uuid': mid,
+            'seq': seq,
+            'admitted_at': time.time(),
+            'hook_baseline': dict(self.record['hook_coverage']['counts']),
+        }
+        _sync_active_mirrors(self.record)
         self.save()
         try:
             await self.rpc('session/prompt', {
                 'sessionId': self.record['native_session_id'],
-                'prompt': [{'type': 'text', 'text': receipt['submitted']}]}, rpc_id=receipt['rpc_id'])
+                'prompt': [{'type': 'text', 'text': receipt['submitted']}]},
+                rpc_id=identity, message_uuid=mid)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self.record['active_response'] = None
+            if self.record.get('generation') != generation:
+                return
+            active = _ensure_active_responses(self.record)
+            active.pop(identity, None)
+            _sync_active_mirrors(self.record)
+            rec = self.store.agy_get('receipt', self.sid, mid)
+            if rec is not None and not rec.get('responded') and not rec.get('response_error'):
+                rec['response_error'] = {'message': type(error).__name__ + ': ' + str(error)}
+                self.store.agy_put('receipt', self.sid, rec, mid)
             if not self.record.get('terminal_error'):
-                self.record['terminal_error'] = terminal_error(type(error).__name__ + ': ' + str(error))
-        self.save()
+                self.record['terminal_error'] = terminal_error(
+                    f'{type(error).__name__}: {error} (message_uuid={mid}, rpc_id={identity})')
+            self.save()
 
     # @beacon[
     #   id=opc-neon-host@Native.prompt_response,
-    #   slice_labels=opc-neon-host,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Correlate an ACP prompt reply to its exact input, retain end_turn separately from consumption and Stop coverage, then reconcile delivery and receipts; a positive response alone neither proves full settlement nor closes the frontend.,
+    #   comment=Correlate an ACP prompt reply by (generation, rpc_id), pop only that entry from active_responses and refresh C18 scalar mirrors, validate hooks against that RPC's own hook_baseline (setting own_turn unknown only when active_responses is empty), update final_response monotonically by seq, latch terminal_error on non-positive reply without clobbering siblings or running tasks, and reconcile delivery and receipts.,
     # ]
     def prompt_response(self, identity, frame, cursor):
         """Commit a correlated prompt response, including after the awaiting observer left."""
         generation = self.record['generation']
+        active = _ensure_active_responses(self.record)
+        entry = active.get(identity)
         receipt = None
-        for mid in (*(self.record.get('pending_inputs') or ()), self.record.get('last_input_uuid')):
-            if isinstance(mid, str):
-                cand = self.store.agy_get('receipt', self.sid, mid)
-                if cand is not None and cand.get('rpc_id') == identity and cand.get('generation') == generation:
-                    receipt = cand
-                    break
+        cand_mids = []
+        if isinstance(entry, dict) and isinstance(entry.get('message_uuid'), str):
+            cand_mids.append(entry['message_uuid'])
+        cand_mids.extend(self.record.get('pending_inputs') or ())
+        if isinstance(self.record.get('last_input_uuid'), str):
+            cand_mids.append(self.record['last_input_uuid'])
+        for mid in dict.fromkeys(m for m in cand_mids if isinstance(m, str)):
+            cand = self.store.agy_get('receipt', self.sid, mid)
+            if cand is not None and cand.get('rpc_id') == identity and cand.get('generation') == generation:
+                receipt = cand
+                break
         if receipt is None:
             db = getattr(self.store, 'db', None)
             if db is not None:
@@ -2431,9 +2865,21 @@ class Native:
         if 'error' in frame:
             receipt['response_error'] = frame['error']
         self.store.agy_put('receipt', self.sid, receipt, receipt['message_uuid'])
+        popped = active.pop(identity, None)
+        _sync_active_mirrors(self.record)
+        entry_seq = popped.get('seq', 0) if isinstance(popped, dict) else 0
+        entry_baseline = (popped.get('hook_baseline') if isinstance(popped, dict)
+                          else self.record.get('prompt_hook_baseline')) or {}
         positive = isinstance(result, dict) and result.get('stopReason') == 'end_turn'
-        self.record.update(active_response=None, final_response=result if positive else None)
-        if not positive:
+        prev_seq = self.record.get('final_response_seq')
+        prev_seq = prev_seq if type(prev_seq) is int else 0
+        if positive:
+            if entry_seq >= prev_seq:
+                self.record['final_response'] = result
+                self.record['final_response_seq'] = entry_seq
+        else:
+            if not active and prev_seq <= entry_seq:
+                self.record['final_response'] = None
             category = 'runtime'
             if 'error' in frame:
                 error = frame['error']
@@ -2441,20 +2887,21 @@ class Native:
             if isinstance(result, dict) and result.get('stopReason') == 'cancelled':
                 category = 'interrupted'
             self.record['terminal_error'] = terminal_error(
-                'native prompt ended without a positive final response: ' + canonical(frame), category)
+                f"native prompt ended without a positive final response "
+                f"(message_uuid={receipt['message_uuid']}, rpc_id={identity}): " + canonical(frame),
+                category)
         reconciled = bool(self.last_hook_reference)
         if reconciled:
             self.runtime.reconcile_owned(self.view())  # after the correlated response is projected (§5.6)
         self.runtime.missing_hooks(self, cursor)
-        baseline = self.record.get('prompt_hook_baseline') or {}
         counts = self.record['hook_coverage']['counts']
         missing = [event for event in ('PreInvocation', 'PostInvocation', 'Stop')
-                   if counts.get(event, 0) <= baseline.get(event, 0)]
+                   if counts.get(event, 0) <= entry_baseline.get(event, 0)]
         if self.record.get('origin_operation', 'launch') == 'launch' and not counts.get('SessionStart'):
             missing.append('SessionStart')
         if missing:
             self.record['hook_coverage'].update(state='incomplete', missing=missing)
-            if 'Stop' in missing:
+            if 'Stop' in missing and not active:
                 self.record.update(own_turn='unknown',
                     protocol_unknown_reason='native prompt response has no current Stop hook witness')
         if reconciled:
@@ -2575,9 +3022,9 @@ def never_turned_record(record) -> bool:
     generation = record.get('generation')
     if type(generation) is not int:
         return False
-    if record.get('active_response'):
+    if record.get('active_response') or record.get('active_responses'):
         return False
-    if record.get('pending_inputs') or record.get('pending_message_uuids'):
+    if record.get('pending_inputs') or record.get('unconsumed_inputs') or record.get('pending_message_uuids'):
         return False
     if _current_generation_last_input(record):
         return False
@@ -4210,15 +4657,24 @@ class Runtime:
                     if row.get('invocation')], [])
                 with self.store.batch(defer_sync=True):
                     for receipt in self.store.agy_records('receipt', sid):
-                        if receipt['generation'] != record['generation'] or receipt.get('responded'):
+                        if (receipt['generation'] != record['generation'] or receipt.get('responded')
+                                or _is_terminal_prewrite_refusal(receipt)):
                             continue
                         control = self.store.agy_get('control', sid, receipt.get('rpc_id')) or {}
                         if not receipt.get('written'):
                             receipt.update(status='uncertain' if control.get('possible_write') else 'not written',
                                 reason='observer changed; the exact input is retained and is never automatically replayed')
                             self.store.agy_put('receipt', sid, receipt, receipt['message_uuid'])
-                            if not receipt.get('consumed') and record.get('active_response') == receipt.get('rpc_id'):
-                                record.update(active_response=None, own_turn='unknown')
+                            rpc_id = receipt.get('rpc_id')
+                            if not receipt.get('consumed') and (
+                                    record.get('active_response') == rpc_id
+                                    or (isinstance(record.get('active_responses'), dict)
+                                        and rpc_id in record['active_responses'])):
+                                active = _ensure_active_responses(record)
+                                active.pop(rpc_id, None)
+                                _sync_active_mirrors(record)
+                                if not active:
+                                    record['own_turn'] = 'unknown'
                     record.update(owner='owned' if alive else 'gone')
                     record.pop('ownership_reason', None)
                     # Restore only the same frontend's unchanged, observed native frontier on this boot.
@@ -4681,7 +5137,9 @@ class Runtime:
                       'context_binding_hash': sha(binding.encode()), 'owner': 'owned',
                       'durability': 'verified', 'state': 'registered', 'own_turn': 'starting',
                       'tasks': {'coverage': 'unknown', 'items': []}, 'wake_pending': None,
-                       'fully_idle': None, 'pending_inputs': [], 'context_epoch': 0,
+                       'fully_idle': None, 'pending_inputs': [], 'unconsumed_inputs': [],
+                       'active_responses': {}, 'active_response': None, 'latest_prompt_seq': 0,
+                       'final_response_seq': 0, 'context_epoch': 0,
                        'schedule_denied': [],
                        'schedule_scan': {'requests': {}, 'prefix_through': -1, 'live_from': None},
                       'first_launched_at': time.time(), 'choices': {'verified': False},
@@ -4838,7 +5296,7 @@ class Runtime:
                     self.store.agy_put('call', sid, prior, call.get('id'))
                     open_workflowy_calls(session, prior)
                 elif event == 'PreInvocation':
-                    admitted = bool(session.record.get('active_response'))
+                    admitted = bool(session.record.get('active_responses') or session.record.get('active_response'))
                     if not admitted:
                         for mid in (*(session.record.get('pending_inputs') or ()),
                                     *(session.record.get('pending_message_uuids') or ())):
@@ -5266,7 +5724,8 @@ class Runtime:
                 'doctrine_sha256': source_hash, 'context_binding_hash': sha(binding.encode()),
                 'owner': 'owned', 'durability': 'verified', 'state': 'registered', 'own_turn': 'starting',
                 'tasks': {'coverage': 'unknown', 'items': []}, 'wake_pending': None, 'fully_idle': None,
-                'pending_inputs': [], 'active_response': None, 'final_response': None,
+                'pending_inputs': [], 'unconsumed_inputs': [], 'active_responses': {}, 'active_response': None,
+                'latest_prompt_seq': 0, 'final_response_seq': 0, 'final_response': None,
                 'schedule_denied': [],
                 'schedule_scan': {'requests': {}, 'prefix_through': provenance['source_last_step'], 'live_from': None},
                 'context_epoch': source_record.get('context_epoch', 0),
@@ -5443,16 +5902,32 @@ class Runtime:
                 wake_pending=None,
                 fully_idle=None,
                 pending_inputs=[],
+                unconsumed_inputs=[],
+                active_responses={},
                 active_response=None,
+                latest_prompt_seq=0,
+                final_response_seq=0,
                 final_response=None,
                 hook_coverage={'state': 'unknown', 'counts': {event: 0 for event in HOOK_EVENTS}},
                 snapshots=snapshots,
             )
             self.store.agy_put('execution', sid, record)
+            prior_refused = {
+                r['message_uuid']: copy.deepcopy(r)
+                for r in self.store.agy_records('receipt', sid)
+                if r.get('generation') == prior_gen and _is_terminal_prewrite_refusal(r)
+            }
             reconciled = reconcile_history_on_attach(
                 self.store, record, prior_gen, new_gen, mode=mode,
                 prefix_verification=prefix_verification,
             )
+            if prior_refused:
+                for mid, saved_refusal in prior_refused.items():
+                    self.store.agy_put('receipt', sid, saved_refusal, mid)
+                reconciled['prior_unsettled_inputs'] = [
+                    mid for mid in (reconciled.get('prior_unsettled_inputs') or ())
+                    if mid not in prior_refused
+                ]
             record['attach_reconciliation'] = {
                 'mode': mode,
                 'prior_generation': prior_gen,

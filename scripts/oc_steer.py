@@ -993,9 +993,9 @@ def _expand_explicit_sid(explicit_sid: str, sessions: list[dict] | None, oc_erro
 
 # @beacon[
 #   id=oc_steer@claude_queue,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-addressing,
 #   kind=ast,
-#   comment=--queue's watch on Claude, held in this process with no hidden host queue: re-resolves logical targets per lap and right before admission (Desk-408) so handovers switch live to the successor and retired/sealed targets refuse before any send; one fast host attempt per lap inside max; returns open/resume gate, still-mid-turn at deadline, or UNKNOWN when unavailable.,
+#   comment=--queue's watch on Claude, held in this process with no hidden host queue: Desk-408 logical target re-resolution per lap and before admission (live handover switch and retired/sealed refusal) with SendBusy handling; returns open/resume gate, still-mid-turn at deadline, or UNKNOWN when unavailable.,
 # ]
 def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
                  clock=None, manager: bool = False, reresolve=None) -> tuple[str, str, dict] | None:
@@ -1610,7 +1610,8 @@ def _is_agy_conductor(record: dict, *, row: dict | None = None, target: dict | N
 
 
 def _agy_busy_detail(error: oc_backend.SeatError) -> str:
-    """Extract the typed SendBusy reason (own_turn, pending_input, wake_due, retry, not_ready) and detail."""
+    """Extract the typed SendBusy reason (own_turn, bg_rpc_open, episode_open, pending_input, wake_due, retry,
+    not_ready, closing, gone, unknown) and detail."""
     reason = getattr(error, "reason", None) or (getattr(error, "extra", None) or {}).get("reason") or ""
     first_line = str(error).splitlines()[0][:200]
     if reason and reason not in first_line:
@@ -1642,9 +1643,9 @@ def agy_target(handle: str) -> dict:
 
 # @beacon[
 #   id=oc_steer@agy_gate,
-#   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-manager,
+#   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,opc-seat-lifecycle,opc-manager,
 #   kind=ast,
-#   comment=Read-only native gate shared by steer ask and Door: explicit Manager opt-in and same-execution resume remain local, while live work admission delegates to antigravity.idle_blocker and has_background_work. Background tasks alone do not block input once the episode is closed, but while the outer ACP prompt is unanswered (active_response set, as across a Stop fullyIdle=False wait) idle_blocker answers wait own_turn; typed ownership durability readiness and own-turn facts retain their existing meanings.,
+#   comment=Delegates to idle_blocker/may_send; admits idle-turn bg waits under M9-A or surfaces truthful bg_rpc_open/episode_open under M9-B, never misnaming them own_turn; explicit Manager opt-in and same-execution resume remain local.,
 # ]
 def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
     """Can an idle-only steer reach this Antigravity session now? Uses shared idle_blocker(include_tasks=False)
@@ -1685,7 +1686,11 @@ def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
     if antigravity.has_background_work(record):
         tasks = record.get("tasks") or {}
         items = tasks.get("items") if isinstance(tasks, dict) else None
-        count = len(items) if isinstance(items, list) and items else "active"
+        running = [t for t in items if isinstance(t, dict)
+                   and str(t.get("state", "running")).strip().lower()
+                   not in antigravity._TERMINAL_TASK_STATES
+                   and str(t.get("state", "running")).strip().lower() != "ended"] if isinstance(items, list) else []
+        count = len(running) if running else (len(items) if isinstance(items, list) and items else "active")
         return "open", (f"its own turn is closed, waiting in the background on {count} task(s): it reads the message "
                         "now, and its background waits keep running")
     return "open", "idle: it reads the message now"
@@ -1693,9 +1698,9 @@ def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
 
 # @beacon[
 #   id=oc_steer@agy_queue,
-#   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,
+#   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,opc-addressing,
 #   kind=ast,
-#   comment=Native queue admission follows stored card versions through seat_turn.follow with Desk-408 logical re-resolution on each hold and before admission (switching live on handover, refusing retired/sealed targets, and holding on the target card's current cursor through seat_turn.changes while UNKNOWN instead of spinning), using the shared card verdict and send predicate while retaining agy_gate's Manager opt-in and same-execution resume policy. No nested wait, state read or timer remains; stored receipt and turn replies stay with their existing owners.,
+#   comment=Native queue admission follows stored card versions through seat_turn.follow with Desk-408 logical re-resolution on each hold and before admission (switching live on handover, refusing retired/sealed targets, and holding on the target card's current cursor while UNKNOWN) and typed SendBusy handling via agy_gate.,
 # ]
 def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
               clock=None, manager: bool = False, reresolve=None) -> tuple[str, str, dict] | None:

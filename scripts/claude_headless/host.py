@@ -380,10 +380,24 @@ def own_turn_busy(record):
     return None
 
 
+_CLAUDE_SEND_BUSY_DETAIL = {
+    'own_turn': 'the session is working on its own turn',
+    'pending_input': 'an earlier input is still being answered',
+    'wake_due': 'a background task ended; its wake-up turn is due',
+    'retry': 'native retry unsettled',
+    'bg_rpc_open': 'the native session is idle in a background wait, but its outer ACP prompt is still open; send cannot enter until fully idle',
+    'episode_open': 'the previous turn ended, but its prompt response has not closed yet',
+    'not_ready': 'native session is not ready',
+    'closing': 'the session is closing',
+    'forgotten': 'the session was forgotten',
+    'unknown': 'native turn or wake state is unknown',
+}
+
+
 class SendBusy(RuntimeError):
-    """An only-if-idle Send refused before anything was written (NativeSession.send(only_if_idle=True)), with its
-    reason: `own_turn` (own_turn_busy), `pending_input` (an input awaits its result), `wake_due` (native_wake_pending)
-    or `retry` (native_retry_active); a Neon close also refuses `schedule` (a retained native schedule call). Carries
+    """An only-if-idle Send refused strictly before anything was written, carrying a typed ``session_card.SEND_CODES``
+    reason (``own_turn``, ``pending_input``, ``wake_due``, ``retry``, ``bg_rpc_open``, ``episode_open``, ``not_ready``,
+    ``closing``, ``gone``, ``unknown``); a Neon close also refuses ``may_close`` codes such as ``schedule``. Carries
     code ``send_busy`` and ``extra={'reason': reason}``."""
 
     def __init__(self, reason, detail):
@@ -2377,9 +2391,9 @@ class NativeSession:
 
     # @beacon[
     #   id=opc@NativeSession.send,
-    #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
+    #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Journal one user line per caller UUID after existing native and Workflowy readiness for that owner's route. Never resend. Coordination checks and caller stamps remain under the same lock; only-if-idle keeps its exact busy and opened-turn receipt. Under group sync (line R2) its commits are one transaction with no await (clarification 144), its live state sharing that commit/abort boundary (a rollback puts the record and pending set back exactly; its input is queued for the writer only once committed: R2 leg 13), and the receipt is answered only after the barrier (which also syncs this session's channel bytes, clarification 105), still under the lock; given its connection's one-shot reply, the barrier's release writes the receipt to the caller itself the moment the sync holds (clarification 125(b)); a duplicate's stored receipt not yet written is answered after the barrier too (clarification 141).,
+    #   comment=Delegates only_if_idle admission to session_card.may_send over claude_card (N1); steer path unchanged. Journals one user line per caller UUID under command_lock and group sync barrier, keeping strictly pre-input SendBusy and exact duplicate idempotence.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
                    only_if_idle=False, reply=None):
@@ -2411,17 +2425,21 @@ class NativeSession:
                 raise coded(RuntimeError('native stdout EOF; no observed reply channel, input withheld'),
                             REPLY_CHANNEL_CLOSED)
             if only_if_idle:
-                # Only if idle (contract [ap:547BDB] §5): refused, typed and before any write, while the session's own
-                # turn is open, an input awaits its result, a wake-up turn is due or a native retry runs. Registered
-                # background tasks never refuse it. The check and the stdin write share this one lock.
-                if busy := own_turn_busy(self.record):
-                    raise SendBusy('own_turn', busy)
-                if self.pending:
-                    raise SendBusy('pending_input', 'an earlier input is still being answered')
-                if self.record.get('native_wake_pending'):
-                    raise SendBusy('wake_due', 'a background task ended; its wake-up turn is due')
-                if self.record.get('native_retry_active'):
-                    raise SendBusy('retry', 'native retry unsettled')
+                # Sole only_if_idle admission authority across Claude and Neon (P2 rev 2.7 §3.3, §4.13 N1):
+                # strictly pre-input refusal through session_card.may_send over card_writer.claude_card.
+                from session_card import may_send
+                from .card_writer import claude_card
+                gate_record = self.record
+                if self.pending and set(gate_record.get('pending_message_uuids') or ()) != self.pending:
+                    gate_record = {**gate_record, 'pending_message_uuids': sorted(
+                        self.pending | set(gate_record.get('pending_message_uuids') or ()))}
+                gate = may_send(
+                    claude_card(gate_record, live=(True, None, self.collection_in_progress, None)),
+                    only_if_idle=True,
+                )
+                if not gate['ok']:
+                    code = gate['code']
+                    raise SendBusy(code, _CLAUDE_SEND_BUSY_DETAIL.get(code, code))
             # A steer is the native queued message (no priority field = "next"): written while the
             # turn runs, Claude Code hands it to the model at its next tool step in the same turn, or
             # it starts the next turn if this one ends first. Only the open turn, and a native retry

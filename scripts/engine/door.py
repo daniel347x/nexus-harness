@@ -348,7 +348,8 @@ class ClaudeAdapter:
                                                    stamp=stamp, only_if_idle=when == "idle", message_uuid=message_id,
                                                    budget=self.STEER_WATCH)
         except oc_backend.SeatBusy as busy:
-            return Native("refused", f"busy ({busy.reason}): nothing was delivered", code=SEND_BUSY)
+            reason = busy.reason or (busy.extra or {}).get("reason") or "busy"
+            return Native("refused", f"busy ({reason}): nothing was delivered", code=SEND_BUSY)
         except oc_claude.NotSent as error:   # nothing of it reached the host: no look needed, none could find it
             return Native("refused", f"nothing was sent: {_one_line(error)}", code=_busy(error))
         except oc_backend.SeatError as error:
@@ -386,11 +387,20 @@ def _claude_native(receipt: dict) -> Native:
     return Native("pending", "accepted and durable on the host, not yet acknowledged by Claude", text)
 
 
+def _is_prewrite_refused_agy_receipt(receipt: dict | None) -> bool:
+    """True for a strictly pre-input rolled-back Neon receipt (P2 rev 2.7 §5.3 rule 4, C16): zero bytes written."""
+    return (isinstance(receipt, dict)
+            and receipt.get("status") == "not admitted"
+            and not receipt.get("write_intent")
+            and not receipt.get("written")
+            and not receipt.get("possible_write"))
+
+
 # @beacon[
 #   id=engine@AgyAdapter,
 #   slice_labels=opc-engine,opc-manager,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Deliver native Manager and standing-role inputs through exact receipt lookup, observing idle admission and the shared same-execution send or resume path. Busy first attempts (the gate's wait, the host's SendBusy or a host refusal coded busy) remain unsent for caller retry and are typed send_busy on the receipt; accepted, completed and uncertain receipts retain their original identity across generations without replay. Receipt settlement is an exact lookup, not a new send or current-generation-only query.,
+#   comment=Deliver native Manager and standing-role inputs through exact receipt lookup, observing idle admission and the shared same-execution send or resume path. Busy first attempts (the gate's wait, the host's SendBusy including bg_rpc_open and episode_open, or a host refusal coded busy) remain strictly pre-input for caller retry and are typed send_busy on the receipt with exact reason preserved; rolled-back not-admitted pre-write receipts re-admit cleanly while accepted, completed and uncertain receipts retain identity without replay.,
 # ]
 class AgyAdapter:
     """Native delivery through oc_agy and the existing steer helpers, always only_if_idle, even for `now`."""
@@ -401,14 +411,15 @@ class AgyAdapter:
 
     def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
         """Admit one exact input; a busy first attempt (the gate's ``wait``, a frontend not ready yet included, or the
-        host's SendBusy) is unsent, typed ``SEND_BUSY``, and the existing Door caller may retry its key."""
+        host's SendBusy including ``bg_rpc_open`` / ``episode_open``) is strictly pre-input, typed ``SEND_BUSY``, and
+        preserves the typed refusal code for callers and Mail."""
         import oc_agy
         import oc_backend
         import oc_steer
         try:
             host = oc_agy.connect(wait=False)
             old = oc_agy.call(host, "receipt", execution_id=session, message_uuid=message_id)
-            if old is not None:
+            if old is not None and not _is_prewrite_refused_agy_receipt(old):
                 return _agy_native(old, session, message_id)
             record = oc_agy.state(host, session)
             if record is None:
@@ -422,7 +433,8 @@ class AgyAdapter:
         try:
             receipt = oc_steer.agy_send(host, session, record, message, stamp=stamp, message_uuid=message_id)
         except oc_backend.SeatBusy as busy:
-            return Native("refused", f"busy ({busy.reason}): nothing was delivered", code=SEND_BUSY)
+            reason = busy.reason or (busy.extra or {}).get("reason") or "busy"
+            return Native("refused", f"busy ({reason}): nothing was delivered", code=SEND_BUSY)
         except oc_backend.SeatError as error:
             seen = _quietly(self.look, session, message_id)
             if isinstance(seen, Native):
@@ -436,7 +448,9 @@ class AgyAdapter:
         """Query this exact receipt across native resume; its original generation remains the witness."""
         import oc_agy
         receipt = oc_agy.call(oc_agy.connect(wait=False), "receipt", execution_id=session, message_uuid=message_id)
-        return _agy_native(receipt, session, message_id) if receipt is not None else None
+        if receipt is None or _is_prewrite_refused_agy_receipt(receipt):
+            return None
+        return _agy_native(receipt, session, message_id)
 
 
 def _agy_native(receipt: dict, session: str, message_id: str) -> Native:
