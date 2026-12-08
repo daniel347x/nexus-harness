@@ -44,7 +44,7 @@
         return new Response(JSON.stringify(answer), {headers: {'Content-Type': 'application/json'}});
       };
       const source = await (await fetch(new URL(kind === 'phone' ? 'm.html' : 'index.html', base))).text();
-      const assets = [...source.matchAll(/<script src="\/?((?:claude-renewal|backup-warning|phone-warning-stack|account-switch)\.js)"><\/script>/g)];
+      const assets = [...source.matchAll(/<script src="\/?((?:claude-renewal|titlebar-item|backup-warning|phone-warning-stack|account-switch)\.js)"><\/script>/g)];
       const mock = `<script>
         const fx = parent.warningFixture;
         addEventListener('error', e => fx.errors.push(e.message));

@@ -79,7 +79,7 @@ masks values on the staged copy, and a scrub that cannot finish never blocks the
 ```mermaid
 flowchart LR
     Status["status_report<br/>oc.sh backup status [--json]<br/>receipts plus each service's last result,<br/>start, duration and MemoryPeak"]
-    App["Manager App: backup_status.BackupStatus<br/>(GET /api/backup/status, 45 s reuse)<br/>→ backup-warning.js createWatch<br/>(amber 💾 after 5 min of red)"]
+    App["Manager App: backup_status.BackupStatus<br/>(GET /api/backup/status, 45 s reuse)<br/>→ backup-warning.js createWatch<br/>→ titlebar-item.js OCTitleBarItem.mount<br/>(amber 💾 after 5 min of red)"]
     Receipts[("E:\\WSL-Backup\\receipts\\<br/>last-success, current-run, ALARM, library-last-run")]
     Units["systemctl show wsl-backup-*.service<br/>failed or timed out → red<br/>a newer good tier run clears it"]
     Watch["Windows watchdog<br/>wsl_backup_watchdog.ps1 (hourly)<br/>reads the receipt files itself"]

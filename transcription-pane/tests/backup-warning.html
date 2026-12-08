@@ -2,6 +2,7 @@
 <style>body{margin:0}iframe{border:0;display:block}pre{white-space:pre-wrap}</style>
 <iframe id="desktop" title="the desktop header (index.html's header with #pane-toggles)" style="width:1100px;height:360px"></iframe>
 <iframe id="phone" title="the phone's #m-top (m.html), 390 px" style="width:390px;height:400px"></iframe>
+<iframe id="stack" title="the desktop title bar with all three items mounted (page source, backup, runtime compatibility)" style="width:1440px;height:360px"></iframe>
 <pre id="results">running…</pre>
 <script>
 // backup-warning.js, account-switch.css and each page's own stylesheet (style.css, m.css) are loaded as served (transcription-pane/static) into two headers built like
@@ -23,13 +24,22 @@
     history:{ok:true,captureState:'failed',captureAgeMinutes:47}};
   const GREEN={schemaVersion:1,ok:true,readAt:T0,backup:{ok:true,state:'ok',problems:[]},history:{ok:true,captureState:'ok'}};
   const FAILED={schemaVersion:1,ok:false,readAt:T0,backup:{ok:false,error:'oc.sh backup status --json gave no output (no exit: stopped)'}};
-  const fx=window.bwFixture={now:T0,body:FAILED,asked:[],errors:[],polls:{}};
+  const NATIVE={schemaVersion:1,ok:true,readAt:T0,reading:{schema:1,at:T0/1000,inventory:'fixture0000',items:[
+    {key:'service:manager-app',kind:'service',say:'The Manager App holds 8 name(s) its declaration does not account for.'},
+    {key:'inventory',kind:'inventory',say:'The inventory this reading judges by does not load.'},
+  ],unread:[],runtimes:{}}};
+  const NATIVE_EMPTY={schemaVersion:1,ok:true,readAt:T0,reading:{schema:1,at:T0/1000,inventory:'fixture0000',items:[],unread:[],runtimes:{}}};
+  const fx=window.bwFixture={now:T0,body:FAILED,nativeBody:NATIVE_EMPTY,asked:[],errors:[],polls:{}};
   fx.fetch=async(side,url)=>{
     fx.asked.push([side,url]);
-    if(new URL(url,location.href).pathname==='/api/backup/status')
+    const path=new URL(url,location.href).pathname;
+    if(path==='/api/backup/status')
       return new Response(JSON.stringify(fx.body===null?{}:fx.body),{status:fx.body===null?502:200,headers:{'Content-Type':'application/json'}});
+    if(path==='/api/native/status')
+      return new Response(JSON.stringify(fx.nativeBody===null?{}:fx.nativeBody),{status:fx.nativeBody===null?502:200,headers:{'Content-Type':'application/json'}});
     fx.errors.push('No real transport permitted: '+url);throw new Error('No real transport permitted: '+url);
   };
+  const SCRIPT_ORDER='<script src="'+S+'titlebar-item.js"><\/script>';
   const page=side=>'<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="'+S+(side==='phone'?'m.css':'style.css')+'">'+
     '<link rel="stylesheet" href="'+S+'account-switch.css">'+
     (side==='phone'?'<link rel="stylesheet" href="'+S+'phone-warning-stack.css">':'')+'</head>'+
@@ -44,20 +54,41 @@
     '<script>const fx=parent.bwFixture;addEventListener("error",e=>fx.errors.push("'+side+': "+e.message));'+
     'addEventListener("unhandledrejection",e=>fx.errors.push("'+side+': "+String(e.reason)));'+
     'Date.now=()=>fx.now;window.fetch=url=>fx.fetch("'+side+'",String(url));'+
-    'window.setInterval=(fn,ms)=>{fx.polls["'+side+'"]={fn,ms};return 1;};<\/script>'+
+    'window.setInterval=(fn,ms)=>{if(!fx.polls["'+side+'"])fx.polls["'+side+'"]=[];fx.polls["'+side+'"].push({fn,ms});return 1;};<\/script>'+
+    SCRIPT_ORDER+
     '<script src="'+S+'backup-warning.js"><\/script>'+
     (side==='phone'?'<script src="'+S+'phone-warning-stack.js"><\/script>':'')+'</body></html>';
-  const load=async side=>{const f=document.getElementById(side);await new Promise(r=>{f.onload=r;f.srcdoc=page(side);});return f.contentWindow;};
-  const minute=async(side,body,at)=>{fx.body=body;fx.now=at;await fx.polls[side].fn();await sleep(10);};
+  // The stack: index.html's header markup with all three items' scripts and the three opc-* metas page-source.js reads,
+  // so the restart notice shows eagerly and its box can be hidden for the 0-item baseline without disturbing the column.
+  const stack=()=>'<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="'+S+'style.css">'+
+    '<link rel="stylesheet" href="'+S+'account-switch.css">'+
+    '<meta name="opc-companion-commit" content="'+'1'.repeat(40)+'">'+
+    '<meta name="opc-nexus-commit" content="'+'3'.repeat(40)+'">'+
+    '<meta name="opc-page-restart-required" content="1">'+
+    '<meta name="opc-latest-companion-commit" content="'+'2'.repeat(40)+'">'+
+    '</head><body>'+
+    '<header><div class="title">🎙️ Manager App</div><span id="pane-toggles" class="pane-toggles"><button type="button" class="mini" aria-pressed="true">✎ Dictation</button><button type="button" class="mini" aria-pressed="true">⚙ Tool</button></span><button id="status-history" type="button" class="mini" style="margin-left:auto">Status</button><button id="usage-toggle" type="button" class="mini">Usage</button><button id="help-open" type="button" class="mini">❓ Help</button>'+
+    '<div class="claude-login-header" data-claude-login-header hidden></div></header><main id="main">the page</main>'+
+    '<script>const fx=parent.bwFixture;addEventListener("error",e=>fx.errors.push("stack: "+e.message));'+
+    'addEventListener("unhandledrejection",e=>fx.errors.push("stack: "+String(e.reason)));'+
+    'Date.now=()=>fx.now;window.fetch=url=>fx.fetch("stack",String(url));'+
+    'window.setInterval=(fn,ms)=>{if(!fx.polls.stack)fx.polls.stack=[];fx.polls.stack.push({fn,ms});return 1;};<\/script>'+
+    SCRIPT_ORDER+
+    '<script src="'+S+'page-source.js"><\/script>'+
+    '<script src="'+S+'backup-warning.js"><\/script>'+
+    '<script src="'+S+'native-warning.js"><\/script>'+
+    '</body></html>';
+  const load=async side=>{const f=document.getElementById(side);await new Promise(r=>{f.onload=r;f.srcdoc=side==='stack'?stack():page(side);});return f.contentWindow;};
+  const minute=async(side,body,at)=>{fx.body=body;fx.now=at;await Promise.all((fx.polls[side]||[]).map(p=>p.fn()));await sleep(10);};
 
   await part('desktop',async()=>{
     const side='desktop',w=await load(side),d=w.document,box=()=>d.querySelector('[data-backup-warning]');
-    await until(()=>box()&&fx.polls[side],'the desktop title-bar item mounted and its poll started');
+    await until(()=>box()&&fx.polls[side]&&fx.polls[side].length,'the desktop title-bar item mounted and its poll started');
     await until(()=>fx.asked.some(([s])=>s===side),'the first desktop read');
     const toggles=d.getElementById('pane-toggles'),header=d.querySelector('header'),main=d.getElementById('main');
     const baseHeaderH=header.getBoundingClientRect().height,baseMainTop=main.getBoundingClientRect().top;
     check('desktop: one title-bar item, right after #pane-toggles, hidden, reading once a minute',
-      box().previousElementSibling===toggles&&box().hidden&&fx.polls[side].ms===MIN&&d.querySelectorAll('[data-backup-warning]').length===1);
+      box().previousElementSibling===toggles&&box().hidden&&fx.polls[side].every(p=>p.ms===MIN)&&d.querySelectorAll('[data-backup-warning]').length===1);
     for(let m=0;m<=30;m++)await minute(side,m%3?FAILED:null,T0+m*MIN);
     check('desktop: half an hour of failed reads shows no warning',box().hidden);
     const start=T0+40*MIN;
@@ -109,11 +140,11 @@
 
   await part('phone',async()=>{
     const side='phone',w=await load(side),d=w.document,box=()=>d.querySelector('[data-backup-warning]');
-    await until(()=>box()&&fx.polls[side],'the phone box mounted and its poll started');
+    await until(()=>box()&&fx.polls[side]&&fx.polls[side].length,'the phone box mounted and its poll started');
     await until(()=>fx.asked.some(([s])=>s===side),'the first phone read');
     const claude=d.querySelector('[data-claude-login-header]');
     check('phone: one box, right after the Claude login header, hidden, reading once a minute',box().previousElementSibling===claude&&
-      box().hidden&&fx.polls[side].ms===MIN&&d.querySelectorAll('[data-backup-warning]').length===1);
+      box().hidden&&fx.polls[side].every(p=>p.ms===MIN)&&d.querySelectorAll('[data-backup-warning]').length===1);
     for(let m=0;m<=30;m++)await minute(side,m%3?FAILED:null,T0+m*MIN);
     check('phone: half an hour of failed reads shows no box',box().hidden);
     const start=T0+40*MIN;
@@ -145,6 +176,79 @@
       box().hidden&&box().children.length===0&&root.hidden&&root.dataset.expanded==='false');
     check('phone: only GET /api/backup/status was asked, and no page error',fx.asked.filter(([s])=>s===side).every(([,u])=>u==='/api/backup/status')&&
       fx.errors.length===0);
+  });
+
+  await part('stack',async()=>{
+    const side='stack',w=await load(side),d=w.document;
+    const boxOf=key=>d.querySelector('[data-'+key+']');
+    await until(()=>boxOf('page-source')&&boxOf('backup-warning')&&boxOf('native-warning'),'all three title-bar items mounted');
+    await until(()=>fx.polls[side]&&fx.polls[side].length>=2,'both readers polling');
+    await sleep(20);
+    const header=d.querySelector('header'),main=d.getElementById('main'),toggles=d.getElementById('pane-toggles');
+    const pageSource=boxOf('page-source'),backup=boxOf('backup-warning'),native=boxOf('native-warning');
+    const rect=n=>n.getBoundingClientRect();
+    check('stack: the three items mount in page source → backup → runtime compatibility order, one column right of #pane-toggles',
+      pageSource.previousElementSibling===toggles&&backup.previousElementSibling===pageSource&&
+      native.previousElementSibling===backup);
+    // The harness's 0-item baseline: page-source.js shows eagerly, so its box is hidden here; the mount order is the same.
+    pageSource.hidden=true;backup.hidden=true;native.hidden=true;
+    await sleep(20);
+    const baseHeaderH=rect(header).height,baseMainTop=rect(main).top;
+    check('stack: none of the three shown — the header keeps its height',Math.abs(rect(header).height-baseHeaderH)<0.5);
+    pageSource.hidden=false;
+    await sleep(20);
+    check('stack: one item shown — the header keeps its height and the panes stay put',
+      Math.abs(rect(header).height-baseHeaderH)<0.5&&Math.abs(rect(main).top-baseMainTop)<0.5&&
+      rect(pageSource).left>rect(toggles).right-1&&d.documentElement.scrollWidth<=1441);
+    fx.nativeBody=NATIVE;
+    const start=T0+10*MIN;
+    for(let m=0;m<=5;m++)await minute(side,RED,start+m*MIN);
+    await until(()=>!backup.hidden&&!native.hidden,'the backup and runtime-compatibility items shown');
+    await sleep(20);
+    const ps=rect(pageSource),bw=rect(backup),nw=rect(native);
+    check('stack: three items shown — the header keeps its height, the panes stay put, and they read left to right page source < backup < runtime compatibility'+
+      ' ('+Math.round(ps.left)+' < '+Math.round(bw.left)+' < '+Math.round(nw.left)+')',
+      Math.abs(rect(header).height-baseHeaderH)<0.5&&Math.abs(rect(main).top-baseMainTop)<0.5&&
+      ps.left<bw.left&&bw.left<nw.left&&ps.top<bw.top+8&&bw.top<nw.top+8&&
+      pageSource.querySelector('[data-page-source-toggle]').textContent==='↻ App restart needed ▾'&&
+      backup.querySelector('[data-backup-warning-toggle]').textContent==='💾 Backup needs attention ▾'&&
+      native.querySelector('[data-native-warning-toggle]').textContent==='🧬 Runtime compatibility needs review ▾'&&
+      d.documentElement.scrollWidth<=1441);
+    const nativePanel=native.querySelector('[data-native-warning-panel]');
+    native.querySelector('[data-native-warning-toggle]').click();await sleep(10);
+    const nativeText=nativePanel.textContent;
+    check('stack: the runtime-compatibility item opens its own amber overlay with one line per item, its items only, and the one command',
+      !nativePanel.hidden&&w.getComputedStyle(nativePanel).position==='fixed'&&
+      w.getComputedStyle(nativePanel.querySelector('.claude-login-warning')).backgroundColor==='rgb(53, 39, 19)'&&
+      /Runtime compatibility needs review/.test(nativeText)&&/holds 8 name\(s\)/.test(nativeText)&&
+      /does not load/.test(nativeText)&&nativePanel.querySelector('code').textContent==='oc.sh native status'&&
+      !nativePanel.querySelector('button,a,form,input,select,textarea')&&
+      Math.abs(rect(header).height-baseHeaderH)<0.5&&backup.querySelector('[data-backup-warning-panel]').hidden&&
+      pageSource.querySelector('[data-page-source-panel]').hidden);
+    // Each item's overlay is its own; a click on a sibling's button is a click away from the open one, exactly as a
+    // click on the panes is, so the open overlay closes and the clicked item's opens in its place.
+    const backupPanel=backup.querySelector('[data-backup-warning-panel]');
+    backup.querySelector('[data-backup-warning-toggle]').click();await sleep(10);
+    check('stack: opening the backup item closes the runtime-compatibility overlay (a click on a sibling is a click away) and shows its own amber details',
+      !backupPanel.hidden&&nativePanel.hidden&&!backup.hidden&&!native.hidden&&
+      /WSL backup needs attention/.test(backupPanel.textContent)&&
+      backupPanel.querySelector('code').textContent==='oc.sh backup status'&&
+      Math.abs(rect(header).height-baseHeaderH)<0.5);
+    native.querySelector('[data-native-warning-toggle]').click();await sleep(10);
+    check('stack: the runtime-compatibility item opens again in its own overlay and closes the backup one, and each keeps its own row',
+      !nativePanel.hidden&&backupPanel.hidden&&/oc\.sh native status/.test(nativePanel.textContent)&&
+      /WSL backup needs attention/.test(backupPanel.textContent)&&
+      native.querySelector('[data-native-warning-toggle]').textContent==='🧬 Runtime compatibility needs review ▴'&&
+      backup.querySelector('[data-backup-warning-toggle]').textContent==='💾 Backup needs attention ▾'&&
+      Math.abs(rect(header).height-baseHeaderH)<0.5);
+    native.querySelector('[data-native-warning-toggle]').click();await sleep(10);
+    check('stack: the runtime-compatibility trigger closes its own overlay again',nativePanel.hidden&&!native.hidden&&
+      Math.abs(rect(header).height-baseHeaderH)<0.5);
+    fx.nativeBody=NATIVE_EMPTY;
+    await minute(side,RED,start+6*MIN);
+    check('stack: a good empty reading hides and clears the runtime-compatibility item',native.hidden&&nativePanel.children.length===0);
+    check('stack: only the two status routes were asked, and no page error',
+      fx.asked.filter(([s])=>s===side).every(([,u])=>u==='/api/backup/status'||u==='/api/native/status')&&fx.errors.length===0);
   });
 
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

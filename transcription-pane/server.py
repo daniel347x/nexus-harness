@@ -82,6 +82,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/desk/explain           one fixed explicit-id report request through DeskHistory, same-origin JSON only
   GET  /api/backup/status         💾 the backup warning box's reading: `oc.sh backup status --json` and History's capture
                                   state, read by oc.sh children off the request thread (backup_status.py), reused 45 s
+  GET  /api/native/status         🧬 the runtime-compatibility title-bar item's reading: `oc.sh native status --json`
+                                  through the newest published scripts/oc.sh off the request thread (native_status.py), reused 45 s
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
                                     mark locks stay in WSL lock_dir; `pauses` (U03): Program Core's pauses in force
                                     for every program the answer and the rows can show (program_cards.pauses)
@@ -214,6 +216,7 @@ import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the
 import pane_tokens  # noqa: E402  (📊 Tokens: the usage ledger read-only, off the request thread)
 import standing_agents  # noqa: E402  (🎛️ 📥 Standing agents: status and the inbox's log, oc.sh children off the request thread)
 import backup_status  # noqa: E402  (💾 the backup warning box: oc.sh backup status --json, a child off the request thread)
+import native_status  # noqa: E402  (🧬 runtime compatibility: oc.sh native status --json, a child off the request thread)
 import desk_history  # noqa: E402  (⚖️ the Desk's decisions: oc.sh desk history --json, a child off the request thread)
 import program_shape  # noqa: E402  (a pinned Running card's program shape: Meta's answer, read-only)
 from cloudflare_access import AccessDenied, AccessVerifier  # noqa: E402  (the Cloudflare door's own JWT check)
@@ -381,6 +384,7 @@ _boom = boom_bridge.BoomBridge(activity=_activity)  # 💥 Boom's one owner; a c
 _tokens = pane_tokens.PaneTokens()  # 📊 Tokens' one owner: read-only ledger answers, kept until the next build
 _standing = standing_agents.StandingAgents()  # 🎛️ 📥 the Standing agents group's one owner: oc.sh status/log readings
 _backup = backup_status.BackupStatus()  # 💾 the backup warning box's one owner: oc.sh backup status readings
+_native = native_status.NativeStatus()  # 🧬 the runtime-compatibility item's one owner: oc.sh native status readings
 _desk = desk_history.DeskHistory()  # ⚖️ the Desk's decisions' one owner: oc.sh desk history readings, read-only
 
 
@@ -4731,6 +4735,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
 
     # @beacon[
+    #   id=opc-pane@Handler._native_status_route,
+    #   slice_labels=opc-pane,opc-runtime-compat,
+    #   kind=ast,
+    #   comment=GET /api/native/status (the 🧬 runtime-compatibility title-bar item's reading) beside /api/backup/status, behind the same loopback/Serve origin guard, GET only, no query: native_status.NativeStatus (server.native_status in tests, else the one _native) runs oc.sh native status --json through the newest published scripts/oc.sh off the request thread; 200 with the reading (ok false when it could not be read), 400 a query, 405 another method. A page gone while waiting gets no answer.,
+    # ]
+    def _native_status_route(self, query):
+        """🧬 Runtime compatibility for the title-bar item: one fixed reading; the child belongs to native_status."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "the native status is GET only")
+            if query:
+                raise ToolError(400, "the native status takes no query")
+            owner = getattr(self.server, "native_status", None) or _native
+            reply = owner.status(gone=self._client_gone)
+            if reply is None:
+                return None  # nobody is listening any more; a good reading is kept for the next ask
+            return self._json(*reply)
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
+
+    # @beacon[
     #   id=opc-pane@Handler._neon_sessions_route,
     #   slice_labels=opc-pane,opc-neon-host,
     #   kind=ast,
@@ -6763,6 +6789,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._standing_agents_route(parsed.path, parsed.query)
         if parsed.path == "/api/backup/status":
             return self._backup_status_route(parsed.query)
+        if parsed.path == "/api/native/status":
+            return self._native_status_route(parsed.query)
         if parsed.path == "/api/neon/sessions":
             return self._neon_sessions_route(parsed.query)
         if parsed.path == "/api/claude/open-sessions":
@@ -6946,6 +6974,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/backup/status":
             return self._json(403, {"schemaVersion": 1, "ok": False,
                                     "error": "the backup status grants no cross-origin preflight"})
+        if path == "/api/native/status":
+            return self._json(403, {"schemaVersion": 1, "ok": False,
+                                    "error": "the native status grants no cross-origin preflight"})
         if path == "/api/desk/history":
             return self._json(403, {"schemaVersion": 1, "ok": False,
                                     "error": "the Desk's history grants no cross-origin preflight"})

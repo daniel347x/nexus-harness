@@ -138,7 +138,8 @@ resident process to its startup snapshot `C0` / `N0`. Per Dan's ruling (Manager-
   renderer assets also changed, HTML routes hold **both** companion and NEXUS at startup pair
   `(C0, N0)` (never mixing `C0` with `N1`) and stamp `<meta>` restart-notice tags rendered by
   `transcription-pane/static/page-source.js` (compact amber toggle right of `#pane-toggles` on
-  desktop; `.claude-login-warning[data-login-mode="app-restart"]` inside `#m-warning-list` on `/m`;
+  desktop, mounted through the shared `transcription-pane/static/titlebar-item.js`;
+  `.claude-login-warning[data-login-mode="app-restart"]` inside `#m-warning-list` on `/m`;
   never a banner and zero duplicate notices in iframes).
 - **Iframe generation coherence and interim states:** post-activation pages pass `?_c=<40-hex>&_n=<40-hex>`
   on embedded iframes via `opcSource.frameUrl(url)` (`app.js`, `m.js`, `sessions.js`, `tokens-open.js`,
@@ -162,7 +163,7 @@ flowchart TB
     subgraph App["Manager App (transcription-pane/server.py :9911)"]
         AStart["main(): pins startup httpd.companion_source=C0<br/>httpd.nexus_source=N0, httpd.source_store"]
         APlan["Handler._dispatch -> _page_source_plan (HTML_ROUTE_MAP)<br/>compares server Python closure (transcription-pane/*.py + transitive scripts/**/*.py + sys.modules) C0 vs C1<br/>unchanged -> serve (C1, N1) | server+UI/NEXUS changed -> hold (C0, N0) + meta notice<br/>honors materialized compatible ?_c=&_n= for post-activation iframe coherence"]
-        ANotice["page-source.js (desktop title bar / /m warning stack)<br/>compact amber restart notice on meta mismatch; frameUrl() pins iframes"]
+        ANotice["page-source.js → titlebar-item.js (desktop title bar / /m warning stack)<br/>compact amber restart notice on meta mismatch; frameUrl() pins iframes"]
         AAsset["_companion_asset_file & _nexus_md_file<br/>_resolve_commit_root: a pruned commit on main's history is materialized again; any other is 404"]
         AQuiet["/api/pane-quiet: reports startup C0/N0 + additive page_source"]
         APinnedApp["Pinned to C0: in-process manager.py (+ New Manager)<br/>& child CLI bridges"]

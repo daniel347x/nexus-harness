@@ -253,7 +253,7 @@ flowchart TB
     HL -.->|"not read"| CHECK
     CHECK -->|"at CLAUDE_PROCESS_EXCESS leaks, and again at each further step"| SEND["oc_engine.send → oc_steer.run_manager under the Engine check label<br/>config/delivery.toml: at once, straight to the primary Manager"]
 
-    BAR["Manager App title bar: compact amber items beside the pane toggles,<br/>each expanding into an overlay (/m: rows in the phone warning strip)<br/>💾 backup-warning.js over GET /api/backup/status · ↻ page-source.js over stamped meta tags"]
+    BAR["Manager App title bar: compact amber items beside the pane toggles,<br/>each expanding into an overlay (/m: rows in the phone warning strip)<br/>all three mounted by titlebar-item.js: 💾 backup-warning.js over GET /api/backup/status ·<br/>↻ page-source.js over stamped meta tags · 🧬 native-warning.js over GET /api/native/status"]
     WQ -.->|"no path"| BAR
     SEND -.->|"no path"| BAR
 ```
@@ -279,9 +279,16 @@ flowchart TB
 - **The delivery table** (`config/delivery.toml`, `engine/seats/policy.py`) sends a notice at once
   only for a sender in the closed list `NOTICE_SENDERS` that a row names. It is drawn in
   `opc-desk.md`.
-- **The App's title bar** holds two items of one pattern, drawn in `opc-backup.md` and
-  `opc-runtime-code.md`: a compact amber button beside the pane toggles that expands its details
-  in a fixed overlay and takes no vertical space. Neither reads the host's items.
+- **The App's title bar** holds three items of one pattern, all mounted by the one
+  `titlebar-item.js` (`OCTitleBarItem.mount`), drawn in `opc-backup.md`, `opc-runtime-code.md` and
+  here: a compact amber button beside the pane toggles that expands its details in a fixed overlay
+  and takes no vertical space. The third, `static/native-warning.js`, reads this leg's own
+  `GET /api/native/status` (`native_status.py`: one `oc.sh native status --json` child through the
+  newest published `scripts/oc.sh`, reused 45 s) and shows `🧬 Runtime compatibility needs review ▾`
+  at the first good reading with an item, so an unknown reaches Dan in the App as well as the
+  Manager on duty through the minute check. It informs and never acts: no button, link or form of
+  its own, and nothing is refused for it. The other two read neither the host's items nor this
+  route.
 
 ## 5. The faults today
 

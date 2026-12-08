@@ -78,8 +78,8 @@
     return frame.contentDocument;
   };
   try {
-    const [html, controller, phone, defaults, refineSettings, app, backupWarning] = await Promise.all(
-      ['index.html', 'account-switch.js', 'm.html', 'refine-defaults.js', 'refine-settings.js', 'app.js', 'backup-warning.js'].map(read));
+    const [html, controller, phone, defaults, refineSettings, app, titlebarItem, backupWarning] = await Promise.all(
+      ['index.html', 'account-switch.js', 'm.html', 'refine-defaults.js', 'refine-settings.js', 'app.js', 'titlebar-item.js', 'backup-warning.js'].map(read));
     const appWithoutMain = app.replace(/main\(\);\s*$/, '');
     const desktop = new DOMParser().parseFromString(html, 'text/html');
     desktop.body.innerHTML = desktop.querySelector('header').outerHTML + '<main id="panes">The panes start here.</main>';
@@ -254,6 +254,7 @@
       await sleep(20);
       const panes = d.getElementById('panes'), toggles = d.getElementById('pane-toggles');
       const bwBaseH = rect(header).height, bwBasePaneTop = rect(panes).top;
+      w.eval(titlebarItem); // titlebar-item.js: the shared mount, assigning window.OCTitleBarItem and never mounting itself
       w.eval(backupWarning.replace(/else if \(typeof document !== 'undefined'\)[\s\S]*\}\)\(/, '})('));
       let bwNow = Date.UTC(2026, 11, 7, 11, 0), bwBody = {
         ok: true, backup: {ok: true, state: 'red', lastSuccessAt: '2026-12-07T10:22:00Z', problems: [

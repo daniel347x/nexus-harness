@@ -2799,6 +2799,21 @@ itself being down (`docs/backup.md`). The page reads `GET /api/backup/status` on
 `static/backup-warning.js`; checks: `node --test transcription-pane/tests/backup-warning.test.cjs`,
 browser `--suite backup-warning`, `tests/test_backup_status.py`.
 
+**🧬 The runtime-compatibility item.** The third compact title-bar item (all three mount through
+`static/titlebar-item.js`): on desktop a one-line amber **🧬 Runtime compatibility needs review ▾** button to the
+right of the 💾 backup item, taking no vertical space; on the phone (`/m`) one more row in the
+**⚠️ N warnings ▾** strip. It appears as soon as `oc.sh native status` has anything open—an unknown native item,
+a service holding names its declaration does not account for, or an installed runtime binary with no conclusive
+check—and clicking it expands one line per item (four at most, then "and N more") plus the one command
+`oc.sh native status` in the same fixed overlay. The page reads `GET /api/native/status` once a minute
+(`native_status.py`: one `oc.sh native status --json` child off the request thread, run through the newest
+published `scripts/oc.sh` so the inventory is the newest one, a good reading reused 45 s). It shows at the first
+good reading with items, keeps showing through a failed read, and hides on a good empty reading or after three
+missed polls in a row, because unknown is not a problem. It informs and never acts: no button, link or form of
+its own, and nothing is refused for it. Code: `static/native-warning.js`; checks:
+`node --test transcription-pane/tests/titlebar-item.test.cjs transcription-pane/tests/native-warning.test.cjs`,
+`tests/test_native_status.py`, browser `--suite backup-warning`.
+
 `GET /api/claude/accounts` includes both separate readings. One guarded JSON `POST` route
 (`/api/claude/account-renewal`) carries each explicit start, paste or close. Pending flows live on
 the server in memory. The browser does not store or redisplay the paste or receive the annual token.

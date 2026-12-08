@@ -1,11 +1,12 @@
 /* 💾 The WSL backup's warning (desktop and /m): reads GET /api/backup/status once a minute and shows only when the
-   backup, or History's 15-minute capture, has been in trouble for five unbroken minutes. Quiet otherwise. On desktop
-   it sits as a compact amber item in the title bar right of #pane-toggles, expanding its full details in an overlay
-   so it never pushes the panes down; on /m its original card joins the phone warning strip's overlay. It never acts: it names the
-   problem and the one command, oc.sh backup status. */
+   backup, or History's 15-minute capture, has been in trouble for five unbroken minutes. Quiet otherwise. It mounts
+   through the shared item (titlebar-item.js): on desktop a compact amber one-line button in the title bar right of
+   #pane-toggles, expanding its full details in an overlay so it never pushes the panes down; on /m its original card
+   joins the phone warning list's overlay. It never acts: it names the problem and the one command, oc.sh backup status. */
 'use strict';
 
 (function (root) {
+  const shared = root.OCTitleBarItem || (typeof require === 'function' ? require('./titlebar-item.js') : null);
   const STATUS_URL = '/api/backup/status';
   const POLL_MS = 60 * 1000;
   // Dan (Manager-Session-322): "Don't pop it up the moment there's a problem. Wait five minutes, and if the problem
@@ -109,100 +110,19 @@
   //   id=opc-pane@mountBackupWarning,
   //   slice_labels=opc-pane,opc-backup,
   //   kind=ast,
-  //   comment=Mounts the backup warning over GET /api/backup/status and createWatch: on desktop (when #pane-toggles is present), inserts a compact amber one-line button right of #pane-toggles that expands the full amber .claude-login-warning details and oc.sh backup status in a fixed overlay without pushing panes down (click again, click away, iframe focus or Escape closes it); on /m (no #pane-toggles), mounts the original card after [data-claude-login-header] for the phone warning stack to present in its shared overlay.,
+  //   comment=Mounts the backup warning over GET /api/backup/status and createWatch through the shared titlebar-item.js mount: on desktop a compact amber one-line button right of #pane-toggles that expands the full amber .claude-login-warning details and oc.sh backup status in a fixed overlay without pushing panes down (click again, click away, iframe focus or Escape closes it); on /m the original card after [data-claude-login-header], for the phone warning list to present in its shared overlay.,
   // ]
   function mount(doc, { fetchJson, now = () => Date.now(), every = (fn, ms) => setInterval(fn, ms),
     later = (fn, ms) => setTimeout(fn, ms), cancel = id => clearTimeout(id) } = {}) {
-    const toggles = doc.querySelector('#pane-toggles');
-    const anchor = toggles || doc.querySelector('[data-claude-login-header]');
-    if (!anchor || doc.querySelector('[data-backup-warning]')) return null;
-    const compact = Boolean(toggles);
-    const box = doc.createElement('div');
-    box.className = compact ? 'backup-warning backup-warning-bar' : 'claude-login-header backup-warning';
-    box.setAttribute('data-backup-warning', '');
-    box.setAttribute('aria-live', 'polite');
-    box.hidden = true;
-    anchor.after(box);
-
-    let trigger = null, panel = null, open = false;
-    const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
-
-    function positionPanel() {
-      if (!compact || !open || !trigger || !panel || typeof trigger.getBoundingClientRect !== 'function') return;
-      const rect = trigger.getBoundingClientRect();
-      const vw = doc.documentElement?.clientWidth || win?.innerWidth || 0;
-      const vh = doc.documentElement?.clientHeight || win?.innerHeight || 0;
-      const margin = 12;
-      const top = Math.max(4, Math.round(rect.bottom + 4));
-      panel.style.top = top + 'px';
-      if (vh > top + 40) panel.style.maxHeight = Math.round(vh - top - margin) + 'px';
-      if (vw > 0) {
-        const width = Math.min(560, Math.max(200, vw - margin * 2));
-        const left = Math.max(margin, Math.min(Math.round(rect.left), Math.round(vw - width - margin)));
-        panel.style.left = left + 'px';
-        panel.style.width = width + 'px';
-      }
-    }
-
-    function setOpen(next, { focusTrigger = false } = {}) {
-      if (!compact || !trigger || !panel) return;
-      const value = Boolean(next) && !box.hidden;
-      if (open === value && panel.hidden === !value) return;
-      open = value;
-      trigger.setAttribute('aria-expanded', String(open));
-      trigger.textContent = open ? '💾 Backup needs attention ▴' : '💾 Backup needs attention ▾';
-      trigger.title = open ? 'Hide WSL backup details' : 'Show WSL backup problems and oc.sh backup status';
-      panel.hidden = !open;
-      if (open) positionPanel();
-      if (!open && focusTrigger) trigger.focus?.({ preventScroll: true });
-    }
-
-    if (compact) {
-      const panelId = 'backup-warning-panel';
-      trigger = doc.createElement('button');
-      trigger.type = 'button';
-      trigger.className = 'mini backup-warning-toggle';
-      trigger.setAttribute('data-backup-warning-toggle', '');
-      trigger.setAttribute('aria-expanded', 'false');
-      trigger.setAttribute('aria-haspopup', 'true');
-      trigger.setAttribute('aria-controls', panelId);
-      trigger.textContent = '💾 Backup needs attention ▾';
-      trigger.title = 'Show WSL backup problems and oc.sh backup status';
-      panel = doc.createElement('div');
-      panel.id = panelId;
-      panel.className = 'backup-warning-panel';
-      panel.setAttribute('data-backup-warning-panel', '');
-      panel.setAttribute('role', 'region');
-      panel.setAttribute('aria-label', 'WSL backup details');
-      panel.hidden = true;
-      box.append(trigger, panel);
-
-      trigger.addEventListener?.('click', event => {
-        event?.stopPropagation?.();
-        setOpen(!open);
-      });
-      const closeIfOutside = event => {
-        if (!open) return;
-        const target = event?.target;
-        if (target && typeof box.contains === 'function' && box.contains(target)) return;
-        if (target && (target === box || target === trigger || target === panel)) return;
-        setOpen(false);
-      };
-      doc.addEventListener?.('pointerdown', closeIfOutside, true);
-      doc.addEventListener?.('click', closeIfOutside, true);
-      doc.addEventListener?.('keydown', event => {
-        if (open && event?.key === 'Escape') {
-          event.preventDefault?.();
-          event.stopPropagation?.();
-          setOpen(false, { focusTrigger: true });
-        }
-      }, true);
-      win?.addEventListener?.('resize', positionPanel);
-      win?.addEventListener?.('scroll', positionPanel, { passive: true });
-      win?.addEventListener?.('blur', () => {
-        if (open && doc.activeElement?.tagName === 'IFRAME') setOpen(false);
-      });
-    }
+    const item = shared.mount(doc, {
+      key: 'backup-warning',
+      closedText: '💾 Backup needs attention ▾',
+      openText: '💾 Backup needs attention ▴',
+      closedTitle: 'Show WSL backup problems and oc.sh backup status',
+      openTitle: 'Hide WSL backup details',
+      label: 'WSL backup details',
+    });
+    if (!item) return null;
 
     const watch = createWatch();
     const read = fetchJson || (async () => {
@@ -221,24 +141,10 @@
       if (key === paintKey) return;
       paintKey = key;
       if (!problems.length) {
-        if (compact) {
-          setOpen(false);
-          panel.replaceChildren();
-        } else {
-          box.replaceChildren();
-        }
-        box.hidden = true;
+        item.hide();
         return;
       }
-      const row = buildRow(doc, problems);
-      if (compact) {
-        panel.replaceChildren(row);
-        box.hidden = false;
-        if (open) positionPanel();
-      } else {
-        box.replaceChildren(row);
-        box.hidden = false;
-      }
+      item.show(buildRow(doc, problems));
     }
 
     async function poll() {
@@ -250,7 +156,9 @@
 
     void poll();
     every(poll, POLL_MS);
-    return compact ? { box, trigger, panel, setOpen, watch, poll, paint } : { box, watch, poll, paint };
+    return item.compact
+      ? { box: item.box, trigger: item.trigger, panel: item.panel, setOpen: item.setOpen, watch, poll, paint }
+      : { box: item.box, watch, poll, paint };
   }
 
   const api = { createWatch, problemsOf, mount, GRACE_MS, STALE_MS, POLL_MS };

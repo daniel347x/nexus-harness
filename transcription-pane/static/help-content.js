@@ -6616,6 +6616,17 @@ window.opcHelpContent = {
             ],
           },
           {
+            id: 'ab-m-native', cat: 'ab-tell', name: 'The amber 🧬 item', tag: 'in the Manager App',
+            in: 'The third compact item in the desktop title bar (right of the 💾 backup item), or one more row in the phone\'s one-line warning strip, when `oc.sh native status` has something open: an unknown native item, a service holding names its declaration does not account for, or an installed runtime binary with no conclusive check.',
+            lives: '*Runtime compatibility needs review*. Click the desktop item or tap the phone\'s **⚠️ N warnings ▾** strip for one line per item, four at most and then "and N more", and the one command, `oc.sh native status`, in a scrollable overlay over the panes. It shows at the first good reading with an item, stays through a failed read, and goes at the first good empty one.',
+            back: '**Once a minute**, the Manager App reads `GET /api/native/status`. It never acts and never blocks anything.',
+            fields: [
+              ['Why three missed polls hide it', 'Because unknown is not a problem: a read that cannot answer shows nothing new and clears nothing, and three in a row take the item away.'],
+              ['What it cannot do', 'Refuse an update, a launch, a close or a send; it only names what is open. The minute check tells the Manager on duty, and this tells you.'],
+              ['Where it is written', 'The App\'s README, *The runtime-compatibility item*; `docs/architecture/opc-runtime-compat.md`. Code: `POLL_MS` in `static/native-warning.js`, `native_status.py`, and the shared mount in `static/titlebar-item.js`.'],
+            ],
+          },
+          {
             id: 'ab-m-watchdog', cat: 'ab-tell', name: 'The Windows watchdog', cmd: 'wsl-backup-watchdog',
             in: 'An hourly look from outside WSL: the one check that still works when WSL is gone or its timers have vanished.',
             lives: 'A Windows notification when the newest good backup run is over 45 minutes old, when an alarm is latched, or when WSL is down.',

@@ -5,12 +5,14 @@
    2. When the server holds an older startup page because server-executing Python and
       browser/NEXUS assets both changed (<meta name="opc-page-restart-required" content="1">),
       renders a compact expandable amber title-bar item right of #pane-toggles on desktop
-      (reusing style.css .backup-warning-* overlay, zero vertical space) or an amber row
-      inside #m-warning-list on /m (folded automatically by phone-warning-stack.js).
+      (through the shared titlebar-item.js mount, reusing style.css .backup-warning-* overlay,
+      zero vertical space) or an amber row inside #m-warning-list on /m (folded automatically
+      by phone-warning-stack.js).
    Zero polling timers, zero extra HTTP requests; clears on the first reload after restart. */
 'use strict';
 
 (function (root) {
+  const shared = root.OCTitleBarItem || (typeof require === 'function' ? require('./titlebar-item.js') : null);
   const HEX40 = /^[0-9a-f]{40}$/;
   const RESTART_COMMAND = 'transcription-pane/start.sh restart --max 1800';
 
@@ -118,107 +120,24 @@
   //   id=opc-pane@mountPageSource,
   //   slice_labels=opc-pane,opc-runtime-code,
   //   kind=ast,
-  //   comment=Mounts the Manager App old-server/new-page restart notice from stamped <meta> tags with zero polling timers or HTTP calls: on desktop (#pane-toggles present), inserts a compact amber toggle button right of #pane-toggles expanding a fixed overlay (click again, outside click, iframe focus, or Escape closes); on /m (no #pane-toggles), mounts an amber .claude-login-warning[data-login-mode="app-restart"] row after [data-claude-login-header] inside #m-warning-list; iframes have neither anchor so render no duplicate notice.,
+  //   comment=Mounts the Manager App old-server/new-page restart notice from stamped <meta> tags with zero polling timers or HTTP calls, through the shared titlebar-item.js mount: on desktop a compact amber toggle button right of #pane-toggles expanding a fixed overlay (click again, outside click, iframe focus, or Escape closes); on /m an amber .claude-login-warning[data-login-mode="app-restart"] row after [data-claude-login-header] inside #m-warning-list; iframes have neither anchor so render no duplicate notice.,
   // ]
   function mount(doc) {
     const info = readMeta(doc);
     if (!info.restartRequired) return null;
-    const toggles = doc.querySelector('#pane-toggles');
-    const anchor = toggles || doc.querySelector('[data-claude-login-header]');
-    if (!anchor || doc.querySelector('[data-page-source-warning]')) return null;
-
-    const compact = Boolean(toggles);
-    const box = doc.createElement('div');
-    box.className = compact ? 'backup-warning backup-warning-bar' : 'claude-login-header backup-warning';
-    box.setAttribute('data-page-source-warning', '');
-    box.setAttribute('aria-live', 'polite');
-    anchor.after(box);
-
-    const row = buildRow(doc, info);
-    if (!compact) {
-      box.append(row);
-      return { box, info };
-    }
-
-    let open = false;
-    const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
-    const panelId = 'page-source-panel';
-    const trigger = doc.createElement('button');
-    trigger.type = 'button';
-    trigger.className = 'mini backup-warning-toggle';
-    trigger.setAttribute('data-page-source-toggle', '');
-    trigger.setAttribute('aria-expanded', 'false');
-    trigger.setAttribute('aria-haspopup', 'true');
-    trigger.setAttribute('aria-controls', panelId);
-    trigger.textContent = '↻ App restart needed ▾';
-    trigger.title = 'Show changed server files and Manager App restart command';
-
-    const panel = doc.createElement('div');
-    panel.id = panelId;
-    panel.className = 'backup-warning-panel';
-    panel.setAttribute('data-page-source-panel', '');
-    panel.setAttribute('role', 'region');
-    panel.setAttribute('aria-label', 'Manager App restart details');
-    panel.hidden = true;
-    panel.append(row);
-    box.append(trigger, panel);
-
-    function positionPanel() {
-      if (!open || typeof trigger.getBoundingClientRect !== 'function') return;
-      const rect = trigger.getBoundingClientRect();
-      const vw = doc.documentElement?.clientWidth || win?.innerWidth || 0;
-      const vh = doc.documentElement?.clientHeight || win?.innerHeight || 0;
-      const margin = 12;
-      const top = Math.max(4, Math.round(rect.bottom + 4));
-      panel.style.top = top + 'px';
-      if (vh > top + 40) panel.style.maxHeight = Math.round(vh - top - margin) + 'px';
-      if (vw > 0) {
-        const width = Math.min(560, Math.max(200, vw - margin * 2));
-        const left = Math.max(margin, Math.min(Math.round(rect.left), Math.round(vw - width - margin)));
-        panel.style.left = left + 'px';
-        panel.style.width = width + 'px';
-      }
-    }
-
-    function setOpen(next, { focusTrigger = false } = {}) {
-      const value = Boolean(next) && !box.hidden;
-      if (open === value && panel.hidden === !value) return;
-      open = value;
-      trigger.setAttribute('aria-expanded', String(open));
-      trigger.textContent = open ? '↻ App restart needed ▴' : '↻ App restart needed ▾';
-      trigger.title = open ? 'Hide Manager App restart details' : 'Show changed server files and Manager App restart command';
-      panel.hidden = !open;
-      if (open) positionPanel();
-      if (!open && focusTrigger) trigger.focus?.({ preventScroll: true });
-    }
-
-    trigger.addEventListener?.('click', event => {
-      event?.stopPropagation?.();
-      setOpen(!open);
+    const item = shared.mount(doc, {
+      key: 'page-source',
+      closedText: '↻ App restart needed ▾',
+      openText: '↻ App restart needed ▴',
+      closedTitle: 'Show changed server files and Manager App restart command',
+      openTitle: 'Hide Manager App restart details',
+      label: 'Manager App restart details',
     });
-    const closeIfOutside = event => {
-      if (!open) return;
-      const target = event?.target;
-      if (target && typeof box.contains === 'function' && box.contains(target)) return;
-      if (target && (target === box || target === trigger || target === panel)) return;
-      setOpen(false);
-    };
-    doc.addEventListener?.('pointerdown', closeIfOutside, true);
-    doc.addEventListener?.('click', closeIfOutside, true);
-    doc.addEventListener?.('keydown', event => {
-      if (open && event?.key === 'Escape') {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        setOpen(false, { focusTrigger: true });
-      }
-    }, true);
-    win?.addEventListener?.('resize', positionPanel);
-    win?.addEventListener?.('scroll', positionPanel, { passive: true });
-    win?.addEventListener?.('blur', () => {
-      if (open && doc.activeElement?.tagName === 'IFRAME') setOpen(false);
-    });
-
-    return { box, trigger, panel, setOpen, info };
+    if (!item) return null;
+    item.show(buildRow(doc, info));
+    return item.compact
+      ? { box: item.box, trigger: item.trigger, panel: item.panel, setOpen: item.setOpen, info }
+      : { box: item.box, info };
   }
 
   const api = { readMeta, frameUrl, mount, RESTART_COMMAND };
