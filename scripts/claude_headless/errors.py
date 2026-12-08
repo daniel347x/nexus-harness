@@ -39,6 +39,7 @@ ACCOUNT_NOT_EXPECTED = 'account_not_expected'
 VALIDATION_REQUIRED = 'validation_required'
 QUOTA_UNREAD = 'quota_unread'
 FORGOTTEN = 'forgotten'  # a resume, load or fork of a forgotten execution's tombstone (P4 rev 2.8 §6.1 N1.2)
+FORCE_CLOSED = 'force_closed'  # a resume, load or fork of an execution the operator force-closed; explicit reopen required
 
 BUSY_CODES = frozenset((
     SEND_BUSY,

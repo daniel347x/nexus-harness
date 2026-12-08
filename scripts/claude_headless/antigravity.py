@@ -35,6 +35,7 @@ from .errors import (
     ACCOUNT_NOT_EXPECTED,
     ACCOUNT_UNKNOWN,
     EVENT_NOT_RETAINED,
+    FORCE_CLOSED,
     LOGIN_CHANGED,
     NEON_GATE_CLOSED,
     NOT_QUIET,
@@ -2834,7 +2835,7 @@ class Native:
     #   id=opc-neon-host@Native.prompt_response,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Correlate an ACP prompt reply by (generation, rpc_id), pop only that entry from active_responses and refresh C18 scalar mirrors, validate hooks against that RPC's own hook_baseline (setting own_turn unknown only when active_responses is empty), update final_response monotonically by seq, latch terminal_error on non-positive reply without clobbering siblings or running tasks, and reconcile delivery and receipts.,
+    #   comment=Correlate an ACP prompt reply by (generation, rpc_id), pop only that entry from active_responses and refresh C18 scalar mirrors, validate hooks against that RPC's own hook_baseline (setting own_turn unknown only when active_responses is empty and no close is admitted), update final_response monotonically by seq, latch terminal_error on non-positive reply (recording interrupted without a missing-Stop protocol defect during an admitted close) without clobbering siblings or running tasks, and reconcile delivery and receipts.,
     # ]
     def prompt_response(self, identity, frame, cursor):
         """Commit a correlated prompt response, including after the awaiting observer left."""
@@ -2881,6 +2882,10 @@ class Native:
         entry_baseline = (popped.get('hook_baseline') if isinstance(popped, dict)
                           else self.record.get('prompt_hook_baseline')) or {}
         positive = isinstance(result, dict) and result.get('stopReason') == 'end_turn'
+        # A close already admitted: the native prompt error that follows is the close's own interruption, not an
+        # unexpected crash, and a missing Stop hook is the close's business, not a protocol defect.
+        closing = (self.record.get('state') in ('closing', 'closed')
+                   or (self.record.get('close') or {}).get('state') in ('closing', 'closed'))
         prev_seq = self.record.get('final_response_seq')
         prev_seq = prev_seq if type(prev_seq) is int else 0
         if positive:
@@ -2895,6 +2900,8 @@ class Native:
                 error = frame['error']
                 category = error.get('category', 'protocol') if isinstance(error, dict) else 'protocol'
             if isinstance(result, dict) and result.get('stopReason') == 'cancelled':
+                category = 'interrupted'
+            if closing:
                 category = 'interrupted'
             self.record['terminal_error'] = terminal_error(
                 f"native prompt ended without a positive final response "
@@ -2911,7 +2918,7 @@ class Native:
             missing.append('SessionStart')
         if missing:
             self.record['hook_coverage'].update(state='incomplete', missing=missing)
-            if 'Stop' in missing and not active:
+            if 'Stop' in missing and not active and not closing:
                 self.record.update(own_turn='unknown',
                     protocol_unknown_reason='native prompt response has no current Stop hook witness')
         if reconciled:
@@ -5466,7 +5473,7 @@ class Runtime:
     #   id=opc@agy_close,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit a close under the command lock with typed decider/binding attestation through its durable closing record, then hand it to the host-owned close task; rejects legacy authority, refuses unattested/forbidden deciders on forced closes, never cancels on caller timeout, and answers with card/1.,
+    #   comment=Admit a close under the command lock with typed decider/binding attestation through its durable closing record, then hand it to the host-owned close task; rejects legacy authority, refuses unattested/forbidden deciders on forced closes, latches an operator force-close (dan/manager) on the record so resume needs an explicit reopen, never cancels on caller timeout, and answers with card/1.,
     # ]
     async def close(self, execution_id, *, generation=None, only_if_idle=True, force=False,
                     decider=None, binding=None, timeout=30.0, _internal_mode=None, **extra):
@@ -5540,10 +5547,17 @@ class Runtime:
                 if not gate['ok']:
                     raise SendBusy(gate['code'], 'the session close gate refuses: ' + gate['code'])
                 first_step = 'rpc' if session.process is not None else 'terminate'
+                requested_at = time.time()
+                if gate_mode == 'forced' and resolved_decider.get('kind') in ('dan', 'manager'):
+                    # The operator's close sticks across generations: a later delivery-triggered resume must be an
+                    # explicit reopen, never the Engine keeper quietly starting generation N+1 twenty seconds later.
+                    record['operator_force_closed'] = {
+                        'decider': copy.deepcopy(resolved_decider), 'generation': record['generation'],
+                        'mode': gate_mode, 'at': requested_at}
                 record.update(state='closing', close={
                     'state': 'closing', 'step': first_step, 'generation': record['generation'], 'timed_out': False,
                     'finished_by': None, 'decider': copy.deepcopy(resolved_decider),
-                    'requested_at': time.time(), 'closed_at': None})
+                    'requested_at': requested_at, 'closed_at': None})
                 session.event('close_admitted', {'decider': record['close']['decider'], 'mode': gate_mode})
                 session.save()
                 fence = asyncio.create_task(session.durable())
@@ -5810,12 +5824,26 @@ class Runtime:
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Refuse a forgotten execution with code forgotten (P4 N1.2) and admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: build any owed kept order and verify the prior committed prefix in a worker thread, retain the prior generation's account, close and release proof, reconcile history on the increment without replaying native rows, create the new frontend and binding, and scan retained schedule prefixes off the loop.,
+    #   comment=Refuse a forgotten execution with code forgotten (P4 N1.2), refuse an operator force-closed execution with code force_closed unless reopen is explicit and carries a dan or manager decider (the operator's manual escape hatch, archiving the latch and its reopener in generation_history and clearing the latch on the new generation), and admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: build any owed kept order and verify the prior committed prefix in a worker thread, retain the prior generation's account, close and release proof, reconcile history on the increment without replaying native rows, create the new frontend and binding, and scan retained schedule prefixes off the loop.,
     # ]
-    async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
+    async def _attach(self, *, mode: str, execution_id, model=None, effort=None, reopen: bool = False,
+                      decider=None):
         from .host import owner_lock
         if mode not in ('resume', 'load'):
             raise ValueError('attach mode must be resume or load')
+        if type(reopen) is not bool:
+            raise ValueError('reopen must be a boolean')
+        reopen_by = None
+        if reopen:
+            # TE5SN4's binding condition (b): reopen is the operator's own manual escape hatch. The Door/AgyAdapter,
+            # oc_steer, the Manager App and every automatic caller never pass it, and a caller cannot reach it by
+            # naming itself: only a typed dan or manager decider lifts an operator force-close.
+            from .collector import validate_decider
+            reopen_by = validate_decider(decider, default_kind=None)
+            if reopen_by['kind'] not in ('dan', 'manager'):
+                raise ValueError(
+                    f"reopen is the operator's manual escape hatch (a dan or manager decider), "
+                    f"not {reopen_by['kind']!r}")
         sid = host_id(execution_id)
         if model is not None and (not isinstance(model, str) or not model):
             raise ValueError('model must be a nonempty string')
@@ -5827,10 +5855,22 @@ class Runtime:
                 raise ValueError('no such Antigravity execution')
             if record.get('forgotten'):  # P4 rev 2.8 §6.1 N1.2: a tombstone; zero writes, no agy spawned
                 raise forgotten_refusal(mode, record)
+            forced = record.get('operator_force_closed')
+            if forced and not reopen:
+                # The operator forced this execution closed. A delivery-triggered resume must not silently start
+                # a new generation and reset close.state; only an explicit reopen lifts it. Zero writes.
+                decider_obj = forced.get('decider') if isinstance(forced.get('decider'), dict) else {}
+                who = decider_obj.get('kind') or 'operator'
+                ref = decider_obj.get('ref')
+                raise coded(
+                    RuntimeError(f"cannot {mode} {execution_id}: this execution was force-closed by the operator"
+                                 f" ({who}{' ' + str(ref) if ref else ''}); an explicit reopen is required"),
+                    FORCE_CLOSED,
+                    {'execution_id': record['execution_id'], 'operator_force_closed': copy.deepcopy(forced)})
             admitted = await self.admit_generation(mode, record)
             live_session = self.sessions.get(sid)
             evidence = owner_evidence(record)
-            blockers = agy_attach_blockers(record, live_session, evidence)
+            blockers = agy_attach_blockers(record, live_session, evidence, reopen=reopen)
             if blockers:
                 raise RuntimeError(f'cannot {mode} {execution_id}: ' + '; '.join(blockers))
             if live_session is not None:
@@ -5875,6 +5915,8 @@ class Runtime:
                 'owner_evidence': copy.deepcopy(evidence),
                 'close': copy.deepcopy(record.get('close')),
                 'release': copy.deepcopy(record.get('release')),
+                **({'operator_force_closed': copy.deepcopy(forced),
+                    'reopened_by': copy.deepcopy(reopen_by)} if reopen and forced else {}),
             })
             folder = Path(record['run_dir']).parent
             run = private_dir(folder / f'generation-{new_gen}')
@@ -5890,6 +5932,8 @@ class Runtime:
                               'setup_native_candidate', 'load_replay_updates', 'account',
                               'observation_unavailable'):  # the ended generation's; this one's obligation is fresh
                 record.pop(stale_key, None)
+            if reopen:  # archived in the history entry just appended; the new generation is not force-closed
+                record.pop('operator_force_closed', None)
             record.update(
                 generation=new_gen,
                 generation_history=history,
@@ -5965,13 +6009,15 @@ class Runtime:
             task.add_done_callback(self.schedule_tasks.discard)
             return await self.answer_state(record['execution_id'])
 
-    async def resume(self, *, execution_id, model=None, effort=None):
+    async def resume(self, *, execution_id, model=None, effort=None, reopen: bool = False, decider=None):
         """Attach a new frontend generation to an ended Antigravity execution through ACP session/resume."""
-        return await self._attach(mode='resume', execution_id=execution_id, model=model, effort=effort)
+        return await self._attach(mode='resume', execution_id=execution_id, model=model, effort=effort,
+                                  reopen=reopen, decider=decider)
 
-    async def load(self, *, execution_id, model=None, effort=None):
+    async def load(self, *, execution_id, model=None, effort=None, reopen: bool = False, decider=None):
         """Attach a new frontend generation to an ended Antigravity execution through ACP session/load."""
-        return await self._attach(mode='load', execution_id=execution_id, model=model, effort=effort)
+        return await self._attach(mode='load', execution_id=execution_id, model=model, effort=effort,
+                                  reopen=reopen, decider=decider)
 
     async def hold(self, **params):
         """Admit a session hold (class tenure, base or stays) under command_lock; survives resume, refuses forgotten (§4.11)."""

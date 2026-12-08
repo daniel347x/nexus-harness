@@ -451,8 +451,13 @@ def fork(host, source_eid: str, *, host_uuid: str, model: str | None = None, eff
 #   kind=ast,
 #   comment=Resume the same ordinary native conversation with a new frontend generation and verified choice readback; check capability and refuse retained standing or background executions before creating a generation.,
 # ]
-def resume(host, eid: str, *, model: str | None = None, effort: str | None = None) -> dict:
-    """Attach a new frontend generation to an ended Antigravity execution through ACP session/resume."""
+def resume(host, eid: str, *, model: str | None = None, effort: str | None = None,
+           reopen: bool = False, decider: dict | None = None) -> dict:
+    """Attach a new frontend generation to an ended Antigravity execution through ACP session/resume.
+
+    ``reopen`` is Dan's own manual escape hatch from an operator force-close, and ``decider`` is the typed proof
+    (``dan`` or ``manager``) the host requires with it. Both are sent only when reopen is True, so every automatic
+    caller (the Door's AgyAdapter, oc_steer, the Manager App) keeps today's exact request and can never pass it."""
     if not supports_resume(host):
         raise SeatError("❌ the running host does not expose native Antigravity resume (antigravity_native_resume). "
                         "Nothing started; activate the updated host first.", EXIT_NO_HOST)
@@ -466,6 +471,12 @@ def resume(host, eid: str, *, model: str | None = None, effort: str | None = Non
         params["model"] = model
     if effort is not None:
         params["effort"] = effort
+    if reopen:
+        if not isinstance(decider, dict):
+            raise SeatError("❌ reopen is the operator's manual escape hatch and needs a dan or manager decider. "
+                            "Nothing started.")
+        params["reopen"] = True
+        params["decider"] = decider
     record = call(host, "resume", **params)
     if not isinstance(record, dict) or record.get("execution_id") != eid:
         raise SeatError(f"❓ {eid}: host resume returned an unmatched identity", EXIT_UNKNOWN)
@@ -478,8 +489,12 @@ def resume(host, eid: str, *, model: str | None = None, effort: str | None = Non
 #   kind=ast,
 #   comment=Load the same ordinary native conversation with replay suppressed and verified choice readback; check capability and refuse retained standing or background executions before creating a generation.,
 # ]
-def load(host, eid: str, *, model: str | None = None, effort: str | None = None) -> dict:
-    """Attach a new frontend generation to an ended Antigravity execution through ACP session/load."""
+def load(host, eid: str, *, model: str | None = None, effort: str | None = None,
+         reopen: bool = False, decider: dict | None = None) -> dict:
+    """Attach a new frontend generation to an ended Antigravity execution through ACP session/load.
+
+    ``reopen`` is Dan's own manual escape hatch from an operator force-close, with its typed ``dan`` or ``manager``
+    ``decider``; both are sent only when reopen is True, so no automatic caller can ever pass it."""
     if not supports_load(host):
         raise SeatError("❌ the running host does not expose native Antigravity load (antigravity_native_load). "
                         "Nothing started; activate the updated host first.", EXIT_NO_HOST)
@@ -493,6 +508,12 @@ def load(host, eid: str, *, model: str | None = None, effort: str | None = None)
         params["model"] = model
     if effort is not None:
         params["effort"] = effort
+    if reopen:
+        if not isinstance(decider, dict):
+            raise SeatError("❌ reopen is the operator's manual escape hatch and needs a dan or manager decider. "
+                            "Nothing started.")
+        params["reopen"] = True
+        params["decider"] = decider
     record = call(host, "load", **params)
     if not isinstance(record, dict) or record.get("execution_id") != eid:
         raise SeatError(f"❓ {eid}: host load returned an unmatched identity", EXIT_UNKNOWN)

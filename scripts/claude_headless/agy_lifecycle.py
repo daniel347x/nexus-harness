@@ -101,14 +101,21 @@ def agy_fork_blockers(record: dict, *, self_call: bool = False, has_completed_tu
 #   id=opc@agy_attach_blockers,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Single-owner admission check for same-conversation Antigravity resume/load: refuses a forgotten execution (its tombstone, P4 N1.2) first and alone; otherwise requires a known native conversation id, owner='gone', no live attached session, and checked process absence with an unheld owner lock so a second writer can never attach.,
+#   comment=Single-owner admission check for same-conversation Antigravity resume/load: refuses a forgotten execution (its tombstone, P4 N1.2) first and alone, and refuses an operator force-closed execution unless reopen is explicit; otherwise requires a known native conversation id, owner='gone', no live attached session, and checked process absence with an unheld owner lock so a second writer can never attach.,
 # ]
-def agy_attach_blockers(record: dict, live_session, evidence: dict) -> list[str]:
+def agy_attach_blockers(record: dict, live_session, evidence: dict, *, reopen: bool = False) -> list[str]:
     """Return blockers preventing a new frontend generation from attaching to an existing native id. A forgotten
-    execution is its one blocker (P4 rev 2.8 §6.1 N1.2)."""
+    execution is its one blocker (P4 rev 2.8 §6.1 N1.2); an operator force-close blocks until ``reopen`` is
+    explicit (the Engine keeper's delivery must never lift a close Dan forced)."""
     if record.get('forgotten'):
         return [FORGOTTEN_BLOCKER]
     blockers: list[str] = []
+    if record.get('operator_force_closed') and not reopen:
+        forced = record['operator_force_closed']
+        decider_obj = forced.get('decider') if isinstance(forced.get('decider'), dict) else {}
+        who = decider_obj.get('kind')
+        blockers.append('execution was force-closed by the operator'
+                        + (f' ({who})' if who else '') + '; an explicit reopen is required')
     if not record.get('native_session_id'):
         blockers.append('execution has no native conversation identity to attach')
     if live_session is not None and live_session.record.get('owner') != 'gone':
