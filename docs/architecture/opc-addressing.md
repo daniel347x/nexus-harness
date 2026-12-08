@@ -151,15 +151,19 @@ flowchart LR
 
 ---
 
-## 5. Where a live Neon session is still missed or not reached (ground truth on `main` after U06 L1-L4)
+## 5. Where a live Neon session is still missed or not reached (ground truth on `main` after U06 L1-L5)
 
 U06 L1 to L4 made one resolver (`engine.seats.address.resolve`) and one liveness authority
-(Meta) serve every sender and the program-level readers. Three kinds of lookup remain outside
-that seam. This section records today's behavior; it is not a target design.
+(Meta) serve every sender and the program-level readers, and U06-L5 (`7a2aa4b5`, merged
+`ce0d0bd3`) moved the CLI conversation, boom, telemetry context-growth and `seat info`
+readers onto stored host `events` v2 (`oc_agy` + `oc_claude_view`). Two classes of gaps
+remain on `main`: smaller 2-backend lookup/parentage/cache/caller-identity splits outside
+U06 L1–L5's surfaces, and the background-wait Send-admission gap. This section records
+today's behavior; it is not a target design.
 
 ```mermaid
 flowchart LR
-    subgraph FOUND["Finds the live holder through Meta / address.resolve"]
+    subgraph FOUND["Finds the live holder through Meta / address.resolve (U06 L1-L4)"]
         ENG["oc.sh engage: conductor_card, build_card"]
         NOW["oc.sh view (NOW): window_inventory, program_rows"]
         RUNNING["oc.sh view --running: collect_running"]
@@ -167,11 +171,18 @@ flowchart LR
         HOLD["--queue hold: agy_queue follows the holder's card (seat_turn.follow), claude_queue polls the host each lap;<br/>claude_queue re-resolves the logical address each lap and before admission (U06-L2);<br/>agy_queue re-resolves before its first card read and after every hold (the hold observer that ends each seat_turn.changes call),<br/>and admits on that resolution with no hold in between (its separate pre-admission check runs only when no resolution is fresh: 5e7a6cd7);<br/>both switch live on handover"]
     end
 
-    subgraph MISSED["Reads a conversation by its own prefix split (owner: engine U06-L5)"]
-        PEEK["oc.sh peek: oc_common.resolve_session_id refuses agy-; --wait-steer's STEER_HEADER and RELAY_FROM match ses_ and cc- only"]
-        SEARCH["oc.sh search: a Neon History key is read as opencode:"]
-        BOOM["boom readers: oc_view_now.newest_messages returns no messages for antigravity; story, history, report and answer readers send agy- to OpenCode"]
-        TEL["telemetry context growth and seat info turns: partial for agy-"]
+    subgraph SHIPPED_READERS["Shipped 3-backend conversation & turn readers on stored host events v2 (U06-L5, 7a2aa4b5)"]
+        PEEK["oc.sh peek (incl. --wait-steer): reads agy- via oc_claude_view / oc_agy;<br/>oc_common.resolve_session_id intentionally keeps its OpenCode-only agy- safety refusal"]
+        SEARCH["oc.sh search: reads antigravity: History keys via oc_agy / oc_claude_view"]
+        BOOM["boom readers: oc_view_now.newest_messages, oc_view_story, oc_view.history, oc_view_reports, oc_view_answer, oc_view_run._members_now"]
+        TEL["oc_telemetry context growth & oc_agy.info --tail (turn_reply + events_tail_until)"]
+    end
+
+    subgraph REMAINING["Remaining 2-backend lookup, parentage, cache & caller-identity splits on main"]
+        PARENT["Parentage & seat lookup: oc_common.children_of (cc- only, misses Neon workers' parent_seat);<br/>oc_seat.cmd_fork & fork_claude --parent-seat, quick_result, own_session_id, --then-start; oc_doorbells:714 target"]
+        CACHE["Telemetry cache & formatting: oc_telemetry.cache_sources / cache_source_removed (OpenCode & Claude only, ignores agy_records / forgotten);<br/>short_sid truncates agy- to 7 hex"]
+        CALLER["Caller-identity env splits (omit AGY_CONTEXT_EXECUTION_ID):<br/>oc_view_run, oc_view_find, oc_session, oc_tripwire, oc_managers:943"]
+        RELAY["Tracked relay/bookkeeping & profiler follow-ups: oc_relay, conductor_bookkeeping (_latest_input, _handoff_native_evidence), claude_headless/observations.py"]
     end
 
     subgraph UNREACHED["Found, but a held send cannot reach it"]
@@ -179,21 +190,25 @@ flowchart LR
     end
 
     META["Meta (sole 3-backend holder and liveness authority) + address.resolve"] --> FOUND
-    HOSTREADER["host stored reads: agy_reads events, turn_reply, tool_step (oc_agy)"] -.->|"not yet called by"| MISSED
+    HOSTREADER["host stored reads: agy_reads events v2, turn_reply, tool_step (oc_agy + oc_claude_view)"] --> SHIPPED_READERS
     HOLD -->|"verdict wait"| BG
 ```
 
 | Surface | On `main` | Owner of what remains |
 | --- | --- | --- |
-| `engage`, NOW view, `view --running` | Meta's 3-backend reading (U06-L1); Neon-only programs listed | none |
+| `engage`, NOW view, `view --running` | Meta's 3-backend reading (U06-L1 `31d91b4d`); Neon-only programs listed | none |
 | Sends and held sends across a handover | resolved at delivery; a hold re-resolves after every hold, and admits with no hold since its last resolution (Desk-408, U06-L2 `2db1fca7`; `agy_queue` reuses a still-fresh resolution since `5e7a6cd7`); a cross-backend handover re-enters with the remaining `--max` | none |
-| `peek`, `search`, the boom's message readers, telemetry context growth, `seat info` turns | still split by prefix; Neon reads refused, empty or miskeyed | engine U06-L5, addendum `[ap:FEXCEZ]`, its Tower `[ap:JVDR20]` |
-| A held send to a Neon holder in a background wait | refused `own_turn` until the outer ACP prompt answers | P2 §3.3 rule 5 and §3.5 (see `opc-session-lifecycle.md`, *Send admission*) |
-| Splits outside U06-L5's named surfaces: `oc_common.children_of` (a Neon worker's `metadata.parent_seat` is not followed, so `pick_workers` misses it), `oc_telemetry.cache_sources` / `cache_source_removed` (OpenCode and Claude sources only) | two-backend | unowned |
-| A new prefix split elsewhere | nothing forbids it: no negative postcondition or grep check, and no arrival line covers lookup | unowned |
+| `peek`, `search`, boom message readers, telemetry context growth, `seat info` turns | **shipped 3-backend by U06-L5 (`7a2aa4b5`)** on stored host `events` v2 (`oc_agy` + `oc_claude_view`); `oc_common.resolve_session_id` intentionally keeps its OpenCode-only `agy-` safety refusal | none (shipped) |
+| A held send to a Neon holder in a background wait | refused `own_turn` until the outer ACP prompt answers (`active_response` keeps `episode` open across `Stop(fullyIdle=False)`) | P2 §3.3 rule 5 and §3.5 (H4.1; see `opc-session-lifecycle.md`, *Send admission*) |
+| Remaining 2-backend lookup, parentage, cache & caller-identity splits (`oc_common.children_of`, `oc_telemetry.cache_sources` / `cache_source_removed` / `short_sid`, `oc_seat.cmd_fork` / `fork_claude` / `quick_result` / `own_session_id` / `--then-start`, `oc_doorbells:714`, `AGY_CONTEXT_EXECUTION_ID` in `oc_view_run` / `oc_view_find` / `oc_session` / `oc_tripwire` / `oc_managers:943`) | two-backend (`cc-` / OpenCode only) | P3 E4 (engine `[ap:KAGHVA]`) |
+| Out-of-E4 relay/bookkeeping & profiler sites (`oc_relay`, `conductor_bookkeeping`, `claude_headless/observations.py`) | two-backend | explicitly tracked follow-ups (allowlisted in E4) |
+| A new prefix split elsewhere | nothing forbids it yet: no static parity guard or behavioral parity arrival line | P3 E4 (NP8/NP9 static guard) & Design §11 arrival line 9 |
 
 Sources: `scripts/oc_engage.py:conductor_card,build_card`; `scripts/oc_view_now.py:window_inventory,program_rows,newest_messages`;
 `scripts/oc_running.py:collect_running`; `scripts/oc_steer.py:run,agy_queue,claude_queue`; `scripts/seat_turn.py:follow`;
-`scripts/oc_common.py:resolve_session_id`; `scripts/oc_peek.py:STEER_HEADER,RELAY_FROM,select_sessions`;
-`scripts/oc_search.py:messages`; `scripts/oc_claude_view.py:conversation`; `scripts/oc_common.py:children_of`;
-`scripts/oc_telemetry.py:cache_sources`; `scripts/session_card.py:may_send`.
+`scripts/oc_agy.py:events_tail_until,turn_reply,info`; `scripts/oc_claude_view.py:conversation,agy_messages`;
+`scripts/oc_common.py:resolve_session_id,children_of`; `scripts/oc_peek.py:select_sessions,_after_steer`;
+`scripts/oc_search.py:messages`; `scripts/oc_telemetry.py:cache_sources,cache_source_removed,short_sid`;
+`scripts/oc_seat.py:cmd_fork,fork_claude,quick_result,own_session_id`; `scripts/oc_doorbells.py`;
+`scripts/oc_view_run.py`; `scripts/oc_view_find.py`; `scripts/oc_session.py`; `scripts/oc_tripwire.py`;
+`scripts/session_card.py:may_send`.
