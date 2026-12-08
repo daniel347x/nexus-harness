@@ -32,7 +32,7 @@ messages to the Manager, settles bookkeeping itself and batches everything else 
                                                        to the primary once its turn is closed, read the reply, fan out
   Watches (the engine's, for the Manager on duty: every Conductor start registers its program; by hand too):
     oc.sh inbox_agent watch (SESSION | "[ap:PROG]") [--program "[ap:PROG]"] [--by WHO]
-    oc.sh inbox_agent unwatch (SESSION | "[ap:PROG]")  oc.sh inbox_agent watches [--json]
+    oc.sh inbox_agent unwatch (SESSION | "[ap:PROG]")  oc.sh inbox_agent watches [--all] [--json]
   Reading (anyone):
     oc.sh inbox_agent log [--since 6h] [--limit 50 | --all] [-v] [--json] [--publish] [--batch B0141]
                                                        recent inbox activity and watch outcomes (in · held · done ·
@@ -1974,22 +1974,51 @@ def watching_line(target: str) -> str | None:
     return watch_line({"registered": True, "already": True, "watch": w, "keeper": True}) if w else None
 
 
-def render_watches(report: dict) -> str:
+def _watch_is_active(w: dict) -> bool:
+    """Open watch that has not already finished/landed, or is claimed by a fork doorbell (matches oc_doorbells)."""
+    if w.get("state") != "open":
+        return False
+    if w.get("claimed_by"):
+        return True
+    return w.get("kind") not in ("finished", "result")
+
+
+def _format_watch_row(w: dict) -> str:
+    return (f"  {'⏳' if w['state'] == 'open' else '🔔'} {w.get('program') or '-'} · "
+            f"{w.get('target') or 'its Conductor not known yet'} · {w['state']}"
+            + (" · nothing looks at it now" if w["state"] == "open" and not w.get("waiting") else "")
+            + (f" · rang {hhmm(w['rang_at'])} UTC ({w.get('kind')}, {TOKEN}{w.get('last_item')})"
+               if w.get("rang_at") else "")
+            + (f" · by {w['by']}" if w.get("by") else "")
+            + (f" · its stop goes to fork {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
+
+
+def render_watches(report: dict, *, show_all: bool = False) -> str:
+    from oc_common import cap_line
     keeper = report.get("keeper") or {}
+    watches = list(report.get("watches") or [])
+    active = [w for w in watches if _watch_is_active(w)]
+    idle_open = [w for w in watches if w.get("state") == "open" and not _watch_is_active(w)]
+    rang = [w for w in watches if w.get("state") != "open"]
+    counts = (f" · {len(active)} active, {len(idle_open)} idle-open, {len(rang)} rang" if watches else "")
     lines = [f"Keeper: {'live' if keeper.get('live') else 'down'} · {keeper.get('why') or ''}"
              + (f" · pid {keeper['pid']}" if keeper.get("pid") else "")
-             + " · the watches are the Manager on duty's"]
-    for w in report.get("watches") or []:
-        lines.append(f"  {'⏳' if w['state'] == 'open' else '🔔'} {w.get('program') or '-'} · "
-                     f"{w.get('target') or 'its Conductor not known yet'} · {w['state']}"
-                     + (" · the keeper looks at it" if w.get("waiting") else " · nothing looks at it now"
-                        if w["state"] == "open" else "")
-                     + (f" · rang {hhmm(w['rang_at'])} UTC ({w.get('kind')}, {TOKEN}{w.get('last_item')})"
-                        if w.get("rang_at") else "")
-                     + (f" · by {w['by']}" if w.get("by") else "")
-                     + (f" · its stop goes to fork {w['claimed_by']}'s doorbell" if w.get("claimed_by") else ""))
-    if not report.get("watches"):
+             + counts]
+    if not watches:
         lines.append("  no program watched")
+        return "\n".join(lines)
+    active_sorted = sorted(active, key=lambda w: (not bool(w.get("claimed_by")), bool(w.get("rang_at")),
+                                                  -(w.get("rang_at") or w.get("added_at") or 0)))
+    if show_all:
+        for w in (*active_sorted, *idle_open, *rang):
+            lines.append(_format_watch_row(w))
+    else:
+        for w in active_sorted:
+            lines.append(_format_watch_row(w))
+        omitted = len(idle_open) + len(rang)
+        if cap := cap_line(omitted, flag="--all",
+                           noun="rang/finished watch" if omitted == 1 else "rang/finished watches"):
+            lines.append("  " + cap)
     return "\n".join(lines)
 
 
@@ -2050,7 +2079,8 @@ def main(argv=None) -> int:
     watches_p.add_argument("--by", help="who registers it (default: the caller)")
     unwatches = verbs.add_parser("unwatch", help="stop watching one program or session")
     unwatches.add_argument("handle")
-    lists = verbs.add_parser("watches", help="the engine's keeper and every watched program")
+    lists = verbs.add_parser("watches", help="the engine's keeper and active watched programs (--all for rang/finished)")
+    lists.add_argument("--all", action="store_true", help="include rang and already-finished watches")
     lists.add_argument("--json", action="store_true")
     logs = verbs.add_parser("log", help="recent inbox and watch history (default: last 6h, newest 50 events)")
     logs.add_argument("--since", default=DEFAULT_LOG_SINCE,
@@ -2153,7 +2183,8 @@ def main(argv=None) -> int:
             return 0
         if args.verb == "watches":
             report = watch_report()
-            print(json.dumps(report, indent=1, ensure_ascii=False) if args.json else render_watches(report))
+            print(json.dumps(report, indent=1, ensure_ascii=False) if args.json
+                  else render_watches(report, show_all=args.all))
             return 0
         if args.verb == "log":
             if args.batch:
