@@ -1,0 +1,10 @@
+# Pinned runtime Python packages for opencode-companion scripts
+# (versions pinned from the live runtime environment on 2026-12-08).
+fastmcp==4.0.5
+mcp==2.2.0
+httpx2==2.13.0
+numpy==2.5.5
+PyYAML==6.0.3
+jsonschema==4.26.0
+uvicorn==0.53.0
+starlette==1.6.0

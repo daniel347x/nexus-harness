@@ -10,7 +10,6 @@ import textwrap
 import pytest
 
 
-NEXUS_PYTHON = "/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python"
 MODULES = {
     "pytest", "fastmcp", "mcp.shared.exceptions", "yaml", "jsonschema", "highspy", "numpy",
     "ortools.linear_solver.pywraplp", "xdist",
@@ -62,12 +61,9 @@ def fake_python(path, *, missing=(), exit_code=0, parallel_exit=None):
 
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
-    # Replace only the fixed NEXUS candidate in a private copy, never a live venv.
     launcher = tmp_path / "scripts" / "run_tests.sh"
     launcher.parent.mkdir()
-    nexus = tmp_path / "nexus" / "python"
-    source = Path(__file__).with_name("run_tests.sh").read_text()
-    launcher.write_text(source.replace(NEXUS_PYTHON, str(nexus)))
+    launcher.write_text(Path(__file__).with_name("run_tests.sh").read_text())
     home = tmp_path / "home"
     home.mkdir()
     bin_dir = tmp_path / "bin"
@@ -77,7 +73,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("LAUNCHER_CALLS", str(tmp_path / "calls.jsonl"))
     monkeypatch.delenv("OC_PY", raising=False)
     return {
-        "launcher": launcher, "nexus": nexus, "system": bin_dir / "python3",
+        "launcher": launcher, "system": bin_dir / "python3",
         "dedicated": home / ".local/share/opencode-companion/test-venv/bin/python",
         "cwd": tmp_path, "calls": tmp_path / "calls.jsonl",
     }
@@ -96,7 +92,6 @@ def calls(sandbox):
 
 def test_prefers_complete_test_venv_and_preserves_arguments_and_cleanup(sandbox):
     fake_python(sandbox["dedicated"])
-    fake_python(sandbox["nexus"])
     fake_python(sandbox["system"])
     result = invoke(sandbox, "tests/a file.py::test_example", "-rs")
     assert result.returncode == 0 and result.stderr == ""
@@ -134,12 +129,12 @@ def test_complete_explicit_python_is_quiet(sandbox, monkeypatch):
     assert json.loads(result.stdout)["python"] == str(override)
 
 
-def test_falls_back_to_complete_nexus_instead_of_incomplete_test_venv(sandbox):
+def test_falls_back_to_complete_system_python_instead_of_incomplete_test_venv(sandbox):
     fake_python(sandbox["dedicated"], missing={"highspy"})
-    fake_python(sandbox["nexus"])
+    fake_python(sandbox["system"])
     result = invoke(sandbox, "test_example.py")
     assert result.returncode == 0 and result.stderr == ""
-    assert json.loads(result.stdout)["python"] == str(sandbox["nexus"])
+    assert json.loads(result.stdout)["python"] == str(sandbox["system"])
 
 
 def test_system_python_remains_a_complete_fallback(sandbox):
@@ -150,12 +145,12 @@ def test_system_python_remains_a_complete_fallback(sandbox):
 
 
 def test_no_complete_python_warns_about_every_missing_package_and_still_runs(sandbox):
-    fake_python(sandbox["nexus"], missing={
+    fake_python(sandbox["dedicated"], missing={
         "jsonschema", "highspy", "numpy", "ortools.linear_solver.pywraplp"})
     fake_python(sandbox["system"], missing=MODULES - {"pytest"})
     result = invoke(sandbox, "test_example.py")
     assert result.returncode == 0
-    assert json.loads(result.stdout)["python"] == str(sandbox["nexus"])
+    assert json.loads(result.stdout)["python"] == str(sandbox["dedicated"])
     assert len(result.stderr.splitlines()) == 1
     assert "jsonschema highspy numpy ortools" in result.stderr
     assert str(sandbox["launcher"]) in result.stderr and "--setup" in result.stderr
@@ -163,11 +158,10 @@ def test_no_complete_python_warns_about_every_missing_package_and_still_runs(san
 
 def test_fallback_needs_pytest_not_a_particular_sdk(sandbox):
     fake_python(sandbox["dedicated"], missing={"pytest"})
-    fake_python(sandbox["nexus"], missing={"fastmcp", "mcp.shared.exceptions", "yaml"})
-    fake_python(sandbox["system"], missing=MODULES)
+    fake_python(sandbox["system"], missing={"fastmcp", "mcp.shared.exceptions", "yaml"})
     result = invoke(sandbox, "test_example.py")
     assert result.returncode == 0
-    assert json.loads(result.stdout)["python"] == str(sandbox["nexus"])
+    assert json.loads(result.stdout)["python"] == str(sandbox["system"])
     assert "fastmcp mcp yaml" in result.stderr
 
 
@@ -201,7 +195,6 @@ def test_setup_installs_requirements_only_in_the_dedicated_venv(sandbox, monkeyp
     ]
     assert sandbox["dedicated"].exists() and not build.exists()
     assert sorted(p.name for p in venv.parent.iterdir()) == ["test-venv"]
-    assert not sandbox["nexus"].exists()
 
 
 def pytest_calls(sandbox):

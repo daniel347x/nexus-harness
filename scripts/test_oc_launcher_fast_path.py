@@ -12,7 +12,25 @@ import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 OC_SH = SCRIPTS_DIR / "oc.sh"
-NEXUS_VENV_PY = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python")
+
+
+def _make_fake_companion_venv(home: Path, version: str = "a1b2c3d4e5f67890", *, body: str | None = None) -> Path:
+    """Create a synthetic ~/.local/share/opencode-companion/venvs/<version> and symlink venv -> it."""
+    base = home / ".local" / "share" / "opencode-companion"
+    folder = base / "venvs" / version
+    py = folder / "bin" / "python"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    if body is None:
+        py.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+    else:
+        py.write_text(body, encoding="utf-8")
+    py.chmod(0o700)
+    (folder / "complete").write_text('{"seq": 1}\n', encoding="utf-8")
+    link = base / "venv"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    os.symlink(str(folder), link)
+    return folder
 
 
 def _run_synthetic_launcher(tmp_path: Path, cmd_name: str, args: list[str], *, set_oc_py: bool = True) -> dict:
@@ -91,8 +109,6 @@ def _run_synthetic_launcher(tmp_path: Path, cmd_name: str, args: list[str], *, s
         ("mem", ["--help"], False),
         ("mem", ["status"], False),
         ("mem", ["status", "--json"], False),
-        ("mem", ["search", "desk cards"], False),
-        ("mem", ["search", "desk cards", "--no-vectors", "--for", "decide"], False),
         ("mem", ["search", "--help"], False),
         ("mem", ["show", "h:claude:cc-1#t1¶0"], False),
         ("mem", ["walk", "h:claude:cc-1#t1¶0", "--depth", "2"], False),
@@ -100,7 +116,14 @@ def _run_synthetic_launcher(tmp_path: Path, cmd_name: str, args: list[str], *, s
         ("mem", ["ingest", "--help"], False),
         ("mem", ["embed", "-h"], False),
         ("oc_mem.py", ["status"], False),
-        # Mutating / Workflowy / diagnostic mem subcommands -> full path (_oc_wsl_env.sh)
+        # venv is on the fast list so oc.sh venv build runs on system python3 with no venv present
+        ("venv", ["build"], False),
+        ("venv", ["status"], False),
+        ("venv", ["--help"], False),
+        # mem search, wfsize, and mutating / Workflowy / diagnostic mem subcommands -> _oc_wsl_env.sh
+        ("mem", ["search", "desk cards"], True),
+        ("mem", ["search", "desk cards", "--no-vectors", "--for", "decide"], True),
+        ("wfsize", [], True),
         ("mem", ["ingest"], True),
         ("mem", ["ingest", "--levels", "1"], True),
         ("mem", ["embed", "--probe"], True),
@@ -197,32 +220,40 @@ def test_seat_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], 
     assert res["setup"] == ("yes" if expect_setup else "no")
 
 
-def test_mem_search_picks_numpy_venv_without_sourcing_wsl_env(tmp_path: Path) -> None:
-    """When OC_PY is unset, mem search uses the shared numpy-equipped venv directly; mem status uses python3."""
+def test_mem_search_and_wfsize_select_companion_venv_via_wsl_env_while_mem_status_stays_fast(tmp_path: Path) -> None:
+    """When OC_PY is unset, mem search and wfsize route through _oc_wsl_env.sh to the resolved
+    companion ext4 venv folder, while mem status stays on system python3 without sourcing _oc_wsl_env.sh."""
     from test_published_source_fixture import write_bound_snapshot_manifest
+    import json
 
-    snap = tmp_path / "snap"
-    root = snap / "scripts"
-    root.mkdir(parents=True)
-    write_bound_snapshot_manifest(snap)
-    launcher = root / "oc.sh"
-    launcher.write_bytes(OC_SH.read_bytes())
-    (root / "_oc_wsl_env.sh").write_text("echo PROBE_SHOULD_NOT_RUN >&2; exit 99\n", encoding="utf-8")
-    (root / "oc_mem.py").write_text(
-        "import json, sys\n"
-        "try:\n"
-        "    import numpy\n"
-        "    has_numpy = True\n"
-        "except ImportError:\n"
-        "    has_numpy = False\n"
-        'print(json.dumps({"exe": sys.executable, "has_numpy": has_numpy, "argv": sys.argv[1:]}))\n',
-        encoding="utf-8",
+    fake_home = tmp_path / "home"
+    probe_log = tmp_path / "calls.log"
+    venv_folder = _make_fake_companion_venv(
+        fake_home,
+        "deadbeef12345678",
+        body=(
+            "#!/bin/sh\n"
+            f'echo "$0" >> {shlex.quote(str(probe_log))}\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n'
+        ),
     )
 
+    # 1. mem status stays on the fast path even when _oc_wsl_env.sh is poisoned.
+    snap_fast = tmp_path / "snap-fast"
+    root_fast = snap_fast / "scripts"
+    root_fast.mkdir(parents=True)
+    write_bound_snapshot_manifest(snap_fast)
+    (root_fast / "oc.sh").write_bytes(OC_SH.read_bytes())
+    (root_fast / "_oc_wsl_env.sh").write_text("echo PROBE_SHOULD_NOT_RUN >&2; exit 99\n", encoding="utf-8")
+    (root_fast / "oc_mem.py").write_text(
+        'import json, sys; print(json.dumps({"exe": sys.executable, "argv": sys.argv[1:]}))\n',
+        encoding="utf-8",
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith("WORKFLOWY_") and k != "OC_PY"}
+    env["HOME"] = str(fake_home)
 
     p_status = subprocess.run(
-        ["bash", str(launcher), "mem", "status"],
+        ["bash", str(root_fast / "oc.sh"), "mem", "status"],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -230,14 +261,27 @@ def test_mem_search_picks_numpy_venv_without_sourcing_wsl_env(tmp_path: Path) ->
         timeout=15,
     )
     assert p_status.returncode == 0, p_status.stderr
-    import json
-
     status_info = json.loads(p_status.stdout)
     assert status_info["argv"] == ["status"]
-    assert ".venv-wsl" not in status_info["exe"]
+    assert str(venv_folder) not in status_info["exe"]
+    assert not probe_log.exists()
+
+    # 2. mem search and wfsize source real _oc_wsl_env.sh, resolve the venv link to its real folder,
+    # and invoke Python exactly once with zero probes.
+    snap_sel = tmp_path / "snap-sel"
+    root_sel = snap_sel / "scripts"
+    root_sel.mkdir(parents=True)
+    write_bound_snapshot_manifest(snap_sel)
+    (root_sel / "oc.sh").write_bytes(OC_SH.read_bytes())
+    (root_sel / "_oc_wsl_env.sh").write_bytes((SCRIPTS_DIR / "_oc_wsl_env.sh").read_bytes())
+    for script_name in ("oc_mem.py", "oc_wfsize.py"):
+        (root_sel / script_name).write_text(
+            'import json, sys; print(json.dumps({"argv": sys.argv[1:]}))\n',
+            encoding="utf-8",
+        )
 
     p_search = subprocess.run(
-        ["bash", str(launcher), "mem", "search", "desk cards"],
+        ["bash", str(root_sel / "oc.sh"), "mem", "search", "desk cards"],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -245,11 +289,22 @@ def test_mem_search_picks_numpy_venv_without_sourcing_wsl_env(tmp_path: Path) ->
         timeout=15,
     )
     assert p_search.returncode == 0, p_search.stderr
-    search_info = json.loads(p_search.stdout)
-    assert search_info["argv"] == ["search", "desk cards"]
-    if NEXUS_VENV_PY.is_file() and os.access(NEXUS_VENV_PY, os.X_OK):
-        assert ".venv-wsl" in search_info["exe"]
-        assert search_info["has_numpy"] is True
+    assert json.loads(p_search.stdout)["argv"] == ["search", "desk cards"]
+    calls = probe_log.read_text(encoding="utf-8").splitlines()
+    assert calls == [str(venv_folder.resolve() / "bin" / "python")]
+
+    p_wfsize = subprocess.run(
+        ["bash", str(root_sel / "oc.sh"), "wfsize", "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p_wfsize.returncode == 0, p_wfsize.stderr
+    assert json.loads(p_wfsize.stdout)["argv"] == ["--help"]
+    calls = probe_log.read_text(encoding="utf-8").splitlines()
+    assert calls == [str(venv_folder.resolve() / "bin" / "python")] * 2
 
 
 def test_real_help_and_mem_offline_output_identical_on_fast_path(tmp_path: Path) -> None:
@@ -321,7 +376,6 @@ def test_real_help_and_mem_offline_output_identical_on_fast_path(tmp_path: Path)
         ("seat", ["list"]),
         ("mem", ["--help"]),
         ("mem", ["status"]),
-        ("mem", ["search", "launcher probing", "--no-vectors"]),
         ("mem", ["show", "h:claude:cc-1#t1¶0"]),
         ("mem", ["walk", "h:claude:cc-1#t1¶0"]),
         ("mem", ["verify", "Keep launcher probing off read-only commands."]),
@@ -344,13 +398,33 @@ def test_real_help_and_mem_offline_output_identical_on_fast_path(tmp_path: Path)
         )
         assert fast.returncode == direct.returncode == 0, (cmd, args, fast.stderr, direct.stderr)
         assert fast.stderr == direct.stderr == ""
-        if cmd == "mem" and args[0] == "search":
-            # Footer carries elapsed_s which varies by milliseconds; compare all lines before it and footer prefix.
-            f_lines, d_lines = fast.stdout.splitlines(), direct.stdout.splitlines()
-            assert f_lines[:-1] == d_lines[:-1]
-            assert f_lines[-1].rsplit(" · ", 1)[0] == d_lines[-1].rsplit(" · ", 1)[0]
-        else:
-            assert fast.stdout == direct.stdout
+        assert fast.stdout == direct.stdout
+
+    # mem search routes through real _oc_wsl_env.sh and still produces identical offline output.
+    (snap_scripts / "_oc_wsl_env.sh").write_bytes((SCRIPTS_DIR / "_oc_wsl_env.sh").read_bytes())
+    fast_search = subprocess.run(
+        ["bash", str(snap_scripts / "oc.sh"), "mem", "search", "launcher probing", "--no-vectors"],
+        cwd=tmp_path,
+        env={**env, "OC_PY": sys.executable},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    direct_search = subprocess.run(
+        [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "oc_mem.py"), "search", "launcher probing", "--no-vectors"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert fast_search.returncode == direct_search.returncode == 0, (fast_search.stderr, direct_search.stderr)
+    assert fast_search.stderr == direct_search.stderr == ""
+    f_lines, d_lines = fast_search.stdout.splitlines(), direct_search.stdout.splitlines()
+    assert f_lines[:-1] == d_lines[:-1]
+    assert f_lines[-1].rsplit(" · ", 1)[0] == d_lines[-1].rsplit(" · ", 1)[0]
+    # Re-poison _oc_wsl_env.sh before the fast seat wait validation checks below.
+    (snap_scripts / "_oc_wsl_env.sh").write_text("echo PROBE_SHOULD_NOT_RUN >&2; exit 99\n", encoding="utf-8")
 
     # Newly fast seat wait error/validation routes also match direct execution byte-for-byte with _oc_wsl_env.sh poisoned.
     for args in [
@@ -478,7 +552,30 @@ def test_wsl_env_selects_interpreter_without_running_probes_and_honors_keep_pwd(
         timeout=10,
     )
     assert p_skip_dir.returncode == 0, p_skip_dir.stderr
-    assert p_skip_dir.stdout != str(caller)
+    assert p_skip_dir.stdout == "python3"
+
+    # Companion venv symlink resolves to the versioned folder's realpath + /bin/python without
+    # dereferencing bin/python itself (a symlink to the base python) and without invoking any probe.
+    venv_home = tmp_path / "venv-home"
+    venv_folder = venv_home / ".local" / "share" / "opencode-companion" / "venvs" / "0123456789abcdef"
+    (venv_folder / "bin").mkdir(parents=True)
+    os.symlink(str(fake_py), venv_folder / "bin" / "python")
+    os.symlink(str(venv_folder), venv_home / ".local" / "share" / "opencode-companion" / "venv")
+    p_venv = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'_OC_KEEP_PWD=1; source {shlex.quote(str(wsl_env))}; printf "%s\\n%s\\n" "$PY" "${{_OC_VENV_MISSING:-0}}"',
+        ],
+        cwd=caller,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(venv_home)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert p_venv.returncode == 0, p_venv.stderr
+    assert p_venv.stdout.splitlines() == [str(venv_folder.resolve() / "bin" / "python"), "0"]
+    assert not probe_log.exists(), "sourcing _oc_wsl_env.sh executed companion venv python during probe"
 
 
 def test_oc_sh_full_path_with_real_wsl_env_starts_python_once_and_preserves_env(tmp_path: Path) -> None:
@@ -532,8 +629,20 @@ def test_oc_sh_full_path_with_real_wsl_env_starts_python_once_and_preserves_env(
     assert info["argv"] == ["status"]
     assert info["keep_pwd_leaked"] is False
 
-    # 2. With OC_PY unset, non-fast-path commands still receive the SDK venv (.venv-wsl) when present.
+    # 2. With OC_PY unset, non-fast-path commands receive the resolved companion ext4 venv folder.
+    fake_home = tmp_path / "home"
+    venv_counter = tmp_path / "venv_calls.log"
+    venv_folder = _make_fake_companion_venv(
+        fake_home,
+        "abc1234567890def",
+        body=(
+            "#!/bin/sh\n"
+            f'echo "$0" >> {shlex.quote(str(venv_counter))}\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n'
+        ),
+    )
     env_no_oc_py = {k: v for k, v in env.items() if k != "OC_PY"}
+    env_no_oc_py["HOME"] = str(fake_home)
     p_venv = subprocess.run(
         ["bash", str(scripts / "oc.sh"), "desk", "status"],
         cwd=caller,
@@ -546,5 +655,6 @@ def test_oc_sh_full_path_with_real_wsl_env_starts_python_once_and_preserves_env(
     venv_info = json.loads(p_venv.stdout)
     assert venv_info["cwd"] == str(caller)
     assert venv_info["keep_pwd_leaked"] is False
-    if NEXUS_VENV_PY.is_file() and os.access(NEXUS_VENV_PY, os.X_OK):
-        assert ".venv-wsl" in venv_info["exe"]
+    assert venv_counter.read_text(encoding="utf-8").splitlines() == [
+        str(venv_folder.resolve() / "bin" / "python")
+    ]

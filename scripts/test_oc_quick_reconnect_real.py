@@ -15,9 +15,8 @@ birth/image/handle and stopped only by that exact identity.
 
 Run from the worktree with the program interpreter and a fresh HOME, for example:
 
-  HOME=/tmp/opencode/daemon-fixes-h4-c145/home-production PYTHONDONTWRITEBYTECODE=1 \
-  /mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python \
-  -m pytest scripts/test_oc_quick_reconnect_real.py::test_h4_reconnect_real_binary -q -p no:cacheprovider
+  HOME=/tmp/opencode/daemon-fixes-h4-c145/home-production \
+  bash scripts/run_tests.sh scripts/test_oc_quick_reconnect_real.py::test_h4_reconnect_real_binary
 
 OC_H4_MODE=base substitutes the exact pre-H4 wait function from Git and must FAIL, proving behavioral sensitivity.
 Receipts distinguish actual binary/executor observations from scripted content and forced test cleanup from product

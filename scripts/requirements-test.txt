@@ -1,13 +1,9 @@
-# Script-side MCP adapter, usage-ledger and allocator test dependencies.
+# Script-side runtime, usage-ledger, allocator, and test dependencies.
+-r requirements-runtime.txt
 pytest==9.1.1
-# run_tests.sh --parallel N: file-level processes (--dist loadfile).
+# run_tests.sh --parallel N: parallel workers (--dist worksteal).
 pytest-xdist==3.8.0
-fastmcp==4.0.5
-mcp==2.2.0
-PyYAML>=6,<7
-jsonschema>=4.20,<5
 # Match requirements-allocator.txt without changing the allocator's own venv.
 highspy==1.16.0
-numpy==2.5.5
 # The allocator's frozen historical replay has an optional OR-Tools smoke test.
 ortools>=9,<10

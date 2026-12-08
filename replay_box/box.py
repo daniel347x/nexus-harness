@@ -25,7 +25,6 @@ AGENT_HOME = Path("/home/daniel347x")
 WORKTREES = REPOS / "oc-worktrees"
 SCRATCH_AGENT = REPOS / "oc-scratch"
 QUICK_WORKER = REPOS / "quick-worker"
-NEXUS_VENV = REPOS / "workflowy-nexus-mcp-tools/.venv-wsl"
 ORIGIN_IN_BOX = Path("/srv/git/opencode-companion.git")   # the box remote; a neutral path (push output shows it)
 BROKER_TOKEN = Path("/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_token")
 GITHUB = "https://github.com/daniel347x/nexus-harness.git"
@@ -121,6 +120,39 @@ def prepare(name: str, *, claude: bool = False, option3: bool = False) -> Run:
     return run
 
 
+def runtime_venv(py: str | Path | None = None) -> Path | None:
+    """Real path of the chosen Python's venv directory ($REPLAY_PY, test venv, or _oc_wsl_env.sh), or None."""
+    def _venv_of(exe: str | Path) -> Path | None:
+        p = Path(exe).expanduser()
+        if p.parent.name in ("bin", "Scripts") and (p.parent.parent / "pyvenv.cfg").is_file():
+            return p.parent.parent.resolve()
+        return None
+
+    if py is not None:
+        return _venv_of(py)
+    if env_py := os.environ.get("REPLAY_PY"):
+        if (venv := _venv_of(env_py)) is not None:
+            return venv
+    if (venv := _venv_of(sys.executable)) is not None:
+        return venv
+    if sys.prefix != sys.base_prefix:
+        pref = Path(sys.prefix)
+        if (pref / "pyvenv.cfg").is_file():
+            return pref.resolve()
+    test_venv_py = HOME / ".local/share/opencode-companion/test-venv/bin/python"
+    if (venv := _venv_of(test_venv_py)) is not None:
+        return venv
+    wsl_env = REPO / "scripts/_oc_wsl_env.sh"
+    if wsl_env.is_file():
+        r = subprocess.run(
+            ["bash", "-c", '_OC_KEEP_PWD=1; source "$1" >/dev/null 2>&1 && printf "%s" "$PY"', "_", str(wsl_env)],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return _venv_of(r.stdout.strip())
+    return None
+
+
 def bwrap(run: Run, argv: list[str], env: dict[str, str]) -> list[str]:
     """The agent's filesystem view: every path it knows resolves into the run's copies."""
     b = ["bwrap", "--unshare-user", "--uid", "1000", "--gid", "1000", "--unshare-ipc", "--unshare-pid",
@@ -141,9 +173,12 @@ def bwrap(run: Run, argv: list[str], env: dict[str, str]) -> list[str]:
     # the quick-worker folder as of the cut when the kit holds one (Option 3's kit; the model A/B kit, whose live
     # instructions gained lines after round 1); the late-cut kit of Options 1 and 2 holds none and binds the live one
     quick = run.kit / "quick-worker" if run.option3 or (run.kit / "quick-worker").is_dir() else QUICK_WORKER
+    venv = runtime_venv()
     b += ["--bind", str(run.repo), str(LIVE_REPO), "--bind", str(run.worktrees), str(WORKTREES),
           "--bind", str(run.scratch), str(SCRATCH_AGENT), "--ro-bind", str(quick), str(QUICK_WORKER),
-          "--ro-bind", str(NEXUS_VENV), str(NEXUS_VENV), "--ro-bind", str(run.token), str(BROKER_TOKEN)]
+          "--ro-bind", str(run.token), str(BROKER_TOKEN)]
+    if venv is not None:
+        b += ["--ro-bind", str(venv), str(venv)]
     if run.option3 and (run.dir / "harness").is_dir():
         b += ["--ro-bind", str(run.dir / "harness"), "/var/lib/opencode-companion/harness"]
     b += ["--clearenv"]
@@ -166,6 +201,8 @@ def launch(run: Run, mode: str, extra: list[str]) -> int:
     cmd = PASTA + ["--", py, "-m", "replay_box.inside", "--run", run.name, "--mode", mode, *extra]
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(HOME),
            "PYTHONPATH": f"{REPO}:{REPO / 'scripts'}", "LANG": "C.UTF-8", "REPLAY_ROOT": str(RUNS.parent)}
+    if replay_py := os.environ.get("REPLAY_PY"):
+        env["REPLAY_PY"] = replay_py
     if mode in ("capture", "capture3") and (tz := os.environ.get("REPLAY_CAPTURE_TZ")):
         env["REPLAY_CAPTURE_TZ"] = tz
     with open(run.out / f"{mode}-supervisor.log", "a", encoding="utf-8") as log:

@@ -126,13 +126,6 @@ fi
 # Keep the archive timer supervisor and its local notice reader available even when the archive launcher fails.
 _OC_ARCHIVE_LOCAL=0
 if [ "$_OC_NAME" = "archive_schedule" ] && [ "${1:-}" != "--deliver" ] && [ "${1:-}" != "--deliver-size" ]; then _OC_ARCHIVE_LOCAL=1; fi
-# The size reader needs the shared SDK-equipped interpreter for the existing
-# cache reader's imports, but no Workflowy environment, token or connection.
-if [ "$_OC_NAME" = "wfsize" ]; then
-  _OC_SIZE_PY="${OC_PY:-/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python}"
-  [ -x "$_OC_SIZE_PY" ] || _OC_SIZE_PY=python3
-  exec "$_OC_SIZE_PY" -X utf8 "$_OC_SCRIPT" "$@"
-fi
 _OC_MEMORY_LOCAL=0
 # Only delivery needs the full Manager and Workflowy environment.
 if [ "$_OC_NAME" = "memory_cap" ]; then
@@ -140,10 +133,9 @@ if [ "$_OC_NAME" = "memory_cap" ]; then
   for _oc_arg; do [ "$_oc_arg" != "--deliver" ] || _OC_MEMORY_LOCAL=0; done
 fi
 
-# Read-only memory commands need no Workflowy credentials or fastmcp probe;
-# search uses numpy for meaning vectors (same shared venv as wfsize, without sourcing _oc_wsl_env.sh).
+# Read-only memory commands (except search, which needs numpy via _oc_wsl_env.sh)
+# need only system python3 and no Workflowy credentials.
 _OC_FAST_MEM=0
-_OC_FAST_MEM_VECTORS=0
 if [ "$_OC_NAME" = "mem" ]; then
   if [ "$#" -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
     _OC_FAST_MEM=1
@@ -152,10 +144,6 @@ if [ "$_OC_NAME" = "mem" ]; then
   else
     case "$1" in
       status|show|walk|verify) _OC_FAST_MEM=1 ;;
-      search)
-        _OC_FAST_MEM=1
-        _OC_FAST_MEM_VECTORS=1
-        ;;
     esac
   fi
 fi
@@ -187,24 +175,36 @@ if [ "$_OC_NAME" = "seat" ] && (
   _OC_FAST_SEAT=1
 fi
 
-# These commands use only stdlib/local modules and do not need Workflowy credentials or the fastmcp probe.
+# These commands use only stdlib/local modules and do not need Workflowy credentials or the companion venv.
 # backup and tripwire are among them on purpose: both must run when the daemon, the venvs or ~/.config are gone.
 # delete_guard too: its switch must work, and a refused agent's `wait` must answer, whatever else is down.
 # net_sysctl is a setup step: it must run on a machine with nothing else installed yet.
-# vitals runs every minute: its stdlib Workflowy client finds the token and daemon itself, without the fastmcp probe.
-if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_NAME" = "prose_probe" ] || [ "$_OC_NAME" = "backup" ] || [ "$_OC_NAME" = "tripwire" ] || [ "$_OC_NAME" = "delete_guard" ] || [ "$_OC_NAME" = "net_sysctl" ] || [ "$_OC_NAME" = "vitals" ] || [ "$_OC_NAME" = "neon_switch" ] || [ "$_OC_FAST_PEEK" -eq 1 ] || [ "$_OC_FAST_MEM" -eq 1 ] || [ "$_OC_FAST_SEAT" -eq 1 ] || [ "$_OC_ARCHIVE_LOCAL" -eq 1 ] || [ "$_OC_MEMORY_LOCAL" -eq 1 ]; then
+# venv builds and inspects the companion venv itself, so it must run on system python3 with no venv present.
+# vitals runs every minute: its stdlib Workflowy client finds the token and daemon itself.
+if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_NAME" = "prose_probe" ] || [ "$_OC_NAME" = "backup" ] || [ "$_OC_NAME" = "tripwire" ] || [ "$_OC_NAME" = "delete_guard" ] || [ "$_OC_NAME" = "net_sysctl" ] || [ "$_OC_NAME" = "venv" ] || [ "$_OC_NAME" = "vitals" ] || [ "$_OC_NAME" = "neon_switch" ] || [ "$_OC_FAST_PEEK" -eq 1 ] || [ "$_OC_FAST_MEM" -eq 1 ] || [ "$_OC_FAST_SEAT" -eq 1 ] || [ "$_OC_ARCHIVE_LOCAL" -eq 1 ] || [ "$_OC_MEMORY_LOCAL" -eq 1 ]; then
   _OC_FAST_PY="${OC_PY:-python3}"
   if [ "$_OC_NAME" = "allocator" ] && [ -z "${OC_PY:-}" ] && [ -x "$HOME/.local/share/opencode-companion/allocator-venv/bin/python" ]; then
     _OC_FAST_PY="$HOME/.local/share/opencode-companion/allocator-venv/bin/python"
-  elif [ "$_OC_FAST_MEM_VECTORS" -eq 1 ] && [ -z "${OC_PY:-}" ] && [ -x "/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python" ]; then
-    _OC_FAST_PY="/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python"
   fi
   exec "$_OC_FAST_PY" -X utf8 "$_OC_SCRIPT" "$@"
 fi
 
 _OC_CALLER_PWD="$PWD"
 _OC_KEEP_PWD=1
-source "$_OC_HERE/_oc_wsl_env.sh"   # sets PY without fastmcp probe or unused repo-root cd
-unset _OC_KEEP_PWD
+source "$_OC_HERE/_oc_wsl_env.sh"   # sets PY without probes or unused repo-root cd
+_OC_MISSING="${_OC_VENV_MISSING:-0}"
+unset _OC_KEEP_PWD _OC_VENV_MISSING
 cd "$_OC_CALLER_PWD"
+if [ "$_OC_MISSING" = "1" ]; then
+  unset _OC_MISSING
+  set +e
+  "$PY" -X utf8 "$_OC_SCRIPT" "$@"
+  _oc_rc=$?
+  set -e
+  if [ "$_oc_rc" -ne 0 ]; then
+    echo "oc.sh: companion venv is not built; run: oc.sh venv build" >&2
+  fi
+  exit "$_oc_rc"
+fi
+unset _OC_MISSING
 exec "$PY" -X utf8 "$_OC_SCRIPT" "$@"

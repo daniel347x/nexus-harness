@@ -277,56 +277,56 @@ held bytecode; live processes named 11 distinct trees.
 
 ```mermaid
 flowchart TD
-    Call["bash …/scripts/oc.sh ‹name› …<br/>an agent, a systemd unit, a wrapper"]
-    Entry["source_entry.sh binds the published tree<br/>(materializes with /usr/bin/python3 -I)"]
-    Fast{"oc.sh: is this command on the fast list?"}
-    Sys["python3, the system's<br/>(or $OC_PY when set)"]
-    Probe["_oc_wsl_env.sh: the first candidate that can import fastmcp:<br/>$OC_PY, then the NEXUS venv, then python3<br/>one interpreter start for the probe, on every such call"]
-    Venv["/mnt/e/…/workflowy-nexus-mcp-tools/.venv-wsl/bin/python<br/>a link to /usr/bin/python3; its site-packages are on /mnt/e,<br/>so every import of mcp, fastmcp or numpy crosses WSL's 9P bridge"]
+    Call["bash …/scripts/oc.sh ‹name› …"]
+    Entry["source_entry.sh binds the published tree"]
+    Fast{"oc.sh: on the fast list?"}
+    Sys["python3, the system's (or $OC_PY)"]
+    Sel["_oc_wsl_env.sh, the one selector:<br/>$OC_PY, then the real path the venv link names, then python3"]
+    Venv["~/.local/share/opencode-companion/venv, a link to venvs/‹hash of the requirements file›/, on ext4<br/>each build its own folder, published by replacing the link;<br/>built by oc.sh venv build from scripts/requirements-runtime.txt"]
     Run["exec ‹python› -X utf8 ‹tree›/scripts/oc_‹name›.py"]
-    Child["children take sys.executable:<br/>oc_launch, detached seats, waits and timers, reviewers"]
-
+    Child["children take sys.executable"]
     Call --> Entry --> Fast
-    Fast -->|"yes: backup, vitals, usage_db, telemetry, search, tripwire,<br/>delete_guard, allocator, memory_cap, and the read-only peek, mem and seat forms"| Sys --> Run
-    Fast -->|"wfsize, mem search"| Venv
-    Fast -->|"no: everything that may reach Workflowy"| Probe --> Venv --> Run
+    Fast -->|"yes"| Sys --> Run
+    Fast -->|"wfsize, mem search"| Sel
+    Fast -->|"no"| Sel --> Venv --> Run
     Run --> Child
 ```
 
-| Who names the NEXUS venv by its literal `/mnt/e` path | How |
+| Who names the companion venv | How |
 |---|---|
-| `scripts/_oc_wsl_env.sh` | the candidate list above; sourced by `oc.sh` (every command off the fast list), `oc_seat.sh` and `oc_measure.sh` |
-| `scripts/oc.sh` | `wfsize`, and the `mem search` fast path (it needs `numpy`) |
-| `scripts/oc_map_refresh.sh`, `scripts/oc_self_resume.sh` | the same candidate list, inline |
-| `scripts/run_tests.sh` | third choice, after `$OC_PY` and the ext4 test venv `~/.local/share/opencode-companion/test-venv` |
-| `replay_box/box.sh`, `replay_box/box.py` | the box's own candidate list (`$REPLAY_PY`, the ext4 test venv, then the NEXUS venv); `box.py` binds the venv read-only into the box at the same path |
+| `scripts/_oc_wsl_env.sh` | the one place that names `~/.local/share/opencode-companion/venv`: `$OC_PY`, then the real path the `venv` link names, then `python3`; sourced by `oc.sh` (every command off the fast list, plus `wfsize` and `mem search`), `oc_seat.sh`, `oc_measure.sh`, `oc_map_refresh.sh`, `oc_self_resume.sh`, and `replay_box/box.sh` |
 
 - **No unit names the venv.** Every unit that can reach it runs the canonical
   `oc.sh ‹name›` and reaches it exactly when its command is off the fast list: the keeper
   (`engine run`), the engine's check and daily pass, the export, History's capture and
   sweep, the memory ingest and claims, the census, the archive, the optimizer, the base
-  warmer, strands and the upgrade watch. The backups, vitals and the memory-cap watcher run
-  `oc.sh` commands on the fast list, so the system `python3`. Two units do not go through
-  `oc.sh` and cannot reach the venv: `oc-tripwire.service` names `/usr/bin/python3 -I` on
-  its installed copy, and `oc-phone-links.service` runs `source_entry.sh --python-isolated`,
-  which starts `/usr/bin/python3 -I`.
+  warmer, strands and the upgrade watch. The backups, vitals, `venv` and the memory-cap
+  watcher run `oc.sh` commands on the fast list, so the system `python3`. Two units do not
+  go through `oc.sh` and cannot reach the venv: `oc-tripwire.service` names
+  `/usr/bin/python3 -I` on its installed copy, and `oc-phone-links.service` runs
+  `source_entry.sh --python-isolated`, which starts `/usr/bin/python3 -I`.
 - **Not on the venv at all:** the Claude host (`claude_host.sh` runs `python3`; the host is
   standard-library only, and its context tool and reviewers take its `sys.executable`), the
   payload proxy, the Manager App server, `oc-phone-links` and the two root installs
   (`/usr/bin/python3 -I`).
-- **The venv is the NEXUS checkout's, not this repository's.** It is built there with
-  `UV_PROJECT_ENVIRONMENT=.venv-wsl uv sync --python /usr/bin/python3` (`docs/install.md`);
-  this repository has no project file and builds only the ext4 test venv
-  (`run_tests.sh --setup`, from `scripts/requirements-test.txt`). The venv's console scripts
-  carry the absolute `/mnt/e` path in their first line.
+- **One companion venv on ext4, immutable per build.** `oc.sh venv build`
+  (`scripts/oc_venv.py`, on the fast list so it runs on system `python3` with no venv
+  present) builds `~/.local/share/opencode-companion/venvs/‹hash›/` directly at its final
+  path from `scripts/requirements-runtime.txt` under a build lock, writes its `complete`
+  mark last, atomically replaces `~/.local/share/opencode-companion/venv`, keeps the
+  current and one previous folder, and removes older folders only when no live process
+  names them. `scripts/requirements-test.txt` pulls `-r requirements-runtime.txt` plus the
+  test tools so `test-venv` runs the exact production versions. NEXUS's `.venv-wsl` stays
+  untouched for NEXUS's own work and nothing in `opencode-companion` reads it.
 - **A relative name set for every agent shell.** `opencode_server.SERVICE_ENV` gives the
   OpenCode service `UV_PROJECT_ENVIRONMENT=.venv-wsl`, so a `uv` command an agent runs
   builds or reuses `‹project›/.venv-wsl` in whatever project it stands in. It keeps WSL's
   `uv` out of a Windows-built `.venv`; it also means a venv moved elsewhere is rebuilt
   beside the project by the next `uv sync` there.
-- **Who holds the path while running.** A process reads the candidate list once, at its
-  start. The keeper, background waits and timers (`oc_seat.py wait`, `oc_timer.py`) and boom
-  runs are the long-lived ones; every other `oc.sh` call resolves it afresh.
+- **Who holds the path while running.** A process reads the selector once, at its start,
+  receiving the resolved versioned folder path `venvs/‹hash›/bin/python`. Running
+  processes (the keeper, background waits and timers, and boom runs) keep importing from
+  their own build folder across upgrades; every new `oc.sh` call resolves the link afresh.
 
 ## Honest boundaries
 

@@ -66,7 +66,6 @@ else
     fallback=""
     fallback_missing=""
     for candidate in "$TEST_VENV/bin/python" \
-        /mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python \
         python3; do
         if ! candidate_missing="$(missing_dependencies "$candidate" 2>/dev/null)"; then
             continue

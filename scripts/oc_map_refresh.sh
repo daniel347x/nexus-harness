@@ -4,10 +4,9 @@
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_map_refresh.sh "<REPO_FOLDER_UUID>" \
 #        --mode folder [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
 #
-# Runs from WSL (where the conductor lives). Same plumbing as oc_self_resume.sh:
-#   • a Python that has fastmcp (the nexus repo's .venv-wsl, else $OC_PY, else python3)
-#   • the Workflowy client pointed at the Windows-side MCP daemon (dial host parsed from ~/.config/opencode/opencode.json;
-#     bearer token from the Windows broker_token file, or WORKFLOWY_BROKER_TOKEN/_FILE if already set)
+# Runs from WSL (where the conductor lives). Same plumbing as oc_seat.sh / oc_self_resume.sh:
+#   • selects Python via _oc_wsl_env.sh ($OC_PY, else the companion ext4 venv, else python3)
+#   • Python resolves the Workflowy dial host and broker_token lazily in oc_view._dial_host() / _token()
 # then hands everything to oc_map_refresh.py. A repository-root --mode folder call plans from its successful
 # refreshed_through mark to main at launch. Every mapped change uses one folder job; the live C11.2 daemon
 # skips unchanged files. A .nexusignore-excluded range advances the mark with no daemon call.
@@ -28,47 +27,14 @@ if [ ! -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
 fi
 [ $# -ge 2 ] || { echo "usage: oc_map_refresh.sh \"<FOLDER uuid>\" --mode folder [--no-probe] [--expect-symbol NAME] [--timeout S] [--poll S] [--dry-run]" >&2; exit 2; }
 
-# --- interpreter with fastmcp
-PY=""
-for cand in "${OC_PY:-}" \
-            /mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python \
-            python3; do
-  [ -n "$cand" ] || continue
-  if "$cand" -c 'import fastmcp' >/dev/null 2>&1; then PY="$cand"; break; fi
-done
-[ -n "$PY" ] || { echo "no Python with fastmcp found (set OC_PY)" >&2; exit 3; }
-
-# --- Workflowy daemon dial host: from OpenCode's own MCP config (the same URL the conductor's workflowy tools use)
-if [ -z "${WORKFLOWY_MCP_HTTP_DIAL_HOST:-}" ]; then
-  HOST="$("$PY" - <<'EOF'
-import json, os
-from urllib.parse import urlparse
-try:
-    cfg = json.load(open(os.path.expanduser('~/.config/opencode/opencode.json')))
-    mcp = cfg.get('mcp', {}); wf = mcp.get('servers', mcp).get('workflowy', {})
-    u = urlparse(wf.get('url', '')); print(u.hostname or '127.0.0.1')
-except Exception:
-    print('127.0.0.1')
-EOF
-)"
-  export WORKFLOWY_MCP_HTTP_DIAL_HOST="$HOST"
+source "$_BOUND_SCRIPTS/_oc_wsl_env.sh"
+_oc_missing="${_OC_VENV_MISSING:-0}"
+unset _OC_VENV_MISSING
+if [ "$_oc_missing" = "1" ]; then
+  if ! "$PY" -c 'import mcp' >/dev/null 2>&1 && ! "$PY" -c 'import fastmcp' >/dev/null 2>&1; then
+    echo "oc_map_refresh.sh: companion venv is not built; run: oc.sh venv build" >&2
+    exit 3
+  fi
 fi
-
-# --- bearer token: the Windows broker_token file (visible through /mnt/c) unless already supplied
-if [ -z "${WORKFLOWY_BROKER_TOKEN:-}" ] && [ -z "${WORKFLOWY_BROKER_TOKEN_FILE:-}" ]; then
-  TOK="$(ls /mnt/c/Users/*/AppData/Local/workflowy-mcp/broker_token 2>/dev/null | head -1 || true)"
-  [ -n "$TOK" ] || { echo "no broker_token file found under /mnt/c/Users/*/AppData/Local/workflowy-mcp/ (set WORKFLOWY_BROKER_TOKEN)" >&2; exit 3; }
-  export WORKFLOWY_BROKER_TOKEN_FILE="$TOK"
-fi
-
-if [ -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
-  _OC_CHECKOUT="$("$PY" - "$_BOUND_SCRIPTS/../.published-source.json" <<'EOF'
-import json, sys
-print(json.load(open(sys.argv[1], encoding="utf-8"))["checkout"])
-EOF
-)"
-  cd "$_OC_CHECKOUT"
-else
-  cd "$_BOUND_SCRIPTS/.."
-fi
+unset _oc_missing
 exec "$PY" -X utf8 "$_BOUND_SCRIPTS/oc_map_refresh.py" "$@"

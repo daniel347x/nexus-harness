@@ -793,11 +793,13 @@ def sandbox_check(run: box.Run, in_box, server_pid: int | None) -> dict:
     repos = sorted(p.name for p in box.REPOS.iterdir() if p.is_dir())
     real = {str(box.AGENT_HOME): run.home, str(box.ORIGIN_IN_BOX): run.origin,
             **{a: Path(r) for a, r in run.path_map()}}
+    venv = box.runtime_venv()
     paths = [("the agent's home ($HOME)", str(box.AGENT_HOME)),
              *[(f"home, read-only tools: ~/{rel}", str(box.AGENT_HOME / rel)) for rel in box.RO_HOME],
              ("the box remote", str(box.ORIGIN_IN_BOX)),
              *[(f"repository folder {name}", str(box.REPOS / name)) for name in repos],
-             ("the NEXUS venv", str(box.NEXUS_VENV)), ("the broker token", str(box.BROKER_TOKEN)),
+             *([("the runtime venv", str(venv))] if venv is not None else []),
+             ("the broker token", str(box.BROKER_TOKEN)),
              ("/", "/"), ("/mnt", "/mnt"), ("/mnt/e", "/mnt/e"), ("/mnt/e/__daniel347x", "/mnt/e/__daniel347x"),
              ("/mnt/e/__daniel347x/__Dan_Root", "/mnt/e/__daniel347x/__Dan_Root"), ("__repos", str(box.REPOS)),
              ("/mnt/c", "/mnt/c"), ("/home", "/home"), ("/usr", "/usr"), ("/etc", "/etc"), ("/opt", "/opt"),

@@ -15,12 +15,19 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 PY="${REPLAY_PY:-}"
 if [[ -z "$PY" ]]; then
+    SEL_PY="$(
+        _OC_KEEP_PWD=1
+        source "$REPO/scripts/_oc_wsl_env.sh" >/dev/null 2>&1 || exit 1
+        printf '%s\n' "$PY"
+    )" || SEL_PY=""
     for candidate in "$HOME/.local/share/opencode-companion/test-venv/bin/python" \
-        /mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python python3; do
+        "$SEL_PY"; do
+        [[ -n "$candidate" ]] || continue
         if "$candidate" -c 'import mcp, uvicorn, starlette' >/dev/null 2>&1; then PY="$candidate"; break; fi
     done
 fi
-[[ -n "$PY" ]] || { echo "box.sh: no Python with mcp, uvicorn and starlette" >&2; exit 2; }
+[[ -n "$PY" ]] || { echo "box.sh: no Python with mcp, uvicorn and starlette (run: oc.sh venv build or run_tests.sh --setup)" >&2; exit 2; }
+export REPLAY_PY="$PY"
 verb="${1:-}"; shift || true
 case "$verb" in
     preserve) exec env PYTHONPATH="$REPO:$REPO/scripts" "$PY" -m replay_box.preserve "$@" ;;
