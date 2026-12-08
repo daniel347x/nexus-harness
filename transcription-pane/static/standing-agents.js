@@ -284,7 +284,10 @@
       const viewOf = frame => { try { return frame?.contentWindow?.opcGlimpseView || null; } catch (_) { return null; } };
       const frame = doc.getElementById('desktop-view-frame');
       if (!phone && frame?.setAttribute && view.opcDesktopView?.show) {
-        if (!frame.getAttribute('src')) frame.src = '/glimpse.html?' + new URLSearchParams({handle, how, from: 'outside', where: 'Programs'});
+        if (!frame.getAttribute('src')) {
+          const viewUrl = '/glimpse.html?' + new URLSearchParams({handle, how, from: 'outside', where: 'Programs'});
+          frame.src = (view?.opcSource?.frameUrl || globalThis.opcSource?.frameUrl)?.(viewUrl) ?? viewUrl;
+        }
         else if (viewOf(frame)) void viewOf(frame).openHandle(handle, how, origin);
         else frame.addEventListener('load', () => void viewOf(frame)?.openHandle(handle, how, origin), {once: true});
         view.opcDesktopView.show('view');

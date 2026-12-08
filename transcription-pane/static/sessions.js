@@ -3065,7 +3065,7 @@
       }
       notify();
       if(!on || was || sidebarOnly || !frame?.setAttribute)return;
-      if(!frame.getAttribute('src'))frame.src='/glimpse.html';
+      if(!frame.getAttribute('src'))frame.src=(view?.opcSource?.frameUrl || globalThis.opcSource?.frameUrl)?.('/glimpse.html') ?? '/glimpse.html';
       else if(resume)void viewApi()?.resume?.();
     }
     // @beacon[
@@ -3096,7 +3096,8 @@
         const query=new URLSearchParams({handle});
         for(const key of ['from','active','where'])if(typeof origin?.[key]==='string' && origin[key])query.set(key,origin[key]);
         if(origin?.turn)query.set('turn',JSON.stringify(origin.turn));
-        frame.src='/glimpse.html?'+query;
+        const viewUrl='/glimpse.html?'+query;
+        frame.src=(view?.opcSource?.frameUrl || globalThis.opcSource?.frameUrl)?.(viewUrl) ?? viewUrl;
       } else if(viewApi())void viewApi().openHandle(handle,'node',origin);
       else frame.addEventListener('load',()=>void viewApi()?.openHandle(handle,'node',origin),{once:true});
       showPane('view',false);
