@@ -182,12 +182,14 @@ flowchart LR
 | Surface | On `main` | Owner of what remains |
 | --- | --- | --- |
 | `engage`, NOW view, `view --running` | Meta's 3-backend reading (U06-L1); Neon-only programs listed | none |
-| Sends and held sends across a handover | resolved at delivery; a hold re-resolves each time it wakes and before it admits (Desk-408) | none |
+| Sends and held sends across a handover | resolved at delivery; a hold re-resolves while holding and before it admits (Desk-408, U06-L2 `2db1fca7`); a cross-backend handover re-enters with the remaining `--max` | none |
 | `peek`, `search`, the boom's message readers, telemetry context growth, `seat info` turns | still split by prefix; Neon reads refused, empty or miskeyed | engine U06-L5, addendum `[ap:FEXCEZ]`, its Tower `[ap:JVDR20]` |
 | A held send to a Neon holder in a background wait | refused `own_turn` until the outer ACP prompt answers | P2 §3.3 rule 5 and §3.5 (see `opc-session-lifecycle.md`, *Send admission*) |
+| Splits outside U06-L5's named surfaces: `oc_common.children_of` (a Neon worker's `metadata.parent_seat` is not followed, so `pick_workers` misses it), `oc_telemetry.cache_sources` / `cache_source_removed` (OpenCode and Claude sources only) | two-backend | unowned |
 | A new prefix split elsewhere | nothing forbids it: no negative postcondition or grep check, and no arrival line covers lookup | unowned |
 
 Sources: `scripts/oc_engage.py:conductor_card,build_card`; `scripts/oc_view_now.py:window_inventory,program_rows,newest_messages`;
 `scripts/oc_running.py:collect_running`; `scripts/oc_steer.py:run,agy_queue,claude_queue`; `scripts/seat_turn.py:follow`;
 `scripts/oc_common.py:resolve_session_id`; `scripts/oc_peek.py:STEER_HEADER,RELAY_FROM,select_sessions`;
-`scripts/oc_search.py:messages`; `scripts/session_card.py:may_send`.
+`scripts/oc_search.py:messages`; `scripts/oc_claude_view.py:conversation`; `scripts/oc_common.py:children_of`;
+`scripts/oc_telemetry.py:cache_sources`; `scripts/session_card.py:may_send`.
