@@ -874,6 +874,21 @@ def test_any_model_outside_the_neon_effort_levels_stays_unknown(model):
         neon._call(invocation | {"status": "ERROR"}, NATIVE)
 
 
+def test_every_level_a_neon_seat_can_be_started_at_is_a_known_model():
+    """CF-27 was two launch definitions and this list drifting apart: each (model, effort) the native quick
+    registry or the Manager App's New Manager form can start must be a name the transcript will report."""
+    repo = Path(__file__).resolve().parent.parent
+    registry = json.loads((repo / "config" / "native-quick-workers.json").read_text())
+    startable = {(entry["model"], entry["effort"]) for entry in registry.values()
+                 if entry.get("backend") == "antigravity"}
+    sys.path.append(str(repo / "transcription-pane"))
+    import claude_launch
+    startable |= {(model, effort) for model in claude_launch.AGY_MODELS for effort in claude_launch.AGY_EFFORTS}
+    unknown = {f"{model}-{effort}" for model, effort in startable} - neon.MODELS
+    assert not unknown, f"Neon can be started at a level the usage accounting does not know: {sorted(unknown)}"
+    assert startable  # the guard reads real definitions, never an empty set
+
+
 def test_high_effort_manager_invocations_are_priced_by_the_strict_pooled_meter(source):
     """Live Managers run gemini-4-neon at effort high; the pooled meter must not call their calls unknown."""
     db, transcript, _ = source
