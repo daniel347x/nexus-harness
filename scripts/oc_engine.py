@@ -1113,7 +1113,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, port or task-file freshness, and the native-surface row: any item tells at once as kind unreviewed, unread alone is watching, and its unchecked check items ride out as the verdict's checks (a sibling of facts, never persisted). Tailscale service and three HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
+#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, port or task-file freshness, and the native-surface row: any item tells at once as kind unreviewed, unread alone is watching, and its unchecked check items ride out as the verdict's checks (a sibling of facts, never persisted); a retell on a told outage lists the keys the last alarm did not hand over first. Tailscale service and three HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict; Tailscale's independent service and HTTPS rows share a reading, never an outage episode."""
@@ -1158,13 +1158,19 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
             carry["trouble_since"] = since
             open_keys = sorted(item["key"] for item in items if isinstance(item, dict)
                                and isinstance(item.get("key"), str) and item["key"])
-            shown = [{"key": item["key"], "kind": item.get("kind"),
-                      "say": str(item.get("say") or item["key"])[:200]}
-                     for item in items if isinstance(item, dict)
-                     and isinstance(item.get("key"), str) and item["key"]][:20]
-            facts = {"open": open_keys, "items": shown, "total": len(items), "unread": list(unread)}
             told = memory.get("keys_told") or {}
             told_keys = set(told.get("keys") or ())
+            valid_items = [item for item in items if isinstance(item, dict)
+                           and isinstance(item.get("key"), str) and item["key"]]
+            if standing_outage and standing_outage.get("told"):
+                # A retell: the keys the last alarm did not hand over come first (alphabetical within each group), so
+                # the item that triggered it is never buried past the 20 the memory keeps.
+                valid_items.sort(key=lambda item: (0 if item["key"] not in told_keys else 1, item["key"]))
+            else:
+                valid_items.sort(key=lambda item: item["key"])
+            shown = [{"key": item["key"], "kind": item.get("kind"),
+                      "say": str(item.get("say") or item["key"])[:200]} for item in valid_items][:20]
+            facts = {"open": open_keys, "items": shown, "total": len(items), "unread": list(unread)}
             told_at = told.get("at") or 0.0
             again = bool(standing_outage and standing_outage.get("told")) and (
                 any(key not in told_keys for key in open_keys) or now - told_at >= DAY)
@@ -1504,18 +1510,31 @@ def _when(ts, now: float) -> str:
     return at.strftime("%H:%M UTC" if at.date() == today.date() else "%Y-%m-%d %H:%M UTC")
 
 
-def job_words(job: Job, kind: str, facts: dict, since: float, now: float) -> str:
-    """One background job's fault in words, for the alarm and `engine status`."""
+# The send path composes one notice as "Engine check writes: … (from Engine check, not Dan)": 50 characters added
+# after oc_steer checks MANAGER_CAP on the text itself. The native-surface block keeps that (and a little more)
+# headroom, so the message as delivered stays inside the cap too — never refused, never compacted away.
+SEND_WRAPPER_RESERVE = 64
+
+
+def job_words(job: Job, kind: str, facts: dict, since: float, now: float, *, cap: int | None = None) -> str:
+    """One background job's fault in words, for the alarm and `engine status`. The native surface's block packs as many
+    item lines as fit its budget (``cap``, else MANAGER_CAP less the send's wrapper) so its 🧬 head, its count and its
+    review line always survive; a tight budget keeps the head, "- and N more" and the review line alone."""
     if kind == "unreviewed":
+        import oc_steer
+        budget = cap if cap is not None else getattr(oc_steer, "MANAGER_CAP", 1500) - SEND_WRAPPER_RESERVE
         items = [item for item in (facts.get("items") or []) if isinstance(item, dict)]
         total = facts.get("total") if type(facts.get("total")) is int else len(items)
-        lines = [f"🧬 RUNTIME COMPATIBILITY: {total} unreviewed item(s) on the native surface "
-                 f"(since {_when(since, now)})"]
-        lines += [f"- {str(item.get('say') or item.get('key') or '?')[:200]}" for item in items]
-        if total > len(items):
-            lines.append(f"- and {total - len(items)} more")
-        lines.append("Review: oc.sh native status · docs/native-surface.md")
-        return "\n".join(lines)
+        head = (f"🧬 RUNTIME COMPATIBILITY: {total} unreviewed item(s) on the native surface "
+                f"(since {_when(since, now)})")
+        footer = "Review: oc.sh native status · docs/native-surface.md"
+        lines = [f"- {str(item.get('say') or item.get('key') or '?')[:200]}" for item in items]
+        for keep in range(len(lines), -1, -1):     # as many item lines as fit, then how many more
+            more = [f"- and {total - keep} more"] if total > keep else []
+            candidate = "\n".join([head, *lines[:keep], *more, footer])
+            if len(candidate) <= budget:
+                return candidate
+        return "\n".join([head, *([f"- and {total} more"] if total else []), footer])
     if kind == "failing":
         good = (f"its last good run was at {_when(facts['last_good'], now)}" if facts.get("last_good") else
                 "no good run is on record")
@@ -1554,7 +1573,8 @@ def job_alarm_text(job: Job, outage: dict, now: float, *, again: bool = False) -
     """One job's alarm: what is wrong since when, and where to look. The Claude count's says when it tells again, and
     told again (``again``: CLAUDE_PROCESS_EXCESS above the leaks it last told) leads with the rise. Tailscale names the
     independent Cloudflare door and the existing journal of retries and repairs. The native surface's is the row's own
-    block (§7.2): the 🧬 head, one line per item, and the review line — no BACKGROUND JOB prefix, no Look line."""
+    block (§7.2): the 🧬 head, one line per item, and the review line — no BACKGROUND JOB prefix, no Look line — packed
+    to the send's cap so the head, the count and the review line always survive (job_words)."""
     if job.answers == "native-surface" or outage.get("kind") == "unreviewed":
         return job_words(job, "unreviewed", outage.get("facts") or {}, outage["since"], now)
     user = " --user" if job.user else ""
@@ -1932,10 +1952,20 @@ def _within_cap(text: str, owed: list, now: float) -> str:
             "SYSTEM [ap:813C0E]\nThe engine check tells you once more when each runs well again.")
     if any(unit == "tailscale" or unit.startswith("tailscale-") for unit, _ in owed):
         tail += "\nWithout Tailscale: https://mgr.example-app.test/m (the Cloudflare backup door)."
-    lines = [f"- {unit}: " + (f"{due['outage']['kind'].upper()} since {_when(due['outage']['since'], now)}"
-                              + _risen(due) if due["what"] == "alarm" else
-                              f"runs well again (it was {due['outage']['kind']} from "
-                              f"{_when(due['outage']['since'], now)})") for unit, due in owed]
+    if any(unit == "native-surface" for unit, _ in owed):
+        tail += "\nReview: oc.sh native status · docs/native-surface.md"
+
+    def line(unit: str, due: dict) -> str:
+        if due["what"] != "alarm":
+            return (f"- {unit}: runs well again (it was {due['outage']['kind']} from "
+                    f"{_when(due['outage']['since'], now)})")
+        since_words = f"since {_when(due['outage']['since'], now)}"
+        total = (due["outage"].get("facts") or {}).get("total")
+        if unit == "native-surface" and type(total) is int:     # the count survives the brief form; its items do not
+            return f"- {unit}: {due['outage']['kind'].upper()} ({total} item(s)) {since_words}"
+        return f"- {unit}: {due['outage']['kind'].upper()} {since_words}" + _risen(due)
+
+    lines = [line(unit, due) for unit, due in owed]
     for keep in range(len(lines), 0, -1):    # as many as fit, then how many more
         shown = lines[:keep] + ([f"- … and {len(lines) - keep} more"] if keep < len(lines) else [])
         if len("\n".join([head, *shown, tail])) <= cap:

@@ -2324,3 +2324,73 @@ def test_a_reading_that_raises_is_watching_and_ends_no_standing_outage(world, mo
     after = native_state()
     assert after["outage"] == before and after["trouble_since"] == T
     assert len(world.sent) == 1
+
+
+def native_say(index: int) -> str:
+    """One item's say as production writes it: the live readings' says measure 105–143 characters."""
+    text = (f"Claude Code 2.1.340 sent a system name the reviewed inventory does not know (surface {index:02d}); "
+            "nothing is refused and collection continues")
+    return text[:143].ljust(130, ".")
+
+
+def test_a_solo_twenty_five_item_native_alarm_fits_the_manager_cap(world):
+    """F-01 (a): 25 real-sized items packed into one solo alarm still leave the 🧬 head, the count, the fitted lines,
+    the exact 'and N more' and the review line inside oc_steer.MANAGER_CAP as sent — never the generic brief form."""
+    import oc_steer
+    cap = oc_steer.MANAGER_CAP
+    items = [native_item(f"unknown:claude/env/NATIVE_{n:03d}", say=native_say(n)) for n in range(1, 26)]
+    result = native_look(world, T, items)
+    assert result["jobs_told"] == [(NATIVE, "alarm")]
+    job = watchdog(NATIVE)
+    text = oc_engine.job_alarm_text(job, native_state()["outage"], T)
+    fitted = sum(1 for line in text.splitlines() if line.startswith("- ") and not line.startswith("- and "))
+    assert len(text) <= cap
+    assert 0 < fitted < 20
+    assert text.startswith("🧬 RUNTIME COMPATIBILITY: 25 unreviewed item(s) on the native surface")
+    assert f"- and {25 - fitted} more" in text
+    assert text.endswith("Review: oc.sh native status · docs/native-surface.md")
+    message = world.sent[-1][1]
+    assert len(message) <= cap, (len(message), len(text))
+    assert "🧬 RUNTIME COMPATIBILITY: 25 unreviewed item(s) on the native surface" in message
+    assert f"- and {25 - fitted} more" in message
+    assert "Review: oc.sh native status · docs/native-surface.md" in message
+    assert "BACKGROUND JOBS" not in message
+
+
+def test_a_multi_job_brief_fallback_keeps_the_native_count_and_review_line(world):
+    """F-01 (b): another job's alarm forces _within_cap's brief form; the native line still carries its open-item count
+    and the message still says how to review, and stays inside the cap as delivered."""
+    import oc_steer
+    items = [native_item(f"unknown:claude/env/NATIVE_{n:03d}", say=native_say(n)) for n in range(1, 26)]
+    world.jobs = {NATIVE: {"answer": native_reading(items, at=T)},
+                  "oc-export": timer_job(T - 15 * M, T - 30, failed=15, since=T - 15 * M)}
+    result = watch(world, T)
+    assert sorted(result["jobs_told"]) == [("native-surface", "alarm"), ("oc-export", "alarm")]
+    message = world.sent[-1][1]
+    assert len(message) <= oc_steer.MANAGER_CAP
+    assert "BACKGROUND JOBS: 2 to tell at once, in brief" in message
+    assert "- native-surface: UNREVIEWED (25 item(s)) since " in message
+    assert "Review: oc.sh native status · docs/native-surface.md" in message
+
+
+def test_a_new_key_retell_lists_the_new_key_first(world):
+    """F-01 (c): 25 open keys, then one that sorts after every one of them arrives; the retell puts it first, keeps the
+    message inside the cap, and hands over all 26 keys."""
+    import oc_steer
+    keys = [f"unknown:claude/env/NATIVE_{n:03d}" for n in range(1, 26)]
+    first = [native_item(key, say=native_say(n)) for n, key in enumerate(keys, 1)]
+    assert native_look(world, T, first)["jobs_told"] == [(NATIVE, "alarm")]
+    assert native_state()["keys_told"]["keys"] == sorted(keys)
+    new = native_item("unknown:claude/system_subtype/plan_updated",
+                      say="Claude Code sent a system subtype the reviewed inventory does not know (plan_updated); it "
+                          "refuses collection of that session")
+    assert sorted(keys + [new["key"]])[-1] == new["key"]
+    result = native_look(world, T + M, first + [new])
+    assert result["jobs_told"] == [(NATIVE, "alarm")]
+    shown = native_state()["outage"]["facts"]["items"]
+    assert shown[0]["key"] == new["key"]
+    message = world.sent[-1][1]
+    assert len(message) <= oc_steer.MANAGER_CAP
+    assert new["say"] in message
+    assert "Review: oc.sh native status · docs/native-surface.md" in message
+    assert native_state()["keys_told"]["keys"] == sorted(keys + [new["key"]])
