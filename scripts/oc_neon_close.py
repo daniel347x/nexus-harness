@@ -55,6 +55,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oc_agy  # noqa: E402
 import oc_backend  # noqa: E402
+from oc_common import cap_line, cap_list  # noqa: E402
 
 GRACE_MINUTES = 15.0      # the last turn ended at least this long ago (the design's job grace, §4.2)
 GAP_SECONDS = 2.0         # between closes
@@ -611,7 +612,7 @@ def table(rows: list[dict]) -> list[str]:
 #   id=oc-neon-close@main,
 #   slice_labels=opc-neon-host,
 #   kind=ast,
-#   comment=oc.sh neon_close: --quiesce reports every host record plus independent machine processes and never writes or closes; --open keeps the login button's native-only count and keyed names unchanged. The normal census prints both populations without changing close eligibility; apply retains exact idle-only paced closes health checks one-run locking and its JSONL log.,
+#   comment=oc.sh neon_close: --quiesce reports every host record plus independent machine processes and never writes or closes; --open keeps the login button's native-only count and keyed names unchanged. The normal census prints a one-line census summary, any unattributed PIDs or warnings, eligible-to-close rows, unattached rows, skip-reason counts and a shared cap_line (--all adds skipped and already-closed tables); apply retains exact idle-only paced closes, health checks, one-run locking and its JSONL log.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh neon_close", description=__doc__.split("\n\n")[0])
@@ -625,7 +626,7 @@ def main(argv=None) -> int:
                         help="minutes since the last turn's response (default 15, the design's job grace)")
     parser.add_argument("--lag-stop-ms", type=float, default=LAG_STOP_MS, help="stop past this host loop lag")
     parser.add_argument("--page-size", type=int, default=PAGE_SIZE, help="stored cards per census page")
-    parser.add_argument("--all", action="store_true", help="also list the sessions already closed")
+    parser.add_argument("--all", action="store_true", help="also list skipped, not-attached and already-closed sessions")
     args = parser.parse_args(argv)
     if args.quiesce:
         if args.apply or args.open:
@@ -688,27 +689,17 @@ def main(argv=None) -> int:
               file=sys.stderr)
         log.write("end", stop="host lacks changes, select, receipt or close")
         return 3
-    print("By-hand stop-gap until automatic Neon closing exists (design rev 2.1 §9 proposal 2); not the fix.")
     try:
-        lag, answer = health(host)
-        log.write("health", when="before", loop_lag_ms_max_60s=lag)
-        if lag is None or lag > args.lag_stop_ms:
-            raise Stop(f"host loop lag {'unreadable' if lag is None else f'{lag:.0f} ms'} before the census "
+        lag_before, answer = health(host)
+        log.write("health", when="before", loop_lag_ms_max_60s=lag_before)
+        if lag_before is None or lag_before > args.lag_stop_ms:
+            raise Stop(f"host loop lag {'unreadable' if lag_before is None else f'{lag_before:.0f} ms'} before the census "
                        f"(stop above {args.lag_stop_ms:.0f} ms): nothing done")
         warm = answer.get("antigravity_warm") or {}
         pipe_ids = set(warm.get("pipe") or ())
-        print(f"host health before: loop lag {lag:.0f} ms (max over 60 s)", flush=True)
         cards = census(host, log, page_size=args.page_size, lag_stop_ms=args.lag_stop_ms)
         quiet = quiescence(cards=cards, host=host)
         log.write("quiescence", **quiet)
-        print(f"All-machine census: host open {quiet['hostOpen']} · native agy processes "
-              f"{quiet['nativeProcesses'] if quiet['nativeProcesses'] is not None else 'unknown'}"
-              f" · programless {quiet['programless']} · standing {quiet['standing']}"
-              f" · quiet {'yes' if quiet['quiet'] is True else 'no' if quiet['quiet'] is False else 'unknown'}",
-              flush=True)
-        for row in quiet["processes"]:
-            print(f"  native PID {row['pid']} · {row.get('execution_id') or 'not attributed to a host record'}",
-                  flush=True)
         check_lag(host, log, "after the census", args.lag_stop_ms)
         now = time.time()
         live = [c for c in cards.values() if c.get("owner") != "gone"]
@@ -716,8 +707,6 @@ def main(argv=None) -> int:
         facts = local_facts()
         if facts["problem"]:
             problems.append(facts["problem"])
-        for problem in problems:
-            print(f"⚠️ {problem}: the facts it holds read as unknown, so nothing they decide is eligible", flush=True)
         rows = judge(host, cards.values(), log, now=now, programs=programs, facts=facts, pipe_ids=pipe_ids,
                      grace_minutes=args.grace_minutes, lag_stop_ms=args.lag_stop_ms)
         lag = check_lag(host, log, "after the receipt reads", args.lag_stop_ms)
@@ -739,29 +728,60 @@ def main(argv=None) -> int:
     skipped = [r for r in rows if r["verdict"] == "skip"]
     unattached = [r for r in rows if r["verdict"] == "unattached"]
     gone = [r for r in rows if r["verdict"] == "gone"]
+    unattributed = [row["pid"] for row in quiet["processes"] if not row.get("execution_id")]
 
-    print(f"\nNeon sessions in the host's store: {len(rows)} · live {len(live)} · eligible {len(eligible)} · "
-          f"skipped {len(skipped)} · not attached {len(unattached)} · already closed {len(gone)}", flush=True)
-    print("\nCandidates and skips (live sessions):")
-    print("\n".join(table(eligible + skipped)))
+    native_count = quiet["nativeProcesses"] if quiet["nativeProcesses"] is not None else "unknown"
+    quiet_text = "yes" if quiet["quiet"] is True else "no" if quiet["quiet"] is False else "unknown"
+    print(f"Neon census: host open {quiet['hostOpen']} "
+          f"(eligible {len(eligible)} · skipped {len(skipped)} · not attached {len(unattached)} · closed {len(gone)})"
+          f" · native agy PIDs {native_count}"
+          f" (programless {quiet['programless']} · standing {quiet['standing']} · quiet {quiet_text})"
+          f" · lag {lag_before:.0f}→{lag:.0f} ms", flush=True)
+    if unattributed:
+        shown_pids, pid_cap = cap_list(unattributed, None if args.all else 10, flag="--all", noun="unattributed PIDs")
+        print(f"⚠️ unattributed native agy PIDs ({len(unattributed)}): "
+              + ", ".join(str(pid) for pid in shown_pids)
+              + (f" ({pid_cap})" if pid_cap else ""), flush=True)
+    for error in quiet.get("errors") or ():
+        print(f"⚠️ {error}", flush=True)
+    for problem in problems:
+        print(f"⚠️ {problem}: the facts it holds read as unknown, so nothing they decide is eligible", flush=True)
+
+    if eligible:
+        print(f"Eligible to close ({len(eligible)}):")
+        print("\n".join(table(eligible)))
+    else:
+        print("No eligible sessions to close.")
     if unattached:
         piped = sum(r["execution_id"] in pipe_ids for r in unattached)
-        print(f"\nNot attached to this host ({len(unattached)}; legacy pipe {piped}): oc_agy.close refuses these; "
-              "they need a by-hand look, never a forced close here")
-        print("\n".join(table(unattached)))
-    if args.all and gone:
-        print(f"\nAlready closed ({len(gone)}):")
-        print("\n".join(table(gone)))
+        shown_unattached, unattached_cap = cap_list(unattached, None if args.all else 10,
+                                                    flag="--all", noun="not attached")
+        print(f"Not attached ({len(unattached)}; legacy pipe {piped}): oc_agy.close refuses these; inspect by hand")
+        print("\n".join(table(shown_unattached)))
+        if unattached_cap:
+            print(unattached_cap)
     reasons = {}
     for r in skipped:
         key = re.sub(r"\([^)]*\)|[\d.]+", "N", r["reason"])
         reasons[key] = reasons.get(key, 0) + 1
     if reasons:
-        print("\nSkips by reason: " + " · ".join(f"{n} {why}" for why, n in sorted(reasons.items(), key=lambda i: -i[1])))
-    print(f"host loop lag after the census and receipt reads: {lag:.0f} ms")
+        print("Skips by reason: " + " · ".join(f"{n} {why}" for why, n in sorted(reasons.items(), key=lambda i: -i[1])))
+    if args.all:
+        if skipped:
+            print(f"Skipped ({len(skipped)}):")
+            print("\n".join(table(skipped)))
+        if gone:
+            print(f"Already closed ({len(gone)}):")
+            print("\n".join(table(gone)))
+    else:
+        hidden = len(skipped) + len(gone)
+        if hidden:
+            noun = ("skipped" if skipped and not gone else
+                    "closed" if gone and not skipped else "skipped/closed")
+            print(cap_line(hidden, flag="--all", noun=noun))
 
     if not args.apply:
-        print(f"\nDry run: nothing closed. Log: {log.path}")
+        print(f"Dry run: nothing closed · log {log.path}")
         log.write("end", eligible=len(eligible), closed=0)
         return 0
 

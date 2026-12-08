@@ -257,3 +257,56 @@ def test_close_loop_stops_after_a_timed_out_close():
     outcomes, stop = nc.close_all(host, eligible(3), Log(), programs=DONE, pipe_ids=(), now=lambda: NOW,
                                   sleep=lambda s: None, facts=facts)
     assert [o["outcome"] for o in outcomes] == ["timed_out"] and "timed_out" in stop
+
+
+def test_dry_run_prints_concise_census_eligible_only_and_cap_line(tmp_path, monkeypatch, capsys):
+    """Default dry run omits attributed native PIDs and skipped/closed rows behind cap_line; --all restores them."""
+    e_close = "agy-11111111-0000-4000-8000-000000000001"
+    e_skip = "agy-22222222-0000-4000-8000-000000000002"
+    e_gone = "agy-33333333-0000-4000-8000-000000000003"
+    page = {"version": 3, "has_more": False, "rows": [
+        card(e_close, program="[ap:PROG01]"),
+        card(e_skip, program="[ap:PROG02]", phase="running"),
+        card(e_gone, program="[ap:PROG01]", owner="gone"),
+    ]}
+
+    def make_host():
+        return FakeHost(pages=[dict(page)], lags=(120.0, 140.0, 150.0))
+
+    monkeypatch.setattr(nc, "STATE_DIR", tmp_path / "dry1")
+    monkeypatch.setattr(nc.oc_agy, "connect", lambda wait=False: make_host())
+    monkeypatch.setattr(nc.oc_agy, "supports_operation", lambda host, op: True)
+    monkeypatch.setattr(nc, "program_states", lambda cores: ({"PROG01": "done", "PROG02": "running"}, []))
+    monkeypatch.setattr(nc, "local_facts", lambda: facts())
+    monkeypatch.setattr(nc, "quiescence", lambda **kw: {
+        "hostOpen": 2, "nativeProcesses": 5, "programless": 0, "standing": 0, "quiet": False,
+        "processes": [
+            {"pid": 1001, "execution_id": e_close},
+            {"pid": 1002, "execution_id": e_close},
+            {"pid": 1003, "execution_id": e_skip},
+            {"pid": 1004, "execution_id": e_skip},
+            {"pid": 9999, "execution_id": None},
+        ],
+        "hostSessions": [], "errors": [],
+    })
+    monkeypatch.setattr(nc.time, "time", lambda: NOW)
+
+    assert nc.main([]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Neon census: host open 2 (eligible 1 · skipped 1 · not attached 0 · closed 1) "
+                          "· native agy PIDs 5")
+    assert "native PID 1001" not in out and "native PID 1003" not in out
+    assert "⚠️ unattributed native agy PIDs (1): 9999" in out
+    assert "Eligible to close (1):" in out and "agy-11111111" in out
+    assert "agy-22222222" not in out and "agy-33333333" not in out
+    assert "Skips by reason:" in out
+    assert "+2 more skipped/closed · --all" in out
+    assert "Skipped (1):" not in out and "Already closed (1):" not in out
+    assert "Dry run: nothing closed · log " in out
+
+    monkeypatch.setattr(nc, "STATE_DIR", tmp_path / "dry2")
+    assert nc.main(["--all"]) == 0
+    out_all = capsys.readouterr().out
+    assert "Skipped (1):" in out_all and "agy-22222222" in out_all
+    assert "Already closed (1):" in out_all and "agy-33333333" in out_all
+    assert "+2 more skipped/closed" not in out_all

@@ -2470,8 +2470,9 @@ machine's live `agy` processes independently. Programless, standing and unknown-
 when they are ineligible for the by-hand close; a detached process counts without a host record. `quiet: true`
 requires both complete counts to be zero (exit 0); not quiet exits 1 and wholly unknown quietness exits 3.
 This is a snapshot, not a launch freeze or an account switch, and it closes, resumes and signals nothing.
-The login button's `--open --json` native-process-only counter is unchanged. Normal `neon_close` prints both
-populations at census time without changing its close eligibility rules.
+The login button's `--open --json` native-process-only counter is unchanged. Normal `neon_close` prints a one-line
+census summary of both populations, any unattributed PIDs, only eligible-to-close (and unattached) rows, skip-reason
+counts and a cap line (`--all` adds skipped and already-closed tables) without changing its close eligibility rules.
 
 - `start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]`: in `clock` mode (default), refuses
   while a clock pass runs (exit 2); builds the digest; picks the first open rung (not closed by the program's allocator
