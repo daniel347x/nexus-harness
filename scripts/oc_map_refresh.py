@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-"""Refresh a map from its successful mark through main (P4 [ap:4DPUFC] rev 2.6, C11.1).
+"""Refresh a map from its successful mark through main (P4 [ap:4DPUFC] rev 2.8, C11).
 
-    oc.sh map_refresh "<FOLDER-or-FILE node uuid | [ap:X]>" --mode folder|file
+    oc.sh map_refresh "<FOLDER node uuid | [ap:X]>" --mode folder
         [--repo-path PATH] [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
 
-Repository-root FOLDER calls plan the range from refreshed_through to main at launch.
-Up to three changed mapped files use sequential FILE jobs and one trailing grace.
-A first call, a structural change, a missing FILE node or a larger range uses one
-FOLDER job. A later file's cooldown switches the remaining work to one FOLDER job.
+Repository-root calls plan the range from refreshed_through to main at launch.
+Every non-empty mapped range uses one FOLDER job; the live C11.2 daemon skips
+unchanged files. A range excluded by .nexusignore advances the mark without a job.
 Cooldown refusals wait retry_after and re-read the mark before planning again.
 The root's atomic status JSON lives in the XDG state directory under
 opencode-companion/map-refresh/<root uuid>.json; only success advances its mark.
-Explicit FILE and subfolder calls retain their targeted behavior and do not
+Explicit subfolder calls retain their targeted behavior and do not
 claim that the whole repository was refreshed.
 
 The existing launch, probe and observation rules still apply to every job:
   0. Reads the target node. The repository's root FOLDER node says `Root: <repo path>` (or --repo-path); a subfolder
      says `Path: <its name>`, and its disk folder is the root plus each ancestor's `Path:` segment.
-  1. FOLDER mode (default): rewrites the PROBE FILE inside the TARGET folder (the repo root only when the target is the
+   1. Rewrites the PROBE FILE inside the TARGET folder (the repo root only when the target is the
      root; a probe outside the refreshed folder would never be mapped) — `zz_oc_map_refresh_probe.py`, one function
      `oc_map_refresh_probe_<8hex>()` under a fresh name every run — BEFORE launching. That name is the sentinel: a symbol
      that did not exist before cannot resolve by name until BOTH the refresh job has reconciled the file into Workflowy
@@ -25,7 +24,7 @@ The existing launch, probe and observation rules still apply to every job:
      works whether or not the unit added symbols. The probe is never deleted, so its FILE node never goes missing and
      beacon.check never reports it; the script lists it in the checkout's .git/info/exclude (local, never committed).
      When no job gets launched (a refusal), the probe is put back exactly as it was, so a running job is not disturbed.
-     --no-probe disables this and falls back to --expect-symbol / the blind grace. FILE mode never probes.
+      --no-probe disables this and uses --expect-symbol / the blind grace.
   2. One logical beacon(verb='map.refresh', {node_handle, mode}) launch. Prints and keeps its invocation key and job_id. A refusal
      (cooldown_active with retry_after · overlap_conflict · coherence_barrier_active · map_target_invalid ·
       governance_cleanup_required · anything else) exits non-zero, except the cooldown wait above. Transport recovery asks
@@ -35,7 +34,7 @@ The existing launch, probe and observation rules still apply to every job:
      completed / completed_with_warnings → continue (warnings printed) · failed / cancelled → exit non-zero.
   4. Waits for the trailing cache refresh: polls beacon(verb='resolve', {source_handle: <sentinel>}) every 30 s until
      match_count >= 1 (bounded by --timeout; on the cap exit 0 with a WARNING that the completed refresh's cache is pending).
-     With no sentinel available (FILE mode without --expect-symbol, or --no-probe without one): 45 s blind grace + WARNING.
+      With no sentinel available (--no-probe without --expect-symbol): 45 s blind grace + WARNING.
   5. Exit 0 with ONE summary line: job ids · status · elapsed · files_refreshed · sentinel resolved yes/no/blind —
      the line the Conductor pastes into ConductorState.
    6. --timeout bounds added observer recovery, not in-flight calls or the one launch's same-key recovery.
@@ -50,7 +49,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections import defaultdict
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from html import unescape
@@ -161,11 +159,10 @@ def _excluded(path: str, patterns: list[str]) -> bool:
 # @beacon[
 #   id=oc-map-refresh@plan_range,
 #   kind=ast,
-#   comment=Plan the successful mark to pinned main from the daemon's disk snapshot. Join every Path segment under the root; up to three modified FILE nodes use file jobs, while structural changes or missing nodes use one folder job.,
+#   comment=Plan the successful mark to pinned main without daemon calls: every mapped change takes one folder job whose C11.2 daemon skips unchanged files. An already covered or nexusignore-excluded range takes no job.,
 # ]
-def plan_range(repo: Path, root: str, refreshed_through: str | None, *, through: str = "main",
-               nodes: list[dict] | None = None) -> dict:
-    """Plan C11.1 without a daemon request, a probe write or a mark write."""
+def plan_range(repo: Path, root: str, refreshed_through: str | None, *, through: str = "main") -> dict:
+    """Plan one folder refresh or an excluded-range no-op, without daemon, probe or mark writes."""
     repo = Path(repo)
     through = _git(repo, "rev-parse", through + "^{commit}")
     result = {"from": refreshed_through, "through": through, "mode": "folder",
@@ -202,34 +199,7 @@ def plan_range(repo: Path, root: str, refreshed_through: str | None, *, through:
         changed.append(path)
     if not changed:
         return {**result, "mode": "none", "targets": [], "reason": "No mapped files changed"}
-    if len(changed) > 3:
-        return {**result, "reason": f"{len(changed)} changed mapped files"}
-    children = defaultdict(list)
-    for row in nodes if nodes is not None else _cache_records():
-        children[row.get("parent_id")].append(row)
-    indexed, stack, seen = {}, [(root, "")], set()
-    while stack:
-        parent, prefix = stack.pop()
-        if parent in seen:
-            continue
-        seen.add(parent)
-        for row in children[parent]:
-            segment = PATH_RE.search(_node_note(row))
-            if not segment:
-                continue
-            path = "/".join(part for part in (prefix, segment[1].replace("\\", "/").strip("/")) if part)
-            indexed[path] = row["id"]
-            stack.append((row["id"], path))
-    targets = []
-    for path in sorted(changed):
-        try:
-            is_file = _git(repo, "cat-file", "-t", through + ":" + path) == "blob"
-        except subprocess.CalledProcessError:
-            is_file = False
-        if path not in indexed or not is_file:
-            return {**result, "reason": f"No FILE node for {path}"}
-        targets.append({"node_handle": indexed[path], "mode": "file", "path": path})
-    return {**result, "mode": "file", "targets": targets, "reason": f"{len(targets)} modified mapped files"}
+    return {**result, "reason": f"{len(changed)} changed mapped files"}
 
 
 def _restore_probe(probe_restore: tuple[Path, bytes | None] | None) -> None:
@@ -426,10 +396,10 @@ def _exclude_probe_from_git(probe_dir: Path) -> str:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Refresh a repository from its successful mark through main with sequential file jobs or one folder job. Cooldown waits re-read the mark; only complete success advances it. Preserve keyed launch recovery and probe readiness, with exit 5 for internal observer expiry and no refire after an unknown launch.,
+#   comment=Refresh a repository from its successful mark through main with one folder job, or no job for an excluded range. C11.2 skips unchanged files; cooldown waits re-read the mark and only success advances it. Preserve keyed launch recovery and probe readiness, with exit 5 for internal observer expiry and no refire after an unknown launch.,
 # ]
 async def main(a: argparse.Namespace) -> int:
-    """Own the range, sequential governed jobs and one trailing readiness observation."""
+    """Own the mark-to-main range, one governed folder job and its trailing readiness observation."""
     t0 = time.monotonic()
     budget = ObservationBudget(t0 + a.timeout, clock=time.monotonic)
     job_id, invocation_id, status, files = None, None, "", None
@@ -440,8 +410,8 @@ async def main(a: argparse.Namespace) -> int:
     sentinel = "no" if sentinel_symbol else "blind"
     mark_path, repo_root, plan, nodes = None, None, None, None
     error_text, refreshed = None, False
-    jobs, completed_files, folder_refreshes = [], 0, 0
-    actual_mode = a.mode
+    jobs, folder_refreshes = [], 0
+    actual_mode = "folder"
     # Keep the context around initialization and all observations, but explicitly
     # suspend it around the semantic launch and its same-key answer recovery.
     scope = observer_recovery_budget(budget)
@@ -449,32 +419,31 @@ async def main(a: argparse.Namespace) -> int:
     try:
         # Root planning is disk-only. In particular, an empty range opens no MCP connection.
         cached_note = None
-        if a.mode == "folder":
-            try:
-                nodes = _cache_records()
-                root_uuid = _root_uuid(nodes, a.node)
-                row = next((row for row in nodes if row["id"] == root_uuid), None)
-                if row and ROOT_RE.search(_node_note(row)):
-                    cached_note = _node_note(row)
-            except (OSError, ValueError):
-                nodes = None  # Explicit subfolder calls still use their existing target lookup.
-            if cached_note is not None:
-                repo_root = _host_path(a.repo_path or ROOT_RE.search(cached_note)[1])
-                mark_path = _mark_path(root_uuid)
-                marked = _read_mark(mark_path).get("refreshed_through")
-                plan = plan_range(repo_root, root_uuid, marked, nodes=nodes)
-                actual_mode = plan["mode"]
-                print(f"range {marked or '(no mark)'}..{plan['through']} · mode {plan['mode']} · {plan['reason']}")
-                if not plan["targets"]:
-                    if a.dry_run:
-                        print("DRY RUN — no mapped files need a refresh. Nothing launched, nothing written.")
-                    else:
-                        _write_mark(mark_path, repo_root, plan["through"], actual_mode)
-                        refreshed = True
-                        print(f"(no job) · already covered · {_elapsed(t0)} · files_refreshed=0 "
-                              f"· sentinel resolved not needed · mode=none · folder_refreshes=0 "
-                              f"· refreshed_through={plan['through']}")
-                    return 0
+        try:
+            nodes = _cache_records()
+            root_uuid = _root_uuid(nodes, a.node)
+            row = next((row for row in nodes if row["id"] == root_uuid), None)
+            if row and ROOT_RE.search(_node_note(row)):
+                cached_note = _node_note(row)
+        except (OSError, ValueError):
+            nodes = None  # Explicit subfolder calls still use their existing target lookup.
+        if cached_note is not None:
+            repo_root = _host_path(a.repo_path or ROOT_RE.search(cached_note)[1])
+            mark_path = _mark_path(root_uuid)
+            marked = _read_mark(mark_path).get("refreshed_through")
+            plan = plan_range(repo_root, root_uuid, marked)
+            actual_mode = plan["mode"]
+            print(f"range {marked or '(no mark)'}..{plan['through']} · mode {plan['mode']} · {plan['reason']}")
+            if not plan["targets"]:
+                if a.dry_run:
+                    print("DRY RUN — no mapped files need a refresh. Nothing launched, nothing written.")
+                else:
+                    _write_mark(mark_path, repo_root, plan["through"], actual_mode)
+                    refreshed = True
+                    print(f"(no job) · already covered · {_elapsed(t0)} · files_refreshed=0 "
+                          f"· sentinel resolved not needed · mode=none · folder_refreshes=0 "
+                          f"· refreshed_through={plan['through']}")
+                return 0
         async with Workflowy() as wf:
             # -- 0 · retain the old target check and target-folder lookup
             try:
@@ -489,18 +458,17 @@ async def main(a: argparse.Namespace) -> int:
             if isinstance(j, dict) and j.get("success") is False:
                 print(f"target {a.node!r} did not resolve: {_err_text(j)}", file=sys.stderr)
                 return EXIT_REFUSED
-            repo_root, probe_dir = (await _target_folder(wf, a.node, note_txt, a.repo_path)) if a.mode == "folder" else (
-                (_host_path(a.repo_path), None) if a.repo_path else (None, None))
-            print(f"target {a.node} · mode {a.mode} · root {repo_root if repo_root else '(none read)'}"
+            repo_root, probe_dir = await _target_folder(wf, a.node, note_txt, a.repo_path)
+            print(f"target {a.node} · mode folder · root {repo_root if repo_root else '(none read)'}"
                   + (f" · folder {probe_dir}" if probe_dir and probe_dir != repo_root else ""))
 
-            targets = [{"node_handle": a.node, "mode": a.mode}]
-            if plan is None and a.mode == "folder" and ROOT_RE.search(note_txt or ""):
+            targets = [{"node_handle": a.node, "mode": "folder"}]
+            if plan is None and ROOT_RE.search(note_txt or ""):
                 nodes = _cache_records()
                 root_uuid = _root_uuid(nodes, a.node)
                 mark_path = _mark_path(root_uuid)
                 marked = _read_mark(mark_path).get("refreshed_through")
-                plan = plan_range(repo_root, root_uuid, marked, nodes=nodes)
+                plan = plan_range(repo_root, root_uuid, marked)
                 print(f"range {marked or '(no mark)'}..{plan['through']} · mode {plan['mode']} · {plan['reason']}")
             if plan:
                 targets, actual_mode = plan["targets"], plan["mode"]
@@ -518,12 +486,12 @@ async def main(a: argparse.Namespace) -> int:
 
             while targets:
                 target = targets[0]
-                mode, node = target["mode"], target["node_handle"]
-                actual_mode = mode
+                node = target["node_handle"]
+                actual_mode = "folder"
                 job_id, status, launch_sent, active_observed = None, "", False, False
                 sentinel_symbol = a.expect_symbol
-                # -- 1 · write a probe only when the actual job is a folder refresh
-                if mode == "folder" and not a.no_probe:
+                # -- 1 · write the folder refresh's probe unless disabled
+                if not a.no_probe:
                     if probe_dir is None or not probe_dir.is_dir():
                         error_text = f"Cannot place the probe in {probe_dir!r}"
                         print(f"{error_text} — pass --repo-path, or --no-probe with --expect-symbol", file=sys.stderr)
@@ -547,7 +515,7 @@ async def main(a: argparse.Namespace) -> int:
                 try:
                     launch_sent = True
                     with observer_recovery_budget(None):
-                        launch_txt = await wf.call("beacon", "map.refresh", {"node_handle": node, "mode": mode},
+                        launch_txt = await wf.call("beacon", "map.refresh", {"node_handle": node, "mode": "folder"},
                                                    invocation_id=invocation_id)
                 except OutcomeUnknown as error:
                     probe_restore = None
@@ -583,14 +551,11 @@ async def main(a: argparse.Namespace) -> int:
                         await budget.sleep(float(retry_after), sleep=asyncio.sleep)
                         if plan:
                             marked = _read_mark(mark_path).get("refreshed_through")
-                            plan = plan_range(repo_root, root_uuid, marked, through=plan["through"], nodes=nodes)
-                            if jobs and plan["targets"]:
-                                plan = {**plan, "mode": "folder", "targets": [{"node_handle": root_uuid, "mode": "folder"}],
-                                        "reason": "Cooldown on a later file"}
+                            plan = plan_range(repo_root, root_uuid, marked, through=plan["through"])
                             targets, actual_mode = plan["targets"], plan["mode"]
                             print(f"range {marked or '(no mark)'}..{plan['through']} · mode {actual_mode} · {plan['reason']}")
                             if not targets:
-                                status, sentinel, files, refreshed = "already covered", "not needed", completed_files, True
+                                status, sentinel, files, refreshed = "already covered", "not needed", 0, True
                                 _write_mark(mark_path, repo_root, plan["through"], actual_mode)
                         continue
                     error_text = _err_text(launch)
@@ -602,11 +567,11 @@ async def main(a: argparse.Namespace) -> int:
                     return EXIT_REFUSED
                 probe_restore = None
                 jobs.append(job_id)
-                folder_refreshes += int(mode == "folder")
+                folder_refreshes += 1
                 active_observed = launch.get("status") in ("running", "queued", "pending")
                 print(f"launched {job_id} · invocation {invocation_id} · status {launch.get('status', '?')}", flush=True)
 
-                # -- 3 · finish this governed job before launching another
+                # -- 3 · finish this governed folder job
                 rec, summary_view = {}, True
                 while True:
                     await budget.sleep(a.poll, sleep=asyncio.sleep)
@@ -638,16 +603,13 @@ async def main(a: argparse.Namespace) -> int:
                     return EXIT_FAILED
                 for w in warnings[:10]:
                     print(f"  warning: {w}")
-                if files is not None:
-                    completed_files += files
                 targets.pop(0)
                 if not targets:
                     refreshed = True
                     if plan:
                         _write_mark(mark_path, repo_root, plan["through"], actual_mode)
-                    files = completed_files if plan else files
 
-            # -- 4 · one trailing cache observation after the last file or the folder fallback
+            # -- 4 · the folder job's trailing cache observation
             if status == "already covered":
                 pass
             elif not sentinel_symbol:
@@ -712,12 +674,12 @@ async def main(a: argparse.Namespace) -> int:
 
 def parse() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="refresh the map from its successful mark to main; never force or overlap jobs")
-    ap.add_argument("node", help="the FOLDER (or FILE) node: UUID, unique prefix, or [ap:X]")
-    ap.add_argument("--mode", required=True, choices=["folder", "file"],
-                    help="root folder: plan mark to main; explicit file or subfolder: refresh that target only")
+    ap.add_argument("node", help="the FOLDER node: UUID, unique prefix, or [ap:X]")
+    ap.add_argument("--mode", required=True, choices=["folder"],
+                    help="root folder: plan mark to main; subfolder: refresh that folder only")
     ap.add_argument("--repo-path", help="repository root on this host; default: parsed from the FOLDER node's `Root:` line")
     ap.add_argument("--no-probe", action="store_true", help="folder mode: do not write the probe file; use --expect-symbol or a blind wait")
-    ap.add_argument("--expect-symbol", help="file mode (or --no-probe): a symbol the unit ADDED, used as the sentinel")
+    ap.add_argument("--expect-symbol", help="with --no-probe: a symbol the unit ADDED, used as the sentinel")
     ap.add_argument("--timeout", type=int, default=600, help="total wait in seconds (default 600)")
     ap.add_argument("--poll", type=int, default=15, help="job.status poll interval in seconds (default 15)")
     ap.add_argument("--dry-run", action="store_true", help="read the target and print the plan; launch nothing, write nothing")

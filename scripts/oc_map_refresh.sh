@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
-# oc_map_refresh.sh — refresh the map from its successful mark to main (P4 [ap:4DPUFC] rev 2.6, C11.1).
+# oc_map_refresh.sh — refresh the map from its successful mark to main (P4 [ap:4DPUFC] rev 2.8, C11).
 #
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_map_refresh.sh "<REPO_FOLDER_UUID>" \
-#        --mode folder|file [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
+#        --mode folder [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
 #
 # Runs from WSL (where the conductor lives). Same plumbing as oc_self_resume.sh:
 #   • a Python that has fastmcp (the nexus repo's .venv-wsl, else $OC_PY, else python3)
 #   • the Workflowy client pointed at the Windows-side MCP daemon (dial host parsed from ~/.config/opencode/opencode.json;
 #     bearer token from the Windows broker_token file, or WORKFLOWY_BROKER_TOKEN/_FILE if already set)
 # then hands everything to oc_map_refresh.py. A repository-root --mode folder call plans from its successful
-# refreshed_through mark to main at launch, using the daemon's disk snapshot for joined Path-to-FILE lookup.
-# Up to three modified mapped files use sequential FILE jobs and one final 45 s blind grace.
-# A first call, a structural change, changed .nexusignore, a missing FILE node or a larger range uses one folder job.
-# A cooldown refusal waits retry_after and re-reads the mark; another call's coverage exits 0, while a later
-# file's cooldown changes the remaining plan to one folder job. No timer, daemon or pending record is added.
+# refreshed_through mark to main at launch. Every mapped change uses one folder job; the live C11.2 daemon
+# skips unchanged files. A .nexusignore-excluded range advances the mark with no daemon call.
+# A cooldown refusal waits retry_after and re-reads the mark; another call's coverage exits 0.
+# No timer, daemon or pending record is added.
 # Actual folder jobs keep their persistent git-excluded probe and sentinel check. Every job keeps its keyed
-# launch and summary-only status polling. Explicit FILE and subfolder calls do not advance the root mark.
+# launch and summary-only status polling. Explicit subfolder calls do not advance the root mark.
 # One final summary line includes mode, folder_refreshes and refreshed_through for the Conductor's record.
 # Exit 0 = the slice and the resolver are current (read the line; a WARNING line is acceptable and is recorded).
 # Non-zero = read the message: 2 usage · 3 refused (overlap / barrier, a cooldown without retry_after, or an explicit
@@ -27,7 +26,7 @@ _BOUND_SCRIPTS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [ ! -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
   exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" scripts/oc_map_refresh.sh -- "$@"
 fi
-[ $# -ge 2 ] || { echo "usage: oc_map_refresh.sh \"<FOLDER-or-FILE uuid>\" --mode folder|file [--no-probe] [--expect-symbol NAME] [--timeout S] [--poll S] [--dry-run]" >&2; exit 2; }
+[ $# -ge 2 ] || { echo "usage: oc_map_refresh.sh \"<FOLDER uuid>\" --mode folder [--no-probe] [--expect-symbol NAME] [--timeout S] [--poll S] [--dry-run]" >&2; exit 2; }
 
 # --- interpreter with fastmcp
 PY=""
