@@ -190,9 +190,9 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     quick = 'programs/2026/11/quick/28--PROGAA--a-scratch-program/artifacts/RPT001'
     assert lines == ['🖼️ report [ap:RPT001] · The design · being written',
                      f"folder   {world['repo'].path / quick}", f"address  {ADDRESS.format('RPT001')}",
-                     f'start    bash {H.HERE / "oc_seat.sh"} quick --agent quick-opus55-xhigh --socket "[ap:RPT001]" '
+                     f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --agent quick-opus55-xhigh --socket "[ap:RPT001]" '
                      '--program "[ap:PROGAA]" --no-map --row RESEARCH.explain --no-wait',
-                     f'land     bash {H.HERE / "oc.sh"} html land "[ap:RPT001]"']
+                     f'land     bash {H.stable_entry("scripts/oc.sh", origin=H.__file__)} html land "[ap:RPT001]"']
     tree = world['tree']
     page = tree.nodes[tree.resolve('[ap:RPT001]')]
     assert page['parent_id'] == 'root' and page['name'] == '[ap:RPT001] 🖼️ HTML report · The design #prog-html'
@@ -551,19 +551,27 @@ def test_mermaid_without_deterministic_ids_is_a_warning(world):
     assert '⚠️ Mermaid without deterministicIds: true (set it in mermaid.initialize)' in landed(world)
 
 
-def test_a_busy_repository_is_a_warning_and_git_none_is_not_committed(world):
+def test_a_busy_repository_queues_request_and_git_none_is_not_committed(world):
+    from memory import gitwriter
+
     opened(world)
     write_page(world)
-    holder = Repo(world['repo'].path).lock()
-    try:
-        lines = landed(world, lock_wait=0)
-    finally:
-        holder.unlock()
-    assert "⚠️ commit   nexus-data is busy: run land again to commit it (the program's next export also takes it)" in lines
-    assert 'page     [ap:RPT001] · landed' in lines and not world['repo'].ls_files('programs')
+    repo = world['repo']
+    mem_state = repo.path.parent / 'memory-state'
+    with Repo(repo.path).foreground():
+        with pytest.raises(gitwriter.Queued) as queued:
+            landed(world, lock_wait=0)
+        assert queued.value.identity == 'RPT001'
+    assert not repo.ls_files('programs')
+    active_reqs = gitwriter.list_requests(mem_state)['active']
+    assert len(active_reqs) == 1
+    assert active_reqs[0]['kind'] == 'artifact'
+    # Draining after the lock releases commits the queued artifact.
+    gitwriter.MemoryWriter(repo.path, mem_state).drain_now()
+    assert any(p.endswith('/RPT001/index.html') for p in repo.ls_files('programs'))
     world['tree'].nodes['root']['name'] += ' #git--none'
     lines = landed(world)
-    assert 'commit   none: [ap:PROGAA] carries #git--none' in lines and not world['repo'].ls_files('programs')
+    assert 'commit   none: [ap:PROGAA] carries #git--none' in lines
 
 
 def test_reuse_on_an_unlanded_and_on_a_landed_report(world):
@@ -887,36 +895,45 @@ def test_a_desk_lead_lands_with_the_desk_next_line(world):
     assert json.loads((folder(world) / 'lead.json').read_text(encoding='utf-8'))['markdown'] == '!'
 
 
-def test_busy_landing_writes_a_lead_without_committing(world):
+def test_busy_landing_queues_lead_only_written_under_writer_lock(world):
+    from memory import gitwriter
+
     sidecar = prepare_lead(world)
     repo, head = world['repo'], world['repo'].head()
-    with Repo(repo.path).lock():
-        lines = landed(world, lock_wait=0)
-    assert json.loads(sidecar.read_text(encoding='utf-8'))['markdown'] == 'A **plain** explanation 💡.'
+    mem_state = repo.path.parent / 'memory-state'
+    with Repo(repo.path).foreground():
+        with pytest.raises(gitwriter.Queued) as queued:
+            landed(world, lock_wait=0)
+        assert queued.value.identity == 'RPT001'
+    # S10.2: lead.json is written ONLY under writer.lock, never before the lock.
+    assert not sidecar.exists()
     assert repo.head() == head
-    assert "⚠️ commit   nexus-data is busy: run land again to commit it (the program's next export also takes it)" in lines
+    gitwriter.MemoryWriter(repo.path, mem_state).drain_now()
+    assert json.loads(sidecar.read_text(encoding='utf-8'))['markdown'] == 'A **plain** explanation 💡.'
+    assert repo.head() != head
 
 
-def test_busy_lead_removal_is_committed_on_the_next_successful_land(world):
+def test_busy_lead_removal_is_queued_and_committed_on_next_drain(world):
+    from memory import gitwriter
+
     opened(world)
     write_page(world)
     repo = world['repo']
     sidecar = folder(world) / 'lead.json'
-    # Seed a committed sidecar independently of extraction, so the original
-    # product reaches the removal assertion in the red-before run.
     sidecar.write_text('{"schema": 1, "markdown": "The former lead."}\n', encoding='utf-8')
     ex = H._exporter()
-    with Repo(repo.path).lock():
+    with Repo(repo.path).foreground():
         ex.commit_artifact(sidecar.parent, title='The design', reason='A previously landed lead.')
     rel, head = sidecar.relative_to(repo.path).as_posix(), repo.head()
     write_page(world, text=PAGE.format('RPT001') + '<p>The page no longer has a marked lead.</p>')
-    with Repo(repo.path).lock():
-        lines = landed(world, lock_wait=0)
-    assert not sidecar.exists() and rel in repo.ls_files(rel) and repo.head() == head
-    assert "⚠️ commit   nexus-data is busy: run land again to commit it (the program's next export also takes it)" in lines
+    with Repo(repo.path).foreground():
+        with pytest.raises(gitwriter.Queued):
+            landed(world, lock_wait=0)
+    # S10.2: lead.json removal rides the durable request and happens only under writer.lock.
+    assert sidecar.exists() and rel in repo.ls_files(rel) and repo.head() == head
+    lines = landed(world)
     assert warning('no element with id="lead"') in lines
-    landed(world)
-    assert repo.head() != head and rel not in repo.ls_files(rel)
+    assert not sidecar.exists() and repo.head() != head and rel not in repo.ls_files(rel)
     changes = repo.git('show', '--format=', '--name-status', 'HEAD').splitlines()
     assert sorted(changes) == sorted([f'M\t{rel.replace("lead.json", "index.html")}', f'D\t{rel}'])
 

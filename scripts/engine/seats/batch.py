@@ -100,6 +100,7 @@ import tempfile
 import time
 import uuid
 
+from published_source import stable_entry
 from workflowy_invocation import (ClaudeHostUnreachable, WorkflowyUnreachable, host_missed_since, missed_since,
                                   pass_host_mark, pass_mark)
 
@@ -121,14 +122,14 @@ DESK_CLAIM = DESK_TIMEOUT + 60.0   # an offering row with no `started` (or legac
 OFFER_UNIT_PREFIX = "oc-desk-offer-"
 OFFERS_DIR_NAME = "desk-offers"
 ORPHAN_OFFER_AGE = 86400.0         # hourly housekeeping removes unnamed offer folders older than one day
-LAUNCHER = str(Path(__file__).resolve().parents[2] / "oc.sh")
+LAUNCHER = str(stable_entry("scripts/oc.sh", origin=__file__))
 WRAPPER = str(Path(__file__).resolve().with_name("offer_wrapper.py"))
 REPO = Path(__file__).resolve().parents[3]
 DESK_FIELDS = ("sender", "sender_kind", "program", "reply", "sid", "verb", "under", "summary", "recommends", "asked")
 DELIVERED = "the steer WAS delivered"   # oc_steer's words when a steer went out and only its --record capture failed
 TOKEN = "📥"
 ARROW = r"(?:→|->|⟶|=>)"
-TARGET = r"\[ap:[A-Za-z0-9]+\]|(?:role:)?[a-z][a-z0-9_]*"
+TARGET = r"(?:(?:program|socket):)?\[ap:[A-Za-z0-9]+\]|session:\S+|(?:role:)?[a-z][a-z0-9_]*"
 REPLY_LINE = re.compile(
     rf"^[\s>*•`-]*(?P<batch>B\d{{4,}})(?:\.(?P<item>\d+))?[*`]*\s*(?:"
     rf"{ARROW}\s*(?P<target>{TARGET})\s*"
@@ -146,25 +147,105 @@ def ap_core(handle) -> str | None:
     return m.group(1).upper() if m else None
 
 
+def _reply_spec_raw(item: dict) -> dict:
+    """Internal normalizer for ``reply_spec`` and ``reply_target``."""
+    route = str(item.get("reply") or "").strip()
+    prog_raw = str(item.get("program") or "").strip()
+    sock_field = str(item.get("socket") or "").strip() or None
+    sid_field = str(item.get("sid") or "").strip() or None
+
+    # 1. Explicit role target (role: > everything else)
+    for raw in (route, prog_raw):
+        if raw.lower().startswith("role:"):
+            role = raw.split(":", 1)[1].strip().lower()
+            return {"target": f"role:{role}", "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+    if re.search(rf"{ARROW}\s*(?:role:)?allocator\b", route):
+        return {"target": "role:allocator", "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+
+    # Parse legacy `oc.sh steer ...` command strings when present.
+    steer_prog = steer_sid = steer_sock = steer_fb = None
+    if "steer" in route:
+        m_mgr = re.search(r"(?:^|\s)--manager(?:\s+(\S+))?", route)
+        if m_mgr:
+            role = (m_mgr.group(1) or "manager").strip().strip("\"'").lower()
+            return {"target": f"role:{role}", "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+        m_sock_pos = re.search(r'oc\.sh steer\s+"?(socket:\[ap:[A-Za-z0-9]+\])"?', route)
+        if m_sock_pos:
+            steer_sock = m_sock_pos.group(1).split(":", 1)[1]
+        else:
+            m_pos = re.search(r'oc\.sh steer\s+"?(?:program:)?(\[ap:[A-Za-z0-9]+\])"?', route)
+            if m_pos:
+                steer_prog = m_pos.group(1)
+        m_sid = re.search(r"(?:^|\s)--sid\s+(\S+)", route)
+        if m_sid:
+            steer_sid = m_sid.group(1).strip("\"'")
+        m_sock = re.search(r'(?:^|\s)--socket\s+"?(\[ap:[A-Za-z0-9]+\])"?', route)
+        if m_sock:
+            steer_sock = m_sock.group(1)
+        m_fb = re.search(r'(?:^|\s)--fallback-program\s+"?(\[ap:[A-Za-z0-9]+\])"?', route)
+        if m_fb:
+            steer_fb = m_fb.group(1)
+
+    item_prog = prog_raw[len("program:"):].strip() if prog_raw.lower().startswith("program:") else (prog_raw or None)
+    fb_prog = item_prog or steer_prog or steer_fb
+
+    # 2. socket:[ap:S] (preserving program as fallback_program; NEVER strips socket: prefix!)
+    if route.lower().startswith("socket:"):
+        sock = route.split(":", 1)[1].strip()
+        fb = fb_prog if fb_prog and ap_core(fb_prog) != ap_core(sock) else None
+        return {"target": f"socket:{sock}", "sid": None, "fallback_program": fb, "legacy_steer_sid": False}
+    if steer_sock:
+        fb = fb_prog if fb_prog and ap_core(fb_prog) != ap_core(steer_sock) else None
+        return {"target": f"socket:{steer_sock}", "sid": None, "fallback_program": fb, "legacy_steer_sid": False}
+    if sock_field:
+        sock = sock_field.split(":", 1)[1].strip() if sock_field.lower().startswith("socket:") else sock_field
+        fb = fb_prog if fb_prog and ap_core(fb_prog) != ap_core(sock) else None
+        return {"target": f"socket:{sock}", "sid": None, "fallback_program": fb, "legacy_steer_sid": False}
+
+    # 3. session:<sid> / legacy --sid (preserving program as fallback_program)
+    if route.lower().startswith("session:"):
+        sid = route.split(":", 1)[1].strip()
+        return {"target": f"session:{sid}", "sid": sid, "fallback_program": fb_prog, "legacy_steer_sid": False}
+    if steer_sid:
+        return {"target": f"session:{steer_sid}", "sid": steer_sid, "fallback_program": fb_prog,
+                "legacy_steer_sid": True, "steer_prog": steer_prog}
+    if sid_field:
+        return {"target": f"session:{sid_field}", "sid": sid_field, "fallback_program": fb_prog,
+                "legacy_steer_sid": False}
+
+    # 4. program:[ap:P] / legacy program handle
+    if route.lower().startswith("program:"):
+        prog = route.split(":", 1)[1].strip()
+        return {"target": f"program:{prog}", "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+    if steer_prog:
+        return {"target": steer_prog, "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+    if item_prog:
+        return {"target": item_prog, "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+    return {"target": None, "sid": None, "fallback_program": None, "legacy_steer_sid": False}
+
+
+def reply_spec(item: dict) -> dict:
+    """Normalize an inbox/Desk item's reply address with precedence ``role:`` > ``socket:[ap:S]`` > ``session:<sid>``
+    > ``program:[ap:P]``, preserving ``fallback_program`` for socket/session targets and keeping canonical prefixes
+    intact. Returns ``{"target", "sid", "fallback_program"}``."""
+    raw = _reply_spec_raw(item)
+    return {"target": raw["target"], "sid": raw["sid"], "fallback_program": raw["fallback_program"]}
+
+
 # @beacon[
 #   id=engine-seats@reply_target,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Extracts (target, sid) from an inbox item's reply address (role:, program:, socket:, or legacy 'oc.sh steer [ap:P] --sid S' strings). Strips the 'socket:' prefix before relay, losing the socket discriminator so bare [ap:S] fails as a program root in oc_steer.,
+#   comment=Extracts (target, sid) from an inbox item's reply address with precedence role: > socket:[ap:S] > session:<sid> > program:[ap:P], preserving canonical prefixes (never stripping socket: into bare [ap:S]) while retaining legacy steer-string compatibility.,
 # ]
 def reply_target(item: dict) -> tuple[str | None, str | None]:
     """(where the answer to this item goes, an exact worker session) from its reply address, else its program.
-    An address is ``role:allocator``, ``program:[ap:P]``, ``socket:[ap:S]``; an item admitted before the engine
-    carries an ``oc.sh steer "[ap:…]" [--sid S]`` line, read the same way."""
-    route = str(item.get("reply") or "")
-    if route.startswith("role:"):
-        return route[len("role:"):], None
-    if route.startswith(("program:", "socket:")):
-        return route.split(":", 1)[1], None
-    m = re.search(r'oc\.sh steer "(\[ap:[A-Za-z0-9]+\])"(?:\s+--sid\s+(\S+))?', route)
-    if m:
-        return m.group(1), m.group(2)
-    return (item.get("program"), None) if item.get("program") else (None, None)
+    Precedence: ``role:`` > ``socket:[ap:S]`` > ``session:<sid>`` > ``program:[ap:P]``. Preserves canonical
+    ``role:`` / ``socket:`` / ``session:`` / ``program:`` prefixes so the socket discriminator is never lost."""
+    spec = _reply_spec_raw(item)
+    if spec.get("legacy_steer_sid") and spec.get("steer_prog"):
+        return spec["steer_prog"], spec["sid"]
+    return spec["target"], spec["sid"]
 
 
 # @beacon[
@@ -184,7 +265,13 @@ def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, u
     details, hints = [], []
     for k, item in zip(numbers or range(1, len(items) + 1), items):
         who = item.get("sender") or "?"
-        target = reply_target(item)[0]
+        raw_target = reply_target(item)[0]
+        if raw_target and raw_target.startswith("role:"):
+            target = raw_target[len("role:"):]
+        elif raw_target and raw_target.startswith("program:"):
+            target = raw_target[len("program:"):]
+        else:
+            target = raw_target
         where = f" → {target}" if target else ""
         again = f" · asked {item['asked']}× before" if item.get("asked") else ""
         rec = f" Recommends: {item['recommends']}" if item.get("recommends") else ""
@@ -631,7 +718,7 @@ def _desk_owed(batch: dict) -> bool:
 def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: float) -> dict:
     """The Desk's input, ``desk-batch/1`` (spec [ap:UPUFQU] §2.8): ``offered`` is each (ref, item number, item) the
     batch offers, its ref the item's position in the batch (``B0141.2``), the number the primary's text gives it, the
-    item as the offer carries it (``_as_offered``: an allocator's own notice under its holder's page). ``urgent``: the
+    item as the offer carries it (``_as_offered``: an allocator's own notice with ``reply: "role:allocator"``). ``urgent``: the
     delivery table sends it at once; ``primary_copy``: the primary was sent it at once too (an urgent item that is not
     the Desk's first, which no offer is made before), a delivery fact for the Desk, never a sign that Dan read it."""
     items = []
@@ -649,19 +736,18 @@ def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: floa
 #   id=engine-seats@as_offered,
 #   slice_labels=opc-engine,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Shapes one inbox item for offer_to_desk; leaves the stored item as role:allocator and puts 'oc.sh steer "[ap:<page>]"' only in the offered Desk copy because oc_desk.steer_argv refuses role: targets (oc_steer.standing_role still redirects any tenure's page to the current holder, so this is an adapter workaround rather than a stale-holder failure).,
+#   comment=Shapes one inbox item for offer_to_desk: passes an allocator's own notice directly with reply 'role:allocator' (no [ap:<page>] materialization workaround; requires a live allocator holder) while stripping any stray program/sid and keeping non-allocator role targets with the primary.,
 # ]
 def _as_offered(seats, item: dict) -> dict | None:
     """The item as the Desk's offer carries it, or None when it is not the Desk's. An item with an address (a program or
     a reply address) that no standing role answers (``_role_of``) goes as stored. The allocator's own notice, whose
-    answer goes to the allocator role, goes too (Dan's ruling [ap:F8AWGW]), under the allocator holder's page now as its
-    reply address (``oc.sh steer "[ap:PAGE]"``, [ap:IOIC99]): the Desk's command keeps a role target for the Manager
-    (spec [ap:UPUFQU] §8.10), and ``oc.sh steer`` delivers a holder's page to the holder now, so the Desk can take it
-    and answer the allocator. Only the offer's copy is readdressed, the page its only address (no ``program`` or
-    ``sid`` beside it, which the Desk would answer instead); the stored item keeps ``role:allocator``. With nobody
-    holding the allocator, its notice is not offered and stays with the primary. A message another sender addresses to
-    the allocator (``role:allocator``, the allocator's page) is no notice of the allocator's own: it stays with the
-    primary, as every item another standing role answers does."""
+    answer goes to the allocator role, goes too (Dan's ruling [ap:F8AWGW]), carrying ``reply: "role:allocator"`` directly
+    (no ``[ap:PAGE]`` materialization workaround; ``oc_desk`` accepts offered allocator own notices and routes rulings to
+    ``role:allocator``, resolved to the current holder at delivery time). Any stray ``program`` or ``sid`` is omitted on
+    the offer's copy so ``role:allocator`` is its only address; the stored item stays untouched. With nobody holding the
+    allocator (or an unreadable holder), its notice is not offered and stays with the primary. A message another sender
+    addresses to the allocator (``role:allocator``, the allocator's page) is no notice of the allocator's own: it stays
+    with the primary, as every item another standing role answers does."""
     if not (item.get("program") or item.get("reply")):
         return None
     answered_by = _role_of(seats, item)
@@ -669,20 +755,13 @@ def _as_offered(seats, item: dict) -> dict | None:
         return item
     if answered_by != "allocator" or not _allocator_notice(item):
         return None
-    page = _allocator_page(seats)
-    if not page:
-        return None
-    return {**{k: v for k, v in item.items() if k not in ("program", "sid")}, "reply": f'oc.sh steer "{page}"'}
-
-
-def _allocator_page(seats) -> str | None:
-    """The allocator holder's page now, or None: nobody holds the allocator, its tenure has no page, or the holder
-    cannot be read (its notices then keep the primary's path)."""
     try:
         holder = seats.holder("allocator")
     except Exception:  # noqa: BLE001 — an unreadable holder offers nothing of the allocator's: the primary's path
         return None
-    return holder.page if holder is not None and holder.page else None
+    if holder is None:
+        return None
+    return {**{k: v for k, v in item.items() if k not in ("program", "sid")}, "reply": "role:allocator"}
 
 
 def _allocator_notice(item: dict) -> bool:
@@ -1665,7 +1744,7 @@ def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | Non
 #   id=engine-seats@relay_one,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Relays one Manager batch reply line once: standing role: addresses go through seats.deliver (Door), while program/worker targets call oc_inbox_agent.relay_send forwarding any stored --sid.,
+#   comment=Relays one Manager batch reply line once: standing role: addresses go through seats.deliver (Door), while program/socket/session targets preserve canonical socket: discriminators and fallback_program when calling oc_inbox_agent.relay_send.,
 # ]
 def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
     """One answer line to its target, once: a standing role's address through seats.deliver (the Door), anything
@@ -1713,8 +1792,21 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
         return {**entry, "rc": 0 if ok else 1, "to": got.session, "redirect": got.resolved.redirect,
                 "sent": "sent" if ok else "not sent" if got.state == "refused" else "unknown",
                 **({} if ok else {"output": got.receipt.detail})}
-    program, sid = reply_target(item) if item else (None, None)
-    sid = sid if program and ap_core(program) == ap_core(target) else None
+    spec = reply_spec(item) if item else {"target": None, "sid": None, "fallback_program": None}
+    spec_target = spec.get("target")
+    same_target = bool(
+        spec_target
+        and (spec_target == target
+             or (ap_core(spec_target) and ap_core(spec_target) == ap_core(target))
+             or (spec.get("fallback_program") and ap_core(spec["fallback_program"]) == ap_core(target)))
+    )
+    if same_target and spec_target and spec_target.startswith("socket:") and not target.startswith(("socket:", "program:", "session:", "role:")):
+        target = spec_target
+    sid = spec.get("sid") if same_target and not target.startswith("socket:") else None
+    relay_target = target
+    if relay is None and relay_target.startswith("session:") and spec.get("fallback_program") and sid:
+        # oc_inbox_agent.relay_send takes (target, sid); pairing program:[ap:P] + --sid S preserves fallback_program.
+        relay_target = f"program:{spec['fallback_program']}"
     before = _relayed(seats, key)
     if before is not None:   # an earlier attempt of this very line: what it came to, never a second send
         return {**entry, "sid": sid, **before}
@@ -1727,7 +1819,7 @@ def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
                         "message_id": info.get("message_id"), "target": target, "text": line["text"]})
 
     mark = pass_mark()
-    rc, out = (relay or _relay)(target=target, sid=sid, text=line["text"], kind=line["kind"],
+    rc, out = (relay or _relay)(target=relay_target, sid=sid, text=line["text"], kind=line["kind"],
                                 under=line.get("under"), number=batch.get("number"), via=via,
                                 adds=line.get("adds"), on_dispatch=dispatched,
                                 on_delivered=lambda info: seen.setdefault("delivered", info))
@@ -1852,7 +1944,7 @@ def _desk_off(spawn) -> bool:
 #   id=engine-seats@_desk,
 #   slice_labels=opc-engine,opc-desk-delivery,opc-runtime-code,
 #   kind=ast,
-#   comment=Runs oc.sh desk run --batch-file F --json (with --offer-token/--offer-role/--offer-batch when offered) inside the detached offer wrapper child (offer_wrapper.py), never blocking the keeper's pass. Default LAUNCHER currently points inside the keeper's startup-pinned snapshot (<C0>/scripts/oc.sh), which bypasses source_entry.sh. Returns (exit code | None, stdout, stderr); exit None when OC_ENGINE_SENDS=off or the command could not start.,
+#   comment=Runs oc.sh desk run --batch-file F --json (with --offer-token/--offer-role/--offer-batch when offered) inside the detached offer wrapper child (offer_wrapper.py), never blocking the keeper's pass. Default LAUNCHER resolves via published_source.stable_entry('scripts/oc.sh', origin=__file__), re-entering source_entry.sh -> newest local origin/main. Returns (exit code | None, stdout, stderr); exit None when OC_ENGINE_SENDS=off or the command could not start.,
 # ]
 def _desk(path: str, *, offer_token: str | None = None, offer_role: str | None = None,
           offer_batch: str | None = None, launcher: str | None = None,

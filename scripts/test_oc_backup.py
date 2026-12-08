@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 import tarfile
 from datetime import datetime, timedelta, timezone
@@ -523,6 +524,16 @@ def test_the_real_config_loads_and_names_both_roots():
         "AHK - WindowSwitcherChrome.lnk",
         "CopyQGuard (Ctrl+Alt+Shift+D clipboard sentinel).lnk",
     }
+
+
+def test_windows_watchdog_busy_limits_match_real_config():
+    cfg = ob.load_config()
+    watchdog = (Path(ob.__file__).resolve().parent / "windows" / "wsl_backup_watchdog.ps1").read_text(encoding="utf-8")
+    match = re.search(r"\$limits\s*=\s*@\{([^}]+)\}", watchdog)
+    assert match, "expected $limits hashtable in wsl_backup_watchdog.ps1"
+    limits = {k: int(v) for k, v in re.findall(r"'([^']+)'\s*=\s*(\d+)", match.group(1))}
+    assert limits == {tier: int(ob._busy_limit(cfg, tier)) for tier in ("1h", "6h", "daily", "library", "verify")}
+    assert limits["library"] == 180
 
 
 # ---------------------------------------------------------------- L: the engine's Library folder (spec [ap:VXED27] §21)

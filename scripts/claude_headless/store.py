@@ -1462,6 +1462,22 @@ class Store:
         if self.agy_card_hook is not None:
             self.agy_card_hook(host_uuid)  # wake the publisher; it reads the committed mark
 
+    def agy_retire(self, host_uuid, rows):
+        """Delete ``rows`` (``(kind, record_key)``) of one execution: P4 rev 2.8 §6.1 N1.1's closure point. Only the
+        four retired kinds (never an execution, receipt, native, source, result or call row, never an ``agy_events``
+        row), and only inside the caller's batch, the one that carries the record's ``retired`` coverage, so a delete
+        never commits without it. ``records_version`` moves by the delete trigger; no card is marked (no card reads
+        these kinds)."""
+        if not self.depth:
+            raise RuntimeError('the closure point deletes inside the batch that carries its coverage')
+        deleted = 0
+        for kind, key in rows:
+            if kind not in agy_reads.CLOSURE_KINDS:
+                raise ValueError('the closure point retires hook, hook_sha, batch and control rows only')
+            deleted += self.db.execute('DELETE FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
+                                       (kind, host_uuid, str(key))).rowcount
+        return deleted
+
     def _agy_order_put(self, host_uuid, key, facts):
         """Inside a native write's own transaction ([ap:NQ6Z23] §6 R3): the row's place in the current kept order,
         ``INSERT OR IGNORE`` at one past the epoch's last ``ord``, its conversation the first-appearance index of its

@@ -212,9 +212,15 @@ def hold(hold_class, ref, *, admitted_at, admitted_by, expiry=None, released=Non
 
 # ---------------------------------------------------------------------------------------------- rule C (§3.5)
 
+# @beacon[
+#   id=opc@session_card.lifetime_class,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=Rule C reads an explicit lifetime class first then typed launch facts; Desk runs are jobs like seats helpers and forks. Titles never classify a session.,
+# ]
 def lifetime_class(labels, role=None):
     """Rule C: ``labels.lifetime_class`` when it is one of the five; else derived from typed launch facts only, never
-    a title. An unreadable class is ``unknown`` and has the longest grace (P2 rev 2.4)."""
+    a title. Desk runs are jobs; an unreadable class is ``unknown`` with the longest grace (P2 rev 2.4)."""
     labels = labels if isinstance(labels, dict) else {}
     if labels.get('lifetime_class') in LIFETIME_CLASSES:
         return labels['lifetime_class']
@@ -227,7 +233,7 @@ def lifetime_class(labels, role=None):
         return 'standing'
     if labels.get('kind') == 'warm':
         return 'base'
-    if labels.get('kind') in ('seat', 'helper', 'fork') or labels.get('quick') is True:
+    if labels.get('kind') in ('seat', 'helper', 'fork', 'desk') or labels.get('quick') is True:
         return 'job'
     return 'unknown'
 

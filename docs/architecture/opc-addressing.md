@@ -1,138 +1,86 @@
-# Addressing, holder liveness across backends, and launcher paths
+# Addressing, 3-backend holder liveness, and launcher paths
 
-**Beacon tag:** `opc-addressing`, with related slices `opc-engine` (keeper, Meta, Switchboard, standing Seats),
-`opc-program-core` (Conductor bindings and registry history), `opc-seat-lifecycle` (`seat_turn` 3-backend lifecycle;
-[diagram](opc-seat-lifecycle.md)), `opc-desk-delivery` (inbox batch and Desk start; [diagram](opc-desk.md)),
-`opc-engage` (`oc.sh engage`), and `opc-runtime-code` (published snapshots; [diagram](opc-runtime-code.md)).
-**Drawn from:** `origin/main` at `24ff7a1a` (Takeoff-cleared baseline `1fd0fa6f`; merged over `1af7ab6c`, with scoped
-Landing Tower round-2 ground-truth correction adding `oc_view.py:1493-1501` → `oc_running.py` / `oc_running_accounts.py`
-for the Case 4 `--running` / `--json` / `--records` routes). This is the architecture as it is today, faults included;
-it draws no planned fix.
-**Scope:** (1) every path that turns a target or reply route into a delivery across standing roles, programs, worker
-sockets, raw sessions, Desk rulings, and scheduled wakes; (2) every reader that decides a program's current Conductor
-and session liveness across Claude (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`); and (3) how scripts
-emit `oc.sh` / `oc_seat.sh` launcher paths into prompts, messages, and reusable commands.
-**Explicit seam (outside U06):** deferred sends as durable rows, obligation transfer across seal/handover, fenced late
-rulings/deploy versions, and Docket's three-runtime coverage live in Docket (`[ap:T10QLX]`, follow-up `[ap:3X5TLR]`).
+**Status:** Current architecture (promoted from `docs/architecture/opc-addressing-after.md` on final Unit U06 behavioral leg `U06-L3`; contract `UnitSpec · U06 addresses, never instances · rev 4 · LOCKED`, `[ap:C7MJ6Y]`, cleared by Takeoff Tower `[ap:Q6SMR7]` and Landing Tower `[ap:5LCTIQ]`).
+**Beacon tag:** `opc-addressing` (with `opc-engine`, `opc-engage`, `opc-program-core`, `opc-seat-lifecycle`, `opc-desk-delivery`, `opc-runtime-code`).
+**Explicit seam (outside U06, never duplicated):** deferred sends as durable rows, obligation carryover across seal/handover (Case 2 `FYTPUR → X0TAAY`), fenced late rulings/deploy versions, and Docket's 3-runtime coverage belong to Docket (`[ap:T10QLX]`, `[ap:3X5TLR]`). Docket calls this engine's unified resolver and Meta liveness layer; no third resolver exists.
 
 ---
 
-## 1. Senders, reply routes, and target resolvers today
+## 1. Unified engine address resolution
 
-Today there is **no single address resolver**. Standing-role redirects live in `engine.seats.address.resolve`, a second
-address resolver lives in `Switchboard._resolve`, lane 2 bypasses `_resolve` for `acting_conductor`, `oc_steer` has its
-own `standing_role` + `resolve_conductor` chain (with no `socket:` target resolution), `oc_ask.resolve` bypasses both
-`Seats.resolve` and Meta, `oc_managers.identity_of` mints `--sid` reply routes for every worker/helper, `oc_desk`
-forwards `--sid … --force` and refuses `role:`, and ad-hoc systemd timers outside the repository hardcode one
-`oc.sh steer "[ap:PROG]"` target.
+Every stored or sent target is an **address** (`manager`, `role:<r>`, `program:[ap:P]`, `socket:[ap:S]`, or `session:<id>` with fallback), resolved in **one** engine module (`engine.seats.address.resolve`, backed by `Seats` + `Meta`). Instance IDs and old pages are accepted at the door only as records that resolve visibly to their current holder or Conductor. `Switchboard._resolve`, `oc_steer`, `oc_ask`, `batch`, and `oc_desk` all consume this one resolver.
 
 ```mermaid
 flowchart TD
-    subgraph PROD["Producers of Stored or Printed Targets"]
-        M_LINE["oc_managers.render + oc_allocator_agent.line / oc_inbox_agent.line<br/>prints raw cc-/ses_/agy- session IDs on Allocator:/Inbox: lines<br/>(oc_seat.py fork prompt tells forks to copy that id)"]
-        M_ID["oc_managers.identity_of<br/>Conductor reply: oc.sh steer [ap:PROG]<br/>Worker/helper reply: oc.sh steer [ap:HOME] --sid SID (RAW INSTANCE)"]
-        ST_OUT["oc_steer.run_standing / run_claude / run_agy / run_opencode<br/>prints raw holder.session / sid, never a reusable role/socket address"]
-        B_OFF["batch._as_offered<br/>stored item keeps role:allocator; offered Desk copy gets oc.sh steer [ap:PAGE]<br/>(adapter workaround because oc_desk rejects role:; oc_steer still redirects the page)"]
-        EXT_T["Ad-hoc systemd timer (outside repo)<br/>desk-wake-FYTPUR-20261209.timer + FYTPUR-20261209.sh.orig<br/>(.orig hardcoded [ap:FYTPUR]; Manager-374 hand-edited .sh to [ap:X0TAAY])"]
-        LOCAL_T["oc_timer.main (oc.sh timer)<br/>local time.sleep in caller's own shell instance"]
+    subgraph PROD["Producers Emit Reusable Addresses (Never Bare Instance IDs)"]
+        M_LINE["oc_managers.render + allocator/inbox line<br/>prints reusable role address (role:allocator, role:inbox) beside holder title<br/>(oc_seat.py fork prompt uses: oc.sh ask allocator)"]
+        M_ID["oc_managers.identity_of<br/>stores canonical address in who[reply]: program:[ap:PROG] / socket:[ap:SOCK] / session:SID<br/>(oc_steer._reply_hint formats runnable 'oc.sh steer ...' prose tails; ZERO --sid minted)"]
+        ST_OUT["oc_steer.run_standing / run_claude / run_agy / run_opencode<br/>prints reusable address (role:R, program:[ap:P], socket:[ap:S]) alongside delivery receipt"]
+        B_OFF["batch._as_offered<br/>passes role:allocator directly to Desk (NO [ap:PAGE] materialization workaround)"]
+        B_REP["batch.reply_target<br/>preserves role:, program:, socket: prefixes (legacy program+sid+socket -> socket/session + fallback_program)"]
     end
 
-    subgraph CLI["CLI and Desk Entry Points"]
-        STEER["oc_steer.run (oc.sh steer)"]
-        ASK["oc_ask.ask -> oc_ask.resolve (oc.sh ask)"]
-        DESK["oc_desk.target_of -> steer_argv / cmd_rule"]
-        RELAY["batch._relay_one -> oc_inbox_agent.relay_send"]
-        MGR_CLI["oc_steer.run_manager -> oc_managers.resolve_target / current_target"]
+    subgraph CALLERS["Every Caller Enters One Seam"]
+        STEER["oc_steer.run (oc.sh steer)<br/>positional manager/role:primary/role:inbox -> run_manager (policy.py);<br/>non-Manager targets -> Seats.resolve(..., meta, fresh=True);<br/>revalidates after --queue wait before first native write; no --sid override remedies"]
+        ASK["oc_ask.ask -> oc_ask.resolve (oc.sh ask)<br/>--wait-on bypasses resolve (exact receipt sid+mid);<br/>fresh ask uses Seats.resolve(..., meta, fresh=True) + revalidates after --when-idle wait<br/>(Case 1 CLOSED: raw cc- or session:cc- of retired Allocator-127 redirects visibly)"]
+        DESK["oc_desk.target_of -> steer_argv<br/>accepts socket:[ap:S] and offered role:allocator; carries fallback_program<br/>NO --sid --force branch"]
+        SB["Switchboard._resolve + _wake + _deferred_wakes (index_only=True, SQLite only — zero hot-loop I/O)<br/>thin delegate to address.resolve; wake inserts keep immutable evidence.wake (text+prepared) across deferred->intended;<br/>ResolveStatus.UNKNOWN writes sb_actions state='deferred' (zero Door intent); step()._deferred_wakes drains<br/>state IN ('deferred','intended') with evidence.wake and zero engine_once row, using CAS wake_claim PID+ticks witness<br/>(return_actions._witness/claimant_alive) so live overlapping drains yield, dead crashes recover, and uncertain Door rows stay query-only"]
+        DOCK["Docket [ap:T10QLX] (EXTERNAL SEAM)<br/>owns durable deferred rows + seal/handover transfer (Case 2)<br/>calls Seats.resolve + Meta at execution time"]
     end
 
-    subgraph RES["Fragmented Resolvers"]
-        SEATS["engine.seats.address.resolve + deliver<br/>Resolves manager, role:R, standing page/session -> current holder + .redirect<br/>Leaves program:, socket:, unknown cc-/ses_/agy- unresolved (never reads Meta)<br/>deliver refuses non-role (including literal manager)"]
-        S_COND["oc_steer.resolve_conductor (runs AFTER standing_role)<br/>Program -> Meta acting_conductor (+ legacy _agy_without_meta_feed)<br/>Explicit --sid (non-standing) -> BYPASSES Meta/currency (hits retired Conductor or ended worker)<br/>ZERO socket:[ap:S] target resolution (--socket only places --record AP)"]
-        ASK_RES["oc_ask.resolve<br/>1. Raw cc-/ses_/agy- -> RETURNED VERBATIM (no Seats.resolve, no Meta)<br/>2. No role names (allocator/inbox/role:R/manager)<br/>3. oc_seat.socket_rows BEFORE oc_common.current_conductor<br/>(old standing page or ended worker socket hits old instance)"]
-        SB_RES["Switchboard._resolve (SECOND engine resolver)<br/>conductor:[ap:P] -> meta.program.conductor<br/>session:ID -> program Conductor only on ended+program; unread/error returns ID<br/>manager / role:R -> seats.resolve"]
-        RL_DEL["return_lanes.deliver<br/>Bypasses _resolve; calls acting_conductor on fresh Meta view"]
+    subgraph ONE["ONE Engine Address Resolver (engine/seats/address.py)"]
+        RES["Seats.resolve(address, meta=..., fresh=..., index_only=..., fallback_program=...) -> Resolved<br/>Real ResolveStatus Enum (default UNRESOLVED; LIVE iff session is not None)<br/>1. manager -> role inbox/primary (delivery gated by policy.py)<br/>2. role:R / bare role -> Seats.holder(R)<br/>3. strip session: prefix -> tenure_of(page/session) -> standing holder + .redirect<br/>4. program:[ap:P] / conductor:[ap:P] -> Meta.program(fresh/index_only) acting_conductor (3 backends, newest only)<br/>5. socket:[ap:S] -> Meta.socket(fresh/index_only, fresh overlaid onto indexed rows so ended/tombstoned B never revives A):<br/>any silent backend -> UNKNOWN (subset never routes to potentially superseded A); conflicting programs -> CONFLICT;<br/>newest session ONLY -> LIVE / UNKNOWN / ended fallback to program Conductor<br/>6. session:ID / bare id -> Meta.session(fresh/index_only): socket set -> delegate to Step 5;<br/>program set + unreadable registry/UNKNOWN -> UNKNOWN (never falls through to LIVE sid);<br/>Conductor (current or retired) -> Step 4 canonicalized to program:[ap:P];<br/>socketless non-Conductor ended -> program Conductor (or fallback_program); live standalone -> session:ID"]
     end
 
-    subgraph FAIL["Observed Failure Modes and Adapter Seams Today"]
-        F1["FAULT - Case 1: oc.sh ask cc-0b902e77-...<br/>resumes/asks retired Allocator-127 instead of redirecting to current allocator"]
-        F2["FAULT - Case 2: desk-wake-FYTPUR-20261209.sh.orig<br/>would exit 1 on SEALED [ap:FYTPUR], retry 6x600s, drop silently<br/>(deferred rows + seal carryover belong to Docket [ap:T10QLX])"]
-        F3["FAULT - Worker Desk ruling / inbox relay<br/>sends --sid SID --force to an ended/retired worker instance;<br/>batch.reply_target also strips socket: prefix so bare [ap:S] fails as program root"]
-        F4["ADAPTER WORKAROUND - Desk allocator offer<br/>batch._as_offered puts [ap:PAGE] in offered copy (stored item keeps role:allocator);<br/>oc_steer.standing_role still redirects to current holder (no stale-holder delivery fault)"]
+    subgraph DEL["Policy Gate & Once-Only Delivery"]
+        POL["engine/seats/policy.py (config/delivery.toml)<br/>gates manager ingress (at once / batch / log only);<br/>Seats.deliver continues refusing literal manager"]
+        DOOR["engine/door.py (Door.send / receipt / settle)<br/>+ runtime gates (claude_gate, agy_gate, OpenCode)<br/>3-backend exact receipts & handover re-delivery"]
     end
 
     M_LINE --> ASK
     ST_OUT --> ASK
-    M_ID -->|"oc_steer.run_inbox stores who[reply]"| B_OFF
-    M_ID -->|"stored on inbox item"| RELAY
+    M_ID -->|"socket:[ap:S]"| B_OFF
+    M_ID -->|"socket:[ap:S]"| B_REP
     B_OFF --> DESK
-    DESK -->|"appends --sid SID --force; refuses role:"| STEER
-    DESK -.-> F3
-    B_OFF -.-> F4
-    RELAY -->|"forwards --sid SID"| STEER
-    RELAY -->|"role: -> Seats.deliver"| SEATS
-    EXT_T -->|"oc.sh steer [ap:FYTPUR]"| STEER
-    EXT_T -.-> F2
+    B_REP --> STEER
+    DESK --> STEER
 
-    STEER -->|"--manager"| MGR_CLI
-    MGR_CLI --> SEATS
-    STEER -->|"standing_role()"| SEATS
-    STEER -->|"non-standing"| S_COND
-    S_COND -.-> F3
+    STEER --> RES
+    ASK --> RES
+    SB --> RES
+    DOCK -.->|"future consumer"| RES
 
-    ASK --> ASK_RES
-    ASK_RES -.-> F1
-
-    SB_RES --> SEATS
+    RES -->|"manager ingress"| POL --> DOOR
+    RES -->|"role / program / socket / live session"| DOOR
 ```
-
-**Verified gaps on the addressing surface:**
-- **Case 1 (`[ap:KHPR2J]`):** `oc_ask.resolve` (`scripts/oc_ask.py:316`) accepts any `cc-`/`ses_`/`agy-` verbatim without consulting `Seats.resolve` or Meta, accepts no role names (`allocator`, `inbox`, `manager`, `role:…`), and calls `oc_seat.socket_rows` before `oc_common.current_conductor`, so asking a retired standing session or page reaches the retired instance. Meanwhile `oc_managers.render` (via `oc_allocator_agent.line` / `oc_inbox_agent.line`), `oc_steer.run_standing`, and `oc_seat.py:3651` encourage copying raw session IDs instead of role addresses. (By contrast, `oc_steer.run:1980` calls `standing_role(args.sid or args.program)` **before** `resolve_conductor`, so steering a retired standing holder by old page OR explicit `--sid` already redirects via `Seats.resolve`.)
-- **Case 2 (`desk-wake-FYTPUR-20261209.timer` / `FYTPUR-20261209.sh.orig`):** created ad-hoc outside the repository (`~/.local/state/opencode-companion/desk-wakes/`, armed 2026-12-06 by Desk-311 `DK-20261206-141749` for `2026-12-09 14:10 UTC`); `.orig` hardcoded `oc.sh steer "[ap:FYTPUR]"`, which would exit 1 on `SEALED`, retry 6×600 s, and drop silently (Manager-Session-374 manually retargeted `FYTPUR-20261209.sh` to `[ap:X0TAAY]` on 2026-12-07). Owning deferred sends as durable rows across seal/handover is Docket's seam (`[ap:T10QLX]`), while U06 owns the target-addressing rule it calls.
-- **No `socket:[ap:S]` target resolution in `oc_steer`, and prefix loss in `batch.reply_target`:** `engine/seats/address.py:137`, `batch.reply_target:162`, and `oc_desk.target_of:125` all parse `socket:`, but `batch.reply_target` strips the `socket:` prefix before relay (`return route.split(":", 1)[1], None`), and `oc_steer` has zero `socket:` target lookup (`--socket` only places `--record` APs). Bare `[ap:S]` therefore reaches `resolve_conductor` as a program root and fails `no sessions registry rows` instead of finding the worker or falling back to its program's Conductor.
-- **Worker replies mint `--sid` instances; Desk allocator offer is an adapter workaround:** `oc_managers.identity_of:342` sets `who["reply"] = f'oc.sh steer "{home}" --sid {sid}'` for every worker, lead seat, helper, and non-Conductor session; `oc_steer.run_inbox:2353` stores that verbatim; `oc_desk.steer_argv:451` emits `--sid <sid> --force`; `oc_steer.resolve_conductor:703` honors explicit `--sid` for non-standing sessions without checking Meta or tenure currency. Separately, `batch._as_offered:654-675` leaves the stored inbox item as `role:allocator` and puts the holder's `[ap:PAGE]` only into the Desk offer copy because `oc_desk.steer_argv:442` refuses `role:`; when steered, `oc_steer.standing_role` still redirects any tenure's page to the current allocator, so that path has no stale-holder delivery failure today — only redundant page-syntax coupling across the Desk seam.
-- **Duplicate engine resolvers:** `engine.seats.address.resolve` only resolves standing roles; `Switchboard._resolve` (`scripts/engine/switchboard/__init__.py:750`) separately resolves `conductor:[ap:P]`, `session:<id>` (returning `sid` unchanged when `meta.session(sid)` raises or reads `UNKNOWN`), and `manager`/`role:<r>`; `return_lanes.deliver` bypasses both to call `acting_conductor` directly.
 
 ---
 
-## 2. Holder and liveness reading across three backends today
+## 2. Three-backend holder and liveness reading
 
-Program Core (`Meta`) already ingests all three backends (`HostClaude`, `ServerOpenCode`, `HostAntigravity`) and
-computes 3-backend Conductor status in `rules.conductor_now` / `rules.acting_conductor`. However, multiple downstream
-readers still discard Meta's liveness or branch on **`cc-` vs OpenCode**, dropping Antigravity/Neon (`agy-`) sessions.
+Program Core (`Meta`) is the **sole** authority for both a program's current Conductor and session liveness across Claude (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`). `oc_view_now`, `oc_engage`, `oc_common`, `oc_managers`, `oc_optimizer`, `observer_recovery`, `allocator_actuation`, and `oc_registry` delete their 2-backend (`cc-` vs OpenCode) splits and respect Neon forget tombstones (`fd5a15d3`).
 
 ```mermaid
 flowchart TD
-    subgraph FEEDS["Three Live Runtime Backends"]
-        F_CC["Claude Host (cc-)<br/>HostClaude feed"]
-        F_OC["OpenCode Server (ses_)<br/>ServerOpenCode feed"]
-        F_AGY["Antigravity / Neon Host (agy-)<br/>HostAntigravity feed"]
-        F_WF["Workflowy Registry + Seals<br/>WorkflowyRecords feed"]
+    subgraph FEEDS["Three Live Runtime Backends + Records"]
+        F_CC["Claude Host (cc-)"]
+        F_OC["OpenCode Server (ses_)"]
+        F_AGY["Antigravity / Neon Host (agy-)<br/>respects forgotten tombstones (fd5a15d3)"]
+        F_WF["Workflowy Registry + Seals"]
     end
 
-    subgraph META["Meta (3-Backend Authority)"]
-        M_PROG["Meta.program + _fresh_program<br/>tenures + 3-backend live map + members"]
-        M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NONE / SEALED / UNKNOWN across cc-, ses_, agy-"]
-        M_ST["Meta._state / _agy_state<br/>3-backend per-session state"]
-        M_CALL["Meta.calling_session + oc_switchboard._caller<br/>FAULT: reads CC_CONTEXT_EXECUTION_ID and OPENCODE_SESSION_ID only<br/>(omits AGY_CONTEXT_EXECUTION_ID)"]
+    subgraph META["Program Core / Meta (Sole 3-Backend Authority)"]
+        M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>default fresh=False preserves cold readers (incl. actions._sessions_on);<br/>fresh=True overlays native reads on indexed rows (CLI); index_only=True is strict SQLite-only (keeper)"]
+        M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(2-backend rules.current_conductor DELETED)"]
+        M_ST["Meta._state / _agy_state + seat_turn.turn_end<br/>3-backend phase & liveness (honest stored-card freshness)"]
+        M_CALL["Meta.calling_session + oc_switchboard._caller<br/>reads CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID"]
     end
 
-    subgraph ENG["oc.sh engage + oc.sh view / --running Paths (Cases 3 & 4)"]
-        VN["oc_view_now.window_inventory + program_sessions + session_status + program_rows<br/>2-BACKEND ONLY (bare oc.sh view): window.claude + window.sessions (OpenCode)<br/>ZERO antigravity source; Case 4 bare view reads Neon handovers as stuck"]
-        RUN["oc_view.run (--running / --json / --records) -> oc_running.collect_running<br/>+ oc_running_accounts.build_running_json (L263: claude if cc- else opencode)<br/>OpenCode /api/session/active first (early error return if down), joins Claude only,<br/>NEVER reads Antigravity/Neon (Case 4 --running route blind to Neon)"]
-        E_BUILD["oc_engage.build_card<br/>every = window.claude + window.sessions<br/>Neon Conductors and Neon workers OMITTED from every"]
-        E_CARD["oc_engage.conductor_card<br/>1. Gets LIVE from acting_conductor(view)<br/>2. Overwrites status via live_status(window, session=None, sid=agy-...)"]
-        E_LIVE["oc_engage.live_status<br/>claude = sid.startswith(cc-)<br/>source = claude if claude else opencode"]
-        E_ROOM["oc_engage.Rooms.reading<br/>if cc- else oc_recent_messages (no agy- branch)"]
-        F_ZOMBIE["FAULT - Case 3 & Case 4:<br/>engage returns gone ('no longer on the OpenCode server') on LIVE agy- Conductor;<br/>bare view marks Neon handover stuck; --running omits live Neon completely"]
-    end
-
-    subgraph SIB["Sibling 2-Backend Splits Discovered in Source"]
-        S_RULE["rules.current_conductor (2-backend: claude else on_server)<br/>wrapped by oc_common.current_conductor with inline oc_agy.state shim"]
-        S_INBOX["oc_managers._inbox_entry / inbox_conversation<br/>backend = claude if cc- else opencode<br/>(makes oc_steer.run_inbox antigravity branch unreachable)"]
-        S_OPT["oc_optimizer.ring_conductor<br/>if backend == claude: run_claude else: run_opencode"]
-        S_OBS["observer_recovery._route + conductor_notice.ConductorNotices<br/>only cc- and ses_; ValueError on agy-"]
-        S_ACT["allocator_actuation._steer_receipt<br/>claude if cc- else opencode if ses_ else None"]
-        S_REG["oc_registry.register<br/>backend = claude if cc- else opencode"]
+    subgraph READERS["3-Backend Readers (Zero cc- vs OpenCode Splits)"]
+        VN["oc_view_now.window_inventory / program_sessions / session_status / program_rows<br/>3-BACKEND Window: opencode + claude + antigravity (Meta index + paged oc_agy.select)<br/>positive BUSY_STATES; executable non-retired-member filter; per-program relevant coverage<br/>(agy- on not_offered host -> UNKNOWN); Meta acting_conductor lead<br/>(Case 4 bare view CLOSED)"]
+        RUN["oc_running.collect_running / lean_row + oc_running_accounts.build_running_json / session_pool<br/>3-BACKEND --running / --json / --records: reads OpenCode, Claude, and Neon independently;<br/>OpenCode down + live Neon/Claude -> shows live sessions (exit 2, JSON status='partial', note);<br/>all sources down or OpenCode down with zero observed -> explicit UNKNOWN error (exit 2);<br/>backend from rules.backend_of(sid) (Case 4 --running routes CLOSED)"]
+        ENG["oc_engage.conductor_card / build_card / workers_of / Rooms.reading<br/>Liveness STRICTLY from one Meta.program(P, fresh=True) acting_conductor (NO caller-owned override;<br/>2-backend live_status DELETED); phase projected from same ProgramView; room read separately<br/>(unreadable room keeps LIVE, room.past=False); OpenCode outage never breaks live Neon Conductor<br/>(Case 3 CLOSED: [ap:HP182G] / [ap:2250HK] show live + Neon workers)"]
+        SIB["Sibling callers unified on rules.backend_of (3-backend):<br/>oc_common.current_conductor (agy- shim DELETED -> Meta)<br/>oc_managers._inbox_entry / inbox_conversation (unlocks agy- inbox)<br/>oc_optimizer.ring_conductor (routes agy- via run_agy / oc_steer)<br/>observer_recovery._route + ConductorNotices (clean agy- handling)<br/>allocator_actuation._steer_receipt + oc_registry.register"]
     end
 
     F_CC --> M_PROG
@@ -144,93 +92,55 @@ flowchart TD
 
     F_CC --> VN
     F_OC --> VN
+    F_AGY --> VN
+    M_PROG --> VN
     F_CC --> RUN
     F_OC --> RUN
-    RUN --> F_ZOMBIE
-    VN --> E_BUILD
-    M_PROG -->|"view.members"| E_BUILD
-    M_ACT -->|"returns LIVE for agy-"| E_CARD
-    E_BUILD -->|"session=None for agy-"| E_CARD
-    E_CARD --> E_LIVE
-    E_CARD --> E_ROOM
-    E_LIVE --> F_ZOMBIE
+    F_AGY --> RUN
+    M_PROG --> RUN
+    M_ACT --> ENG
+    M_ST --> ENG
+    VN --> ENG
+    M_ACT --> SIB
 ```
-
-**Verified gaps on the liveness surface:**
-- **Case 3 (`[ap:HP182G]`, `[ap:2250HK]`):** `oc_engage.conductor_card` (`scripts/oc_engage.py:274-296`) receives `LIVE` from Meta's `acting_conductor(view)`, then discards it by calling `live_status(window, session=None, sid="agy-…")`. Because `oc_view_now.window_inventory` has only `claude` + `opencode`, `every` in `build_card` omits every `agy-` session, and `live_status` (`oc_engage.py:225-232`) splits `claude if sid.startswith("cc-") else "opencode"`. When OpenCode inventory is `ok`, this reports `"gone · no longer on the OpenCode server"`, closing `ask`/`tell`/`offer`, switching `follow-up` to `resume`, and opening `resume` on a live Neon Conductor. When OpenCode inventory is unavailable (`window.source_status["opencode"] != "ok"` or `window is None`), `live_status` reports `"unknown · the OpenCode server did not answer in full"`, closing `ask`, `tell`, `follow-up`, `offer`, and `resume`. In the same file, `Rooms.reading` (`oc_engage.py:189-203`) also falls through to `oc_recent_messages` for `agy-`, and `workers_of` omits Neon workers entirely.
-- **Case 4 (`[ap:U3R37B]`, two real entry routes):** (a) Bare `oc.sh view` enters `oc_view_now.run_now` → `window_inventory` / `program_sessions` / `program_rows` (2-backend `claude` + `opencode` only, omitting `agy-`, querying `agy-` IDs in OpenCode SQLite, and selecting `e.conductors[-1]`), marking Neon handovers (`[ap:2250HK]`, `[ap:04SI9L]`) `✋ stuck`. (b) `oc.sh view --running`, `--running --json`, and `--running --records` (`scripts/oc_view.py:1493-1501`) enter `oc_running.collect_running` (`scripts/oc_running.py:315-365`) + `oc_running_accounts.build_running_json` (`scripts/oc_running_accounts.py:221-296`), which call OpenCode `/api/session/active` first (returning `{"error": ...}` early if OpenCode fails), join Claude live states only, never read Antigravity/Neon, and hardcode `"backend": "claude" if sid.startswith("cc-") else "opencode"` at `oc_running_accounts.py:263` (and OpenCode proxy checks for non-`cc-` in `lean_row:215`).
-- **Legacy conductor wrapper:** `engine/meta/rules.py:720` (`current_conductor`) checks only `claude` vs OpenCode `on_server`; `oc_common.py:383` (`current_conductor`) patches around it with a direct `oc_agy.state` call, and `oc_steer.py:664` still keeps the pre-Piece-D `_agy_without_meta_feed` shim.
-- **Sibling 2-backend splits:** `oc_managers._inbox_entry` & `inbox_conversation` (`L567, 596`), `oc_optimizer.ring_conductor` (`L1510`), `claude_headless/observer_recovery._route` (`L89`) & `conductor_notice.py` (`L192, 214`), `allocator_actuation._steer_receipt` (`L173`), `oc_registry.register` (`L849`), and caller detection in `engine/meta/__init__.py:2709` (`calling_session`) and `oc_switchboard.py:54` (`_caller`) which omit `AGY_CONTEXT_EXECUTION_ID`.
 
 ---
 
-## 3. Prompt and printed-command launcher paths today
+## 3. Canonical launcher path in every prompt and printed command
 
-Inside a materialized runtime snapshot (`/var/lib/opencode-companion/runtime/opencode-companion/<SHA>/`),
-`.published-source.json` exists beside `scripts/oc.sh`, so executing `<snapshot>/scripts/oc.sh` **bypasses
-`source_entry.sh` and pins `<SHA>` permanently**. The canonical checkout (`/mnt/e/…/opencode-companion/scripts/oc.sh`)
-has no `.published-source.json`, so it always re-enters `source_entry.sh` to the latest published `origin/main`.
-`published_source.stable_entry("scripts/oc.sh", origin=__file__)` resolves that canonical checkout from any snapshot or
-worktree, but most prompt and printed-command writers still embed `HERE / "oc.sh"`, `Path(__file__).with_name("oc.sh")`,
-or `REPO / "scripts/oc.sh"`.
+Every script that writes a reusable command into a prompt, socket, message, or terminal output resolves `scripts/oc.sh` and `scripts/oc_seat.sh` through `published_source.stable_entry(..., origin=__file__)`. Internal same-snapshot subprocess calls keep `HERE` for within-invocation code consistency. A static regression test guards against new snapshot-path leaks.
 
 ```mermaid
 flowchart LR
     SNAP["Running script inside published snapshot<br/>/var/lib/opencode-companion/runtime/opencode-companion/SHA/scripts/*.py"]
 
-    subgraph GOOD["Stable Entry (Re-enters Current Published main)"]
-        SE["published_source.stable_entry(scripts/oc.sh, origin=__file__)<br/>Used today by: oc_engine.LAUNCHER, oc_engine.unit_text,<br/>oc_optimizer._render_unit (systemd units only)"]
-        CANON["Canonical checkout<br/>/mnt/e/.../opencode-companion/scripts/oc.sh<br/>(no .published-source.json -> execs source_entry.sh -> latest origin/main)"]
+    subgraph REUSE["Reusable Prompts, Sockets & Printed Commands"]
+        W_ALL["oc_optimizer (compose_prompt, ring_text, fleet_brief, _wait_cmd)<br/>oc_engine (daily_brief incl. 95a5d8ae systemd path, main wait)<br/>Boom (oc_view_answer, oc_view_research, oc_view_find, oc_view_now, oc_view)<br/>oc_html.open_report, memory/claims._first_message,<br/>oc_launch, oc_quick, oc_relay, oc_allocator_plan, oc_archive_cut,<br/>conductor_bookkeeping, oc_ask.OC_SH / OC_ASK"]
+        SE["published_source.stable_entry('scripts/oc.sh' | 'scripts/oc_seat.sh', origin=__file__)"]
+        CANON["Canonical checkout /mnt/e/.../opencode-companion/scripts/oc.sh<br/>(no .published-source.json -> source_entry.sh -> local refs/remotes/origin/main)"]
     end
 
-    subgraph LEAK["Snapshot-Pinned Writers (Embed HERE / __file__ / REPO into Prompts or Printed Commands)"]
-        W_OPT["oc_optimizer.py: LAUNCHER (L53), SEAT_SCRIPT (L503),<br/>compose_prompt (L966 Tower [ap:0CNNI8], L1004 clock),<br/>ring_text (L1462), fleet_brief (L1650), _wait_cmd (L1048)"]
-        W_BOOM["Boom writers:<br/>oc_view_answer.prepare_answer (L333)<br/>oc_view_research.prepare_research (L514, L668) & trim_research (L1650)<br/>oc_view_find.find_prompt (L565) & wait_on_line (L931)<br/>oc_view_now.wait_on_line (L1427) & oc_view.py (L1487)"]
-        W_OTHER["Other prompt / command emitters:<br/>oc_html.open_report (L558, L560, L573)<br/>oc_engine.daily_brief & main (L1712-1729, L1995)<br/>memory/claims._first_message (L567)<br/>oc_launch.rerun_command (L603), oc_quick.relaunch_command (L435)<br/>oc_relay.py (L3008, L4434), oc_allocator_plan.py (L3120)<br/>oc_archive_cut.py (L1046), conductor_bookkeeping.py (L5499, L6718)"]
-        PINNED["Pinned snapshot command<br/>/var/lib/opencode-companion/runtime/.../SHA/scripts/oc.sh<br/>(.published-source.json present -> STUCK ON OLD SHA)"]
+    subgraph INTERNAL["Internal Same-Snapshot Subprocesses (Unchanged)"]
+        SUB["subprocess.run(['bash', str(HERE / 'oc.sh'), ...])<br/>e.g. oc_optimizer.py:314, oc_desk.py:479, batch.LAUNCHER -> offer_wrapper.py<br/>stays pinned to parent's own snapshot for atomic consistency"]
     end
 
-    subgraph HC["Hardcoded Checkout Literal (Not stable_entry)"]
-        ASK_LIT["oc_ask.OC_SH (L108), memory/claims.py (L568)<br/>hardcoded /mnt/e/.../opencode-companion/scripts/oc*.sh"]
-    end
-
-    SNAP --> SE --> CANON
-    SNAP --> W_OPT --> PINNED
-    SNAP --> W_BOOM --> PINNED
-    SNAP --> W_OTHER --> PINNED
-    ASK_LIT -.-> CANON
+    SNAP --> W_ALL --> SE --> CANON
+    SNAP --> SUB
 ```
-
-*(Note: internal same-snapshot child subprocess calls like `subprocess.run(["bash", str(HERE / "oc.sh"), ...])` or
-P3 E3.1's `batch.LAUNCHER` passed to `offer_wrapper.py` stay consistent with their parent process's commit; the fault
-above is writing a snapshot path into prompts, sockets, messages, or printed commands that outlive the current
-invocation.)*
 
 ---
 
-## 4. Curated `opc-addressing` beacon inventory
+## 4. Deletion-test summary (what U06 removed instead of layering)
 
-Every symbol below carries `opc-addressing` (either newly beaconed or added alongside its existing topic tag) with
-comments describing today's exact behavior at `24ff7a1a`:
-
-| Concern | File | Symbols | Current role / fault |
-| --- | --- | --- | --- |
-| Standing-role resolver | `scripts/engine/seats/address.py` | `resolve`, `deliver` | Redirects standing roles & tenures via `seats_tenures`; leaves `program:`/`socket:`/sessions unresolved; `deliver` refuses `manager` & non-roles. |
-| Standing-seat facade | `scripts/engine/seats/__init__.py` | `Seats` | Engine facade wrapping `address.resolve`/`deliver` and standing duties. |
-| Inbox batch routing | `scripts/engine/seats/batch.py` | `reply_target`, `_as_offered`, `_relay_one` | `reply_target` parses legacy `--sid` and strips `socket:` prefix before relay; `_as_offered` puts `[ap:PAGE]` only in the Desk offer copy (stored item keeps `role:allocator`; `oc_steer` still redirects); `_relay_one` forwards `--sid` on relay. |
-| Switchboard resolvers | `scripts/engine/switchboard/__init__.py` | `_resolve`, `_wake` | Second engine resolver (`conductor:`, `session:`, `manager`, `role:`); delivers wakes. |
-| Return-lane delivery | `scripts/engine/switchboard/return_lanes.py` | `deliver` | Bypasses `_resolve`; resolves current Conductor via fresh `Meta` + `acting_conductor`. |
-| Steer CLI | `scripts/oc_steer.py` | `standing_role`, `run_standing`, `resolve_conductor`, `run`, `run_manager`, `run_inbox` | Routes roles vs programs vs `--sid`; explicit `--sid` bypasses Meta; no `socket:` target lookup; prints raw session IDs; `run_inbox` stores `who["reply"]` and its `antigravity` branch is blocked by `_inbox_entry`. |
-| Ask CLI | `scripts/oc_ask.py` | `resolve`, `ask` | Case 1: passes `cc-`/`ses_`/`agy-` verbatim; no role/`manager` support; checks `socket_rows` before `current_conductor`. |
-| Manager identity & state | `scripts/oc_managers.py` | `identity_of`, `current_target`, `resolve_target`, `render` | `identity_of` mints `--sid` worker replies; `_inbox_entry`/`inbox_conversation` split `cc-` vs `opencode`; `render` prints raw standing session IDs. |
-| Desk target & argv | `scripts/oc_desk.py` | `target_of`, `steer_argv` | Parses inbox reply routes; refuses `role:`; appends `--sid … --force` to worker rulings. |
-| Local timer | `scripts/oc_timer.py` | `main` | Local `time.sleep` timer bound to caller's shell instance (contrast out-of-repo Case 2 systemd wake & Docket). |
-| Meta 3-backend rules | `scripts/engine/meta/rules.py` | `conductor_now`, `acting_conductor`, `current_conductor` | `conductor_now`/`acting_conductor` are 3-backend; legacy `current_conductor` drops `antigravity`. |
-| Meta views & caller | `scripts/engine/meta/__init__.py` | `Meta.program`, `_state`, `_agy_state`, `calling_session` | 3-backend views/state; `calling_session` omits `AGY_CONTEXT_EXECUTION_ID`. |
-| Legacy CLI conductor | `scripts/oc_common.py` | `current_conductor` | Wraps 2-backend `rules.current_conductor` with an inline `oc_agy.state` shim. |
-| Engage liveness | `scripts/oc_engage.py` | `Rooms.reading`, `live_status`, `conductor_card`, `build_card` | Case 3: discards Meta's `LIVE` for `agy-` via 2-backend `window` + `live_status` (`cc-` else `opencode`); `Rooms.reading` & `workers_of` omit `agy-`. |
-| NOW window inventory | `scripts/oc_view_now.py` | `program_sessions`, `window_inventory` | 2-backend (`claude` + `opencode`) inventory feeding `oc_engage` and bare `oc.sh view` (NOW). |
-| Running view routes | `scripts/oc_running.py`, `scripts/oc_running_accounts.py` | `collect_running`, `session_pool`, `build_running_json` | Case 4 `--running` / `--json` / `--records` route: OpenCode `/api/session/active` early-return, Claude-only join, zero `agy-` read, and hardcoded `claude if cc- else opencode` backend field. |
-| Sibling 2-backend splits | `scripts/oc_optimizer.py`, `scripts/claude_headless/observer_recovery.py`, `scripts/claude_headless/conductor_notice.py`, `scripts/allocator_actuation.py`, `scripts/oc_registry.py` | `ring_conductor`, `_route`, `ConductorNotices`, `send_steer`, `register` | Routing, receipt, and registry paths that split `cc-` vs OpenCode and drop or reject `agy-`. |
-| Canonical launcher entry | `scripts/published_source.py` | `stable_entry` | One canonical resolver mapping snapshot/worktree files to checkout `scripts/oc.sh`. |
-| Snapshot-path writers | `scripts/oc_optimizer.py`, `scripts/oc_view_answer.py`, `scripts/oc_view_research.py`, `scripts/oc_view_find.py`, `scripts/oc_html.py`, `scripts/oc_engine.py`, `scripts/memory/claims.py` | `compose_prompt`, `ring_text`, `fleet_brief`, `prepare_answer`, `prepare_research`, `trim_research`, `find_prompt`, `open_report`, `daily`, `cmd_claims_run` | Primary prompt and command writers embedding `HERE`/`__file__`/`REPO` snapshot paths (plus secondary command printers listed in §3). |
+| Removed / collapsed | Replaced by |
+| --- | --- |
+| `oc_engage.live_status` 2-backend (`cc-` else `opencode`) split + `Rooms.reading` 2-backend split | Meta `acting_conductor` liveness + 3-backend phase/room dispatch (`cc-` / `agy-` / `ses_`) |
+| `oc_view_now` 2-backend `Window` / `session_status` / `program_sessions` / `program_rows`, plus `oc_running.collect_running` OpenCode-early-return / Claude-only join & `oc_running_accounts.build_running_json` `cc-` else `opencode` | 3-backend `Window` (`opencode`, `claude`, `antigravity`) + 3-backend `collect_running` / `build_running_json` surviving OpenCode outage for live Neon/Claude |
+| `Switchboard._resolve`'s duplicate resolver & `except Exception: return sid` | Single `engine.seats.address.resolve(..., meta=...)` |
+| `engine.meta.rules.current_conductor` 2-backend body & `oc_common.current_conductor` `agy-` shim | Meta `acting_conductor` across all 3 backends |
+| `oc_steer._agy_without_meta_feed` (pre-Piece-D shim) | Meta's live `HostAntigravity` feed |
+| `oc_ask.resolve`'s raw-id bypass & `socket_rows`-before-`current_conductor` ordering | Unified `address.resolve` (same semantics as `oc_steer`) |
+| `oc_managers.identity_of`'s `--sid` worker reply minting, `oc_desk.steer_argv`'s `--sid --force`, `batch.reply_target`'s `socket:` stripping, `batch._as_offered`'s `[ap:PAGE]` workaround | `socket:[ap:S]` replies + `role:allocator` pass-through to Desk |
+| 6 sibling 2-backend splits (`oc_managers._inbox_entry`, `oc_optimizer.ring_conductor`, `observer_recovery._route`/`ConductorNotices`, `allocator_actuation._steer_receipt`, `oc_registry.register`, `meta.calling_session`/`oc_switchboard._caller`) | `rules.backend_of` 3-backend dispatch + `AGY_CONTEXT_EXECUTION_ID` |
+| Snapshot-pinned `HERE`/`__file__`/`REPO` paths in 15 prompt/command writers + hardcoded checkout literals | `published_source.stable_entry(..., origin=__file__)` + static guard test |
+| **Proposed `oc_seat` dispatch `{handle, revision}` check (CUT under deletion test)** | **Not built.** Scraping free-form prose `{handle, revision}` + Workflowy reads on every seat start adds fragile parsing and launch latency over live `node.read`, "that text wins", and Docket's typed revisions. |

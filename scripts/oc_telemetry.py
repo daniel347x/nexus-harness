@@ -5,14 +5,16 @@
     oc.sh telemetry "[ap:PROG]"               every implementer job of a program, one line per job segment
         --role IMPLEMENTER                    the only role this build classifies (the default); any other role is
                                               listed as "role not supported yet", never guessed
-        --full                                the on-demand report: boundaries (message index, time, occupancy), phase
-                                              table, growth by activity, largest items, helpers, every flag
+        --full [--all]                        the on-demand report: boundaries (message index, time, occupancy), phase
+                                              table, growth by activity, largest items, helpers, every flag (newest 10
+                                              segments by default; --all for every segment)
         --json                                the same data for a machine (one record per job segment + a roll-up)
         --no-cache                            read every message again and leave the cache alone
     oc.sh telemetry --sid SID --phases         stream/tool timing for ANY role, either backend (not job-context phases)
     oc.sh telemetry "[ap:PROG]" --phases       per session, total and by role; --role filters without asserting a role
         --since ISO --until ISO                select steps by request start, inclusive/exclusive; keep whole steps
-        --full                                also show each step, with the same indexes as peek --index
+        --full [--all]                        also show step pins (newest 25 per single session, or newest 10 steps for
+                                              the newest 10 sessions of a program; --all for every step)
     oc.sh telemetry --pane-batch --json        the App's child: requests and last signatures on stdin; one JSON line per key
 
 The cut-down line:
@@ -2795,6 +2797,13 @@ def table(recs: list[dict]) -> list[str]:
     return [cut_line(r, widths) for r in recs]
 
 
+DEFAULT_FULL_SEGMENTS = 10
+DEFAULT_FULL_STEPS = 25
+DEFAULT_PROGRAM_FULL_SESSIONS = 10
+DEFAULT_PROGRAM_FULL_STEPS = 10
+DEFAULT_FULL_UNAVAILABLE = 10
+
+
 def full_report(r: dict) -> list[str]:
     bd, ph = r["boundaries"], r["phases"]
     lines = [f"■ {r['unit'] or '—'} · {r['sid']} · {r['agent']} ({r['model_label']}) · {r['role']} ({r['role_source']}) · "
@@ -2824,7 +2833,7 @@ def full_report(r: dict) -> list[str]:
     lines.append("  growth by activity  " + " · ".join(f"{GROUP_NAMES.get(k, k)} {kt(v)} ({100 * v // tot}%)"
                                                      for k, v in sorted(g.items(), key=lambda x: -x[1]) if v))
     lines.append("  largest items  " + " · ".join(f"#{x['idx']} {x['dir']} {kb(x['bytes'])} {x['what']}"
-                                                for x in r["largest"] if x["bytes"]))
+                                                for x in r["largest"][:5] if x["bytes"]))
     hp = r["helpers"]
     if hp["sockets"] or hp["result_reads"] or hp["session_ids"]:
         lines.append(f"  helpers  {hp['sockets']} socket(s) · {hp['result_reads']} result read(s) · sessions "
@@ -4165,7 +4174,13 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
             "unsupported": unsupported, "problems": problems}
 
 
-def phase_report(res: dict, full: bool = False) -> list[str]:
+# @beacon[
+#   id=oc-telemetry@phase_report,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Format --phases text report: phase table, session/role rows, and optional --full step pins bounded via oc_common.cap_list/cap_line (newest 25 steps for one session; newest 10 steps across newest 10 sessions for a program; newest 10 unavailable; --all uncaps).,
+# ]
+def phase_report(res: dict, full: bool = False, *, show_all: bool = False) -> list[str]:
     """Blocking phases and separate concurrent background test clocks; session/role rows and optional step pins."""
     total = res["total"]
     native = "retry" in total["ms"]
@@ -4239,14 +4254,33 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
         lines.append(background_test_text(total["background_tests"]))
     if "background_refreshes" in total:
         lines.append(background_test_text(total["background_refreshes"], "refreshes"))
+    expanded_sids: set[str] | None = None
+    omitted_step_sessions = 0
+    step_cap: int | None = None
+    if full:
+        from oc_common import cap_line, cap_list
+        multi = len(res["sessions"]) > 1
+        if not show_all and multi and len(res["sessions"]) > DEFAULT_PROGRAM_FULL_SESSIONS:
+            expanded_sids = {s["sid"] for s in res["sessions"][-DEFAULT_PROGRAM_FULL_SESSIONS:]}
+            omitted_step_sessions = len(res["sessions"]) - len(expanded_sids)
+        step_cap = None if show_all else (DEFAULT_PROGRAM_FULL_STEPS if multi else DEFAULT_FULL_STEPS)
     for s in res["sessions"]:
         lines.append(f"{s['sid']} · {s['role']} · {minutes(s['wall_ms'], 1)} / {minutes(s['active_ms'], 1)} · {values(s)} · {counts(s)}")
-        if full:
-            for step in s["step_details"]:
+        if full and (expanded_sids is None or s["sid"] in expanded_sids):
+            shown_steps, more_steps = cap_list(
+                s["step_details"], step_cap, flag="--all", noun="earlier steps", tail=True
+            )
+            if more_steps:
+                lines.append(f"  {more_steps}")
+            for step in shown_steps:
                 pin = f"event #{step['source_event']} g{step['generation']}" if step.get("backend") == "claude" else f"#{step['idx']}"
                 lines.append(f"  {pin} {hms(step['start'])}–{hms(step['end'])} · "
                              f"{minutes(step['wall_ms'], 2)} min · {values(step)}"
                              + (" · ⚑ " + ", ".join(step["flags"]) if step["flags"] else ""))
+    if full and omitted_step_sessions:
+        more_sess = cap_line(omitted_step_sessions, flag="--all", noun="earlier sessions without step pins")
+        if more_sess:
+            lines.append(more_sess)
     lines.append("By role (summed session time):")
     for role, r in res["by_role"].items():
         lines.append(f"  {role} · {minutes(r['wall_ms'], 1)} / {minutes(r['active_ms'], 1)} · {values(r)} · {counts(r)}")
@@ -4257,8 +4291,14 @@ def phase_report(res: dict, full: bool = False) -> list[str]:
         lines.append(f"Unavailable: {len(res['unsupported'])} Claude or Antigravity session(s) have no retained host "
                      "stream or hook recording (--full lists them).")
         if full:
-            for r in res["unsupported"]:
+            shown_unavail, more_unavail = cap_list(
+                res["unsupported"], None if show_all else DEFAULT_FULL_UNAVAILABLE,
+                flag="--all", noun="unavailable",
+            )
+            for r in shown_unavail:
                 lines.append(f"  unavailable · {r['sid']} · {r['reason']}")
+            if more_unavail:
+                lines.append(f"  {more_unavail}")
     if not total["steps"]:
         lines.append("(no recorded steps in this selection)" if native or res["unsupported"] else "(no OpenCode steps in this selection)")
     for r in res["problems"]:
@@ -4509,7 +4549,7 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Implementer context telemetry or every-role --phases from read-only records, plus the additive --pane-batch --json entry that streams the App's program and session-group answers from one child inventory. Cached CLI reads and the child's idle sweep retain the same throttled GC; existing CLI shapes and exit codes stay unchanged.,
+#   comment=Implementer context telemetry or every-role --phases from read-only records, plus the additive --pane-batch --json entry that streams the App's program and session-group answers from one child inventory. Text --full bounds segments/steps via oc_common.cap_list (--all uncaps); --json schemas, cached CLI reads, throttled GC and exit codes stay unchanged.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
@@ -4522,14 +4562,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--role", help="IMPLEMENTER (default; the only role classified). With --sid it also asserts the role "
                                    "when the records name none or another. With --phases: filter any recorded role, no assertion")
     out = ap.add_mutually_exclusive_group()
-    out.add_argument("--full", action="store_true", help="the full report per job segment")
+    out.add_argument("--full", action="store_true", help="the full report per job segment (or step pins with --phases; bounded by default, --all uncaps)")
     out.add_argument("--json", action="store_true", help="machine-readable records")
+    ap.add_argument("--all", action="store_true", help="with --full: show every segment/step without capping")
     ap.add_argument("--no-cache", action="store_true", help="read every message again; leave the cache alone")
     ap.add_argument("--sweep-cache", action="store_true", help="silently collect disposable telemetry cache entries")
     ap.add_argument("--pane-batch", action="store_true", help="the App's batch child; JSON requests on stdin and JSON lines on stdout")
     args = ap.parse_args(argv)
     if args.pane_batch and (not args.json or args.program or args.sid or args.phases or args.role
-                            or args.no_cache or args.sweep_cache):
+                            or args.no_cache or args.sweep_cache or args.all):
         ap.error("--pane-batch is used with --json alone")
     if not args.pane_batch and not args.sweep_cache and bool(args.program) == bool(args.sid):
         ap.error("give a program handle or --sid (one of them)")
@@ -4577,7 +4618,7 @@ def main(argv: list[str] | None = None) -> int:
                                         "active_shares": "fraction of wall minus helpers and idle; includes inside-step other; non-exclusive"},
                               "scope": scope, **res}, ensure_ascii=False))
         else:
-            print("\n".join(phase_report(res, args.full)))
+            print("\n".join(phase_report(res, args.full, show_all=args.all)))
         return 0 if res["total"]["completed"] and not res["problems"] else 1
     role = (args.role or "IMPLEMENTER").strip().upper()
     if role not in SUPPORTED:
@@ -4619,7 +4660,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{short_sid(p['sid'])} · unreadable: {p['error']}")
         return 1
     if args.full:
-        for r in recs:
+        from oc_common import cap_list
+        shown_recs, more_recs = cap_list(
+            recs, None if args.all else DEFAULT_FULL_SEGMENTS,
+            flag="--all", noun="earlier segments", tail=True,
+        )
+        if more_recs:
+            print(more_recs)
+            print()
+        for r in shown_recs:
             print("\n".join(full_report(r)))
             print()
     else:

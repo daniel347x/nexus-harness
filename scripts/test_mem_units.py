@@ -206,7 +206,7 @@ def test_nexus_files_replace_only_the_old_line_and_are_idempotent(nexus):
         "memory · README", "memory · desk-modes · default · bar 1,2 · grill auto",
     ]
     assert repo.git("show", "--format=", "--name-only", result["readme_commit"]).splitlines() == [
-        "README.md", "memory/README.md",
+        "README.md", "memory/README.md", "memory/rulings/open-cards.json",
     ]
     assert repo.git("show", "--format=", "--name-only", result["desk_modes_commit"]).splitlines() == [
         "memory/desk-modes.yaml",
@@ -250,10 +250,21 @@ def test_nexus_files_report_an_unrecognized_root_readme_without_changing_it(nexu
 def test_nexus_files_use_only_the_injected_writer(nexus):
     repo, cfg = nexus
     calls = []
-    writer = SimpleNamespace(commit=lambda files, message: calls.append((files, message)) or "fake commit")
+
+    class FakeWriter:
+        def submit(self, kind, key, payload, **kw):
+            calls.append((kind, key, payload))
+            return {"id": f"req-{len(calls)}", "kind": kind, "key": key, "payload": payload}
+
+        def complete(self, req_id, **kw):
+            idx = int(req_id.split("-")[1]) - 1
+            part = calls[idx][2]["part"]
+            res = {"root_readme": "skipped"} if part == "readme" else {"seeded": True}
+            return {"id": req_id, "state": "done", "commit": "fake commit", "result": res}
+
     head = repo.head()
-    result = units.write_nexus_files(cfg, writer=writer)
+    result = units.write_nexus_files(cfg, writer=FakeWriter())
     assert result["desk_modes_commit"] == result["readme_commit"] == "fake commit"
-    assert set(calls[0][0]) == {"memory/desk-modes.yaml"}
-    assert set(calls[1][0]) == {"memory/README.md"}
+    assert [c[0] for c in calls] == ["seed", "seed"]
+    assert [c[2]["part"] for c in calls] == ["desk_modes", "readme"]
     assert repo.head() == head and repo.show("memory/README.md") is None

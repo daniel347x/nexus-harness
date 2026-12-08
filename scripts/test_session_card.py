@@ -693,6 +693,7 @@ def test_the_hold():
 
 @pytest.mark.parametrize('labels,role,expected', [
     ({'lifetime_class': 'standing', 'kind': 'helper'}, None, 'standing'),
+    ({'lifetime_class': 'standing', 'kind': 'desk'}, 'worker', 'standing'),
     ({'lifetime_class': 'eternal', 'kind': 'helper'}, None, 'job'),
     ({}, 'Manager', 'manager'),
     ({'kind': 'conductor'}, None, 'conductor'),
@@ -700,9 +701,12 @@ def test_the_hold():
     ({'standing_role': 'watch'}, None, 'standing'),
     ({'kind': 'warm'}, None, 'base'),
     ({'kind': 'fork'}, None, 'job'),
+    ({'kind': 'desk', 'memory_role': 'desk'}, 'worker', 'job'),
+    ({}, 'worker', 'unknown'),
     ({'quick': True}, None, 'job'),
     ({'quick': 'true', 'title': 'A quick helper'}, None, 'unknown'),
     ({'title': 'Conductor 3 of a program'}, None, 'unknown'),  # never a title
+    ({'title': 'Desk-423'}, 'worker', 'unknown'),
 ])
 def test_rule_c(labels, role, expected):
     assert sc.lifetime_class(labels, role) == expected

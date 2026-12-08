@@ -1332,7 +1332,7 @@ SEALED_BRIEF_DIGESTS = {  # retaken by the boom input changes (the table of cont
     ("nochinese", {"noChinese": True, "hint": "Why?"}, {}, None)])
 def test_the_sealed_boom_s_brief_is_byte_identical_without_tools(tmp_path, name, run_changes, bundle_changes, base):
     result = research.prepare_research(run_record(tmp_path, **run_changes), source_bundle(**bundle_changes), base=base)
-    launcher = str(Path(research.__file__).resolve().with_name("oc.sh"))
+    launcher = str(research.stable_entry("scripts/oc.sh", origin=research.__file__))
     text = result["prompt"].replace(launcher, "LAUNCHER").replace(str(tmp_path), "SCRATCH")
     assert hashlib.sha256(text.encode()).hexdigest() == SEALED_BRIEF_DIGESTS[name]
     # Its first message carries the frame, then the table of contents (the brief stays its socket's note); no tool job.

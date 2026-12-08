@@ -8,7 +8,7 @@
 #
 # ‹name› is the script without its oc_ prefix and .py (oc_view.py → view); the full file name works too.
 # Workflowy-backed commands pick a Python with fastmcp and use the Windows daemon setup (_oc_wsl_env.sh).
-# Database/telemetry/search and unambiguous peek-by-id reads need no Workflowy setup. Scripts keep YOUR working directory, so relative paths
+# Database/telemetry/search, read-only mem/seat commands and unambiguous peek-by-id reads need no Workflowy setup. Scripts keep YOUR working directory, so relative paths
 # (--file steer.md) mean what you meant. On Windows, put wsl in front of this launcher.
 #
 # Short, uncomplicated one-line values may use --X TEXT. Words never go inside a command's
@@ -139,15 +139,94 @@ if [ "$_OC_NAME" = "memory_cap" ]; then
   for _oc_arg; do [ "$_oc_arg" != "--deliver" ] || _OC_MEMORY_LOCAL=0; done
 fi
 
+# Read-only memory commands need no Workflowy credentials or fastmcp probe;
+# search uses numpy for meaning vectors (same shared venv as wfsize, without sourcing _oc_wsl_env.sh).
+_OC_FAST_MEM=0
+_OC_FAST_MEM_VECTORS=0
+if [ "$_OC_NAME" = "mem" ]; then
+  if [ "$#" -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    _OC_FAST_MEM=1
+  elif [ "$#" -eq 2 ] && [[ "$1" != -* ]] && { [ "$2" = "-h" ] || [ "$2" = "--help" ]; }; then
+    _OC_FAST_MEM=1
+  else
+    case "$1" in
+      status|show|walk|verify) _OC_FAST_MEM=1 ;;
+      search)
+        _OC_FAST_MEM=1
+        _OC_FAST_MEM_VECTORS=1
+        ;;
+    esac
+  fi
+fi
+
+# Read-only seat queries, help, and non-Neon/non-socket/non-fork seat waits need no Workflowy SDK or fastmcp probe.
+# Neon waits (agy-*) and wait --socket/--fork can read Workflowy via Workflowy(lightweight=True) (mcp/fastmcp),
+# and start/fork/resume/report/control subcommands keep the full environment.
+_OC_FAST_SEAT=0
+if [ "$_OC_NAME" = "seat" ] && (
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --session)
+        [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != -* ]] || exit 1
+        shift 2 ;;
+      --session=*)
+        [ -n "${1#--session=}" ] && [[ "${1#--session=}" != -* ]] || exit 1
+        shift ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -eq 0 ] && exit 0
+  case "$1" in
+    -h|--help|info|state|socket|list|forks|fork-reads) exit 0 ;;
+    wait)
+      shift
+      if [ "$#" -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+        exit 0
+      fi
+      sid=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          -h|--help) exit 0 ;;
+          --max|--tail)
+            [ "$#" -ge 2 ] || exit 1
+            shift 2 ;;
+          --max=*|--tail=*) shift ;;
+          --keep-others|--force|--all) shift ;;
+          --socket|--socket=*|--fork|--forklift|--doorbell|--doorbell=*|-*) exit 1 ;;
+          *)
+            [ -z "$sid" ] || exit 1
+            sid="$1"
+            shift ;;
+        esac
+      done
+      [ -n "$sid" ] || exit 1
+      _sid="${sid,,}"
+      while [[ "$_sid" == [[:space:]]* || "$_sid" == \"* || "$_sid" == \'* || "$_sid" == \`* ]]; do
+        _sid="${_sid#?}"
+      done
+      case "$_sid" in
+        agy-*) exit 1 ;;
+      esac
+      exit 0 ;;
+    *)
+      [ "$#" -eq 2 ] && [[ "$1" != -* ]] && { [ "$2" = "-h" ] || [ "$2" = "--help" ]; } && exit 0
+      exit 1 ;;
+  esac
+); then
+  _OC_FAST_SEAT=1
+fi
+
 # These commands use only stdlib/local modules and do not need Workflowy credentials or the fastmcp probe.
 # backup and tripwire are among them on purpose: both must run when the daemon, the venvs or ~/.config are gone.
 # delete_guard too: its switch must work, and a refused agent's `wait` must answer, whatever else is down.
 # net_sysctl is a setup step: it must run on a machine with nothing else installed yet.
 # vitals runs every minute: its stdlib Workflowy client finds the token and daemon itself, without the fastmcp probe.
-if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_NAME" = "prose_probe" ] || [ "$_OC_NAME" = "backup" ] || [ "$_OC_NAME" = "tripwire" ] || [ "$_OC_NAME" = "delete_guard" ] || [ "$_OC_NAME" = "net_sysctl" ] || [ "$_OC_NAME" = "vitals" ] || [ "$_OC_NAME" = "neon_switch" ] || [ "$_OC_FAST_PEEK" -eq 1 ] || [ "$_OC_ARCHIVE_LOCAL" -eq 1 ] || [ "$_OC_MEMORY_LOCAL" -eq 1 ]; then
+if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = "search" ] || [ "$_OC_NAME" = "usage_db" ] || [ "$_OC_NAME" = "allocator" ] || [ "$_OC_NAME" = "prose_probe" ] || [ "$_OC_NAME" = "backup" ] || [ "$_OC_NAME" = "tripwire" ] || [ "$_OC_NAME" = "delete_guard" ] || [ "$_OC_NAME" = "net_sysctl" ] || [ "$_OC_NAME" = "vitals" ] || [ "$_OC_NAME" = "neon_switch" ] || [ "$_OC_FAST_PEEK" -eq 1 ] || [ "$_OC_FAST_MEM" -eq 1 ] || [ "$_OC_FAST_SEAT" -eq 1 ] || [ "$_OC_ARCHIVE_LOCAL" -eq 1 ] || [ "$_OC_MEMORY_LOCAL" -eq 1 ]; then
   _OC_FAST_PY="${OC_PY:-python3}"
   if [ "$_OC_NAME" = "allocator" ] && [ -z "${OC_PY:-}" ] && [ -x "$HOME/.local/share/opencode-companion/allocator-venv/bin/python" ]; then
     _OC_FAST_PY="$HOME/.local/share/opencode-companion/allocator-venv/bin/python"
+  elif [ "$_OC_FAST_MEM_VECTORS" -eq 1 ] && [ -z "${OC_PY:-}" ] && [ -x "/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python" ]; then
+    _OC_FAST_PY="/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-tools/.venv-wsl/bin/python"
   fi
   exec "$_OC_FAST_PY" -X utf8 "$_OC_SCRIPT" "$@"
 fi

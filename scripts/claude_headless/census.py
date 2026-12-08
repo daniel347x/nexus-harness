@@ -266,11 +266,12 @@ def _proc_uid(entry: Path, proc_root: Path):
 
 
 def _stat_at(proc_root: Path, pid: int):
+    """Read the process witness and thread count; a zombie leader can still have live threads."""
     text = (proc_root / str(pid) / 'stat').read_text(encoding='utf-8', errors='replace')
     end = text.rfind(')')
     fields = text[end + 2:].split()
     return {'pid': int(pid), 'command': text[text.find('(') + 1:end], 'state': fields[0],
-            'ppid': int(fields[1]), 'start_ticks': fields[19]}
+            'ppid': int(fields[1]), 'threads': int(fields[17]), 'start_ticks': fields[19]}
 
 
 def _agy_environ(proc_root: Path, pid: int):
@@ -298,7 +299,23 @@ def _agy_environ(proc_root: Path, pid: int):
     return session_id, generation, binding_hash
 
 
-def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, include_binding_hash=False):
+# @beacon[
+#   id=opc@census._agy_processes_scan,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=Scans exact agy names machine-wide; full quiet also proves no login holder, skipping only single-thread zombies with no open files; gate-open can request process-only scope.,
+# ]
+def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, include_binding_hash=False,
+                        include_login=True):
+    """Read exact ``comm == 'agy'`` for every user, optionally checking the login file too.
+
+    ``include_login=False`` is the gate-open process check, not a login-holder proof:
+    its holder scope and login observations are null, and it never reads fd tables.
+    Full quiet stays unknown on any unreadable host-user fd table that could hold
+    the file. A witnessed single-thread zombie has already released its files;
+    its name still participates in the machine-wide agy check. A zombie leader
+    with other threads is not exempt: those threads can still hold files.
+    """
     root = Path(proc_root) if proc_root is not None else PROC
     login = neon_login_path(login_path)
     uid_self = os.geteuid() if host_uid is None else int(host_uid)
@@ -306,16 +323,21 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
 
     login_str = str(login)
     try:
-        login_real = os.path.realpath(login_str)
+        login_real = os.path.realpath(login_str) if include_login else login_str
     except OSError:
         login_real = login_str
     login_name = login.name
 
     hidepid, mount_err = _check_proc_hidepid(root)
     complete = (hidepid is None and mount_err is None)
-    login_before = _file_identity(login)
-    if login_before.get('exists') is None:
+    login_before = _file_identity(login) if include_login else {'exists': None}
+    if include_login and login_before.get('exists') is None:
         complete = False
+    scope = {
+        'agy_processes': 'all_users',
+        'token_holders': f'uid:{uid_self}' if include_login else None,
+        'observation_only': True,
+    }
 
     processes = []
     holders = []
@@ -344,9 +366,10 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
             'reason': f'proc_unreadable:{type(exc).__name__}',
             'processes': [], 'token_holders': [], 'not_inspected': {},
             'fd_unread': 0, 'host_fd_unread': 0, 'comm_errors': [],
-            'login_file': {'path': login_str, 'exists': login_before.get('exists'), 'changed_during_scan': False},
+            'login_file': {'path': login_str, 'exists': login_before.get('exists'),
+                           'changed_during_scan': False if include_login else None},
             'observed_at': {'start': observed_start, 'end': observed_end},
-            'scope': {'agy_processes': 'all_users', 'token_holders': f'uid:{uid_self}', 'observation_only': True},
+            'scope': scope,
             'gate': None, 'login_account': None, 'stale': None,
         }
 
@@ -404,10 +427,20 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
                 row['_binding_hash'] = binding_hash
             processes.append(row)
 
+        if not include_login:
+            continue
+
         if uid != uid_self:
             not_inspected[user] = not_inspected.get(user, 0) + 1
             fd_unread += 1
             continue
+
+        try:
+            stat_row = _stat_at(root, pid)
+            if stat_row['state'] == 'Z' and stat_row['threads'] == 1:
+                continue  # exit_files ran before TASK_ZOMBIE; no descriptor can remain open
+        except (OSError, ValueError, IndexError):
+            pass  # no zombie proof: inspect fds normally, retaining unknown on a failed read
 
         fd_dir = entry / 'fd'
         try:
@@ -452,9 +485,11 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
         if matched_holder:
             holders.append({'pid': pid, 'comm': comm, 'user': user})
 
-    login_after = _file_identity(login)
+    login_after = _file_identity(login) if include_login else login_before
     observed_end = time.time()
-    if login_after.get('exists') is None:
+    if not include_login:
+        login_changed = None
+    elif login_after.get('exists') is None:
         complete = False
         login_changed = False
     elif login_before.get('exists') is None:
@@ -504,11 +539,7 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
             'changed_during_scan': login_changed,
         },
         'observed_at': {'start': observed_start, 'end': observed_end},
-        'scope': {
-            'agy_processes': 'all_users',
-            'token_holders': f'uid:{uid_self}',
-            'observation_only': True,
-        },
+        'scope': scope,
         'gate': None,
         'login_account': None,
         'stale': None,
@@ -519,7 +550,7 @@ def _agy_processes_scan(*, proc_root=None, login_path=None, host_uid=None, inclu
 #   id=opc@census.agy_processes,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=The machine's quiet reading: every process named agy, whoever started it, and the login file's holders; never from the host's records.,
+#   comment=Full machine quiet: exact agy names across all users and no login-file holder; single-thread zombies hold no files, other unreadable host-user fd tables remain unknown.,
 # ]
 def agy_processes(*, proc_root=None, login_path=None, host_uid=None):
     """One pass over ``/proc/*/comm``, ``stat``, ``environ`` and host-user ``fd`` links (P2 §4.8.2 (a)).
@@ -527,7 +558,8 @@ def agy_processes(*, proc_root=None, login_path=None, host_uid=None):
     Pure detector: signals nothing and never reads the host's records. Answers ``verdict == 'yes'``
     (``quiet is True``) only when the scan is complete, no process of any user has exact program
     name ``agy``, no process of the host user holds the Neon login file open, and the login file's
-    identity did not change during the scan.
+    identity did not change during the scan. Single-thread zombies hold no open files;
+    every other unreadable host-user descriptor table keeps the holder proof unknown.
     """
     return _agy_processes_scan(proc_root=proc_root, login_path=login_path, host_uid=host_uid,
                                include_binding_hash=False)

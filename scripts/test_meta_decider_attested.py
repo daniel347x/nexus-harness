@@ -2,6 +2,7 @@
 import pytest
 
 from engine.meta import _close_fact, holds
+from engine.meta.feeds import double_card
 
 
 def test_decider_carries_attested():
@@ -16,16 +17,26 @@ def test_decider_carries_attested():
 
 
 def test_close_fact_keeps_card_decider_unchanged():
+    """P3 [ap:Y1I5DT] E2.1: the decider is read from the session's card (``facts.card1.close.decider``), a double's
+    ``decider`` field landing there; all three keys are carried unchanged."""
     proven = {"kind": "session", "ref": "cc-1", "attested": True}
-    row = {"backend": "claude", "facts": {"state": "exited", "owner": "gone", "decider": dict(proven)}}
+    row = {"backend": "claude", "facts": {"state": "exited", "owner": "gone",
+                                          "card1": double_card("cc-1", "claude", "gone", owner="gone",
+                                                               decider=dict(proven))}}
     assert _close_fact(row)["decider"] == proven              # all three keys, unchanged
     keeper = {"kind": "keeper", "ref": "role:inbox", "attested": False}
-    row = {"backend": "antigravity", "facts": {"owner": "gone", "occupied": False, "decider": dict(keeper)}}
+    row = {"backend": "antigravity", "facts": {"owner": "gone", "occupied": False,
+                                               "card1": double_card("agy-1", "neon", "gone", owner="gone",
+                                                                    absence_proved=True, decider=dict(keeper))}}
     assert _close_fact(row)["decider"] == keeper
     row = {"backend": "antigravity", "facts": {"owner": "gone", "occupied": False,
-                                                "decider": {"kind": "watch_seat", "ref": "item:3"}}}
+                                                "card1": double_card("agy-1", "neon", "gone", owner="gone",
+                                                                     absence_proved=True,
+                                                                     decider={"kind": "watch_seat", "ref": "item:3"})}}
     assert _close_fact(row)["decider"] == {"kind": "watch_seat", "ref": "item:3", "attested": False}   # none: false
     row = {"backend": "claude", "facts": {"owner": "gone", "close_reason": "collected"}}
     assert _close_fact(row)["decider"] == {"kind": "collector", "ref": "close_reason:collected", "attested": False}
-    row = {"backend": "claude", "facts": {"owner": "gone", "decider": {"kind": "dan", "ref": "x", "attested": "yes"}}}
+    row = {"backend": "claude", "facts": {"owner": "gone",
+                                          "card1": double_card("cc-1", "claude", "gone", owner="gone",
+                                                               decider={"kind": "dan", "ref": "x", "attested": "yes"})}}
     assert _close_fact(row)["decider"] == {"kind": "unknown", "ref": None, "attested": False}   # untyped: no decider

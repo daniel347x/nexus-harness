@@ -67,9 +67,16 @@ def test_one_unreadable_program_does_not_zero_owned_watches(watched_programs, si
 
 @pytest.mark.parametrize("sid", [C1, C2, W1], ids=["unreadable conductor", "readable conductor", "session owner"])
 def test_meta_host_rows_keep_the_same_owned_wait(watched_programs, sid):
+    # P3 E2.1: a host row's reading is its card/1 through rules' one table, with Program Core's watched claim beside it
+    # (facts.watched, the owner's count), never a second projection of its own
     meta, _board, _reads = watched_programs
-    host_row = meta_module._claude_row(meta.feeds["claude"].session(sid), store=meta.store, meta=meta)
-    assert host_row["phase"] == "waiting"
+    raw = {k: v for k, v in meta.feeds["claude"].cards[sid].items() if k != "_v"}
+    meta.feeds["claude"].put({**raw, "recency": T0 + 1})              # its card moved: the step reads it again
+    assert meta.step(T0 + 1)["errors"] == []
+    row = meta_module.index.session(meta.store, sid)
+    assert row["facts"]["watched"] == 1
+    assert meta_module.rules.reading(row["facts"]["card1"], watched=row["facts"]["watched"]) == "waiting"
+    assert meta.session(sid).state.value == meta.session(sid, fresh=True).state.value == "waiting"
     assert meta.sessions([C1, C2, W1], fresh=True)[sid].state.value == "waiting"
 
 
@@ -177,11 +184,11 @@ def test_meta_and_the_single_reader_call_the_owners_one_batch_seam(watched_progr
         return {C1: 3, C2: 2, W1: 4}
 
     monkeypatch.setattr(switchboard, "owned_watch_counts", counts)
-    assert not hasattr(meta_module, "_owned_watches")
+    assert not hasattr(meta_module, "_owned_watches") and not hasattr(meta_module, "_watch_counts")   # no copy in Meta
     assert switchboard.owned_watches(C1, store=meta.store, meta=meta) == 3
     assert seen == [{"store": meta.store, "meta": meta, "session": C1}]
     seen.clear()
-    assert meta_module._claude_row(meta.feeds["claude"].session(C1), store=meta.store, meta=meta)["phase"] == "waiting"
+    assert meta.session(C1, fresh=True).state.value == "waiting"      # one session's card: the reader narrowed to it
     assert seen == [{"store": meta.store, "meta": meta, "session": C1}]
     seen.clear()
     assert all(v.state.value == "waiting" for v in meta.sessions([C1, C2, W1], fresh=True).values())
@@ -194,7 +201,10 @@ def test_meta_and_the_single_reader_call_the_owners_one_batch_seam(watched_progr
         meta.feeds["claude"].put({**meta.feeds["claude"].session(sid), "recency": T0 + 1})
     assert meta.step(T0 + 1)["errors"] == []
     assert seen == [{"store": meta.store, "meta": meta}]
-    assert all(meta_module.index.session(meta.store, sid)["phase"] == "waiting" for sid in (C1, C2, W1))
+    rows = {sid: meta_module.index.session(meta.store, sid) for sid in (C1, C2, W1)}
+    assert {sid: row["facts"]["watched"] for sid, row in rows.items()} == {C1: 3, C2: 2, W1: 4}   # the owner's answer
+    assert all(meta_module.rules.reading(row["facts"]["card1"], watched=row["facts"]["watched"]) == "waiting"
+               for row in rows.values())
 
 
 def test_runtime_callers_keep_waiting_on_the_same_failed_program_answer(watched_programs, monkeypatch):

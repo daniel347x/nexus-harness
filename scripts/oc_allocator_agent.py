@@ -85,8 +85,11 @@ def status(*, now: float | None = None, state: dict | None = None, check_host: b
 
 def line(report: dict) -> str:
     """One line: the `oc.sh managers` Allocator: line and the text form of `status`."""
-    who = " ".join(x for x in (report.get("title"), report.get("session")) if x) or "none"
+    title, sid = report.get("title"), report.get("session")
+    who = f"{title} (role:{ROLE})" if title else (f"role:{ROLE}" if sid else "none")
     bits = [report["status"], who]
+    if sid:
+        bits.append(sid)
     if report.get("page"):
         bits.append(f"page {report['page']}")
     bits.append(report["reason"])

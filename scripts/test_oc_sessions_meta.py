@@ -153,3 +153,16 @@ def test_coverage_note_ignores_not_offered_and_still_warns_on_antigravity_silent
     _, _, _, cov_down = snapshot(meta_down)
     assert is_silent(cov_down["antigravity"]) and format_coverage(cov_down["antigravity"]).startswith("silent since ")
     assert S.coverage_note(cov_down).startswith("⚠️ Meta: antigravity silent since ")
+
+
+def test_delete_plan_accepts_attention_while_refusing_busy_waiting_and_unknown(snapshot):
+    """P3 E2.1 / Leg B Proposal 4: an attention session's turn has ended, so --delete accepts it; busy, waiting and
+    UNKNOWN stay refused."""
+    meta = meta_indexed(roots=ROOTS, opencode=SESSIONS)
+    progs, _, states, _ = snapshot(meta)
+    assert "attention" in S.DELETABLE
+    plans, refused = S.delete_plan(["ses_probe01"], SESSIONS, progs, {**states, "ses_probe01": "attention"})
+    assert [sid for sid, _, _ in plans] == ["ses_probe01"] and refused == []
+    for held_state in ("busy", "waiting", "UNKNOWN"):
+        plans, refused = S.delete_plan(["ses_probe01"], SESSIONS, progs, {**states, "ses_probe01": held_state})
+        assert plans == [] and "busy, waiting or UNKNOWN" in dict(refused)["ses_probe01"]

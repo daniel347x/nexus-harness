@@ -34,6 +34,7 @@ from .errors import (
     ACCOUNT_MISMATCH,
     ACCOUNT_NOT_EXPECTED,
     ACCOUNT_UNKNOWN,
+    EVENT_NOT_RETAINED,
     LOGIN_CHANGED,
     NEON_GATE_CLOSED,
     NOT_QUIET,
@@ -846,19 +847,6 @@ _IDLE_BLOCKER_DETAIL = {
     'account_unknown': 'the closed session has no stamped account',
     'unknown': 'native state is unknown',
 }
-
-
-def _origin_generation(generation, step, sources):
-    """Follow attach frontiers to the generation that first committed this step, including repeated resumes."""
-    seen = set()
-    while generation not in seen:
-        seen.add(generation)
-        source = sources.get(generation) or {}
-        prior, through = source.get('attached_from_generation'), source.get('attached_prior_last_step')
-        if type(prior) is not int or type(through) is not int or step > through:
-            break
-        generation = prior
-    return generation
 
 
 # @beacon[
@@ -3521,13 +3509,20 @@ class Runtime:
             'live': live,
         }
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime.neon_quiet,
+    #   slice_labels=opc-session-lifecycle,opc-neon-host,
+    #   kind=ast,
+    #   comment=Enriches machine quiet with host ownership and stale records; gate-open requests process-only scope, full quiet retains the login-holder proof and account read.,
+    # ]
     async def neon_quiet(self, *, include_login: bool = True) -> dict:
-        """Machine-wide quiet reading enriched with host witness/binding ownership, gate and stale records (§4.8.2 (a))."""
+        """Enrich full quiet, or gate-open's explicitly scoped process-only check (§4.8.2)."""
         scan = await asyncio.to_thread(
             census._agy_processes_scan,
             proc_root=self.proc_root,
             login_path=self.login_path,
             include_binding_hash=True,
+            include_login=include_login,
         )
         live_records = {}
         for sid, session in self.sessions.items():
@@ -4738,7 +4733,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, stamp turned_generation and attribute PreInvocation and Stop, raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together.,
+    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, stamp turned_generation and attribute PreInvocation and Stop, raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together; callback emission is separate from native acceptance.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         """Keep the existing response owner by keyed generation and raw SHA, and update open calls at tool hooks."""
@@ -5574,7 +5569,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch stored reads (state, list, changes, select, unbound context, inputs, events, tool_step, turn_reply, card, resolve, export_original) via agy_reads.answer without observation or clock changes; mutations (launch, fork, resume, load, hold, release, and decider-bearing close) await the ACP owner and card publication; routes neon_gate, drain and quota_read through the shared spawn lock. Native boundaries (hooks, generation-bound context) stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report.,
+    #   comment=Dispatch stored reads (state, list, changes, select, unbound context, inputs, events, tool_step, turn_reply, card, resolve, export_original) via agy_reads.answer without observation or clock changes; mutations (launch, fork, resume, load, hold, release, and decider-bearing close) await the ACP owner and card publication; routes neon_gate, drain and quota_read through the shared spawn lock. Native boundaries (hooks, generation-bound context) stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report. _hook_emitted for a generation N1.1 retired (its hook row gone, retired names it) answers emitted false with code event_not_retained and writes nothing.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence; stored reads including events and tool_step delegate to agy_reads.answer."""
@@ -5631,6 +5626,15 @@ class Runtime:
         if operation == '_hook_emitted':
             record = self.bound(params['execution_id'], params['generation'], params['binding'])
             hook = self.store.agy_get('hook', record['host_uuid'], params['callback_id'])
+            retired = record.get('retired') if isinstance(record.get('retired'), dict) else {}
+            if (hook is None and 'hook' in (retired.get('kinds') or ())
+                    and record['generation'] in (retired.get('generations') or ())):
+                # P4 rev 2.8 §6.1 N1.1: a late emit acknowledgement for a generation the closure point retired. Its
+                # hook row is gone (the payload stays in hooks.bin): a typed answer, nothing written, the callback
+                # process exits cleanly. Checked before the not-owned answer, which claims no retirement.
+                return {'emitted': False, 'code': EVENT_NOT_RETAINED, 'reason': EVENT_NOT_RETAINED,
+                        'generation': record['generation'],
+                        'detail': 'this generation was closed with proof and its hook rows are retired'}
             if hook is None or hook['instance_id'] != params['instance_id']:
                 return {'emitted': False, 'reason': 'this callback process does not own the retained response'}
             if hook['response_sha256'] != params['response_sha256']:

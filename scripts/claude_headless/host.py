@@ -2764,6 +2764,11 @@ class Host:
         self._n2_observations = None  # {'after', 'done'} once loaded from meta.observations_owner_pass
         self._n2_recovery_after, self._n2_recovery_next = None, 0.0
         self.n2_counts = {'duplicates_removed': 0, 'observations_removed': 0, 'recoveries_removed': 0}
+        # N1.1 (P4 rev 2.8 §6.1): the closure point's walk, in memory only (every slice selects by state, so a start
+        # begins again from the first execution): the owner cursor, the one execution in hand, each quiet execution's
+        # facts, and the store's (head, owed cards) when a whole walk deleted nothing and nothing moved during it.
+        self._n1_after, self._n1_walk, self._n1_quiet, self._n1_rest = '', None, {}, None
+        self._n1_cycle_deleted, self._n1_cycle_head = False, None
         self.rows_backfill_status = 'idle'
         self._ws_after = None
         self._ws_floor_scan = None
@@ -3693,7 +3698,7 @@ class Host:
     #   id=opc@Host.maintain_working_store,
     #   slice_labels=opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Bounded core working-store maintenance on the existing event loop (250-entry/20 ms cooperative slice budget across both discovery and retirement, deferred durability under group sync, yielding to live I/O): fetches bounded candidate/legacy pages from Projector link in file mode or own backend inline, advances resumable selection keys through empty skipped/retired pages without advancing past unprocessed or deferred entries, finishes active in_progress streams without clobbering same-sid state, persists within-origin inline row_parts cursors, honors forget precedence, runs N2's three once-only slices (maintain_once_slices: the stored duplicate observation_inventoried rows below the 01:13Z floor, forgotten sessions' observations, finished observer_recoveries past 30 days) and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
+    #   comment=Bounded core working-store maintenance on the existing event loop (250-entry/20 ms cooperative slice budget across both discovery and retirement, deferred durability under group sync, yielding to live I/O): fetches bounded candidate/legacy pages from Projector link in file mode or own backend inline, advances resumable selection keys through empty skipped/retired pages without advancing past unprocessed or deferred entries, finishes active in_progress streams without clobbering same-sid state, persists within-origin inline row_parts cursors, honors forget precedence, runs N1.1's closure point (closure_slice: a closed-with-proof generation's hook, hook_sha, delivered batch and responded control rows, with retired coverage, in at most half the remaining budget), then N2's three once-only slices (maintain_once_slices: the stored duplicate observation_inventoried rows below the 01:13Z floor, forgotten sessions' observations, finished observer_recoveries past 30 days) and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
     # ]
     async def maintain_working_store(self, *, limit=ROW_PAGE_EVENTS):
         """One bounded cooperative maintenance pass on the core event loop; never blocks startup or live I/O."""
@@ -3703,7 +3708,7 @@ class Host:
         deadline = self.monotonic() + (ROW_SLICE_MS / 1000.0)
         summary = {'events_removed': 0, 'legacy_deleted': 0, 'parts_removed': 0, 'parts_rewritten': 0,
                    'duplicates_removed': 0, 'observations_removed': 0, 'recoveries_removed': 0,
-                   'reclaimed_pages': 0, 'errors': []}
+                   'closure_removed': 0, 'reclaimed_pages': 0, 'errors': []}
 
         def apply_stream_floors(floors):
             if not floors:
@@ -3936,6 +3941,11 @@ class Host:
                                                   (cur_mid_sid, json.dumps(ws_cur, ensure_ascii=False, separators=(',', ':'))))
                     self._ws_parts_persisted = self._ws_parts_cursor
             if not self.stopping and self.monotonic() < deadline and not self.store.depth:
+                # N1.1's closure point, inside the same budget: at most half of what is left, so N2 and reclaim keep
+                # theirs while a backlog of closed generations drains.
+                now = self.monotonic()
+                await self.closure_slice(min(deadline, now + (deadline - now) / 2), summary)
+            if not self.stopping and self.monotonic() < deadline and not self.store.depth:
                 await self.maintain_once_slices(deadline, summary)  # N2's three slices, inside the same budget
             if not self.stopping and self.monotonic() < deadline and not self.store.depth:
                 if self.store.db.execute('PRAGMA freelist_count').fetchone()[0] > 0:
@@ -4053,6 +4063,120 @@ class Host:
             with store.deferred(), store.batch(defer_sync=True):
                 store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
                                  ('observations_owner_pass', json.dumps(state, separators=(',', ':'))))
+
+    # @beacon[
+    #   id=opc@Host.closure_slice,
+    #   slice_labels=opc-rows,opc-host-store,opc-stores,opc-neon-host,
+    #   kind=ast,
+    #   comment=N1.1's closure point (P4 rev 2.8 §6.1) inside maintain_working_store's budget: walk the executions holding hook, hook_sha, batch or control rows (primary-key skip-scan, wrapping cursor), read each one's bound from its current, not owed card (agy_reads.closure_bound), and in 64-row key windows delete the rows of generations at or below it: hook_sha with its hook row, hook, delivered batch, responded control. Never a pending batch, an unanswered or generation-less (permission) control row, an event, hooks.bin, or a kept kind. Each window is one transaction that first writes retired {generations, kinds} for a generation it does not list, through the resident session's own save or agy_put. Selects by state and never skips a listed generation; skips tombstones and forgets in progress; remembers quiet executions and a quiet store by their facts.,
+    # ]
+    async def closure_slice(self, deadline, summary):
+        """Bounded steps of P4 rev 2.8 §6.1 N1.1's closure point while ``deadline`` allows: one execution's rows at a
+        time, at most 64 rows examined per window and one transaction per window, never across an await. A walk
+        spans passes; every window reselects by state, so a crash between deletes, a late queued hook and a batch that
+        settles after the close are each taken by a later window. The bound read at a walk's start stays valid while
+        it runs: generations only grow and a closed one stays closed."""
+        store, db = self.store, self.store.db
+        if self.monotonic() >= deadline:
+            return
+        if self._n1_walk is None and self._n1_rest is not None and self._n1_rest == agy_reads.closure_head(db):
+            return  # the last whole walk deleted nothing, and no record write or card publication happened since
+        self._n1_rest = None
+        if self.projector is not None and self.syncer is not None:
+            await self.syncer.durable()  # file mode: as before any maintenance delete
+        while not self.stopping and self.monotonic() < deadline and not store.depth:
+            walk = self._n1_walk
+            if walk is None:
+                uid = agy_reads.closure_owner_after(db, self._n1_after)
+                if uid is None:  # a whole walk ended: the next one starts from the first execution
+                    head = agy_reads.closure_head(db)
+                    if not self._n1_cycle_deleted and self._n1_cycle_head == head:
+                        self._n1_rest = head  # quiet throughout, from its first execution to its last
+                    self._n1_cycle_head, self._n1_after, self._n1_cycle_deleted = head, '', False
+                    return
+                self._n1_after = uid
+                facts = agy_reads.closure_facts(db, uid)
+                if facts is not None and self._n1_quiet.get(uid) == facts:
+                    continue
+                label = 'agy-' + uid
+                if label in self.forget_queue or self.forget_current == label or uid in self.neon_reinstates:
+                    continue  # its forget, or its restore, owns its rows
+                closed = agy_reads.closure_bound(db, uid)
+                if closed is None or closed[0] < 1:  # not closed with proof, card not current, or a tombstone
+                    self._n1_quiet[uid] = facts
+                    continue
+                bound, record = closed
+                # Hook rows go with their hook_sha index row; an execution indexed since P2's H3.1 (hook_index) has
+                # every hook row indexed, so its hook bodies are walked only once it is wholly closed.
+                kinds = ['hook_sha', *(['hook'] if record.get('hook_index') != 1 or bound >= record['generation']
+                                       else []), 'batch', 'control']
+                walk = self._n1_walk = {'uid': uid, 'bound': bound, 'kinds': kinds, 'after': '', 'facts': facts,
+                                        'deleted': 0}
+            uid, bound, kind = walk['uid'], walk['bound'], walk['kinds'][0]
+            window = agy_reads.closure_window(db, kind, uid, walk['after'], 64)
+            if not window:
+                walk['kinds'].pop(0)
+                walk['after'] = ''
+                if not walk['kinds']:
+                    self._n1_walk = None
+                    if not walk['deleted']:
+                        self._n1_quiet[uid] = walk['facts']
+                continue
+            take = []
+            for key, generation, settled, callback_id in window:
+                if generation is None or generation > bound or not settled:
+                    continue  # an open generation, a pending batch, an unanswered or permission control row
+                take.append((kind, key, generation))
+                if kind == 'hook_sha' and isinstance(callback_id, str):
+                    hook_generation = agy_reads.record_generation(db, 'hook', uid, callback_id)
+                    if hook_generation is not None and hook_generation <= bound:
+                        take.append(('hook', callback_id, hook_generation))
+            if take:
+                deleted = self._closure_delete(uid, take)
+                if deleted is None:  # a tombstone now: its forget owns the rest
+                    self._n1_walk = None
+                    continue
+                walk['deleted'] += deleted
+                summary['closure_removed'] += deleted
+                self._n1_cycle_deleted = True
+            walk['after'] = window[-1][0]
+            if take:
+                await asyncio.sleep(0)  # yield to live I/O between transactions
+
+    def _closure_delete(self, uid, take):
+        """One closure transaction for execution ``uid``: ``take`` is ``[(kind, key, generation)]``. The record's own
+        writer first writes ``retired`` for a generation it does not yet list, in the same batch as the deletes, so a
+        delete never commits without its coverage: through the live record and the session's own save when it is
+        resident (its later saves carry it), else ``agy_put``. A failed write rolls the deletes back and leaves the live
+        record as it was. Answers the rows deleted, or None for a tombstone."""
+        store = self.store
+        runtime = getattr(self, 'antigravity', None)
+        session = runtime.sessions.get(uid) if runtime is not None else None
+        record = session.record if session is not None else store.agy_get('execution', uid)
+        if record is None or record.get('forgotten'):
+            return None
+        retired = record.get('retired')
+        listed = (retired.get('generations') if isinstance(retired, dict) else None) or []
+        coverage = {'generations': sorted({g for g in listed if type(g) is int} | {g for _, _, g in take}),
+                    'kinds': list(agy_reads.CLOSURE_KINDS)}
+        missing = object()
+        before = copy.deepcopy(record.get('retired', missing))
+        try:
+            with store.deferred(), store.batch(defer_sync=True):
+                if record.get('retired') != coverage:
+                    record['retired'] = coverage
+                    if session is not None:
+                        session.save()
+                    else:
+                        store.agy_put('execution', uid, record)
+                return store.agy_retire(uid, [(kind, key) for kind, key, _ in take])
+        except BaseException:
+            if session is not None:  # the coverage that did not commit is not believed
+                if before is missing:
+                    session.record.pop('retired', None)
+                else:
+                    session.record['retired'] = before
+            raise
 
     def resume_forgets(self):
         """After bind only: pending tombstones (the cards' forget_pending index while the Catalog serves), Neon
@@ -6788,7 +6912,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Create the shared core tick page before serve_parts and adopted catch-up, then bind the listener and release pending lifecycle work; own readiness supervision and rows with unchanged channel tail and Syncer ownership; stop parts before the page, drain admitted work on SIGTERM and preserve native processes on ordinary cancellation.,
+    #   comment=Create the shared core tick page before serve_parts and adopted catch-up, then bind the listener and release pending lifecycle work; own readiness supervision and rows with unchanged channel tail and Syncer ownership; stop parts before a final release_tick and the page, cancel collector and release tasks, drain admitted work on SIGTERM and preserve native processes on ordinary cancellation.,
     # ]
     async def serve(self):
         from . import close_task
@@ -6844,6 +6968,9 @@ class Host:
                 loop.remove_signal_handler(signal.SIGTERM)
                 signal.signal(signal.SIGTERM, prior_term)
             await asyncio.gather(*(part.stop() for part in reversed(self.serve_parts)), return_exceptions=True)  # socket closed
+            close_task.release_tick(self)
+            if getattr(self, 'antigravity', None) is not None:
+                close_task.release_tick(self.antigravity)
             if self.channel_tail_task is not None:
                 self.channel_tail_task.cancel()
                 await asyncio.gather(self.channel_tail_task, return_exceptions=True)
@@ -6872,7 +6999,11 @@ class Host:
             if self.rows_backfill_task is not None:
                 self.rows_backfill_task.cancel()
                 await asyncio.gather(self.rows_backfill_task, return_exceptions=True)
-            running = [task for task in self.collector.tasks.values() if not task.done()]
+            running = [task for task in (
+                *self.collector.tasks.values(),
+                *getattr(self, 'release_tasks', {}).values(),
+                *getattr(getattr(self, 'antigravity', None), 'release_tasks', {}).values(),
+            ) if not task.done()]
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)

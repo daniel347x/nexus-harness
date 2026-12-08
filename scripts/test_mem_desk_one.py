@@ -13,7 +13,7 @@ def test_one_ruling_lists_only_its_day_and_reads_only_its_file(cfg, draft, capsy
     original, calls = oc_desk.git, []
 
     def read(nexus, *argv, **kw):
-        calls.append(argv)
+        calls.append((argv, kw))
         return original(nexus, *argv, **kw)
 
     monkeypatch.setattr(oc_desk, "git", read)
@@ -23,8 +23,9 @@ def test_one_ruling_lists_only_its_day_and_reads_only_its_file(cfg, draft, capsy
     assert payload["since"] == "one" and payload["id"] == "DR-20261202-001" and payload["count"] == 1
     assert payload["rulings"] == [oc_desk.formats.parse_ruling_file(original(cfg["nexus_data"], "show", "HEAD:" + first))]
     assert payload["unreadable"] == []
-    assert calls[0] == ("ls-tree", "-r", "--name-only", "HEAD", "--", "memory/rulings/2026/12/02/")
-    assert len(calls) == 2 and calls[1][0] == "show" and "DR-20261202-001--" in calls[1][1]
+    assert calls[0][0] == ("ls-tree", "-r", "-z", "HEAD", "--", "memory/rulings/2026/12/02")
+    assert len(calls) == 2 and calls[1][0] == ("cat-file", "--batch")
+    assert len(calls[1][1]["input_bytes"].splitlines()) == 1
     assert original(cfg["nexus_data"], "rev-parse", "HEAD") == before
 
 

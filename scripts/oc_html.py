@@ -48,6 +48,7 @@ import oc_export_layout as L
 import phone_links_server
 import program_cards
 from program_cards import ProgramCards
+from published_source import stable_entry
 
 HERE = Path(__file__).resolve().parent
 NAME_CHARS = 60
@@ -479,7 +480,7 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the human-kind report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, populates the optional structured receipt (report.id, report.folder, report.start argv), and prints the five lines. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
+#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the human-kind report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, populates the optional structured receipt (report.id, report.folder, report.start argv), and prints the five lines resolving oc_seat.sh and oc.sh via published_source.stable_entry. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
                       reuse=None, by=None, clock=time.time, receipt_out: dict | None = None) -> list[str]:
@@ -555,9 +556,11 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
     await _call(wf, 'node', 'edit', {'node_handle': f'[ap:{ident}]', 'note': note, 'diff': 'none'})
     cards = await _card_lines(wf, programs, {'id': ident, 'name': _name_of(page_title) or name,
                                              'since': f'{L.eastern(now):%H:%M}'})
-    seat = f'bash {HERE / "oc_seat.sh"} quick --agent {WRITER_AGENT} --socket "[ap:{ident}]"'
+    seat_sh = stable_entry('scripts/oc_seat.sh', origin=__file__)
+    oc_sh = stable_entry('scripts/oc.sh', origin=__file__)
+    seat = f'bash {seat_sh} quick --agent {WRITER_AGENT} --socket "[ap:{ident}]"'
     seat += f' --program "[ap:{home["core"]}]" --no-map' if home['state'] == 'live' else ''
-    start_argv = ['bash', str(HERE / 'oc_seat.sh'), 'quick', '--agent', WRITER_AGENT, '--socket', f'[ap:{ident}]']
+    start_argv = ['bash', str(seat_sh), 'quick', '--agent', WRITER_AGENT, '--socket', f'[ap:{ident}]']
     if home['state'] == 'live':
         start_argv += ['--program', f'[ap:{home["core"]}]', '--no-map']
     start_argv += ['--row', 'RESEARCH.explain', '--no-wait']
@@ -570,7 +573,7 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
     lines += [f'🖼️ report [ap:{ident}] · {_name_of(page_title) or name} · being written',
               f'folder   {folder}', f'address  {address}',
               f'start    {seat} --row RESEARCH.explain --no-wait',
-              f'land     bash {HERE / "oc.sh"} html land "[ap:{ident}]"']
+              f'land     bash {oc_sh} html land "[ap:{ident}]"']
     return lines + [line for line in cards if line.startswith('⚠️')]
 
 
@@ -858,11 +861,11 @@ async def link_human(wf, page: str, line: str, ident: str) -> str:
 #   id=oc-html@land_report,
 #   slice_labels=opc-html-report,opc-basic,opc-export,
 #   kind=ast,
-#   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); writes or removes lead.json and commits through commit_artifact under the export's writer.lock (oc_export.acquire: a try every 2 s, up to 120 s; Busy warns to land again and the page can still be marked landed with no commit). Marks the head landed or updated and adds Result unless read_landing already sees a current Result; frozen or archived pages stay untouched. Updates live cards and writable human pages and checks the address; identical repeated landings repeat nothing.,
+#   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); submits a durable S10.2 artifact request carrying lead.json bytes (or removal) through MemoryWriter so lead.json is written and committed only under Repo.foreground() writer.lock (timeout raises Queued -> exit 4 with the request standing). Marks the head landed or updated and adds Result unless read_landing already sees a current Result; frozen or archived pages stay untouched. Updates live cards and writable human pages and checks the address; identical repeated landings repeat nothing.,
 # ]
 async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, clock=time.time,
-                      lock_wait=120.0) -> list[str]:
-    """Land one report and its lead.json; check and desk-lead refusals precede every write."""
+                      lock_wait=120.0, state_dir: Path | None = None) -> list[str]:
+    """Land one report and its lead.json via durable artifact request; check and desk-lead refusals precede every write."""
     match = AP.fullmatch(_ap(ident))
     if not match:
         raise Refused('land takes the report\'s [ap:ID]')
@@ -902,36 +905,51 @@ async def land_report(wf, ident: str, *, name=None, human=(), also=(), by=None, 
                                                                       'git_none': False}
     programs, also_cores = await _programs(wf, home, _merge(head.get('also') or [], [_ap(a) for a in also]))
     out = [line, *(f'⚠️ {w}' for w in warnings)]
-    sidecar = folder / 'lead.json'
-    if lead_reason:
-        sidecar.unlink(missing_ok=True)
-    else:
-        sha = hashlib.sha256(raw).hexdigest()
-        try:
-            old_lead = json.loads(sidecar.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            old_lead = None
-        if not isinstance(old_lead, dict) or old_lead.get('sha256') != sha or old_lead.get('markdown') != md:
-            data = {'schema': 1, 'markdown': md, 'chars': len(md), 'sha256': sha,
-                    'at': datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
-            exporter.repo.write(sidecar.relative_to(exporter.repo.path).as_posix(),
-                                (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
-    # The commit: the folder's file as Dan reads it, in Git at once.
+    lead_sha = None if lead_reason else hashlib.sha256(raw).hexdigest()
+    lead_bytes = None
+    if not lead_reason:
+        data = {'schema': 1, 'markdown': md, 'chars': len(md), 'sha256': lead_sha,
+                'at': datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+        lead_bytes = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
+    # The commit: lead.json rides the durable artifact request and is written ONLY under writer.lock.
     commit = None
     if home.get('git_none'):
-        out.append(f"commit   none: [ap:{home['core']}] carries #git--none")
-    else:
-        try:
-            oc_export.acquire(exporter.repo, lock_wait)
-        except oc_export.Busy:
-            out.append('⚠️ commit   nexus-data is busy: run land again to commit it' + (
-                " (the program's next export also takes it)" if home['state'] == 'live' else ''))
+        sidecar = folder / 'lead.json'
+        if lead_reason:
+            sidecar.unlink(missing_ok=True)
         else:
             try:
-                commit = exporter.commit_artifact(folder, title=title, reason=f'oc.sh html land [ap:{ident}]')
-            finally:
-                exporter.repo.unlock()
-            out.append(f'commit   {commit[:12]}' if commit else 'commit   none: nothing changed since the last one')
+                old_lead = json.loads(sidecar.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                old_lead = None
+            if not isinstance(old_lead, dict) or old_lead.get('sha256') != lead_sha or old_lead.get('markdown') != md:
+                exporter.repo.write(sidecar.relative_to(exporter.repo.path).as_posix(), lead_bytes.encode('utf-8'))
+        out.append(f"commit   none: [ap:{home['core']}] carries #git--none")
+    else:
+        from memory.gitwriter import MemoryWriter
+        mem_state = (Path(state_dir) if state_dir is not None
+                     else oc_export._memory_state_for_repo(exporter.repo)
+                     or (exporter.repo.path.parent / 'memory-state'))
+        rel_folder = folder.resolve().relative_to(exporter.repo.path.resolve()).as_posix()
+        mw = MemoryWriter(exporter.repo.path, mem_state)
+        req = mw.submit(
+            'artifact',
+            f'artifact:{ident}',
+            {
+                'folder': rel_folder,
+                'ident': ident,
+                'title': title,
+                'reason': f'oc.sh html land [ap:{ident}]',
+                'lead_action': 'remove' if lead_reason else 'write',
+                'lead_bytes': lead_bytes,
+                'lead_sha256': lead_sha,
+                'lead_markdown': md,
+            },
+        )
+        done = mw.complete(req['id'], wait_s=lock_wait)
+        raw_commit = done.get('commit')
+        commit = None if raw_commit in (None, 'noop') else raw_commit
+        out.append(f'commit   {commit[:12]}' if commit else 'commit   none: nothing changed since the last one')
     # The report page: landed (or updated); its name; a one-line Result when it has none.
     pending = not head.get('landed') or bool(head.get('since'))
     renamed = bool(new_name) and new_name != _name_of(page_title)
@@ -1018,11 +1036,17 @@ async def _run(args, receipt_out: dict | None = None) -> list[str]:
 
 def main(argv=None) -> int:
     import oc_receipt
+    from memory.gitwriter import Queued
     args = parser().parse_args(argv)
     want_json = bool(getattr(args, 'json', False))
     receipt_out: dict = {}
     try:
         lines = asyncio.run(_run(args, receipt_out=receipt_out if want_json else None))
+    except Queued as queued:
+        print(f'queued · {queued.identity}', flush=True)
+        if want_json:
+            oc_receipt.emit_receipt('queued', request_id=queued.request_id, identity=queued.identity)
+        return 4
     except Refused as error:
         print(f'❌ {error}', file=sys.stderr, flush=True)
         if want_json:

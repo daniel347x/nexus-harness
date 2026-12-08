@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>💾 Backup warning: desktop title-bar item + overlay and phone /m header box, inert transport</title>
+<!doctype html><meta charset="utf-8"><title>💾 Backup warning: desktop title-bar overlay and phone warning strip, inert transport</title>
 <style>body{margin:0}iframe{border:0;display:block}pre{white-space:pre-wrap}</style>
 <iframe id="desktop" title="the desktop header (index.html's header with #pane-toggles)" style="width:1100px;height:360px"></iframe>
 <iframe id="phone" title="the phone's #m-top (m.html), 390 px" style="width:390px;height:400px"></iframe>
@@ -31,16 +31,22 @@
     fx.errors.push('No real transport permitted: '+url);throw new Error('No real transport permitted: '+url);
   };
   const page=side=>'<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="'+S+(side==='phone'?'m.css':'style.css')+'">'+
-    '<link rel="stylesheet" href="'+S+'account-switch.css"></head>'+
+    '<link rel="stylesheet" href="'+S+'account-switch.css">'+
+    (side==='phone'?'<link rel="stylesheet" href="'+S+'phone-warning-stack.css">':'')+'</head>'+
     '<body>'+
-    (side==='phone'?'<header id="m-top" style="display:flex;flex-wrap:wrap"><div class="m-top-nav">Chat Programs</div>':
+    (side==='phone'?'<header id="m-top"><div class="m-top-nav">Chat Programs</div>'+
+      '<section class="phone-warning-stack" data-phone-warning-stack hidden>'+
+      '<button class="phone-warning-toggle" data-phone-warning-toggle type="button" aria-controls="m-warning-list" aria-expanded="false" hidden></button>'+
+      '<div id="m-warning-list" class="phone-warning-list" data-phone-warning-list>':
       '<header><div class="title">🎙️ Manager App</div><span id="pane-toggles" class="pane-toggles"><button type="button" class="mini" aria-pressed="true">✎ Dictation</button><button type="button" class="mini" aria-pressed="true">⚙ Tool</button><button type="button" class="mini" aria-pressed="true">☰ Programs</button><button type="button" class="mini" aria-pressed="true">💬 Conversation</button></span><button id="status-history" type="button" class="mini" style="margin-left:auto">Status</button><button id="usage-toggle" type="button" class="mini">Usage</button><button id="help-open" type="button" class="mini">❓ Help</button>')+
-    '<div class="claude-login-header" data-claude-login-header hidden></div></header><main id="main">the page</main>'+
+    '<div class="claude-login-header" data-claude-login-header hidden></div>'+
+    (side==='phone'?'</div></section>':'')+'</header><main id="main">the page</main>'+
     '<script>const fx=parent.bwFixture;addEventListener("error",e=>fx.errors.push("'+side+': "+e.message));'+
     'addEventListener("unhandledrejection",e=>fx.errors.push("'+side+': "+String(e.reason)));'+
     'Date.now=()=>fx.now;window.fetch=url=>fx.fetch("'+side+'",String(url));'+
     'window.setInterval=(fn,ms)=>{fx.polls["'+side+'"]={fn,ms};return 1;};<\/script>'+
-    '<script src="'+S+'backup-warning.js"><\/script></body></html>';
+    '<script src="'+S+'backup-warning.js"><\/script>'+
+    (side==='phone'?'<script src="'+S+'phone-warning-stack.js"><\/script>':'')+'</body></html>';
   const load=async side=>{const f=document.getElementById(side);await new Promise(r=>{f.onload=r;f.srcdoc=page(side);});return f.contentWindow;};
   const minute=async(side,body,at)=>{fx.body=body;fx.now=at;await fx.polls[side].fn();await sleep(10);};
 
@@ -115,7 +121,16 @@
     check('phone: red for four minutes shows no box',box().hidden);
     await minute(side,RED,start+5*MIN);
     const row=box().querySelector('.claude-login-warning');
-    check('phone: red for five unbroken minutes shows the full box',!box().hidden&&!!row&&w.getComputedStyle(box()).display!=='none');
+    const root=d.querySelector('[data-phone-warning-stack]'),btn=d.querySelector('[data-phone-warning-toggle]');
+    const header=d.getElementById('m-top'),main=d.getElementById('main');
+    const headerH=header.getBoundingClientRect().height,mainTop=main.getBoundingClientRect().top;
+    check('phone: red for five unbroken minutes shows one amber warning strip, not the card',
+      !box().hidden&&!!row&&!root.hidden&&btn.textContent==='⚠️ 1 warning ▾'&&
+      root.getBoundingClientRect().height<=40&&row.getClientRects().length===0);
+    btn.click();
+    check('phone: the strip opens the original card in an overlay without moving the panes',
+      row.getClientRects().length>0&&w.getComputedStyle(d.getElementById('m-warning-list')).position==='fixed'&&
+      header.getBoundingClientRect().height===headerH&&main.getBoundingClientRect().top===mainTop);
     const text=box().textContent;
     check('phone: it says what is wrong, "and 1 more" and the one command ['+text.slice(0,160)+'…]',/WSL backup needs attention/.test(text)&&
       /No good backup run since/.test(text)&&/alarm is latched.*oc\.sh backup ack/.test(text)&&/and 1 more/.test(text)&&
@@ -126,7 +141,8 @@
     await minute(side,FAILED,start+6*MIN);
     check('phone: one failed read does not hide a real problem',!box().hidden);
     await minute(side,GREEN,start+7*MIN);
-    check('phone: quiet again at the first good reading',box().hidden&&box().children.length===0);
+    check('phone: quiet again at the first good reading, with no remaining strip or overlay',
+      box().hidden&&box().children.length===0&&root.hidden&&root.dataset.expanded==='false');
     check('phone: only GET /api/backup/status was asked, and no page error',fx.asked.filter(([s])=>s===side).every(([,u])=>u==='/api/backup/status')&&
       fx.errors.length===0);
   });

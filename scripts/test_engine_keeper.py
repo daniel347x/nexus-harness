@@ -394,35 +394,33 @@ IDLE_ON_A_BACKGROUND_TASK = {"owner": "host", "state": "ready", "generation": 3,
                              "native_state_required": True}   # the host's record of a turn ended on a background task
 
 
-def scripted_host(record: dict, receipts: dict | None = None):
-    """The host's Catalog in memory, a session's phase read the production way (feeds.HostClaude.phase: the one turn
-    end, seat_turn.turn_end, through the pass's host connection: the host's `state` record, the newest input's
-    `receipt` when it is not busy, idle with background tasks waiting, an error the host recorded attention) over the
-    record a test scripts. ``receipts`` by input uuid: the receipt the host answers, None for none, or the exception
-    it answers with; a list answers its items in turn, its last for every later read; an input not named has a
-    receipt whose turn ended cleanly."""
-    from engine.meta.feeds import HostClaude, MemoryClaude
-
-    def call(verb, **kw):
-        if verb == "state":
-            return dict(record)
-        if verb != "receipt":
-            pytest.fail(f"host verb {verb}")
-        found = (receipts or {}).get(kw["message_uuid"], turn_receipt(CLEAN, mid=kw["message_uuid"]))
-        if isinstance(found, list):
-            found = found.pop(0) if len(found) > 1 else found[0]
-        if isinstance(found, Exception):
-            raise found
-        return found
+def scripted_host(record: dict):
+    """The host's Catalog in memory, its session's card written the production way (P3 [ap:Y1I5DT] E2.1: Meta reads
+    ``card/1``, never a phase). The card is ``claude_headless.card_writer.claude_card`` over the record a test scripts
+    (one turn idle on its background tasks reads waiting, its archive gone), laid under the card the double writes; a
+    turn in progress — the double's ``busy``, the test's "its turn is running" — reads running; a turn end the record
+    cannot state (an error its receipt carried) is scripted on the double's card (``records[sid]``: its ``phase``, its
+    ``error`` as the card's fault), the host's own writer's job. The receipt stamps its inputs carry are still the
+    host's (``take_input``)."""
+    from claude_headless.card_writer import claude_card
+    from engine.meta.feeds import MemoryClaude, double_card
+    scripted = dict(record)
 
     class ScriptedHost(MemoryClaude):
-        def __init__(self):
-            super().__init__()
-            self.host = HostClaude()
-            self.host._call = call
-
-        def phase(self, sid):
-            return self.host.phase(sid)
+        def _row(self, card):
+            body = {k: v for k, v in card.items() if k != "_v"}
+            held = {**scripted, **body, "execution_id": card["id"]}   # its record, the card's own written facts over
+            state = self.records.get(card["id"]) or {}
+            if card.get("busy"):                              # a turn in progress: the card says so
+                card1 = double_card(card["id"], "claude", "running", owner=held.get("owner"), identity=held)
+            elif state.get("phase"):                          # its scripted turn end (an error its receipt carried)
+                card1 = double_card(card["id"], "claude", state["phase"], owner=held.get("owner"),
+                                    labels=held.get("labels"), identity=held, error=state.get("error"))
+            else:                                             # the host's own writer over its record
+                card1 = claude_card(held, live=(int(held.get("owner") in ("host", "draining")), None, 0, None))
+            return {**body, "card1": card1, "card": {**body, "card1": card1}, "version": card["_v"],
+                    "record_rowid": card["_v"], "session_rowid": card["_v"],
+                    "resident": 0 if held.get("owner") == "gone" else 1, "settled_at": None}
     return ScriptedHost()
 
 
@@ -732,6 +730,9 @@ PROMPT_TOO_LONG = {"subtype": "success", "is_error": True, "result": "Prompt is 
 ENDED_ON_U2 = {**ENDED_DONE, "last_input_uuid": "u2"}   # the host's record: the turn on its newest input, u2, ended
 ESCALATED = ("1 pending escalation(s) awaiting a disposition (a follow-up is still accepted and records them on its "
              "receipt)")   # the Claude adapter's own line (oc_claude._seat_phase) for an error the host escalated
+# The OpenCode error in the card's words (the card's fault detail, part 1's read of the turn's newest error)
+OC_ERROR = ("provider.invalid-request: gRPC error: Failed to start sampling: [input_too_large] The prompt is too "
+            "long for this model's context window (501974 tokens > 500000 tokens)")
 
 
 INTERRUPTED = {"subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_streaming",
@@ -754,18 +755,28 @@ def transcript(start: float, error: dict | None = None, outcome: str | None = No
                     **({"error": dict(error)} if error else {}))]
 
 
+def opencode_card_world(monkeypatch, ends):
+    """OpenCode's API faked at its edge (``oc_client``'s reads, which the server's card writer makes): one session in
+    /work whose history is ``ends`` (oldest first, as the transcript helper builds it), an empty inbox and no shell."""
+    import oc_client
+    monkeypatch.setattr(oc_client, "oc_session", lambda sid: {"id": OC, "location": {"directory": "/work"}})
+    monkeypatch.setattr(oc_client, "oc_get", lambda path, timeout=None: {})    # the active map: nothing runs
+    monkeypatch.setattr(oc_client, "oc_inbox", lambda sid: [])
+    monkeypatch.setattr(oc_client, "oc_recent_messages",
+                        lambda sid, n=20, **kw: [dict(m) for m in reversed(list(ends))][:n])   # newest first
+    monkeypatch.setattr(oc_client, "oc_running_shells", lambda **kw: {})
+
+
 def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str, ends, waited_on: bool = False,
                                       later: int = 0):
     """A keeper process on a memory store with a real Switchboard (each pass: Meta.step, then Switchboard.step): one
     watched Conductor of a quick program, started on its launch, takes a message from inside its program (cause peer,
-    as [ap:FEJ9TL]-004's last input was) and ends its turn as ``ends`` scripts it, read by its backend's production
-    phase reader, the one turn end (seat_turn.turn_end): OpenCode's ServerOpenCode.phase, the server's API faked at
-    its edge (``ends``: the messages); Claude's HostClaude.phase over the host's record and receipts (``ends``:
-    {record, receipts}). Every ring through the inbox's real ring, with the shipped table; ``waited_on``: the Manager's
-    mark that Dan waits on the program stands; ``later``: more passes, each a handover grace after the last.
-    → (seats, rings)."""
+    as [ap:FEJ9TL]-004's last input was) and ends its turn as ``ends`` scripts it on its card (P3 [ap:Y1I5DT] E2.1):
+    OpenCode's transcript through the server's own card writer, ``ServerOpenCode.card``, at its API's edge; Claude's
+    ``{record, card}`` — its card at the turn end (``phase``, its ``error``), and ``then``: the card its writer writes
+    later. Every ring through the inbox's real ring, with the shipped table; ``waited_on``: the Manager's mark that Dan
+    waits on the program stands; ``later``: more passes, each a handover grace after the last. → (seats, rings)."""
     import oc_inbox_agent as ia
-    import oc_seat
     from engine.meta.feeds import MemoryOpenCode, ServerOpenCode
     from engine.seats import policy
     from engine.switchboard import watches as W
@@ -779,12 +790,11 @@ def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str,
         policy.wait_on(s.store, PROG, by="Manager-Session-348", now=start - 3600)
     feeds = memory_feeds()
     if claude:
-        feeds["claude"] = scripted_host(ends["record"], ends["receipts"])
+        feeds["claude"] = scripted_host(ends["record"])
     else:
-        from test_oc_doorbell import shell_world
-        shell_world(monkeypatch, shells=[])                   # idle on the server, no shell of its own running
-        monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [dict(m) for m in ends])
-        monkeypatch.setattr(MemoryOpenCode, "phase", lambda self, sid: ServerOpenCode().phase(sid))
+        opencode_card_world(monkeypatch, ends)                # idle on the server, no shell of its own running
+        monkeypatch.setattr(MemoryOpenCode, "card", lambda self, sid, **kw: ServerOpenCode().card(
+            sid, session=None, **{k: v for k, v in kw.items() if k != "session"}))
     feeds["records"].roots[PROG] = {"name": f"{PROG} ⚡ QUICK · Demo #prog", "id": "root-demo",
                                     "note": QUICK.format(state="working", more=""), "registry": [row(1, target)],
                                     "children": []}
@@ -814,6 +824,8 @@ def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str,
         server.write(session(target, PROG, start - 10, start + 30))
     k.run_pass(start + 30)                                    # a message from inside its program, while it works
     if claude:
+        if ends.get("card"):
+            host.records[target] = dict(ends["card"])         # the card its writer writes at the turn end
         host.put({**host.session(target), "busy": False})
     else:
         server.busy.discard(target)
@@ -821,6 +833,9 @@ def a_conductor_after_a_peers_message(monkeypatch, start: float, *, target: str,
     k.run_pass(start + 60)                                    # its turn ends
     k.run_pass(start + 60 + W.HANDOVER_GRACE + 1)             # a Conductor's turn end waits out the handover grace
     for n in range(2, later + 2):
+        if claude and ends.get("then"):                       # its writer's next card: how the turn ended, read now
+            host.records[target] = dict(ends["then"])
+            host.put({**host.session(target), "busy": False})
         k.run_pass(start + 60 + n * (W.HANDOVER_GRACE + 1))
     return s, rings
 
@@ -835,29 +850,27 @@ def told(s) -> tuple[list, list]:
 
 @pytest.mark.parametrize("target, ends, reasons", [
     pytest.param(OC, transcript(T0, INPUT_TOO_LARGE),
-                 ["its turn ended on an error: provider.invalid-request: gRPC error: Failed to start sampling: "
-                  "[input_too_large] The prompt is too long for this model's context window (501974 tokens > 500000 "
-                  "tokens)"], id="opencode: the live event, a provider's refusal (input_too_large)"),
-    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": turn_receipt(PROMPT_TOO_LONG)}},
-                 ["its turn ended on an error (context): Prompt is too long"],
+                 ["the last episode failed", f"terminal_error: {OC_ERROR}"],
+                 id="opencode: the live event, a provider's refusal (input_too_large)"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "card": {"phase": "failed", "error": "Prompt is too long"}},
+                 ["the last episode failed", "terminal_error: Prompt is too long"],
                  id="claude: its newest input's result is_error, Prompt is too long"),
-    pytest.param(COND, {"record": {**ENDED_ON_U2, "last_result_cursor": "host-1:90",
-                                   "last_synthetic_result": {**PROMPT_TOO_LONG, "origin": {"kind": "task-notification"},
-                                                             "cursor": "host-1:90"}},
-                        "receipts": {"u2": turn_receipt(CLEAN)}},
-                 ["its turn ended on an error (context): Prompt is too long"],
-                 id="claude: a background-task wake-up's turn (on no receipt) ended on the error"),
-    pytest.param(COND, {"record": {**ENDED_ON_U2, "pending_escalations": ["incident-1"]},
-                        "receipts": {"u2": turn_receipt(PROMPT_TOO_LONG)}},
-                 [ESCALATED, "its turn ended on an error (context): Prompt is too long"],
-                 id="claude: the host escalated it (attention already): the error is named after its own line"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "card": {"phase": "failed", "error": "Prompt is too long"}},
+                 ["the last episode failed", "terminal_error: Prompt is too long"],
+                 id="claude: a background-task wake-up's turn (on no receipt): its writer's card is the same"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "card": {"phase": "failed", "error": "Prompt is too long"}},
+                 ["the last episode failed", "terminal_error: Prompt is too long"],
+                 id="claude: the host escalated it: its card is the same (the escalation line is the host's own)"),
 ])
 def test_a_turn_that_ended_on_an_error_is_failed_and_rings_through_a_real_keeper(monkeypatch, target, ends, reasons):
     """[ap:SWMJNK] through the real path ([ap:RVDI86]): a Conductor took a message from inside its program (cause
-    peer) and its turn ended on an error, so every later input fails the same way: a stop without a next step. Meta's
-    turn end is failed with the error as its reason, never done; the watch rings it as needing attention (seat.failed;
-    the batch, for a program nobody waits on), never seat.rested. The live event ([ap:FEJ9TL]-004, 10:07:59 UTC)
-    replayed: it was done, then rested, log only, and nothing rang for 45 minutes."""
+    peer) and its turn ended on an error, so every later input fails the same way: a stop without a next step. P3
+    [ap:Y1I5DT] E2.1: Meta reads the session's card — the error is the card's failed episode and its fault (part 1's
+    read), never a receipt Meta reads itself — so the turn end is failed, never done; the watch rings it as needing
+    attention (seat.failed; the batch, for a program nobody waits on), never seat.rested. The live event ([ap:FEJ9TL]-004,
+    10:07:59 UTC) replayed: it was done, then rested, log only, and nothing rang for 45 minutes. A Claude case whose
+    receipt carried the error, whose wake-up read no receipt, and whose host escalated it now reach Meta as the same
+    card: how the host got there is its writer's, and Meta tells all three alike."""
     import oc_inbox_agent as ia
     s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=target, ends=ends)
     ended, verdicts = told(s)
@@ -872,12 +885,14 @@ def test_a_turn_that_ended_on_an_error_is_failed_and_rings_through_a_real_keeper
 
 @pytest.mark.parametrize("target, ends", [
     pytest.param(OC, transcript(T0), id="opencode: a clean turn"),
-    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": turn_receipt(CLEAN)}}, id="claude: a clean turn"),
-    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": None}}, id="claude: the host has no receipt"),
+    pytest.param(COND, {"record": ENDED_ON_U2}, id="claude: a clean turn"),
+    pytest.param(COND, {"record": ENDED_ON_U2},
+                 id="claude: the host has no receipt (the card cannot tell: the record's own done)"),
 ])
 def test_a_clean_turn_after_a_peers_message_rests(monkeypatch, target, ends):
     """RT unchanged ([ap:5IBD5M]): a turn that ended cleanly after a message from inside its program rests, logged and
-    never rung; a newest input with no receipt leaves the turn end as the record reads it."""
+    never rung; P3 [ap:Y1I5DT] E2.1: the card says done — a newest input with no receipt leaves the episode's outcome
+    unknown on the card, which still reads done, never attention."""
     import oc_inbox_agent as ia
     s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=target, ends=ends)
     ended, verdicts = told(s)
@@ -886,17 +901,16 @@ def test_a_clean_turn_after_a_peers_message_rests(monkeypatch, target, ends):
 
 
 def test_an_unread_receipt_decides_nothing_until_it_reads(monkeypatch):
-    """UNKNOWN decides nothing, never attention from doubt, and never a clean end either (R10 [ap:AFOLBN], one reader
-    for both backends; the Conductor's reading, [ap:NQMFIO]): while the host answers the record but not its newest
-    input's receipt, how the turn ended is not known, so Meta records no turn end and reads it again each pass, as
-    `oc.sh wait` reads it UNKNOWN; once the receipt reads clean, the turn rests."""
+    """UNKNOWN decides nothing, never attention from doubt, and never a clean end either (R10 [ap:AFOLBN]; the
+    Conductor's reading, [ap:NQMFIO]), re-expressed on card/1 (P3 [ap:Y1I5DT] E2.1): the host's writer reads the
+    newest input's receipt; while it cannot, its card reads unknown, so Meta records no turn end and reads it again
+    each pass, as `oc.sh wait` reads it UNKNOWN; once the writer's next card says how the turn ended, it rests."""
     import oc_inbox_agent as ia
-    unreadable = ConnectionError("the host is restarting")
     s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=COND, later=0, ends={
-        "record": ENDED_ON_U2, "receipts": {"u2": [unreadable, unreadable, unreadable]}})
+        "record": ENDED_ON_U2, "card": {"phase": "unknown"}, "then": {"phase": "done"}})
     assert told(s) == ([], []) and rings == []                              # unread at the turn end and the pass after
     s, rings = a_conductor_after_a_peers_message(monkeypatch, T0, target=COND, later=2, ends={
-        "record": ENDED_ON_U2, "receipts": {"u2": [unreadable, unreadable, turn_receipt(CLEAN)]}})
+        "record": ENDED_ON_U2, "card": {"phase": "unknown"}, "then": {"phase": "done"}})
     ended, verdicts = told(s)
     assert ended == [("done", [])] and verdicts == [("seat.rested", "peer", "log only")]
     assert rings == [] and ia.load()["items"] == {}
@@ -905,9 +919,9 @@ def test_an_unread_receipt_decides_nothing_until_it_reads(monkeypatch):
 @pytest.mark.parametrize("target, ends, waited_on, phase, verdict", [
     pytest.param(OC, transcript(T0, INPUT_TOO_LARGE), True, "failed", ("seat.failed", "peer", "at once"),
                  id="opencode: the live error, Dan waits on its program: at once"),
-    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": turn_receipt(PROMPT_TOO_LONG)}}, True, "failed",
-                 ("seat.failed", "peer", "at once"), id="claude: Prompt is too long, waited on: at once"),
-    pytest.param(COND, {"record": ENDED_ON_U2, "receipts": {"u2": turn_receipt(INTERRUPTED)}}, True, "attention",
+    pytest.param(COND, {"record": ENDED_ON_U2, "card": {"phase": "failed", "error": "Prompt is too long"}}, True,
+                 "failed", ("seat.failed", "peer", "at once"), id="claude: Prompt is too long, waited on: at once"),
+    pytest.param(COND, {"record": ENDED_ON_U2, "card": {"phase": "attention"}}, True, "attention",
                  ("seat.stalled", "peer", "batch"), id="claude: an authorized interrupt, waited on: the batch"),
     pytest.param(OC, transcript(T0, ABORTED, outcome="interrupted"), True, "attention",
                  ("seat.stalled", "peer", "batch"), id="opencode: a turn OpenCode says was interrupted: the batch"),

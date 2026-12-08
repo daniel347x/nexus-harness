@@ -70,22 +70,37 @@ def _view(row) -> dict:
 
 
 def intend(store: Store, kind: str, *, event, commitment=None, rule=None, program=None, target=None,
-           would: bool = False, now: float | None = None) -> dict | None:
-    """The action's row, written before the act → the new row, or None when this cause already has one (once)."""
+           would: bool = False, state: str | None = None, evidence: dict | None = None,
+           now: float | None = None) -> dict | None:
+    """The action's row, written before the act → the new row, or None when this cause already has one (once).
+
+    ``state`` defaults to ``'would'`` when ``would=True`` else ``'intended'``; ``state='deferred'`` inserts one
+    non-terminal deferred row (zero ``engine_once`` intent; terminal ``action.done`` is journalled only by ``finish``).
+    """
     if kind not in ACTIONS:
         raise ValueError(f"{kind!r} is not an action ({', '.join(ACTIONS)})")
     ensure(store)
     now = time.time() if now is None else now
     key = key_of(kind, event, commitment, rule)
+    row_state = "would" if would else (state or "intended")
+    ev_json = json.dumps(evidence, sort_keys=True) if evidence is not None else None
     try:
         with store.write("sb") as tx:
             rid = tx.execute("INSERT INTO sb_actions(kind, event, commitment, rule, program, target, key, state, would, "
-                             "intended_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                             (kind, event, commitment, rule, program, target, key, "would" if would else "intended",
-                              1 if would else 0, now)).lastrowid
+                             "intended_at, evidence) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                             (kind, event, commitment, rule, program, target, key, row_state,
+                              1 if would else 0, now, ev_json)).lastrowid
     except sqlite3.IntegrityError:
         return None
     return _view(store.read("SELECT * FROM sb_actions WHERE id=?", (rid,))[0])
+
+
+def defer(store: Store, kind: str, *, event, commitment=None, rule=None, program=None, target=None,
+          evidence: dict, now: float | None = None) -> dict | None:
+    """Record one retryable non-terminal deferred action row (zero ``engine_once`` intent, never terminal ``failed``)
+    → the new row, or None when this cause already has an ``sb_actions`` row."""
+    return intend(store, kind, event=event, commitment=commitment, rule=rule, program=program, target=target,
+                  would=False, state="deferred", evidence=evidence, now=now)
 
 
 # @beacon[

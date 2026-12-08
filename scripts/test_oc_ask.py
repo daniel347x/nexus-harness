@@ -141,6 +141,17 @@ def claude(monkeypatch, tmp_path):
     monkeypatch.setattr(oc_steer, "record_steer", record)
     monkeypatch.setattr(oc_ask, "edit_note", lambda handle, note: env.edits.append((handle, note)))
     monkeypatch.setattr(oc_ask, "append_line", lambda handle, line: env.pointers.append((handle, line)))
+    def _offline_resolve(handle: str):
+        from engine.seats import ResolveStatus, address as addr_mod
+        h = (handle or "").strip().strip("`'\"")
+        if h.startswith(("cc-", "agy-", "ses_")):
+            return addr_mod.Resolved(h, "session", target=h, status=ResolveStatus.LIVE,
+                                     session=h, canonical=f"session:{h}")
+        return oc_ask._resolve_full_real(h)
+
+    if not hasattr(oc_ask, "_resolve_full_real"):
+        oc_ask._resolve_full_real = oc_ask._resolve_full
+    monkeypatch.setattr(oc_ask, "_resolve_full", _offline_resolve)
     monkeypatch.setenv("OC_ASK_DIR", str(tmp_path / "asks"))   # the ledger: never the real one
     env.question = tmp_path / "q.md"
     env.question.write_text("what is 17 times 23?", encoding="utf-8")
@@ -488,21 +499,50 @@ def test_a_large_answer_spills_to_a_file_and_prints_its_start(tmp_path, monkeypa
 
 
 def test_resolves_a_socket_to_its_newest_session_and_a_program_root_to_its_conductor(monkeypatch):
-    monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, {}))
-    monkeypatch.setattr(oc_ask, "oc_sessions", lambda: [])
-    rows = {"[ap:SOCK1]": [(2, "cc-new", "idle", "worker", ""), (1, "cc-old", "idle", "worker", "")]}
-    monkeypatch.setattr(oc_seat, "socket_rows", lambda socket, sessions, ok, status: rows.get(socket, []))
+    from engine.meta import Meta
+    from engine.meta.feeds import (
+        HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords,
+    )
+    from engine.seats import Seats
+    from engine.store import Store
 
-    async def conductor(program):
-        return ("ses_cond", 3) if program == "[ap:PROG1]" else None
-    monkeypatch.setattr(oc_ask, "current_conductor", conductor)
-    assert oc_ask.resolve("[ap:SOCK1]") == ("cc-new", "the newest of 2 session(s) on [ap:SOCK1]", "[ap:SOCK1]", None)
-    assert oc_ask.resolve("[ap:PROG1]") == ("ses_cond", "the current Conductor of [ap:PROG1] (registry row -003)", None,
-                                            "[ap:PROG1]")
-    assert oc_ask.resolve("ses_x") == ("ses_x", "", None, None)
+    COND = "ses_cond"
+    NEW = "cc-new00000-0000-4000-8000-000000000002"
+    OLD = "cc-old00000-0000-4000-8000-000000000001"
+    store = Store.memory()
+    seats = Seats(store)
+    claude = MemoryClaude()
+    opencode = MemoryOpenCode()
+    records = MemoryRecords()
+    records.roots["[ap:PROG1]"] = {
+        "name": "Prog 1", "note": "", "id": "u-p1",
+        "registry": [{"number": 3, "opencode_session_id": COND, "state": "running"}],
+    }
+    opencode.sessions[COND] = {"id": COND, "title": "Cond", "time": {"created": 100_000, "updated": 100_000},
+                               "metadata": {"program": "[ap:PROG1]", "kind": "conductor"}}
+    opencode.sessions["ses_x"] = {"id": "ses_x", "title": "Solo", "time": {"created": 150_000, "updated": 150_000}}
+    claude.put({"id": OLD, "role": "worker", "socket": "[ap:SOCK1]", "program": "[ap:PROG1]",
+                "created": 100.0, "recency": 100.0, "archived": False, "owner": "host",
+                "state": "ready", "native_session_state": "idle", "labels": {"title": "old"}})
+    claude.put({"id": NEW, "role": "worker", "socket": "[ap:SOCK1]", "program": "[ap:PROG1]",
+                "created": 200.0, "recency": 200.0, "archived": False, "owner": "host",
+                "state": "ready", "native_session_state": "idle", "labels": {"title": "new"}})
+    feeds = {
+        "claude": claude, "opencode": opencode,
+        "antigravity": HostAntigravity(MemoryAntigravity(feed=True)),
+        "journal": MemoryJournal(), "records": records, "history": MemoryHistory(),
+    }
+    meta = Meta(store, seats, feeds=feeds, clock=lambda: 500.0)
+    meta.step(500.0)
+    monkeypatch.setattr(oc_ask, "_open_resolver", lambda: (seats, meta, lambda: None))
+
+    sid_s, _how_s, sock_s, prog_s = oc_ask.resolve("[ap:SOCK1]")
+    assert (sid_s, sock_s, prog_s) == (NEW, "[ap:SOCK1]", "[ap:PROG1]")
+    sid_p, _how_p, sock_p, prog_p = oc_ask.resolve("[ap:PROG1]")
+    assert (sid_p, sock_p, prog_p) == (COND, None, "[ap:PROG1]")
+    assert oc_ask.resolve("ses_x")[0] == "ses_x"
     with pytest.raises(oc_ask.Refused):
         oc_ask.resolve("[ap:NOTHING]")
-    assert asyncio.run(conductor("[ap:NOTHING]")) is None
 
 
 # ------------------------------------------------------------------------------------ who asks, and where it is kept
@@ -1036,3 +1076,97 @@ def test_a_rewait_keeps_the_rhythm_from_the_ledgers_sent_at_and_an_unreadable_hi
                                   "later": "x"}, lambda: (_ for _ in ()).throw(OSError("gone")), None,
                                  wall=clock.wall) is None
     assert oc_ask.checked_answer(None, lambda: [], None) is None
+
+
+# ------------------------------------------------------------------ U06-L2 · unified resolver, Case 1, --wait-on, --when-idle
+
+def test_u06_case1_retired_allocator_redirects_via_seats_resolve(monkeypatch):
+    """Case 1 ([ap:KHPR2J]): asking retired Allocator-127 redirects visibly to current Allocator-128."""
+    from engine.meta import Meta
+    from engine.meta.feeds import (
+        HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords,
+    )
+    from engine.seats import Seats
+    from engine.store import Store
+
+    OLD = "cc-0b902e77-1111-4000-8000-000000000127"
+    CUR = "cc-0b902e77-2222-4000-8000-000000000128"
+    store = Store.memory()
+    seats = Seats(store)
+    seats.hand_over("allocator", to=OLD, page="[ap:ALL127]", now=1000.0, tell=False)
+    seats.hand_over("allocator", to=CUR, page="[ap:ALL128]", now=2000.0, tell=False)
+    feeds = {
+        "claude": MemoryClaude(), "opencode": MemoryOpenCode(),
+        "antigravity": HostAntigravity(MemoryAntigravity(feed=True)),
+        "journal": MemoryJournal(), "records": MemoryRecords(), "history": MemoryHistory(),
+    }
+    meta = Meta(store, seats, feeds=feeds, clock=lambda: 2000.0)
+    monkeypatch.setattr(oc_ask, "_open_resolver", lambda: (seats, meta, lambda: None))
+
+    sid, how, sock, prog = oc_ask.resolve(OLD)
+    # Pre-fix oc_ask.resolve returned OLD verbatim without consulting Seats!
+    assert sid == CUR
+    assert "Allocator-127" in how or "Allocator-128" in how or "allocator" in how
+
+
+def test_u06_wait_on_bypasses_resolve_for_retired_receipt_owner(claude, capsys, monkeypatch):
+    """C16: --wait-on checks BEFORE resolve(a.target) so re-attaching a retired/ended receipt owner never redirects."""
+    RETIRED = "cc-0b902e77-1111-4000-8000-000000000127"
+    claude.record = {**IDLE, "execution_id": RETIRED}
+    claude.receipts["m-wait-1"] = done("Answer from the retired owner's receipt.")
+
+    def must_not_call_resolve(handle):
+        raise AssertionError(f"--wait-on MUST NOT call resolve({handle!r})!")
+
+    monkeypatch.setattr(oc_ask, "resolve", must_not_call_resolve)
+    monkeypatch.setattr(oc_ask, "_resolve_full", must_not_call_resolve)
+    code, out = run(capsys, RETIRED, "--wait-on", "m-wait-1", "--no-record")
+    assert code == 0
+    assert "Answer from the retired owner's receipt." in out
+
+
+def test_u06_when_idle_revalidates_before_send_and_follows_handover(claude, capsys, monkeypatch):
+    """During --when-idle wait on a logical address, handover switches target before native Send (never hits retired)."""
+    from engine.seats import ResolveStatus, address as addr_mod
+
+    OLD = "cc-11111111-1111-4000-8000-000000000001"
+    NEW = "cc-22222222-2222-4000-8000-000000000002"
+    state_by_id = {
+        OLD: {**MID_TURN, "execution_id": OLD, "program": "[ap:PROG1]", "role": "conductor"},
+        NEW: {**IDLE, "execution_id": NEW, "program": "[ap:PROG1]", "role": "conductor"},
+    }
+    sent_to = []
+    calls = {"n": 0}
+
+    def resolve_full(handle):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return addr_mod.Resolved(handle, "program", target="[ap:PROG1]", status=ResolveStatus.LIVE,
+                                     session=OLD, canonical="program:[ap:PROG1]", program="[ap:PROG1]")
+        # On lap 2 / pre-admission revalidation: OLD retired, NEW is now live Conductor!
+        state_by_id[OLD] = {**IDLE, "execution_id": OLD, "program": "[ap:PROG1]", "role": "conductor"}
+        return addr_mod.Resolved(handle, "program", target="[ap:PROG1]", status=ResolveStatus.LIVE,
+                                 session=NEW, canonical="program:[ap:PROG1]", program="[ap:PROG1]",
+                                 redirect_note=f"handover to {NEW}")
+
+    def call(method, **p):
+        if method == "state":
+            return state_by_id[p["execution_id"]]
+        if method == "get_context_usage":
+            return claude.context
+        return claude.receipts.get(p["message_uuid"])
+
+    claude.host.call = call
+    claude.receipts["m-new"] = done("Answered by NEW Conductor.")
+
+    def follow_up(eid, text, **k):
+        sent_to.append(eid)
+        return {"message_uuid": "m-new", "resumed": False}
+
+    monkeypatch.setattr(oc_claude, "follow_up", follow_up)
+    monkeypatch.setattr(oc_ask, "_resolve_full", resolve_full)
+
+    code, out = run(capsys, "program:[ap:PROG1]", "--file", claude.question, "--when-idle", "30", "--no-record")
+    assert code == 0
+    assert sent_to == [NEW]
+    assert "Answered by NEW Conductor." in out

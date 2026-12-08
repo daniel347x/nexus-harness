@@ -950,7 +950,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
     Window 2: PLANNER_RESPONSE + Stop(fullyIdle=False) + compacted delivery (NO manage_task(list)) ->
       Runtime.hook('Stop') runs reconcile_background_tasks AFTER handler -> record.tasks has task-110 ->
       phase, seat_turn.turn_end, oc.sh seat state --json (exit 0, 1 JSON line, ZERO Contract C receipt),
-      oc.sh seat info (Line 1 waiting), and Meta._agy_state ALL report waiting.
+      oc.sh seat info (Line 1 waiting), and Meta._reading ALL report waiting.
     Window 3: SYSTEM_MESSAGE finished -> Runtime.state() clears task-110, sets wake_pending=True -> waiting
       (Runtime.card() also waiting) -> PreInvocation -> running -> Stop(fullyIdle=True) + end_turn ->
       attention on compacted delivery or done when clean; oc_agy.wait operates without _live_work."""
@@ -958,7 +958,7 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
     import oc_seat
     import seat_turn
     from claude_headless.antigravity import Native, Runtime, work_status as agy_status, sha
-    from engine.meta import _agy_state
+    from engine.meta import _antigravity_row, _reading
 
     store = Store(tmp_path / 'store')
     try:
@@ -1054,14 +1054,8 @@ def test_p22_2th7e9_three_window_regression(tmp_path, monkeypatch, capsys):
 
         card_w2 = stored(runtime, 'select', by='execution_id', value=record['execution_id'])['rows'][0]
         assert card_w2['phase'] == 'waiting' and card_w2['delivery_attention'] is True
-        meta_row_w2 = {
-            'id': record['execution_id'], 'backend': 'antigravity', 'busy': int(card_w2['busy']),
-            'archived': 0, 'phase': card_w2['phase'], 'facts': {
-                'owner': card_w2['owner'], 'occupied': card_w2['occupied'],
-                'phase': card_w2['phase'], 'delivery_attention': card_w2['delivery_attention'],
-            },
-        }
-        assert _agy_state(meta_row_w2).value == 'waiting'
+        meta_row_w2 = _antigravity_row(card_w2)
+        assert _reading(meta_row_w2).value == 'waiting'
 
         # Window 3: SYSTEM_MESSAGE completion arrives before wake-up PreInvocation
         comp_row = {

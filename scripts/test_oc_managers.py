@@ -258,17 +258,18 @@ def test_identity_from_a_claude_host_record():
     conductor = ident(c, {"role": "conductor", "program": "[ap:PROG01]",
                           "labels": {"kind": "conductor", "registry_n": 20}})
     assert (conductor["kind"], conductor["label"], conductor["reply"], conductor["conductor_n"]) == (
-        "conductor", "Conductor -020 of [ap:PROG01]", 'oc.sh steer "[ap:PROG01]"', 20)
+        "conductor", "Conductor -020 of [ap:PROG01]", "program:[ap:PROG01]", 20)
     worker = ident(c, {"role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]",
                        "labels": {"kind": "seat", "conductor_n": 20}})
     assert (worker["kind"], worker["label"], worker["program"], worker["socket"]) == (
         "worker", "worker on [ap:SOCK01]", "[ap:PROG01]", "[ap:SOCK01]")
-    assert worker["reply"] == 'oc.sh steer "[ap:PROG01]" --sid cc-1234abcd'
+    assert worker["reply"] == "socket:[ap:SOCK01]"
     lead = ident(c, {"role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK02]",
                      "labels": {"kind": "seat", "seat_role": "lead"}})
-    assert (lead["kind"], lead["label"]) == ("lead seat", "lead seat on [ap:SOCK02]")
+    assert (lead["kind"], lead["label"], lead["reply"]) == ("lead seat", "lead seat on [ap:SOCK02]", "socket:[ap:SOCK02]")
     helper = ident(c, {"role": "helper", "program": None, "socket": "[ap:HELP01]", "parent": "cc-lead0001-x"})
-    assert (helper["kind"], helper["label"], helper["lead"]) == ("helper", "helper on [ap:HELP01]", "cc-lead0001-x")
+    assert (helper["kind"], helper["label"], helper["lead"], helper["reply"]) == (
+        "helper", "helper on [ap:HELP01]", "cc-lead0001-x", "socket:[ap:HELP01]")
     fork = ident(c, {"role": "worker", "labels": {"kind": "fork", "fork_source": "manager", "manager_session": "261"}})
     assert (fork["kind"], fork["label"], fork["stamp"], fork["fork"], fork["reply"]) == (
         "session", "session cc-1234abcd", "261", True, None)
@@ -339,7 +340,7 @@ def test_a_conductor_fork_is_never_a_managers_fork_nor_a_conductor_on_either_run
         assert (who["kind"], who["fork"], who["stamp"], who["result"], who["manager"]) == (
             "session", False, None, None, False), who
         assert not who["label"].startswith("Conductor") and who["conductor_n"] is None
-        assert who["program"] == "[ap:PROG01]" and who["reply"].startswith('oc.sh steer "[ap:PROG01]" --sid ')
+        assert who["program"] == "[ap:PROG01]" and who["reply"] == f"session:{who['conversation']}"
 
 
 def test_caller_identity_reads_only_its_own_record_and_never_for_a_known_manager():
@@ -393,9 +394,12 @@ def test_native_host_worker_role_uses_its_real_helper_label_without_manager_fork
     who = oc_managers.identity_of(caller, record)
     assert who["kind"] == "helper" and who["lead"] == "ses_lead"
     assert who["label"] == "helper on [ap:JOB001]"
-    record["labels"] = {"kind": "fork", "fork_source": "manager", "manager_session": "361"}
+    record["labels"] = {"kind": "fork", "manager_session": "361"}   # untyped kind=fork without fork_source=manager
     who = oc_managers.identity_of(caller, record)
     assert who["kind"] == "worker" and who["fork"] is False and who["stamp"] is None
+    record["labels"] = {"kind": "fork", "fork_source": "manager", "manager_session": "361"}   # typed Manager lineage (fbe8af3a)
+    who = oc_managers.identity_of(caller, record)
+    assert who["kind"] == "session" and who["fork"] is True and who["stamp"] == "361" and who["manager"] is False
 
 
 # ------------------------------------------------------------------------------------ the rule table, non-Managers
@@ -598,7 +602,7 @@ def test_the_allocator_line_sits_under_the_watch_and_rides_in_the_json():
     s["allocator"] = {"status": "covering", "session": "cc-alloc1", "title": "Allocator-001", "page": "[ap:Z2LHDI]",
                       "reason": "last wake 2026-11-18 12:40 UTC; next 2026-11-18 13:30 UTC", "host": "alive (ready)"}
     text = oc_managers.render(s)
-    assert ("\nAllocator: covering · Allocator-001 cc-alloc1 · page [ap:Z2LHDI] · last wake 2026-11-18 12:40 UTC; "
+    assert ("\nAllocator: covering · Allocator-001 (role:allocator) · cc-alloc1 · page [ap:Z2LHDI] · last wake 2026-11-18 12:40 UTC; "
             "next 2026-11-18 13:30 UTC · host: alive (ready)\n") in text
     assert text.index("Watch:") < text.index("Allocator:")
     assert oc_managers.public(s)["allocator"]["status"] == "covering"
@@ -674,7 +678,7 @@ def test_the_status_names_the_inbox_agent_on_its_own_line_and_where_programs_ask
             "to the primary every 15 minutes (what the delivery table sends at once goes straight to the primary, a "
             "program's question to the Desk first) · "
             "ses_inbox1 (OpenCode) · covering (bare `oc.sh steer --manager`; the allocator's notices too)") in text
-    assert "\nInbox: covering · Inbox-001 ses_inbox1 · page [ap:INBX01] · last wake 2026-11-19 07:00 UTC\n" in text
+    assert "\nInbox: covering · Inbox-001 (role:inbox) · ses_inbox1 · page [ap:INBX01] · last wake 2026-11-19 07:00 UTC\n" in text
     assert text.index("Watch:") < text.index("Inbox:")
     j = oc_managers.public(s)
     assert j["inbox_agent"]["status"] == "covering" and j["programs_ask"]["id"] == "inbox"
@@ -751,7 +755,7 @@ def test_antigravity_conductor_identity_uses_standing_role_or_role_conductor_and
         "labels": {"standing_role": "conductor", "result_required": "false", "registry_n": 4},
     })
     assert (cond["kind"], cond["label"], cond["reply"], cond["conductor_n"], cond["manager"], cond["fork"]) == (
-        "conductor", "Conductor -004 of [ap:PROG01]", 'oc.sh steer "[ap:PROG01]"', 4, False, False)
+        "conductor", "Conductor -004 of [ap:PROG01]", "program:[ap:PROG01]", 4, False, False)
 
     # role='conductor' on antigravity is also recognised
     cond_role = ident(agy_caller(cid2), {
@@ -766,14 +770,15 @@ def test_antigravity_conductor_identity_uses_standing_role_or_role_conductor_and
         "labels": {"kind": "conductor", "registry_n": 4},
     })
     assert reused_kind["kind"] == "worker" and reused_kind["label"] == "worker on [ap:SOCK01]"
-    assert reused_kind["reply"] == f'oc.sh steer "[ap:PROG01]" --sid {cid1}'   # exact: P1 R6, labels stay short
+    assert reused_kind["reply"] == "socket:[ap:SOCK01]"   # U06-L3: canonical socket address, zero --sid
 
     # R10 still applies: a Conductor fork is a plain session even if standing_role was carried
     cfork = ident(agy_caller(cid1), {
         "role": "worker", "program": "[ap:PROG01]",
         "labels": {"standing_role": "conductor", "fork_source": "conductor", "registry_n": 4},
     })
-    assert (cfork["kind"], cfork["label"], cfork["manager"], cfork["fork"]) == ("session", f"session {s1}", False, False)
+    assert (cfork["kind"], cfork["label"], cfork["manager"], cfork["fork"], cfork["reply"]) == (
+        "session", f"session {s1}", False, False, f"session:{cid1}")
 
     # Claude rule unchanged: standing_role on a Claude worker never makes it a Conductor
     claude_worker = ident(claude_caller(), {

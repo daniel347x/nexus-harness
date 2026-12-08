@@ -38,16 +38,22 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from oc_client import msg_created, msg_text, msg_tools, msg_type
+from oc_common import cap_line, cap_list
 from oc_running import brief, metadata, program_handle
 from opencode_parts import has_parts, message_parts, with_parts
 
 DB = Path.home() / ".local/share/opencode/opencode.db"
 WINDOW = "48h"
 FINISHED_SHOWN = 10          # finished programs listed before "+N more" (--all lists every one)
+VERBOSE_SHOWN = 10           # all-program -v expanded blocks cap (all needs_you stay visible + top running; --all lifts)
+VERBOSE_MIN_RUNNING = 3      # minimum running programs expanded even when many programs need attention
 CURRENT_TEXTS = 5            # the current Conductor's newest assistant messages with text
+COMPACT_CURRENT_TEXTS = 2    # all-program -v: current Conductor's newest messages
 TEXT_CROP = (350, 350)       # head/end characters kept of each of those
+COMPACT_TEXT_CROP = (160, 100)  # all-program -v: tighter per-message crop
 FINAL_CROP = (700, 900)      # head/end characters kept of the previous Conductor's final message
-WORKER_LINES = 8             # busy workers listed per program in verbose
+WORKER_LINES = 8             # busy workers listed per program in single-program verbose
+COMPACT_WORKER_LINES = 4     # busy workers listed per program in all-program verbose
 SCAN = 400                   # newest assistant messages scanned for text and the latest tool call
 API_SECONDS = 20.0           # the API listing's deadline when the database cannot be read
 EASTERN = ZoneInfo("America/New_York")
@@ -281,14 +287,14 @@ def _agy_session_from_index(row: dict) -> dict:
 
 
 def _agy_index_status(row: dict) -> str | None:
-    from engine.meta import _agy_state
+    from engine.meta import _reading
     facts = row.get("facts") if isinstance(row.get("facts"), dict) else {}
     reasons = facts.get("reasons") if isinstance(facts.get("reasons"), list) else ()
     if (row.get("archived") or facts.get("archived") or facts.get("forgotten")
             or any(isinstance(r, str) and r.startswith("forgotten:") for r in reasons)
             or row.get("phase") == "gone" or facts.get("phase") == "gone"):
         return None
-    reading = _agy_state(row)
+    reading = _reading(row)
     val = reading.value
     if val == "busy":
         return "starting" if facts.get("phase") == "starting" else "busy"
@@ -302,12 +308,12 @@ def _agy_index_status(row: dict) -> str | None:
 
 
 def _agy_card_status(card: dict) -> str | None:
-    from engine.meta import _agy_state, _antigravity_row
+    from engine.meta import _antigravity_row, _reading
     if card.get("archived") or card.get("forgotten") or card.get("phase") == "gone":
         return None
     norm = {**card, "id": card.get("id") or card.get("execution_id")}
     row = _antigravity_row(norm)
-    val = _agy_state(row).value
+    val = _reading(row).value
     if val == "busy":
         return "starting" if norm.get("phase") == "starting" else "busy"
     if val == "waiting":
@@ -1018,10 +1024,10 @@ def select_rows(rows: list[Row], *, show_all=False, expanded=()) -> Selection:
 #   id=oc-view-now@render_compact,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Text projection of the shared NOW selection: the header's as-of clock is Eastern time; compact rows and optional expanded blocks share kind and activity. Counts and omissions come from select_rows and incomplete source coverage stays visibly UNKNOWN.,
+#   comment=Text projection of the shared NOW selection: Eastern as-of clock, compact rows and optional expanded blocks, shared oc_common.cap_line omission footers (including all-program -v expansion caps), and visible UNKNOWN coverage.,
 # ]
 def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False, records=None, now_ms=None,
-                   beyond=(), expanded=None, title=None, selection=None) -> list[str]:
+                   beyond=(), expanded=None, title=None, selection=None, omitted_expanded: int = 0) -> list[str]:
     """`expanded` maps a row's handle to its verbose block, printed in place of its line (oc.sh view -v); `title`
     replaces the window phrase for named programs. The builder can supply its already-owned selection."""
     now_ms = now_ms or time.time() * 1000
@@ -1047,6 +1053,8 @@ def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False
                 lines.append("    " + records[r.handle])
         else:
             lines.append(row_line(r, status, now_ms))
+    if omitted_expanded:
+        lines.append("  " + cap_line(omitted_expanded, flag="--all", noun="running expanded"))
     if omitted["finishedPrograms"]:
         lines.append(f"  +{omitted['finishedPrograms']} more finished programs in the window (--all lists them)")
     if omitted["idleJobs"] or omitted["otherSessions"]:
@@ -1202,9 +1210,30 @@ def first_line(text: str, width=140) -> str:
 
 # ----------------------------------------------------------------------------- verbose: one block
 
-def _card_lines(card: dict | None) -> list[str]:
+def _card_lines(card: dict | None, *, compact: bool = False) -> list[str]:
     if not card:
-        return ["📇 no card (oc.sh card \"[ap:CORE]\" --purpose-file F writes one)"]
+        return ["📇 no card"] if compact else ["📇 no card (oc.sh card \"[ap:CORE]\" --purpose-file F writes one)"]
+    resumed = card.get("resumed_at")
+    result = card.get("result")
+    stale_result = bool(result and resumed and (result.get("at") or 0) < resumed)
+    if compact:
+        out = []
+        purpose = card.get("purpose")
+        if purpose and str(purpose.get("text") or "").strip():
+            out.append(f"📇 Purpose: {brief(purpose.get('text'), 160)}")
+        progress = card.get("progress")
+        if progress and str(progress.get("text") or "").strip():
+            when = clock((progress.get("at") or 0) * 1000)
+            out.append(f"📇 Progress ({when}): {brief(progress.get('text'), 180)}")
+        if result and str(result.get("text") or "").strip() and (not progress or not stale_result):
+            state = f" · {result['state']}" if result.get("state") else ""
+            stale = " · pre-resume" if stale_result else ""
+            out.append(f"📇 Result{state}{stale}: {brief(result.get('text'), 160)}")
+        owed = card.get("owed")
+        items = [str(i).strip() for i in (owed.get("items") or []) if str(i).strip() and str(i).strip().lower() != "none"] if owed else []
+        if items:
+            out.append("📇 Owed: " + " | ".join(brief(i, 120) for i in items[:3]) + (f" (+{len(items) - 3})" if len(items) > 3 else ""))
+        return out
     out = []
     for key in ("purpose", "progress", "result", "reports", "owed"):
         part = card.get(key)
@@ -1221,9 +1250,7 @@ def _card_lines(card: dict | None) -> list[str]:
             out.extend(f"   - {report_line(item)}" for item in part.get("items") or [])
         else:
             out.extend("   " + line for line in str(part.get("text") or "").splitlines() if line.strip())
-    resumed = card.get("resumed_at")
-    result = card.get("result")
-    if result and resumed and (result.get("at") or 0) < resumed:
+    if stale_result:
         out.append(f"   (resumed {clock(resumed * 1000)}: this Result is older than the resume)")
     return out
 
@@ -1336,19 +1363,20 @@ def program_detail(row: Row, window: Window, *, records=None, summary=None) -> P
 #   id=oc-view-now@program_block,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Text-only projection of program_detail's shared verbose material: existing header records card summary current-then-previous Conductor wording and busy lines; the production snapshot supplies detail so formatting never fetches or scrapes another view.,
+#   comment=Text-only projection of program_detail's shared verbose material without 96-char bars: single-program -v keeps the full card, summary, current and previous Conductor messages; multi-program all-program -v (compact=True) prints one-line Purpose/Progress/Result/Owed, current Conductor's newest 2 compact messages, and capped busy lines.,
 # ]
-def program_block(row: Row, window: Window, *, records=None, summary=None, now_ms=None, detail=None) -> list[str]:
+def program_block(row: Row, window: Window, *, records=None, summary=None, now_ms=None, detail=None,
+                  compact: bool = False, show_records: bool = True) -> list[str]:
     """Render shared detail; standalone callers delegate collection to the same program_detail owner."""
     now_ms = now_ms or time.time() * 1000
     status = display_status(window)
     detail = detail if detail is not None else program_detail(row, window, records=records,
                                                             summary=summary if isinstance(summary, dict) else None)
-    lines = ["", "═" * 96, row_line(row, status, now_ms)]
-    if detail.records:
+    lines = ["", row_line(row, status, now_ms)]
+    if detail.records and (show_records or not compact):
         lines.append(detail.records)
     if row.kind == "program":
-        lines += _card_lines(row.card)
+        lines += _card_lines(row.card, compact=compact)
     if isinstance(summary, list):
         lines += summary
     elif detail.summary:
@@ -1356,6 +1384,22 @@ def program_block(row: Row, window: Window, *, records=None, summary=None, now_m
         lines += summary_lines(detail.summary)
     # The wire retains oldest-first identity order; the established text prints current before previous.
     for c in reversed(detail.conductors):
+        if compact and c.role != "current":
+            continue
+        if compact:
+            label = f"C-{c.number:03d}" if row.kind == "program" and isinstance(c.number, int) else "Lead"
+            if c.history_error:
+                lines.append(f"{label} ({c.sid[:12]}) {c.status or 'UNKNOWN'} · messages unavailable: {c.error}")
+                continue
+            shown_msgs = c.messages[-COMPACT_CURRENT_TEXTS:]
+            if shown_msgs or c.latest_tool:
+                lines.append(f"{label} ({c.sid[:12]}) {c.status or 'UNKNOWN'}:")
+                for m in shown_msgs:
+                    trimmed = {"at": m["at"], "text": crop(m["text"], *COMPACT_TEXT_CROP)}
+                    lines += _message_lines(trimmed)
+                if c.latest_tool:
+                    lines.append(f"   tool [{clock(c.latest_tool['at'])}]: {brief(c.latest_tool['text'], 120)}")
+            continue
         if c.role == "current":
             label = f"Conductor -{c.number:03d}" if row.kind == "program" and isinstance(c.number, int) else "Lead session"
             head = f"{label} · {c.sid} · {c.status or 'UNKNOWN'} · "
@@ -1378,12 +1422,22 @@ def program_block(row: Row, window: Window, *, records=None, summary=None, now_m
         if c.latest_tool:
             lines.append(f"   latest tool call [{clock(c.latest_tool['at'])}]: {c.latest_tool['text']}")
     if detail.busy or detail.omitted_busy:
-        lines.append(f"Busy sessions ({len(detail.busy) + detail.omitted_busy}):")
-        for s in detail.busy:
-            lines.append(f"   {s['sid'][:14]} · {s['status'] or 'UNKNOWN'} · {s['role']}/{s['agent'] or '?'}"
-                         f" · {brief(s['title'], 90)}" + (f" · “{s['latestText']}”" if s["latestText"] else ""))
-        if detail.omitted_busy:
-            lines.append(f"   … {detail.omitted_busy} more busy")
+        total_busy = len(detail.busy) + detail.omitted_busy
+        if compact:
+            shown_busy = detail.busy[:COMPACT_WORKER_LINES]
+            omitted_busy = total_busy - len(shown_busy)
+            lines.append(f"Busy ({total_busy}):")
+            for s in shown_busy:
+                lines.append(f"   {s['sid'][:12]} · {s['status'] or 'UNKNOWN'} · {s['agent'] or s['role'] or '?'}"
+                             f" · {brief(s['title'], 65)}" + (f" · “{brief(s['latestText'], 80)}”" if s["latestText"] else ""))
+        else:
+            omitted_busy = detail.omitted_busy
+            lines.append(f"Busy sessions ({total_busy}):")
+            for s in detail.busy:
+                lines.append(f"   {s['sid'][:14]} · {s['status'] or 'UNKNOWN'} · {s['role']}/{s['agent'] or '?'}"
+                             f" · {brief(s['title'], 90)}" + (f" · “{s['latestText']}”" if s["latestText"] else ""))
+        if omitted_busy:
+            lines.append("   " + cap_line(omitted_busy, flag="--all", noun="busy"))
     return lines
 
 
@@ -1529,13 +1583,14 @@ class NowSnapshot:
     details: dict[str, ProgramDetail]
     beyond: list
     error: str | None = None
+    omitted_expanded: int = 0
 
 
 # @beacon[
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds one shared NOW snapshot with live rows, History names and trimmed programs, and program reach. Account observation shows the cached perspective and live messages while the common owner handles eligible replacements; on collection it passes the completed standing receipts so the second look does not start another freshness check.,
+#   comment=Builds one shared NOW snapshot with live rows, History names and trimmed programs, and program reach. All-program -v expands all needs_you programs plus running programs capped at VERBOSE_SHOWN (min VERBOSE_MIN_RUNNING; --all lifts); named -v expands every named program. Account observation shows the cached perspective and live messages while the common owner handles eligible replacements.,
 # ]
 async def build_now(args) -> NowSnapshot:
     """Build one NOW observation, with immediate account projection and detached replacements, never a model wait."""
@@ -1550,13 +1605,26 @@ async def build_now(args) -> NowSnapshot:
     if not programs:
         rows = complete_rows(rows, window, verbose=args.verbose, show_all=args.all, cards=cards, now_ms=now_ms)
     proxy = mark_relays(rows)
+    omitted_expanded = 0
     if programs:
         found = {r.handle: r for r in rows if r.kind == "program"}
         rows = history_rows([found.get(h) or _named_row(h, cards) for h in programs], None, window, cards=cards)
         targets = rows
     else:
         rows = history_rows(rows, now_ms - seconds * 1000, window, cards=cards)
-        targets = [r for r in rows if r.kind == "program" and (r.group != "finished" or args.all)] if args.verbose else []
+        if args.verbose:
+            if args.all:
+                targets = [r for r in rows if r.kind == "program"]
+            else:
+                needs = [r for r in rows if r.kind == "program" and r.group == "needs_you"]
+                running = [r for r in rows if r.kind == "program" and r.group == "running"]
+                run_limit = max(VERBOSE_MIN_RUNNING, VERBOSE_SHOWN - len(needs))
+                shown_running, _ = cap_list(running, run_limit)
+                omitted_expanded = len(running) - len(shown_running)
+                chosen = {r.handle for r in needs} | {r.handle for r in shown_running}
+                targets = [r for r in rows if r.kind == "program" and r.handle in chosen]
+        else:
+            targets = []
     program_reach(rows, window)
     records = {}
     if (args.records or targets) and not args.no_workflowy:
@@ -1595,17 +1663,21 @@ async def build_now(args) -> NowSnapshot:
     window.notes.extend(line.removeprefix("note: ") for line in relay_footer([m for r in rows for m in r.markers], proxy))
     return NowSnapshot(now_ms, spec, programs, bool(args.all), window, rows,
                        select_rows(rows, show_all=args.all or bool(programs), expanded=details),
-                       records, bool(args.records), details, [] if programs else starred_beyond(rows, cards))
+                       records, bool(args.records), details, [] if programs else starred_beyond(rows, cards),
+                       omitted_expanded=omitted_expanded)
 
 
 def render_now(snapshot: NowSnapshot) -> list[str]:
     """The established text layout, entirely projected from the same snapshot as the wire envelope."""
-    expanded = {r.handle: program_block(r, snapshot.window, now_ms=snapshot.as_of, detail=snapshot.details[r.handle])
+    multi = not bool(snapshot.programs)
+    expanded = {r.handle: program_block(r, snapshot.window, now_ms=snapshot.as_of, detail=snapshot.details[r.handle],
+                                        compact=multi, show_records=snapshot.records_requested or not multi)
                 for r in snapshot.rows if r.handle in snapshot.details}
     return render_compact(snapshot.rows, snapshot.window, snapshot.spec,
                           records=snapshot.records if snapshot.records_requested else None, now_ms=snapshot.as_of,
                           beyond=snapshot.beyond, expanded=expanded, selection=snapshot.selection,
-                          title=("PROGRAM VIEW · " + " ".join(snapshot.programs)) if snapshot.programs else None)
+                          title=("PROGRAM VIEW · " + " ".join(snapshot.programs)) if snapshot.programs else None,
+                          omitted_expanded=snapshot.omitted_expanded)
 
 
 def card_wire(card: dict | None) -> dict | None:
@@ -1847,8 +1919,9 @@ def rewait_line(state: str, command: str, seconds, manager: dict | None = None, 
 
 
 def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
+    from published_source import stable_entry
     runs = " ".join(f"--wait-on {run_id}" for _, run_id in pending)
-    launcher = str(Path(__file__).resolve().with_name("oc.sh"))
+    launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     return rewait_line("Still building", f"bash {launcher} view {runs}", seconds, manager)
 
 

@@ -24,6 +24,12 @@ import oc_view
 import workflowy_invocation as I
 
 
+@pytest.fixture(autouse=True)
+def _private_map_cache(monkeypatch):
+    """Observer tests use their private peer, not the live daemon's disk snapshot."""
+    monkeypatch.setattr(M, '_cache_records', lambda: [])
+
+
 # @beacon[
 #   id=observer-budget-real@native-observation,
 #   slice_labels=opc-basic,
@@ -111,7 +117,7 @@ def socket_observation(handle, cap):
 #   id=observer-budget-real@semantic-map-observations,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Drives the unchanged map consumer and adapters against genuine private FILE or FOLDER Cartographer jobs with supplied or automatic-probe sentinels; preserves the delivered lost-answer and active-list adoption cells while new folder cases use one launch real status finalizers and cache publication without replacing job bodies.,
+#   comment=Drives the map consumer and adapters against private folder Cartographer jobs with supplied or automatic-probe sentinels; preserves lost-answer recovery and active-list adoption while folder cases use one launch real status finalizers and cache publication without replacing job bodies.,
 # ]
 class SemanticMapObservations:
     """A recording and delivery-fault fixture, never a semantic launch substitute."""
@@ -191,7 +197,7 @@ class SemanticMapObservations:
     def __exit__(self, *args):
         self.patches.close()
 
-    async def run(self, case, handle, symbol, cap, *, mode='file', no_probe=True, repo_path=None):
+    async def run(self, case, handle, symbol, cap, *, mode='folder', no_probe=True, repo_path=None):
         token = self.case.set(case)
         row = self.rows[case]
         row.update(mode=mode, no_probe=no_probe, repo_path=repo_path)
@@ -206,7 +212,7 @@ class SemanticMapObservations:
         finally:
             self.case.reset(token)
 
-    async def start(self, case, handle, symbol, cap=180, *, mode='file', no_probe=True, repo_path=None):
+    async def start(self, case, handle, symbol, cap=180, *, mode='folder', no_probe=True, repo_path=None):
         self.rows[case] = dict(handle=handle, symbol=symbol, launches=0, lines=[], calls=[],
                                wire_attempts=[], _ready=asyncio.Event())
         task = self.tasks[case] = asyncio.create_task(self.run(
@@ -227,7 +233,7 @@ class SemanticMapObservations:
 
 
 def verify_semantic_map_observations(rows):
-    """Verify delivered FILE recovery or new FOLDER/probe jobs without conflating them."""
+    """Verify folder recovery and probe jobs without conflating their observation stages."""
     if set(rows) == {'lost', 'adopt', 'failed'}:
         for case, row in rows.items():
             assert row['launches'] == 1 and row['job_id'] and row['context_restored']
@@ -371,7 +377,7 @@ class NativeConsumerObservations:
         prior = I.current_observation_budget()
         try:
             row['exit'] = await M.main(argparse.Namespace(
-                node=self.handle, mode='file', repo_path=None, no_probe=True,
+                node=self.handle, mode='folder', repo_path=None, no_probe=True,
                 expect_symbol='c137_private_absent_sentinel', timeout=cap, poll=.05, dry_run=False))
             row.update(elapsed_s=time.monotonic() - started, cap_s=cap,
                        context_restored=I.current_observation_budget() is prior)
@@ -860,7 +866,7 @@ def private_peer(surface):
                     elif (family, verb) == ('beacon', 'resolve'):
                         payload['match_count'] = 1
                     elif (family, verb) == ('node', 'read'):
-                        payload['note'] = 'Path: private.py'
+                        payload['note'] = 'Private observer fixture'
                     value = {'content': [{'type': 'text', 'text': json.dumps(payload)}], 'structuredContent': payload}
                     if meta:
                         value['_meta'] = meta
@@ -1120,7 +1126,7 @@ def test_private_peer_observer_unknown_or_jobid_then_unbounded_recovery(monkeypa
             assert "UNKNOWN" in "\n".join(lines) and "done ·" not in "\n".join(lines)
         else:
             monkeypatch.setattr(M, "Workflowy", factory)
-            args = argparse.Namespace(node="private-root", mode="file", repo_path=None, no_probe=True,
+            args = argparse.Namespace(node="private-root", mode="folder", repo_path=None, no_probe=True,
                                       expect_symbol="private-sentinel", timeout=.35, poll=0, dry_run=False)
             assert asyncio.run(M.main(args)) == M.EXIT_TIMEOUT
             assert state["launches"] == 1

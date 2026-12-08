@@ -780,6 +780,8 @@ def test_a_turn_end_reads_the_phase_once_and_inputs_carry_their_cause():
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", busy=True, last_input_uuid="u1"))
     meta.step(T0)
     phases = []
+    # P3 E2.1: Meta makes no host phase read of its own — its turn end is the row's card/1 (the feed's, read once).
+    # The spy stays: a regression to a phase read would be caught here.
     f["claude"].phase = lambda sid: phases.append(sid) or ("done", [])
     f["claude"].take_input(C1, "u2", {"v": 1, "kind": "steer", "sender": "Manager-Session-342",
                                       "sender_kind": "manager"}, busy=True)
@@ -790,7 +792,7 @@ def test_a_turn_end_reads_the_phase_once_and_inputs_carry_their_cause():
     steers = [e for e in meta.changes().events if e.kind == "steer.arrived"]
     assert [(e.facts["cause"], e.facts["input"]) for e in steers] == [("manager", "u2")]
     ended = [e for e in meta.changes().events if e.kind == "seat.ended"]
-    assert phases == [C1] and [e.facts["phase"] for e in ended] == ["done"]
+    assert phases == [] and [e.facts["phase"] for e in ended] == ["done"]
 
 
 def test_a_dead_conductor_with_open_work_is_noticed_once():

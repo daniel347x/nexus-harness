@@ -25,7 +25,7 @@ globalThis.opcTakeViewReturn = (() => {
     button.addEventListener('click', () => {
       slot.returning = true;
       // Do not reuse the first ?handle= URL: the reader may have dug much further since then.
-      frame.src = '/glimpse.html';
+      frame.src = globalThis.opcSource?.frameUrl?.('/glimpse.html') ?? '/glimpse.html';
     });
     frame.addEventListener('load', loaded);
   }
