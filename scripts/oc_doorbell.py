@@ -133,41 +133,38 @@ def nearest_runtime(env: dict, pid: int | None = None) -> str | None:
 SEAT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh"
 """The doorbell command a wake line names: `oc_seat.sh wait` in the merged main checkout (oc_seat.SEAT_HINT)."""
 WAKE_MAX = 3000   # a background doorbell's --max: inside the one-hour Bash timeout its wake line passes (timeout: 3600000); OpenCode's has no timeout
-WAIT_CODES = ("exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never done · "
-              "9 handed over: stop")
-MANAGER_CODES = ("Manager doorbells end cleanly when done, still running or handed over; read the outcome line. "
-                 "Re-arm only still running; needs attention and UNKNOWN remain non-zero")
+WAIT_CODES = "exit 0 done · 2 running: re-arm · 4 attn · 5 UNKNOWN · 9 handed over"
+MANAGER_CODES = "exit 0 done/running/handed over (read outcome; re-arm if running) · 4/5 error"
 
-NO_NOTICE = "a top-level session sends no completion notice of its own"
-WAIT_ENDED = "this wait has ended"
-ONLY_LOOKS = "this call only looks"
+NO_NOTICE = "no auto-notice"
+WAIT_ENDED = "wait ended"
+ONLY_LOOKS = "read-only"
 
 
 def background_how(runtime: str | None) -> str:
     """How the caller's own runtime runs a command whose completion wakes it."""
     if runtime == "antigravity":
-        return "using run_command's native non-daemon background task behavior"
+        return "in bg (run_command non-daemon)"
     if runtime == "claude":
-        return "with Bash run_in_background: true and timeout: 3600000"
+        return "in bg (Bash run_in_background: true, timeout: 3600000)"
     if runtime == "opencode":
-        return "with the shell tool's background: true"
-    return ("in the background (Claude Code: Bash run_in_background: true, timeout: 3600000; OpenCode: the shell "
-            "tool's background: true)")
+        return "in bg (shell background: true)"
+    return "in bg (Claude run_in_background/3600000; OpenCode background: true)"
 
 
 # @beacon[
 #   id=oc-doorbell@wake_line,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The ONE 🛎️ No doorbell line, printed wherever a start, a wait's return or a status read leaves a session running: nothing will wake the caller (and why), the exact command to start in the background for the caller's own runtime (nearest ancestor; both forms when unknown) and what each exit means. Informational, one line; never a refusal or a wait.,
+#   comment=The ONE concise 🛎️ No doorbell line, printed wherever a start, a wait's return or a steer leaves a session running: reason, exact background command for the caller's own runtime (nearest ancestor; both forms when unknown) and compact exit-code meanings. Informational, one line; never a refusal or a wait.,
 # ]
 def wake_line(when: str, why: str, run: str, *, codes: str = WAIT_CODES, runtime: str | None = "auto",
               env: dict | None = None) -> str:
-    """`when` completes "nothing will wake you when …" ("ses_… stops"); `run` is what to start, already quoted.
+    """Concise one-line reminder carrying the exact command, runtime bg form and exit codes.
     runtime 'auto' asks nearest_runtime; None (a human at a terminal) names both runtimes' forms."""
     rt = nearest_runtime(os.environ if env is None else env) if runtime == "auto" else runtime
-    return (f"🛎️ No doorbell: nothing will wake you when {when} ({why}). If you need to know, start {run} before you "
-            f"end your turn, {background_how(rt)} · {codes}")
+    lead = f"🛎️ No doorbell ({why}):" if run.startswith("`") else f"🛎️ No doorbell when {when} ({why}):"
+    return f"{lead} {run} {background_how(rt)} · {codes}"
 
 
 def seat_wake_line(target: str, why: str, *, wait: str | None = None, **kw) -> str:
@@ -177,9 +174,7 @@ def seat_wake_line(target: str, why: str, *, wait: str | None = None, **kw) -> s
 
 def handoff_line(successor: str) -> str:
     """The self-resume form: the caller has handed off, so it needs no doorbell on its successor."""
-    return (f"🛎️ No doorbell on your successor {successor}, and you need none: it owns the program now. Write your "
-            f"final message and stop. A wait of yours that rings later wakes you once: say in one line that "
-             f"{successor} owns it, and stop.")
+    return f"🛎️ No doorbell on {successor} (you need none: it owns the program now). Write your final message and stop."
 
 
 class Outcome(int):

@@ -1,0 +1,18 @@
+[Unit]
+Description=WSL backup: the Library's daily set, memory index, nexus-data capsule and due weekly items (opencode-companion oc.sh backup)
+After=local-fs.target wsl-backup-daily.service
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Started by wsl-backup-daily.service's OnSuccess= (no timer of its own). Builds from the newest good local
+# snapshots under the same single-flight lock and excludes ordinary K Git data. Keeps off SyncBack's 08:45-09:15
+# window; wsl-backup-1h.service catches up after.
+ExecStart=/bin/bash "@OC_SH@" backup library
+TimeoutStartSec=10800
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full

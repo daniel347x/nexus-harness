@@ -1664,3 +1664,52 @@ def test_a_refusal_that_merely_says_busy_without_the_typed_code_is_not_held(monk
     assert said == "B0001 settled: 0 sent, 0 noted, 1 failed, 1 still open", said
     entry, = queue.read(s.store, "inbox")["batches"]["B0001"]["relays"].values()
     assert (entry["sent"], entry["rc"]) == ("not sent", 1) and "database is busy" in entry["output"]
+
+
+# ------------------------------------------------------------------ U06-L2 · canonical addresses & socket discriminator
+
+def test_u06_reply_target_preserves_socket_prefix_and_precedence():
+    # Socket discriminator MUST NOT be stripped into bare [ap:S] (pre-fix stripped socket: -> [ap:SOCK01]!).
+    item_sock = {"reply": "socket:[ap:SOCK01]", "program": "[ap:PROG01]", "sid": "cc-11111111-1111-4000-8000-000000000001"}
+    assert batch.reply_target(item_sock) == ("socket:[ap:SOCK01]", None)
+    assert batch.reply_spec(item_sock) == {
+        "target": "socket:[ap:SOCK01]", "sid": None, "fallback_program": "[ap:PROG01]",
+    }
+
+    # Precedence: role: > socket:[ap:S] > session:<sid> > program:[ap:P] on multi-field rows.
+    item_role = {"reply": "role:allocator", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]", "sid": "cc-1"}
+    assert batch.reply_target(item_role) == ("role:allocator", None)
+
+    item_legacy_sock = {
+        "reply": 'oc.sh steer "[ap:PROG01]" --sid cc-1 --socket "[ap:SOCK01]"',
+        "program": "[ap:PROG01]",
+        "sid": "cc-1",
+    }
+    assert batch.reply_target(item_legacy_sock) == ("socket:[ap:SOCK01]", None)
+    assert batch.reply_spec(item_legacy_sock)["fallback_program"] == "[ap:PROG01]"
+
+    item_sess = {"reply": "session:cc-22222222-2222-4000-8000-000000000002", "program": "[ap:PROG01]"}
+    assert batch.reply_target(item_sess) == ("session:cc-22222222-2222-4000-8000-000000000002",
+                                             "cc-22222222-2222-4000-8000-000000000002")
+    assert batch.reply_spec(item_sess)["fallback_program"] == "[ap:PROG01]"
+
+    item_prog_sid = {"program": "[ap:PROG01]", "sid": "cc-33333333-3333-4000-8000-000000000003"}
+    assert batch.reply_target(item_prog_sid) == ("session:cc-33333333-3333-4000-8000-000000000003",
+                                                 "cc-33333333-3333-4000-8000-000000000003")
+    assert batch.reply_spec(item_prog_sid)["fallback_program"] == "[ap:PROG01]"
+
+    assert batch.reply_target({"reply": "program:[ap:PROG01]"}) == ("program:[ap:PROG01]", None)
+
+    # parse_reply accepts canonical socket:/program:/session:/role: targets without dropping socket: prefix.
+    lines, odd = batch.parse_reply("B0001.1 → socket:[ap:SOCK01]: Proceed with Step 2.", "B0001", 1)
+    assert odd == [] and lines[0]["target"] == "socket:[ap:SOCK01]"
+
+    # compose_batch shows socket:[ap:SOCK01] verbatim while keeping allocator and [ap:PROG01] readable.
+    rendered = batch.compose_batch(
+        "B0001",
+        [{"n": 1, "at": T0, "sender": "worker on [ap:SOCK01]", "reply": "socket:[ap:SOCK01]",
+          "program": "[ap:PROG01]", "summary": "Needs ruling."}],
+        title="Inbox-001",
+        now=T0,
+    )
+    assert "→ socket:[ap:SOCK01]" in rendered

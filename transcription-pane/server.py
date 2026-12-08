@@ -70,8 +70,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                    Ordinary program reuse lasts 600 s unless refresh; same origin policy as /m
   GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
                                    each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
-  GET  /api/neon/sessions          a fresh exact native agy process count from `oc.sh neon_close --open --json`;
+  GET  /api/neon/sessions          fresh distinct session and native process counts from `oc.sh neon_close --open --json`;
                                    stored host cards name only those live processes; no cache, history walk or count timeout
+  GET  /api/claude/open-sessions   a fresh open Claude session count from `oc.sh unbog show --json`;
+                                   pages the host's live inventory; no cache, history walk or count timeout
   GET  /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]  the inbox's history (`oc.sh inbox_agent log --json`),
                                   its events unchanged; read-only, nothing stored; same origin policy as /m
   GET  /api/desk/history?since=1h|6h|24h|7d|all[&refresh=1]  ⚖️ the Desk's decisions in View: every ruling of every
@@ -136,6 +138,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 from contextlib import contextmanager, nullcontext
 import datetime
@@ -1551,6 +1554,263 @@ GUARDED_HTML_ROUTES = frozenset((
     "glimpse.html", "tokens", "tokens.html",
 ))
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+SHARED_WATCHER_ASSETS = (
+    "chrome-extension/codenomad-session-watcher/tool-record-text.js",
+    "chrome-extension/codenomad-session-watcher/tool-preview-core.js",
+)
+_SERVER_COMPAT_CACHE_MAX = 32
+_COMPAT_INIT_LOCK = threading.Lock()
+
+
+class _ServerCompat(NamedTuple):
+    compatible: bool
+    changed_server_files: tuple[str, ...]
+    companion_browser_changed: bool
+
+
+def _compat_state(httpd):
+    """Lazily initialize per-server compatibility lock and bounded caches (works for test servers too)."""
+    lock = getattr(httpd, "_compat_lock", None)
+    if lock is None:
+        with _COMPAT_INIT_LOCK:
+            lock = getattr(httpd, "_compat_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                httpd._compat_lock = lock
+                httpd._c0_server_closure_cache = {}
+                httpd._server_compat_cache = {}
+                httpd._nexus_diff_cache = {}
+    return lock, httpd._c0_server_closure_cache, httpd._server_compat_cache, httpd._nexus_diff_cache
+
+
+def _files_equal(a: pathlib.Path, b: pathlib.Path) -> bool:
+    """Zero-Git comparison using hard-link (st_dev, st_ino) identity before falling back to size + bytes."""
+    try:
+        st_a = a.stat()
+        a_is_file = stat.S_ISREG(st_a.st_mode)
+    except OSError:
+        st_a = None
+        a_is_file = False
+    try:
+        st_b = b.stat()
+        b_is_file = stat.S_ISREG(st_b.st_mode)
+    except OSError:
+        st_b = None
+        b_is_file = False
+    if not a_is_file and not b_is_file:
+        return True
+    if a_is_file != b_is_file:
+        return False
+    assert st_a is not None and st_b is not None
+    if (st_a.st_dev, st_a.st_ino) == (st_b.st_dev, st_b.st_ino):
+        return True
+    if st_a.st_size != st_b.st_size:
+        return False
+    try:
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+def _dir_trees_differ(dir_a: pathlib.Path, dir_b: pathlib.Path) -> bool:
+    """Return True iff any regular file under dir_a and dir_b was added, removed, or changed."""
+    def _collect(root: pathlib.Path) -> dict[str, pathlib.Path]:
+        out: dict[str, pathlib.Path] = {}
+        if not root.is_dir():
+            return out
+        for base, _dirs, filenames in os.walk(root):
+            base_path = pathlib.Path(base)
+            for name in filenames:
+                full = base_path / name
+                rel = full.relative_to(root).as_posix()
+                out[rel] = full
+        return out
+
+    files_a = _collect(dir_a)
+    files_b = _collect(dir_b)
+    if files_a.keys() != files_b.keys():
+        return True
+    for rel, path_a in files_a.items():
+        if not _files_equal(path_a, files_b[rel]):
+            return True
+    return False
+
+
+def _companion_browser_changed(c0_root: pathlib.Path, c1_root: pathlib.Path) -> bool:
+    if _dir_trees_differ(c0_root / "transcription-pane" / "static", c1_root / "transcription-pane" / "static"):
+        return True
+    for rel in SHARED_WATCHER_ASSETS:
+        if not _files_equal(c0_root / rel, c1_root / rel):
+            return True
+    return False
+
+
+def _resolve_companion_module_files(c0_root: pathlib.Path, top_dir: str, parts: tuple[str, ...]) -> list[str]:
+    if not parts:
+        return []
+    if top_dir == "transcription-pane" and len(parts) != 1:
+        return []
+    if top_dir not in ("scripts", "transcription-pane"):
+        return []
+    found: list[str] = []
+    base = c0_root / top_dir / pathlib.Path(*parts)
+    py_file = base.with_suffix(".py")
+    if py_file.is_file():
+        found.append(py_file.relative_to(c0_root).as_posix())
+    pkg_init = base / "__init__.py"
+    if pkg_init.is_file():
+        found.append(pkg_init.relative_to(c0_root).as_posix())
+    return found
+
+
+def _compute_server_python_closure(c0_root: pathlib.Path) -> frozenset[str]:
+    """Compute the exact server-executing companion Python closure of C0:
+    top-level transcription-pane/*.py + transitive eager/lazy AST imports under scripts/**/*.py
+    + loaded sys.modules under C0 (explicitly excluding tests, tools, static, agents, docs, config,
+    and unimported CLI scripts)."""
+    visited: set[str] = set()
+    queue: list[str] = []
+
+    def _enqueue(rel: str) -> None:
+        if rel not in visited:
+            visited.add(rel)
+            queue.append(rel)
+
+    pane_dir = c0_root / "transcription-pane"
+    if pane_dir.is_dir():
+        for entry in sorted(pane_dir.glob("*.py")):
+            if entry.is_file():
+                _enqueue(f"transcription-pane/{entry.name}")
+
+    while queue:
+        rel = queue.pop(0)
+        file_path = c0_root / rel
+        try:
+            src = file_path.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(src, filename=rel)
+        except (OSError, SyntaxError):
+            continue
+
+        rel_parts = pathlib.PurePosixPath(rel).parts
+        cur_top = rel_parts[0]
+        cur_pkg = rel_parts[1:-1]
+
+        def _add_dotted(top_dir: str, parts: tuple[str, ...]) -> None:
+            for i in range(1, len(parts) + 1):
+                for found_rel in _resolve_companion_module_files(c0_root, top_dir, parts[:i]):
+                    _enqueue(found_rel)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = tuple(p for p in alias.name.split(".") if p)
+                    _add_dotted("scripts", parts)
+                    if len(parts) == 1:
+                        _add_dotted("transcription-pane", parts)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0:
+                    if not node.module:
+                        continue
+                    parts = tuple(p for p in node.module.split(".") if p)
+                    _add_dotted("scripts", parts)
+                    if len(parts) == 1:
+                        _add_dotted("transcription-pane", parts)
+                    for alias in node.names:
+                        if alias.name and alias.name != "*":
+                            _add_dotted("scripts", parts + (alias.name,))
+                else:
+                    up = node.level - 1
+                    if up > len(cur_pkg):
+                        continue
+                    base = cur_pkg[: len(cur_pkg) - up] if up else cur_pkg
+                    mod_parts = tuple(p for p in (node.module or "").split(".") if p)
+                    target = base + mod_parts
+                    _add_dotted(cur_top, target)
+                    for alias in node.names:
+                        if alias.name and alias.name != "*":
+                            _add_dotted(cur_top, target + (alias.name,))
+
+    try:
+        c0_resolved = c0_root.resolve()
+    except OSError:
+        c0_resolved = c0_root
+    for mod in list(sys.modules.values()):
+        mod_file = getattr(mod, "__file__", None)
+        if not isinstance(mod_file, str) or not mod_file:
+            continue
+        try:
+            rel_path = pathlib.Path(mod_file).resolve().relative_to(c0_resolved)
+        except (OSError, ValueError):
+            continue
+        if rel_path.suffix != ".py":
+            continue
+        if (len(rel_path.parts) == 2 and rel_path.parts[0] == "transcription-pane") or (
+            len(rel_path.parts) >= 2 and rel_path.parts[0] == "scripts"
+        ):
+            visited.add(rel_path.as_posix())
+
+    return frozenset(visited)
+
+
+def _server_compat(httpd, c0: dict, c1: dict) -> _ServerCompat:
+    """Compare the server-executing Python closure and browser assets between C0 and C1, cached per (C0, C1)."""
+    c0_commit = c0.get("commit")
+    c1_commit = c1.get("commit")
+    if c0_commit == c1_commit:
+        return _ServerCompat(True, (), False)
+    lock, closure_cache, compat_cache, _nexus_cache = _compat_state(httpd)
+    pair = (c0_commit, c1_commit)
+    with lock:
+        cached = compat_cache.get(pair)
+        if cached is not None:
+            return cached
+        c0_closure = closure_cache.get(c0_commit)
+
+    c0_root = pathlib.Path(c0["root"])
+    c1_root = pathlib.Path(c1["root"])
+    if c0_closure is None:
+        c0_closure = _compute_server_python_closure(c0_root)
+        with lock:
+            closure_cache[c0_commit] = c0_closure
+
+    c1_pane_dir = c1_root / "transcription-pane"
+    c1_pane_py = (
+        {f"transcription-pane/{entry.name}" for entry in c1_pane_dir.glob("*.py") if entry.is_file()}
+        if c1_pane_dir.is_dir()
+        else set()
+    )
+    check_files = sorted(c0_closure | c1_pane_py)
+    changed = tuple(rel for rel in check_files if not _files_equal(c0_root / rel, c1_root / rel))
+    browser_changed = _companion_browser_changed(c0_root, c1_root) if changed else False
+    result = _ServerCompat(not changed, changed, browser_changed)
+    with lock:
+        if pair not in compat_cache and len(compat_cache) >= _SERVER_COMPAT_CACHE_MAX:
+            compat_cache.pop(next(iter(compat_cache)))
+        compat_cache[pair] = result
+    return result
+
+
+def _nexus_renderer_changed(httpd, n0: dict, n1: dict) -> bool:
+    """Return True iff workflowy-glimpse-cache/** changed between NEXUS snapshots N0 and N1, cached per pair."""
+    n0_commit = n0.get("commit")
+    n1_commit = n1.get("commit")
+    if n0_commit == n1_commit:
+        return False
+    lock, _closure_cache, _compat_cache, nexus_cache = _compat_state(httpd)
+    pair = (n0_commit, n1_commit)
+    with lock:
+        cached = nexus_cache.get(pair)
+        if cached is not None:
+            return cached
+    differ = _dir_trees_differ(
+        pathlib.Path(n0["root"]) / "workflowy-glimpse-cache",
+        pathlib.Path(n1["root"]) / "workflowy-glimpse-cache",
+    )
+    with lock:
+        if pair not in nexus_cache and len(nexus_cache) >= _SERVER_COMPAT_CACHE_MAX:
+            nexus_cache.pop(next(iter(nexus_cache)))
+        nexus_cache[pair] = differ
+    return differ
 FILE_CHUNK = 256 * 1024          # /files/ streams in chunks, never a whole file in memory
 FILES_META_LIMIT = 4096          # paths per /api/files/meta call (one rendered document's images)
 FILES_META_BODY = 2 * 1024 * 1024
@@ -3907,10 +4167,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._neon_sessions_route,
     #   slice_labels=opc-pane,opc-neon-host,
     #   kind=ast,
-    #   comment=GET /api/neon/sessions runs the existing neon_close script's read-only --open --json census through the shared child runner, with no cache or timeout. The exact native process count is independent of stored host names. Shared origin checks apply; a failed or malformed reading is unavailable, never zero.,
+    #   comment=GET /api/neon/sessions runs the existing neon_close --open --json census through the shared child runner without cache or timeout. Distinct live execution ids count sessions, with each unidentified process counted separately; the independent native process figure decides sign-in. Shared origin checks apply; incomplete readings are unavailable, never zero.,
     # ]
     def _neon_sessions_route(self, query):
-        """One explicit count button press: fixed read-only command, no time limit and no close operation."""
+        """One deliberate native census: sessions count identities, while sign-in still counts every process."""
         try:
             self._claude_origin()
             if self.command != "GET":
@@ -3931,13 +4191,54 @@ class Handler(BaseHTTPRequestHandler):
                     or reading["count"] < 0 or not isinstance(reading.get("sessions"), list)
                     or len(reading["sessions"]) != reading["count"]
                     or not all(isinstance(row, dict) and type(row.get("pid")) is int and row["pid"] > 0
-                               and isinstance(row.get("label"), str) for row in reading["sessions"])):
-                raise ToolError(502, "Neon process count unavailable: the census did not return a complete reading")
+                               and isinstance(row.get("label"), str)
+                               and (row.get("execution_id") is None or isinstance(row["execution_id"], str))
+                               for row in reading["sessions"])
+                    or len({row["pid"] for row in reading["sessions"]}) != reading["count"]
+                    or type(reading.get("sessionCount")) is not int
+                    or reading["sessionCount"] != len({
+                        row.get("execution_id") or row["pid"] for row in reading["sessions"]})):
+                raise ToolError(502, "Neon session count unavailable: the census did not return a complete reading")
             return self._glimpse_json(200, reading)
         except (ReaderError, ToolError) as error:
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
         except OSError:
-            return self._json(502, {"schemaVersion": 1, "ok": False, "error": "Neon process count unavailable: the census could not run"})
+            return self._json(502, {"schemaVersion": 1, "ok": False, "error": "Neon session count unavailable: the census could not run"})
+
+    # @beacon[
+    #   id=opc-pane@Handler._claude_open_sessions_route,
+    #   slice_labels=opc-pane,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=GET /api/claude/open-sessions runs unbog show --json through the existing child runner for each deliberate title-bar press, without cache or timeout. It reuses the host's paged live inventory, never a new host API or process census; origin and complete-reading checks preserve unavailable rather than an invented zero.,
+    # ]
+    def _claude_open_sessions_route(self, query):
+        """Fresh public Claude census, separate from the cached conversation list and all controls."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "Claude session counts are GET only")
+            if query:
+                raise ToolError(400, "Claude session counts take no query")
+            runner = getattr(self.server, "claude_sessions_runner", standing_agents.run_child)
+            code, out, _ = runner(["bash", str(HERE.parent / "scripts" / "oc.sh"),
+                                   "unbog", "show", "--json"], HERE.parent, timeout=None)
+            try:
+                reading = json.loads(out)
+            except (ValueError, TypeError):
+                reading = None
+            if (code != 0 or not isinstance(reading, dict) or reading.get("schemaVersion") != 1
+                    or reading.get("ok") is not True or type(reading.get("count")) is not int
+                    or reading["count"] < 0 or not isinstance(reading.get("sessions"), list)
+                    or len(reading["sessions"]) != reading["count"]
+                    or not all(isinstance(row, dict) and isinstance(row.get("execution_id"), str)
+                               and isinstance(row.get("label"), str) for row in reading["sessions"])
+                    or len({row["execution_id"] for row in reading["sessions"]}) != reading["count"]):
+                raise ToolError(502, "Claude session count unavailable: the census did not return a complete reading")
+            return self._glimpse_json(200, reading)
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})
+        except OSError:
+            return self._json(502, {"schemaVersion": 1, "ok": False, "error": "Claude session count unavailable: the census could not run"})
 
     # @beacon[
     #   id=opc-pane@_program_shape_route,
@@ -5098,11 +5399,26 @@ class Handler(BaseHTTPRequestHandler):
             if query:
                 raise ToolError(400, "no query")
             if path == "/api/pane-quiet" and self.command == "GET":
-                return self._json(200, {
+                payload = {
                     **_activity.snapshot(),
                     "companion_source": getattr(self.server, "companion_source", None),
                     "nexus_source": getattr(self.server, "nexus_source", None),
-                })
+                }
+                store = getattr(self.server, "source_store", None)
+                if callable(getattr(store, "latest_published", None)):
+                    try:
+                        plan = self._page_source_plan()
+                        payload["page_source"] = {
+                            "served_companion_commit": plan["served_companion"]["commit"],
+                            "latest_companion_commit": plan["latest_companion"]["commit"],
+                            "served_nexus_commit": plan["served_nexus"]["commit"],
+                            "latest_nexus_commit": plan["latest_nexus"]["commit"],
+                            "restart_required": plan["restart_required"],
+                            "changed_server_files": list(plan["changed_server_files"]),
+                        }
+                    except published_source.SourceError as error:
+                        payload["page_source"] = {"error": str(error), "code": error.code}
+                return self._json(200, payload)
             if path == "/api/pane-activity" and self.command == "POST":
                 # The page's sendBeacon posts text/plain (a simple request); _claude_origin keeps it same-origin.
                 if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() not in ("application/json", "text/plain"):
@@ -5446,6 +5762,83 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(413, {"schemaVersion": 1, "status": "size", "error": "glimpse response exceeds 16 MiB wire limit"})
         return self._send(code, raw)
 
+    # @beacon[
+    #   id=opc-pane@Handler._page_source_plan,
+    #   slice_labels=opc-pane,opc-runtime-code,
+    #   kind=ast,
+    #   comment=Selects the companion and NEXUS snapshots for HTML routes and /api/pane-quiet readback: resolves newest locally published (C1, N1) via source_store.latest_published, compares running C0's server-executing Python closure (transcription-pane/*.py + transitive scripts/**/*.py + loaded sys.modules) against C1, serves (C1, N1) when unchanged or holds paired (C0, N0) with restart-required meta tags when server and browser/NEXUS assets both changed, and honors materialized server-compatible ?_c=&_n= iframe pins without Git I/O.,
+    # ]
+    def _page_source_plan(self, query: str = "") -> dict:
+        store = getattr(self.server, "source_store", None)
+        c0 = getattr(self.server, "companion_source", None)
+        n0 = getattr(self.server, "nexus_source", None)
+        if not callable(getattr(store, "latest_published", None)):
+            raise ValueError("SourceStore with latest_published is required")
+        if not isinstance(c0, dict) or not isinstance(n0, dict) or not c0.get("commit") or not n0.get("commit"):
+            raise ValueError("companion_source and nexus_source must be bound dicts")
+
+        c1 = store.latest_published("opencode-companion").to_dict()
+        n1 = store.latest_published("workflowy-nexus-mcp-tools").to_dict()
+        compat = _server_compat(self.server, c0, c1)
+
+        if compat.compatible:
+            served_companion = c1
+            served_nexus = n1
+            restart_required = False
+            extra_meta: dict[str, str] | None = None
+        else:
+            nexus_changed = _nexus_renderer_changed(self.server, n0, n1)
+            served_companion = c0
+            served_nexus = n0
+            restart_required = bool(compat.companion_browser_changed or nexus_changed)
+            if restart_required:
+                extra_meta = {
+                    "opc-page-restart-required": "1",
+                    "opc-latest-companion-commit": c1["commit"],
+                    "opc-changed-server-files": ",".join(compat.changed_server_files),
+                }
+                if n1["commit"] != n0["commit"]:
+                    extra_meta["opc-latest-nexus-commit"] = n1["commit"]
+            else:
+                extra_meta = None
+
+        if query:
+            qs = parse_qs(query, keep_blank_values=False)
+            raw_c = (qs.get("_c") or [None])[0]
+            raw_n = (qs.get("_n") or [None])[0]
+            pin_c = raw_c if isinstance(raw_c, str) and re.fullmatch(r"[0-9a-f]{40}", raw_c) else None
+            pin_n = raw_n if isinstance(raw_n, str) and re.fullmatch(r"[0-9a-f]{40}", raw_n) else None
+            if pin_c is not None:
+                pin_c_root = self._resolve_commit_root("opencode-companion", pin_c, "companion_source")
+                if pin_c_root is not None:
+                    pin_c_dict = c0 if pin_c == c0["commit"] else {"commit": pin_c, "root": str(pin_c_root)}
+                    if _server_compat(self.server, c0, pin_c_dict).compatible:
+                        served_companion = pin_c_dict
+                        if pin_n is not None:
+                            pin_n_root = self._resolve_commit_root("workflowy-nexus-mcp-tools", pin_n, "nexus_source")
+                            if pin_n_root is not None:
+                                served_nexus = n0 if pin_n == n0["commit"] else {"commit": pin_n, "root": str(pin_n_root)}
+                            elif pin_c == c0["commit"] and not compat.compatible:
+                                served_nexus = n0
+                        elif pin_c == c0["commit"] and not compat.compatible:
+                            served_nexus = n0
+
+        return {
+            "served_companion": served_companion,
+            "served_nexus": served_nexus,
+            "latest_companion": c1,
+            "latest_nexus": n1,
+            "restart_required": restart_required,
+            "changed_server_files": compat.changed_server_files,
+            "extra_meta": extra_meta,
+        }
+
+    # @beacon[
+    #   id=opc-pane@Handler._resolve_commit_root,
+    #   slice_labels=opc-pane,opc-runtime-code,
+    #   kind=ast,
+    #   comment=Resolves a 40-hex commit root for /src/companion/<commit>/ or /src/nexus/<commit>/ from the server's startup-pinned source dict or already-materialized SourceStore directory without Git I/O.,
+    # ]
     def _resolve_commit_root(self, repository: str, commit: str, pinned_attr: str) -> pathlib.Path | None:
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
             return None
@@ -5496,6 +5889,12 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return self._glimpse_json(404, {"schemaVersion": 1, "status": "file", "error": "Cannot read NEXUS asset from published snapshot"})
 
+    # @beacon[
+    #   id=opc-pane@Handler._companion_asset_file,
+    #   slice_labels=opc-pane,opc-runtime-code,
+    #   kind=ast,
+    #   comment=Serves companion browser assets (transcription-pane/static files and shared watcher JS) from /src/companion/<commit>/ via _resolve_commit_root with immutable caching and origin guard on guarded assets; returns 404 for unknown or unmaterialized commits.,
+    # ]
     def _companion_asset_file(self, path):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
@@ -5670,9 +6069,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._dispatch,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-runtime-code,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends /oc/* and JSON /api/send through the existing _claude_origin policy before upstream access; stamps served HTML with commit-addressed /src/companion/<commit>/ and /src/nexus/<commit>/ asset URLs (serving pinned or already-materialized immutable commits, 404 unknown), exposes source identity on /api/pane-quiet, routes the explicit Neon process count to its read-only census funnel, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
+    #   comment=Desktop HTTP dispatch sends paths under /oc/ and JSON /api/send through the existing _claude_origin policy before upstream access; HTML routes select the newest compatible published snapshot via _page_source_plan (holding paired C0/N0 with restart-required meta when server Python and browser/NEXUS assets both changed, and honoring compatible materialized ?_c=&_n= iframe pins) and stamp /src/companion/<commit>/ and /src/nexus/<commit>/ via asset_document, exposes startup and additive page_source identity on /api/pane-quiet, routes deliberate Neon and Claude session counts to their read-only census funnels, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
     # ]
     def _dispatch(self):
         parsed = urlsplit(self.path)
@@ -5722,6 +6121,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._backup_status_route(parsed.query)
         if parsed.path == "/api/neon/sessions":
             return self._neon_sessions_route(parsed.query)
+        if parsed.path == "/api/claude/open-sessions":
+            return self._claude_open_sessions_route(parsed.query)
         if parsed.path == "/api/desk/history":
             return self._desk_history_route(parsed.query)
         if parsed.path == "/api/desk/explain":
@@ -5797,18 +6198,34 @@ class Handler(BaseHTTPRequestHandler):
             except ReaderError as e:
                 return self._json(e.code, envelope(status=e.status, error=str(e)))
         html_name = HTML_ROUTE_MAP[rel_raw]
-        companion_source = getattr(self.server, "companion_source", None)
-        nexus_source = getattr(self.server, "nexus_source", None)
-        static_base = STATIC
-        if isinstance(companion_source, dict) and companion_source.get("root"):
-            candidate_static = (pathlib.Path(companion_source["root"]) / "transcription-pane" / "static").resolve()
-            if (candidate_static / html_name).is_file():
-                static_base = candidate_static
+        store = getattr(self.server, "source_store", None)
+        extra_meta: dict[str, str] | None = None
+        if callable(getattr(store, "latest_published", None)):
+            try:
+                plan = self._page_source_plan(parsed.query)
+            except published_source.SourceError as error:
+                return self._json(503, {"error": str(error), "code": error.code})
+            except ValueError as error:
+                return self._json(503, {"error": str(error)})
+            companion_source = plan["served_companion"]
+            nexus_source = plan["served_nexus"]
+            extra_meta = plan["extra_meta"]
+            static_base = (pathlib.Path(companion_source["root"]) / "transcription-pane" / "static").resolve()
+        else:
+            companion_source = getattr(self.server, "companion_source", None)
+            nexus_source = getattr(self.server, "nexus_source", None)
+            static_base = STATIC
+            if isinstance(companion_source, dict) and companion_source.get("root"):
+                candidate_static = (pathlib.Path(companion_source["root"]) / "transcription-pane" / "static").resolve()
+                if (candidate_static / html_name).is_file():
+                    static_base = candidate_static
         f = (static_base / html_name).resolve()
         if static_base not in f.parents or not f.is_file():
             return self._json(404, {"error": "not found"})
         try:
-            stamped = published_source.asset_document(f.read_bytes(), companion_source, nexus_source)
+            stamped = published_source.asset_document(
+                f.read_bytes(), companion_source, nexus_source, extra_meta=extra_meta
+            )
         except ValueError as error:
             return self._json(503, {"error": str(error)})
         self._send(200, stamped, "text/html; charset=utf-8")
@@ -5920,7 +6337,7 @@ class Handler(BaseHTTPRequestHandler):
 #   id=opc-pane@main,
 #   slice_labels=opc-runtime-code,opc-pane,opc-view,
 #   kind=ast,
-#   comment=Starts ThreadingHTTPServer resident readers the pane-sampler and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Pins the published NEXUS renderer commit once at startup honoring --nexus-commit and exposes both source identities on /api/pane-quiet with zero checkout fallback; activation retains the quiet restart.,
+#   comment=Starts ThreadingHTTPServer resident readers the pane-sampler and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Startup companion_source (C0) and nexus_source (N0, honoring --nexus-commit) remain the running-code identities on /api/pane-quiet while HTML routes follow the newest server-compatible published snapshot via _page_source_plan; activation retains the quiet restart.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Transcription pane HTTP server")

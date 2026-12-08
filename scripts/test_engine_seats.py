@@ -537,10 +537,10 @@ def test_the_inbox_answers_an_allocator_item_to_the_allocator_role_never_to_a_pa
                              now=1_000.0, state_dir=tmp_path)
     oc_inbox_agent.arrived(n, now=1_001.0, state_dir=tmp_path)
     sent = []
-    assert oc_inbox_agent.route_of(oc_inbox_agent.load(tmp_path)["items"][str(n)]) == ("allocator", None)
+    assert oc_inbox_agent.route_of(oc_inbox_agent.load(tmp_path)["items"][str(n)]) == ("role:allocator", None)
     rc = oc_inbox_agent.reply(n, "Relayed to Dan.", session=A, state_dir=tmp_path,
                               send=lambda argv: (sent.append(argv), (0, ""))[1])
-    assert rc == 0 and sent[0][:3] == ["--manager", "allocator", "--asks"]
+    assert rc == 0 and sent[0][:2] == ["role:allocator", "--asks"]
     assert oc_inbox_agent.load(tmp_path)["items"][str(n)]["state"] == "answered"
 
 

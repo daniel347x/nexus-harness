@@ -198,17 +198,16 @@ Next: the spec [ap:UPUFQU], the Desk's permission [ap:9CZAZP], and
 #   id=memory-units@write_nexus_files,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Seeds only absent HEAD desk modes then writes the memory README and the root README's one agreed line through MemoryWriter; imports REPO_README_WRITERS_LINE directly from oc_export_layout and makes no commit for unchanged bytes.,
+#   comment=Seeds only absent HEAD desk modes then writes memory/README.md, the root README's one agreed line, and absent memory/rulings/open-cards.json via durable seed requests through MemoryWriter; makes no commit for unchanged bytes.,
 # ]
 def write_nexus_files(cfg, *, writer=None):
-    """Write the three piece E paths through S's writer, idempotently and in order."""
+    """Write the piece E seed paths through S10.2 durable seed requests, idempotently and in order."""
     from oc_export_git import Repo
     from oc_export_layout import REPO_README_WRITERS_LINE
-    from memory.formats import write_modes
     from memory.gitwriter import MemoryWriter
 
     repo = Repo(Path(cfg["nexus_data"]))
-    writer = writer if writer is not None else MemoryWriter(repo.path, Path(cfg["state_dir"]))
+    mw = writer if writer is not None else MemoryWriter(repo.path, Path(cfg["state_dir"]))
     written_by = "piece E · quick-sol61-fast-xhigh ses_dc97418e0ffeYzQCb8s7gqr7Uj"
 
     def message(subject, reason):
@@ -216,28 +215,34 @@ def write_nexus_files(cfg, *, writer=None):
 
     modes_commit = None
     if repo.show("memory/desk-modes.yaml") is None:
-        modes = write_modes({"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}})
-        modes_commit = writer.commit(
-            {"memory/desk-modes.yaml": modes.encode("utf-8")},
-            message("memory · desk-modes · default · bar 1,2 · grill auto",
-                    "piece E of [ap:31RYU5]: seed the default level bar and Grill Me mode"),
+        req = mw.submit(
+            "seed",
+            "seed:desk-modes",
+            {
+                "part": "desk_modes",
+                "modes": {"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}},
+                "message": message("memory · desk-modes · default · bar 1,2 · grill auto",
+                                   "piece E of [ap:31RYU5]: seed the default level bar and Grill Me mode"),
+            },
         )
+        done = mw.complete(req["id"])
+        commit = done.get("commit")
+        modes_commit = None if commit in (None, "noop") else commit
 
-    files = {"memory/README.md": MEMORY_README.encode("utf-8")}
-    new_line = REPO_README_WRITERS_LINE
-    current = repo.show("README.md")
-    lines = current.splitlines(keepends=True) if current is not None else []
-    if any(line.rstrip("\r\n") == OLD_README_LINE for line in lines):
-        updated = "".join(new_line + line[len(OLD_README_LINE):]
-                          if line.rstrip("\r\n") == OLD_README_LINE else line for line in lines)
-        files["README.md"] = updated.encode("utf-8")
-        readme_status = "updated the agreed line"
-    elif any(line.rstrip("\r\n") == new_line for line in lines):
-        readme_status = "the agreed line is already current"
-    else:
-        readme_status = "skipped the root README: HEAD has neither the old nor the new line"
-    readme_commit = writer.commit(
-        files, message("memory · README",
-                       "piece E of [ap:31RYU5]: nexus-data names its second writer; memory/README.md"),
+    req = mw.submit(
+        "seed",
+        "seed:readme",
+        {
+            "part": "readme",
+            "memory_readme": MEMORY_README,
+            "old_readme_line": OLD_README_LINE,
+            "new_readme_line": REPO_README_WRITERS_LINE,
+            "message": message("memory · README",
+                               "piece E of [ap:31RYU5]: nexus-data names its second writer; memory/README.md"),
+        },
     )
+    done = mw.complete(req["id"])
+    commit = done.get("commit")
+    readme_commit = None if commit in (None, "noop") else commit
+    readme_status = (done.get("result") or {}).get("root_readme", "the agreed line is already current")
     return {"desk_modes_commit": modes_commit, "readme_commit": readme_commit, "root_readme": readme_status}

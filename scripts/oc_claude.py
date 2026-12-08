@@ -1426,8 +1426,9 @@ def _result_lines(result: dict | None, tail: int, record: dict | None = None) ->
     lines = _one_result_lines(result, tail)
     wake = _wake_result(record or {})
     if wake:
-        lines += [RULE, "   after a background-task wake-up (its last word):"] + [
-            line for line in _one_result_lines(wake, tail) if line != RULE]
+        wake_lines = [line for line in _one_result_lines(wake, tail) if line != "---"]
+        if wake_lines:
+            lines += ["---", "   after a background-task wake-up (its last word):"] + wake_lines
     return lines
 
 
@@ -1442,8 +1443,8 @@ def _one_result_lines(result: dict | None, tail: int) -> list[str]:
     if denials:
         lines.append(f"   ⚠️  {len(denials)} permission denial(s) on this turn (receipts, not a task verdict)")
     text = str(result.get("result") or "").strip()
-    if text:
-        lines += [RULE, text[-tail:]]
+    if text and tail and tail > 0:
+        lines += ["---", text[-tail:]]
     return lines
 
 
@@ -1476,7 +1477,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Observe Claude lifecycle through state and conditional recovery, receipt or input reads with 5 s sleeps; UNKNOWN retries to the caller deadline and done never closes the process. Final-text collectors announce turn end rather than report success; preserve waiting and 0/2/4/5/9 exits.,
+#   comment=Observe Claude lifecycle through state and conditional recovery, receipt or input reads with 5 s sleeps; prints concise outcome and final message on done (no quota banner except while recovering) and deduplicated reasons on attention; preserves 0/2/4/5/9 exits and never closes the process.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
           poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -1484,7 +1485,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
     """Observe until done / attention, or until max_s; exit codes as above. A host that cannot be reached is UNKNOWN,
     observed again until max_s (a restarting host reconciles its records), never "done". `superseded` (a Manager's
     doorbell, oc_doorbell) returns the handed-over line once a newer Manager has taken it: printed, exit 9.
-    Quota lines describe this generation's account, including after a default-only switch.
+    Quota lines print only while recovering on this generation's account.
     Typed end facts are available through seat_turn.turn_end, not a prompt-bound side channel."""
     h = (execution_id or "").strip().strip("`'\"")
     body = (h[3:] if h.startswith("cc-") else h).lower()
@@ -1526,10 +1527,9 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             if (record.get("labels") or {}).get("fork_source") in ("manager", "conductor") and not final:
                 out(f"⚠️ needs attention: {eid} ended without a final Result.")
                 return EXIT_ATTENTION
+            sock = f" · socket {record['socket']}" if record.get("socket") else ""
             out((f"✅ {eid} done" if result_text is None else f"· {eid} turn ended")
-                + f" · {describe(record)} · socket {record.get('socket') or '—'} · generation "
-                f"{record.get('generation')} · Max subscription (no per-call charge)")
-            out("   " + _quota(host, record))
+                + f" · {describe(record)}{sock}")
             if fork := fork_cache(record):
                 out("   " + fork["line"])
             if notice := fork_notice_line(record):
@@ -1539,7 +1539,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             return EXIT_DONE
         if phase == "attention":
             out(f"⚠️  {eid} NEEDS ATTENTION · {describe(record)} · socket {record.get('socket') or '—'}")
-            for reason in reasons:
+            for reason in _dedupe_reasons(reasons):
                 out(f"   - {reason}")
             if record.get("pending_recovery") and (recovery or {}).get("status") == "blocked":
                 out(f"   after inspecting: `{HINT} resolve {eid} --recovery {record['pending_recovery']} --note-file ‹file›`")
@@ -1592,15 +1592,23 @@ def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict
     return {**report_, "line": _context_line(report_)}
 
 
+def _dedupe_reasons(reasons) -> list[str]:
+    counts: dict[str, int] = {}
+    for reason in reasons or ():
+        text = str(reason)
+        counts[text] = counts.get(text, 0) + 1
+    return [f"{text} (×{n})" if n > 1 else text for text, n in counts.items()]
+
+
 # @beacon[
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`info cc-…` stays a fast gap observer and reports phase/context, actual account versus new-work default, fork/recovery/result evidence and one generation-owned pipe warning; a live phase gets the one wake line; never relabel a live transport from a newer binary proof.,
+#   comment=`info cc-…` stays a fast gap observer and prints concise status (phase, deduplicated reasons, socket/program/model/context, actual login vs different new-work default, fork/escalation/pipe warnings, last message only when --tail > 0); raw labels and quota diagnostics stay behind --diagnostics.,
 # ]
-def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = None,
-         turn=None, out: Callable = print) -> dict:
-    """Describe the conversation's actual process account separately from the future-start default."""
+def info(execution_id: str, *, tail: int = 0, host: HostConnection | None = None,
+         turn=None, out: Callable = print, diagnostics: bool = False) -> dict:
+    """Concise status for a Claude execution; raw host labels/quota diagnostics require diagnostics=True."""
     import seat_turn
     from claude_headless.errors import EXECUTION_NOT_FOUND
     if turn is None:
@@ -1609,7 +1617,7 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
         except seat_turn.HandleError as e:
             raise SeatError(e.message, code=e.code) from None
         out(seat_turn.format_state_line(eid, backend, turn))
-        for reason in turn.reasons:
+        for reason in _dedupe_reasons(turn.reasons):
             out(f"   - {reason}")
         record, recovery, receipt = (turn.evidence.get(k) for k in ("record", "recovery", "receipt"))
         if record is None:
@@ -1632,24 +1640,23 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
          "pending_escalations": record.get("pending_escalations") or [], "recovery": recovery,
          "last_input_uuid": record.get("last_input_uuid"), "last_result": _last_result(receipt),
          "record": record}
-    out("--- diagnostics ---")
-    out(f"   {labels.get('title') or describe(record)} · generation {record.get('generation')} · state "
-        f"{record.get('state')} · owner {record.get('owner')}")
-    out(f"   socket={record.get('socket') or '—'} · program={record.get('program') or '—'} · parent="
-        f"{record.get('parent') or '—'} · conductor={record.get('owning_conductor') or '—'} · launched "
-        f"{hhmm(record.get('first_launched_at'))} · last input {hhmm(record.get('last_input_at'))}")
-    if phase in seat_turn.BLOCKING_PHASES:
-        out(oc_doorbell.seat_wake_line(eid, oc_doorbell.ONLY_LOOKS))
+    out(f"   {labels.get('title') or describe(record)}")
+    meta = [f"socket={record.get('socket') or '—'}", f"program={record.get('program') or '—'}"]
+    if record.get("parent"):
+        meta.append(f"parent={record['parent']}")
+    if record.get("owning_conductor"):
+        meta.append(f"conductor={record['owning_conductor']}")
+    meta.append(f"gen {record.get('generation')}")
+    meta.append(f"launched {hhmm(record.get('first_launched_at'))}")
+    meta.append(f"last input {hhmm(record.get('last_input_at'))}")
+    out("   " + " · ".join(meta))
+    out("   " + settings_line(record))
     if fork := fork_cache(record):
         out("   " + fork["line"])
     if notice := fork_notice_line(record):
         out("   " + notice)
     if notice := channels_warning_line(record):
         out("   " + notice)
-    extra = {k: v for k, v in labels.items() if k not in ("title",)}
-    if extra:
-        out("   labels: " + ", ".join(f"{k}={v}" for k, v in sorted(extra.items())))
-    out("   " + settings_line(record))
     if record.get("settings_unverified"):
         out(f"   ⚠️  {record.get('settings_unverified_disclosure') or 'settings unverified'}")
     if labels.get("prompt_drift"):
@@ -1665,18 +1672,31 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
         out("   " + _context_line(context_report(conn, eid, record, wait=False)))
     else:
         out("   context: UNKNOWN (Claude host unavailable)")
-    out("   process login: " + account_text(process_account(record)))
+    proc_text = account_text(process_account(record))
+    out("   process login: " + proc_text)
     try:
-        out("   default for new work: " + account_text(selected_account()))
+        sel_text = account_text(selected_account())
     except SeatError:
+        sel_text = None
+    if sel_text is None:
         out("   default for new work: unavailable")
+    elif sel_text != proc_text or diagnostics:
+        out("   default for new work: " + sel_text)
     if conn is not None:
-        out("   " + _quota(conn, record))
         for line in _escalation_lines(conn, eid, record) + _result_lines(s["last_result"], tail, record):
             out(line)
     else:
         for line in _result_lines(s["last_result"], tail, record):
             out(line)
+    if diagnostics:
+        out("--- diagnostics ---")
+        out(f"   state={record.get('state')} · owner={record.get('owner')} · "
+            f"last_input_uuid={record.get('last_input_uuid') or '—'}")
+        extra = {k: v for k, v in labels.items() if k not in ("title",)}
+        if extra:
+            out("   labels: " + ", ".join(f"{k}={v}" for k, v in sorted(extra.items())))
+        if conn is not None:
+            out("   " + _quota(conn, record))
     return s
 
 
@@ -2087,7 +2107,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-wait", action="store_true"); s.add_argument("--max", type=float, default=540)
     st = sub.add_parser("status"); st.add_argument("id")
     w = sub.add_parser("wait"); w.add_argument("id"); w.add_argument("--max", type=float, default=540)
-    i = sub.add_parser("info"); i.add_argument("id"); i.add_argument("--tail", type=int, default=1500)
+    i = sub.add_parser("info"); i.add_argument("id"); i.add_argument("--tail", type=int, default=0)
+    i.add_argument("--diagnostics", action="store_true")
     f = sub.add_parser("follow-up"); f.add_argument("id")
     prose_flag(f, "--prompt", strip=False, allow_empty=True, help="the message to send")
     f.add_argument("--force", action="store_true", help="send even at/past the context target")
@@ -2131,7 +2152,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "wait":
             return _cli_wait(a.id, a.max)
         if a.cmd == "info":
-            info(a.id, tail=a.tail)
+            info(a.id, tail=a.tail, diagnostics=a.diagnostics)
             return EXIT_DONE
         if a.cmd == "follow-up":
             res = follow_up(a.id, a.prompt or "", force=a.force)
@@ -2147,9 +2168,6 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{row['id']} · {'BUSY' if row['busy'] else 'idle'} · {row['kind'] or '?'}"
                       f"{' · quick' if row['quick'] else ''} · created {hhmm(row['created'])} · "
                       f"{(row['title'] or row['agent'] or '')[:90]}")
-            if any(row["busy"] for row in rows):
-                print(oc_doorbell.seat_wake_line(f"the job on {a.socket}", oc_doorbell.ONLY_LOOKS,
-                                                 wait=f'--socket "{a.socket}" --max {oc_doorbell.WAKE_MAX}'))
             return EXIT_DONE
         if a.cmd == "cancel":
             cancel(a.id, a.note)

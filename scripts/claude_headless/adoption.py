@@ -242,6 +242,7 @@ def build(host, record, alive):
                     session.settled_since = saved
             session.workflowy_invocations.restore(*invocation_facts(store, sid, generation))
             session.workflowy_bearer = workflowy_bearer(record)
+            session.adopted = True
             session.adopted_turn = alive and record.get('primary_turn_open') is not False
             if record.get('infrastructure_error'):
                 session.infrastructure_error = record['infrastructure_error']

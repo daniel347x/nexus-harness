@@ -251,6 +251,37 @@ worker on [ap:TL8SF1] writes: TEST: no action needed
     assert result["error"] is None
 
 
+@pytest.mark.parametrize("header,footer,backend,target,state,mid,rec_handle", [
+    (f"STEER → {PROGRAM}-001 ({TARGET}) · Seat allocator writes · its own, not Dan's",
+     f"✅ acknowledged: Claude echoed message {MID}; it is reading it now\n"
+     f"📨 recorded under 📁 Working notes cd4740b5 of {PROGRAM} → [ap:FL24NV]",
+     "claude", TARGET, "acknowledged", MID, "[ap:FL24NV]"),
+    (f"STEER → {PROGRAM}-004 (ses_target) · Seat allocator writes · its own, not Dan's",
+     "✅ delivered: msg_proof is in the session's history\n"
+     f"📨 recorded under {PROGRAM} → [ap:OCREC1]",
+     "opencode", "ses_target", "delivered", "msg_proof", "[ap:OCREC1]"),
+    (f"STEER → {PROGRAM}-002 (agy-0c6c2fad-ae62-409c-a687-0fd4f5221d77) · Seat allocator writes · its own, not Dan's",
+     f"✅ accepted and durable on the host (message {MID}, state accepted); Antigravity is reading it now\n"
+     f"📨 recorded under {PROGRAM} → [ap:AGYRC1]",
+     "antigravity", "agy-0c6c2fad-ae62-409c-a687-0fd4f5221d77", "accepted", MID, "[ap:AGYRC1]"),
+    (f"STEER → {PROGRAM}-002 (agy-0c6c2fad-ae62-409c-a687-0fd4f5221d77) · Seat allocator writes · its own, not Dan's",
+     f"✅ consumed: Antigravity received message {MID}",
+     "antigravity", "agy-0c6c2fad-ae62-409c-a687-0fd4f5221d77", "delivered", MID, None),
+])
+def test_compact_steer_receipt_parses_without_bars_or_echo(monkeypatch, header, footer, backend, target, state, mid,
+                                                           rec_handle):
+    a = module()
+    stub(monkeypatch, a, header + "\n" + footer + "\n")
+    result = a.send_steer(PROGRAM, decision(), record=rec_handle is not None)
+    assert result["backend"] == backend
+    assert result["target"] == target
+    assert result["delivery_state"] == state
+    assert result["message_id"] == mid
+    assert result["record_handle"] == rec_handle
+    assert result["labelled_message"] is None
+    assert result["error"] is None
+
+
 @pytest.mark.parametrize("missing", ["target", "message id", "record handle"])
 def test_parse_failure_reports_the_problem_without_resending(monkeypatch, missing):
     a = module()

@@ -1,15 +1,23 @@
 """Claims and Desk rulings from pinned nexus-data Git snapshots, never writers."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from copy import deepcopy
 from datetime import datetime
+import io
+import json
 import re
+import subprocess
 import time
+import yaml
 
-from memory import edges, formats, quote, retention, store
+from memory import desk_records, edges, formats, quote, retention, store
 from memory import l2_sessions as pages
 from memory.l3_nexus import GitRead
 from memory.labels import NY
+
+OPEN_CARDS_PATH = "memory/rulings/open-cards.json"
+RULING_ID_RE = re.compile(r"DR-(\d{4})(\d{2})(\d{2})-\d+")
 
 
 def edge(src, rel, dst, level, *, dst_level=None, how="declared", ts=None):
@@ -222,3 +230,175 @@ def ingest_claims(args, cfg, *, repo=None):
 # ]
 def ingest_rulings(args, cfg, *, repo=None):
     return _ingest(args, cfg, 5, repo=repo)
+
+
+def _git(nexus, *args, check=True, binary=False, input_bytes=None):
+    result = subprocess.run(
+        ["git", "-C", str(nexus), "-c", "core.quotepath=false", *args],
+        input=input_bytes, capture_output=True, text=not binary, timeout=120)
+    if check and result.returncode:
+        stderr = result.stderr.decode("utf-8", "replace") if binary else result.stderr
+        raise RuntimeError(stderr.strip() or "nexus-data Git read failed")
+    return result.stdout
+
+
+def _batch_read_specs(nexus, specs: list[str], *, git_fn=None) -> list[bytes | None]:
+    """Read Git object specs in one git cat-file --batch process; missing or non-blob specs yield None."""
+    if not specs:
+        return []
+    runner = git_fn or _git
+    raw = runner(
+        nexus, "cat-file", "--batch", binary=True,
+        input_bytes=("".join(spec + "\n" for spec in specs)).encode("utf-8"),
+    )
+    stream = io.BytesIO(raw)
+    out: list[bytes | None] = []
+    for _ in specs:
+        header = stream.readline().decode("utf-8", "replace").rstrip("\n")
+        if not header or header.endswith(" missing"):
+            out.append(None)
+            continue
+        _, kind, size_text = header.split()
+        data = stream.read(int(size_text))
+        if stream.read(1) != b"\n":
+            raise RuntimeError("git cat-file returned an incomplete object")
+        out.append(data if kind == "blob" else None)
+    return out
+
+
+def parse_open_cards(text: str) -> list[str]:
+    """Parse memory/rulings/open-cards.json into a sorted, deduplicated list of DR-YYYYMMDD-NNN ids."""
+    data = json.loads(text)
+    if not isinstance(data, list) or any(not isinstance(item, str) or not RULING_ID_RE.fullmatch(item) for item in data):
+        raise ValueError("open-cards.json must be a JSON list of DR-YYYYMMDD-NNN ids")
+    return sorted(set(data))
+
+
+def render_open_cards(ids: Iterable[str]) -> bytes:
+    """Render deterministic UTF-8 JSON bytes for memory/rulings/open-cards.json."""
+    cleaned: set[str] = set()
+    for item in ids:
+        if not isinstance(item, str) or not RULING_ID_RE.fullmatch(item):
+            raise ValueError(f"invalid ruling id for open-cards.json: {item!r}")
+        cleaned.add(item)
+    return (json.dumps(sorted(cleaned), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+# @beacon[
+#   id=opc-memory@l5_read_open_cards,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Reads memory/rulings/open-cards.json at HEAD via one git cat-file --batch call; returns sorted active card ruling ids, or None when the kept list is absent at HEAD.,
+# ]
+def read_open_cards(nexus, *, git_fn=None) -> list[str] | None:
+    """Read committed memory/rulings/open-cards.json at HEAD; None when absent."""
+    blobs = _batch_read_specs(nexus, [f"HEAD:{OPEN_CARDS_PATH}"], git_fn=git_fn)
+    raw = blobs[0] if blobs else None
+    if raw is None:
+        return None
+    return parse_open_cards(raw.decode("utf-8"))
+
+
+def scan_open_card_ids(nexus, *, git_fn=None, errors=None) -> list[str]:
+    """Full HEAD scan via one ls-tree + one cat-file --batch returning sorted active card ruling ids."""
+    runner = git_fn or _git
+    raw = runner(nexus, "ls-tree", "-r", "-z", "HEAD", "--", "memory/rulings", binary=True)
+    entries: list[tuple[str, str]] = []
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        meta, _, rel = item.partition(b"\t")
+        parts = meta.split()
+        if len(parts) < 3 or parts[1] != b"blob":
+            continue
+        path = rel.decode("utf-8", "replace")
+        if path.endswith(".md"):
+            entries.append((parts[2].decode("ascii"), path))
+    if not entries:
+        return []
+    unique_blobs = list(dict.fromkeys(blob for blob, _ in entries))
+    blob_data = dict(zip(unique_blobs, _batch_read_specs(nexus, unique_blobs, git_fn=runner)))
+    open_ids: set[str] = set()
+    for blob, path in entries:
+        data = blob_data.get(blob)
+        try:
+            if data is None:
+                raise RuntimeError(f"ruling not committed at HEAD: {path}")
+            ruling = formats.parse_ruling_file(data.decode("utf-8", "replace"))
+        except (ValueError, yaml.YAMLError, RuntimeError) as error:
+            if errors is None:
+                raise
+            errors.append({"path": path, "error": str(error)})
+            continue
+        rid = ruling.get("id")
+        if (ruling.get("outcome") in desk_records.CARDS
+                and ruling.get("state") == "active"
+                and isinstance(rid, str) and RULING_ID_RE.fullmatch(rid)):
+            open_ids.add(rid)
+    return sorted(open_ids)
+
+
+# @beacon[
+#   id=opc-memory@l5_update_open_cards_bytes,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Pure HEAD-based maintainer for memory/rulings/open-cards.json used by cmd_rule, cmd_fate, and S10.2 gitwriter appliers: reads open-cards.json from HEAD (bootstrapping once via scan_open_card_ids when absent), adds or removes one card ruling id, and returns new deterministic JSON bytes or None when unchanged.,
+# ]
+def update_open_cards_bytes(repo, *, ruling_id: str, is_open_card: bool, git_fn=None) -> bytes | None:
+    """Compute updated memory/rulings/open-cards.json bytes from locked HEAD + one card ruling transition.
+
+    Pure function of HEAD (``repo``) and ``(ruling_id, is_open_card)``: safe to replay idempotently in S10.2
+    ``rule``/``fate`` appliers. Returns ``None`` when open-cards.json already exists at HEAD with identical bytes.
+    """
+    if not isinstance(ruling_id, str) or not RULING_ID_RE.fullmatch(ruling_id):
+        raise ValueError(f"invalid ruling id for open-cards.json: {ruling_id!r}")
+    current_text = repo.show(OPEN_CARDS_PATH)
+    if current_text is None:
+        ids = set(scan_open_card_ids(repo.path, git_fn=git_fn, errors=[]))
+        if is_open_card:
+            ids.add(ruling_id)
+        else:
+            ids.discard(ruling_id)
+        return render_open_cards(ids)
+    ids = set(parse_open_cards(current_text))
+    if is_open_card:
+        ids.add(ruling_id)
+    else:
+        ids.discard(ruling_id)
+    rendered = render_open_cards(ids)
+    return None if rendered == current_text.encode("utf-8") else rendered
+
+
+def bootstrap_open_cards_bytes(repo, *, git_fn=None) -> bytes | None:
+    """Pure HEAD check: return initial open-cards.json bytes from a full scan when absent, else None."""
+    if repo.show(OPEN_CARDS_PATH) is not None:
+        return None
+    return render_open_cards(scan_open_card_ids(repo.path, git_fn=git_fn, errors=[]))
+
+
+# @beacon[
+#   id=opc-memory@l5_bootstrap_open_cards,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=One-time backfill helper submitting a durable seed request to commit memory/rulings/open-cards.json from a full HEAD scan when absent; skips writer lock when already committed.,
+# ]
+def bootstrap_open_cards(cfg, *, writer=None, git_fn=None) -> tuple[list[str], str | None]:
+    """Commit memory/rulings/open-cards.json once from a full HEAD read when absent; no-op when present."""
+    existing = read_open_cards(cfg["nexus_data"], git_fn=git_fn)
+    if existing is not None:
+        return existing, None
+    from memory.gitwriter import MemoryWriter
+    message = (
+        "memory · L5 · bootstrap open-cards.json\n\n"
+        "Reason: S10.3 one-time open-cards.json backfill\n"
+        "Level: 5\nWritten-By: desk open-cards bootstrap\n"
+    )
+    mw = writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
+    req = mw.submit("seed", "seed:open-cards", {"part": "open_cards", "message": message})
+    done = mw.complete(req["id"])
+    ids = (done.get("result") or {}).get("ids")
+    if ids is None:
+        ids = read_open_cards(cfg["nexus_data"], git_fn=git_fn) or []
+    commit = done.get("commit")
+    sha = None if commit in (None, "noop") else commit
+    return ids, sha

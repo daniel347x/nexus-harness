@@ -37,7 +37,7 @@ function Get-Problems {
             $current = Join-Path $receipts 'current-run.json'
             if (Test-Path -LiteralPath $current) {
                 $run = Get-Content -LiteralPath $current -Raw | ConvertFrom-Json
-                $limits = @{ '1h' = 40; '6h' = 120; 'daily' = 60; 'library' = 60; 'verify' = 90 }
+                $limits = @{ '1h' = 40; '6h' = 120; 'daily' = 60; 'library' = 180; 'verify' = 90 }
                 if ($run.state -eq 'running' -and $limits.ContainsKey([string]$run.tier)) {
                     $since = $run.started_at
                     if ($since -isnot [datetime]) {

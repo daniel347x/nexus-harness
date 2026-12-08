@@ -453,6 +453,20 @@ def manager_reply(nnn: str | None) -> str:
     return f"oc.sh steer --manager {nnn}"
 
 
+_CANONICAL_ADDR = re.compile(r"^(?:role:[a-z][a-z0-9_]*|(?:program|socket):\[ap:[A-Za-z0-9]+\]|session:\S+)$", re.I)
+
+
+def _reply_hint(reply: str | None) -> str | None:
+    """Format a bare canonical reply address (`socket:[ap:S]`, `program:[ap:P]`, `role:<r>`, `session:<id>`) as a
+    runnable `oc.sh steer "..."` tail for prose messages; leave existing command strings and empty values untouched."""
+    if not reply:
+        return reply
+    raw = str(reply).strip()
+    if _CANONICAL_ADDR.fullmatch(raw):
+        return f'oc.sh steer "{raw}"'
+    return reply
+
+
 def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = None, *, to_worker: bool = False,
           allocator: bool = False, relay: dict | None = None) -> dict:
     """How a program steer from this caller is labelled → {sender, under, reply, reminder, kind, via} for compose. A
@@ -490,16 +504,16 @@ def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = No
                 "reminder": WORKER_REMINDER,
                 "kind": f"{sender} {'rules, under ' + under if under else WRITES} · its own, not Dan's"}
     if kind == "inbox" and rules and under == INBOX_PERMISSION:
-        return {"sender": who["label"], "under": under, "reply": who.get("reply"), "reminder": WORKER_REMINDER,
+        return {"sender": who["label"], "under": under, "reply": _reply_hint(who.get("reply")), "reminder": WORKER_REMINDER,
                 "kind": f"{who['label']} rules, under {under} · its own, under Dan's standing permission (never "
                         "Dan's or the primary's)"}
     if kind == "desk":
-        return {"sender": who["label"], "under": under if rules else None, "reply": who["reply"],
+        return {"sender": who["label"], "under": under if rules else None, "reply": _reply_hint(who["reply"]),
                 "reminder": WORKER_REMINDER,
                 "kind": f"{who['label']} {'rules, under ' + under if rules else WRITES} · the memory's Desk: a proxy "
                         "ruling for Dan, never Dan's"}
     owner = kind in ("conductor", "worker", "lead seat")
-    return {"sender": who["label"], "under": None, "reply": who.get("reply"),
+    return {"sender": who["label"], "under": None, "reply": _reply_hint(who.get("reply")),
             "reminder": OWNER_REMINDER if owner else WORKER_REMINDER,
             "kind": f"{who['label']} {'rules' if rules else WRITES} · its own, not Dan's"}
 
@@ -798,6 +812,14 @@ def _turn_reason(record: dict) -> str | None:
     return "its turn state is not known yet (no native state published)"
 
 
+def _escalation_notice(record: dict) -> str | None:
+    escalations = record.get("pending_escalations") or []
+    if not escalations:
+        return None
+    return (f"{len(escalations)} open escalation(s) go on this message's receipt, not a block "
+            f"(`oc.sh seat info {record.get('execution_id')}`, then `oc.sh seat resolve …`)")
+
+
 # @beacon[
 #   id=oc_steer@claude_gate,
 #   slice_labels=opc-basic,opc-claude-seats,
@@ -821,9 +843,9 @@ def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = Tr
                           "escalations stopped blocking a seat's Send; that activates at Dan's next guarded host "
                           f"restart) withholds every message until then: `oc.sh seat info {record.get('execution_id')}`, "
                           "then `oc.sh seat resolve … --incident … --note …`")
-    if escalations and verdict in ("open", "steer", "resume"):
-        reason += (f" · {len(escalations)} open escalation(s) go on this message's receipt, not a block "
-                   f"(`oc.sh seat info {record.get('execution_id')}`, then `oc.sh seat resolve …`)")
+    esc = _escalation_notice(record)
+    if esc and verdict in ("open", "steer", "resume"):
+        reason += f" · {esc}"
     return verdict, reason
 
 
@@ -910,24 +932,136 @@ def _host_gap(e: oc_backend.SeatError) -> bool:
     return e.exit_code == oc_backend.EXIT_NO_HOST or e.exit_code == oc_backend.EXIT_UNKNOWN
 
 
+class _RetargetBackend(Exception):
+    """Raised during --queue wait when Desk-408 re-resolution moves the logical target onto another backend."""
+
+    def __init__(self, resolved, remaining: float):
+        super().__init__(resolved.session or "")
+        self.resolved = resolved
+        self.remaining = remaining
+
+
+def _resolve_on_thread(fn):
+    """Run synchronous Seats/Meta fresh resolution off any active asyncio event loop so WorkflowyRecords._run
+    (which invokes asyncio.run) never hits RuntimeError inside async oc_steer handlers."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fn()
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(fn).result()
+
+
+def _seats_resolve_fresh(handle: str, *, fallback_program: str | None = None):
+    """Resolve any target through the single unified engine resolver Seats.resolve(..., meta=meta, fresh=True)."""
+    def _go():
+        import oc_meta
+        from engine.seats import Seats
+        meta = oc_meta.open_meta()
+        seats = getattr(meta, "seats", None) or Seats(meta.store)
+        try:
+            return seats.resolve(handle, meta=meta, fresh=True, fallback_program=fallback_program)
+        finally:
+            if getattr(meta.store, "path", None) is not None:
+                try:
+                    meta.store.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return _resolve_on_thread(_go)
+
+
+def _manager_positional_handle(raw: str | None) -> str | None:
+    """Map positional Manager/role addresses onto run_manager's handle vocabulary so policy.py and caps always apply."""
+    low = str(raw or "").strip().strip("`'\"").lower()
+    if low == "manager":
+        return "current"
+    if low in ("primary", "role:primary"):
+        return "primary"
+    if low in ("inbox", "role:inbox"):
+        return "inbox"
+    return None
+
+
+def _expand_explicit_sid(explicit_sid: str, sessions: list[dict] | None, oc_error: str | None) -> str:
+    """Expand short cc-/agy-/ses_ prefixes to full session ids before unified Seats.resolve lookup."""
+    s = str(explicit_sid or "").strip()
+    if s.lower().startswith("session:"):
+        s = s[len("session:"):].strip()
+    if is_agy_handle(s):
+        if len(s) == 40 and re.fullmatch(r"agy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", s, re.I):
+            return s
+        try:
+            host = oc_agy.connect(wait=True)
+            return oc_agy.resolve_id(s, host)
+        except Exception:  # noqa: BLE001
+            return s
+    if is_claude_handle(s):
+        if len(s) == 39 and re.fullmatch(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", s, re.I):
+            return s
+        try:
+            host = oc_claude.connect(require_seats=False, wait=True)
+            return oc_backend.resolve_claude_id(s, host)
+        except Exception:  # noqa: BLE001
+            return s
+    if sessions is not None:
+        try:
+            return resolve_sid_prefix(s, sessions)["id"]
+        except SystemExit:
+            return s
+    return s
+
+
 # @beacon[
 #   id=oc_steer@claude_queue,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=--queue's watch, held in this process with no hidden host queue: one fast host attempt per lap inside max; returns the open gate, still-mid-turn at the deadline, or UNKNOWN when the host is unavailable then. Nothing was sent. Its waiting line names a pending input no process will answer (item 108).,
+#   comment=--queue's watch on Claude, held in this process with no hidden host queue: re-resolves logical targets per lap and right before admission (Desk-408) so handovers switch live to the successor and retired/sealed targets refuse before any send; one fast host attempt per lap inside max; returns open/resume gate, still-mid-turn at deadline, or UNKNOWN when unavailable.,
 # ]
 def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
-                 clock=None, manager: bool = False) -> tuple[str, str, dict] | None:
+                 clock=None, manager: bool = False, reresolve=None) -> tuple[str, str, dict] | None:
     """--queue on a Claude target: observe the host until the gate opens → (verdict, reason, record); None when the
     deadline (a time.monotonic() value) passes first: nothing sent; ("unknown", why, {}) when the deadline passes while
-    the Claude host is unreachable, so the caller reports UNKNOWN rather than a turn it never read. Every lap is ONE
-    fast attempt (`wait=False`, §10.2): a warm restart costs a lap, never a hidden wait that eats its --max. The message
-    is held HERE, in this process, never in a hidden host queue. A gate that turns to `refuse` stops with SystemExit."""
+    the Claude host (or logical target resolution) is unavailable, so the caller reports UNKNOWN rather than a turn it
+    never read. Every lap is ONE fast attempt (`wait=False`, §10.2). When `reresolve` is supplied (logical address,
+    Desk-408), re-resolves per lap and right before returning open/resume: follows handovers live (raising
+    `_RetargetBackend` across backends) and refuses terminal non-live/retired targets with nothing sent."""
+    from engine.seats import ResolveStatus
     poll = CLAUDE_POLL if poll is None else poll
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     seen, was_unknown = None, False
     t0 = clock()
+
+    def _check_logical():
+        nonlocal eid, seen, was_unknown
+        if reresolve is None:
+            return "ok", None
+        res = reresolve()
+        if res.status == ResolveStatus.UNKNOWN:
+            return "unknown", res.reason or "target resolution unavailable"
+        if res.status != ResolveStatus.LIVE or not res.session:
+            raise SystemExit(f"REFUSED while waiting: {res.address}: {res.reason or res.status.value}. Nothing sent.")
+        if res.session != eid:
+            note = res.redirect or f"target handed over while waiting: {eid} → {res.session}"
+            out(f"   ↪️  {time.strftime('%H:%M:%S')} {note}")
+            if not res.session.startswith("cc-"):
+                raise _RetargetBackend(res, max(0.0, deadline - clock()))
+            eid = res.session
+            seen = None
+            return "switched", None
+        return "ok", None
+
     while True:
+        st_log, why_log = _check_logical()
+        if st_log == "unknown":
+            if ("unknown", why_log) != seen:
+                seen = ("unknown", why_log)
+                out(f"   ❓ {time.strftime('%H:%M:%S')} UNKNOWN: {why_log}; the message is still held HERE, watching until --max")
+            was_unknown = True
+            if clock() >= deadline:
+                return "unknown", why_log, {}
+            sleep(max(0.0, min(poll, deadline - clock())))
+            continue
         try:
             record = host.call("state", execution_id=eid, wait=False)
             verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=False),  # `steer` = mid-turn
@@ -950,6 +1084,15 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
             out(f"   ▶ {time.strftime('%H:%M:%S')} the Claude host answers again; still watching its turn")
             was_unknown = False
         if verdict in ("open", "resume"):
+            # Desk-408 pre-admission re-resolution right before returning to claude_send.
+            pre_st, pre_why = _check_logical()
+            if pre_st == "switched":
+                continue
+            if pre_st == "unknown":
+                if clock() >= deadline:
+                    return "unknown", pre_why, {}
+                sleep(max(0.0, min(poll, deadline - clock())))
+                continue
             out(f"   ▶ {time.strftime('%H:%M:%S')} its turn is over after {clock() - t0:.0f}s of watching: {reason}")
             return verdict, reason, record
         if verdict == "refuse":
@@ -1017,18 +1160,28 @@ def program_hooks(args: argparse.Namespace) -> dict | None:
     return hooks if any(hooks.values()) else None
 
 
-def dispatch_hook(manager: dict | None, conversation: str, backend: str) -> dict:
+# @beacon[
+#   id=oc_steer@dispatch_hook,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Durably binds exact native message id and UTF-8 message_sha256 (when final composed message is passed at all four send call sites) via on_dispatch right before the first possible native write.,
+# ]
+def dispatch_hook(manager: dict | None, conversation: str, backend: str, *, message: str | None = None) -> dict:
     """Automation may durably bind the exact native message before the first possible write."""
     hook = (manager or {}).get("on_dispatch")
     if not hook:
         return {}
+    import hashlib
     import uuid
     from oc_client import new_message_id
 
     uuid_backend = backend in ("claude", "antigravity")
     mid = str(uuid.uuid4()) if uuid_backend else new_message_id(time.time() * 1000)
-    hook({"conversation": conversation, "backend": backend, "message_id": mid,
-          "inbox_item": manager.get("inbox_item"), "target": manager.get("target")})
+    info = {"conversation": conversation, "backend": backend, "message_id": mid,
+            "inbox_item": manager.get("inbox_item"), "target": manager.get("target")}
+    if message is not None:
+        info["message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+    hook(info)
     return {"message_uuid" if uuid_backend else "id": mid}
 
 
@@ -1112,11 +1265,72 @@ async def may_resume(args: argparse.Namespace, text: str) -> bool:
     return False
 
 
+def _manager_header_fields(
+    manager: dict,
+    short: str | None,
+    fallback_title: str | None,
+) -> tuple[str, list[str], str | None, list[str]]:
+    """Build (target_label, warnings, record_preview, extra) from what every Manager/inbox context dict carries."""
+    target = str(manager.get("target") or "").strip()
+    inbox_item = manager.get("inbox_item")
+    if inbox_item is not None:
+        base = target or (short or "").strip() or (fallback_title or "").strip() or "Inbox"
+        target_label = f"{base} 📥{inbox_item}"
+    elif target:
+        target_label = target if target.startswith("Manager-Session-") else f"Manager-Session-{target}"
+    else:
+        target_label = (short or "").strip() or (fallback_title or "").strip() or "Manager"
+    header_lines = list(manager.get("header") or ())
+    warnings = list(manager.get("warnings") or ())
+    if not warnings:
+        warnings = [line for line in header_lines if line.startswith("⚠️")]
+    record_preview = manager.get("record_preview")
+    if not record_preview:
+        rec_line = next((line for line in header_lines if line.startswith("record:")), None)
+        if rec_line:
+            record_preview = rec_line.removeprefix("record:").strip() or None
+    extra = [line for line in header_lines if not line.startswith(("⚠️", "record:"))]
+    return target_label, warnings, record_preview, extra
+
+
+def _print_steer_header(
+    target_label: str,
+    sid: str,
+    kind: str,
+    *,
+    canonical: str | None = None,
+    dry_run: bool = False,
+    status: str | None = None,
+    message: str | None = None,
+    record_preview: str | None = None,
+    recorded: str = "",
+    warnings: list[str] | None = None,
+    extra: list[str] | None = None,
+) -> None:
+    """Print the concise receipt header; on --dry-run also preview status, record home and exact composed message."""
+    print(f"STEER → {target_label} ({sid}) · {kind}")
+    if canonical:
+        print(f"  address: {canonical}")
+    for w in warnings or ():
+        print(f"  {w}")
+    if dry_run:
+        for line in extra or ():
+            print(f"  {line}")
+        if record_preview:
+            print(f"  record: {record_preview}")
+        if status:
+            print(f"  status: {status}")
+        if recorded:
+            print(f"  kind: {kind}{recorded}")
+        if message is not None:
+            print(message)
+
+
 # @beacon[
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with exact receipts sender labels and existing admission. Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only the explicit follow-up line does, never a plain ruling or the host's process restart: may_resume, U03 A2 as amended by 9JMZ9A); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold when the program is not paused (U04 [ap:U0JGAN]); recorded rules show the queue entry. Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and names them in the status line. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds; inside a keeper pass it also bounds a resume's readiness watch); unconfirmed then is reported with its receipt id, never resent. A steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written) says NOT SENT, so the keeper's relay frees its line for the next pass; a target still starting (the gate's wait, CLAUDE_STARTING) also says STILL_STARTING, so the relay holds its line like a busy holder's.,
+#   comment=Steer with exact receipts sender labels and existing admission, printing a concise receipt without message echo or quota banner (previewing message/status/record on --dry-run). Confirmed Conductor delivery resumes halted cards and applies explicit queue words or resume releases (while Program Core reads the program paused, only the explicit follow-up line does, never a plain ruling or the host's process restart: may_resume, U03 A2 as amended by 9JMZ9A); only the explicit follow-up line stamps an accepted resume, while the host's restart of an ended process is transport, so its stamp is a halted card's delivery that still releases a resume hold when the program is not paused (U04 [ap:U0JGAN]). Dan's words and Manager steers (including its forks) into a program are recorded with or without --record. Keep automated message identities standing-page wakes relay close lines and live-recipient-only notices. Its gate reads the session's undelivered pending inputs (item 108) and open escalations; the compact receipt prints those notices (with release/resolve commands) and any superseded scheduled recovery as conditional warning lines. --deliver-wait bounds both watches, a mid-turn steer's delivery and an idle send's acknowledgement (the keeper's relay passes the Door's few seconds; inside a keeper pass it also bounds a resume's readiness watch); unconfirmed then is reported with its receipt id, never resent. A steer or Send that never reached the host (oc_claude.NotSent: a failure before it, or a call never written) says NOT SENT, so the keeper's relay frees its line for the next pass; a target still starting (the gate's wait, CLAUDE_STARTING) also says STILL_STARTING, so the relay holds its line like a busy holder's.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
                      manager: dict | None = None, who: dict | None = None) -> int:
@@ -1138,11 +1352,12 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
               allocator=getattr(args, "allocator", False), relay=relay)
     if not manager and not is_worker:
         text = close_relayed_ask(text)
-    message = manager["message"] if manager else compose(text, args.rules, nnn,
-                                                         worker_reminder=is_worker and not args.no_reminder,
-                                                         sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"], via=v.get("via"),
-                                                         adds=getattr(args, "adds", None))
+    message = (manager["message"] if manager and manager.get("message") is not None
+               else compose(text, args.rules, nnn,
+                            worker_reminder=is_worker and not args.no_reminder,
+                            sender=v["sender"], under=v["under"], reply=v["reply"],
+                            reminder=v["reminder"], via=v.get("via"),
+                            adds=getattr(args, "adds", None)))
     recorded = _record_by_default(args, message, manager, who)
     take = None
     if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
@@ -1151,9 +1366,11 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         who, args.program, target_program=record.get("program"), target_parent=record.get("parent"),
         under=getattr(args, "under", None))
     steers = oc_claude.host_steers(host)
+    records_escalations = oc_claude.host_records_escalations(host)
+    stuck = oc_claude.undelivered(host, eid, record, wait=True)
     verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=True), steers=steers,
-                                  records_escalations=oc_claude.host_records_escalations(host),
-                                  manager=bool(manager), stuck=oc_claude.undelivered(host, eid, record, wait=True))
+                                  records_escalations=records_escalations,
+                                  manager=bool(manager), stuck=stuck)
     in_background = claude_waiting_in_background(record)
     worker_socket, socket_note = None, ""
     if is_worker:
@@ -1166,35 +1383,49 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if record.get("pending_recovery") and verdict == "open":
         status = "recovery scheduled"
 
-    print("=" * 96)
-    print(f"STEER → {target['title'] or oc_claude.describe(record)}   [Claude Code]")
-    if manager:
-        for line in manager["header"]:
-            print(f"  {line}")
-    else:
-        route = (f"  registry row -{int(row.get('number') or 0):03d}" if row else
-                 "  [explicit --sid]")
-        print(f"  program: {args.program}  ({short}){route}")
-    if not manager and record.get("program") and (oc_backend.ap_core(str(record["program"]))
-                                                  != oc_backend.ap_core(args.program)):
-        print(f"  ⚠️  its host record names program {record['program']}, not {args.program}")
-    if is_worker:
-        print(f"  target: {role.upper()} (@{record.get('agent') or '?'}) — a Claude Code seat; its Conductor "
-              f"{record.get('owning_conductor') or record.get('parent') or '?'}  [direct steer, doctrine [ap:UP7YVO]]")
-        if args.record or args.dry_run:
-            print(f"  record: under socket {worker_socket} ({socket_note})" if worker_socket
-                  else "  record: ⚠️ at the program root — socket unknown; pass --socket \"[ap:X]\" to place it")
     home = None
-    if not manager and not is_worker and (args.record or args.dry_run):
-        home = await program_record_home(args.program)
-        print(f"  record: in {home[1]}")
-    print(f"  sid: {eid}  status: {reason}")
-    print(f"  {claude_quota(host, record)}")
-    kind = manager["kind"] if manager else v["kind"]
-    print(f"  kind: {kind}{recorded}")
-    print("-" * 96)
-    print(message)
-    print("-" * 96)
+    record_preview = None
+    warnings: list[str] = []
+    extra: list[str] | None = None
+    if manager:
+        target_label, mgr_warnings, record_preview, extra = _manager_header_fields(
+            manager, short, target.get("title"),
+        )
+        warnings.extend(mgr_warnings)
+    elif is_worker:
+        loc = (f"{worker_socket} in {args.program}"
+               if worker_socket and args.program and oc_backend.ap_core(worker_socket) != oc_backend.ap_core(args.program)
+               else (worker_socket or args.program or short or eid))
+        target_label = f"{role.lower()} {loc}"
+        if worker_socket:
+            record_preview = f"under socket {worker_socket} ({socket_note})"
+        elif args.record or args.dry_run:
+            warnings.append('⚠️ socket unknown — recording at program root (pass --socket "[ap:X]" to place under socket)')
+    else:
+        prog = args.program or short or eid
+        target_label = f"{prog}-{int(row.get('number') or 0):03d}" if row else prog
+        if args.dry_run:
+            home = await program_record_home(args.program)
+            record_preview = f"in {home[1]}"
+    if not manager and record.get("program") and args.program and (oc_backend.ap_core(str(record["program"]))
+                                                                   != oc_backend.ap_core(args.program)):
+        warnings.append(f"⚠️ its host record names program {record['program']}, not {args.program}")
+    esc = _escalation_notice(record)
+    if stuck and verdict == "steer":
+        warnings.append(
+            f"⚠️ {'; '.join(oc_claude.undelivered_line(record, receipt) for receipt in stuck)}"
+            " · this message goes in as a steer, which reaches it now, without that input's words"
+        )
+    if record.get("pending_recovery") and verdict == "open":
+        base_reason = reason.removesuffix(f" · {esc}") if (esc and records_escalations) else reason
+        warnings.append(f"ℹ️ {base_reason}")
+    if esc and records_escalations and verdict in ("open", "steer", "resume"):
+        warnings.append(f"⚠️ {esc}")
+    kind = (manager.get("kind") or v["kind"]) if manager else v["kind"]
+    _print_steer_header(
+        target_label, eid, kind, canonical=target.get("canonical"), dry_run=args.dry_run, status=reason,
+        message=message, record_preview=record_preview, recorded=recorded, warnings=warnings, extra=extra,
+    )
 
     if refusal:
         print(f"REFUSED: {refusal}. Nothing sent.")
@@ -1261,9 +1492,13 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if verdict == "wait":
         print(f"⏳ --queue: held HERE (never in a hidden host queue) until its own turn ends; watching up to "
               f"{args.max:.0f}s. Ctrl-C = nothing sent.")
+    reresolve = target.get("reresolve") if not manager else None
     while verdict != "steer":
         if verdict == "wait":
-            got = claude_queue(host, eid, deadline=deadline, manager=bool(manager))
+            qkw = {"manager": bool(manager)}
+            if reresolve is not None:
+                qkw["reresolve"] = reresolve
+            got = claude_queue(host, eid, deadline=deadline, **qkw)
             if got is None:
                 headline = (f"⏳ steer still waiting: {eid} is still mid-turn after {args.max:.0f} s. Nothing sent; "
                             "re-arm with the same command in the background (or a longer --max).")
@@ -1278,6 +1513,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                       "again when it is back.")
                 return oc_backend.EXIT_UNKNOWN
             verdict, reason, record = got
+            if record.get("execution_id") and record["execution_id"] != eid:
+                eid = record["execution_id"]
             status = f"mid-turn → sent when its turn ended (--queue, {time.monotonic() - waited_from:.0f}s)"
         if live_recipient_only and (verdict == "resume" or record.get("owner") != "host"):
             print("NOT SENT: the current Claude recipient ended while waiting; this notice does not reopen it.")
@@ -1285,7 +1522,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         try:
             receipt = claude_send(host, eid, verdict, record, message, changes=changes, stamp=send_stamp,
                                   budget=getattr(args, "deliver_wait", None),   # its acknowledgement's watch too
-                                  **dispatch_hook(manager or program_hooks(args), eid, "claude"))
+                                  **dispatch_hook(manager or program_hooks(args), eid, "claude", message=message))
             break
         except oc_backend.SeatError as e:
             if _host_refused_busy(e) and args.queue:
@@ -1312,7 +1549,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if verdict == "steer":
         try:
             receipt = oc_claude.steer(host, eid, record["generation"], message, budget=args.deliver_wait,
-                                      stamp=send_stamp, **dispatch_hook(manager or program_hooks(args), eid, "claude"))
+                                      stamp=send_stamp,
+                                      **dispatch_hook(manager or program_hooks(args), eid, "claude", message=message))
         except oc_backend.SeatError as e:
             print(f"❌ {e}")
             print(NOT_SENT_LINE if isinstance(e, oc_claude.NotSent) else
@@ -1478,19 +1716,51 @@ def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
 #   id=oc_steer@agy_queue,
 #   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Native --queue admission retains Manager opt-in and proved-ended resumable checks while reading state itself then delegating to oc_agy.wait for a default 3 s observation window; nested immediate and deadline state reads add to the outer read. A steady blocked cycle can make roughly three state reads per 3 s, not one; unknown waits retain the same deadline and nothing is sent here.,
+#   comment=Native --queue admission on Antigravity: re-resolves logical targets per lap and right before admission (Desk-408) so handovers switch live to the successor and retired/sealed targets refuse before any send; retains Manager opt-in, proved-ended resumable checks, oc_agy.wait observation windows, and UNKNOWN deadline handling with nothing sent here.,
 # ]
 def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
-              clock=None, manager: bool = False) -> tuple[str, str, dict] | None:
+              clock=None, manager: bool = False, reresolve=None) -> tuple[str, str, dict] | None:
     """--queue on an Antigravity target: wait until agy_gate opens -> (verdict, reason, record), None when
-    deadline passes still mid-turn/not ready, or ("unknown", why, {}) when the host is unavailable at deadline.
-    Delegates live-turn polling to oc_agy.wait (which returns EXIT_RUNNING while work is live) while re-checking
-    agy_gate so an idle own-turn with background tasks opens promptly; `manager` preserves explicit route authority."""
+    deadline passes still mid-turn/not ready, or ("unknown", why, {}) when the host or logical resolution is
+    unavailable at deadline. When `reresolve` is supplied (logical address, Desk-408), re-resolves per lap and
+    right before admission: switches live on handover (raising `_RetargetBackend` across backends) and refuses
+    retired/sealed targets with nothing sent."""
+    from engine.seats import ResolveStatus
     poll = CLAUDE_POLL if poll is None else poll
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     seen, was_unknown = None, False
     t0 = clock()
+
+    def _check_logical():
+        nonlocal eid, seen, was_unknown
+        if reresolve is None:
+            return "ok", None
+        res = reresolve()
+        if res.status == ResolveStatus.UNKNOWN:
+            return "unknown", res.reason or "target resolution unavailable"
+        if res.status != ResolveStatus.LIVE or not res.session:
+            raise SystemExit(f"REFUSED while waiting: {res.address}: {res.reason or res.status.value}. Nothing sent.")
+        if res.session != eid:
+            note = res.redirect or f"target handed over while waiting: {eid} → {res.session}"
+            out(f"   ↪️  {time.strftime('%H:%M:%S')} {note}")
+            if not res.session.startswith("agy-"):
+                raise _RetargetBackend(res, max(0.0, deadline - clock()))
+            eid = res.session
+            seen = None
+            return "switched", None
+        return "ok", None
+
     while True:
+        st_log, why_log = _check_logical()
+        if st_log == "unknown":
+            if ("unknown", why_log) != seen:
+                seen = ("unknown", why_log)
+                out(f"   ❓ {time.strftime('%H:%M:%S')} UNKNOWN: {why_log}; the message is still held HERE, watching until --max")
+            was_unknown = True
+            if clock() >= deadline:
+                return "unknown", why_log, {}
+            sleep(max(0.0, min(poll, deadline - clock())))
+            continue
         try:
             record = oc_agy.state(host, eid)
             if record is None:
@@ -1513,6 +1783,15 @@ def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None 
             out(f"   ▶ {time.strftime('%H:%M:%S')} the Antigravity host answers again; still watching its turn")
             was_unknown = False
         if verdict in ("open", "resume"):
+            # Desk-408 pre-admission re-resolution right before returning to agy_send.
+            pre_st, pre_why = _check_logical()
+            if pre_st == "switched":
+                continue
+            if pre_st == "unknown":
+                if clock() >= deadline:
+                    return "unknown", pre_why, {}
+                sleep(max(0.0, min(poll, deadline - clock())))
+                continue
             out(f"   ▶ {time.strftime('%H:%M:%S')} its turn is over after {clock() - t0:.0f}s of watching: {reason}")
             return verdict, reason, record
         if verdict == "refuse":
@@ -1583,11 +1862,12 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
               allocator=getattr(args, "allocator", False), relay=relay)
     if not manager and not is_worker:
         text = close_relayed_ask(text)
-    message = manager["message"] if manager else compose(text, args.rules, nnn,
-                                                         worker_reminder=is_worker and not args.no_reminder,
-                                                         sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"], via=v.get("via"),
-                                                         adds=getattr(args, "adds", None))
+    message = (manager["message"] if manager and manager.get("message") is not None
+               else compose(text, args.rules, nnn,
+                            worker_reminder=is_worker and not args.no_reminder,
+                            sender=v["sender"], under=v["under"], reply=v["reply"],
+                            reminder=v["reminder"], via=v.get("via"),
+                            adds=getattr(args, "adds", None)))
     recorded = _record_by_default(args, message, manager, who)
     take = None
     if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
@@ -1607,34 +1887,40 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
     status = {"open": "waiting in background" if in_background else "idle",
               "resume": "process ended → resume", "wait": "mid-turn", "refuse": "refused"}[verdict]
 
-    print("=" * 96)
-    print(f"STEER → {target['title'] or _agy_describe(record)}   [Antigravity]")
-    if manager:
-        for line in manager["header"]:
-            print(f"  {line}")
-    else:
-        route = (f"  registry row -{int(row.get('number') or 0):03d}" if row else
-                 "  [explicit --sid]")
-        print(f"  program: {args.program}  ({short}){route}")
-    if not manager and record.get("program") and (oc_backend.ap_core(str(record["program"]))
-                                                  != oc_backend.ap_core(args.program)):
-        print(f"  ⚠️  its host record names program {record['program']}, not {args.program}")
-    if is_worker:
-        print(f"  target: {role.upper()} (@{record.get('agent') or '?'}) — an Antigravity seat; its parent "
-              f"{record.get('parent') or '?'}  [direct steer, doctrine [ap:UP7YVO]]")
-        if args.record or args.dry_run:
-            print(f"  record: under socket {worker_socket} ({socket_note})" if worker_socket
-                  else "  record: ⚠️ at the program root — socket unknown; pass --socket \"[ap:X]\" to place it")
     home = None
-    if not manager and not is_worker and (args.record or args.dry_run):
-        home = await program_record_home(args.program)
-        print(f"  record: in {home[1]}")
-    print(f"  sid: {eid}  status: {reason}")
-    kind = manager["kind"] if manager else v["kind"]
-    print(f"  kind: {kind}{recorded}")
-    print("-" * 96)
-    print(message)
-    print("-" * 96)
+    record_preview = None
+    warnings: list[str] = []
+    extra: list[str] | None = None
+    if manager:
+        target_label, mgr_warnings, record_preview, extra = _manager_header_fields(
+            manager, short, target.get("title"),
+        )
+        warnings.extend(mgr_warnings)
+    elif is_worker:
+        loc = (f"{worker_socket} in {args.program}"
+               if worker_socket and args.program and oc_backend.ap_core(worker_socket) != oc_backend.ap_core(args.program)
+               else (worker_socket or args.program or short or eid))
+        target_label = f"{role.lower()} {loc}"
+        if worker_socket:
+            record_preview = f"under socket {worker_socket} ({socket_note})"
+        elif args.record or args.dry_run:
+            warnings.append('⚠️ socket unknown — recording at program root (pass --socket "[ap:X]" to place under socket)')
+    else:
+        prog = args.program or short or eid
+        target_label = f"{prog}-{int(row.get('number') or 0):03d}" if row else prog
+        if args.dry_run:
+            home = await program_record_home(args.program)
+            record_preview = f"in {home[1]}"
+    if not manager and record.get("program") and args.program and (oc_backend.ap_core(str(record["program"]))
+                                                                   != oc_backend.ap_core(args.program)):
+        warnings.append(f"⚠️ its host record names program {record['program']}, not {args.program}")
+    if record.get("pending_recovery") and verdict == "open":
+        warnings.append(f"ℹ️ {reason}")
+    kind = (manager.get("kind") or v["kind"]) if manager else v["kind"]
+    _print_steer_header(
+        target_label, eid, kind, canonical=target.get("canonical"), dry_run=args.dry_run, status=reason,
+        message=message, record_preview=record_preview, recorded=recorded, warnings=warnings, extra=extra,
+    )
 
     if refusal:
         print(f"REFUSED: {refusal}. Nothing sent.")
@@ -1679,9 +1965,13 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
     if verdict == "wait":
         print(f"⏳ --queue: held HERE (never in a hidden host queue) until its own turn ends; watching up to "
               f"{args.max:.0f}s. Ctrl-C = nothing sent.")
+    reresolve = target.get("reresolve") if not manager else None
     while True:
         if verdict == "wait":
-            got = agy_queue(host, eid, deadline=deadline, **({"manager": True} if manager else {}))
+            qkw = {"manager": True} if manager else {}
+            if reresolve is not None:
+                qkw["reresolve"] = reresolve
+            got = agy_queue(host, eid, deadline=deadline, **qkw)
             if got is None:
                 headline = (f"⏳ steer still waiting: {eid} is still mid-turn after {args.max:.0f} s. Nothing sent; "
                             "re-arm with the same command in the background (or a longer --max).")
@@ -1695,13 +1985,15 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
                       "host. Run the same command again when it is back.")
                 return oc_backend.EXIT_UNKNOWN
             verdict, reason, record = got
+            if record.get("execution_id") and record["execution_id"] != eid:
+                eid = record["execution_id"]
             status = f"mid-turn → sent when its turn ended (--queue, {time.monotonic() - waited_from:.0f}s)"
         if live_recipient_only and record.get("owner") != "owned":
             print("NOT SENT: the current Antigravity recipient ended while waiting; this notice does not reopen it.")
             return 1
         try:
             receipt = agy_send(host, eid, record, message, stamp=send_stamp,
-                               **dispatch_hook(manager or program_hooks(args), eid, "antigravity"))
+                               **dispatch_hook(manager or program_hooks(args), eid, "antigravity", message=message))
             break
         except oc_backend.SeatError as e:
             if _host_refused_busy(e):
@@ -1758,7 +2050,7 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
     try:
         if manager:
             reply = await record_steer(args.program, short, row, sid, message, status, detail,
-                                       parent=manager["record_parent"], name=manager["record_name"],
+                                       parent=manager.get("record_parent"), name=manager.get("record_name"),
                                        kind="steer to a Manager conversation")
         elif is_worker:
             reply = await record_steer(args.program, short, row, sid, message, status, detail,
@@ -1776,16 +2068,13 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
             handle = find_yaml_key(j, "ap_id") or find_yaml_key(j, "uuid") or ""
             if isinstance(handle, str) and handle and not handle.startswith("[ap:") and len(handle) <= 8:
                 handle = f"[ap:{handle}]"
-        where = (manager["record_where"] if manager
+        where = ((manager.get("record_where") or manager.get("record_parent") or short or sid) if manager
                  else (worker_socket or args.program) if is_worker else home[1])
-        print(f"📨 recorded under {where} as #{STEER_TAG}" + (f" → {handle}" if handle else ""))
+        print(f"📨 recorded under {where}" + (f" → {handle}" if handle else ""))
         if not handle:
             print(f"   (capture reply: {reply[:300]})")
         elif line := await freeze_record(handle, by="oc.sh steer"):
             print(f"   {line}")
-        if not manager and not is_worker and args.rules:
-            from oc_allocator_queue import event
-            await event(args.program, show_rules=True)
     except Exception as e:  # noqa: BLE001
         print(f"❌ --record failed: {e}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
         return 1
@@ -1868,16 +2157,17 @@ def standing_role(handle: str | None):
 #   id=oc_steer@run_standing,
 #   slice_labels=opc-basic,opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=A steer to a standing role (its page or session of any tenure, or --manager allocator) delivered by Seats to the role's holder NOW through the engine's Door, once, under the sender's own label (voice): never to a retired holder, with one redirection line when an ended tenure's page or session was named. Currently prints raw holder.session rather than a reusable role address. Dry run: the preview only.,
+#   comment=A steer to a standing role (its page or session of any tenure, role:<r>, or --manager allocator) delivered by Seats to the role's holder NOW through the engine's Door, once, under the sender's own label (voice): never to a retired holder, prints both redirection line and reusable canonical role:<r> address alongside receipt. Dry run: the preview only.,
 # ]
 async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str | None, *, who: dict | None,
                        allocator: bool = False, relay: dict | None = None) -> int:
     """Deliver to a standing role's holder through Seats (seats.deliver), labelled as the caller's own words."""
     from engine.seats import Seats, Unheld
     role, holder = resolved.role, resolved.holder
-    print("=" * 96)
+    canonical = getattr(resolved, "canonical", None) or f"role:{role}"
     print(f"STEER → the {role} ({holder.title + ', ' + holder.session if holder else 'nobody holds it'})"
-          f"   from {ALLOCATOR_SENDER if allocator else (who or {}).get('label') or 'the caller'}")
+          f" · from {ALLOCATOR_SENDER if allocator else (who or {}).get('label') or 'the caller'}")
+    print(f"  address: {canonical}")
     if resolved.redirect:
         print(resolved.redirect)
     if holder is None:
@@ -1898,8 +2188,12 @@ async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str |
         print(f"REFUSED: {refused} Nothing sent.")
         return 1
     print(f"{'✅' if got.state in ('delivered', 'pending') else '⚠️'} {got.state}: {got.resolved.holder.title} "
-          f"({got.session}) · {got.receipt.detail}" + (f" · {got.detail}" if got.detail else ""))
+          f"({canonical} · {got.session}) · {got.receipt.detail}" + (f" · {got.detail}" if got.detail else ""))
     return 0 if got.state in ("delivered", "pending") else 1
+
+
+_DEFAULT_META_PROGRAM_NOW = _meta_program_now
+_DEFAULT_RESOLVE_CONDUCTOR = resolve_conductor
 
 
 # @beacon[
@@ -1907,7 +2201,7 @@ async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str |
 #   role=run,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Resolve a program, explicit session or current standing agent page and send on OpenCode, Claude, or Antigravity (agy- via run_agy). A --note --note-id request goes to run_note before any of that (a record-only note, sent nowhere) unless it is Dan's words, a ruling or a relayed question, which take the send below. Standing page sends wake the seat even when idle and record on its page. The inbox fan-out carries the primary's label and authority; the inbox's own rulings use INBOX_PERMISSION. A --desk NNN caller is the memory's Desk, ruling only under DESK_PERMISSION (refused before any routing, a Manager target included) and never Dan's. The engine's own card (code-only engine, the watch's owner path, P3 §4.6) speaks as its fixed label, never as the keeper's unknown caller or Dan. A relay of Dan's ruling that quotes nothing is warned about, never refused; --adds-file (with --rules alone) adds the Manager's own reading below his words. Manager targets retain run_manager routing and outcome-first queue notices.,
+#   comment=Unified oc_steer entry point: routes positional manager/role:primary/role:inbox and primary/inbox tenure pages/sessions into run_manager (preserving policy.py and caps), non-Manager standing roles into run_standing, and program:/socket:/session:/--sid/bare targets through Seats.resolve(..., meta=meta, fresh=True, fallback_program=...) with Desk-408 logical-address --queue re-resolution across handovers and reusable canonical address printing; preserves --note, --desk, --allocator, --engine, and legacy resolve_conductor fallback when Meta is unavailable in isolated tests.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on OpenCode, Claude, or Antigravity; --allocator never relays Dan or needs a Manager stamp.
@@ -1948,6 +2242,8 @@ async def run(args: argparse.Namespace) -> int:
                "stamp": None, "program": None, "socket": None}
     if getattr(args, "manager", None):
         return await run_manager(args, text, args.manager)
+    if not args.sid and (mgr_handle := _manager_positional_handle(args.program)):
+        return await run_manager(args, text, mgr_handle, who=who)
     kind = oc_managers.kind_of(who)
     under = getattr(args, "under", None)
     relays_dan = args.rules and not under and (bool(relay.get("dan")) if relay else not allocator and (
@@ -1985,35 +2281,150 @@ async def run(args: argparse.Namespace) -> int:
             return noted
     standing = standing_role(args.sid or args.program)   # a standing role's page or session: its holder NOW
     if standing is not None:
+        if standing.role in ("primary", "inbox"):
+            if standing.redirect:
+                print(standing.redirect)
+            return await run_manager(args, text, standing.role, who=who)
         return await run_standing(args, standing, text, nnn, who=who, allocator=allocator, relay=relay)
     oc_error = None
     try:
         sessions = oc_sessions()
     except Exception as e:  # noqa: BLE001
         sessions, oc_error = None, str(e)   # only a Claude target can still be steered (resolve_conductor decides)
-    session, root_name, short, row = await resolve_conductor(args.program, args.sid, sessions, oc_error)
+
+    from engine.seats import ResolveStatus
+
+    def _build_backend_target(resolved_obj, *, logical_reresolve=None):
+        sid_val = resolved_obj.session
+        prog_val = resolved_obj.program or args.program
+        if resolved_obj.program:
+            args.program = resolved_obj.program
+        if resolved_obj.socket and not getattr(args, "socket", None):
+            args.socket = resolved_obj.socket
+        row_obj = None
+        root_nm = ""
+        if is_agy_handle(sid_val):
+            t = agy_target(sid_val)
+        elif is_claude_handle(sid_val):
+            t = claude_target(sid_val)
+        elif sessions is None:
+            raise SystemExit(f"OpenCode unavailable: {oc_error}")
+        else:
+            t = resolve_sid_prefix(sid_val, sessions)
+        if resolved_obj.kind == "program":
+            reg_n = ((t.get("record") or {}).get("labels") or {}).get("registry_n")
+            if reg_n is None:
+                reg_n = (t.get("metadata") or {}).get("registry_n")
+            if reg_n is None:
+                m_num = re.search(r"-(\d{3})\b", str(t.get("title") or ""))
+                if m_num:
+                    reg_n = int(m_num.group(1))
+            if reg_n is not None:
+                try:
+                    row_obj = {"number": int(reg_n)}
+                except (TypeError, ValueError):
+                    row_obj = None
+        t = {**t, "canonical": resolved_obj.canonical, "resolved": resolved_obj}
+        if logical_reresolve is not None:
+            t["reresolve"] = logical_reresolve
+        if resolved_obj.kind == "program" and prog_val:
+            t = {**t, "_program_conductor": True}
+        return t, root_nm, program_short_name(root_nm, prog_val or sid_val), row_obj
+
+    fb_prog = getattr(args, "fallback_program", None)
+    raw_prog = str(args.program or "").strip()
+    use_unified = (
+        resolve_conductor is _DEFAULT_RESOLVE_CONDUCTOR
+        and _meta_program_now is _DEFAULT_META_PROGRAM_NOW
+        and bool(args.sid or raw_prog)
+    )
+    session = root_name = short = row = None
+    logical_addr = None
+    logical_fb = fb_prog
+    if use_unified:
+        if args.sid:
+            expanded_sid = _expand_explicit_sid(args.sid, sessions, oc_error)
+            addr_in = f"session:{expanded_sid}"
+            fb_in = fb_prog or (raw_prog if oc_backend.ap_core(raw_prog) else None)
+            logical_addr = None   # explicit --sid stays explicit during --queue waits
+        else:
+            addr_in = raw_prog
+            fb_in = fb_prog
+            logical_addr = addr_in
+            logical_fb = fb_in
+        try:
+            resolved = _seats_resolve_fresh(addr_in, fallback_program=fb_in)
+        except RuntimeError as err:
+            # Isolated offline unit tests that mock only host/Workflowy without wiring Meta fall back to resolve_conductor.
+            if "the live one is never opened" in str(err) and not raw_prog.lower().startswith("socket:"):
+                resolved = None
+            else:
+                raise
+        if resolved is not None:
+            if resolved.kind == "role":
+                if resolved.role in ("primary", "inbox"):
+                    if resolved.redirect:
+                        print(resolved.redirect)
+                    return await run_manager(args, text, resolved.role, who=who)
+                return await run_standing(args, resolved, text, nnn, who=who, allocator=allocator, relay=relay)
+            if resolved.status == ResolveStatus.UNKNOWN:
+                print(f"❓ UNKNOWN: {addr_in}: {resolved.reason or 'target could not be resolved'}. Nothing sent.")
+                return oc_backend.EXIT_UNKNOWN
+            if resolved.status != ResolveStatus.LIVE or not resolved.session:
+                print(f"REFUSED: {addr_in}: {resolved.reason or resolved.status.value}. Nothing sent.")
+                return 1
+            if resolved.redirect:
+                print(f"↪️  {resolved.redirect}")
+            reresolve_cb = (
+                (lambda a=logical_addr, f=logical_fb: _seats_resolve_fresh(a, fallback_program=f))
+                if logical_addr else None
+            )
+            session, root_name, short, row = _build_backend_target(resolved, logical_reresolve=reresolve_cb)
+
+    if session is None:
+        session, root_name, short, row = await resolve_conductor(args.program, args.sid, sessions, oc_error)
+        if not args.sid and raw_prog and resolve_conductor is _DEFAULT_RESOLVE_CONDUCTOR:
+            session = {**session, "canonical": f"program:{raw_prog}" if oc_backend.ap_core(raw_prog) else raw_prog}
+            if getattr(args, "queue", False):
+                def _prog_reresolve(p=raw_prog):
+                    try:
+                        return _seats_resolve_fresh(f"program:{p}" if oc_backend.ap_core(p) else p)
+                    except RuntimeError as err:
+                        if "the live one is never opened" in str(err):
+                            from engine.seats import address as addr_mod
+                            return addr_mod.Resolved(p, "program", target=p, status=ResolveStatus.LIVE,
+                                                     session=session["id"], canonical=f"program:{p}", program=p)
+                        raise
+                session["reresolve"] = _prog_reresolve
+
     stamp = (nnn, source) if nnn and source else None
-    if session.get("backend") == "antigravity":
-        if switching:
-            print(f"❌ --model/--variant are not supported for Antigravity sessions ({session.get('id')}); nothing sent.")
-            return 1
-        from oc_doorbell import manager_notice_async
-        notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
-        return await manager_notice_async(lambda: run_agy(args, session, short, row, text, nnn, who=who),
-                                          manager=notifying and args.queue, target=session["id"])
-    if session.get("backend") == "claude":
-        if (session.get("record") or {}).get("role") == "Manager":
-            return await run_manager(args, text, session["id"], who=who, stamp=stamp)
-        from oc_doorbell import manager_notice_async
-        notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
-        return await manager_notice_async(lambda: run_claude(args, session, short, row, text, nnn, who=who),
-                                           manager=notifying and args.queue, target=session["id"])
-    if is_manager_session(session):
-        return await run_manager(args, text, session["id"], who=who, stamp=stamp)
-    if switching:
-        print(f"❌ --model/--variant are not implemented yet for OpenCode sessions ({session.get('id')}); nothing sent.")
-        return 1
-    return await run_opencode(args, session, short, row, text, nnn, who=who)
+    while True:
+        try:
+            if session.get("backend") == "antigravity":
+                if switching:
+                    print(f"❌ --model/--variant are not supported for Antigravity sessions ({session.get('id')}); nothing sent.")
+                    return 1
+                from oc_doorbell import manager_notice_async
+                notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
+                return await manager_notice_async(lambda: run_agy(args, session, short, row, text, nnn, who=who),
+                                                  manager=notifying and args.queue, target=session["id"])
+            if session.get("backend") == "claude":
+                if (session.get("record") or {}).get("role") == "Manager":
+                    return await run_manager(args, text, session["id"], who=who, stamp=stamp)
+                from oc_doorbell import manager_notice_async
+                notifying = oc_managers.kind_of(who) == "manager" and not (who or {}).get("fork")
+                return await manager_notice_async(lambda: run_claude(args, session, short, row, text, nnn, who=who),
+                                                   manager=notifying and args.queue, target=session["id"])
+            if is_manager_session(session):
+                return await run_manager(args, text, session["id"], who=who, stamp=stamp)
+            if switching:
+                print(f"❌ --model/--variant are not implemented yet for OpenCode sessions ({session.get('id')}); nothing sent.")
+                return 1
+            return await run_opencode(args, session, short, row, text, nnn, who=who)
+        except _RetargetBackend as moved:
+            args.max = max(0.0, moved.remaining)
+            reresolve_cb = session.get("reresolve")
+            session, root_name, short, row = _build_backend_target(moved.resolved, logical_reresolve=reresolve_cb)
 
 
 def note_immediate(args: argparse.Namespace, text: str, message: str, relay: dict | None) -> str | None:
@@ -2050,13 +2461,9 @@ async def run_note(args: argparse.Namespace, text: str, nnn: str | None, *, who:
         return None
     request = {"schema_version": 1, "program": args.program, "id": args.note_id, "kind": "record",
                "sender": {"session": (who or {}).get("conversation"), "label": v["sender"]}, "text": message}
-    print("=" * 96)
-    print(f"NOTE → {args.program}'s Conductor, read at its next real wake (record only: nothing is sent now)")
-    print(f"  note id: {args.note_id}  kind: {v['kind']}")
-    print("-" * 96)
-    print(message)
-    print("-" * 96)
+    print(f"NOTE → {args.program} · id {args.note_id} · {v['kind']}")
     if args.dry_run:
+        print(message)
         print("DRY RUN — nothing recorded, queued or sent. A real run records it in the program's 📁 Working notes "
               "(else its root) and queues one line for its Conductor's next message.")
         return 0
@@ -2126,11 +2533,10 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     inbox = str(handle or "").strip().lower() == "inbox"
 
     def refused(line: str, target: str | None = None, instead: str | None = None, sender: str | None = None) -> int:
-        print("=" * 96)
         to = (f"Manager-Session-{target}" if target else "the current primary" if primary
               else "the inbox agent" if inbox else "the Manager on duty" if current else handle)
         print(f"STEER → {to}"
-              + (f"   from Manager-Session-{sender}" if sender else f"   from {caller_label}" if non else ""))
+              + (f" · from Manager-Session-{sender}" if sender else f" · from {caller_label}" if non else ""))
         print(f"REFUSED: {line}. Nothing sent.")
         if instead:
             print(f"Steer the current Manager (Manager-Session-{instead}) instead:\n  "
@@ -2182,7 +2588,10 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
         tid, conv = duty["id"], duty["conversation"]
         why = (f"{duty['how']}, at once (the delivery table: {verdict.why})" if at_once else
                duty["how"] if primary else f"the Manager on duty: {duty['how']}")
-        warnings = duty.get("warnings") or []
+        warnings = list(duty.get("warnings") or [])
+        how = str(duty.get("how") or "")
+        if "does not cover" in how or "no inbox agent covers (" in how:
+            warnings.append(how)
     else:
         tid, conv, why = oc_managers.resolve_target(state, handle)
         if (non and not fixed and kind != "inbox" and tid and tid == state.get("current")
@@ -2193,6 +2602,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
             if duty.get("kind") == "inbox":
                 return await run_inbox(args, text, state, duty, who=who, allocator=allocator, sender=sender, note=note,
                                        delivery=(kinds, verdict) if verdict is not None else None)
+        if tid and conv and why:
+            warnings.append(why)
     policy_who = {"kind": "session"} if fixed else who
     rule = oc_managers.steer_rule(state, sender, tid, who=policy_who if non else None) if tid and (sender or non) else None
     if rule is None or not rule["allowed"]:
@@ -2231,6 +2642,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     if non and not getattr(args, "automated_notice", False):
         args.record = True   # a program's question to a Manager is always recorded
     record_parent = record_where = None
+    record_preview = None
     if args.record or args.dry_run:
         seat = oc_managers.kind_of(who) in ("worker", "lead seat", "helper")
         if non and seat and who.get("socket"):
@@ -2241,14 +2653,16 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
             record_parent, record_where = who["socket"], f"its socket {who['socket']}"
         else:
             record_parent, record_where = await manager_record_home(state, t)
-        header.append(f"record: in {record_where}" + (" (always, from a non-Manager sender)" if non else ""))
+        record_preview = f"in {record_where}" + (" (always, from a non-Manager sender)" if non else "")
+        header.append(f"record: {record_preview}")
     if fixed:
         message = compose(f"{target_note}\n\n{text}" if target_note else text, False, None, sender=fixed)
         kind = f"{fixed} {WRITES} · its own, not Dan's"
         record_name = f"📨 Steer · for Manager-Session-{tid} · from {fixed} · {today()}"
     elif non:
         # the inbox agent's batch is answered in the primary's own chat, never by a steer back: no reply route
-        message = compose_manager(text, False, None, label=who["label"], reply=None if from_inbox else who.get("reply"))
+        message = compose_manager(text, False, None, label=who["label"],
+                                  reply=None if from_inbox else _reply_hint(who.get("reply")))
         kind, record_name = (f"{who['label']} {WRITES} · its own, not Dan's",
                              f"📨 Steer · for the Manager (Manager-Session-{tid}) · from {who['label']} · {today()}")
     else:
@@ -2257,7 +2671,8 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
                 f" · from Manager-Session-{sender}")
         record_name = f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"
     ctx = {"message": message, "header": header, "kind": kind, "record_parent": record_parent,
-           "record_where": record_where, "record_name": record_name, "target": tid,
+           "record_where": record_where, "record_preview": record_preview, "record_name": record_name, "target": tid,
+           "warnings": [f"⚠️  {w}" for w in warnings],
            "on_dispatch": getattr(args, "on_dispatch", None),
            "on_delivered": getattr(args, "on_delivered", None)}
     short = f"Manager-Session-{tid}"
@@ -2309,8 +2724,6 @@ def logged_only(label: str, kinds, verdict, text: str) -> int:
     import oc_inbox_agent
     oc_inbox_agent.log_event("logged", sender=label, kinds=list(kinds or ()), summary=" ".join(text.split())[:300],
                              why=verdict.why)
-    print("=" * 96)
-    print(f"STEER → the Manager on duty   from {label}")
     print(f"LOGGED ONLY: the delivery table logs {'/'.join(kinds or ())} from {label} ({verdict.why}): nothing sent "
           "(`oc.sh inbox_agent log` shows it).")
     return 0
@@ -2335,8 +2748,7 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
     under = getattr(args, "under", None)
 
     def refused(line: str) -> int:
-        print("=" * 96)
-        print(f"STEER → the inbox agent {agent['title']}   from {label}")
+        print(f"STEER → {agent['title']} · from {label}")
         print(f"REFUSED: {line}. Nothing sent.")
         return 1
 
@@ -2372,8 +2784,9 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
         door_label = {"sender": ALLOCATOR_SENDER, "reply": reply_line, "who": who}
         kind_line = f"{ALLOCATOR_SENDER} {WRITES}"
     elif non:
-        message = compose_manager(body, False, None, label=label, reply=reply_route)
-        door_label = {"sender": label, "reply": reply_route, "who": who}
+        hint = _reply_hint(reply_route)
+        message = compose_manager(body, False, None, label=label, reply=hint)
+        door_label = {"sender": label, "reply": hint, "who": who}
         kind_line = f"{label} {WRITES} · its own, not Dan's"
     else:
         message = compose_manager(body, args.rules, sender, None, under=under, adds=getattr(args, "adds", None))
@@ -2390,7 +2803,7 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
                                                                                     duty.get("warnings") or []]
     if non and not getattr(args, "automated_notice", False):
         args.record = True   # a program's message to the Manager on duty is always recorded
-    record_parent = record_where = None
+    record_parent = record_where = record_preview = None
     if args.record or args.dry_run:
         seat = kind in ("worker", "lead seat", "helper")
         if non and seat and who.get("socket"):
@@ -2401,7 +2814,8 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
             record_parent, record_where = who["socket"], f"its socket {who['socket']}"
         else:
             record_parent, record_where = agent.get("page"), f"the inbox's page {agent.get('page')}"
-        header.append(f"record: in {record_where}" + (" (always, from a non-Manager sender)" if non else ""))
+        record_preview = f"in {record_where}" + (" (always, from a non-Manager sender)" if non else "")
+        header.append(f"record: {record_preview}")
     chained = getattr(args, "on_delivered", None)
 
     def delivered(info: dict) -> None:
@@ -2410,8 +2824,9 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
             chained(info)
 
     ctx = {"message": message, "header": header, "kind": kind_line, "record_parent": record_parent,
-           "record_where": record_where, "target": agent["title"], "on_delivered": delivered,
-           "on_dispatch": getattr(args, "on_dispatch", None), "inbox_item": n,
+           "record_where": record_where, "record_preview": record_preview, "target": agent["title"],
+           "warnings": [f"⚠️  {w}" for w in duty.get("warnings") or ()],
+           "on_delivered": delivered, "on_dispatch": getattr(args, "on_dispatch", None), "inbox_item": n,
            "record_name": f"📨 Steer · for the inbox agent ({agent['title']}) · from {label} · {today()}"}
     short = agent["title"]
     if agent["backend"] == "claude":
@@ -2421,14 +2836,11 @@ async def run_inbox(args: argparse.Namespace, text: str, state: dict, duty: dict
     if agent["backend"] == "antigravity":
         from engine.door import SEND_BUSY
         from engine.seats import Seats, clock as seats_clock
-        print("=" * 96)
-        print(f"STEER → {short}   [Antigravity]")
-        for line in header:
-            print(f"  {line}")
-        print(f"  sid: {agent['session']}  kind: {kind_line}")
-        print("-" * 96)
-        print(message)
-        print("-" * 96)
+        _print_steer_header(
+            f"{agent['title']} 📥{n}", agent["session"], kind_line, dry_run=args.dry_run, message=message,
+            record_preview=record_preview, warnings=ctx["warnings"],
+            extra=[line for line in header if not line.startswith(("⚠️", "record:"))],
+        )
         if args.dry_run:
             print("DRY RUN — nothing sent, nothing written. A real run would deliver idle-only to the "
                   "Antigravity inbox holder through the Door (queuing for 30s retry if busy).")
@@ -2559,11 +2971,12 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
               allocator=getattr(args, "allocator", False), relay=relay)
     if not manager and not is_worker:
         text = close_relayed_ask(text)
-    message = manager["message"] if manager else compose(text, args.rules, nnn,
-                                                         worker_reminder=is_worker and not args.no_reminder,
-                                                         sender=v["sender"], under=v["under"], reply=v["reply"],
-                                                         reminder=v["reminder"], via=v.get("via"),
-                                                         adds=getattr(args, "adds", None))
+    message = (manager["message"] if manager and manager.get("message") is not None
+               else compose(text, args.rules, nnn,
+                            worker_reminder=is_worker and not args.no_reminder,
+                            sender=v["sender"], under=v["under"], reply=v["reply"],
+                            reminder=v["reminder"], via=v.get("via"),
+                            adds=getattr(args, "adds", None)))
     recorded = _record_by_default(args, message, manager, who)
     take = None
     if not manager and not is_worker:   # what the Switchboard did meanwhile rides the steer to its Conductor (§17)
@@ -2596,38 +3009,38 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         elif args.record or args.dry_run:
             worker_socket, socket_note = await find_worker_socket(args.program, session)
 
-    print("=" * 96)
-    print(f"STEER → {session.get('title') or '(untitled)'}")
-    if manager:
-        for line in manager["header"]:
-            print(f"  {line}")
-    else:
-        route = (f"  registry row -{int(row.get('number') or 0):03d}" if row else
-                 "  [explicit --sid]")
-        print(f"  program: {args.program}  ({short}){route}")
-    if is_worker:
-        parent_sid = session.get("parentID") or ""
-        if parent_sid:
-            origin = f"child of conductor session {parent_sid[:12]}…"
-        else:
-            cond = md.get("conductor_sid")
-            origin = (f"a {md.get('kind') or 'seat'} the scripts started (top-level); its Conductor "
-                      f"{str(cond)[:12] + '…' if cond else '?'}")
-        print(f"  target: {'HELPER' if md.get('kind') == 'helper' else 'WORKER'} (@{worker_agent(session) or '?'}) — "
-              f"{origin}  [direct steer, doctrine [ap:UP7YVO]]")
-        if args.record or args.dry_run:
-            print(f"  record: under socket {worker_socket} ({socket_note})" if worker_socket
-                  else f"  record: ⚠️ at the program root — socket unknown ({socket_note}); pass --socket \"[ap:X]\" to place it")
     home = None
-    if not manager and not is_worker and (args.record or args.dry_run):
-        home = await program_record_home(args.program)
-        print(f"  record: in {home[1]}")
-    print(f"  sid: {sid}  status={st} → {when}")
-    kind = manager["kind"] if manager else v["kind"]
-    print(f"  kind: {kind}{recorded}")
-    print("-" * 96)
-    print(message)
-    print("-" * 96)
+    record_preview = None
+    warnings: list[str] = []
+    extra: list[str] | None = None
+    if manager:
+        target_label, mgr_warnings, record_preview, extra = _manager_header_fields(
+            manager, short, session.get("title"),
+        )
+        warnings.extend(mgr_warnings)
+    elif is_worker:
+        worker_role = "helper" if md.get("kind") == "helper" else "worker"
+        loc = (f"{worker_socket} in {args.program}"
+               if worker_socket and args.program and oc_backend.ap_core(worker_socket) != oc_backend.ap_core(args.program)
+               else (worker_socket or args.program or short or sid))
+        target_label = f"{worker_role} {loc}"
+        if worker_socket:
+            record_preview = f"under socket {worker_socket} ({socket_note})"
+        elif args.record or args.dry_run:
+            warnings.append(f'⚠️ socket unknown ({socket_note}) — recording at program root (pass --socket "[ap:X]" to place under socket)')
+    else:
+        prog = args.program or short or sid
+        target_label = f"{prog}-{int(row.get('number') or 0):03d}" if row else prog
+        if args.dry_run:
+            home = await program_record_home(args.program)
+            record_preview = f"in {home[1]}"
+    if not status_ok:
+        warnings.append("⚠️ OpenCode status endpoint unavailable — target busy/idle state could not be checked")
+    kind = (manager.get("kind") or v["kind"]) if manager else v["kind"]
+    _print_steer_header(
+        target_label, sid, kind, canonical=session.get("canonical"), dry_run=args.dry_run, status=f"{st} → {when}",
+        message=message, record_preview=record_preview, recorded=recorded, warnings=warnings, extra=extra,
+    )
 
     if refusal:
         print(f"REFUSED: {refusal}. Nothing sent.")
@@ -2644,7 +3057,7 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         return 0
 
     send_kw = {"delivery": delivery, "metadata": {"stamp": steer_stamp(message, who)},
-               **dispatch_hook(manager or program_hooks(args), sid, "opencode")}
+               **dispatch_hook(manager or program_hooks(args), sid, "opencode", message=message)}
     deadline = time.monotonic() + OPENCODE_STEER_WAIT
     try:
         code, item = await _opencode_call(lambda: oc_prompt(sid, message, **send_kw), OPENCODE_STEER_WAIT)
@@ -2653,8 +3066,8 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
               "inspect before retrying, do not send twice blindly.")
         return 1
     mid = item.get("id") if isinstance(item, dict) else None
-    print(f"POST /api/session/{sid[:12]}…/prompt ({delivery}) → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
     if code != 200 or not mid:
+        print(f"POST /api/session/{sid[:12]}…/prompt ({delivery}) → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
         print("NOT confirmed — the server did not accept the send. Inspect before retrying; do not send twice blindly.")
         return 1
     # CLI defaults retain Claude's 120 s without silently extending OpenCode's budget. An in-process caller
@@ -2703,78 +3116,61 @@ class _DeliverWait(argparse.Action):
 def build_parser() -> argparse.ArgumentParser:
     """The command line, shared by main() and in-process callers (oc_inbox_agent sends its batches and relays through
     it, so every label and route is this script's own). Keep explicit --deliver-wait distinct from backend defaults."""
-    ap = argparse.ArgumentParser(description="send a message to a program's live Conductor or worker, or to a Manager "
-                                             "session (--manager), labelled with its true sender")
-    ap.add_argument("program", nargs="?", help="program root or current standing agent page, e.g. [ap:Y3DWY2] "
-                                             "(omitted with --manager)")
-    ap.add_argument("--manager", metavar="NNN|NNN-x|ID", nargs="?", const="current",
-                    help="steer a Manager conversation instead: its session number (260, 258-a) or its id (cc-…, "
-                          "ses_…); no value (or `current`): the Manager on duty, the inbox agent while it covers, else "
-                          "the current primary. A non-Manager naming the current primary by number also reaches the "
-                          "inbox while it covers; `inbox`: the inbox agent itself; `primary`: the current primary "
-                         "itself, never the inbox agent (the watch's and the inbox agent's own batches; the "
-                         "allocator's notices go to the inbox agent while it covers); Dan's steering rules decide "
-                         "(`oc.sh managers --help`)")
-    ap.add_argument("--file", required=True, help="UTF-8 file holding the steer text; '-' = stdin")
+    ap = argparse.ArgumentParser(
+        usage="oc.sh steer [program | --manager [T]] --file F (--rules | --asks | --note --note-id ID) [options]",
+        description="Send a labelled steer to a program, standing page, or Manager.",
+        epilog="Docs: docs/REFERENCE.md (Steering; The allocator overlay).",
+    )
+    ap.add_argument("program", nargs="?", help="program root or standing page (omit with --manager)")
+    ap.add_argument("--manager", metavar="TARGET", nargs="?", const="current",
+                    help="Manager: NNN, NNN-x, ID, current, inbox, primary")
+    ap.add_argument("--file", required=True, help="UTF-8 steer text file ('-' = stdin)")
     kind = ap.add_mutually_exclusive_group()   # one of them, or --note alone (main checks: a record note writes)
-    kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager (or its fork), "
-                                                           "relays Dan's as 'Dan rules:' (with --under, its own); from "
-                                                           "a Conductor, its own, to its program's sessions only")
+    kind.add_argument("--rules", action="store_true",
+                      help="ruling (Dan's, --under delegation, or Conductor's)")
     kind.add_argument("--asks", "--writes", action="store_true",
-                      help="a message that is not a ruling (a question, information, an answer, an acknowledgement), "
-                           "labelled as the sender's and assuming nothing about it: 'Manager-Session-‹yours› writes:', "
-                            "'Conductor -NNN of [ap:P] writes:', 'worker on [ap:S] writes:'")
+                      help="non-ruling message labelled as sender's")
     ap.add_argument("--note", action="store_true",
-                    help="a record-only note for the program's Conductor (contract YTGG90 §6.7): recorded in its 📁 "
-                         "Working notes and queued for its next real wake, never sent now and no answer requested; "
-                         "needs --note-id. Dan's words, a ruling or a relayed question still go at once")
-    ap.add_argument("--note-id", metavar="ID", help="with --note: the note's stable id (a retry reuses it and adopts "
-                                                    "the same record and line)")
+                    help="record-only note queued for next wake (--note-id)")
+    ap.add_argument("--note-id", metavar="ID", help="stable id for --note (retries reuse record)")
     ap.add_argument("--adds-file", metavar="F",
-                    help="with --rules alone (Dan's ruling relayed): UTF-8 file holding your own reading of it, sent "
-                         "below his words in the same message under 'Manager-Session-‹yours› adds (its reading, not "
-                         "Dan's):'; '-' = stdin when --file is a file")
-    ap.add_argument("--allocator", action="store_true",
-                    help="speak as Seat allocator, not Dan, from any caller; never with --rules")
-    ap.add_argument("--tripwire", action="store_true",
-                    help="speak as Sentinel tripwire, not Dan (oc_tripwire's trip message): --manager --asks only, "
-                         "to the current primary itself (never the inbox's batch), up to 8,000 characters")
-    ap.add_argument("--desk", metavar="NNN",
-                    help="speak as Desk-NNN, the memory's Desk (oc_desk.py): --rules only with --under "
-                         "DESK_PERMISSION, to a program; --asks to a program or --manager primary (there up to "
-                          f"{DESK_CAP:,} characters, for whole stamped rulings); never Dan's")
-    ap.add_argument("--under", metavar="[ap:X]", help="with --rules, from a Manager: its own ruling under the "
-                                                      "delegation X names, 'Manager-Session-‹yours› rules, under "
-                                                      "[ap:X]:' (never Dan's); from the inbox agent, only "
-                                                      f"{INBOX_PERMISSION}, its own ruling under Dan's standing "
-                                                      "permission")
-    ap.add_argument("--sid", help="explicit session id: OpenCode `ses_…` (or a unique prefix), Claude Code `cc-…` "
-                                  "(exact, or cc- plus 8+ hex), or Antigravity `agy-…` (exact, or agy- plus 8+ hex); "
-                                  "overrides the registry lookup")
-    ap.add_argument("--session", help="a Manager's stamp NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending. A session known not to be a Manager is labelled as itself: its --session is ignored (a program) or refused (a Manager)")
-    ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
-    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: under the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, a worker's, lead seat's or helper's under its own socket, a Conductor's in its program's Working notes, else the root). Dan's own words (Dan rules: / Dan writes:) and Manager steers (primary, sub-session or its fork/forklift; own words, delegated rulings and adds below Dan's words) into a program are recorded with or without it; the report door still gathers only Dan's words")
-    ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")
-    ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
-    ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")
-    ap.add_argument("--queue", action="store_true", help="deliver only after the session's current turn ends (default: steer, taken at its next step boundary). "
-                                                          "A Claude Code session mid-turn: watch here and send the moment its own turn ends (a worker also needs --force)")
-    ap.add_argument("--max", type=float, default=CLAUDE_QUEUE_MAX,
-                    help=f"Claude Code targets with --queue: seconds to watch for the turn to end (default {CLAUDE_QUEUE_MAX:.0f}); "
-                         "exit 2 = still mid-turn, nothing sent; exit 5 = UNKNOWN, host unavailable at the deadline, nothing sent")
+                    help="with --rules: Manager's reading below Dan's (- stdin)")
+    ap.add_argument("--allocator", action="store_true", help="speak as Seat allocator (never --rules)")
+    ap.add_argument("--tripwire", action="store_true", help="speak as Sentinel tripwire (--manager --asks)")
+    ap.add_argument("--desk", metavar="NNN", help="speak as Desk-NNN (--rules needs --under)")
+    ap.add_argument("--under", metavar="AP", help="with --rules: Manager/inbox delegation [ap:X]")
+    ap.add_argument("--sid", help="explicit session id (ses_… / cc-… / agy-…)")
+    ap.add_argument("--session", metavar="NNN", help="Manager stamp NNN[-x] (default .oc_config.json)")
+    ap.add_argument("--remember", action="store_true", help="save --session into scripts/.oc_config.json")
+    ap.add_argument("--record", action="store_true", help="capture steer AP in Working notes / socket / Dock")
+    ap.add_argument("--socket", metavar="AP", help="worker steers: socket AP for --record")
+    ap.add_argument("--fallback-program", metavar="AP",
+                    help="fallback program if socket:/session: worker ended")
+    ap.add_argument("--force", action="store_true", help="worker steers: send even if idle")
+    ap.add_argument("--no-reminder", action="store_true", help="worker steers: omit steers_received reminder")
+    ap.add_argument("--queue", action="store_true", help="deliver after current turn ends (Claude waits)")
+    ap.add_argument("--max", metavar="SEC", type=float, default=CLAUDE_QUEUE_MAX,
+                    help=f"Claude --queue wait seconds (default {CLAUDE_QUEUE_MAX:.0f})")
     ap.set_defaults(deliver_wait_explicit=False)
-    ap.add_argument("--deliver-wait", type=float, default=CLAUDE_DELIVER_WAIT, action=_DeliverWait,
-                     help=f"Claude Code targets: seconds to watch a mid-turn steer's delivery, or an idle send's "
-                          f"acknowledgement (default {CLAUDE_DELIVER_WAIT:.0f}); still queued or unacknowledged after "
-                          "it = exit 0 with the receipt id, never resent. OpenCode: an explicit delivery observation "
-                          "window; by default the existing 4 s check shares a 60 s wall-clock cap with the send")
-    ap.add_argument("--dry-run", action="store_true", help="print the resolved session, status and exact message; send nothing")
-    ap.add_argument("--model", help="Claude Code targets: switch the same conversation to anthropic/M[#level] first "
-                                    "(verified by readback; needs its turn closed, else --queue). OpenCode: not implemented yet")
-    ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
-                     help="Claude Code targets: switch its thinking level first (as --model). OpenCode: not implemented yet")
+    ap.add_argument("--deliver-wait", metavar="SEC", type=float, default=CLAUDE_DELIVER_WAIT, action=_DeliverWait,
+                    help=f"delivery/ack wait sec (CC {CLAUDE_DELIVER_WAIT:.0f}; OC 4/60 cap)")
+    ap.add_argument("--dry-run", action="store_true", help="preview target, status and message; send nothing")
+    ap.add_argument("--model", help="Claude: switch model anthropic/M[#lvl] first")
+    ap.add_argument("--variant", metavar="LVL", choices=("low", "medium", "high", "xhigh", "max"),
+                    help="Claude: switch thinking (low..max) first")
     from oc_allocator_queue import queue_flags
     queue_flags(ap, keep=True)
+    for act in ap._actions:
+        flag = act.option_strings[0] if act.option_strings else ""
+        if flag.startswith("--queue-") and flag.endswith("-file"):
+            act.metavar = "F"
+            act.help = f"UTF-8 file or - (stdin) for {flag[:-5]}"
+        elif flag.startswith("--queue-"):
+            field = flag.removeprefix("--queue-")
+            act.metavar = "CLS" if field == "class" else "TEXT"
+            act.help = f"optional allocator {field}"
+        elif flag == "--keep-hold":
+            act.help = "keep allocator hold across resume"
     return ap
 
 

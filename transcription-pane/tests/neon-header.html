@@ -114,10 +114,10 @@
         rect(login).width > 0 && rect(login).left >= rect(title).left && rect(login).right <= rect(title).right &&
         rect(login).bottom <= rect(header).bottom);
       const count = d.getElementById('neon-open-check');
-      check(width + ' px: the separate count button fits immediately left of the plain copy command',
+      check(width + ' px: one unchanged count-button slot covers both backends before the plain copy command',
         count && count.nextElementSibling === login && rect(count).width > 0 &&
         rect(count).right <= rect(login).left && rect(count).bottom <= rect(header).bottom &&
-        !d.getElementById('account-usage').contains(count));
+        count.title.includes('Neon and Claude') && !d.getElementById('account-usage').contains(count));
       if (width !== 2560) await shot('closed-' + width);
       const before = headerFixture.requests.length;
       await click(chip);

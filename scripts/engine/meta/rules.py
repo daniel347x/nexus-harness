@@ -644,6 +644,8 @@ def agy_session(card: dict) -> dict:
     md = {"backend": "antigravity", **metadata_of({"labels": labels, "role": card.get("role"),
                                                    "program": card.get("program"), "socket": card.get("socket"),
                                                    "parent": card.get("parent")}), "variant": card.get("effort")}
+    if labels.get("launched_by"):
+        md["launched_by"] = labels["launched_by"]
     created = _ms(card.get("created"))
     model = {"providerID": "antigravity", "id": card.get("model") or "?"}
     if card.get("effort"):
@@ -721,33 +723,32 @@ def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
 #   id=engine-meta@current_conductor,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Legacy 2-backend conductor lookup (claude host vs OpenCode on_server, dropping antigravity) used only behind oc_common.current_conductor's inline agy- shim.,
+#   comment=3-backend current Conductor lookup delegating to Meta (program(program, fresh=True) + acting_conductor) across Claude, OpenCode, and Antigravity; returns (session, number) or None, raising ConductorUnknown on UNKNOWN.,
 # ]
-async def current_conductor(program: str, *, workflowy=None) -> tuple[str, int] | None:
-    """(id, number) of the program's CURRENT conductor session, by the one rule (``conductor_now``): the newest bound
-    registry row, if its session is live (an OpenCode `ses_…` on the server, a Claude `cc-…` the host knows); never an
-    older row. Lets a seat be stamped with the conductor that started it without the conductor knowing its own id
-    ([ap:HXRRRB]). None when that session is not live; ``ConductorUnknown`` when its backend cannot be read (the
-    OpenCode server down, the Claude host not answering). ``workflowy`` is the client class: the
-    stdlib-only Claude host passes WorkflowyHTTP. Its sources are read through ``oc_common`` at call time (its Workflowy
-    client, registry reader and the two backends' session readers), so every caller and every test double sees one
-    reader; the Claude host imports the name through ``oc_common`` (C1, kept)."""
-    import oc_common
-    import oc_seal_ledger
-    async with (workflowy or oc_common.Workflowy)() as wf:
-        _, note = await wf.read_note(program)
-    try:
-        on_server = oc_common.sessions_by_id()
-    except Exception:  # noqa: BLE001 — the OpenCode server cannot be read: its rows are UNKNOWN, never not live
-        on_server = None
-    claude = oc_common.claude_live_checker()
+async def current_conductor(program: str, *, workflowy=None, meta=None) -> tuple[str, int] | None:
+    """(id, number) of the program's CURRENT conductor session across Claude, OpenCode, and Antigravity (R9),
+    delegating directly to Meta (`program(program, fresh=True)` + `acting_conductor`). None when not live, sealed, or
+    unbound; raises `ConductorUnknown` when coverage or liveness is UNKNOWN."""
+    import asyncio
+    from . import NoSuchProgram
+    import oc_meta
 
-    def live(session):
-        if backend_of(session) == "claude":
-            return claude(session)
-        return None if on_server is None else session in on_server
-    sealed = lifecycle(oc_seal_ledger.latest().get((program_handle(program) or "")[4:-1]), seal_pointer(note))["sealed"]
-    reading = conductor_now(tenures(oc_common.registry_rows(note)), live, sealed=sealed)
+    def _read():
+        m = meta if meta is not None else oc_meta.open_meta()
+        if workflowy is not None and meta is None:
+            rec = m.feeds.get("records")
+            if rec is not None and hasattr(rec, "_run"):
+                async def _run_with_client(work):
+                    async with workflowy() as wf:
+                        return await work(wf)
+                rec._run = lambda work: asyncio.run(_run_with_client(work))
+        return m.program(program, fresh=True)
+
+    try:
+        view = await asyncio.to_thread(_read)
+    except NoSuchProgram:
+        return None
+    reading = acting_conductor(view)
     if reading.tenure:
         return str(reading.tenure["session"]), int(reading.tenure.get("number") or 0)
     if reading.status == ConductorStatus.UNKNOWN:

@@ -67,7 +67,7 @@ from oc_ask import OC_SH, RECENT, context_reading  # noqa: E402
 
 WORKERS_SHOWN = 8
 ASKED_SHOWN = 5
-LIVE = ("mid-turn", "background", "idle")
+LIVE = ("mid-turn", "background", "idle", "attention", "live")
 MOVES = ("read", "ask", "boom", "tell", "follow-up", "offer", "resume", "reopen", "new")
 _AP = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 
@@ -186,13 +186,15 @@ class Rooms:
     #   id=oc-engage@Rooms.reading,
     #   slice_labels=opc-engage,opc-addressing,
     #   kind=ast,
-    #   comment=Reads one session's context room for oc.sh engage: splits cc- (Claude host context_report) vs else oc_recent_messages (OpenCode); currently has no agy- (Antigravity/Neon) branch.,
+    #   comment=Reads one session's context room for oc.sh engage across all three backends via rules.backend_of: Claude host context_report, Antigravity/Neon stored card + oc_ask.agy_context_report, and OpenCode oc_recent_messages; strictly room metadata, never liveness.,
     # ]
     def reading(self, session: dict) -> tuple[dict | None, str]:
-        """(reading or None, why it is unknown)."""
+        """(reading or None, why it is unknown) across Claude, Antigravity/Neon, and OpenCode."""
+        from engine.meta.rules import backend_of
         sid = session["id"]
+        backend = backend_of(sid)
         try:
-            if sid.startswith("cc-"):
+            if backend == "claude":
                 import oc_claude
                 import oc_claude_view
                 host = self.host()
@@ -202,6 +204,24 @@ class Rooms:
                 report = oc_claude.context_report(host, sid, record, wait=False)
                 reading = context_reading(report=report, session=record)
                 return reading, "" if reading else crop(report.get("reason") or "no measured model call yet", 100)
+            if backend == "antigravity":
+                import oc_agy
+                import oc_ask
+                host = self.host()
+                if host is None:
+                    return None, f"the Antigravity host did not answer ({self._host_error})"
+                if not oc_agy.supported(host):
+                    return None, "the host does not expose the Antigravity interface"
+                record = None
+                if oc_agy.supports_operation(host, "select"):
+                    rows = oc_agy.select(host, "execution_id", sid)
+                    record = rows[0] if rows else None
+                if record is None:
+                    record = oc_agy.state(host, sid) or {}
+                report = oc_ask.agy_context_report(host, sid, record) if record else None
+                reading = context_reading(report=report, session=record) if report else None
+                why = ((report or {}).get("reason") if isinstance(report, dict) else None) or "no measured model call yet"
+                return reading, "" if reading else crop(why, 100)
             from oc_client import oc_recent_messages
             reading = context_reading(messages=list(reversed(oc_recent_messages(sid, n=RECENT))),
                                       model=session.get("model") if isinstance(session.get("model"), dict) else {},
@@ -223,26 +243,19 @@ def room_of(reading: dict | None, why: str = "") -> dict:
 
 # ----------------------------------------------------------------------------- the sessions
 
-# @beacon[
-#   id=oc-engage@live_status,
-#   slice_labels=opc-engage,opc-addressing,
-#   kind=ast,
-#   comment=Maps one session in the 2-backend NOW window to (mid-turn | background | idle | gone | unknown, why). Case 3 fault: hardcodes claude = sid.startswith('cc-') else 'opencode', so any live Antigravity/Neon (agy-) Conductor absent from window reads 'gone · no longer on the OpenCode server'.,
-# ]
-def live_status(window, session: dict | None, sid: str) -> tuple[str, str]:
-    """(mid-turn | background | idle | gone | unknown, why) for one session the window may or may not hold."""
-    import oc_claude_view
-    import oc_steer
+def _worker_status(window, session: dict) -> tuple[str, str]:
+    """3-backend phase projection for a worker session present in the NOW window (never overrides Conductor liveness)."""
+    from engine.meta.rules import backend_of
     from oc_view_now import session_status
-    claude = sid.startswith("cc-")
-    source = "claude" if claude else "opencode"
+    sid = session["id"]
+    backend = backend_of(sid)
+    if session.get("archived") or session.get("forgotten"):
+        return "gone", "forgotten or archived"
     if window is None:
         return "unknown", "the session inventory could not be read"
-    if session is None:
-        if window.source_status.get(source) != "ok":
-            return "unknown", f"the {'Claude host' if claude else 'OpenCode server'} did not answer in full"
-        return "gone", f"no longer on the {'Claude host' if claude else 'OpenCode server'}"
-    if claude:
+    if backend == "claude":
+        import oc_claude_view
+        import oc_steer
         record = oc_claude_view.host_record(sid) or {}
         if record.get("archived"):
             return "gone", "trimmed: History keeps its conversation (the boom reads it)"
@@ -257,14 +270,31 @@ def live_status(window, session: dict | None, sid: str) -> tuple[str, str]:
         return ("background" if oc_steer.claude_waiting_in_background(record) else "idle"), why
     token = session_status(window, sid)
     if token is None:
-        return "unknown", "OpenCode's busy list could not be read"
+        label = "Antigravity host" if backend == "antigravity" else "OpenCode server"
+        return "unknown", f"the {label} did not answer in full"
     if token in ("busy", "retry", "starting", "recovering"):
         return "mid-turn", f"mid-turn ({token})"
     if token == "bg-wait":
         return "background", "its turn is closed; a background wait runs"
+    if token == "attention":
+        return "attention", "needs attention"
     if token == "unknown":
         return "unknown", "its state is not known"
     return "idle", "idle"
+
+
+def _conductor_phase(meta_state: str | None) -> tuple[str, str]:
+    """Project Meta's single ProgramView Conductor state into engage's display status without overriding LIVE."""
+    state = str(meta_state or "UNKNOWN")
+    if state == "busy":
+        return "mid-turn", "mid-turn"
+    if state == "waiting":
+        return "background", "its turn is closed; a background wait runs"
+    if state == "idle":
+        return "idle", "idle"
+    if state == "attention":
+        return "attention", "needs attention"
+    return "live", "live (turn phase unknown)"
 
 
 def is_conductor(session: dict, numbers: dict) -> bool:
@@ -276,50 +306,55 @@ def is_conductor(session: dict, numbers: dict) -> bool:
 #   id=oc-engage@conductor_card,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=Builds the Conductor section of an engage card: gets LIVE/NOT_LIVE/SEALED/UNKNOWN from Meta's 3-backend rules.acting_conductor(view), then overwrites liveness by calling 2-backend live_status(window, session, sid) (causing live agy- Conductors to report gone and open resume).,
+#   comment=Builds the Conductor section of an engage card strictly from one Meta ProgramView (rules.acting_conductor across Claude, OpenCode, and Antigravity/Neon, with zero caller-owned liveness override): projects LIVE phase from that same ProgramView, reads context room separately as non-liveness metadata, maps NOT_LIVE/SEALED to gone, UNKNOWN to unknown, and NO_ROW to none.,
 # ]
 def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms, view_error: str | None = None) -> dict:
-    """The card's Conductor. Who it is: Meta's one answer (``rules.acting_conductor`` over the program's view: the
-    newest bound registry row, if its session is live, never an older row; UNKNOWN while its backend cannot be read);
-    never a rule of engage's own. Its state on the host or the server: live_status over the NOW window; its room; the
-    model and level of its registry row, for the resume. With nobody home that newest bound row reads gone
-    ([ap:FBXR55] B7), even while its row still says running; with no row bound, none."""
+    """The card's Conductor, strictly single-authority from one Meta ProgramView (``rules.acting_conductor`` across
+    Claude, OpenCode, and Antigravity/Neon). Never overrides Meta liveness from the NOW window or context room."""
     from engine.meta.rules import ConductorStatus, acting_conductor, backend_of
     from oc_common import row_session_id
     if view is None:
-        return {"status": "unknown", "number": None, "session": None,
+        return {"status": "unknown", "live": None, "number": None, "session": None,
                 "why": f"Meta could not answer ({view_error or 'not read'})"}
     reading = acting_conductor(view)
     current, why = reading
     seat = current or max((t for t in view.tenures if t.get("session")), key=lambda t: int(t.get("number") or 0),
                           default=None)   # the row the rule examined: the newest bound
     if seat is None:
-        return {"status": "none", "number": None, "session": None,
+        if reading.status == ConductorStatus.UNKNOWN:
+            return {"status": "unknown", "live": None, "number": None, "session": None, "why": why}
+        return {"status": "none", "live": False, "number": None, "session": None,
                 "why": why + (f" ({look['rows_error']})" if look.get("rows_error") else "")}
     sid, number = seat["session"], int(seat.get("number") or 0)
+    backend = backend_of(sid)
     row = next((r for r in look.get("rows") or [] if row_session_id(r) == sid), {})
     execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
     session = next((s for s in sessions if s["id"] == sid), None)
-    if current:
-        status, said = live_status(window, session, sid)
+    if reading.status == ConductorStatus.LIVE and current is not None:
+        is_live = True
+        status, said = _conductor_phase(current.get("state"))
     elif reading.status == ConductorStatus.UNKNOWN:
+        is_live = None
         status, said = "unknown", why
-    else:   # Meta's answer decides: nobody is home, so the newest bound row's session is not live
-        status, said = live_status(window, session, sid)
-        if status != "gone":
-            status, said = "gone", f"its session is not live ({why})"
+    elif reading.status == ConductorStatus.NO_ROW:
+        is_live = False
+        status, said = "none", why
+    else:   # NOT_LIVE or SEALED: Meta's single answer decides
+        is_live = False
+        status, said = "gone", why or f"no longer on the {backend} backend"
         state = next((t.get("state") for t in view.tenures if t.get("session") == sid), None)
         if str(state or "").strip() not in ("", "stopped"):
             said += f" (its row still says {state})"
-    room = room_of(*rooms.reading(session)) if session is not None and status in LIVE else None
-    return {"session": sid, "backend": backend_of(sid), "number": number, "status": status, "why": said,
+    room = room_of(*rooms.reading(session or {"id": sid, "backend": backend})) if is_live else None
+    return {"session": sid, "backend": backend, "number": number, "status": status, "live": is_live, "why": said,
             "row_state": seat.get("state"), "model": execution.get("model") or row.get("model"),
             "variant": execution.get("variant") or row.get("variant"), "room": room}
 
 
 def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms) -> tuple[list[dict], int]:
-    """The program's other sessions still on the host or the server, newest first: (the first WORKERS_SHOWN, the
-    count of the rest). Each: session, socket, role, askable (True | False | None) and why, room."""
+    """The program's other sessions across all three backends still on the host or the server, newest first:
+    (the first WORKERS_SHOWN, the count of the rest). Each: session, socket, role, askable (True | False | None)
+    and why, room."""
     from oc_common import row_binding
     numbers = {row_binding(r)[1]: r.get("number") for r in look.get("rows") or [] if row_binding(r)}
     others = [s for s in sessions if not is_conductor(s, numbers)]
@@ -327,7 +362,7 @@ def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms) -> tuple[
     out = []
     for session in others[:WORKERS_SHOWN]:
         md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
-        status, why = live_status(window, session, session["id"])
+        status, why = _worker_status(window, session)
         room = room_of(*rooms.reading(session)) if status in LIVE else None
         if status in ("idle", "background") and room and room["past"]:
             askable, why = False, f"past its land-by line ({room['land_by']:.0%}): --force-context asks it anyway"
@@ -362,7 +397,8 @@ def state_of(look: dict, conductor: dict) -> dict:
     if seal["state"] == "sealed":
         return {"word": "sealed", "text": "sealed"}
     busy = conductor["status"] in ("mid-turn", "background")
-    stopped = "" if conductor["status"] in LIVE else " · no live Conductor"
+    is_live = conductor.get("live") if isinstance(conductor.get("live"), bool) else (conductor["status"] in LIVE)
+    stopped = "" if is_live else " · no live Conductor"
     tail = f" · seal unknown ({seal['why']})" if seal["state"] == "unknown" else ""
     result = (card.get("result") or {}).get("state")
     quick = look.get("quick_state") or {}
@@ -390,7 +426,7 @@ def moves_of(card: dict) -> list[dict]:
     c = card["conductor"]
     status, number = c["status"], c.get("number")
     who = f"Conductor -{number:03d}" if number else "its Conductor"
-    live = status in LIVE
+    live = c.get("live") if isinstance(c.get("live"), bool) else (status in LIVE)
     room = c.get("room") or {}
     roomy = not room.get("past")
     target = P if live and not archived else (c.get("session") or P)
@@ -422,7 +458,9 @@ def moves_of(card: dict) -> list[dict]:
     if live and roomy:
         opened("ask", f"{OC_SH} ask {target} --max 540 --when-idle 300",
                "the question on stdin with a quoted heredoc" + ("; mid-turn: --when-idle waits up to 5 minutes for its turn to close"
-                                          if status == "mid-turn" else "") + worker_note)
+                                          if status == "mid-turn" else
+                                          "; turn phase unknown: --when-idle waits up to 5 minutes if mid-turn"
+                                          if status == "live" else "") + worker_note)
     elif askable:
         opened("ask", f"{OC_SH} ask ‹a worker's id from workers:› --max 540 --when-idle 300",
                f"the question on stdin; {full_room if live else not_live}")
@@ -505,7 +543,7 @@ def moves_of(card: dict) -> list[dict]:
 #   id=oc-engage@build_card,
 #   slice_labels=opc-engage,opc-addressing,
 #   kind=ast,
-#   comment=One program's engagement card from its Workflowy look, Meta's view and the 2-backend NOW inventory: builds `every` only from window.claude + window.sessions (omitting Antigravity/Neon Conductors and workers), passes them to conductor_card and workers_of, and derives state and moves.,
+#   comment=One program's engagement card from its Workflowy look, one Meta ProgramView (single 3-backend liveness authority), and the 3-backend NOW inventory (window.claude + window.agy + window.sessions), populating Conductor, 3-backend workers, state, and open moves.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
                questions=None, view=None, view_error: str | None = None) -> dict:
@@ -513,13 +551,15 @@ def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: 
     Meta's ProgramView of the program (None, with `view_error`, when Meta could not answer)."""
     from oc_view_research import company_facing
     rooms = rooms or Rooms()
-    # every Claude session the host knows, idle ones included, then the window's; the program's are Meta's members
-    every = {s.get("id"): s for s in [*(getattr(window, "claude", None) or []), *(getattr(window, "sessions", None) or [])]
+    # Every session across Claude, Antigravity/Neon, and OpenCode in the NOW inventory; the program's are Meta's members
+    every = {s.get("id"): s for s in [*(getattr(window, "claude", None) or []),
+                                      *(getattr(window, "agy", None) or []),
+                                      *(getattr(window, "sessions", None) or [])]
              if isinstance(s, dict) and s.get("id")}
     members = set(view.members) if view is not None else set()
     sessions = [s for sid, s in every.items() if sid in members]
     conductor = conductor_card(view, look, window, list(every.values()), rooms, view_error)
-    if window is None and window_error:
+    if window is None and window_error and conductor.get("status") == "unknown" and not conductor.get("why"):
         conductor["why"] = window_error
     unknown = window_error if window is None else (None if view is not None else
                                                    f"Meta could not answer ({view_error or 'not read'})")
@@ -646,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
         view, view_error = None, meta_error
         if meta is not None:
             try:
-                view = meta.program(look["ap"])
+                view = meta.program(look["ap"], fresh=True)
             except Exception as error:  # noqa: BLE001 — this program's Conductor reads unknown, with why
                 view_error = crop(error, 160)
         out.append({"resolved": True, **build_card(look, window, rooms=rooms, window_error=window_error, view=view,

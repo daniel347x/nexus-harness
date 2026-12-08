@@ -180,10 +180,13 @@ class Window:
     source_status: dict = field(default_factory=dict)
     history: dict = field(default_factory=dict)  # History's program units, once read (history_rows → program_reach)
     claude_asked: dict | None = None  # {programs, since_ms} window_inventory read; None: `claude` is every Claude session
+    agy: list = field(default_factory=list)      # Antigravity/Neon sessions read (index-first, bounded changes/select)
 
     def __post_init__(self):
         if not self.source_status:
-            self.source_status = {"opencode": "ok" if self.status_ok else "unavailable", "claude": "ok"}
+            self.source_status = {"opencode": "ok" if self.status_ok else "unavailable",
+                                  "claude": "ok",
+                                  "antigravity": "ok"}
 
     def claude_for(self, programs=(), since_ms=None) -> list:
         """`claude`, first widened to the named programs' sessions of any age and to every session active since
@@ -211,10 +214,259 @@ class Window:
         return self.claude
 
 
+BUSY_STATES = frozenset({"busy", "retry", "starting", "recovering", "bg-wait"})
+AGY_CHANGES_LIMIT = 200
+AGY_CHANGES_MAX_PAGES = 25
+
+
+def _epoch_ms(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return 0
+    return int(value * 1000) if value < 1e11 else int(value)
+
+
+def _agy_session_from_card(card: dict) -> dict:
+    from engine.meta.rules import agy_session
+    norm = {**card, "id": card.get("id") or card.get("execution_id")}
+    s = agy_session(norm)
+    labels = norm.get("labels") if isinstance(norm.get("labels"), dict) else {}
+    md = dict(s.get("metadata") or {})
+    for key in ("launched_by", "conductor_n", "seat_role", "kind"):
+        if labels.get(key) not in (None, "") and key not in md:
+            md[key] = labels[key]
+    if norm.get("role") and "role" not in md:
+        md["role"] = norm["role"]
+    s["metadata"] = md
+    if norm.get("archived") or norm.get("forgotten"):
+        s["archived"] = True
+    if norm.get("forgotten"):
+        s["forgotten"] = norm["forgotten"]
+    return s
+
+
+def _agy_session_from_index(row: dict) -> dict:
+    facts = row.get("facts") if isinstance(row.get("facts"), dict) else {}
+    md = dict(facts.get("metadata") or {}) if isinstance(facts.get("metadata"), dict) else {}
+    md.setdefault("backend", "antigravity")
+    if row.get("program") and not md.get("program"):
+        md["program"] = row["program"]
+    if row.get("socket") and not md.get("socket"):
+        sock = str(row["socket"])
+        md["socket"] = sock if sock.startswith("[ap:") else f"[ap:{sock}]"
+    if row.get("kind") and not md.get("kind"):
+        md["kind"] = row["kind"]
+    if row.get("parent") and not md.get("parent_seat"):
+        md["parent_seat"] = row["parent"]
+    if row.get("launched_by") and not md.get("launched_by"):
+        md["launched_by"] = row["launched_by"]
+    if row.get("role") and not md.get("seat_role"):
+        md["seat_role"] = row["role"]
+    t = facts.get("time") if isinstance(facts.get("time"), dict) else {}
+    created = t.get("created") or _epoch_ms(row.get("created"))
+    updated = t.get("updated") or _epoch_ms(row.get("recency")) or created
+    out = {
+        "id": row["id"],
+        "backend": "antigravity",
+        "title": facts.get("title") or row.get("title") or "",
+        "agent": facts.get("agent"),
+        "model": facts.get("model"),
+        "time": {"created": int(created or 0), "updated": int(updated or 0)},
+        "metadata": {k: v for k, v in md.items() if v not in (None, "")},
+    }
+    if row.get("archived") or facts.get("archived") or facts.get("forgotten"):
+        out["archived"] = True
+    if facts.get("forgotten"):
+        out["forgotten"] = facts["forgotten"]
+    return out
+
+
+def _agy_index_status(row: dict) -> str | None:
+    from engine.meta import _agy_state
+    facts = row.get("facts") if isinstance(row.get("facts"), dict) else {}
+    reasons = facts.get("reasons") if isinstance(facts.get("reasons"), list) else ()
+    if (row.get("archived") or facts.get("archived") or facts.get("forgotten")
+            or any(isinstance(r, str) and r.startswith("forgotten:") for r in reasons)
+            or row.get("phase") == "gone" or facts.get("phase") == "gone"):
+        return None
+    reading = _agy_state(row)
+    val = reading.value
+    if val == "busy":
+        return "starting" if facts.get("phase") == "starting" else "busy"
+    if val == "waiting":
+        return "bg-wait"
+    if val == "attention":
+        return "attention"
+    if val == "UNKNOWN":
+        return "unknown"
+    return None
+
+
+def _agy_card_status(card: dict) -> str | None:
+    from engine.meta import _agy_state, _antigravity_row
+    if card.get("archived") or card.get("forgotten") or card.get("phase") == "gone":
+        return None
+    norm = {**card, "id": card.get("id") or card.get("execution_id")}
+    row = _antigravity_row(norm)
+    val = _agy_state(row).value
+    if val == "busy":
+        return "starting" if norm.get("phase") == "starting" else "busy"
+    if val == "waiting":
+        return "bg-wait"
+    if val == "attention":
+        return "attention"
+    if val == "UNKNOWN":
+        return "unknown"
+    if val == "idle" and norm.get("owner") == "owned" and norm.get("phase") == "done":
+        try:
+            import seat_turn
+            if seat_turn.turn_end(norm["id"], record=norm).phase == "waiting":
+                return "bg-wait"
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def _agy_changes_call(conn, *, since: int, limit: int):
+    import oc_agy
+    import oc_backend
+    if isinstance(conn, oc_backend.HostConnection):
+        return conn.call("antigravity", operation="changes", wait=False, since=since, limit=limit)
+    return oc_agy.call(conn, "changes", since=since, limit=limit)
+
+
+# @beacon[
+#   id=oc-view-now@agy_inventory,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Shared 3-backend Antigravity/Neon inventory for oc_view_now and oc_running: reads Meta's SQLite index first (incrementally maintained by HostAntigravity.changes), falling back to bounded monotonic paged host changes calls only when the index is absent or stale, plus indexed paged oc_agy.select('program', core) for named programs; never calls unfiltered oc_agy.records(), never marks archived or forgotten tombstones busy/live, and preserves ok/not_offered/unavailable coverage.,
+# ]
+def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool = False,
+                  host=None, meta=None) -> dict:
+    """{"status": "ok"|"not_offered"|"unavailable", "sessions": [...], "status_map": {...}, "note": str}."""
+    from engine.meta import index as meta_index
+    from engine.meta.views import coverage_state, is_not_offered
+    from oc_claude_view import program_core
+    import oc_agy
+    import oc_backend
+    import oc_meta
+
+    prog_cores = {c for c in map(program_core, programs or ()) if c}
+    indexed_agy: list[dict] = []
+
+    if host is None:
+        try:
+            m = meta if meta is not None else oc_meta.open_meta()
+            if meta_index.present(m.store):
+                cov = m._coverage()
+                agy_cov = cov.get("antigravity")
+                indexed_agy = [r for r in meta_index.sessions(m.store) if r.get("backend") == "antigravity"]
+                if coverage_state(agy_cov) == "ok":
+                    sessions_by_id: dict[str, dict] = {}
+                    status_map: dict[str, str] = {}
+                    for r in indexed_agy:
+                        sid = r.get("id")
+                        if not isinstance(sid, str) or not sid.startswith("agy-"):
+                            continue
+                        tok = _agy_index_status(r)
+                        s = _agy_session_from_index(r)
+                        updated = (s.get("time") or {}).get("updated") or 0
+                        rec_ms = max(updated, _epoch_ms(r.get("updated_at")))
+                        in_prog = bool(prog_cores and program_core(r.get("program")) in prog_cores)
+                        if live_only:
+                            if tok not in BUSY_STATES:
+                                continue
+                        elif cut_ms is not None and rec_ms < cut_ms and tok not in BUSY_STATES and not in_prog:
+                            continue
+                        sessions_by_id[sid] = s
+                        if tok is not None and (not live_only or tok in BUSY_STATES):
+                            status_map[sid] = tok
+                    if prog_cores:
+                        try:
+                            conn = oc_backend.connect(require_seats=False, wait=False)
+                            if oc_agy.supports_operation(conn, "select"):
+                                for core in sorted(prog_cores):
+                                    for card in oc_agy.select(conn, "program", core):
+                                        sid = card.get("id") or card.get("execution_id")
+                                        if not isinstance(sid, str) or not sid.startswith("agy-"):
+                                            continue
+                                        tok = _agy_card_status(card)
+                                        if live_only and tok not in BUSY_STATES:
+                                            continue
+                                        sessions_by_id[sid] = _agy_session_from_card(card)
+                                        if tok is not None and (not live_only or tok in BUSY_STATES):
+                                            status_map[sid] = tok
+                                        else:
+                                            status_map.pop(sid, None)
+                        except Exception:  # noqa: BLE001 — index already answered ok
+                            pass
+                    return {"status": "ok", "sessions": list(sessions_by_id.values()),
+                            "status_map": status_map, "note": ""}
+                if is_not_offered(agy_cov) and not indexed_agy:
+                    return {"status": "not_offered", "sessions": [], "status_map": {}, "note": ""}
+        except Exception:  # noqa: BLE001 — fall back to bounded host changes
+            pass
+
+    try:
+        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=False)
+        health = getattr(conn, "health", None) or {}
+        has_changes = oc_agy.supports_operation(conn, "changes") or health.get("antigravity_feed") == 1
+        has_select = oc_agy.supports_operation(conn, "select")
+        if not has_changes and not has_select:
+            if not indexed_agy:
+                return {"status": "not_offered", "sessions": [], "status_map": {}, "note": ""}
+            return {"status": "unavailable", "sessions": [], "status_map": {},
+                    "note": "Antigravity host does not offer changes/select; Neon sessions UNKNOWN"}
+        cards_by_id: dict[str, dict] = {}
+        if has_changes:
+            since = 0
+            for _ in range(AGY_CHANGES_MAX_PAGES):
+                page = _agy_changes_call(conn, since=since, limit=AGY_CHANGES_LIMIT)
+                if not isinstance(page, dict) or not isinstance(page.get("rows"), list):
+                    raise ValueError("malformed Antigravity changes page")
+                for card in page["rows"]:
+                    if isinstance(card, dict):
+                        sid = card.get("id") or card.get("execution_id")
+                        if isinstance(sid, str) and sid.startswith("agy-"):
+                            cards_by_id[sid] = card
+                if not page.get("has_more"):
+                    break
+                next_since = page.get("version")
+                if next_since is None or int(next_since) <= since:
+                    raise ValueError("Antigravity changes cursor did not advance")
+                since = int(next_since)
+        if prog_cores and has_select:
+            for core in sorted(prog_cores):
+                for card in oc_agy.select(conn, "program", core):
+                    if isinstance(card, dict):
+                        sid = card.get("id") or card.get("execution_id")
+                        if isinstance(sid, str) and sid.startswith("agy-"):
+                            cards_by_id[sid] = card
+        sessions_by_id = {}
+        status_map = {}
+        for sid, card in cards_by_id.items():
+            tok = _agy_card_status(card)
+            s = _agy_session_from_card(card)
+            updated = (s.get("time") or {}).get("updated") or 0
+            in_prog = bool(prog_cores and program_core((s.get("metadata") or {}).get("program")) in prog_cores)
+            if live_only:
+                if tok not in BUSY_STATES:
+                    continue
+            elif cut_ms is not None and updated < cut_ms and tok not in BUSY_STATES and not in_prog:
+                continue
+            sessions_by_id[sid] = s
+            if tok is not None and (not live_only or tok in BUSY_STATES):
+                status_map[sid] = tok
+        return {"status": "ok", "sessions": list(sessions_by_id.values()), "status_map": status_map, "note": ""}
+    except Exception as error:  # noqa: BLE001 — explicit unavailable coverage, never fabricated idle/empty
+        return {"status": "unavailable", "sessions": [], "status_map": {},
+                "note": f"Antigravity host unavailable ({brief(error, 120)}); Neon sessions UNKNOWN"}
+
+
 def session_status(window: Window, sid: str) -> str | None:
     """An observed state, idle only when that backend answered, otherwise unknown (None)."""
-    source = "claude" if sid.startswith("cc-") else "opencode"
-    if window.source_status[source] != "ok":
+    from engine.meta.rules import backend_of
+    source = backend_of(sid)
+    if window.source_status.get(source) != "ok":
         return None
     return window.status.get(sid) or "idle"
 
@@ -228,27 +480,67 @@ def display_status(window: Window) -> dict:
 #   id=oc-view-now@program_sessions,
 #   slice_labels=opc-basic,opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Every session of these programs, any age (spec VXED27 §5 M3): which sessions are a program's is Meta's answer (oc_meta.members: program(p).members, its index as a display reader reads it, else its fresh read, on a worker thread), each read from OpenCode's database by id (one read per hundred) or from the given Claude sessions; a program Meta could not answer, or an unreadable database read, qualifies the window (or a caller's failed list) rather than pretending its older sessions do not exist.,
+#   comment=Every session of these programs across all three backends (spec VXED27 §5 M3): splits Meta's oc_meta.members(handles) via rules.backend_of so ses_ reads OpenCode SQLite (never agy-), cc- matches claude, and agy- matches agy/window.agy with indexed oc_agy.select('execution_id', sid) fallback; unread sources qualify coverage.,
 # ]
-def program_sessions(handles, claude=(), *, window=None, failed=None) -> list[dict]:
-    """Every session of these programs, any age: Meta's members of each (``program(p).members``), the OpenCode ones
-    read from the database by id (one read per hundred ids), the Claude ones from the given Claude sessions. A program
-    Meta could not answer, or an unreadable database read, qualifies the shared window rather than pretending the
-    older Conductors do not exist; a caller that must not touch the window's coverage passes a `failed` list instead,
-    which gets one entry per failed read."""
+def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None) -> list[dict]:
+    """Every session of these programs, any age: Meta's members of each (``program(p).members``), split three ways via
+    ``rules.backend_of``: OpenCode ids read from SQLite by id (never ``agy-``), Claude ids from ``claude``, and
+    Antigravity/Neon ids from ``agy`` (falling back to indexed ``oc_agy.select("execution_id", sid)`` when missing)."""
+    from engine.meta.rules import backend_of
     handles = [h for h in dict.fromkeys(handles) if h]
     if not handles:
         return []
     import oc_meta
     members, failures = oc_meta.members(handles)
-    ids = sorted(s for s in members if not str(s).startswith("cc-"))
+    oc_ids = sorted(s for s in members if backend_of(str(s)) == "opencode")
+    cc_ids = {s for s in members if backend_of(str(s)) == "claude"}
+    agy_ids = sorted(s for s in members if backend_of(str(s)) == "antigravity")
     found = []
-    for start in range(0, len(ids), 100):
-        part = ids[start:start + 100]
+    for start in range(0, len(oc_ids), 100):
+        part = oc_ids[start:start + 100]
         rows = db_sessions(f"id in ({','.join('?' * len(part))})", tuple(part))
         if rows is None:
             failures.append(part)
         found += rows or []
+    agy_pool = {s["id"]: s for s in [*(getattr(window, "agy", None) or []), *(agy or ())]
+                if isinstance(s, dict) and s.get("id")}
+    agy_found = [agy_pool[sid] for sid in agy_ids if sid in agy_pool]
+    missing_agy = [sid for sid in agy_ids if sid not in agy_pool]
+    if missing_agy:
+        still_missing = []
+        try:
+            from engine.meta import index as meta_index
+            m = oc_meta.open_meta()
+            if meta_index.present(m.store):
+                for sid in missing_agy:
+                    row = meta_index.session(m.store, sid)
+                    if row is not None:
+                        agy_found.append(_agy_session_from_index(row))
+                    else:
+                        still_missing.append(sid)
+            else:
+                still_missing = list(missing_agy)
+        except Exception:  # noqa: BLE001
+            still_missing = list(missing_agy)
+        if still_missing:
+            try:
+                import oc_agy
+                import oc_backend
+                conn = oc_backend.connect(require_seats=False, wait=False)
+                if not oc_agy.supports_operation(conn, "select"):
+                    raise RuntimeError("host does not offer Antigravity select")
+                for sid in still_missing:
+                    rows = oc_agy.select(conn, "execution_id", sid)
+                    if rows:
+                        agy_found.append(_agy_session_from_card(rows[0]))
+            except Exception:  # noqa: BLE001 — Neon all-age lookup unavailable
+                if failed is not None:
+                    failed.append(still_missing)
+                if window is not None:
+                    window.source_status["antigravity"] = "unavailable"
+                    note = "Antigravity all-age program sessions unavailable: older Neon sessions UNKNOWN"
+                    if note not in window.notes:
+                        window.notes.append(note)
     for part in failures:
         if failed is not None:
             failed.append(part)
@@ -257,22 +549,20 @@ def program_sessions(handles, claude=(), *, window=None, failed=None) -> list[di
             note = "OpenCode all-age program sessions unavailable: older Conductors UNKNOWN"
             if note not in window.notes:
                 window.notes.append(note)
-    return found + [s for s in claude if s.get("id") in members]
+    return found + [s for s in claude if s.get("id") in cc_ids] + agy_found
 
 
 # @beacon[
 #   id=oc-view-now@window_inventory,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=The shared NOW inventory: read-only OpenCode window with API fallback and all-age named programs plus the Claude sessions asked for, never every record (v1's window back to the cut with its kept and archived-inside records, the named programs at any age, the durability failures; Window.claude_for widens it on demand) and their live status; one shared loaded-location shell read; idle shell owners join as bg-wait. Retain per-backend coverage and unreadable busy rows so text and JSON never infer idle from an unavailable source.,
+#   comment=The shared 3-backend NOW inventory across OpenCode (SQLite with API fallback), Claude (bounded selectors), and Antigravity/Neon (agy_inventory: Meta index first with bounded paged changes and indexed select fallback; never unfiltered records). Retains per-backend coverage (ok/not_offered/unavailable) and never queries OpenCode for cc- or agy- ids.,
 # ]
 def window_inventory(cut_ms: float, *, programs=()) -> Window:
-    """Every session updated since cut_ms on both backends, plus anything busy now, plus (for named programs) the
-    program's sessions of any age. Idle owners of running own shells are bg-wait; each backend's inventory/status
-    coverage is explicit, including unreadable shell coverage, which is not idle. The Claude half asks only for that
-    (contract rev 1 §4, Conductor rulings 39, 46, 51): v1's window back to the cut (recency since then, kept records and
-    tombstones archived inside it; v1 live when the cut is now), the named programs at any age and the durability
-    failures, then keeps today's `updated >= cut or live status` rows; the Window's readers widen it (claude_for)."""
+    """Every session updated since cut_ms across OpenCode, Claude, and Antigravity/Neon, plus anything busy now,
+    plus (for named programs) the program's sessions of any age. Idle owners of running own shells are bg-wait;
+    each backend's inventory/status coverage is explicit (`ok` | `unavailable` | `not_offered`)."""
+    from engine.meta.rules import backend_of
     from oc_claude_view import inventory as claude_inventory
     from oc_claude_view import program_core
     from oc_client import oc_running_shells, oc_session, oc_status
@@ -305,15 +595,24 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
         updated = (s.get("time") or {}).get("updated") or 0
         if updated >= cut_ms or s["id"] in claude["status"]:
             sessions.append(s)
-    status = {**status, **claude["status"]}
+    agy = agy_inventory(cut_ms=cut_ms, programs=programs)
+    if agy["note"]:
+        notes.append(agy["note"])
+    for s in agy["sessions"]:
+        updated = (s.get("time") or {}).get("updated") or 0
+        if updated >= cut_ms or _busy(agy["status_map"].get(s["id"])):
+            sessions.append(s)
+    status = {**status, **claude["status"], **agy["status_map"]}
     window = Window(sessions, status, status_ok, notes, source, claude["sessions"],
                     {"opencode": "ok" if inventory_ok and status_ok and shells_ok else "unavailable",
-                     "claude": "ok" if claude["ok"] else "unavailable"},
+                     "claude": "ok" if claude["ok"] else "unavailable",
+                     "antigravity": agy["status"]},
                     claude_asked={"programs": {c for c in map(program_core, programs or ()) if c},
-                                  "since_ms": cut_ms if days > 0 else time.time() * 1000})
-    sessions += program_sessions(programs, claude["sessions"], window=window)
+                                  "since_ms": cut_ms if days > 0 else time.time() * 1000},
+                    agy=agy["sessions"])
+    sessions += program_sessions(programs, claude["sessions"], agy["sessions"], window=window)
     known = {s.get("id") for s in sessions}
-    for sid in [sid for sid in status if sid not in known and not sid.startswith("cc-")]:
+    for sid in [sid for sid in status if sid not in known and backend_of(sid) == "opencode"]:
         try:
             sessions.append(oc_session(sid))
         except Exception:  # noqa: BLE001 — a busy session that will not read stays counted in the notes
@@ -354,7 +653,7 @@ class Row:
 
 
 def _busy(state) -> bool:
-    return state not in (None, "idle", "idle?")
+    return state in BUSY_STATES
 
 
 def _name(label: str) -> str:
@@ -401,20 +700,77 @@ def fill_kinds(rows) -> None:
 
 def launchers(sessions) -> set:
     """Every session a Conductor in this snapshot names as its `launched_by` (contract [ap:NO3P6I] §2.2): an OpenCode
-    Conductor's metadata, a Claude Conductor's immutable host labels as this process's inventory read them
-    (oc_claude_view.host_record). A join over the sessions already held: no host call, and a label it cannot read
-    leaves its fork a quick worker."""
+    or Antigravity/Neon Conductor's metadata, or a Claude Conductor's immutable host labels as this process's inventory
+    read them (oc_claude_view.host_record). A join over the sessions already held: no host call."""
+    from engine.meta.rules import backend_of
     from oc_claude_view import host_record
     found = set()
     for s in sessions:
         if not isinstance(s, dict):
             continue
-        md, record = metadata(s), host_record(str(s.get("id") or "")) or {}
+        sid = str(s.get("id") or "")
+        md = metadata(s)
+        record = (host_record(sid) or {}) if backend_of(sid) == "claude" else {}
         labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
         by = md.get("launched_by") or labels.get("launched_by")
-        if isinstance(by, str) and by and "conductor" in (md.get("kind"), labels.get("kind"), record.get("role")):
+        if isinstance(by, str) and by and "conductor" in (md.get("kind"), md.get("standing_role"),
+                                                          labels.get("kind"), record.get("role")):
             found.add(by)
     return found
+
+
+def _indexed_program_conductors(handles: list[str]) -> dict[str, dict]:
+    """Batched SQLite-only read of Meta's indexed acting_conductor and tenures for listed programs (zero Workflowy,
+    host, or History I/O). Unindexed programs or an unavailable store stay absent so callers degrade cleanly."""
+    if not handles:
+        return {}
+    try:
+        from engine.meta import index as meta_index
+        from engine.meta.rules import acting_conductor
+        import oc_meta
+        meta = oc_meta.open_meta()
+        if not meta_index.present(meta.store):
+            return {}
+        coverage = meta._listing(meta._coverage())
+        out: dict[str, dict] = {}
+        for handle in dict.fromkeys(handles):
+            row = meta_index.program(meta.store, handle)
+            if row is None:
+                continue
+            snap = {
+                "row": row,
+                "legs": [],
+                "tenures": meta_index.tenures(meta.store, handle),
+                "members": meta_index.sessions(meta.store, program=handle),
+            }
+            view = meta._program_view(handle, snap, coverage)
+            out[handle] = {"reading": acting_conductor(view), "tenures": view.tenures, "coverage": view.coverage}
+        return out
+    except Exception:  # noqa: BLE001 — Meta unreadable or test without Meta index
+        return {}
+
+
+def _superseded_socket_workers(members: list[dict]) -> set[str]:
+    """Members sitting on a socket where a strictly newer session (created > s.created) exists on that same socket."""
+    from engine.meta.rules import socket_core
+    by_socket: dict[str, list[tuple[float, str]]] = {}
+    for s in members:
+        if not isinstance(s, dict) or not s.get("id"):
+            continue
+        core = socket_core(metadata(s).get("socket"))
+        if not core:
+            continue
+        created = float(((s.get("time") or {}).get("created")) or 0)
+        by_socket.setdefault(core, []).append((created, s["id"]))
+    retired: set[str] = set()
+    for group_items in by_socket.values():
+        if len(group_items) < 2:
+            continue
+        newest_created = max(c for c, _ in group_items)
+        for created, sid in group_items:
+            if created < newest_created:
+                retired.add(sid)
+    return retired
 
 
 def job_kind(lead, launched=frozenset()) -> str:
@@ -425,14 +781,14 @@ def job_kind(lead, launched=frozenset()) -> str:
 
 # @beacon[
 #   id=oc-view-now@program_rows,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Meta's grouping (rules.ViewEntries) groups programs jobs and sessions; busy members and program_cards.group decide each row with cards seals stars and Program Core's pause (program_cards.pauses: a paused program is the paused ⏸ group, busy or not, its lead showing any work; Needs you is ✋). Manager jobs get their pane kind (forklift when a Conductor in this snapshot names the job launched_by, never by title) and first observed activity here. Unavailable coverage never supplies false liveness or discards observed Claude activity.,
+#   comment=3-backend Meta-backed NOW row classifier: reads Meta's indexed acting_conductor in one SQLite batch, filters busy sessions with positive BUSY_STATES and the executable non-retired-member predicate (retired Conductors and superseded socket workers never keep a gone Conductor green), applies per-program relevant coverage (agy- program on not_offered host stays UNKNOWN), and incorporates Neon recency into program_cards.group quiet_since.,
 # ]
 def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     """Classify logical entries once; source coverage qualifies these observations, never proves acceptance."""
     from oc_pins import SessionPins
-    from engine.meta.rules import ViewEntries, lifecycle
+    from engine.meta.rules import ConductorStatus, ViewEntries, backend_of, lifecycle
     from program_cards import ProgramCards, core_of, group, pauses
     import oc_seal_ledger
     now_ms = now_ms or time.time() * 1000
@@ -446,16 +802,20 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     except Exception:  # noqa: BLE001
         seals = {}
     inventory = ViewEntries(window.sessions)
-    paused = pauses([e.key[1] for e in inventory.job_recent if e.key[0] == "program"])   # Program Core's, one read
-    status = {sid: state for sid, state in window.status.items() if window.status_ok or sid.startswith("cc-")}
+    prog_handles = [e.key[1] for e in inventory.job_recent if e.key[0] == "program"]
+    paused = pauses(prog_handles)   # Program Core's, one read
+    meta_conductors = _indexed_program_conductors(prog_handles)
+    status = {sid: state for sid, state in window.status.items()
+              if window.source_status.get(backend_of(sid)) == "ok"}
+    by_id = {s["id"]: s for s in window.sessions if isinstance(s, dict) and s.get("id")}
     # A Conductor a job's lead launched is newer than that lead: the window back to the oldest lead holds them all.
     leads = [((e.leads or e.members)[0].get("time") or {}).get("created")
              for e in inventory.job_recent if e.key[0] == "job" and (e.leads or e.members)]
     launched = launchers([*window.sessions, *window.claude_for(
-        since_ms=min((t for t in leads if isinstance(t, (int, float)) and t > 0), default=None))])
+        since_ms=min((t for t in leads if isinstance(t, (int, float)) and t > 0), default=None)),
+        *(window.agy or ())])
     rows = []
     for e in inventory.job_recent:
-        busy = [s for s in e.members if _busy(status.get(s["id"]))]
         if e.key[0] == "program":
             handle = e.key[1]
             core = core_of(handle)
@@ -463,11 +823,59 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
             life = lifecycle(seals.get(core), request=(card or {}).get("seal_request"))   # Program Core's reading
             sealed = life["sealed"]
             mark = (pins.get("program:" + core) or {}).get("mark")
-            live = True if busy else False if all(value == "ok" for value in window.source_status.values()) else None
-            verdict, reason = group(card, live=live, quiet_since=(e.updated / 1000) if e.updated else None,
+            meta_info = meta_conductors.get(handle)
+            reading = meta_info["reading"] if meta_info else None
+            p_tenures = meta_info["tenures"] if meta_info else ()
+            members_by_id = {s["id"]: s for s in e.members if isinstance(s, dict) and s.get("id")}
+            if reading is not None:
+                current_sid = (reading.tenure["session"]
+                               if reading.status == ConductorStatus.LIVE and reading.tenure else None)
+                if reading.status == ConductorStatus.LIVE and reading.tenure:
+                    cid = reading.tenure["session"]
+                    number = int(reading.tenure.get("number") or 0)
+                    lead = members_by_id.get(cid) or by_id.get(cid) or {
+                        "id": cid, "backend": backend_of(cid), "time": {"updated": e.updated},
+                        "metadata": {"program": handle, "kind": "conductor", "conductor_n": number},
+                    }
+                else:
+                    newest_bound = max((t for t in p_tenures if t.get("session")),
+                                       key=lambda t: int(t.get("number") or 0), default=None)
+                    if newest_bound is not None:
+                        cid = newest_bound["session"]
+                        number = int(newest_bound.get("number") or 0)
+                        base = members_by_id.get(cid) or by_id.get(cid) or {"id": cid, "backend": backend_of(cid), "time": {}}
+                        lead = {**base, "_conductor_gone": reading.status == ConductorStatus.NOT_LIVE}
+                    else:
+                        lead = e.conductors[-1] if e.conductors else (e.members[0] if e.members else None)
+                        number = e.numbers.get(lead["id"]) if lead else None
+                retired_conductors = {t["session"] for t in p_tenures
+                                      if t.get("session") and t["session"] != current_sid}
+            else:
+                lead = e.conductors[-1] if e.conductors else (e.members[0] if e.members else None)
+                number = e.numbers.get(lead["id"]) if lead else None
+                retired_conductors = {c["id"] for c in e.conductors[:-1]}
+            retired_ids = retired_conductors | _superseded_socket_workers(e.members)
+            busy = [s for s in e.members if s["id"] not in retired_ids and _busy(status.get(s["id"]))]
+            has_agy = (any(backend_of(s.get("id")) == "antigravity" for s in e.members)
+                       or any(backend_of(t.get("session")) == "antigravity" for t in p_tenures))
+            relevant = {"opencode", "claude"}
+            if has_agy or window.source_status.get("antigravity") == "unavailable":
+                relevant.add("antigravity")
+            coverage_ok = all(window.source_status.get(b) == "ok" for b in relevant)
+            if (reading is not None and reading.status == ConductorStatus.UNKNOWN) or not coverage_ok:
+                live = None
+            elif busy:
+                live = True
+            else:
+                live = False
+            non_retired_times = [((s.get("time") or {}).get("updated") or 0)
+                                 for s in e.members if s.get("id") not in retired_ids]
+            if lead and lead.get("id") not in retired_ids:
+                non_retired_times.append(((lead.get("time") or {}).get("updated") or 0))
+            row_updated = (max(non_retired_times) if non_retired_times
+                           else (((lead or {}).get("time") or {}).get("updated") or e.updated or 0))
+            verdict, reason = group(card, live=live, quiet_since=(row_updated / 1000) if row_updated else None,
                                     sealed=life, mark=mark, pause=paused.get(core))
-            lead = e.conductors[-1] if e.conductors else (e.members[0] if e.members else None)
-            number = e.numbers.get(lead["id"]) if lead else None
             title = (card or {}).get("title") or _name(e.label)
             # Need you = stopped mid-way (halted, stuck, kept). A done program whose card still owes follow-ups
             # is finished, its Owed shown on its row: the card's own needs_you also covers those. Paused is Program
@@ -481,9 +889,10 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
             else:
                 kind = "finished"
             owed = list(((card or {}).get("owed") or {}).get("items") or [])
-            rows.append(Row(e.key, "program", handle, title, kind, reason, e.updated, busy, lead, number, e,
+            rows.append(Row(e.key, "program", handle, title, kind, reason, row_updated, busy, lead, number, e,
                             card, owed, sealed))
         else:
+            busy = [s for s in e.members if _busy(status.get(s["id"]))]
             lead = (e.leads or e.members)[0] if (e.leads or e.members) else None
             label = e.label if e.key[0] != "session" else "Session · " + brief((lead or {}).get("title"), 110)
             job = e.key[0] == "job"
@@ -501,7 +910,7 @@ def complete_rows(rows: list[Row], window: Window, *, verbose=False, show_all=Fa
     reads: an idle Conductor older than the window, or a previous one, is still found. Other rows are unchanged."""
     chained = [r.handle for r in rows if r.kind == "program" and (r.busy or (verbose and (r.group != "finished" or show_all)))]
     known = {s.get("id") for s in window.sessions}
-    extra = {s["id"]: s for s in program_sessions(chained, window.claude_for(programs=chained), window=window)
+    extra = {s["id"]: s for s in program_sessions(chained, window.claude_for(programs=chained), window.agy, window=window)
              if isinstance(s, dict) and s.get("id") and s["id"] not in known}
     if not extra:
         return rows
@@ -513,12 +922,15 @@ def complete_rows(rows: list[Row], window: Window, *, verbose=False, show_all=Fa
 
 def lead_text(row: Row, status: dict, now_ms: float) -> str:
     """'C-172 busy' · 'C-018 idle 19h' · a job's short session id and state."""
+    from engine.meta.rules import backend_of
     lead = row.lead
     if not lead:
         return "no session observed"
     sid = lead["id"]
     who = (f"C-{row.number:03d}" if isinstance(row.number, int) else "Conductor") if row.kind == "program" \
-        else sid[:11] if sid.startswith("cc-") else sid[:12]
+        else sid[:11] if backend_of(sid) == "claude" else sid[:12]
+    if lead.get("_conductor_gone"):
+        return f"{who} gone (no live Conductor)"
     state = status.get(sid)
     if _busy(state):
         return f"{who} {state}"
@@ -622,7 +1034,9 @@ def render_compact(rows: list[Row], window: Window, spec: str, *, show_all=False
             + f"{counts['finished']} finished · {counts['jobs']} Manager jobs/sessions ({counts['runningJobs']} running)"
             f" · {eastern_stamp(now_ms)}")
     lines = [head] + [f"note: {brief(n, 200)}" for n in window.notes]
-    if any(value != "ok" for value in window.source_status.values()):
+    if any(value not in ("ok", "not_offered") for value in window.source_status.values()) or (
+            window.source_status.get("antigravity") == "not_offered"
+            and any(isinstance(s, dict) and str(s.get("id") or "").startswith("agy-") for s in window.sessions)):
         lines.append("note: source coverage incomplete; counts/groups are observed only, unavailable states UNKNOWN")
     for r in selection.rows:
         if r.handle in expanded:
@@ -701,11 +1115,15 @@ def _db_messages(sid: str, types, limit: int) -> list[dict] | None:
 
 
 def newest_messages(sid: str, *, types=("assistant",), limit=SCAN) -> list[dict]:
-    """Newest-first messages on either backend: OpenCode's database (its API as fallback), the Claude transcript."""
-    if sid.startswith("cc-"):
+    """Newest-first messages across backends: Claude transcript, OpenCode SQLite/API, or [] for Antigravity."""
+    from engine.meta.rules import backend_of
+    backend = backend_of(sid)
+    if backend == "claude":
         from oc_claude_view import messages as claude_messages
         msgs = [m for m in claude_messages(sid) if not types or msg_type(m) in types]
         return list(reversed(msgs))[:limit]
+    if backend == "antigravity":
+        return []
     found = _db_messages(sid, types, limit)
     if found is not None:
         return found
@@ -973,13 +1391,14 @@ def program_block(row: Row, window: Window, *, records=None, summary=None, now_m
 
 def mark_relays(rows: list[Row]):
     """One proxy read for the view: each busy OpenCode session's relay marker (oc_relay_marker) joins its row."""
+    from engine.meta.rules import backend_of
     from oc_relay_marker import relay_marker
     from oc_running import proxy_states
-    if not any(s for r in rows for s in r.busy if not s["id"].startswith("cc-")):
+    if not any(s for r in rows for s in r.busy if backend_of(s["id"]) == "opencode"):
         return None
     proxy = proxy_states()
     for r in rows:
-        r.markers = [m for m in (relay_marker(proxy, s["id"]) for s in r.busy if not s["id"].startswith("cc-")) if m]
+        r.markers = [m for m in (relay_marker(proxy, s["id"]) for s in r.busy if backend_of(s["id"]) == "opencode") if m]
     return proxy
 
 
@@ -1073,13 +1492,14 @@ def program_reach(rows: list[Row], window: Window) -> None:
         return
     failed = []
     older = program_sessions([r.handle for r in programs], window.claude_for(programs=[r.handle for r in programs]),
-                             failed=failed)
+                             window.agy, failed=failed)
     pool = {}
     for s in [*window.sessions, *older]:
         if isinstance(s, dict) and s.get("id"):
             pool.setdefault(s["id"], s)
     groups = {e.key[1]: e for e in ViewEntries(list(pool.values())).groups.values() if e.key[0] == "program"}
-    partial = bool(failed) or window.source_status.get("claude") != "ok"
+    partial = (bool(failed) or window.source_status.get("claude") != "ok"
+               or window.source_status.get("antigravity") == "unavailable")
     for r in programs:
         entry = groups.get(r.handle)
         members = entry.members if entry else []
@@ -1228,7 +1648,11 @@ def entry_wire(row: Row, snapshot: NowSnapshot) -> dict:
 def snapshot_wire(snapshot: NowSnapshot) -> dict:
     """One UTF-8 JSON object's data; this projection performs no reads, formatting scrape or model calls."""
     sources = snapshot.window.source_status
-    missing = [name for name, status in sources.items() if status != "ok"]
+    missing = [name for name, status in sources.items() if status not in ("ok", "not_offered")]
+    if (sources.get("antigravity") == "not_offered" and "antigravity" not in missing
+            and any(isinstance(s, dict) and str(s.get("id") or "").startswith("agy-")
+                    for s in snapshot.window.sessions)):
+        missing.append("antigravity")
     history_errors = [c.error for d in snapshot.details.values() for c in d.conductors if c.error]
     usable = any(status == "ok" for status in sources.values()) or bool(snapshot.window.sessions) or any(r.card for r in snapshot.rows)
     status = "error" if snapshot.error or not usable else "partial" if missing or history_errors else "ok"
@@ -1423,8 +1847,9 @@ def rewait_line(state: str, command: str, seconds, manager: dict | None = None, 
 
 
 def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
+    from published_source import stable_entry
     runs = " ".join(f"--wait-on {run_id}" for _, run_id in pending)
-    launcher = str(Path(__file__).resolve().with_name("oc.sh"))
+    launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     return rewait_line("Still building", f"bash {launcher} view {runs}", seconds, manager)
 
 
@@ -1473,7 +1898,8 @@ async def run_now(args) -> int:
                 print(f"view: {error}")
                 return 2
             raise
-        window = Window([], {}, False, [], source_status={"opencode": "unavailable", "claude": "unavailable"})
+        window = Window([], {}, False, [], source_status={"opencode": "unavailable", "claude": "unavailable",
+                                                          "antigravity": "unavailable"})
         snapshot = NowSnapshot(time.time() * 1000, args.since or WINDOW, list(args.program or []), bool(args.all),
                                window, [], select_rows([]), {}, False, {}, [], f"NOW observation failed: {brief(error, 200)}")
     envelope = snapshot_wire(snapshot)
@@ -1494,7 +1920,4 @@ async def run_now(args) -> int:
     if unfinished:
         from oc_doorbell import normal_code
         return normal_code(2, manager is not None and envelope["status"] == "ok")
-    if any(r.group == "running" for r in snapshot.rows) and wait is None:
-        from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
-        print(wake_line("a running row's session stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))
     return 0 if envelope["status"] == "ok" else 2

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
+import html as _html
 import json
 import os
 from pathlib import Path
@@ -312,6 +313,9 @@ class SourceStore:
         self.repositories: dict[str, Path] = {str(name): Path(path) for name, path in source_repos.items()}
         self.root = Path(root)
         self._runner = runner
+        self._cache_lock = threading.Lock()
+        self._latest_cache: dict[tuple[str, str], PublishedSource] = {}
+        self._packed_refs_cache: dict[Path, tuple[tuple[int, int, int], dict[str, str]]] = {}
 
     def _checkout_for(self, repository: str) -> Path:
         if repository not in self.repositories:
@@ -342,14 +346,35 @@ class SourceStore:
         stdout = result.stdout
         return stdout if isinstance(stdout, bytes) else str(stdout).encode("utf-8")
 
-    # @beacon[
-    #   id=opc-source@select_published,
-    #   slice_labels=opc-runtime-code,opc-basic,
-    #   kind=ast,
-    #   comment=Resolves canonical refs/remotes/origin/main once (fetching origin main first when refresh=True) and materializes that commit into the runtime store; raises typed SourceError on failure without checkout or older-commit fallback.,
-    # ]
-    def select_published(self, repository: str, *, refresh: bool = False) -> PublishedSource:
+    def _read_packed_ref(self, git_dir: Path, ref_name: str) -> str | None:
+        packed_path = git_dir / "packed-refs"
+        try:
+            st = packed_path.stat()
+        except OSError:
+            return None
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        with self._cache_lock:
+            cached = self._packed_refs_cache.get(packed_path)
+            if cached is not None and cached[0] == sig:
+                return cached[1].get(ref_name)
+        try:
+            raw = packed_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        refs: dict[str, str] = {}
+        for line in raw.splitlines():
+            if not line or line[0] in ("#", "^"):
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2 and _is_hex40(parts[0]):
+                refs[parts[1].strip()] = parts[0]
+        with self._cache_lock:
+            self._packed_refs_cache[packed_path] = (sig, refs)
+        return refs.get(ref_name)
+
+    def _resolve_origin_main(self, repository: str, *, refresh: bool = False) -> str:
         checkout = self._checkout_for(repository)
+        ref_name = f"refs/remotes/{REMOTE_NAME}/{BRANCH_NAME}"
         if refresh:
             self._run_git(
                 checkout,
@@ -357,16 +382,76 @@ class SourceStore:
                 error_code="git_fetch_failed",
                 action=f"fetch {REMOTE_NAME} {BRANCH_NAME}",
             )
+        elif self._runner is subprocess.run:
+            git_dir = _git_common_dir(checkout)
+            if git_dir is not None:
+                loose_path = git_dir / "refs" / "remotes" / REMOTE_NAME / BRANCH_NAME
+                try:
+                    raw_loose = loose_path.read_text(encoding="ascii", errors="replace").strip()
+                except FileNotFoundError:
+                    packed_commit = self._read_packed_ref(git_dir, ref_name)
+                    if packed_commit is not None and _is_hex40(packed_commit):
+                        return packed_commit
+                except OSError:
+                    pass
+                else:
+                    if _is_hex40(raw_loose):
+                        return raw_loose
         raw_commit = self._run_git(
             checkout,
-            ["rev-parse", "--verify", f"refs/remotes/{REMOTE_NAME}/{BRANCH_NAME}^{{commit}}"],
+            ["rev-parse", "--verify", f"{ref_name}^{{commit}}"],
             error_code="ref_unavailable",
-            action=f"resolve refs/remotes/{REMOTE_NAME}/{BRANCH_NAME}",
+            action=f"resolve {ref_name}",
         )
         commit = raw_commit.decode("ascii", errors="replace").strip()
         if not _is_hex40(commit):
             raise SourceError("ref_unavailable", f"Resolved non-commit ref value for {repository}: {commit!r}")
+        return commit
+
+    def _cache_latest(self, repository: str, commit: str, source: PublishedSource) -> None:
+        key = (repository, commit)
+        with self._cache_lock:
+            if key in self._latest_cache:
+                self._latest_cache[key] = source
+                return
+            repo_keys = [k for k in self._latest_cache if k[0] == repository]
+            while len(repo_keys) >= 8:
+                oldest = repo_keys.pop(0)
+                self._latest_cache.pop(oldest, None)
+            self._latest_cache[key] = source
+
+    # @beacon[
+    #   id=opc-source@select_published,
+    #   slice_labels=opc-runtime-code,opc-basic,
+    #   kind=ast,
+    #   comment=Resolves canonical refs/remotes/origin/main once (fetching origin main first when refresh=True) via shared _resolve_origin_main and materializes that commit into the runtime store; raises typed SourceError on failure without checkout or older-commit fallback.,
+    # ]
+    def select_published(self, repository: str, *, refresh: bool = False) -> PublishedSource:
+        commit = self._resolve_origin_main(repository, refresh=refresh)
         return self.materialize(repository, commit)
+
+    # @beacon[
+    #   id=opc-source@latest_published,
+    #   slice_labels=opc-runtime-code,opc-basic,
+    #   kind=ast,
+    #   comment=Resolves the newest locally published refs/remotes/origin/main commit with zero fetch and zero timer via shared _resolve_origin_main, returning a ref-keyed bounded cache hit or adopting an already-materialized snapshot without Git subprocesses, or materializing lock-free outside the cache lock on a cold miss; raises SourceError without checkout or stale fallback.,
+    # ]
+    def latest_published(self, repository: str) -> PublishedSource:
+        commit = self._resolve_origin_main(repository, refresh=False)
+        key = (repository, commit)
+        with self._cache_lock:
+            cached = self._latest_cache.get(key)
+        if cached is not None and (cached.root / MANIFEST_NAME).is_file():
+            return cached
+        target = self.root / repository / commit
+        existing = _read_manifest(target, expected_repo=repository, expected_commit=commit)
+        if existing is not None:
+            resolved_source = _source_from_dict(existing)
+            self._cache_latest(repository, commit, resolved_source)
+            return resolved_source
+        published = self.materialize(repository, commit)
+        self._cache_latest(repository, commit, published)
+        return published
 
     def _blob_path(self, oid: str, git_mode: str) -> Path:
         suffix, _ = _mode_suffix(git_mode)
@@ -614,6 +699,12 @@ class SourceStore:
         return target.resolve()
 
 
+# @beacon[
+#   id=opc-source@identity_from_file,
+#   slice_labels=opc-runtime-code,
+#   kind=ast,
+#   comment=Walks upward from a file path inside a materialized runtime snapshot and returns its validated .published-source.json identity dict, or None outside a published snapshot.,
+# ]
 def identity_from_file(path: str | Path) -> dict[str, Any] | None:
     """Return the validated published-source dict for a path inside a materialized snapshot, else None."""
     try:
@@ -636,6 +727,33 @@ def commit_from_cmdline(argv: Sequence[str]) -> str | None:
         match = _CMDLINE_RUNTIME_RE.search(arg) or _CMDLINE_ROOT_INSTALL_RE.search(arg)
         if match:
             return match.group(1)
+    return None
+
+
+def _git_common_dir(checkout: Path) -> Path | None:
+    """Resolve the canonical .git common directory for a checkout or linked worktree in pure Python."""
+    dot_git = checkout / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            raw = dot_git.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in raw.splitlines():
+            if line.startswith("gitdir:"):
+                gitdir_raw = line.partition(":")[2].strip()
+                gitdir = Path(gitdir_raw)
+                if not gitdir.is_absolute():
+                    gitdir = (checkout / gitdir).resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    try:
+                        rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                        return (gitdir / rel).resolve()
+                    except OSError:
+                        return None
+                return gitdir
     return None
 
 
@@ -709,6 +827,38 @@ def stable_entry(relative_path: str, *, origin: str | Path) -> Path:
     if not relative_path:
         return base
     return base / relative_path
+
+
+_DEFAULT_STORES_LOCK = threading.Lock()
+_DEFAULT_STORES: dict[tuple[str, Path, Path], SourceStore] = {}
+
+
+# @beacon[
+#   id=opc-source@latest_published_root,
+#   slice_labels=opc-runtime-code,opc-basic,
+#   kind=ast,
+#   comment=Single-parameter use-time root resolver for non-App Python readers: inside a bound published snapshot, derives its runtime store and returns SourceStore.latest_published(repo).root with zero checkout or startup fallback (propagating SourceError loudly); in an unbound checkout/worktree (tests), walks up to the checkout root.,
+# ]
+def latest_published_root(origin: str | Path) -> Path:
+    """Return the newest locally published snapshot root for a bound reader, or the checkout root when unbound."""
+    ident = identity_from_file(origin)
+    if ident is not None:
+        repo = str(ident["repository"])
+        checkout = Path(ident["checkout"]).resolve()
+        store_root = Path(ident["root"]).resolve().parent.parent
+        store_key = (repo, checkout, store_root)
+        with _DEFAULT_STORES_LOCK:
+            store = _DEFAULT_STORES.get(store_key)
+            if store is None:
+                store = SourceStore({repo: checkout}, root=store_root)
+                _DEFAULT_STORES[store_key] = store
+        return store.latest_published(repo).root
+    origin_path = Path(origin).resolve()
+    origin_dir = origin_path if origin_path.is_dir() else origin_path.parent
+    for candidate in (origin_dir, *origin_dir.parents):
+        if (candidate / ".git").exists() or (candidate / "scripts" / "oc.sh").is_file():
+            return candidate
+    return origin_dir.parent if origin_dir.name == "scripts" else origin_dir
 
 
 def _rewrite_asset_url(url: str, companion_commit: str, nexus_commit: str) -> str | None:
@@ -788,9 +938,15 @@ def _link_rel_is_source_asset(tag: str) -> bool:
 #   id=opc-source@asset_document,
 #   slice_labels=opc-runtime-code,opc-pane,
 #   kind=ast,
-#   comment=Stamps 40-hex companion and NEXUS commit meta tags into served Manager App HTML and rewrites source-bearing script/stylesheet/manifest URLs to /src/companion/<commit>/ and /src/nexus/<commit>/ without altering API, file or navigation links.,
+#   comment=Stamps 40-hex companion and NEXUS commit meta tags (plus optional escaped extra_meta tags such as restart-required notices) into served Manager App HTML and rewrites source-bearing script/stylesheet/manifest URLs to /src/companion/<commit>/ and /src/nexus/<commit>/ without altering API, file or navigation links.,
 # ]
-def asset_document(html: bytes, companion: dict[str, Any], renderer: dict[str, Any]) -> bytes:
+def asset_document(
+    html: bytes,
+    companion: dict[str, Any],
+    renderer: dict[str, Any],
+    *,
+    extra_meta: dict[str, str] | None = None,
+) -> bytes:
     if not isinstance(companion, dict) or not isinstance(renderer, dict):
         raise ValueError("asset_document requires companion and renderer source dicts")
     companion_commit = companion.get("commit")
@@ -813,10 +969,16 @@ def asset_document(html: bytes, companion: dict[str, Any], renderer: dict[str, A
 
     rewritten = _HTML_TOKEN_RE.sub(_replace_token, text)
 
-    meta_block = (
-        f'\n  <meta name="opc-companion-commit" content="{companion_commit}">'
-        f'\n  <meta name="opc-nexus-commit" content="{nexus_commit}">'
-    )
+    meta_lines = [
+        f'\n  <meta name="opc-companion-commit" content="{companion_commit}">',
+        f'\n  <meta name="opc-nexus-commit" content="{nexus_commit}">',
+    ]
+    if extra_meta:
+        for meta_name, meta_value in extra_meta.items():
+            safe_name = _html.escape(str(meta_name), quote=True)
+            safe_value = _html.escape(str(meta_value), quote=True)
+            meta_lines.append(f'\n  <meta name="{safe_name}" content="{safe_value}">')
+    meta_block = "".join(meta_lines)
     injected = False
 
     def _inject_head(match: re.Match[str]) -> str:

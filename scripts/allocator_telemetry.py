@@ -989,8 +989,10 @@ def derive_demand_language(db):
     # Capture the actual two SQL texts from their owner rather than maintaining
     # copies that could drift. Other reader queries and fits are recorded too.
     queries = re.findall(r'"""(.*?)"""', inspect.getsource(_rows), re.S)
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
-                                     text=True).strip()
+    # A published runtime snapshot is not a Git checkout: its folder name is the commit.
+    from published_source import commit_from_cmdline
+    commit = commit_from_cmdline([str(Path(__file__).resolve())]) or subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True).strip()
     return {"schema": "allocator-demand-derivation/1", "since": definition["since"],
             "until": definition["until"], "code_commit": commit, "definition": definition,
             "queries": {"rows": [q.strip() for q in queries],

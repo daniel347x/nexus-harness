@@ -7,9 +7,9 @@ from typing import Callable
 
 # @beacon[
 #   id=memory-seats@start_seat,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Start a memory or daily-engine background seat from its doctrine and native context with explicit model effort target and preallocated identity (and optional first-input message_uuid); refuse Neon before reading doctrine minting an identity or calling the backend.,
+#   comment=Start a memory or daily-engine background seat from agents/memory/<kind>.md (resolved via published_source.latest_published_root(__file__) when repo_root is omitted) and native context with explicit model effort target and preallocated identity (and optional first-input message_uuid); refuse Neon before reading doctrine minting an identity or calling the backend.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
                model: str, effort: str, context_target: float, extra_labels: dict | None = None,
@@ -36,7 +36,11 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
         launch_choice = oc_claude.claude_launch_choice if launch_choice is None else launch_choice
     from claude_headless.context import RUNTIME
 
-    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    if repo_root is not None:
+        root = Path(repo_root)
+    else:
+        from published_source import latest_published_root
+        root = latest_published_root(__file__)
     system = (root / "agents" / "memory" / f"{kind}.md").read_text(encoding="utf-8")
     system += "\n\n---\n\n" + RUNTIME
     eid = new_execution_id()

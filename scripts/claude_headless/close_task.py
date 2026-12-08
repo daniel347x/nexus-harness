@@ -28,7 +28,8 @@ def served(host):
 
 async def _after_serve(owner, session):
     host = getattr(session, 'host', getattr(owner, 'host', owner))
-    if hasattr(host, 'server') and host.server is None:
+    if ((getattr(session, 'adopted', False) or session.record.get('close_pending'))
+            and hasattr(host, 'server') and host.server is None):
         event = getattr(host, '_lifecycle_served', None)
         if event is None:
             event = host._lifecycle_served = asyncio.Event()

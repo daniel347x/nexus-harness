@@ -20,15 +20,15 @@ from ..door import Door
 from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep, Store,
                      step_retention_delete)
 from . import address, clock, duties, handover, health as _health, policy, queue, recover, tenures
-from .address import Delivery, Resolved, Unheld
+from .address import Delivery, Resolved, ResolveStatus, Unheld
 from .clock import Refused
 from .handover import Handover
 from .health import Health
 from .roles import ELECT_FALLBACK, Roles, load
 from .tenures import Hold, HandoverConflict, Tenure
 
-__all__ = ["Seats", "Tenure", "Hold", "HandoverConflict", "Handover", "Health", "Delivery", "Resolved", "Unheld",
-           "Refused", "Roles", "load"]
+__all__ = ["Seats", "Tenure", "Hold", "HandoverConflict", "Handover", "Health", "Delivery", "Resolved",
+           "ResolveStatus", "Unheld", "Refused", "Roles", "load"]
 KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries and findings leave the store after this
 
 
@@ -60,9 +60,11 @@ class Seats:
             return tenures.holder(self.store, self.roles, through)
         return found
 
-    def resolve(self, address_: str, *, inbox_health: str | None = None) -> Resolved:
-        """What an address names now: a role and its holder (with the redirection line), or a program's handle."""
-        return address.resolve(self, address_, inbox_health=inbox_health)
+    def resolve(self, address_: str, *, meta=None, fresh: bool = False, index_only: bool = False,
+                inbox_health: str | None = None, fallback_program: str | None = None) -> Resolved:
+        """Resolve any address (standing role, program, socket, or session) through the unified engine resolver."""
+        return address.resolve(self, address_, meta=meta, fresh=fresh, index_only=index_only,
+                               inbox_health=inbox_health, fallback_program=fallback_program)
 
     def deliver(self, address_: str, text: str, *, label, key: str | None = None, when: str = "now",
                 sender: str | None = None, kind: str | None = None) -> Delivery:
