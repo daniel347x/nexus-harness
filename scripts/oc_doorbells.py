@@ -161,7 +161,7 @@ def related_claude(call, records, bells, registry=(), now=None):
 
     def conductor(r):
         kind = labels(r).get("kind")
-        return (kind != "fork" and not has_trait(kind, "is_fork")
+        return (not has_trait(kind, "is_fork")
                 and (kind == "conductor" or r.get("role") == "conductor"))
 
     now = time.time() if now is None else now
@@ -742,7 +742,7 @@ def opencode_live_forks(managers, sessions, now=None):
 #   id=oc-doorbells@started_sessions,
 #   slice_labels=opc-basic,opc-manager,
 #   kind=ast,
-#   comment=List live registered Manager forks and historical fork rows with the same re-arm semantics and provenance scope; only non-fork Conductors establish launched programs or successors. Existing liveness and quick-seat rules stay unchanged.,
+#   comment=List live registered Manager forks and historical fork rows with the same re-arm semantics and provenance scope; registered forks never establish Conductor programs or successors through inherited roles. Existing legacy liveness and quick-seat rules stay unchanged.,
 # ]
 def started_sessions(sessions, managers, numbers, active, live_forks, all_managers=False, label_scope=False,
                      unknown=(), now=None):
@@ -754,8 +754,7 @@ def started_sessions(sessions, managers, numbers, active, live_forks, all_manage
     programs, launched = {}, launched_by(sessions)
     for s in sessions:
         md = s.get("metadata") or {}
-        if (md.get("launched_by") in forks and md.get("kind") != "fork"
-                and not has_trait(md.get("kind"), "is_fork")
+        if (md.get("launched_by") in forks and not has_trait(md.get("kind"), "is_fork")
                 and (md.get("kind") == "conductor" or s.get("role") == "conductor")):
             root = md.get("program") or md.get("program_core")
             if root:
@@ -777,7 +776,7 @@ def started_sessions(sessions, managers, numbers, active, live_forks, all_manage
         if sid in forks:
             kind = "forklift" if sid in launched else "fork"
             via = md.get("forked_from") or f"Manager-Session-{md.get('manager_session')} stamp"
-        elif (md.get("kind") != "fork" and not has_trait(md.get("kind"), "is_fork")
+        elif (not has_trait(md.get("kind"), "is_fork")
               and (md.get("kind") == "conductor" or s.get("role") == "conductor") and key in programs):
             kind, via = ("quick program" if md.get("quick_program") else "full program"), programs[key]
         elif (md.get("quick") and md.get("kind") == "seat" and not root
@@ -810,11 +809,11 @@ def covered(bell, session, sessions):
 
 
 def launched_by(sessions) -> set:
-    """Every session a non-fork Conductor in this listing names as its `launched_by` (contract [ap:NO3P6I] §2.2),
-    joined over sessions already held: a fork outside it needs no host lookup. Inherited roles never promote forks."""
+    """Every session a Conductor in this listing names as its `launched_by` (contract [ap:NO3P6I] §2.2), joined over
+    sessions already held. Registered forks never inherit holder roles; historical fallback behavior is unchanged."""
     return {md["launched_by"] for s in sessions
             if (md := s.get("metadata") or {}).get("launched_by")
-            and md.get("kind") != "fork" and not has_trait(md.get("kind"), "is_fork")
+            and not has_trait(md.get("kind"), "is_fork")
             and (md.get("kind") == "conductor" or s.get("role") == "conductor")}
 
 

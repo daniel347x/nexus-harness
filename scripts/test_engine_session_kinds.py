@@ -504,13 +504,15 @@ def test_doorbell_related_records_do_not_follow_a_conductor_fork(monkeypatch):
     assert asked == [{"ids": []}, {"programs": ["[ap:PROG01]"]}, {"ids": ["cc-launcher"]}]
 
 
-@pytest.mark.parametrize("kind", ["manager_fork", "conductor_fork", "seat_fork", "fork"])
+@pytest.mark.parametrize("kind", ["manager_fork", "conductor_fork", "seat_fork"])
 def test_running_fork_kind_wins_over_inherited_agent_and_binding(kind):
     import oc_running
     session = {"id": "ses_fork", "agent": "conductor", "metadata": {"kind": kind}}
     for bindings in ({}, {"ses_fork": 1}):
         inventory = SimpleNamespace(owners=SimpleNamespace(bindings=bindings))
         assert oc_running.session_role(inventory, "ses_fork", session) == kind
+        legacy = {**session, "metadata": {"kind": "fork"}}
+        assert oc_running.session_role(inventory, "ses_fork", legacy) == ("conductor" if bindings else "fork")
 
 
 def test_kimi_registered_forks_keep_legacy_holder_exclusion():
