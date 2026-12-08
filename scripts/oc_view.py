@@ -1947,7 +1947,7 @@ def route_find(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: list
     sys.exit(run_find(args))
 
 
-HISTORY_FLAGS = {"--asked": {"--since", "--limit", "--json"}, "--answer": {"--json", "--keep-under"}}
+HISTORY_FLAGS = {"--asked": {"--since", "--limit", "--all", "--json"}, "--answer": {"--json", "--keep-under"}}
 KEEP_UNDER = re.compile(r"\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8,32}")
 
 
@@ -1983,7 +1983,8 @@ def route_history(ap: argparse.ArgumentParser, args: argparse.Namespace, argv: l
             since = since_epoch(args.since)
         except ValueError as error:
             ap.error(str(error))
-    sys.exit(show_asked(args.program[0], since=since, limit=args.limit, json_mode=args.json))
+    limit = 0 if args.all else args.limit
+    sys.exit(show_asked(args.program[0], since=since, limit=limit, json_mode=args.json))
 
 
 BOOM_SEAT_LAUNCHERS = ("oc_view.answer", "oc_view.research")   # the boom's own seats: the answering agent, the gatherer
@@ -2120,7 +2121,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--asked", action="store_true", help="list stored questions for one program (free)")
     ap.add_argument("--answer", metavar="RUN", default=None,
                     help="print stored question and answer verbatim (free)")
-    ap.add_argument("--limit", metavar="N", type=int, default=None, help="--asked row limit (default 30; 0 all)")
+    ap.add_argument("--limit", metavar="N", type=int, default=None, help="--asked row limit (default 10; 0 or --all)")
     ap.add_argument("--keep-under", metavar="HANDLE", action="append", default=None,
                     help="save 🧾 Answer node under HANDLE (repeatable)")
     ap.add_argument("--prompt-author", action="store_true",

@@ -320,3 +320,47 @@ def test_running_and_recent_lean_rows_dedupe_and_recent_defaults_to_15(monkeypat
     out_recent = buf.getvalue()
     assert rc == 0 and "RECENT · 15 of 20 logical entries" in out_recent
     assert "+5 more older entries · --recent N" in out_recent
+
+
+def test_asked_defaults_to_10_uses_cap_line_and_preserves_json_and_limit_zero(tmp_path, capsys):
+    import oc_view_cache as C
+    import oc_view_run as VR
+
+    prog_uuid = "11111111-2222-4333-8444-555555555555"
+    handle = "[ap:ASK001]"
+    cache = C.Cache(prog_uuid, tmp_path / "v2", tmp_path / "scratch")
+    cache.save_program({"handle": handle, "aliases": [handle]})
+    long_q = "How does the bounded question history work across deltas and refreshes? " * 4
+    for i in range(15):
+        rec = C.question_record(
+            record=f"run{i:05d}", program=prog_uuid, key=f"k{i}",
+            question=f"Q{i:02d}: {long_q}", answer=f"Answer {i}",
+            asked_at=1_790_000_000 + i * 60, answered_at=1_790_000_030 + i * 60,
+            asker={"kind": "conductor", "session": "cc-d8def216-1888-4cb8-ad8b", "own": True},
+        )
+        cache.save_question(rec)
+
+    assert VR.show_asked(handle, root=tmp_path / "v2") == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f"15 stored questions about {handle}, newest first (the newest 10):"
+    assert len(lines) == 12  # header + 10 rows + cap_line
+    assert lines[1].startswith("run00014 · ")
+    assert lines[10].startswith("run00005 · ")
+    assert "cc-d8def216" not in lines[1]
+    assert "· conductor own ·" in lines[1]
+    # Question preview is capped at 100 chars (+ quotes + ellipsis)
+    quoted = lines[1].split(' · "')[1].split('" · ')[0]
+    assert quoted.endswith("…") and len(quoted) == 101
+    assert lines[-1] == "+5 more older · --all"
+
+    # --limit 0 / --all shows all 15 without cap_line
+    assert VR.show_asked(handle, limit=0, root=tmp_path / "v2") == 0
+    all_lines = capsys.readouterr().out.splitlines()
+    assert len(all_lines) == 16 and "+5 more" not in "\n".join(all_lines)
+
+    # --limit 0 --json (boom_bridge.py contract) keeps all 15 records with full asker.session untouched
+    assert VR.show_asked(handle, limit=0, json_mode=True, root=tmp_path / "v2") == 0
+    wire = json.loads(capsys.readouterr().out)
+    assert len(wire) == 15 and wire[0]["runId"] == "run00014"
+    assert wire[0]["asker"]["session"] == "cc-d8def216-1888-4cb8-ad8b"
+    assert all("answer" not in r for r in wire)

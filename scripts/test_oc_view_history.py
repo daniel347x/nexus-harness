@@ -209,8 +209,8 @@ def test_the_asked_row_the_node_title_and_its_note_have_the_contract_s_form():
     record = C.question_record(record="0123abcd" * 4, program=PROGRAM, key="k", question=question, answer="A" * 8_400,
                                asked_at=1_790_000_000, answered_at=1_790_000_100,
                                asker={"kind": "prompt_author", "session": "cc-ffcb1f15-c03c-4377", "own": True})
-    cropped = " ".join(question.split())[:160]
-    assert C.asked_row(record) == (f'{"0123abcd" * 4} · 2026-09-21 14:15Z · prompt_author own cc-ffcb1f15- · '
+    cropped = " ".join(question.split())[:100]
+    assert C.asked_row(record) == (f'{"0123abcd" * 4} · 2026-09-21 14:15Z · prompt_author own · '
                                    f'"{cropped}…" · 8.4K · no node')
     record["nodes"] = [{"parent": "[ap:SOCKET]", "ap": "[ap:ANS001]"}]
     assert C.asked_row(record).endswith(" · 8.4K · [ap:ANS001]")
@@ -322,7 +322,7 @@ def test_asked_lists_the_records_newest_first_and_json_leaves_the_answers_out(ca
     assert [line.split(" · ")[0] for line in lines[1:]] == ["run00002", "run00001", "run00000"]
     assert R.show_asked(HANDLE, root=cache.directory.parent, limit=2) == 0
     out = capsys.readouterr().out
-    assert "(the newest 2)" in out and "… 1 older: --limit 0 lists every one" in out
+    assert "(the newest 2)" in out and "+1 more older · --all" in out
     assert R.show_asked(HANDLE, root=cache.directory.parent, json_mode=True, since=9001) == 0
     rows = json.loads(capsys.readouterr().out)
     assert [row["runId"] for row in rows] == ["run00002", "run00001"] and all("answer" not in row for row in rows)
@@ -366,12 +366,14 @@ def test_asked_and_answer_route_without_any_build_and_standalone_is_never_refuse
     monkeypatch.setattr(R, "show_asked", lambda handle, **kw: seen.append(("asked", handle, kw)) or 0)
     monkeypatch.setattr(R, "show_answer", lambda run_id, **kw: seen.append(("answer", run_id, kw)) or 0)
     for argv in (["[ap:PROGRM]", "--asked", "--since", "7d", "--limit", "5", "--json", "--standalone"],
-                 ["--answer", "run00001", "--keep-under", "[ap:SOCKT1]"]):
+                 ["--answer", "run00001", "--keep-under", "[ap:SOCKT1]"],
+                 ["[ap:PROGRM]", "--asked", "--all"]):
         with pytest.raises(SystemExit) as raised:
             V.main(argv)
         assert raised.value.code == 0
     assert seen[0][0:2] == ("asked", "[ap:PROGRM]") and seen[0][2]["limit"] == 5 and seen[0][2]["json_mode"] is True
     assert seen[1] == ("answer", "run00001", {"program": None, "keep_under": ["[ap:SOCKT1]"], "json_mode": False})
+    assert seen[2][0:2] == ("asked", "[ap:PROGRM]") and seen[2][2]["limit"] == 0 and seen[2][2]["json_mode"] is False
     assert "--standalone is ignored" in capsys.readouterr().err
     for argv in (["[ap:PROGRM]", "--asked", "--hint", "Q"], ["--answer", "run00001", "--refresh"], ["--asked"],
                  ["[ap:PROGRM]", "-v", "--keep-under", "[ap:SOCKT1]"], ["--answer", "r1", "--keep-under", "not a handle"]):

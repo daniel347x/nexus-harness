@@ -662,8 +662,8 @@ runtime, program, own}`: `kind` is `oc_managers.caller_identity` on the receipt'
 `--prompt-author`; `own` when the asker's program is this one. Entries stored before the history are backfilled once,
 on a program's first history read and by every sweep before an entry can go (legacy asker: `prompt_author` when
 marked, else `manager`). `Cache.questions(since, limit)` reads them, newest first. Looking is free (no build, no model,
-no Workflowy write): **`oc.sh view "[ap:PROG]" --asked [--since 7d|ISO] [--limit N] [--json]`** lists them, 30 by
-default, one row each: `‹run› · ‹YYYY-MM-DD HH:MM›Z · ‹kind›[ own] ‹session, 12› · "‹question, 160›" · ‹size› ·
+no Workflowy write): **`oc.sh view "[ap:PROG]" --asked [--since 7d|ISO] [--limit N | --all] [--json]`** lists them, 10 by
+default (`--all` or `--limit 0` for every one; `+N more older · --all` when capped), one row each: `‹run› · ‹YYYY-MM-DD HH:MM›Z · ‹kind›[ own] · "‹question, 100›" · ‹size› ·
 ‹[ap:node] | no node›` (`--json`: the records without their answers); **`oc.sh view --answer RUN [--json]`** prints one
 word for word (a header, `Question:`, `Answer:`; over 400 lines, its head and tail and where the whole text is; an
 unknown run: exit 1, one line). **The answer node** `🧾 Answer · ‹run› · ‹the question's first words›` (its note: the
