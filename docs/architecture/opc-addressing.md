@@ -115,6 +115,11 @@ flowchart TD
 ```
 
 `Room.open` uses `Store.reader()` without migration or a write transaction.
+Index-only program resolution also reads the local seal ledger, never Workflowy,
+runtime IPC or History, so a sealed program has no live holder and a local reopen
+is visible immediately. `oc.sh room --fresh` refreshes source-backed questions;
+the strictly indexed `sessions`, `tenures` and `changes` verbs reject it with
+`invalid_argument` and exit 2 rather than silently serving stale rows.
 `Room.program`, `sessions`, `tenures`, `socket` and `turns` default to 20 rows and
 accept larger explicit limits with cursors. `Room.changes` follows event IDs with
 default 100 and a retention `reset` flag. Turns use only the existing three-runtime

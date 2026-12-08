@@ -322,12 +322,14 @@ def test_meta_index_only_does_zero_feed_io_and_default_cold_adopts_unindexed():
     feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
     meta.step(T0)
 
-    # Replace every feed method with a failing spy, including the seal and History readers.
+    # Every external feed fails; the local seal ledger remains allowed by the index-only contract.
     class SpyFeed:
         def __init__(self, name):
             self.name = name
 
         def __getattr__(self, attr):
+            if self.name == "records" and attr == "seal":
+                return lambda handle: None
             raise AssertionError(f"index_only=True touched feed {self.name}.{attr}")
 
     spy_meta = Meta(
@@ -369,6 +371,52 @@ def test_w1_resolved_holder_fields_are_additive_defaults():
     assert resolved.holder_state is resolved.holder_phase is resolved.holder_state_at is None
     assert resolved.holder_state_source is resolved.end_reason is None
     assert resolved.status == addr_mod.ResolveStatus.UNRESOLVED
+
+
+def wo1_sealed_env(monkeypatch, *, state, outcome):
+    """An indexed last Conductor and the production local seal adapter; every external read is a failing spy."""
+    import oc_seal_ledger
+    from engine.meta.feeds import WorkflowyRecords
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    c = make_card1(COND1, program=PROG, role="conductor", lifetime_class="conductor",
+                   owner_gone=state == "closed")
+    store = make_meta_store(sessions=[c], programs=[
+        {"handle": PROG, "name": "Sealed program", "kind": "full", "records": {"seal": "[ap:SEAL01]"}}],
+        tenures=[{"program": PROG, "number": 1, "session": COND1}], now=T0, heartbeat_at=T0)
+    assert index.session(store, COND1)["state"] == state
+    seals = {"PROG01": {"outcome": outcome, "seal": "[ap:SEAL01]", "sealed_at": T0 * 1000}}
+    monkeypatch.setattr(oc_seal_ledger, "latest", lambda: seals)
+    external = []
+
+    class NoExternalIO:
+        def __init__(self, name):
+            self.name = name
+
+        def __getattr__(self, method):
+            external.append(f"{self.name}.{method}")
+            raise AssertionError(f"unexpected external read: {self.name}.{method}")
+
+    records = NoExternalIO("records")
+    records.seal = WorkflowyRecords().seal
+    feeds = {name: NoExternalIO(name) for name in (
+        "claude", "opencode", "antigravity", "journal", "history")}
+    seats = Seats(store)
+    meta = Meta(store, seats, feeds={**feeds, "records": records}, clock=lambda: T0)
+    return store, seats, meta, seals, external
+
+
+@pytest.mark.parametrize("state", ["open", "closed"])
+@pytest.mark.parametrize("outcome", ["completed", "stopped"])
+def test_wo1_index_only_resolver_keeps_sealed_and_observes_local_reopen(monkeypatch, state, outcome):
+    store, seats, meta, seals, external = wo1_sealed_env(monkeypatch, state=state, outcome=outcome)
+    sealed = seats.resolve(f"program:{PROG}", meta=meta, index_only=True)
+    assert sealed.status == addr_mod.ResolveStatus.SEALED and sealed.session is None
+    seals["PROG01"]["state"] = "reopened"
+    reopened = seats.resolve(f"program:{PROG}", meta=meta, index_only=True)
+    assert reopened.status == addr_mod.ResolveStatus.LIVE and reopened.session == COND1
+    assert reopened.holder_state == state
+    assert index.session(store, COND1)["state"] == state
+    assert external == []
 
 
 @pytest.mark.parametrize("phase,forgotten,want", [("starting", False, "starting"),
@@ -434,6 +482,7 @@ def test_w1_quiet_v5_backfill_resolves_closed_conductor_without_backend_io():
         def __getattr__(self, name):
             raise AssertionError(f"index-only read touched {name}")
     meta._feeds = {k: NoFeed() for k in feeds}
+    meta._feeds["records"].seal = feeds["records"].seal  # The local ledger is part of an index-only read.
     result = seats.resolve(f"program:{PROG}", meta=meta, index_only=True)
     assert result.status == addr_mod.ResolveStatus.LIVE and result.session == COND1
     assert result.holder_state == "closed" and result.holder_state_at == T0 - 10

@@ -290,6 +290,8 @@ class ProgramView:
     # at}}, times in epoch seconds; while in force status reads paused and it adds underlying, the status the same
     # facts give unpaused (a halted one keeps its question in view). Read, never stored
     pause: dict | None = None
+    # Optional same-snapshot member details for program(sessions=True); members keeps its legacy session-ID tuple.
+    session_views: tuple[SessionView, ...] = ()
 
 
 @dataclass(frozen=True)

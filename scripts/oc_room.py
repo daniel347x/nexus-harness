@@ -59,10 +59,12 @@ def dispatch(room, args):
     fresh, indexed = a.get("fresh", False), a.get("index_only", False)
     if fresh and indexed:
         raise ValueError("fresh and index_only are mutually exclusive")
+    if fresh and verb in ("sessions", "tenures", "changes"):
+        raise ValueError(f"--fresh is not supported for the index-only {verb} query")
     modes = {"fresh": fresh, "index_only": indexed}
     page = {"limit": a.get("limit", 100 if verb == "changes" else 20), "cursor": a.get("cursor")}
     if verb == "me":
-        return room.me(index_only=not fresh)
+        return room.me(fresh=fresh, index_only=not fresh)
     if verb == "resolve":
         return room.resolve(a["target"], fallback_program=a["fallback_program"], **modes)
     if verb == "program":
@@ -76,7 +78,7 @@ def dispatch(room, args):
         return room.session(a["target"], **modes)
     if verb == "sessions":
         return room.sessions(**{k: a[k] for k in ("running", "program", "kind", "state", "lifetime_class", "backend")},
-                             index_only=not fresh, **page)
+                             **page)
     if verb == "socket":
         return room.socket(a["target"], **page, **modes)
     if verb == "turns":
@@ -164,10 +166,10 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,
 #   kind=ast,
-#   comment=Ten read-only Room CLI verbs with compact rows or the uniform JSON envelope, explicit stale warnings, entity pages of 20 and event pages of 100 with unrestricted larger limits. Closed holders print resumable, UNKNOWN exits 5, missing copies exit 1 or 5, and invalid arguments exit 2. The existing oc.sh auto-dispatch needs no change.,
+#   comment=Ten read-only Room CLI verbs with compact rows or the uniform JSON envelope and explicit stale warnings. Fresh reaches source-backed queries including me; strictly indexed sessions, tenures and changes reject fresh with invalid_argument exit 2. Turns always use the source copy reader. Closed holders print resumable, UNKNOWN exits 5, and the existing oc.sh auto-dispatch needs no change.,
 # ]
 def main(argv=None):
-    """Parse one question, open only a reader, render its answer, and close that reader."""
+    """Parse one question, honor source freshness or reject unsupported fresh mode, and close the store reader."""
     argv = list(sys.argv[1:] if argv is None else argv)
     room, verb, as_json = None, "room", "--json" in argv
     try:

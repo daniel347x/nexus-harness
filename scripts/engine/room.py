@@ -95,7 +95,7 @@ def _session_data(view):
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,
 #   kind=ast,
-#   comment=Read-only facade over Meta views and index queries, Seats resolution, and the sole conversation copy reader. Ten compact questions carry coverage and stale reasons; entity pages default to 20 with unrestricted explicit limits, event tails to 100. Closed holders are resumable, unknown is never live, and unread turn copies fail explicitly.,
+#   comment=Read-only facade over Meta views and index queries, Seats resolution, and the sole conversation copy reader. Program member pages preserve Meta's cold and History snapshots; concrete state filters exclude unread cards and feeds while scanning to fill pages. Me supports fresh reads, sessions is strictly indexed, entity pages default to 20 and event tails to 100 without explicit limit ceilings.,
 # ]
 class Room:
     """One answer shape for existing facts, with no writer, migration or resident machinery."""
@@ -145,13 +145,16 @@ class Room:
             + " ORDER BY number DESC", args)]
 
     @_query
-    def me(self, *, env=None, index_only: bool = True) -> dict:
+    def me(self, *, env=None, fresh: bool = False, index_only: bool | None = None) -> dict:
+        """Read the caller from the index by default, or from its source when fresh is explicitly requested."""
+        index_only = not fresh if index_only is None else index_only
+        _modes(fresh, index_only)
         sid = (calling_session() if env is None else
                next((env.get(k) for k in ("CC_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_EXECUTION_ID",
                                           "OPENCODE_SESSION_ID") if env.get(k)), None))
         if not sid:
             return self._answer(error=("not_found", "this process names no calling session"))
-        answer = self.session(sid, index_only=index_only)
+        answer = self.session(sid, fresh=fresh, index_only=index_only)
         if answer["data"] is None:
             return answer
         s = answer["data"]
@@ -212,7 +215,7 @@ class Room:
         _modes(fresh, index_only)
         _limit(limit)
         p = _handle(handle)
-        view = self.meta.program(p, fresh=fresh, index_only=index_only)
+        view = self.meta.program(p, fresh=fresh, index_only=index_only, sessions=sessions)
         reading = rules.acting_conductor(view)
         latest = max((t for t in view.tenures if t.get("session")),
                      key=lambda t: int(t.get("number") or 0), default={})
@@ -229,23 +232,21 @@ class Room:
                 "counts": {"sessions": len(view.members), "tenures": len(view.tenures), "open_legs": len(view.running)}}
         items, more, next_cursor, session_stale = None, False, None, []
         if sessions:
-            if fresh or include_history:
-                # Fresh membership and History-ended tenures are Meta's, not a second discovery walk.
+            if fresh or include_history or (
+                    not index_only and coverage_state(view.coverage.get("index")) == "not_indexed"):
+                # Meta already read these rows, including cold members and History-pruned workers.
                 rows = []
-                bound = {t["session"]: t for t in view.tenures if t.get("session")}
-                for sid in view.members:
-                    try:
-                        s = self.meta.session(sid, fresh=fresh, index_only=index_only)
-                    except NoSuchSession:
-                        s = self.meta.session(sid, index_only=True)
+                for s in view.session_views:
+                    if fresh and s.end_reason != "trimmed":
+                        # A linked indexed member may not be in a backend's program selection. Preserve the
+                        # explicit fresh read for it, but never ask a live backend to rediscover a History prune.
+                        try:
+                            s = self.meta.session(s.id, fresh=True)
+                        except NoSuchSession:
+                            s = self.meta.session(s.id, index_only=True)
                     r = {**_session_data(s), "program": p}
-                    t = bound.get(sid) or {}
-                    if include_history and r["state"] == "unknown" and t.get("lifecycle_state") == "ended":
-                        r.update(state="ended", phase=t.get("phase") or "unknown",
-                                 end_reason=t.get("end_reason"), state_at=t.get("state_at"),
-                                 state_source=t.get("state_source"), created=t.get("since"), recency=t.get("since"))
                     if r["state"] == "unknown":
-                        session_stale.append(f"{sid}: session lifecycle is unknown")
+                        session_stale.append(f"{s.id}: session lifecycle is unknown")
                     rows.append(r)
                 rows.sort(key=lambda r: (r.get("recency") or r.get("created") or 0, r["id"]), reverse=True)
                 if state is not None:
@@ -258,7 +259,7 @@ class Room:
                     r = items[-1]
                     next_cursor = _cursor(f"program:{p}", [r.get("recency") or r.get("created") or 0, r["id"]])
             else:
-                page = self.sessions(program=p, state=state, limit=limit, cursor=cursor, index_only=True)
+                page = self.sessions(program=p, state=state, limit=limit, cursor=cursor)
                 if not page["ok"]:
                     return page
                 items, more, next_cursor = page["items"], page["has_more"], page["next_cursor"]
@@ -341,7 +342,8 @@ class Room:
     @_query
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
                  state: str | None = None, lifetime_class: str | None = None, backend: str | None = None,
-                 limit: int = 20, cursor: str | None = None, index_only: bool = True) -> dict:
+                 limit: int = 20, cursor: str | None = None) -> dict:
+        """Page the index only, scanning past unknown evidence before filling a concrete state query."""
         _limit(limit)
         if state is not None and state not in (*rules.SESSION_STATES, "unknown"):
             raise ValueError("state must be starting, open, closed, ended or unknown")
@@ -353,7 +355,7 @@ class Room:
             program = _handle(program)
         coverage = self.meta._listing(self.meta._coverage())
         rows, after = [], cursor
-        # Running is a positive card predicate. Keep scanning beyond a page of attention or unknown cards.
+        # Running and concrete states exclude unknown evidence, even when a stored state was retained.
         while len(rows) <= limit:
             batch = index.sessions(self.store, program=program, state="open" if running else (
                 None if state == "unknown" else state), kind=kind, lifetime_class=(
@@ -369,6 +371,8 @@ class Room:
                                 or state not in (None, "open")):
                     continue
                 if state == "unknown" and not unknown:
+                    continue
+                if state in rules.SESSION_STATES and unknown:
                     continue
                 if lifetime_class == "unknown" and row.get("lifetime_class") is not None:
                     continue

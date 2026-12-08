@@ -442,3 +442,162 @@ def test_k1_room_force_closed_and_explicit_reopen_share_meta_lifecycle(monkeypat
         holder = room.holder(f"program:{PROG}", **mode)["data"]
         assert holder["state"] == session["state"] and holder["status"] == "live" and holder["session"] == WORK_B
     assert history[-1]["operator_force_closed"] == latch
+
+
+@pytest.mark.parametrize("state", ["open", "closed"])
+@pytest.mark.parametrize("outcome", ["completed", "stopped"])
+def test_wo1_room_index_only_sealed_program_resolve_holder_and_local_reopen(monkeypatch, state, outcome):
+    from test_engine_address import wo1_sealed_env, PROG, COND1
+    store, _, meta, seals, external = wo1_sealed_env(monkeypatch, state=state, outcome=outcome)
+    room = room_over(store, meta=meta)
+    program = room.program(PROG, index_only=True)
+    assert program["data"]["status"] == "sealed"
+    assert program["data"]["holder"]["status"] == "sealed" and program["data"]["holder"]["session"] is None
+    for method in (room.resolve, room.holder):
+        data = method(f"program:{PROG}", index_only=True)["data"]
+        assert data["status"] == "sealed" and data["session"] is None
+    seals["PROG01"]["state"] = "reopened"
+    reopened = room.program(PROG, index_only=True)["data"]
+    assert reopened["status"] != "sealed" and reopened["holder"]["status"] == "live"
+    assert reopened["holder"]["session"] == COND1 and reopened["holder"]["state"] == state
+    assert room.resolve(f"program:{PROG}", index_only=True)["data"]["session"] == COND1
+    assert room.holder(f"program:{PROG}", index_only=True)["data"]["session"] == COND1
+    assert external == []
+
+
+@pytest.mark.parametrize("state", ["starting", "open", "closed", "ended"])
+@pytest.mark.parametrize("fault", ["silent", "not_offered", "missing_card", "invalid_card", "unknown_card"])
+def test_wo2_concrete_state_pages_exclude_unknown_and_fill_exactly(state, fault):
+    phase = {"starting": "starting", "open": "running", "closed": "done", "ended": "gone"}[state]
+    rows, good, unread = [], [], []
+    for n in range(65):
+        bad = n >= 25
+        sid = (f"agy-unknown-{n:03d}" if bad else f"ses_known{n:03d}")
+        card = make_card1(sid, program=P, phase="unknown" if bad and fault == "unknown_card" else phase,
+                          owner_gone=state == "closed", close_state="closed" if state == "closed" else None)
+        if bad and fault == "invalid_card":
+            card = {"format": "card/0"}
+        if bad and fault == "missing_card":
+            card = None
+        rows.append({"id": sid, "program": P, "state": state, "created": T0 + n // 3,
+                     "recency": T0 + n // 3, "facts": {"card1": card}})
+        (unread if bad else good).append(sid)
+    store = make_meta_store(sessions=rows, programs=[{"handle": P, "name": "Demo", "kind": "full"}],
+                            silent_feeds=["antigravity"] if fault == "silent" else [])
+    # Retain the prior lifecycle as Meta does when a later card becomes unreadable; the fixture's
+    # initial unknown-card derivation deliberately has no prior row and would otherwise store NULL.
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [{**index.session(store, sid), "state": state} for sid in unread])
+    assert all(index.session(store, sid)["state"] == state for sid in unread)
+    if fault == "not_offered":
+        with store.write("meta") as tx:
+            index.set_silent(tx, "antigravity", "antigravity feed not offered", now=T0)
+    room = room_over(store)
+    for query in (room.sessions, lambda **kw: room.program(P, sessions=True, index_only=True, **kw)):
+        first = query(state=state)
+        assert len(first["items"]) == 20 and first["has_more"] and first["next_cursor"]
+        assert all(r["state"] == state for r in first["items"])
+        second = query(state=state, cursor=first["next_cursor"])
+        assert len(second["items"]) == 5 and not second["has_more"] and second["next_cursor"] is None
+        items = first["items"] + second["items"]
+        assert [r["id"] for r in items] == list(reversed(good))
+        assert all(r["state"] == state for r in items)
+        unknown = query(state="unknown", limit=1000)
+        assert {r["id"] for r in unknown["items"]} == set(unread)
+        assert all(r["state"] == "unknown" for r in unknown["items"])
+        assert len(query(limit=1000)["items"]) == 65
+
+
+def test_wo3_cli_me_fresh_observes_unindexed_phase_change(monkeypatch, capsys):
+    import oc_room
+    from engine.room import Room
+    from test_engine_address import make_env, claude_card, COND1
+    store, seats, meta, feeds, _ = make_env()
+    feeds["claude"].put(claude_card(COND1))
+    meta.step(T0)
+    assert meta.session(COND1, index_only=True).phase == "done"
+    feeds["claude"].put(claude_card(COND1, busy=True))
+    room = Room.over(store, meta=meta, seats=seats, clock=lambda: T0)
+    monkeypatch.setattr(oc_room.Room, "open", classmethod(lambda cls: room))
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", COND1)
+    assert oc_room.main(["me", "--fresh", "--json"]) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["data"]["phase"] == "running" and answer["data"]["state"] == "open"
+
+
+@pytest.mark.parametrize("verb", ["sessions", "tenures", "changes"])
+def test_wo3_cli_indexed_verbs_reject_fresh_with_invalid_argument(verb, monkeypatch, capsys):
+    import oc_room
+    from engine.room import Room
+    from engine.meta.feeds import MemoryRecords
+    store = conductor_store()
+    room = room_over(store, meta=Meta(store, feeds={"records": MemoryRecords()}, clock=lambda: T0))
+    monkeypatch.setattr(oc_room.Room, "open", classmethod(lambda cls: room))
+    argv = [verb, *([P] if verb == "tenures" else []), "--fresh", "--json"]
+    assert oc_room.main(argv) == 2
+    answer = json.loads(capsys.readouterr().out)
+    assert not answer["ok"] and answer["error"]["code"] == "invalid_argument"
+    assert "--fresh" in answer["error"]["message"]
+    assert "index_only" not in inspect.signature(Room.sessions).parameters
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("silent", [False, True])
+def test_wo4_program_preserves_history_pruned_worker_without_live_lookup(fresh, silent, monkeypatch):
+    from engine.room import Room
+    from test_engine_address import make_env, reg_row
+    store, seats, meta, feeds, host = make_env()
+    feeds["records"].roots[P] = {"name": "Demo", "note": "", "registry": [reg_row(3, N, backend="antigravity")]}
+    host.put(N, program=P, role="conductor", phase="running", owner="owned", occupied=True,
+             labels={"program": P, "kind": "conductor"})
+    meta.step(T0)
+    feeds["history"].rows[P] = [{"id": C, "backend": "claude", "kind": "helper", "title": "Pruned helper",
+                                 "created": T0 - 500, "pruned_at": T0 - 100}]
+    if silent:
+        with store.write("meta") as tx:
+            index.set_silent(tx, "claude", "the live backend is unavailable", now=T0)
+        feeds["claude"].silent = True
+    lookup = meta.session
+    calls = []
+
+    def session(sid, **kw):
+        calls.append(sid)
+        assert sid != C, "a known History prune must not be looked up in a live backend"
+        return lookup(sid, **kw)
+
+    monkeypatch.setattr(meta, "session", session)
+    room = Room.over(store, meta=meta, seats=seats, clock=lambda: T0)
+    answer = room.program(P, sessions=True, include_history=True, fresh=fresh)
+    worker = next(r for r in answer["items"] if r["id"] == C)
+    assert (worker["state"], worker["end_reason"], worker["phase"]) == ("ended", "trimmed", "gone")
+    assert worker["kind"] == "helper" and worker["title"] == "Pruned helper" and worker["created"] == T0 - 500
+    assert worker["decider"]["kind"] == "history" and worker["ended_at"] is not None
+    assert not any(C in reason for reason in answer["stale"])
+    assert C not in calls and index.session(store, C) is None
+    ended = room.program(P, sessions=True, include_history=True, state="ended", fresh=fresh)
+    assert [r["id"] for r in ended["items"]] == [C]
+
+
+def test_wo4_cold_program_members_match_counts_and_preserve_filters_and_paging():
+    from engine.room import Room
+    from test_engine_address import make_env, claude_card, reg_row
+    store, seats, meta, feeds, host = make_env()
+    feeds["records"].roots[P] = {"name": "Demo", "note": "", "registry": [reg_row(3, N, backend="antigravity")]}
+    feeds["claude"].put(claude_card(C, program=P, kind="helper"))
+    host.put(N, program=P, role="conductor", phase="running", owner="owned", occupied=True,
+             labels={"program": P, "kind": "conductor"})
+    feeds["opencode"].write({"id": "ses_cold", "title": "Cold worker", "metadata": {"kind": "seat", "program": P},
+                             "time": {"created": T0 * 1000, "updated": T0 * 1000}})
+    assert index.program(store, P) is None and index.sessions(store) == []
+    room = Room.over(store, meta=meta, seats=seats, clock=lambda: T0)
+    first = room.program(P, sessions=True, limit=2)
+    assert first["data"]["counts"]["sessions"] == 3
+    assert len(first["items"]) == 2 and first["has_more"] and first["next_cursor"]
+    second = room.program(P, sessions=True, limit=2, cursor=first["next_cursor"])
+    assert len(second["items"]) == 1 and not second["has_more"]
+    items = first["items"] + second["items"]
+    assert len({r["id"] for r in items}) == 3 and {r["id"] for r in items} == {C, N, "ses_cold"}
+    assert all(r["program"] == P and r["state"] == "open" for r in items)
+    assert len(room.program(P, sessions=True, state="open")["items"]) == 3
+    assert room.program(P, sessions=True, state="unknown")["items"] == []
+    assert index.program(store, P) is None and index.sessions(store) == []

@@ -2014,10 +2014,11 @@ class Meta:
     #   id=engine-meta@program,
     #   slice_labels=opc-engine,opc-program-core,opc-addressing,
     #   kind=ast,
-    #   comment=Read a program with lifecycle-aware newest-holder liveness and additive provenance. Fresh source rows and History tombstones share the keeper derivation; closed stays resumable, ended never revives an older holder, and unread coverage is UNKNOWN. Index-only uses stored seal records without touching any feed or History; default retains cold fallback.,
+    #   comment=Read a program with lifecycle-aware newest-holder liveness and optional same-snapshot member views. Fresh source rows and History tombstones share the keeper derivation; closed stays resumable and ended never revives an older holder. Index-only reads SQLite plus the local seal ledger, including immediate reopen changes, with no Workflowy, runtime or History calls; default retains cold fallback.,
     # ]
     def program(self, handle: str, *, shape: bool = False, fresh: bool = False,
-                index_only: bool = False) -> ProgramView:
+                index_only: bool = False, sessions: bool = False) -> ProgramView:
+        """Read one program; sessions opts into member details from this same snapshot, without rediscovery."""
         if fresh and index_only:
             raise ValueError("fresh and index_only are mutually exclusive")
         p = rules.program_handle(handle) or str(handle)
@@ -2032,7 +2033,7 @@ class Meta:
             else:
                 snapshot = {"row": row, "legs": _socket_legs(self.store, index.legs(self.store, p)),
                             "tenures": index.tenures(self.store, p), "members": index.sessions(self.store, program=p)}
-            return self._program_view(p, snapshot, self._listing(coverage), shape=shape, index_only=True)
+            return self._program_view(p, snapshot, self._listing(coverage), shape=shape, sessions=sessions)
         if row is None:
             snapshot = self._fresh_program(p)
             idx = (coverage_entry("fresh", why="read fresh from its sources now", fresh=True) if fresh else
@@ -2046,7 +2047,7 @@ class Meta:
         pruned = self._pruned(p, snapshot)
         if pruned is not None:
             coverage = {**coverage, "history": pruned}
-        return self._program_view(p, snapshot, self._listing(coverage), shape=shape)
+        return self._program_view(p, snapshot, self._listing(coverage), shape=shape, sessions=sessions)
 
     def _linked(self, coverage: dict) -> dict:
         """A cold read's typed ``linked`` coverage: the sessions it knows only through the index (a child by its parent
@@ -2143,8 +2144,10 @@ class Meta:
     def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None) -> SessionView:
         """One indexed (or cold-read) row as question 1's answer. ``tenures`` ({program: its tenures}): a batch's cache,
         so its Conductor number reads each program's tenures once (``sessions``). Canonical phase and metadata come
-        from this answer's row, including fresh rows, never a reverse mapping of the legacy Reading."""
+        from this answer's row, including fresh rows, never a reverse mapping of the legacy Reading. A History prune
+        is terminal evidence from History itself, independent of the live backend's current availability."""
         facts = row.get("facts") or {}
+        evidence = {"history": coverage.get("history")} if row.get("history") == "pruned" else coverage
         leg = index.leg(self.store, index.socket_handle(row["socket"])) if row.get("socket") else None
         stamp = oc_stamp.read_launch_stamp(facts) or {}
         stamp_leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
@@ -2159,17 +2162,17 @@ class Meta:
                            row.get("line") or (leg or {}).get("line"),
                            (leg or {}).get("leg") if (leg or {}).get("leg") is not None else (
                                row.get("leg") if row.get("leg") is not None else stamp_leg),
-                           _reading(row, coverage),
+                           _reading(row, evidence),
                            row.get("created"), row.get("launched_by"), _holding(holds),
                            tuple(row.get("problems") or ()), coverage,
                            rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")),
-                           _lifetime(row), _lifecycle_read(row, coverage), row.get("state_at"), row.get("state_source"),
-                            row.get("closed_at"), row.get("ended_at"), row.get("end_reason"), row.get("decider"),
-                            _canonical_phase(row, coverage), row.get("parent"), row.get("kind"),
-                            row.get("recency"), row.get("title"))
+                           _lifetime(row), _lifecycle_read(row, evidence), row.get("state_at"), row.get("state_source"),
+                           row.get("closed_at"), row.get("ended_at"), row.get("end_reason"), row.get("decider"),
+                           _canonical_phase(row, evidence), row.get("parent"), row.get("kind"),
+                           row.get("recency"), row.get("title"))
 
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False,
-                      index_only: bool = False) -> ProgramView:
+                      sessions: bool = False) -> ProgramView:
         row, legs, members = snap["row"], snap.get("legs") or [], snap.get("members") or []
         # its Conductor now, decided here by the one rule (rules.conductor_now, R9 of [ap:IPTGJH]) over the tenures
         # and this answer's liveness: a session it read, or the index's, neither archived nor gone; None (UNKNOWN)
@@ -2195,8 +2198,8 @@ class Meta:
         # its lifecycle from the seal records (R8): the seal index line read now (a local file), the root's pointer and
         # the card's typed request as the step last read them
         records = row.get("records") or {}
-        seal_line = (None if index_only else
-                     _quiet(self.feeds["records"].seal, handle) if hasattr(self.feeds["records"], "seal") else None)
+        port = self.feeds.get("records")
+        seal_line = _quiet(port.seal, handle) if hasattr(port, "seal") else None
         lifecycle = rules.lifecycle(seal_line, records.get("seal"), (records.get("card") or {}).get("seal_request"))
         problems.extend(lifecycle["problems"])
         if row.get("status") == "sealed" and not lifecycle["sealed"]:
@@ -2280,13 +2283,18 @@ class Meta:
         if shape:     # U04 ([ap:06TT8A] §6.11): the shape takes each leg's status from these same leg rows
             from . import fold
             view_shape = fold.shape_of(self, handle, row=row, legs=legs)
+        session_views = ()
+        if sessions:
+            holds, bound = self._holds(), {handle: tenures}
+            session_views = tuple(self._session_view(m, holds.get(m["id"]), coverage, bound) for m in members)
         return ProgramView(handle, row.get("name"), row.get("kind") or UNKNOWN, row.get("promoted"), status,
                            row.get("launched_by"), conductor, tenures,
                            tuple({"name": name, "legs": tuple(items)} for name, items in lines.items()),
                            tuple(sorted(running, key=lambda r: (r.line or "", r.leg or 0))), support,
                            tuple(m["id"] for m in members), view_shape, tuple(problems), coverage,
                            int(row.get("version") or 0), finished, lifecycle,
-                           rules.program_activity(status, conductor, reading.status, busy=busy), pause=pause)
+                           rules.program_activity(status, conductor, reading.status, busy=busy), pause=pause,
+                           session_views=session_views)
 
     # ------------------------------------------------------------------ the cold paths (read-only)
 

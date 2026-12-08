@@ -355,6 +355,24 @@ def line(*, outcome=None, state=None, at=T0):
     return {**out, **({"outcome": outcome} if outcome else {}), **({"state": state} if state else {})}
 
 
+@pytest.mark.parametrize("state", ["open", "closed"])
+@pytest.mark.parametrize("outcome", ["completed", "stopped"])
+def test_wo1_index_only_program_keeps_seal_and_observes_local_reopen(monkeypatch, state, outcome):
+    from test_engine_address import wo1_sealed_env, PROG, COND1
+    store, _, meta, seals, external = wo1_sealed_env(monkeypatch, state=state, outcome=outcome)
+    sealed = meta.program(PROG, index_only=True)
+    assert sealed.status == "sealed" and sealed.lifecycle["sealed"] == outcome and sealed.conductor is None
+    assert not any("the seal index has no line" in p for p in sealed.problems)
+    seals["PROG01"]["state"] = "reopened"
+    reopened = meta.program(PROG, index_only=True)
+    assert reopened.lifecycle["sealed"] is None and reopened.status != "sealed"
+    assert reopened.conductor["session"] == COND1 and reopened.conductor["lifecycle_state"] == state
+    seals["PROG01"].pop("state")
+    assert meta.program(PROG, index_only=True).status == "sealed"
+    assert index.session(store, COND1)["state"] == state
+    assert external == []
+
+
 def test_a_programs_lifecycle_comes_from_the_seal_records_and_a_sealed_program_has_no_conductor():
     """R8 ([ap:R8L9XH]) and R9's sealed clause ([ap:S0QDQS]): the lifecycle is read from the Program Seal record (the
     seal index line: completed, or stopped; a reopen unseals) on the index and on a fresh read alike; a sealed program

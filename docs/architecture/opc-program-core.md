@@ -81,6 +81,15 @@ Room keeps legacy `Reading` separate from canonical card phase and lifecycle, an
 opens file stores with `Store.reader()` only. It reads Meta facts through Meta and
 its index functions, standing tenures and event tails through read-only SQL.
 `Room.turns` delegates to `oc_claude_view.conversation`; it adds no second copy reader.
+`Meta.program(sessions=True)` exposes optional same-snapshot `session_views` while
+preserving the legacy member-ID tuple. Room uses these for fresh, cold and History
+member pages, so a pruned worker keeps its History metadata and `ended` / `trimmed`
+state without another live lookup. Concrete state filters exclude unknown cards
+and silent backends, scanning onward to fill each page.
+Index-only program reads include the local seal ledger, so seals and reopens are
+immediately visible without Workflowy, runtime or History I/O. `room me --fresh`
+reads the caller's source; strictly indexed `sessions`, `tenures` and `changes`
+reject `--fresh` with `invalid_argument` and exit 2. Turns always read their source copy.
 The five entity lists default to 20 with cursor paging; event changes default to 100
 and report retention resets. Explicit larger limits have no ceiling; message bodies
 require `body=True` or `--body`. Every answer carries `as_of`, coverage and stale reasons.
