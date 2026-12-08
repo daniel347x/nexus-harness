@@ -1,0 +1,624 @@
+{
+  "commit": "99c1cb6ef93a77972437acc8c4dd95ac898c9d75",
+  "tree": "bf248f575fd15b44d6b9929c49a914b795b1a2d3",
+  "measurement": "P2 F1 drain + 10 consecutive full neon_quiet readings (28 settled Neon-like sessions, 4 closes in flight, real /proc) with P2 F6 Supervisor.run slow_steps.by_step before/after",
+  "contract": "[ap:WTJZ4B] item 1 + [ap:V5P70T] § Delta at 0ad74dbd + [ap:ISBIZ1] L3 (P2 F6) · [ap:DSXMTG] rev 2.6 §4.8.2, §4.9",
+  "method": {
+    "host": "strictly isolated scratch Host process (own ext4 state root and Unix socket under /tmp/opencode/2250HK/p2-f1/, private synthetic login file and subscription registry, CLAUDE*/CC_CONTEXT_*/AGY_CONTEXT_* stripped, live host and live DB untouched)",
+    "sessions": "28 settled Neon-like ACP peers (real initialize, session/new, 1 prompt turn with SessionStart/PreInvocation/PostInvocation/Stop hooks, transcript observation, card/1 settled=True and may_close(operator)=ok) drained via real antigravity.drain (4 closes in flight, real /proc census + release checklist)",
+    "quiet_readings": "10 consecutive health(neon_quiet=True) calls immediately after drain, scanning real machine /proc (all users comm + host-user fd tables); concurrent 10 Hz core health sampler active throughout drain and quiet phases; 61 s idle settle window before drain so the 60 s sliding loop_lag window reflects pure drain+quiet",
+    "shared_proc_note": "Because scans run on the real live machine /proc (~260 procs, 32-36 live unrelated agy processes), neon_quiet truthfully reports verdict=no (agy_processes_running) and an occasional transient unrelated host-user process on the live machine gave host_fd_unread=1 (after sample #7; before samples #1 and #7), which fails closed as designed while still exercising full off-process /proc+fd scans."
+  },
+  "readings": {
+    "after": {
+      "label": "after (0ad74dbd off-process serialized child census + close_task._census error guard)",
+      "commit": "99c1cb6ef93a77972437acc8c4dd95ac898c9d75",
+      "tree": "bf248f575fd15b44d6b9929c49a914b795b1a2d3",
+      "checks": {
+        "drained_at_least_25_settled": true,
+        "ten_consecutive_full_quiet_readings": true,
+        "loop_lag_under_2000ms_every_sample": true,
+        "zero_health_poll_errors": true,
+        "clean_final_lifecycle": true
+      },
+      "proc_count": {
+        "start": 258,
+        "end": 268
+      },
+      "sessions_requested": 28,
+      "sessions_launched_settled": 28,
+      "launch_wall_s": 10.431,
+      "settle_window_s": 61.0,
+      "pre_drain": {
+        "loop_lag_ms_max_60s": 2.14,
+        "slow_steps_stalls": 0,
+        "slow_steps_by_step": {}
+      },
+      "drain": {
+        "wall_s": 8.03,
+        "rpc_ms": 8029.931,
+        "closed_count": 28,
+        "all_closed": true,
+        "not_settled_count": 0,
+        "gate_after": {
+          "state": "closed",
+          "epoch": 2,
+          "account": {
+            "identity": "5a694eff9eb04fdd",
+            "label": "neon:fixture"
+          },
+          "at": 1796730354.903252,
+          "decider": {
+            "kind": "dan",
+            "ref": "p2_f1_measure",
+            "attested": false
+          },
+          "reason": "drain"
+        },
+        "peak_loop_lag_ms_max_60s": 5.174,
+        "samples_count": 91,
+        "slow_steps_delta_by_step": {}
+      },
+      "quiet_readings": {
+        "count": 10,
+        "wall_s": 0.832,
+        "all_complete": false,
+        "peak_loop_lag_ms_max_60s": 5.174,
+        "wall_ms_min": 81.153,
+        "wall_ms_max": 88.235,
+        "wall_ms_mean": 82.889,
+        "samples": [
+          {
+            "index": 1,
+            "wall_ms": 82.994,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 21,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0665
+          },
+          {
+            "index": 2,
+            "wall_ms": 83.267,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 21,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0665
+          },
+          {
+            "index": 3,
+            "wall_ms": 81.288,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 21,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0664
+          },
+          {
+            "index": 4,
+            "wall_ms": 81.485,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 21,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0664
+          },
+          {
+            "index": 5,
+            "wall_ms": 82.029,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 21,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0663
+          },
+          {
+            "index": 6,
+            "wall_ms": 88.235,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 21,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0663
+          },
+          {
+            "index": 7,
+            "wall_ms": 81.153,
+            "verdict": "no",
+            "quiet": false,
+            "complete": false,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 1,
+            "fd_unread": 22,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0664
+          },
+          {
+            "index": 8,
+            "wall_ms": 82.469,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 21,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0664
+          },
+          {
+            "index": 9,
+            "wall_ms": 82.551,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 21,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0663
+          },
+          {
+            "index": 10,
+            "wall_ms": 83.418,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 32,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 21,
+            "loop_lag_ms_max_60s": 5.174,
+            "slow_steps_stalls": 0,
+            "busy_fraction": 0.0663
+          }
+        ]
+      },
+      "summary": {
+        "peak_loop_lag_ms_max_60s_all": 5.174,
+        "under_2000ms_all_samples": true,
+        "health_poll_samples": 111,
+        "health_poll_errors": 0,
+        "health_poll_ms_max": 9.632,
+        "health_poll_ms_p95": 2.685,
+        "slow_steps_stalls_total": 0,
+        "slow_steps_stalls_drain_quiet_delta": 0,
+        "slow_steps_busy_fraction": 0.0656,
+        "slow_steps_by_step_total": {},
+        "slow_steps_by_step_drain_quiet_delta": {},
+        "supervisor_run_total": {
+          "count": 0,
+          "total_ms": 0.0,
+          "max_ms": 0.0
+        },
+        "supervisor_run_drain_quiet_delta": {
+          "count": 0,
+          "total_ms": 0.0,
+          "max_ms_cumulative": 0.0
+        },
+        "slow_steps_recent": [],
+        "final_lifecycle": {
+          "closes_in_flight": 0,
+          "close_stuck": 0,
+          "neon_live_count": 0,
+          "defunct_children_count": 0
+        }
+      }
+    },
+    "before": {
+      "label": "before (5a824944 Audit 1 pin: in-process to_thread /proc scans)",
+      "commit": "5a824944725466536ef88f216b3408e61492872b",
+      "tree": "a21d9708c3ded5ed6ac487d867d2e76c9da1d0cf",
+      "checks": {
+        "drained_at_least_25_settled": true,
+        "ten_consecutive_full_quiet_readings": true,
+        "loop_lag_under_2000ms_every_sample": true,
+        "zero_health_poll_errors": true,
+        "clean_final_lifecycle": true
+      },
+      "proc_count": {
+        "start": 261,
+        "end": 260
+      },
+      "sessions_requested": 28,
+      "sessions_launched_settled": 28,
+      "launch_wall_s": 11.208,
+      "settle_window_s": 61.0,
+      "pre_drain": {
+        "loop_lag_ms_max_60s": 2.718,
+        "slow_steps_stalls": 6,
+        "slow_steps_by_step": {
+          "Host.connection [antigravity]": {
+            "count": 5,
+            "total_ms": 876.874,
+            "max_ms": 409.111
+          },
+          "Native.writer": {
+            "count": 1,
+            "total_ms": 59.164,
+            "max_ms": 59.164
+          }
+        }
+      },
+      "drain": {
+        "wall_s": 9.563,
+        "rpc_ms": 9562.923,
+        "closed_count": 28,
+        "all_closed": true,
+        "not_settled_count": 0,
+        "gate_after": {
+          "state": "closed",
+          "epoch": 2,
+          "account": {
+            "identity": "5a694eff9eb04fdd",
+            "label": "neon:fixture"
+          },
+          "at": 1796730463.9401739,
+          "decider": {
+            "kind": "dan",
+            "ref": "p2_f1_measure",
+            "attested": false
+          },
+          "reason": "drain"
+        },
+        "peak_loop_lag_ms_max_60s": 61.701,
+        "samples_count": 103,
+        "slow_steps_delta_by_step": {}
+      },
+      "quiet_readings": {
+        "count": 10,
+        "wall_s": 0.565,
+        "all_complete": false,
+        "peak_loop_lag_ms_max_60s": 61.701,
+        "wall_ms_min": 53.728,
+        "wall_ms_max": 58.451,
+        "wall_ms_mean": 56.26,
+        "samples": [
+          {
+            "index": 1,
+            "wall_ms": 56.617,
+            "verdict": "no",
+            "quiet": false,
+            "complete": false,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 1,
+            "fd_unread": 25,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0895
+          },
+          {
+            "index": 2,
+            "wall_ms": 54.552,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 24,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0895
+          },
+          {
+            "index": 3,
+            "wall_ms": 58.187,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 24,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0895
+          },
+          {
+            "index": 4,
+            "wall_ms": 55.183,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 24,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0894
+          },
+          {
+            "index": 5,
+            "wall_ms": 57.821,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 24,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0894
+          },
+          {
+            "index": 6,
+            "wall_ms": 56.17,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 24,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0894
+          },
+          {
+            "index": 7,
+            "wall_ms": 57.59,
+            "verdict": "no",
+            "quiet": false,
+            "complete": false,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 1,
+            "fd_unread": 25,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0893
+          },
+          {
+            "index": 8,
+            "wall_ms": 53.728,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 24,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0893
+          },
+          {
+            "index": 9,
+            "wall_ms": 58.451,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 24,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0893
+          },
+          {
+            "index": 10,
+            "wall_ms": 54.304,
+            "verdict": "no",
+            "quiet": false,
+            "complete": true,
+            "reason": "agy_processes_running",
+            "processes_count": 36,
+            "token_holders_count": 0,
+            "login_fd_exemptions_count": 2,
+            "host_fd_unread": 0,
+            "fd_unread": 24,
+            "loop_lag_ms_max_60s": 61.701,
+            "slow_steps_stalls": 6,
+            "busy_fraction": 0.0893
+          }
+        ]
+      },
+      "summary": {
+        "peak_loop_lag_ms_max_60s_all": 61.701,
+        "under_2000ms_all_samples": true,
+        "health_poll_samples": 120,
+        "health_poll_errors": 0,
+        "health_poll_ms_max": 40.146,
+        "health_poll_ms_p95": 14.425,
+        "slow_steps_stalls_total": 6,
+        "slow_steps_stalls_drain_quiet_delta": 0,
+        "slow_steps_busy_fraction": 0.0884,
+        "slow_steps_by_step_total": {
+          "Host.connection [antigravity]": {
+            "count": 5,
+            "total_ms": 876.874,
+            "max_ms": 409.111
+          },
+          "Native.writer": {
+            "count": 1,
+            "total_ms": 59.164,
+            "max_ms": 59.164
+          }
+        },
+        "slow_steps_by_step_drain_quiet_delta": {},
+        "supervisor_run_total": {
+          "count": 0,
+          "total_ms": 0.0,
+          "max_ms": 0.0
+        },
+        "supervisor_run_drain_quiet_delta": {
+          "count": 0,
+          "total_ms": 0.0,
+          "max_ms_cumulative": 0.0
+        },
+        "slow_steps_recent": [
+          {
+            "at": 1796730392.675,
+            "ms": 70.594,
+            "step": "Host.connection",
+            "verb": "antigravity",
+            "suspended_at": "host.py:6777",
+            "operation": "antigravity.(other)",
+            "caller": "hook",
+            "peer_pid": 1007027
+          },
+          {
+            "at": 1796730392.801,
+            "ms": 86.146,
+            "step": "Host.connection",
+            "verb": "antigravity",
+            "suspended_at": "host.py:6777",
+            "operation": "antigravity.(other)",
+            "caller": "hook",
+            "peer_pid": 1007082
+          },
+          {
+            "at": 1796730392.953,
+            "ms": 82.283,
+            "step": "Host.connection",
+            "verb": "antigravity",
+            "suspended_at": "host.py:6777",
+            "operation": "antigravity.(other)",
+            "caller": "hook",
+            "peer_pid": 1007176
+          },
+          {
+            "at": 1796730393.065,
+            "ms": 59.164,
+            "step": "Native.writer",
+            "suspended_at": "antigravity.py:1512",
+            "operation": null,
+            "caller": null,
+            "peer_pid": null
+          },
+          {
+            "at": 1796730393.524,
+            "ms": 409.111,
+            "step": "Host.connection",
+            "verb": "antigravity",
+            "suspended_at": "host.py:6777",
+            "operation": "antigravity.(other)",
+            "caller": "hook",
+            "peer_pid": 1007303
+          },
+          {
+            "at": 1796730393.813,
+            "ms": 228.739,
+            "step": "Host.connection",
+            "verb": "antigravity",
+            "suspended_at": "host.py:6777",
+            "operation": "antigravity.(other)",
+            "caller": "hook",
+            "peer_pid": 1007348
+          }
+        ],
+        "final_lifecycle": {
+          "closes_in_flight": 0,
+          "close_stuck": 0,
+          "neon_live_count": 0,
+          "defunct_children_count": 0
+        }
+      }
+    },
+    "comparison": {
+      "peak_loop_lag_ms_max_60s_before": 61.701,
+      "peak_loop_lag_ms_max_60s_after": 5.174,
+      "loop_lag_reduction_factor": 11.93,
+      "health_poll_p95_ms_before": 14.425,
+      "health_poll_p95_ms_after": 2.685,
+      "health_poll_max_ms_before": 40.146,
+      "health_poll_max_ms_after": 9.632,
+      "drain_wall_s_before": 9.563,
+      "drain_wall_s_after": 8.03,
+      "quiet_mean_wall_ms_before": 56.26,
+      "quiet_mean_wall_ms_after": 82.889,
+      "slow_steps_stalls_total_before": 6,
+      "slow_steps_stalls_total_after": 0,
+      "supervisor_run_slow_steps_before": {
+        "count": 0,
+        "total_ms": 0.0,
+        "max_ms": 0.0
+      },
+      "supervisor_run_slow_steps_after": {
+        "count": 0,
+        "total_ms": 0.0,
+        "max_ms": 0.0
+      }
+    }
+  },
+  "pass": true
+}

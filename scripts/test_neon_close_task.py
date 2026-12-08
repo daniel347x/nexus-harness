@@ -1371,3 +1371,166 @@ def test_close_task_census_skips_redundant_scans_when_clean_and_rescans_when_nee
         assert orphan_calls == []
         assert found3['defunct_children'] == []
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('exc_kind', ['timeout', 'nonzero', 'oserror', 'bad_json'])
+def test_close_task_census_child_failure_finishes_release_without_fabricating_clean_census(
+        feed, monkeypatch, tmp_path, capsys, exc_kind):
+    """P2 F1: a timed-out, non-zero, OSError or corrupt-JSON census child must not raise out of
+    close_task._census or strand release in release_stuck; it records the failure transparently
+    without fabricating census_checked=True."""
+    import json
+
+    if exc_kind == 'timeout':
+        boom = subprocess.TimeoutExpired(cmd=[sys.executable, '-B', '-S', 'census.py'], timeout=30.0)
+    elif exc_kind == 'nonzero':
+        boom = subprocess.CalledProcessError(returncode=1, cmd=[sys.executable, '-B', '-S', 'census.py'],
+                                             stderr='simulated child exit 1')
+    elif exc_kind == 'oserror':
+        boom = OSError('simulated spawn EAGAIN')
+    else:
+        boom = json.JSONDecodeError('Expecting value', '', 0)
+
+    async def scenario():
+        real_by_binding = census.by_binding
+        session, _ = native(feed, monkeypatch, tmp_path)
+        # Restore real by_binding -> _run_in_child path and inject the child failure at _run_in_child.
+        monkeypatch.setattr(census, 'by_binding', real_by_binding)
+        monkeypatch.setattr(census, '_run_in_child', lambda op, payload: (_ for _ in ()).throw(boom))
+        monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (session.process.exit() or True))
+
+        task = close_task.start(feed, session)
+        await asyncio.wait_for(asyncio.shield(task), 5)
+
+        assert session.record['close']['state'] == 'closed'
+        assert session.record['state'] == 'closed'
+        assert session.record['release']['outstanding'] == []
+        assert session.record['release']['released_at'] is not None
+        assert session.sid not in feed.sessions
+        assert not feed.releasing
+        assert session.process.readers_closed
+
+        # Even if release_tick runs again, zero release_stuck items exist.
+        close_task.release_tick(feed)
+        assert not any(row['reason'] == 'release_stuck' for row in session.record.get('items') or ())
+
+        # Census failure is recorded transparently; clean census is NOT fabricated.
+        evidence = session.record.get('owner_evidence') or {}
+        assert evidence.get('census_checked') is False
+        assert evidence.get('binding_processes') is None
+        err = evidence.get('census_error') or {}
+        assert err.get('step') == 'snapshot'
+        assert err.get('error') == type(boom).__name__
+        if exc_kind == 'timeout':
+            assert err.get('timeout') == 30.0
+        elif exc_kind == 'nonzero':
+            assert err.get('returncode') == 1
+            assert 'simulated child exit 1' in err.get('stderr', '')
+
+        events = [
+            (kind, json.loads(body))
+            for kind, body in feed.store.db.execute(
+                'SELECT kind, body FROM agy_events WHERE host_uuid=? ORDER BY seq', (session.sid,)
+            ).fetchall()
+        ]
+        failed_events = [body for kind, body in events if kind == 'census_failed']
+        assert len(failed_events) == 1
+        assert failed_events[0]['step'] == 'snapshot'
+        assert failed_events[0]['error'] == type(boom).__name__
+        assert not any(kind == 'close_task_failed' for kind, _ in events)
+
+        stderr = capsys.readouterr().err
+        assert 'close_task._census failed' in stderr
+        assert type(boom).__name__ in stderr
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('fail_step', ['end_orphans', 'resnapshot'])
+def test_close_task_census_followup_failure_keeps_orphan_item_open_and_finishes_release(
+        feed, monkeypatch, tmp_path, fail_step):
+    """If scan #1 finds an orphan and end_orphans or post-action resnapshot fails in the child,
+    close still completes its release checklist while leaving orphan_descendant open and census_checked=False."""
+    async def scenario():
+        session, _ = native(feed, monkeypatch, tmp_path)
+        calls = [0]
+
+        def fake_by_binding(*a, **k):
+            calls[0] += 1
+            if fail_step == 'resnapshot' and calls[0] >= 2:
+                raise subprocess.TimeoutExpired(cmd=['census.py'], timeout=30.0)
+            return {
+                'processes': [{'pid': 919192, 'start_ticks': '55', 'state': 'S'}],
+                'defunct_children': [],
+                'lock_holders': [],
+            }
+
+        def fake_end_orphans(record):
+            if fail_step == 'end_orphans':
+                raise subprocess.CalledProcessError(returncode=2, cmd=['census.py'], stderr='orphan scan failed')
+            return [{'pid': 919192, 'start_ticks': '55', 'outcome': 'ended'}]
+
+        monkeypatch.setattr(census, 'by_binding', fake_by_binding)
+        monkeypatch.setattr(census, 'end_orphans', fake_end_orphans)
+        monkeypatch.setattr(close_task, '_signal', lambda proof, sig: (session.process.exit() or True))
+
+        task = close_task.start(feed, session)
+        await asyncio.wait_for(asyncio.shield(task), 5)
+
+        assert session.record['close']['state'] == 'closed'
+        assert session.record['release']['outstanding'] == []
+        assert session.record['release']['released_at'] is not None
+        assert not any(row['reason'] == 'release_stuck' for row in session.record.get('items') or ())
+        # Orphan item was raised by scan #1 and stays open (not falsely disposed after child failure).
+        orphan_items = [row for row in session.record.get('items') or () if row['reason'] == 'orphan_descendant']
+        assert len(orphan_items) == 1 and orphan_items[0]['disposed'] is None
+        evidence = session.record.get('owner_evidence') or {}
+        assert evidence.get('census_checked') is False
+        assert evidence.get('binding_processes') is None
+        assert (evidence.get('census_error') or {}).get('step') == fail_step
+
+    asyncio.run(scenario())
+
+
+def test_close_task_census_does_not_swallow_unrelated_fatal_errors(feed, monkeypatch, tmp_path):
+    """Only expected child/proc/JSON errors are caught; unrelated runtime bugs still propagate."""
+    async def scenario():
+        session, _ = native(feed, monkeypatch, tmp_path)
+        monkeypatch.setattr(census, 'snapshot', lambda record: (_ for _ in ()).throw(RuntimeError('unrelated bug')))
+        with pytest.raises(RuntimeError, match='unrelated bug'):
+            await close_task._census(feed, session)
+
+    asyncio.run(scenario())
+
+
+def test_native_exited_and_terminal_lock_snapshot_failure_preserve_census_error_and_finish_release(
+        feed, monkeypatch, tmp_path):
+    """Natural exit via Native.exited() + close_task.terminal() keeps census_checked=False and finishes
+    release cleanly even when census._run_in_child raises TimeoutExpired (including terminal's lock_held rescan)."""
+    async def scenario():
+        real_by_binding = census.by_binding
+        session, _ = native(feed, monkeypatch, tmp_path)
+        session.tasks = [asyncio.create_task(asyncio.sleep(0)) for _ in range(3)]
+        monkeypatch.setattr(census, 'by_binding', real_by_binding)
+        monkeypatch.setattr(
+            census, '_run_in_child',
+            lambda op, payload: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=['census.py'], timeout=30.0)),
+        )
+        exited = asyncio.create_task(session.exited())
+        await asyncio.sleep(0)
+        session.process.exit()
+        await asyncio.wait_for(exited, 5)
+
+        assert session.record['close']['state'] == 'closed'
+        assert session.record['state'] == 'closed'
+        assert session.record['release']['outstanding'] == []
+        assert session.record['release']['released_at'] is not None
+        assert session.sid not in feed.sessions
+        assert not feed.releasing
+        evidence = session.record.get('owner_evidence') or {}
+        assert evidence.get('census_checked') is False
+        assert evidence.get('binding_processes') is None
+        assert (evidence.get('census_error') or {}).get('error') == 'TimeoutExpired'
+        assert not any(row['reason'] == 'release_stuck' for row in session.record.get('items') or ())
+
+    asyncio.run(scenario())
