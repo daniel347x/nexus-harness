@@ -262,7 +262,9 @@ def test_read_only_flags_run_in_the_foreground_and_never_queue(tmp_path, monkeyp
     monkeypatch.setattr(queue.subprocess, 'Popen', lambda cmd, **kw: queued.append(cmd))
     monkeypatch.setattr(queue.subprocess, 'run', lambda cmd, **kw: ran.append(cmd) or SimpleNamespace(returncode=0))
     monkeypatch.setattr(queue, 'popup', lambda *a, **kw: queued.append(('popup', a)))
-    for args in (['--operations'], ['--status', 'op-R'], ['--status=op-R', '--state-root', '/tmp/wrb-ro/state']):
+    for args in (['--operations'], ['--operations', '--all'], ['--operations', '--json'],
+                 ['--operations', '--all', '--json'], ['--status', 'op-R'],
+                 ['--status=op-R', '--state-root', '/tmp/wrb-ro/state']):
         monkeypatch.setattr(sys, 'argv', ['oc_claude_restart.py', *args])
         assert queue.main() == 0
         assert ran[-1][-len(args):] == args and '--operation-id' not in ran[-1]

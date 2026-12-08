@@ -1767,6 +1767,232 @@ def complete_followup(client, root, operation_id, *, sleep=time.sleep, witness_f
         return envelope(record, episode=owner.store.get('quota_checks', '', transition['recipe']['episode_id']))
 
 
+OPERATIONS_LIMIT = 10
+
+
+def _oc_cap_list(items, limit, *, flag='--all', noun=''):
+    """Use the shared scripts/oc_common.cap_list helper without altering sys.path permanently."""
+    try:
+        from oc_common import cap_list
+    except ModuleNotFoundError:
+        scripts_dir = str(Path(__file__).resolve().parents[1])
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from oc_common import cap_list
+    return cap_list(items, limit, flag=flag, noun=noun)
+
+
+def _short_operation_error(text, *, limit=120):
+    """One bounded single-line refusal/failure summary without dead historical session lists."""
+    if not text:
+        return None
+    line = next((ln.strip() for ln in str(text).splitlines() if ln.strip()), '')
+    if not line:
+        return None
+    line = line.split(' dead historical records')[0].rstrip(' ;,-')
+    line = ' '.join(line.split())
+    return (line[:limit - 1].rstrip() + '…') if len(line) > limit else line
+
+
+def _operation_timestamp(record):
+    transition = record.get('transition') or {}
+    for value in (transition.get('updated_at'), record.get('updated_at'),
+                  transition.get('created_at'), record.get('created_at')):
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            return float(value)
+    return 0.0
+
+
+def _operation_pending(record, receipt, *, pending_fn):
+    """True when an operation still needs recovery, follow-up or delivery attention."""
+    if pending_fn(record):
+        return True
+    if not record.get('transition'):
+        return False
+    if receipt.get('requested_transition') == 'pending':
+        return True
+    if (receipt.get('service') or {}).get('state') == 'starting':
+        return True
+    if (receipt.get('manager') or {}).get('state') == 'failed':
+        return True
+    notice_status = (receipt.get('notice') or {}).get('status')
+    if notice_status not in (None, 'not_requested', 'pending_switch', 'sent', 'submitted',
+                             'deferred_by_operator', 'cancelled_by_operator'):
+        return True
+    pub = receipt.get('publication') or {}
+    if pub.get('enabled') and pub.get('status') != 'confirmed':
+        return True
+    return False
+
+
+def _operation_summary(record, receipt, *, pending_fn):
+    """Compact factual summary for one recorded restart/switch operation (never raw refusal dumps)."""
+    transition = record.get('transition')
+    facts = record.get('facts') or {}
+    ts = _operation_timestamp(record)
+    when = time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(ts)) if ts else None
+    pending = _operation_pending(record, receipt, pending_fn=pending_fn)
+    if not transition:
+        failure = _short_operation_error(facts.get('failure') or ((receipt.get('errors') or [{}])[0].get('message')))
+        return {
+            'operation_id': record['operation_id'],
+            'pending': pending,
+            'created_at': record.get('created_at'),
+            'updated_at': ts or None,
+            'when': when,
+            'who': facts.get('authority') or None,
+            'kind': 'legacy',
+            'mode': None,
+            'from_account': None,
+            'account': facts.get('requested_account'),
+            'from_commit': None,
+            'commit': None,
+            'phase': receipt.get('phase'),
+            'direction': None,
+            'requested_transition': facts.get('outcome') or receipt.get('requested_transition'),
+            'service_state': None,
+            'manager_state': None,
+            'notice_status': None,
+            'error_count': len(receipt.get('errors') or []),
+            'error_summary': failure,
+            'commands': receipt.get('commands'),
+        }
+    request = transition.get('request') or {}
+    recipe = transition.get('recipe') or {}
+    service = receipt.get('service') or {}
+    manager = receipt.get('manager') or {}
+    notice = receipt.get('notice') or {}
+    from_account = ((recipe.get('old_selector') or {}).get('account') or {}).get('label')
+    account = (service.get('account') or {}).get('label') or request.get('account') or from_account
+    old_commit = (((recipe.get('old_host') or {}).get('source') or {}).get('commit') or '')[:8] or None
+    onto_commit = (((service.get('source') or {}).get('commit')
+                    or (recipe.get('target_source') or {}).get('commit') or '')[:8]) or None
+    who = (request.get('caller') or request.get('who') or request.get('by')
+           or facts.get('authority') or ((record.get('publication') or {}).get('settled') or {}).get('by') or None)
+    errors = receipt.get('errors') or []
+    clean = (service.get('state') == 'ready' and receipt.get('requested_transition') == 'succeeded'
+             and receipt.get('direction') != 'restore_old' and manager.get('state') != 'failed')
+    err_raw = None if clean else ((errors[-1].get('message') if errors else None)
+                                  or (receipt.get('retry') or {}).get('reason'))
+    summary = {
+        'operation_id': record['operation_id'],
+        'pending': pending,
+        'created_at': record.get('created_at') or transition.get('created_at'),
+        'updated_at': ts or None,
+        'when': when,
+        'who': who,
+        'kind': request.get('kind') or 'restart',
+        'mode': 'warm' if request.get('mode') == 'warm' else 'guarded',
+        'compact_store': bool(request.get('compact_store')),
+        'from_account': from_account,
+        'account': account,
+        'from_commit': old_commit,
+        'commit': onto_commit,
+        'phase': receipt.get('phase'),
+        'direction': receipt.get('direction'),
+        'requested_transition': receipt.get('requested_transition'),
+        'service_state': service.get('state'),
+        'manager_state': manager.get('state'),
+        'notice_status': notice.get('delivery_status') or notice.get('status'),
+        'error_count': len(errors),
+        'error_summary': _short_operation_error(err_raw),
+        'commands': receipt.get('commands'),
+    }
+    if receipt.get('warm_counts') is not None:
+        summary['warm_counts'] = receipt['warm_counts']
+    return summary
+
+
+def _format_operation_line(summary):
+    """One concise human/agent line for a recorded restart operation."""
+    parts = []
+    when = summary.get('when') or '?'
+    parts.append(('⚠️ PENDING ' + when) if summary.get('pending') else when)
+    parts.append(summary['operation_id'])
+    if summary.get('who'):
+        parts.append('by ' + _short_operation_error(summary['who'], limit=60))
+    kind = summary.get('kind')
+    if kind == 'account_switch':
+        src, dst = summary.get('from_account'), summary.get('account')
+        kind_text = f"switch {src}→{dst}" if (src and dst and src != dst) else f"switch {dst or '?'}"
+    elif kind == 'restart':
+        mode = summary.get('mode') or 'guarded'
+        kind_text = f"{mode} restart" + ('+compact' if summary.get('compact_store') else '')
+        if summary.get('account'):
+            kind_text += f" ({summary['account']})"
+    else:
+        kind_text = 'legacy' + (f" ({summary['account']})" if summary.get('account') else '')
+    parts.append(kind_text)
+    old_c, new_c = summary.get('from_commit'), summary.get('commit')
+    if old_c and new_c:
+        parts.append(f"{old_c}→{new_c}")
+    elif new_c:
+        parts.append(f"→{new_c}")
+    elif old_c:
+        parts.append(f"from {old_c}")
+    tr = summary.get('requested_transition') or 'unknown'
+    svc = summary.get('service_state')
+    phase = summary.get('phase')
+    if summary.get('pending'):
+        outcome = f"{tr} ({phase or '?'}, service={svc or '?'})"
+        if summary.get('error_summary'):
+            outcome += f": {summary['error_summary']}"
+    elif tr == 'succeeded' and svc == 'ready':
+        outcome = 'succeeded'
+        wc = summary.get('warm_counts')
+        if isinstance(wc, dict):
+            bits = [f"{wc.get('adopted', 0)} adopted"]
+            if wc.get('pipe'):
+                bits.append(f"{wc['pipe']} pipe")
+            if wc.get('uncertain'):
+                bits.append(f"{wc['uncertain']} uncertain")
+            outcome += f" ({', '.join(bits)})"
+    else:
+        outcome = f"{tr} ({phase})" if (phase and phase != tr) else str(tr)
+        if summary.get('error_summary'):
+            outcome += f": {summary['error_summary']}"
+    parts.append(outcome)
+    return ' · '.join(parts)
+
+
+def _render_operations(root, *, show_all=False, as_json=False):
+    """Render recorded restart operations: pending always first, then newest OPERATIONS_LIMIT (or --all)."""
+    from .restart_state import read_operations, read_receipt, physical_pending
+    records = read_operations(root)
+    summaries = []
+    for record in records:
+        receipt = read_receipt(root, record['operation_id'])
+        if receipt is None:
+            continue
+        summaries.append(_operation_summary(record, receipt, pending_fn=physical_pending))
+    pending = sorted((s for s in summaries if s['pending']),
+                     key=lambda s: (s.get('updated_at') or 0.0, s['operation_id']), reverse=True)
+    recent = sorted((s for s in summaries if not s['pending']),
+                    key=lambda s: (s.get('updated_at') or 0.0, s['operation_id']), reverse=True)
+    shown_recent, footer = _oc_cap_list(recent, None if show_all else OPERATIONS_LIMIT,
+                                        flag='--all', noun='operations')
+    shown = pending + shown_recent
+    if as_json:
+        return json.dumps({
+            'schema': 'claude-restart/1',
+            'total': len(summaries),
+            'pending_count': len(pending),
+            'shown': len(shown),
+            'omitted': len(recent) - len(shown_recent),
+            'operations': shown,
+        }, ensure_ascii=False)
+    if not summaries:
+        return 'No recorded restart operations.'
+    lines = [_format_operation_line(s) for s in shown]
+    if pending:
+        cmd = (pending[0].get('commands') or {}).get('recover') or (
+            'bash scripts/claude_restart.sh --recover ' + pending[0]['operation_id'])
+        lines.append('Recover: ' + cmd)
+    if footer:
+        lines.append(footer)
+    return '\n'.join(lines)
+
+
 def open_client(args):
     """Open the local host client for the chosen endpoint; imported lazily (POSIX-only host)."""
     from .client import Client
@@ -1804,8 +2030,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help='retained identity for this exact request (allocated when omitted)')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--status', metavar='ID', help='read-only operation/evidence; no live host required')
-    mode.add_argument('--operations', action='store_true', help='list incomplete/recoverable IDs without an age filter')
+    mode.add_argument('--operations', action='store_true',
+                      help='list pending and recent restart operations (default: newest 10; --all, --json)')
     mode.add_argument('--recover', metavar='ID', help='continue this recorded recipe, not a new restart')
+    parser.add_argument('--all', action='store_true',
+                        help='with --operations: show every recorded operation')
+    parser.add_argument('--json', action='store_true',
+                        help='with --operations: emit one valid claude-restart/1 JSON document')
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help=f"pre-stop settlement/exit observation seconds (default {DEFAULT_TIMEOUT:g}); "
                              "viable replacement startup has no elapsed failure deadline")
@@ -1836,7 +2067,7 @@ def validate_warm_options(parser, args):
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One command family for warm/guarded restart and same-ID status/recover; validates warm grammar before effects and reports retained continuity or in-flight operation facts on refusal without claiming no earlier stop. One Manager rule: an account switch always notifies the current Manager (--resume is noted and unused there, --launch-manager refused, --notify-manager retired with a note); --resume/--launch-manager are for plain restarts, whose follow-up stays outside the physical lock.,
+#   comment=One command family for warm/guarded restart and same-ID status/recover; validates warm grammar before effects and reports retained continuity or in-flight operation facts on refusal without claiming no earlier stop. --operations prints pending operations plus newest 10 concise one-line summaries (cap via oc_common.cap_list; --all for all, --json for one valid claude-restart/1 document, --status ID for one full receipt). One Manager rule: an account switch always notifies the current Manager (--resume is noted and unused there, --launch-manager refused, --notify-manager retired with a note); --resume/--launch-manager are for plain restarts, whose follow-up stays outside the physical lock.,
 # ]
 def main(argv=None) -> int:
     parser = build_parser()
@@ -1893,14 +2124,9 @@ def main(argv=None) -> int:
                 except Exception as error:
                     observation = {'error': type(error).__name__ + ': ' + str(error)}
                 result['current_observation'] = observation
+                print(json.dumps(result, ensure_ascii=False))
             else:
-                receipts = [read_receipt(root, record['operation_id']) for record in read_operations(root)]
-                result = {'schema': 'claude-restart/1', 'operations': [receipt for receipt in receipts
-                    if receipt.get('service', {}).get('state') != 'ready' or
-                    receipt.get('manager', {}).get('state') not in ('ready', 'not_requested') or
-                    receipt.get('notice', {}).get('status') not in (None, 'not_requested', 'sent', 'deferred_by_operator', 'cancelled_by_operator') or
-                    (receipt.get('publication', {}).get('enabled') and receipt['publication'].get('status') != 'confirmed')]}
-            print(json.dumps(result, ensure_ascii=False))
+                print(_render_operations(root, show_all=bool(args.all), as_json=bool(args.json)))
             return 0  # query success is not operation success
         except Exception as error:
             print(f'{type(error).__name__}: {error}', file=sys.stderr)

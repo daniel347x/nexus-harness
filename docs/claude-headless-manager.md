@@ -368,8 +368,8 @@ Every restart (warm, guarded or account switch) prints an operation ID and one `
 receipt. After an interrupted/stopped transition, use that ID, not a new switch request:
 
 ```sh
-bash scripts/claude_restart.sh --operations
-bash scripts/claude_restart.sh --status OPERATION-ID
+bash scripts/claude_restart.sh --operations           # pending + newest 10 one-line summaries (--all, --json)
+bash scripts/claude_restart.sh --status OPERATION-ID  # one operation's full claude-restart/1 receipt
 bash scripts/claude_restart.sh --recover OPERATION-ID
 ```
 

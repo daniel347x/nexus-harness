@@ -248,7 +248,12 @@ def test_plain_restart_recovers_absent_host_under_same_id(recovery, monkeypatch,
     assert restart.main(['--state-root', h.state_root, '--status', h.operation_id]) == 0
     assert json.loads(capsys.readouterr().out)['operation_id'] == h.operation_id
     assert restart.main(['--state-root', h.state_root, '--operations']) == 0
-    assert json.loads(capsys.readouterr().out)['operations'][0]['operation_id'] == h.operation_id
+    ops_text = capsys.readouterr().out
+    assert h.operation_id in ops_text and 'PENDING' in ops_text and 'Recover:' in ops_text
+    assert restart.main(['--state-root', h.state_root, '--operations', '--json']) == 0
+    ops_json = json.loads(capsys.readouterr().out)
+    assert ops_json['schema'] == 'claude-restart/1' and ops_json['operations'][0]['operation_id'] == h.operation_id
+    assert ops_json['pending_count'] == 1 and ops_json['operations'][0]['pending'] is True
     result = invoke(h, recover=True)
     again = invoke(h, recover=True)
     assert result['service']['state'] == 'ready' and again['replayed_completed_operation']
@@ -677,6 +682,9 @@ def test_absent_old_host_without_stop_intent_recovers_to_recorded_pre_stop_outco
     assert restart.main(['--state-root', h.state_root, '--status', h.operation_id]) == 0
     assert json.loads(capsys.readouterr().out)['requested_transition'] == expected
     assert restart.main(['--state-root', h.state_root, '--operations']) == 0
+    ops_text = capsys.readouterr().out
+    assert h.operation_id in ops_text and expected in ops_text
+    assert restart.main(['--state-root', h.state_root, '--operations', '--json']) == 0
     assert [r['operation_id'] for r in json.loads(capsys.readouterr().out)['operations']] == [h.operation_id]
     assert row(h) == before and accounts.selected_account()['epoch'] == 7
 
@@ -702,3 +710,112 @@ def test_unfinished_gate_gap_keeps_ownership_without_exact_absence_proof(recover
     with pytest.raises(RuntimeError, match='unfinished physical transition'):
         with start_admission(h.state_root):
             pytest.fail('unfinished live/uncertain gap must not pass admission')
+
+
+def test_operations_listing_concise_default_cap_all_and_valid_json(tmp_path, capsys):
+    """--operations prints pending + newest 10 concise one-line rows with cap_list, strips dead-session dumps,
+    and --json emits one valid claude-restart/1 JSON document."""
+    root = tmp_path / 'state'
+    assert restart.main(['--state-root', str(root), '--operations']) == 0
+    assert capsys.readouterr().out.strip() == 'No recorded restart operations.'
+    assert restart.main(['--state-root', str(root), '--operations', '--json']) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty == {'schema': 'claude-restart/1', 'total': 0, 'pending_count': 0,
+                     'shown': 0, 'omitted': 0, 'operations': []}
+
+    def make_row(op_id, ts, *, mode=None, kind='restart', account='work', from_account='personal',
+                 old_commit=None, commit='8703ffb27f71a6de', outcome='succeeded', svc_state='ready',
+                 phase='service_ready', pending_stop=False, error_msg=None, who=None, warm_counts=None):
+        req = {'kind': kind, 'account': account if kind == 'account_switch' else None,
+               'close_idle': False, 'namespace': {'state_root': str(root), 'socket_path': str(root / 'host.sock')},
+               'manager': {'policy': 'none', 'resume': None, 'model': None, 'effort': None, 'strict': False},
+               'notify': False, 'control_path': None}
+        if mode:
+            req['mode'] = mode
+        if who:
+            req['caller'] = who
+        old_host = {'host_pid': 100, 'process_witness': None, 'state_root': str(root),
+                    'socket_path': str(root / 'host.sock')}
+        if old_commit:
+            old_host['source'] = {'commit': old_commit}
+        recipe = {'episode_id': 'ep-' + op_id, 'old_host': old_host,
+                  'old_selector': {'present': True, 'account': {'label': from_account}},
+                  'target_source': {'commit': commit} if commit else None}
+        svc = {'state': svc_state, 'account': {'label': account},
+               'source': {'commit': commit} if (svc_state == 'ready' and commit) else None}
+        if mode == 'warm' and warm_counts:
+            svc['warm'] = {k: [f'cc-{k}-{i}' for i in range(n)] for k, n in warm_counts.items()}
+        errors = [{'phase': phase, 'type': 'RestartRefused', 'message': error_msg}] if error_msg else []
+        return {
+            'schema': 'observer-recovery/1', 'operation_id': op_id,
+            'created_at': ts - 10, 'updated_at': ts, 'observations': [], 'facts': {},
+            'pages': {'master': {'ap_id': None}}, 'publication': {'status': 'pending'},
+            'publication_enabled': False, 'routes': {},
+            'transition': {
+                'schema': 'restart-transition/1', 'operation_id': op_id, 'revision': 1,
+                'created_at': ts - 10, 'updated_at': ts, 'request': req, 'recipe': recipe,
+                'phase': phase, 'direction': 'normal', 'requested_transition': outcome,
+                'host_stop_intended': pending_stop, 'physical_active': pending_stop,
+                'service': svc, 'manager': {'policy': 'none', 'state': 'not_requested'},
+                'retry': {'classification': 'settlement' if error_msg else 'none',
+                          'safe_pre_stop_retry': bool(error_msg), 'reason': error_msg},
+                'errors': errors, 'effects': {}, 'phases': {}, 'notice_authorized': False,
+            },
+        }
+
+    huge_refusal = ('refusing to restart: unsettled work must be reviewed first - cc-live1 (role conductor); '
+                    '500 dead historical records: ' + ', '.join(f'cc-dead-{i:04d}' for i in range(500)))
+    base_ts = 1796720000.0
+    with journal(root) as owner:
+        # 1 old pending operation (older than everything else, must still show first!)
+        owner.store.put('observer_recoveries', '', make_row(
+            'op-pending-000', base_ts - 5000, mode='warm', commit='deadbeef1234',
+            outcome='pending', svc_state='starting', phase='starting', pending_stop=True, who='Manager-377'),
+            'op-pending-000')
+        # 12 historical operations (1 huge refusal, 1 switch, 10 warm restarts)
+        owner.store.put('observer_recoveries', '', make_row(
+            'op-refused-001', base_ts + 120, mode=None, commit='89963c8f1111',
+            outcome='refused', svc_state='unchecked', phase='settling', error_msg=huge_refusal),
+            'op-refused-001')
+        owner.store.put('observer_recoveries', '', make_row(
+            'op-switch-002', base_ts + 110, kind='account_switch', from_account='personal', account='third',
+            old_commit='11112222aaaa', commit='33334444bbbb', outcome='succeeded', svc_state='ready'),
+            'op-switch-002')
+        for i in range(10):
+            op_id = f'op-warm-{i:03d}'
+            owner.store.put('observer_recoveries', '', make_row(
+                op_id, base_ts + i * 10, mode='warm', old_commit='aaaa0000' if i == 9 else None,
+                commit=f'c0de{i:04d}9999', warm_counts={'adopted': 4, 'ended': 20, 'pipe': 1 if i == 9 else 0, 'uncertain': 0}),
+                op_id)
+
+    # Default text: pending + newest 10 historical + Recover hint + cap line; huge refusal stripped
+    assert restart.main(['--state-root', str(root), '--operations']) == 0
+    text = capsys.readouterr().out
+    lines = text.splitlines()
+    assert lines[0].startswith('⚠️ PENDING ') and 'op-pending-000' in lines[0] and 'by Manager-377' in lines[0]
+    assert 'op-refused-001' in text and 'dead historical records' not in text and 'cc-dead-0000' not in text
+    assert 'switch personal→third' in text and '11112222→33334444' in text
+    assert 'aaaa0000→c0de0009' in text and '4 adopted, 1 pipe' in text
+    assert 'op-warm-000' not in text and 'op-warm-001' not in text
+    assert lines[-1] == '+2 more operations · --all'
+    assert len(text.encode('utf-8')) < 3000
+
+    # --all text: all 13 shown, no cap line
+    assert restart.main(['--state-root', str(root), '--operations', '--all']) == 0
+    all_text = capsys.readouterr().out
+    assert 'op-warm-000' in all_text and 'op-warm-001' in all_text and '+2 more' not in all_text
+    assert 'cc-dead-0000' not in all_text
+
+    # --json: single valid JSON document, exact counts, no dead-session dump
+    assert restart.main(['--state-root', str(root), '--operations', '--json']) == 0
+    raw_json = capsys.readouterr().out
+    assert len(raw_json.splitlines()) == 1
+    doc = json.loads(raw_json)
+    assert doc['schema'] == 'claude-restart/1'
+    assert (doc['total'], doc['pending_count'], doc['shown'], doc['omitted']) == (13, 1, 11, 2)
+    assert doc['operations'][0]['operation_id'] == 'op-pending-000'
+    assert 'cc-dead-0000' not in raw_json
+
+    assert restart.main(['--state-root', str(root), '--operations', '--all', '--json']) == 0
+    doc_all = json.loads(capsys.readouterr().out)
+    assert (doc_all['total'], doc_all['shown'], doc_all['omitted']) == (13, 13, 0)
