@@ -1553,3 +1553,20 @@ def test_u06_target_of_precedence_and_steer_argv_socket_and_allocator_offer(tmp_
     run_doc = json.loads(capsys.readouterr().out)
     assert run_doc["items"][0]["accepted"] is True
     assert run_doc["items"][1]["accepted"] is False
+
+
+def test_desk_finish_prints_one_line_by_default_and_keeps_json(tmp_path, cfg, db, draft, capsys):
+    directory, run, _ = launch(tmp_path, cfg)
+    file = write_draft(directory, run, draft, outcome="to-dan")
+    assert oc_desk.cmd_rule(args("rule", "--run", run["run"], "--file", str(file)), cfg, db=db,
+                            caller_details=caller(), ingest=lambda c: {"exit": 0}) == 0
+    capsys.readouterr()
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"]), cfg, caller_details=caller(),
+                              steer_fn=lambda argv: (0, "delivered")) == 0
+    text_out = capsys.readouterr().out.strip()
+    assert text_out == f"{run['run']} finished · 1 item · 1 card · notice delivered"
+    assert "{" not in text_out and len(text_out.encode("utf-8")) < 120
+    assert oc_desk.cmd_finish(args("finish", "--run", run["run"], "--json"), cfg, caller_details=caller(),
+                              steer_fn=lambda argv: (0, "delivered")) == 0
+    json_out = json.loads(capsys.readouterr().out)
+    assert json_out["run"] == run["run"] and json_out["state"] == "finished"

@@ -1450,7 +1450,7 @@ def sync_receipts(cfg, path, run, *, writer=None, lock_wait_s: float = 900.0):
 #   id=opc-memory@desk_finish,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), submits any unsynced receipts requests, drains pending requests through MemoryWriter (committing nothing of its own), refuses while any accepted item's request remains in pending/committed/delivering/delivered, marks finished under <run_dir>/run.lock, reads only this run's committed rulings in batched cat-file --batch reads, queues its card notice, and spawns detached explain.,
+#   comment=Enforces batch.confirm_offer first for offered runs (withdrawn -> exit 1, writing nothing; hand-started runs skip it), submits any unsynced receipts requests, drains pending requests through MemoryWriter (committing nothing of its own), refuses while any accepted item's request remains in pending/committed/delivering/delivered, marks finished under <run_dir>/run.lock, reads only this run's committed rulings in batched cat-file --batch reads, queues its card notice, spawns detached explain, and prints a concise one-line receipt by default (full run JSON under --json).,
 # ]
 def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None, engine_store=None,
                lock_wait_s: float = 900.0):
@@ -1588,8 +1588,26 @@ def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, sp
             # A failed handoff leaves enrollment owed; it must never fail the notice.
             with contextlib.suppress(OSError):
                 _explain_log(cfg, f"{run['run']} · not started · {type(error).__name__}: {_explain_error(error)}")
-    emit(run, args)
+    if getattr(args, "json", False):
+        emit(run, args)
+    else:
+        print(_finish_line(run, cards=len(cards), shown=len(shown)))
     return 1 if (run.get("card_notice") or {}).get("state") in ("failed", "uncertain") else 0
+
+
+def _finish_line(run, *, cards=0, shown=0):
+    items = len(run.get("items") or [])
+    parts = [
+        f"{run['run']} finished",
+        f"{items} {'item' if items == 1 else 'items'}",
+        f"{cards} {'card' if cards == 1 else 'cards'}",
+    ]
+    if shown:
+        parts.append(f"{shown} for Dan")
+    notice_state = (run.get("card_notice") or {}).get("state")
+    if notice_state:
+        parts.append(f"notice {notice_state}")
+    return " · ".join(parts)
 
 
 # @beacon[
