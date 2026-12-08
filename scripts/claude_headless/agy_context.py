@@ -12,6 +12,8 @@ import time
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
+import native_surface
+
 
 def digest(raw):
     return hashlib.sha256(raw).hexdigest()
@@ -36,7 +38,11 @@ MORE_TO_OBSERVE = 'more to observe'  # a page bound stopped the observation; the
 TAIL_WINDOW = 65536  # committed prefix tail window hashed by Transcript.observe (P2 H3.2, Q2 [ap:3F8T9W])
 # A completed GENERIC (tool) step ends DONE or one of these; every other row type completes only DONE. CANCELED is
 # what Antigravity writes for a tool call cut by a close in the middle of the call ([ap:UMNHM5]).
-GENERIC_ENDS = ('ERROR', 'INVALID', 'CANCELED')
+GENERIC_ENDS = tuple(sorted(native_surface.names('antigravity', 'step_status') - {'DONE', 'RUNNING'}))
+KNOWN_STEP_TYPES = native_surface.names('antigravity', 'step_type')
+"""The transcript's step types this reader knows: a view of the inventory."""
+KNOWN_STEP_STATUSES = native_surface.names('antigravity', 'step_status')
+"""The transcript's step statuses this reader knows: a view of the inventory."""
 _ORDER_FALLBACKS = {'count': 0}  # P2 H3.3: health.antigravity.order_fallbacks
 
 
@@ -659,6 +665,9 @@ class Transcript:
     def __init__(self, store, record):
         self.store, self.record = store, record
         self.sid, self.generation = record['host_uuid'], record['generation']
+        # None on every read-only view (the observer's shadow, a context report): a live Native wires the host's
+        # register in its own __init__, and only there does an unknown step reach it (P5 §5.2 site 10).
+        self.native_register = None
 
     def source(self):
         return self.store.agy_get('source', self.sid, self.generation) or {
@@ -845,6 +854,14 @@ class Transcript:
             step = row['step_index']
             kind, origin, status = row['type'], row['source'], row['status']
             cursor = f'{self.generation}:{row_pos}:{row_end}:{digest(line)}'
+            register = self.native_register
+            if register is not None:
+                if kind is not None and not (isinstance(kind, str) and kind in KNOWN_STEP_TYPES):
+                    register.observe('antigravity', 'step_type', kind, effect='recorded',
+                                     session=self.record.get('id'), version=self.record.get('binary_version'))
+                if status is not None and not (isinstance(status, str) and status in KNOWN_STEP_STATUSES):
+                    register.observe('antigravity', 'step_status', status, effect='recorded',
+                                     session=self.record.get('id'), version=self.record.get('binary_version'))
             normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
                           'status': status, 'content_texts': content_texts(row.get('content')),
                           'model': row.get('model'),

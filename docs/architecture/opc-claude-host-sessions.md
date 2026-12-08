@@ -121,6 +121,9 @@ Unreviewed-name envelope reasons (`unknown_profile_keys`, `unknown_env_names`)
 no longer refuse collection: names still unreviewed against the current lists
 and stripped parent-session env names raise host-wide once-only
 `envelope_unreviewed:<name>` items (`meta['lifecycle.envelope_unreviewed_raised']`).
+An `unknown_subtype` refusal is judged the same way: a subtype marker is re-judged
+against the inventory at each judgement, as envelope names are, so a review cures
+the generations that carry it at the collector's next pass with no relaunch.
 Idle-proof refusals raise `collection_refused:<code>` items. A never-tasked
 process whose only hold is `background_level_unknown` queues a seed-only
 readback immediately rather than waiting on a sweep.

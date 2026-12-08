@@ -242,3 +242,113 @@ plan = { status = "ignored", why = "the plan list is retained in the raw frame; 
 available_commands_update = { status = "ignored", why = "a command catalog notice; no branch reads it" }
 current_mode_update = { status = "ignored", why = "a mode notice; choices are verified from config_option_update instead" }
 user_message_chunk = { status = "ignored", why = "a replayed echo of the user's own input seen during session/load; nothing is delivered from it" }
+
+# The tool names a guard or a reader matches, and every other tool `system/init` lists (V4). Claude's consumed three
+# are the root-search guard's; the rest are named by a role policy and executed natively.
+[surface.claude.tool]
+Bash = { status = "consumed" }
+Grep = { status = "consumed" }
+Glob = { status = "consumed" }
+Read = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+Edit = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+Write = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+WebFetch = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+WebSearch = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+TaskStop = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+Agent = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+SendMessage = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+
+[surface.antigravity.tool]
+run_command = { status = "consumed" }
+manage_task = { status = "consumed" }
+schedule = { status = "consumed" }
+call_mcp_tool = { status = "consumed" }
+read_file = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+write_file = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+edit_file = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+search_web = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+invoke_subagent = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+define_subagent = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+manage_subagents = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+send_message = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+update_steps = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+ask_question = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+run_workflow = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+swarm = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+list_resources = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+read_resource = { status = "ignored", why = "a standard Antigravity tool the harness reads nothing name-specific from; it drives nothing" }
+
+# The effective-settings readback keys `rules.collection_refusal` reads.
+[surface.claude.readback_key]
+autoCompactEnabled = { status = "consumed" }
+idleCompaction = { status = "consumed" }
+autoMemoryEnabled = { status = "consumed" }
+fastMode = { status = "consumed" }
+hooks = { status = "consumed" }
+env = { status = "consumed" }
+
+# The control requests the host sends (controls.CONTROL_METHODS).
+[surface.claude.control]
+apply_effort = { status = "consumed" }
+apply_flag_settings = { status = "consumed" }
+get_settings = { status = "consumed" }
+interrupt = { status = "consumed" }
+mcp_reconnect = { status = "consumed" }
+mcp_status = { status = "consumed" }
+set_model = { status = "consumed" }
+stop_task = { status = "consumed" }
+
+# The launch flags each runtime's launches pass; `hidden` marks a flag the binary keeps out of its own --help text.
+[surface.claude.cli_flag]
+"--append-system-prompt-file" = { status = "consumed", hidden = true }
+"--effort" = { status = "consumed" }
+"--include-partial-messages" = { status = "consumed" }
+"--input-format" = { status = "consumed" }
+"--mcp-config" = { status = "consumed" }
+"--model" = { status = "consumed" }
+"--output-format" = { status = "consumed" }
+"--permission-mode" = { status = "consumed" }
+"--permission-prompt-tool" = { status = "consumed" }
+"--permission-prompts" = { status = "consumed" }
+"--replay-user-messages" = { status = "consumed" }
+"--resume" = { status = "consumed" }
+"--session-id" = { status = "consumed" }
+"--setting-sources" = { status = "consumed" }
+"--settings" = { status = "consumed" }
+"--strict-mcp-config" = { status = "consumed" }
+"--system-prompt-file" = { status = "consumed", hidden = true }
+"--thinking-display" = { status = "consumed", hidden = true }
+"--tools" = { status = "consumed" }
+"--verbose" = { status = "consumed" }
+
+[surface.antigravity.cli_flag]
+"--process-per-session" = { status = "consumed" }
+"--dangerously-skip-permissions" = { status = "consumed" }
+"--log-file" = { status = "consumed" }
+"--json" = { status = "consumed" }
+
+# ACP methods the host sends or answers.
+[surface.antigravity.acp_method]
+initialize = { status = "consumed" }
+"session/new" = { status = "consumed" }
+"session/load" = { status = "consumed" }
+"session/fork" = { status = "consumed" }
+"session/prompt" = { status = "consumed" }
+"session/set_config_option" = { status = "consumed" }
+"session/request_permission" = { status = "consumed" }
+"session/update" = { status = "consumed" }
+
+# The transcript's step types and statuses.
+[surface.antigravity.step_type]
+PLANNER_RESPONSE = { status = "consumed" }
+USER_INPUT = { status = "consumed" }
+CHECKPOINT = { status = "consumed" }
+GENERIC = { status = "consumed" }
+SYSTEM_MESSAGE = { status = "consumed" }
+
+[surface.antigravity.step_status]
+DONE = { status = "consumed" }
+RUNNING = { status = "consumed" }
+ERROR = { status = "consumed" }
+INVALID = { status = "consumed" }
+CANCELED = { status = "consumed" }

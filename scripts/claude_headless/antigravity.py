@@ -73,6 +73,10 @@ CLI = '/home/daniel347x/.local/bin/agy'
 SCRIPTS = Path(__file__).resolve().parents[1]
 HOOK_EVENTS = tuple(sorted(native_surface.names('antigravity', 'hook_event')))
 """The registered hook events this runtime answers: a view of the inventory, sorted so the tuple is stable."""
+CONSUMED_TOOLS = native_surface.names('antigravity', 'tool', status='consumed')
+"""The Antigravity tool names the host reads one by one: a view of the inventory (per-tool comparisons stay)."""
+KNOWN_ACP_METHODS = native_surface.names('antigravity', 'acp_method')
+"""The ACP methods this host sends or answers: a view of the inventory."""
 CHANNELS_PROTOCOL = 1
 GONE_UNSETTLED_REASON = 'native frontend exited without settled completion'
 CARD_WORKERS = 2  # card computations at once, each in a worker thread ([ap:NQ6Z23] §5.7)
@@ -1248,6 +1252,8 @@ class Native:
         self.changed = asyncio.Event()
         self.delivery, self.transcript = Delivery(self.store, record), LifecycleTranscript(self.store, record)
         self.transcript.monotonic = getattr(self.host, 'monotonic', None)
+        # Only the live transcript gets the register: agy_shadow.ObservedTranscript and context_report stay read-only.
+        self.transcript.native_register = getattr(self.host, 'native_register', None)
         self.invocations = WorkflowyInvocations()
         self.capability, self.last_hook_reference = {}, None
         self.command_lock = asyncio.Lock()
@@ -2018,6 +2024,11 @@ class Native:
             self.save()
             return
         register = getattr(self.host, 'native_register', None)
+        method = frame.get('method')
+        if (register is not None and method is not None
+                and not (isinstance(method, str) and method in KNOWN_ACP_METHODS)):
+            register.observe('antigravity', 'acp_method', method, effect='recorded',
+                             session=self.sid, version=self.record.get('binary_version'))
         if (register is not None and kind is not None
                 and not (isinstance(kind, str) and native_surface.known('antigravity', 'session_update', kind))):
             # P5 §5.2: a kind the inventory does not know is recorded once, in the frame's own transaction, and

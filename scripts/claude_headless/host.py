@@ -77,8 +77,9 @@ SYSTEM_SUBTYPES = native_surface.names('claude', 'system_subtype')
 TASK_SUBTYPES = ('task_started', 'task_updated', 'task_progress', 'background_tasks_changed', 'task_notification')
 """The `system` subtypes that carry native task lifetime; one tuple, so `subtype` is only ever a membership test."""
 ROOT_SEARCH_HOOK = 'root-search-guard'
-INITIALIZE_HOOKS = {'PreToolUse': [{'matcher': 'Bash|Grep|Glob', 'hookCallbackIds': [ROOT_SEARCH_HOOK],
-                                    'timeout': 3600}]}
+INITIALIZE_HOOKS = {'PreToolUse': [{'matcher': '|'.join(
+        tool for tool in ('Bash', 'Grep', 'Glob') if tool in native_surface.names('claude', 'tool', status='consumed')),
+    'hookCallbackIds': [ROOT_SEARCH_HOOK], 'timeout': 3600}]}
 """The host's own SDK hook, registered by every launch's initialize: Claude Code then sends every Bash, Grep
 and Glob call (auto-approved ones included) as a hook_callback with the folder its shell stands in, before
 any permission check (NativeSession.hook_callback: the root-search guard, docs/root-search-guard.md, and on
@@ -1768,6 +1769,16 @@ class NativeSession:
                     detail={'reason': 'native init apiKeySource was not none'}, attention=True)
             self.update(actual_model=event.get('model'), mcp_servers=event.get('mcp_servers'),
                         tools=event.get('tools'), native_init_cursor=cursor)
+            # P5 §5.2 site 8: every tool name the init lists that the inventory lacks, recorded once and driving
+            # nothing. A non-list `tools` is malformed init, never a TypeError (the old `or []` iterated a dict's
+            # keys and raised on an int).
+            tools = event.get('tools')
+            if isinstance(tools, list):
+                for tool in tools:
+                    if not (isinstance(tool, str) and native_surface.known('claude', 'tool', tool)):
+                        self.host.native_register.observe('claude', 'tool', tool, effect='recorded',
+                                                          session=self.sid,
+                                                          version=self.record.get('native_cli_version'))
             self.verify_model_witness(event.get('model'), cursor)
             for mid in sorted(self.pending):
                 # A primary init after an only-if-idle input's `started` frame and before its replay echo: that input

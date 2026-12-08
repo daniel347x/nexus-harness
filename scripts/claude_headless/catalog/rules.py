@@ -175,6 +175,13 @@ ENVELOPE_PROOF_REASONS = frozenset({
 ENVELOPE_UNREVIEWED_REASONS = frozenset({'unknown_profile_keys', 'unknown_env_names'})
 """Stored launch-envelope reason prefixes that only mark an unfamiliar name; these stop refusing collection."""
 
+import native_surface as _native_surface
+
+FALSE_REQUIRED_READBACK_KEYS = tuple(
+    key for key in ('autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled', 'fastMode')
+    if key in _native_surface.names('claude', 'readback_key', status='consumed'))
+"""The readback keys this rule requires to report false: the inventory's view, in this rule's own order."""
+
 
 def unreviewed_envelope_pairs(record):
     """``(surface, name)`` for every unreviewed envelope name, re-judged against today's lists.
@@ -269,7 +276,7 @@ def collection_refusal(record, generation=None):
     settings = record.get('native_effective_settings')
     if not isinstance(settings, dict) or record.get('native_effective_settings_generation') != generation:
         return {'code': 'no_settings_readback', 'text': 'no native effective-settings readback for this generation'}
-    for key in ('autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled', 'fastMode'):
+    for key in FALSE_REQUIRED_READBACK_KEYS:
         if settings.get(key) is not False:
             return {'code': f'setting_not_false:{key}',
                     'text': f'native effective setting {key} is not reported false'}

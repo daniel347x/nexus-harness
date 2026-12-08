@@ -39,6 +39,10 @@ class FixtureInventory:
     def names(self, runtime, surface, status=None):
         return native_surface.names(runtime, surface, status)
 
+    def entry(self, runtime, surface, name):
+        entry = native_surface.entry(runtime, surface, name)
+        return None if entry is None or name in self.omit else entry
+
     def env_runtime(self, name):
         return native_surface.env_runtime(name)
 
@@ -234,20 +238,82 @@ def test_antigravity_new_names_are_items_and_the_control_proves_the_scan(tmp_pat
     assert verdict["checks"][0]["state"] == "unavailable"
 
 
-def test_cli_flags_reports_that_its_surface_has_no_entries_yet(tmp_path):
+def claude_help(*, without=()) -> str:
+    """A fixture `claude --help` listing every declared visible flag, minus `without`."""
+    flags = sorted(native_surface.names("claude", "cli_flag"))
+    return "\n".join(flag for flag in flags if flag not in set(without)) + "\n"
+
+
+def completed(stdout_text: str, returncode: int = 0):
+    return subprocess.CompletedProcess([], returncode, stdout=stdout_text, stderr="")
+
+
+def test_cli_flags_reports_a_visible_flag_missing_from_its_help(tmp_path):
+    inventory = FixtureInventory()
+    visible = "--tools"
+    result = nc.cli_flags("claude", claude_bytes(), inventory, binary_path=tmp_path / "claude",
+                          help_runner=lambda argv: completed(claude_help(without=(visible,))))
+    assert result["state"] == "found"
+    assert result["found"] == [{"surface": "cli_flag", "name": visible, "change": "missing",
+                                "evidence": "declared"}]
+    # A visible flag never falls back to the binary's bytes.
+    assert nc.cli_flags("claude", visible.encode(), inventory, binary_path=tmp_path / "claude",
+                        help_runner=lambda argv: completed(claude_help(without=(visible,))))["found"]
+
+
+def test_cli_flags_accepts_a_hidden_flag_absent_from_help_but_present_in_the_bytes(tmp_path):
+    hidden = sorted(flag for flag in native_surface.names("claude", "cli_flag")
+                    if native_surface.entry("claude", "cli_flag", flag).get("hidden"))
+    assert hidden
+    data = "".join(hidden).encode()
+    result = nc.cli_flags("claude", data, FixtureInventory(), binary_path=tmp_path / "claude",
+                          help_runner=lambda argv: completed(claude_help(without=hidden)))
+    assert result["state"] == "ok" and result["found"] == []
+    absent = nc.cli_flags("claude", b"nothing here", FixtureInventory(), binary_path=tmp_path / "claude",
+                          help_runner=lambda argv: completed(claude_help(without=hidden)))
+    assert {item["name"] for item in absent["found"]} == set(hidden)
+    assert {item["evidence"] for item in absent["found"]} == {"embedded"}
+
+
+@pytest.mark.parametrize("runner", [
+    lambda argv: completed("", returncode=2),
+    lambda argv: completed("   \n"),
+    lambda argv: (_ for _ in ()).throw(OSError("cannot execute")),
+])
+def test_cli_flags_is_unavailable_never_ok_when_the_help_cannot_be_read(tmp_path, runner):
+    result = nc.cli_flags("claude", claude_bytes(), FixtureInventory(), binary_path=tmp_path / "claude",
+                          help_runner=runner)
+    assert result["state"] == "unavailable" and result["found"] == []
+    assert nc.cli_flags("claude", claude_bytes(), FixtureInventory())["state"] == "unavailable"
+
+
+def test_cli_flags_checks_antigravity_against_the_bytes_and_accepts_a_go_bare_name(tmp_path):
+    flags = sorted(native_surface.names("antigravity", "cli_flag"))
+    data = b"\n".join(flag.encode() for flag in flags if flag != "--process-per-session") + b"\nprocess-per-session\n"
+    result = nc.cli_flags("antigravity", data, FixtureInventory())
+    assert result["state"] == "ok" and "1 matched by bare name only" in result["coverage"]
+    missing = nc.cli_flags("antigravity", b"nothing", FixtureInventory())
+    assert {item["name"] for item in missing["found"]} == set(flags)
+    assert {item["evidence"] for item in missing["found"]} == {"embedded"}
+
+
+def test_cli_flags_is_required_from_v4(tmp_path):
     path = bin_file(tmp_path / "claude", claude_bytes())
     verdict = nc.run("claude", path, version="1", checks=("cli_flags",), state_root=tmp_path / "state",
                      inventory=FixtureInventory())
     entry = verdict["checks"][0]
-    assert entry["state"] == "skipped" and entry["required"] is False
-    assert "V4" in entry["coverage"]
+    assert entry["required"] is True
 
 
 def test_login_shape_found_is_one_item_and_an_exception_is_unavailable(tmp_path, monkeypatch):
+    import claude_headless
     import types
     fake = types.ModuleType("claude_headless.antigravity")
     fake.check_login_structure = lambda binary_path=None: {"ok": False, "reason": "id_token_email renamed"}
     monkeypatch.setitem(sys.modules, "claude_headless.antigravity", fake)
+    # `from claude_headless import antigravity` reads the package attribute, so a fake bound only in sys.modules is
+    # bypassed when another test already imported the real submodule.
+    monkeypatch.setattr(claude_headless, "antigravity", fake, raising=False)
     result = nc.check_login_shape(tmp_path / "agy")
     assert result["state"] == "found" and result["coverage"] == "id_token_email renamed"
     assert result["found"] == [{"surface": "login", "name": "login_shape", "change": "new",

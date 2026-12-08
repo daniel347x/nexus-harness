@@ -63,6 +63,8 @@ import json
 import re
 import time
 
+import native_surface
+
 __all__ = [
     'CONTROL_METHODS', 'SETTING_METHODS', 'POLL_SECONDS', 'dispatch_control', 'read_settings',
     'settings_gate', 'restore_setting_gate', 'reconcile_setting_state', 'resolve_readback',
@@ -71,9 +73,8 @@ __all__ = [
     'SEAT_SWITCH_AUTHORITY', 'SEAT_SWITCH_ROLES', 'setting_allowed',
 ]
 
-CONTROL_METHODS = ('interrupt', 'set_model', 'apply_flag_settings', 'apply_effort', 'get_settings', 'stop_task',
-                   'mcp_status', 'mcp_reconnect')
-"""The method names ``Host.dispatch`` routes here; anything else stays a loud error."""
+CONTROL_METHODS = tuple(sorted(native_surface.names('claude', 'control')))
+"""The method names ``Host.dispatch`` routes here: a view of the inventory; anything else stays a loud error."""
 
 SETTING_METHODS = ('set_model', 'apply_flag_settings', 'apply_effort')
 """The setters: Manager (or an explicit seat switch), idle-only, gated until a native readback verifies them."""
@@ -831,6 +832,15 @@ def resolve_readback(session, readback, *, request_id=None, source='readback'):
     # complete get_settings effective snapshot, distinct from the two applied choices.
     session.update(native_effective_settings=readback.get('effective'),
                    native_effective_settings_generation=session.generation)
+    # P5 §5.2 site 9: an effective-settings key the inventory lacks, recorded once as it is stored, driving nothing.
+    effective_snapshot = readback.get('effective')
+    if isinstance(effective_snapshot, dict):
+        register = getattr(session.host, 'native_register', None)
+        if register is not None:
+            for key in effective_snapshot:
+                if not (isinstance(key, str) and native_surface.known('claude', 'readback_key', key)):
+                    register.observe('claude', 'readback_key', key, effect='recorded', session=session.sid,
+                                     version=session.record.get('native_cli_version'))
     effective = _merge_effective(session, readback, request_id, source)
     session.update(controls_effective=effective)
     pending_id = _pending_setting_id(session)

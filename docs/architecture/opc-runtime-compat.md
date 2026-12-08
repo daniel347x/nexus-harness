@@ -107,40 +107,31 @@ plants one fake value per runtime prefix and per session name of the inventory, 
 read from `/proc/‹pid›/environ`, must carry none of them, keep the built `PATH`, `HOME` and XDG
 homes, and take the registered `UV_PROJECT_ENVIRONMENT` over the caller's.
 
-### 1.2 The hand-kept name lists
+### 1.2 One reviewed inventory of names
 
-Every judgement reads a list written by hand — one reviewed inventory for the services, and, until
-V1b, the launch's own lists. A name absent from a list is kept and passed on.
+Every judgement reads one reviewed file, `config/native_surface.toml` (read by
+`scripts/native_surface.py`): a runtime's `env_prefixes`, its `env` session entries, and the
+surfaces of §3. A name absent from it is kept and passed on. The launch's own hand-kept lists are
+gone since V1b. The only hand list left is `_REMOVED_ENV_NAMES` and its prefixes and suffixes in
+`launch.py`: not a runtime vocabulary, but the Max-only rule the child rule does not cover.
 
-| List | Where | Holds | Read by |
-|---|---|---|---|
-| `[runtime.*]` `env_prefixes`, surface `env` | `config/native_surface.toml`, read by `scripts/native_surface.py` | Each runtime's namespaces and every environment name a runtime sets for one session | `service_environment` (a manager name in a namespace is dropped), `child_environment`, `oc.sh native probe` |
-| `_CLAUDE_PARENT_ENV_NAMES`, `_OPENCODE_PARENT_ENV_NAMES`, joined as `_PARENT_SESSION_ENV_NAMES` | `claude_headless/launch.py` | The same Claude context names; OpenCode's shell markers and its stale handoff ticket | `sanitize_environment` (Claude children, `claude auth` calls, `host.subscription_preflight`), `antigravity.build_launch`, `Runtime.quota_read`, `rules.unreviewed_envelope_names` |
-| `_REMOVED_ENV_NAMES`, `_REMOVED_ENV_PREFIXES`, `_REMOVED_ENV_SUFFIXES` | `launch.py` | The binding names, the shell adapter's names, auth, provider, base-URL, minimal-mode, budget and turn caps | `sanitize_environment`; `_load_profile` refuses a profile that carries one |
-| `ENVELOPE_REVIEWED_PROFILE_KEYS`, `ENVELOPE_REVIEWED_PROFILE_ENV`, `ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV`, `ENVELOPE_FEATURE_GATE_NAMESPACES` | `launch.py` | The settings keys and environment names reviewed as starting no hidden work; the four namespaces (`CLAUDE_`, `ANTHROPIC_`, `ENABLE_`, `DISABLE_`) whose unreviewed names count as unknown | `collector_envelope`, `rules.unreviewed_envelope_names` |
-| Seven Google and Gemini key names, written twice | `antigravity.build_launch` (inline) and `antigravity._QUOTA_STRIP_ENV` | API-key and base-URL overrides | the Neon launch; the host's `agy usage` (`Runtime.quota_read`), which the command line reaches only through the host verb (`oc_usage_neon._native_command` starts no `agy`) |
-| `_STRIPPED_ENV_PREFIXES` | `claude_headless/census.py` | `AGY_CONTEXT_`, `CC_CONTEXT_` | `_child_env`, for the census child |
-| `_clear_caller_session_env` | `scripts/conftest.py` | Three caller-identity names and every `AGY_CONTEXT_*` | the test suite's doorbell fixture |
-
-A service's names are one reviewed inventory: a name a runtime's namespace claims is dropped from
-the manager's environment, and a name a service needs is declared for it or not present at all. The
-inventory now names each runtime's prefixes and every session name (`ANTIGRAVITY_*` and `AGY_*`
-included), so `service_env.child_environment` already drops them for the detached children it
-builds. The launch's own lists remain until V1b folds them into the same inventory:
-`_PARENT_SESSION_ENV_NAMES` writes the Claude names a second time, and `sanitize_environment` still
-judges a Claude child by those lists, so a launch from a Neon session's shell passes that session's
-context until the child rule lands. Of the two production session launches,
-`sanitize_environment` keeps that binding in every Claude child and `antigravity.build_launch`
-removes it. `Runtime.quota_read` and the census child also remove it, for their own one-shot
-children.
+| Inventory part | Holds | Read by |
+|---|---|---|
+| `[runtime.*]` `env_prefixes`, surface `env` | Each runtime's namespaces and every environment name a runtime sets for one session | `service_environment`, `child_environment`, `sanitize_environment`, `antigravity.build_launch`, `Runtime.quota_read`, `census._run_in_child`, the observer worker and the Projector child, `rules.unreviewed_envelope_names`, `oc.sh native probe` |
+| `_REMOVED_ENV_NAMES`, `_REMOVED_ENV_PREFIXES`, `_REMOVED_ENV_SUFFIXES` | The binding names, the shell adapter's names, auth, provider, base-URL, minimal-mode, budget and turn caps (outside every namespace) | `sanitize_environment`; `_load_profile` refuses a profile that carries one |
+| Surfaces `profile_key`, `profile_env` | The maintained profile's settings keys and env names reviewed as starting no hidden work | `launch.ENVELOPE_REVIEWED_PROFILE_KEYS` and `ENVELOPE_REVIEWED_PROFILE_ENV` (views), `collector_envelope`, `rules.unreviewed_envelope_names` |
+| Surfaces `frame_type`, `system_subtype`, `hook_event`, `session_update`, `tool`, `readback_key`, `control`, `cli_flag`, `acp_method`, `step_type`, `step_status` | Every native vocabulary a reader matches (§3) | `host.KNOWN_TYPES`, `host.SYSTEM_SUBTYPES`, `antigravity.HOOK_EVENTS`, `controls.CONTROL_METHODS`, `agy_context`'s step views, `native_check`, and the readers |
+| Seven Google and Gemini key names | API-key and base-URL overrides | `antigravity._QUOTA_STRIP_ENV`, by the Neon launch and `Runtime.quota_read` |
 
 ### 1.3 What a native child is given
 
 **A Claude child** (`launch.build_launch`, then `Host.launch`), in this order:
 
 1. The built host environment (§1.1), whatever its starter had.
-2. `sanitize_environment` drops the parent-session names and the removed names, and records the
-   dropped names (never values) as `removed_env_names`. Every other name is kept.
+2. `sanitize_environment` calls `service_env.child_environment` first: every name any runtime's
+   prefixes or session entries claim is dropped. It then drops the Max-only names outside those
+   namespaces (`_REMOVED_ENV_NAMES`), and records every dropped name (never a value) as
+   `removed_env_names`. Every other name is kept.
 3. The maintained profile's `env` block (`config/claude-headless-settings.json`; a resume or a
    fork reuses its stored `settings.json`).
 4. `FORCED_LAUNCH_ENV` and `UNRECOGNIZED_MODEL_ENV` where the profile is silent; a Manager's
@@ -152,13 +143,12 @@ children.
 7. `Host.launch` adds the fresh `CC_CONTEXT_EXECUTION_ID`, `CC_CONTEXT_BINDING` and
    `CC_CONTEXT_HOST_SOCKET`, and on one fork its source-alive name, then spawns.
 
-**A Neon frontend** (`antigravity.build_launch`): the host's `os.environ`, minus
-`_PARENT_SESSION_ENV_NAMES`, every `CC_CONTEXT_*` and `AGY_CONTEXT_*` name and the seven Google
-key names (recorded as `removed_env_names`); plus `AGY_CLI_AUTO_COMPACT_OVERRIDE`, the four
-`AGY_CONTEXT_*` names, `AGY_SCRIPTS` and `PYTHONDONTWRITEBYTECODE`. Nothing judges what remains.
-An `ANTIGRAVITY_*` name, `AI_AGENT`, and any Claude name outside the list reach the frontend, its
-hook commands and its context MCP child. `Runtime.quota_read` (`agy usage --json`) applies the
-same removal and adds nothing.
+**A Neon frontend** (`antigravity.build_launch`): the host's `os.environ` through
+`service_env.child_environment` — every runtime's names, `ANTIGRAVITY_*` and `AI_AGENT` included —
+then the seven Google key names; every dropped name is recorded as `removed_env_names`. It adds
+`AGY_CLI_AUTO_COMPACT_OVERRIDE`, the four `AGY_CONTEXT_*` names, `AGY_SCRIPTS` and
+`PYTHONDONTWRITEBYTECODE`. Nothing judges what remains. `Runtime.quota_read` (`agy usage --json`)
+builds its environment the same way, and adds nothing.
 
 **An OpenCode shell** gets what OpenCode gives it: the server's environment and OpenCode's own
 session markers. Nothing here builds or judges it.
@@ -209,42 +199,43 @@ mode and companion commit, and the names file beside it records the namespace li
 artifact's comparison. `oc.sh native status` reads the installed binaries' verdicts, and
 `oc.sh native review RUNTIME` writes one evidence packet for the names no entry covers.
 
-## 3. The native vocabulary the harness reads, and what an unknown does today
+## 3. The native vocabulary the harness reads, and what an unknown does
 
-| Runtime · kind | Where the harness enumerates it | An unknown today |
+| Runtime · kind | Where the harness enumerates it | An unknown |
 |---|---|---|
-| Claude · stream frame types | `host.KNOWN_TYPES`, read in `NativeSession.frame` | Kept as an `unknown_frame` event; the record gets `protocol_attention`. |
-| Claude · `system` subtypes | An inline tuple in `NativeSession.project` | An `unknown_system_subtype` event; the subtype joins the record's `unknown_system_subtypes`, and `rules.collection_refusal` then refuses that generation (`unknown_subtype`). One `collection_refused` item per session. |
-| Claude · the hook the host registers | `host.INITIALIZE_HOOKS`: `PreToolUse` on `Bash\|Grep\|Glob` | A renamed tool no longer reaches the root-search and delete guards. `NativeSession.root_search_witness` flags a call by one of the three names it knows that ran unseen; it cannot see a new name. |
-| Claude · environment names | The inventory's `env` entries, read by `service_environment` and `child_environment`, and the launch's lists of §1.2 | Kept and passed on. In a feature-gate namespace it also marks the launch envelope (`unknown_env_names`). The static checks report an embedded session-list name the inventory lacks (`session_lists`) and, in review, a namespaced literal new since the previous artifact. |
-| Claude · settings and readback keys | `ENVELOPE_REVIEWED_PROFILE_KEYS`, `_REQUIRED_FALSE_PROFILE_KEYS`; the readback checks in `rules.collection_refusal` | An unreviewed profile key marks the envelope (`unknown_profile_keys`). A missing or renamed readback key refuses every generation (`setting_not_false:‹key›`, `no_env_block`, `cron_gate_open`, `state_events_off`). |
-| Claude · control requests the host sends | `controls.CONTROL_METHODS` | Ours to change. |
-| Antigravity · ACP methods and capabilities | Inline in `antigravity.Native` | A missing `systemPrompt.append` capability fails the setup. |
-| Antigravity · `sessionUpdate` kinds | Inline in `Native.project`: `usage_update`, `config_option_update`, `tool_call`, `tool_call_update`, `agent_message_chunk` | Any other kind changes nothing and leaves no mark that it was unknown. The raw frame stays in the run folder. |
-| Antigravity · hook events | `antigravity.HOOK_EVENTS`, six names | An event outside the six is never registered, so it never arrives; a hook post naming one is refused. |
-| Antigravity · transcript step types and statuses | Matched by name in `agy_context.Transcript.observe` (`CHECKPOINT`, `SYSTEM_MESSAGE`, `PLANNER_RESPONSE`) and in the delivery and lifecycle readers | Any other type is normalized and kept, and drives nothing. |
-| Antigravity · environment names | The inventory's `env` entries (each is a session name), and `antigravity.build_launch`'s removal loop | Kept and passed on by the launch; the static check reports a new `AGY_` or `ANTIGRAVITY_` literal the inventory lacks. |
+| Claude · stream frame types | `host.KNOWN_TYPES`, read in `NativeSession.frame` | Kept as an `unknown_frame` event; the record gets `protocol_attention`; the register records `claude/frame_type/‹type›` (`holds_settlement`). |
+| Claude · `system` subtypes | `host.SYSTEM_SUBTYPES` in `NativeSession.project` | An `unknown_system_subtype` event; the subtype joins the record's `unknown_system_subtypes`; the register records it (`refuses_collection`). `rules.collection_refusal` refuses that generation (`unknown_subtype`) only while the loaded inventory still rejects the subtype, so a review cures it at the collector's next pass, with no relaunch. |
+| Claude · the hook the host registers, and the tools `system/init` lists | `host.INITIALIZE_HOOKS`'s matcher, built from surface `tool`; `NativeSession.project` at `system/init` | A renamed tool no longer reaches the root-search and delete guards (`root_search_witness` flags a call by one of the three names it knows that ran unseen). A tool name the inventory lacks is recorded (`claude/tool/‹name›`, `recorded`) and drives nothing. |
+| Claude · environment names | The inventory's `env` entries, by `service_environment`, `child_environment` and `sanitize_environment` (§1.2) | Dropped from the child and recorded (`‹runtime›/env/‹name›`, `dropped`). The static checks report an embedded session-list name the inventory lacks (`session_lists`) and, in review, a namespaced literal new since the previous artifact. |
+| Claude · settings and readback keys | Surfaces `profile_key`, `profile_env` and `readback_key`; `_REQUIRED_FALSE_PROFILE_KEYS`; the readback checks in `rules.collection_refusal` | An unreviewed profile key or profile env name marks the envelope (`unknown_profile_keys` / `unknown_env_names`) and is recorded (`profile_key` / `profile_env`, `recorded`). An effective-settings key the inventory lacks is recorded (`readback_key`). A missing or renamed key still refuses every generation (`setting_not_false:‹key›`, `no_env_block`, `cron_gate_open`, `state_events_off`). |
+| Claude · control requests and launch flags | `controls.CONTROL_METHODS` and surface `cli_flag` (views) | Ours to change. A flag the installed binary no longer has is a `missing` item of its verdict (`native_check.cli_flags`), never a refusal. |
+| Antigravity · ACP methods and capabilities | `antigravity.KNOWN_ACP_METHODS` in `Native.project` | A missing `systemPrompt.append` capability fails the setup. A method the inventory lacks is recorded (`antigravity/acp_method/‹method›`, `recorded`) and drives nothing. |
+| Antigravity · `sessionUpdate` kinds | Surface `session_update` | Any other kind changes nothing; the register records it (`antigravity/session_update/‹kind›`, `recorded`, after the `session/load` replay return). The raw frame stays in the run folder. |
+| Antigravity · hook events | `antigravity.HOOK_EVENTS`, a view of surface `hook_event` | An event outside the six is never registered, so it never arrives; a hook post naming one is refused and recorded (`antigravity/hook_event/‹event›`, `refused`). |
+| Antigravity · transcript step types and statuses | `agy_context.KNOWN_STEP_TYPES` / `KNOWN_STEP_STATUSES` (views of surfaces `step_type` and `step_status`), read in the live `Transcript.observe`; `GENERIC_ENDS` from the status view | A type the inventory lacks is normalized, kept, recorded (`antigravity/step_type/‹type›`) and drives nothing. An unknown status is refused by the reader as an unavailable record before any row is normalized, so it leaves no record. The observer's shadow transcript and `context_report` carry no register and write nothing. |
+| Antigravity · environment names | The inventory's `env` entries (each is a session name), read by `service_env.child_environment` | Dropped from the child and recorded (`‹runtime›/env/‹name›`, `dropped`); the static check reports a new `AGY_` or `ANTIGRAVITY_` literal the inventory lacks. |
 | OpenCode · API and plugin contract | `oc_upgrade_checks.py`'s rows | A failed row at upgrade time. |
-| OpenCode · shell markers | The inventory's `env` entries, and `_OPENCODE_PARENT_ENV_NAMES` until V1b | Declared names are dropped from a child; the advisory `UP-19` prints a candidate's own new shell env name and never fails the upgrade. |
+| OpenCode · shell markers | The inventory's `env` entries | Declared names are dropped from a child; the advisory `UP-19` prints a candidate's own new shell env name and never fails the upgrade. |
 
-The environment vocabulary is one reviewed file, read by the services' builder, the detached children's
-builder and the static checks; the checks read it and never edit it. The frame types, subtypes, hook
-events, tool names and flags remain per-module lists until V4 makes each a view of the same inventory.
+Every vocabulary in this table is a surface of the one reviewed file, read by the launch, the stream
+readers, the collector, the update checks and the reading; the checks read it and never edit it. Each
+module keeps its constant name as a view computed at import, so a reader's text stays true and the
+literal list lives in one place only (NP4).
 
-## 4. Where an unknown surfaces today
+## 4. Where an unknown surfaces
 
 ```mermaid
 flowchart TB
     U1["An unreviewed settings key or feature-gate env name<br/>in a launch envelope"]
     U2["An unknown system subtype;<br/>a missing or renamed readback key"]
     U3["An unknown frame type"]
-    U4["An unknown Antigravity sessionUpdate kind;<br/>an inherited ANTIGRAVITY_* or AGY_* name;<br/>any inherited name outside the four namespaces"]
+    U4["An unknown Antigravity sessionUpdate kind, ACP method or step type;<br/>an inherited name outside the inventory"]
     U5["A new runtime version"]
 
     U1 --> I1["Collector: each name is claimed once host-wide (meta lifecycle.envelope_unreviewed_raised)<br/>and gets one item, envelope_unreviewed:‹name›, on the session record being judged then.<br/>Collection goes on."]
     U2 --> I2["Collector: a collection_refused:‹code› item on every affected session.<br/>That generation is never collected automatically."]
     U3 --> E3["An event and protocol_attention on that session's record"]
-    U4 --> N4["Nothing"]
+    U4 --> N4["The host's native-surface register (health.native_surface),<br/>served by oc.sh native status: one item per key,<br/>and one overflow item while the register is full"]
     U5 --> V5["Recorded on each session's record.<br/>Antigravity only: one login-structure check per new version"]
 
     I1 --> WQ["card/1 items → the engine's watch queue (engine/seats/watch.py)"]
@@ -271,6 +262,14 @@ flowchart TB
   given one item, on the session record being judged then. The claim and the item are two
   records: a forget removes that session's tables, not `meta`, and a claimed name is not raised
   again. What the watch queue still shows after that is not traced here.
+- **The host's register** (`claude_headless/native_register.py`) holds one record per
+  `‹runtime›/‹surface›/‹name›` the inventory does not know, at most 256, the one seen longest ago
+  evicted and counted. A site records a name inside the transaction that commits the event carrying
+  it, so the store never holds the event without its record; a record whose transaction rolled back
+  is written at the next lifecycle tick. `health.native_surface` serves it from memory, and
+  `oc_native.reading` turns it into one `unknown` item per key — with "reviewed; takes effect at the
+  host's next warm restart" when the inventory already knows a name whose blocking effect waits on
+  that restart — and one `overflow:host` item while the register is full.
 - **The watch queue** gives `envelope_unreviewed` the default `todo`, with no term
   (`watch.DEFAULTS`, `watch.NO_TERM`), so it is never reopened or escalated.
 - **The minute check** is drawn in `opc-engine-check.md`. It runs from a systemd timer outside the
@@ -294,31 +293,3 @@ flowchart TB
   Manager on duty through the minute check. It informs and never acts: no button, link or form of
   its own, and nothing is refused for it. The other two read neither the host's items nor this
   route.
-
-## 5. The faults today
-
-- **The lists are maintained by incident.** A new session-context name from a runtime update is
-  unknown to every list until someone adds it to each one, in two files that must agree. The checks
-  now find the names a new artifact carries, but reviewing them is still a commit by hand.
-- **The child rule is still by exact name.** `ANTIGRAVITY_*` and `AGY_*` are in the inventory and
-  `service_env.child_environment` drops every runtime's prefixes and session names, but the Claude
-  launch's own lists (`_PARENT_SESSION_ENV_NAMES`) still govern what a Claude child receives until
-  V1b folds them into the inventory; `CLAUDE*` names are removed one at a time there.
-- **An unknown is quiet until it strands sessions.** An unreviewed name is a to-do that nothing
-  escalates. An unknown that refuses collection is one item per session, and reaches the Manager
-  at once only as the minute check's leak count, after those sessions have outstayed their grace
-  and number `CLAUDE_PROCESS_EXCESS`. Several unknowns leave no trace at all.
-- **Two markers are not re-judged on the generation that carries them.** An unreviewed name in a
-  stored envelope is judged again against today's lists whenever its record is judged. A subtype
-  written to a generation's `unknown_system_subtypes`, and `protocol_attention`, stay on that
-  living generation whatever the reader has learned since: teaching a list does not lift them.
-  A proved exit and a new generation replace them, because the next generation's record is built
-  anew. `protocol_attention` holds automatic settlement only; a deliberate operator close treats
-  it as advisory.
-- **A check reads names, not conditions.** The static checks compare an artifact's names against
-  the inventory, so a default that changed with no new name, a message whose meaning changed, or a
-  server-side change is not found by them: a changed default is met only by the reaper, one refused
-  generation at a time. No check refuses an install, and none starts a session or a model.
-- **A record ties names to the artifact, not to the session.** A verdict carries the binary's
-  SHA-256 and version, so a name a new artifact brought is recorded against it; the host's own
-  register of unknown items is not stamped with the binary version that carried each one.

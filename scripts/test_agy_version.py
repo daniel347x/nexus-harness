@@ -31,7 +31,9 @@ def home(tmp_path, monkeypatch):
 
 
 def fixture_binary(path: Path, extra: bytes = b"") -> Path:
-    data = b'#!/bin/sh\nANTIGRAVITY_AGENT=1\nAGY_ACCOUNT=fixture\n' + extra + b'exit 0\n'
+    # The four launch flags the V4 cli_flags check requires as byte literals (P5 §6.3).
+    data = (b'#!/bin/sh\nANTIGRAVITY_AGENT=1\nAGY_ACCOUNT=fixture\n'
+            b'--process-per-session\n--dangerously-skip-permissions\n--log-file\n--json\n') + extra + b'exit 0\n'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     path.chmod(0o755)

@@ -51,10 +51,9 @@ CHECKS = {
 REQUIRED = {
     "session_lists": True,
     "namespace_literals": True,
-    "cli_flags": False,   # P5 §6.3: required from V4. In V3 it reports its surface has no entries yet.
+    "cli_flags": True,    # P5 §6.3: required from V4, when the inventory carries each launch flag.
     "login_shape": True,
 }
-CLI_FLAGS_SKIPPED = "no cli_flag entries in inventory yet (V4)"
 
 NAME_BYTES = re.compile(rb'"([A-Z][A-Z0-9_]+)"')
 # A name that stands as a token: nothing name-shaped on either side. Antigravity's binary keeps no quotes around its
@@ -231,15 +230,55 @@ def namespace_literals(runtime: str, data: bytes, inventory, state_root: Path, s
     return {"state": "found" if found else "ok", "found": found, "_names": names, "coverage": coverage}
 
 
-def cli_flags(runtime: str, data: bytes, inventory) -> dict:
-    """§6.3 `cli_flags`, skipped until V4 fills the `cli_flag` entries; then each flag must still be a literal."""
+def cli_flags(runtime: str, data: bytes, inventory, *, binary_path: Path | None = None, help_runner=None) -> dict:
+    """§6.3 `cli_flags`: every declared launch flag is still there, statically.
+
+    Claude is checked against the EXACT installed binary's own `--help` (never PATH), run through `help_runner`
+    when one is given; a hidden flag (one the binary keeps out of its help text) is also accepted as a byte
+    literal. A help that cannot be read is `unavailable`, never `ok`. Antigravity is checked against the
+    binary's bytes only — no script ever starts `agy` (NP7) — and a Go string table may glue a flag without
+    its leading `--`, so the bare name is accepted there too and reported in `coverage`.
+    """
     flags = sorted(inventory.names(runtime, "cli_flag"))
-    if not flags:
-        return {"state": "skipped", "found": [], "coverage": CLI_FLAGS_SKIPPED}
-    missing = [flag for flag in flags if flag.encode("utf-8") not in data]
-    found = [{"surface": "cli_flag", "name": flag, "change": "missing", "evidence": "embedded"} for flag in missing]
+    if runtime == "claude":
+        if binary_path is None:
+            return {"state": "unavailable", "found": [], "coverage": "claude binary path unavailable"}
+        try:
+            if help_runner is not None:
+                completed = help_runner([str(binary_path), "--help"])
+            else:
+                completed = subprocess.run([str(binary_path), "--help"], capture_output=True, text=True,
+                                           timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return {"state": "unavailable", "found": [],
+                    "coverage": "claude --help could not be read for this binary"}
+        help_text = getattr(completed, "stdout", "") or ""
+        if getattr(completed, "returncode", 1) != 0 or not help_text.strip():
+            return {"state": "unavailable", "found": [],
+                    "coverage": "claude --help failed or printed nothing for this binary"}
+        found = []
+        for flag in flags:
+            meta = (inventory.entry("claude", "cli_flag", flag)
+                    if hasattr(inventory, "entry") else None) or {}
+            if meta.get("hidden"):
+                if flag in help_text or flag.encode("utf-8") in data:
+                    continue
+                found.append({"surface": "cli_flag", "name": flag, "change": "missing", "evidence": "embedded"})
+            elif flag not in help_text:
+                found.append({"surface": "cli_flag", "name": flag, "change": "missing", "evidence": "declared"})
+        return {"state": "found" if found else "ok", "found": found,
+                "coverage": f"{len(flags)} flag(s) checked against the installed binary's --help"}
+    found, bare = [], 0
+    for flag in flags:
+        encoded = flag.encode("utf-8")
+        if encoded in data:
+            continue
+        if flag.startswith("--") and flag[2:].encode("utf-8") in data:
+            bare += 1
+            continue
+        found.append({"surface": "cli_flag", "name": flag, "change": "missing", "evidence": "embedded"})
     return {"state": "found" if found else "ok", "found": found,
-            "coverage": f"{len(flags)} flag(s) checked as literals"}
+            "coverage": f"{len(flags)} flag(s) checked as byte literals; {bare} matched by bare name only"}
 
 
 def check_login_shape(path: Path) -> dict:
@@ -404,7 +443,7 @@ def run(runtime: str, path, *, version=None, mode="static", checks=None, state_r
         elif ident == "namespace_literals":
             result = namespace_literals(runtime, data, surface, root, sha12, session_names)
         elif ident == "cli_flags":
-            result = cli_flags(runtime, data, surface)
+            result = cli_flags(runtime, data, surface, binary_path=resolved)
         else:
             result = check_login_shape(resolved)
         results.append({"id": ident, "required": REQUIRED[ident], **result})

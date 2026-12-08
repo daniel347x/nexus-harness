@@ -287,13 +287,14 @@ def test_an_injected_register_error_inside_a_claude_read_keeps_no_event_and_reco
             # The read committed nothing: no event for the frame, and its bytes are not past the checkpoint.
             assert not events(session, 'unknown_frame')
             assert channels.stream_end(host.store, session.sid, 1, 'stdout') == before_offset
-            assert host.store.meta_get(META_KEY) is None
+            assert 'claude/frame_type/future_frame_type' not in (
+                (host.store.meta_get(META_KEY) or {}).get('records') or {})
             session.clear_infrastructure_error('fixture store works again')
             await until(lambda: events(session, 'unknown_frame'))
             [row] = events(session, 'unknown_frame')
             assert row['length'] == len(raw)
-            [record] = host.native_register.health()['unknown']
-            assert record['key'] == 'claude/frame_type/future_frame_type'
+            records = {record['key']: record for record in host.native_register.health()['unknown']}
+            assert records['claude/frame_type/future_frame_type']['effect'] == 'holds_settlement'
     asyncio.run(scenario())
 
 
@@ -433,4 +434,104 @@ def test_the_neon_frame_transaction_records_the_kind_once_when_the_write_succeed
     assert record['key'] == 'antigravity/session_update/future_kind'
     assert record['effect'] == 'recorded' and record['versions'] == ['1.5.26']
     assert native.record.get('durability') is None
+    store.db.close()
+
+
+# ---------------------------------------------------------------------------------------------- the V4 sites
+
+def test_the_system_init_site_records_an_unknown_tool_once_and_never_raises_on_a_bad_list(tmp_path):
+    async def run():
+        host, serving, session, _clock = await setup(tmp_path)
+        try:
+            frame(session, {'type': 'system', 'subtype': 'init', 'tools': ['Bash', 'Grep', 'FUTURE_TOOL']})
+            frame(session, {'type': 'system', 'subtype': 'init', 'tools': ['Bash', 'FUTURE_TOOL']})
+            [record] = host.native_register.health()['unknown']
+            assert record['key'] == 'claude/tool/FUTURE_TOOL' and record['count'] == 2
+            attention = session.record.get('protocol_attention')
+            frame(session, {'type': 'system', 'subtype': 'init', 'tools': 42})  # malformed: never a TypeError
+            assert session.record.get('protocol_attention') == attention
+            assert len(host.native_register.health()['unknown']) == 1
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_the_readback_site_records_an_unknown_effective_key_once(tmp_path):
+    from claude_headless import controls
+
+    async def run():
+        host, serving, session, _clock = await setup(tmp_path)
+        try:
+            readback = {'effective': {'autoCompactEnabled': False, 'idleCompaction': False,
+                                      'autoMemoryEnabled': False, 'fastMode': False, 'hooks': None,
+                                      'env': {'DISABLE_CRON': '1', 'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS': '1'},
+                                      'futureKey': 1}}
+            controls.resolve_readback(session, readback)
+            controls.resolve_readback(session, readback)
+            [record] = host.native_register.health()['unknown']
+            assert record['key'] == 'claude/readback_key/futureKey' and record['count'] == 2
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def _transcript_payload(tmp_path, name, rows):
+    from claude_headless.agy_context import Transcript
+    from claude_headless.store import Store
+
+    store = Store(tmp_path / f'state-{name}')
+    run_dir = tmp_path / f'run-{name}'
+    run_dir.mkdir()
+    record = {'host_uuid': name, 'execution_id': name, 'generation': 1, 'native_session_id': 'native-' + name,
+              'context_epoch': 0, 'run_dir': str(run_dir), 'labels': {}, 'role': 'worker'}
+    root = tmp_path / ('native-' + name)
+    root.mkdir()
+    transcript = root / 'transcript_full.jsonl'
+    transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+    return store, record, Transcript(store, record), {'conversationId': 'native-' + name,
+                                                       'transcriptPath': str(transcript),
+                                                       'artifactDirectoryPath': str(root)}
+
+
+def test_the_transcript_sites_record_an_unknown_type_and_status_only_on_the_live_transcript(tmp_path):
+    rows = [{'step_index': 0, 'type': 'FUTURE_STEP', 'source': 'MODEL', 'status': 'DONE', 'content': 'one'}]
+
+    # A read-only Transcript (the observer's shadow, a context report): no register, so no write at all.
+    store, _record, read_only, payload = _transcript_payload(tmp_path / 'read', 'readonly', rows)
+    assert read_only.native_register is None
+    result = read_only.observe(payload)
+    assert result['ok'] is True, result
+    assert store.meta_get(META_KEY) is None
+
+    # The live one: Native wires the host's register, and the same row is recorded once per name.
+    store2, _record2, live, payload2 = _transcript_payload(tmp_path / 'live', 'live', rows)
+    live.native_register = Register(store2)
+    result2 = live.observe(payload2)
+    assert result2['ok'] is True, result2
+    records = {record['key']: record for record in live.native_register.health()['unknown']}
+    assert list(records) == ['antigravity/step_type/FUTURE_STEP']
+    assert records['antigravity/step_type/FUTURE_STEP']['effect'] == 'recorded'
+    assert store2.meta_get(META_KEY)['records']
+
+    # An unknown STATUS never reaches a normalized row: the reader already refuses that record as unavailable
+    # ("unsupported completion status"), so the status branch of the site stays silent and nothing is written.
+    store3, _record3, refused, payload3 = _transcript_payload(
+        tmp_path / 'refused', 'refused',
+        [{'step_index': 0, 'type': 'FUTURE_STEP', 'source': 'MODEL', 'status': 'FUTURE_STATUS', 'content': 'x'}])
+    refused.native_register = Register(store3)
+    result3 = refused.observe(payload3)
+    assert result3['ok'] is False and 'unsupported completion status' in result3['reason']
+    assert store3.meta_get(META_KEY) is None
+
+
+def test_the_acp_method_site_records_an_unknown_method_and_drives_nothing(tmp_path):
+    store = make_store(tmp_path)
+    register = Register(store)
+    native, _Process = _neon_native(store, register, tmp_path)
+    before = {key: native.record.get(key) for key in ('protocol_unknown_reason', 'state')}
+    native.project({'jsonrpc': '2.0', 'method': 'session/future', 'params': {'sessionId': None}}, cursor=1)
+    native.project({'jsonrpc': '2.0', 'method': 'session/future', 'params': {'sessionId': None}}, cursor=2)
+    [record] = register.health()['unknown']
+    assert record['key'] == 'antigravity/acp_method/session/future' and record['count'] == 2
+    assert {key: native.record.get(key) for key in before} == before  # drives nothing
     store.db.close()

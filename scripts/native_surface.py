@@ -135,6 +135,14 @@ def known(runtime: str, surface: str, name: str) -> bool:
     return table is not None and name in table
 
 
+def entry(runtime: str, surface: str, name: str) -> dict | None:
+    """One surface entry as a plain dict (``status`` and any declared field such as ``hidden``), or None."""
+    table = _DATA["surfaces"].get(runtime, {}).get(surface)
+    if table is None or name not in table:
+        return None
+    return dict(table[name])
+
+
 def names(runtime: str, surface: str, status: str | None = None) -> frozenset[str]:
     """Every name one surface of one runtime holds, or only those with one status. An absent surface is empty."""
     table = _DATA["surfaces"].get(runtime, {}).get(surface)

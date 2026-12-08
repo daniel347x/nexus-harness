@@ -102,6 +102,68 @@ def test_the_v2a_surfaces_are_the_literals_their_module_views_replace():
     assert launch.ENVELOPE_REVIEWED_PROFILE_ENV == PROFILE_ENV
 
 
+def test_entry_returns_the_declared_fields_or_none():
+    assert native_surface.entry('claude', 'cli_flag', '--thinking-display') == {'status': 'consumed', 'hidden': True}
+    assert native_surface.entry('claude', 'cli_flag', '--tools') == {'status': 'consumed'}
+    assert native_surface.entry('claude', 'cli_flag', '--not-a-flag') is None
+    assert native_surface.entry('no-runtime', 'cli_flag', '--tools') is None
+    assert native_surface.entry('claude', 'no-surface', '--tools') is None
+    # A caller can mutate its copy without touching the inventory.
+    copy = native_surface.entry('claude', 'tool', 'Bash')
+    copy['status'] = 'ignored'
+    assert native_surface.entry('claude', 'tool', 'Bash') == {'status': 'consumed'}
+
+
+CLAUDE_TOOLS_IGNORED = {'Read', 'Edit', 'Write', 'WebFetch', 'WebSearch', 'TaskStop', 'Agent', 'SendMessage'}
+ANTIGRAVITY_TOOLS_IGNORED = {
+    'read_file', 'write_file', 'edit_file', 'search_web', 'invoke_subagent', 'define_subagent',
+    'manage_subagents', 'send_message', 'update_steps', 'ask_question', 'run_workflow', 'swarm',
+    'list_resources', 'read_resource'}
+READBACK_KEYS = {'autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled', 'fastMode', 'hooks', 'env'}
+CONTROL_METHODS = {'apply_effort', 'apply_flag_settings', 'get_settings', 'interrupt', 'mcp_reconnect',
+                   'mcp_status', 'set_model', 'stop_task'}
+CLI_FLAGS = {
+    '--append-system-prompt-file', '--effort', '--include-partial-messages', '--input-format', '--mcp-config',
+    '--model', '--output-format', '--permission-mode', '--permission-prompt-tool', '--permission-prompts',
+    '--replay-user-messages', '--resume', '--session-id', '--setting-sources', '--settings',
+    '--strict-mcp-config', '--system-prompt-file', '--thinking-display', '--tools', '--verbose'}
+HIDDEN_FLAGS = {'--thinking-display', '--system-prompt-file', '--append-system-prompt-file'}
+ACP_METHODS = {'initialize', 'session/new', 'session/load', 'session/fork', 'session/prompt',
+               'session/set_config_option', 'session/request_permission', 'session/update'}
+STEP_TYPES = {'PLANNER_RESPONSE', 'USER_INPUT', 'CHECKPOINT', 'GENERIC', 'SYSTEM_MESSAGE'}
+STEP_STATUSES = {'DONE', 'RUNNING', 'ERROR', 'INVALID', 'CANCELED'}
+
+
+def test_the_v4_surfaces_are_the_literals_their_module_views_replace():
+    from claude_headless import agy_context, antigravity, controls, host
+    from claude_headless.catalog import rules
+
+    assert native_surface.names('claude', 'tool', 'consumed') == {'Bash', 'Grep', 'Glob'}
+    assert native_surface.names('claude', 'tool', 'ignored') == CLAUDE_TOOLS_IGNORED
+    assert native_surface.names('antigravity', 'tool', 'consumed') == {'run_command', 'manage_task', 'schedule',
+                                                                     'call_mcp_tool'}
+    assert native_surface.names('antigravity', 'tool', 'ignored') == ANTIGRAVITY_TOOLS_IGNORED
+    assert native_surface.names('claude', 'readback_key') == READBACK_KEYS
+    assert native_surface.names('claude', 'control') == CONTROL_METHODS
+    assert native_surface.names('claude', 'cli_flag') == CLI_FLAGS
+    assert {flag for flag in CLI_FLAGS if native_surface.entry('claude', 'cli_flag', flag).get('hidden')} == HIDDEN_FLAGS
+    assert native_surface.names('antigravity', 'cli_flag') == {'--process-per-session',
+                                                               '--dangerously-skip-permissions', '--log-file', '--json'}
+    assert native_surface.names('antigravity', 'acp_method') == ACP_METHODS
+    assert native_surface.names('antigravity', 'step_type') == STEP_TYPES
+    assert native_surface.names('antigravity', 'step_status') == STEP_STATUSES
+    # The module constants are those views: one definition, never two.
+    assert set(controls.CONTROL_METHODS) == CONTROL_METHODS
+    assert set(agy_context.KNOWN_STEP_TYPES) == STEP_TYPES
+    assert set(agy_context.KNOWN_STEP_STATUSES) == STEP_STATUSES
+    assert set(agy_context.GENERIC_ENDS) == STEP_STATUSES - {'DONE', 'RUNNING'}
+    assert set(antigravity.KNOWN_ACP_METHODS) == ACP_METHODS
+    assert antigravity.CONSUMED_TOOLS == {'run_command', 'manage_task', 'schedule', 'call_mcp_tool'}
+    assert rules.FALSE_REQUIRED_READBACK_KEYS == ('autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled',
+                                                  'fastMode')
+    assert host.INITIALIZE_HOOKS['PreToolUse'][0]['matcher'] == 'Bash|Grep|Glob'
+
+
 def test_env_runtime_answers_by_the_most_specific_prefix_then_a_session_name():
     assert native_surface.env_runtime('CLAUDE_CODE_ANYTHING') == 'claude'
     assert native_surface.env_runtime('ANTHROPIC_API_KEY') == 'claude'
