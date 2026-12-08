@@ -1084,20 +1084,19 @@ def _redacted(frame):
 
 # @beacon[
 #   id=opc-neon-host@build_launch,
-#   slice_labels=opc-neon-host,
+#   slice_labels=opc-neon-host,opc-runtime-compat,
 #   kind=ast,
-#   comment=Build the official per-session ACP frontend command with private generation environment, Workflowy HTTP MCP and the copied context MCP command; retain native authentication and request compaction without claiming effective threshold readback.,
+#   comment=Build the official per-session ACP frontend command with private generation environment, Workflowy HTTP MCP and the copied context MCP command; the child environment comes from service_env.child_environment (every runtime's inventory names dropped, ANTIGRAVITY_* and AI_AGENT included) then the seven Google key names, and removed_env_names records the dropped names only; retain native authentication and request compaction without claiming effective threshold readback.,
 # ]
 def build_launch(record, binding):
     """Official binary, existing authentication and a private per-launch native diagnostic log."""
-    from .launch import _PARENT_SESSION_ENV_NAMES, _resolve_bearer, resolve_workflowy_endpoint
-    env = dict(os.environ)
-    removed = []
-    for name in list(env):
-        if (name in _PARENT_SESSION_ENV_NAMES or name.startswith(('CC_CONTEXT_', 'AGY_CONTEXT_')) or
-                name in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI',
-                         'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_ACCESS_TOKEN',
-                         'GEMINI_BASE_URL', 'GOOGLE_GEMINI_BASE_URL')):
+    from .launch import _resolve_bearer, resolve_workflowy_endpoint
+    _ensure_scripts_path()
+    import service_env
+    env, dropped = service_env.child_environment(os.environ)
+    removed = list(dropped)
+    for name in _QUOTA_STRIP_ENV:
+        if name in env:
             env.pop(name)
             removed.append(name)
     # The current login stays native. No key, account store or copied login is read.
@@ -4091,13 +4090,20 @@ class Runtime:
             scan['login_account'] = {'identity': acct.get('identity'), 'label': acct.get('label', 'neon:unknown')}
         return scan
 
+# @beacon[
+#   id=opc-neon-host@Runtime.quota_read,
+#   slice_labels=opc-neon-host,opc-runtime-compat,
+#   kind=ast,
+#   comment=Spawn agy --log-file usage --json inside the spawn lock, off the loop: the child environment is service_env.child_environment on the host's os.environ with the seven Google key names popped, so no inherited Claude, Antigravity, OpenCode or harness name reaches it; the gate token is verified before the spawn and the read reports timeout, validation and unread outcomes as typed codes.,
+# ]
     async def quota_read(self, *, token=None, _open_token=None) -> dict:
         """Spawn ``agy --log-file <tmp> usage --json`` inside Runtime.spawn_lock and wait off the loop (§4.8.2 (d) d5)."""
         if self._before_quota_spawn is not None:
             res = self._before_quota_spawn()
             if asyncio.iscoroutine(res):
                 await res
-        from .launch import _PARENT_SESSION_ENV_NAMES
+        _ensure_scripts_path()
+        import service_env
         tmpdir = tempfile.TemporaryDirectory(prefix='agy-quota-')
         log_path = Path(tmpdir.name) / 'usage.log'
         try:
@@ -4135,11 +4141,9 @@ class Runtime:
                         NEON_GATE_CLOSED,
                         {'gate': copy.deepcopy(gate)},
                     )
-                env = {
-                    key: value for key, value in os.environ.items()
-                    if key not in _QUOTA_STRIP_ENV and key not in _PARENT_SESSION_ENV_NAMES
-                    and not key.startswith(('CC_CONTEXT_', 'AGY_CONTEXT_'))
-                }
+                env = service_env.child_environment(os.environ)[0]
+                for name in _QUOTA_STRIP_ENV:
+                    env.pop(name, None)
                 # --log-file is a root agy flag; agy rejects it after the `usage` subcommand (exit 2).
                 argv = [CLI, '--log-file', str(log_path), 'usage', '--json']
                 popen = self.quota_popen or subprocess.Popen

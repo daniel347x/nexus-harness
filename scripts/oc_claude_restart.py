@@ -219,7 +219,7 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
 #   id=opc@queued_claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Dispatches queued Claude restarts from the bound published snapshot refreshed at entry; validates warm grammar, allocates the operation ID and detaches the pinned worker while keeping status and operations foreground reads. The detached worker is spawned with clean_host_env, so the restarted host never inherits the caller's session identity or execution binding.,
+#   comment=Dispatches queued Claude restarts from the bound published snapshot refreshed at entry; validates warm grammar, allocates the operation ID and detaches the pinned worker while keeping status and operations foreground reads. The restarted host builds its own environment (claude_host.main: service_env.service_environment("claude-host"), passed by `start` and re-executed once by `serve` without --env-built), so the detached worker's environment never decides what the host runs with and no caller session identity reaches it.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

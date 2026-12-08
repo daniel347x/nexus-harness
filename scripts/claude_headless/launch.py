@@ -51,6 +51,7 @@ import uuid as uuid_module
 from urllib.parse import urlsplit
 
 from memory_cap_exec import CLAUDE_ID, CLAUDE_PREVIOUS, CLAUDE_SHELL, INSTALL_DIR, REAL_SHELL
+import service_env
 
 
 CLI = "/home/daniel347x/.local/bin/claude"
@@ -182,56 +183,6 @@ recorded (``request_env`` in ``launch.json``), and the fork's first call still r
 # Environment sanitization
 # ---------------------------------------------------------------------------------------------
 
-_CLAUDE_PARENT_ENV_NAMES = (
-    "CLAUDECODE",
-    "CLAUDE_CODE_CHILD_SESSION",
-    "CLAUDE_CODE_CHILD_NOTES_DIR",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CLAUDE_CODE_EXECPATH",
-    "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS",
-    "CLAUDE_CODE_MESSAGING_SOCKET",
-    "CLAUDE_CODE_MESSAGING_TOKEN",
-    "CLAUDE_CODE_RESUME_SOURCE_ALIVE",  # one fork's own boundary; the host sets it on that fork alone (fork_notice.py)
-    "CLAUDE_CODE_SESSION_ATTENDED",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_STARTER_MAY_HOLD_CONNECTOR_FILE",
-    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
-    "CLAUDE_CODE_STARTER_SAVES_NOTHING",
-    "CLAUDE_EFFORT",
-    "CLAUDE_PID",
-)
-"""Context of the Claude process that started the host, not of a host-owned conversation.
-
-The host may itself start inside a Claude tool call and retain that environment for days. Passing
-the caller's session ID, PID, child notes directory, messaging capability or effort into every independent child is wrong
-and makes the collector refuse the launch as unknown feature enablement. Strip these exact inherited
-names, do not allowlist them in the feature envelope or drop unknown feature gates indiscriminately.
-An explicit profile value is still applied as configured (and the envelope refuses it as unknown),
-not a new profile/resume refusal: this fixes inherited context, not deliberate configuration.
-Native Claude supplies its own runtime context to its tools; our bound context is injected by the
-host separately. No inherited values belong in launch records or configuration snapshots.
-"""
-
-_OPENCODE_PARENT_ENV_NAMES = (
-    "AGENT",                 # OpenCode 2.3.0's shell tool marks each agent shell with these three
-    "OPENCODE",              # (core/src/tool/plugin/shell.ts); Claude Code sets none of them
-    "OPENCODE_SESSION_ID",
-    "OPENCODE_TERMINAL",     # every OpenCode shell and terminal (core/src/shell.ts, pty.ts)
-    "OPENCODE_PTY_HANDOFF",  # a restart's ticket, for the one server it was issued to (cli/src/server-process.ts)
-)
-"""Context of the OpenCode shell that started the host, when one did: never a Claude session's.
-
-A host started from an OpenCode shell would otherwise hand every conversation, and every Bash shell
-in it, that OpenCode session's id, OpenCode's agent and terminal markers and a stale PTY handoff
-ticket; a host started anywhere else passes none of them. ``AI_AGENT`` and ``TERM`` are kept: Claude
-Code sets its own in its shells.
-"""
-
-_PARENT_SESSION_ENV_NAMES = _CLAUDE_PARENT_ENV_NAMES + _OPENCODE_PARENT_ENV_NAMES
-"""Everything a host-owned conversation must not inherit from whoever started the host, Claude or
-OpenCode: removed by :func:`sanitize_environment` and recorded by name only (``removed_env_names``).
-"""
-
 _ANNUAL_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 _ANNUAL_MCP_ENV = "CLAUDE_CODE_MCP_ALLOWLIST_ENV"
 _ANNUAL_ROUTE_OVERRIDES = frozenset({
@@ -299,30 +250,30 @@ def _is_removed_env(name: str) -> bool:
 #   id=claude-headless@sanitize_environment,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Copies the host's environment for a Max-only Claude child, dropping only the names it has been taught: the starter's Claude or OpenCode session context and child notes directory (_PARENT_SESSION_ENV_NAMES), the memory adapter binding, and auth, secure-storage, provider and budget overrides (_REMOVED_ENV_NAMES and its prefixes). Every other inherited name is kept, an Antigravity session's included. Records dropped names only; independent launches, resumes and forks keep no parent notes binding.,
+#   comment=Copies a host's environment for a Max-only Claude child through service_env.child_environment, dropping every name any runtime's inventory prefixes or session entries attribute to it (Claude's, Antigravity's and OpenCode's), then the Max-only removals outside every namespace (_REMOVED_ENV_NAMES and its prefixes). Every other inherited name is kept. Records dropped names only; independent launches, resumes and forks keep no parent notes binding.,
 # ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy an independent subscription-only child's environment, not the caller's session context.
 
     Returns ``(sanitized, removed_names)``: the copy to build the child environment from, and the
     sorted names that were dropped — names only, never values, so the pair is safe to record and
-    report. Unknown variables are kept; only the named parent-session context (a Claude or an
-    OpenCode caller's, including its child notes directory, :data:`_PARENT_SESSION_ENV_NAMES`),
-    auth/credential-directory/provider/baseURL/minimal-mode/helper, memory adapter binding and inherited capacity/turn/budget variables are
-    removed. Parent-context removal is inheritance-only: explicit profile values remain configured
-    and collector-ineligible, not newly forbidden by profile/resume validation. ``environ`` defaults
-    to ``os.environ``; the input mapping is never mutated.
+    report. The child rule is the inventory's (:func:`service_env.child_environment`): every name
+    attributed to a runtime by its prefixes or an ``env`` session entry is dropped, a Claude, an
+    Antigravity or an OpenCode caller's alike, so a new session marker in a known namespace needs no
+    code change. What remains is then filtered by :func:`_is_removed_env`: auth/credential-directory/
+    provider/baseURL/minimal-mode/helper, memory adapter binding and inherited capacity/turn/budget
+    variables that fall outside every namespace. Unknown variables are kept. Parent-context removal is
+    inheritance-only: explicit profile values remain configured and collector-ineligible, not newly
+    forbidden by profile/resume validation. ``environ`` defaults to ``os.environ``; the input mapping
+    is never mutated.
     """
     source = os.environ if environ is None else environ
-    sanitized: dict[str, str] = {}
-    removed: list[str] = []
-    for name, value in source.items():
-        if not isinstance(name, str) or not isinstance(value, str):
-            raise ValueError("environment must map string names to string values")
-        if name in _PARENT_SESSION_ENV_NAMES or _is_removed_env(name):
+    sanitized, dropped = service_env.child_environment(source)
+    removed = list(dropped)
+    for name in list(sanitized):
+        if _is_removed_env(name):
             removed.append(name)
-        else:
-            sanitized[name] = value
+            del sanitized[name]
     return sanitized, sorted(removed)
 
 
@@ -509,7 +460,7 @@ def _requests_auxiliary(profile: dict, argv: list, env: dict, needle: str) -> li
 #   id=claude-headless@collector_envelope,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Qualifies one launch for the settled-process collector from the actual profile, role policy, argv and effective environment. Each failed idle-proof fact adds a reason and leaves the launch uncollectable. An unreviewed settings key, or an unreviewed name in a feature-gate namespace (CLAUDE_, ANTHROPIC_, ENABLE_, DISABLE_), is recorded as unknown_profile_keys or unknown_env_names; rules.collection_refusal no longer refuses on those two, and the collector raises one envelope_unreviewed item per name instead.,
+#   comment=Qualifies one launch for the settled-process collector from the actual profile, role policy, argv and effective environment. Each failed idle-proof fact adds a reason and leaves the launch uncollectable. An unreviewed settings key, or an unreviewed name the profile's own env block sets, is recorded as unknown_profile_keys or unknown_env_names; no inherited name can reach either list because the child rule drops every runtime's names first. rules.collection_refusal no longer refuses on those two, and the collector raises one envelope_unreviewed item per name instead.,
 # ]
 def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> dict:
     """Qualify one launch for the host's settled-process collector — fail-closed.
@@ -524,9 +475,10 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
     list without Monitor, the settings carry no hooks block and ``--setting-sources`` is empty, no
     setting, effective environment name or argument appears to request prompt suggestions or
     progress summaries, automatic and idle compaction, automatic memory and fast mode are off, and
-    every settings key and every environment name in the feature-gate namespaces
-    (:data:`ENVELOPE_FEATURE_GATE_NAMESPACES`) is one this module has reviewed — the reviewed
-    telemetry/updater opt-outs pass; anything else fails closed. Each failing fact adds one reason.
+    every settings key, and every environment name the profile's own ``env`` block sets, is one this
+    module has reviewed — the reviewed telemetry/updater opt-outs pass; anything else fails closed.
+    No inherited name can reach the envelope: the child rule drops every runtime's names before the
+    profile is applied. Each failing fact adds one reason.
 
     A deliberate profile value is never overridden: a profile that enables cron or disables the
     state-event push simply produces ``eligible: false`` (``cron_gate_open`` /
@@ -564,11 +516,11 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
     suggestions = _requests_auxiliary(profile, argv, effective_env, "suggestion")
     summaries = _requests_auxiliary(profile, argv, effective_env, "summar")
     unknown_keys = sorted(key for key in profile if key not in ENVELOPE_REVIEWED_PROFILE_KEYS)
-    unknown_env = sorted({name for name in profile_env
-                          if name not in ENVELOPE_REVIEWED_PROFILE_ENV} |
-                         {name for name in effective_env
-                          if name.startswith(ENVELOPE_FEATURE_GATE_NAMESPACES)
-                          and name not in ENVELOPE_REVIEWED_PROFILE_ENV})
+    # Only what the profile itself sets: the child rule (:func:`sanitize_environment`) has already
+    # dropped every name any runtime's inventory attributes to it, so an inherited name cannot appear
+    # here. Scanning the effective environment would re-name deliberate profile values and never an
+    # inherited one (P5 §3.4 and §11.3).
+    unknown_env = sorted(name for name in profile_env if name not in ENVELOPE_REVIEWED_PROFILE_ENV)
 
     reasons: list[str] = []
     if state_variable is None:
@@ -1114,7 +1066,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and role policy; resumes and forks retain primary snapshots while migrating both the Workflowy URL and the context-tool script path in mcp.json to the running host's own tree, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment, then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
+#   comment=Builds fixed native launches from bound settings and role policy; resumes and forks retain primary snapshots while migrating both the Workflowy URL and the context-tool script path in mcp.json to the running host's own tree, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment (service_env.child_environment: every runtime's inventory names dropped, then the Max-only removals), then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
 # ]
 def build_launch(
     run_dir: Path,

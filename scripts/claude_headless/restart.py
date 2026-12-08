@@ -392,7 +392,7 @@ def poll_until(predicate, *, timeout, clock, sleep, interval, error, message):
 #   id=opc@start_host_fresh,
 #   slice_labels=opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Starts the explicitly bound commit snapshot's claude_host.py with the current Python and retained root, socket and operation token; parses start_requested rather than readiness. A real start is spawned with clean_host_env (the caller's environment minus its session identity and any execution binding); a test fake's runner keeps its own signature and passes none.,
+#   comment=Starts the explicitly bound commit snapshot's claude_host.py with the current Python and retained root, socket and operation token; parses start_requested rather than readiness. The host builds its own environment (claude_host.main: service_env.service_environment("claude-host"), which `start` passes to its Popen and which `serve` without --env-built re-executes once into), so nothing the caller's shell carries — session identity, execution binding or any runtime name — reaches the host; a test fake's runner keeps its own signature and passes none.,
 # ]
 def start_host_fresh(socket_path=None, state_root=None, *, operation_id=None, start_token=None,
                      python=None, host_script=None,

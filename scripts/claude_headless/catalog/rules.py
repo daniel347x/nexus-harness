@@ -179,20 +179,23 @@ ENVELOPE_UNREVIEWED_REASONS = frozenset({'unknown_profile_keys', 'unknown_env_na
 def unreviewed_envelope_names(record):
     """Unreviewed settings keys and env names in this launch's stored envelope, re-judged against today's lists.
 
-    A name listed in ``launch.ENVELOPE_REVIEWED_PROFILE_KEYS``, ``launch.ENVELOPE_REVIEWED_PROFILE_ENV`` or
-    ``launch._PARENT_SESSION_ENV_NAMES`` is reviewed without a relaunch and omitted here (P2 §4.10).
+    A name listed in ``launch.ENVELOPE_REVIEWED_PROFILE_KEYS``, ``launch.ENVELOPE_REVIEWED_PROFILE_ENV`` or in any
+    runtime's ``env`` session entries is reviewed without a relaunch and omitted here (P2 §4.10, P5 §3.4): the
+    session names come from the one inventory, so a name the child rule strips is never reported unreviewed.
     """
     launch = record.get('launch') if isinstance(record, dict) else None
     envelope = launch.get('collector_envelope') if isinstance(launch, dict) else None
     if not isinstance(envelope, dict):
         return []
+    import native_surface
     from ..launch import (
         ENVELOPE_REVIEWED_PROFILE_ENV,
         ENVELOPE_REVIEWED_PROFILE_KEYS,
-        _PARENT_SESSION_ENV_NAMES,
     )
     reviewed_keys = ENVELOPE_REVIEWED_PROFILE_KEYS
-    reviewed_env = ENVELOPE_REVIEWED_PROFILE_ENV | frozenset(_PARENT_SESSION_ENV_NAMES)
+    session_names = frozenset().union(
+        *(native_surface.names(runtime, "env", status="session") for runtime in native_surface.RUNTIMES))
+    reviewed_env = ENVELOPE_REVIEWED_PROFILE_ENV | session_names
     profile_names, env_names = set(), set()
     for reason in envelope.get('reasons') or ():
         if not isinstance(reason, str) or ':' not in reason:

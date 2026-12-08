@@ -42,6 +42,8 @@ import threading
 import time
 from urllib.parse import quote
 
+import service_env
+
 from . import catalog
 from . import reader as _reader  # line B's seams (item 69): child, watch_file, StatementBudget
 from .rows import ROW_PAGE_EVENTS, SqliteRows, backfill_rows_page, retirement_plan
@@ -557,7 +559,7 @@ def _child_from_disk(sock, config):
     module from the scripts on disk, handed its end of the link. A core with a fork parent forks the Projector from
     its own code instead (line B's ``reader.child``)."""
     scripts = str(Path(__file__).resolve().parent.parent)
-    env = dict(os.environ)
+    env = service_env.child_environment()[0]
     env['PYTHONPATH'] = scripts + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
     fd = sock.fileno()
     return subprocess.Popen([sys.executable, '-m', 'claude_headless.projector', str(fd), json.dumps(config)],

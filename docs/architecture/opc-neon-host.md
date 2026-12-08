@@ -100,8 +100,9 @@ creating `Native.setup`. It creates a private workspace and `generation-1`, take
 to `generation-N/context_mcp.py`**. The latter is a deployed copy, not another source module.
 
 `build_launch` passes the private execution, generation and binding in the environment,
-the Workflowy HTTP MCP server and the local context MCP command. It requests native
-compaction at `100%`; effective threshold readback is unavailable.
+built from `service_env.child_environment` (every runtime's inventory names dropped, then the
+seven Google key names), the Workflowy HTTP MCP server and the local context MCP command. It
+requests native compaction at `100%`; effective threshold readback is unavailable.
 `Native.setup` starts the frontend, records its PID/start/boot witness and channel
 identities, starts four asyncio tasks, runs ACP `initialize` and `session/new`, then
 verifies model and thought-level readback. The native worker and context MCP belong to

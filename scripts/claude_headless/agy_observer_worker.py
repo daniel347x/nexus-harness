@@ -28,6 +28,8 @@ import struct
 import sys
 import time
 
+import service_env
+
 _PREFIX = struct.Struct('>II')
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -409,7 +411,7 @@ class WorkerLink:
         return self.process is not None and self.process.returncode is None
 
     async def start(self):
-        env = dict(os.environ)
+        env = service_env.child_environment(os.environ)[0]
         env['PYTHONPATH'] = str(SCRIPTS) + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
         self.process = await asyncio.create_subprocess_exec(
             *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, cwd=str(SCRIPTS), env=env)

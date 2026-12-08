@@ -152,7 +152,7 @@ def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
     assert list(parameters) == [
         "run_dir", "native_uuid", "cwd", "model", "effort", "system_prompt",
         "resume", "environ", "workflowy_url", "snapshot_source", "role", "fork_from", "account",
-        "annual_credential", "verified_monthly", "write",
+        "annual_credential", "verified_monthly", "write", "quick_worker_agents_sha256",
     ]
     assert parameters["run_dir"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
     assert parameters["run_dir"].default is inspect.Parameter.empty
@@ -315,6 +315,7 @@ def test_safe_record_is_json_serializable_and_free_of_prompt_secret_and_env_valu
         "thinking_display_requested",
         "role_policy",
         "collector_envelope", "account",
+        "companion_source",
     }
     assert safe["workflowy_url_source"] == "explicit"
     assert safe["cli"] == launch.CLI
@@ -496,18 +497,25 @@ def test_parent_claude_context_is_stripped_before_envelope_for_every_launch(tmp_
 
 
 @pytest.mark.parametrize("mode", ["resume", "fork"])
-def test_old_parent_notes_envelope_is_not_reused_for_a_new_generation(tmp_path, monkeypatch, mode):
+def test_old_parent_notes_envelope_is_not_reused_for_a_new_generation(tmp_path, mode):
+    """A generation launched before V1b stored an ineligible envelope naming the child notes directory.
+
+    That name is the child rule's now (an inherited one never reaches the child), so a resume or fork builds a fresh
+    eligible envelope while reusing the stored prompt, settings and mcp snapshots unchanged (P5 §3.4).
+    """
     old, new = tmp_path / "g000001", tmp_path / "g000002"
     old.mkdir(); new.mkdir()
     name = "CLAUDE_CODE_CHILD_NOTES_DIR"
     inherited = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
                  name: PARENT_SESSION_ENVIRONMENT[name]}
-    with monkeypatch.context() as before:
-        before.setattr(launch, "_PARENT_SESSION_ENV_NAMES",
-                       tuple(key for key in launch._PARENT_SESSION_ENV_NAMES if key != name))
-        first = build(old, environ=inherited)
-    assert first["safe"]["collector_envelope"]["eligible"] is False
-    assert first["safe"]["collector_envelope"]["facts"]["unknown_env_names"] == [name]
+    first = build(old, environ=inherited)
+    assert name not in first["env"] and name in first["safe"]["removed_env_names"]
+    # The historical record: the old envelope named the inherited directory as an unreviewed name.
+    first["safe"]["collector_envelope"] = {
+        "eligible": False,
+        "reasons": [f"unknown_env_names: {name}"],
+        "facts": {"unknown_env_names": [name]},
+    }
     (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
     extra = ({"resume": True} if mode == "resume" else
              {"fork_from": SESSION_ID, "native_uuid": FORK_ID})
@@ -528,27 +536,32 @@ OPENCODE_PARENT_ENVIRONMENT = {
     "OPENCODE_PTY_HANDOFF": '{"directory":"/stale-handoff-sentinel"}',
 }
 # What such a shell also carries that is not a session's identity: kept.
-OPENCODE_SHELL_KEPT = {"AI_AGENT": "opencode", "TERM": "xterm-256color", "OPENCODE_CONFIG_DIR": "/home/someone/oc"}
+OPENCODE_SHELL_KEPT = {"TERM": "xterm-256color"}
+# Names the same shell carries that the child rule now drops with the rest: Claude's agent marker and OpenCode's.
+OPENCODE_SHELL_DROPPED = {"AI_AGENT": "opencode", "OPENCODE_CONFIG_DIR": "/home/someone/oc"}
 
 
 @pytest.mark.parametrize("mode", ["fresh", "resume", "fork"])
-def test_parent_opencode_context_is_stripped_and_a_resume_from_before_still_resumes(tmp_path, monkeypatch, mode):
+def test_parent_opencode_context_is_stripped_and_a_resume_from_before_still_resumes(tmp_path, mode):
     inherited = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN, **PARENT_SESSION_ENVIRONMENT,
-                 **OPENCODE_PARENT_ENVIRONMENT, **OPENCODE_SHELL_KEPT}
+                 **OPENCODE_PARENT_ENVIRONMENT, **OPENCODE_SHELL_KEPT, **OPENCODE_SHELL_DROPPED}
     old, new = tmp_path / "g000001", tmp_path / "g000002"
     old.mkdir(); new.mkdir()
-    # The first generation launched before the host stripped OpenCode's names: its record names fewer.
-    with monkeypatch.context() as before:
-        before.setattr(launch, "_PARENT_SESSION_ENV_NAMES", launch._CLAUDE_PARENT_ENV_NAMES)
-        first = build(old, environ=inherited)
-    assert first["env"]["OPENCODE_SESSION_ID"] == OPENCODE_PARENT_ENVIRONMENT["OPENCODE_SESSION_ID"]
+    # The first generation launched before V1b: its stored record named only the Claude names.
+    first = build(old, environ=inherited)
+    first["safe"]["removed_env_names"] = sorted(PARENT_SESSION_ENVIRONMENT)
     (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
     extra = ({"resume": True, "snapshot_source": str(old)} if mode == "resume" else
              {"fork_from": SESSION_ID, "native_uuid": FORK_ID, "snapshot_source": str(old)}
              if mode == "fork" else {})
     result = build(new, environ=inherited, **extra)
-    assert result["safe"]["removed_env_names"] == sorted({**PARENT_SESSION_ENVIRONMENT, **OPENCODE_PARENT_ENVIRONMENT})
+    # V1b's child rule: AI_AGENT and OPENCODE_CONFIG_DIR are dropped with OpenCode's own session names, and TERM, a
+    # non-runtime name, survives.
+    assert result["safe"]["removed_env_names"] == sorted(
+        {**PARENT_SESSION_ENVIRONMENT, **OPENCODE_PARENT_ENVIRONMENT, **OPENCODE_SHELL_DROPPED})
+    assert not (set(PARENT_SESSION_ENVIRONMENT) & result["env"].keys())
     assert not (set(OPENCODE_PARENT_ENVIRONMENT) & result["env"].keys())
+    assert not (set(OPENCODE_SHELL_DROPPED) & result["env"].keys())
     assert {name: result["env"].get(name) for name in OPENCODE_SHELL_KEPT} == OPENCODE_SHELL_KEPT
     assert result["safe"]["collector_envelope"]["eligible"] is True
     assert result["safe"]["collector_envelope"]["facts"]["unknown_env_names"] == []
@@ -560,16 +573,29 @@ def test_parent_opencode_context_is_stripped_and_a_resume_from_before_still_resu
         assert value not in recorded
 
 
-def test_stripping_parent_context_does_not_qualify_unknown_features(tmp_path):
+def test_stripping_parent_context_does_not_qualify_unknown_features(tmp_path, monkeypatch):
+    """Both halves of V1b's rule: inherited names are dropped, and a profile-set unreviewed name still flags."""
     result = build(tmp_path, environ={
         "WORKFLOWY_MCP_BEARER": TOKEN, **PARENT_SESSION_ENVIRONMENT,
         "CLAUDE_CODE_FUTURE_FEATURE": "1", "ENABLE_MONITOR": "1",
     })
-    assert result["env"]["CLAUDE_CODE_FUTURE_FEATURE"] == "1"
-    assert result["env"]["ENABLE_MONITOR"] == "1"
+    assert "CLAUDE_CODE_FUTURE_FEATURE" not in result["env"]
+    assert "ENABLE_MONITOR" not in result["env"]
+    assert {"CLAUDE_CODE_FUTURE_FEATURE", "ENABLE_MONITOR"} <= set(result["safe"]["removed_env_names"])
     envelope = result["safe"]["collector_envelope"]
-    assert envelope["eligible"] is False
-    assert envelope["facts"]["unknown_env_names"] == ["CLAUDE_CODE_FUTURE_FEATURE", "ENABLE_MONITOR"]
+    assert envelope["eligible"] is True
+    assert envelope["facts"]["unknown_env_names"] == []
+
+    # The profile itself setting an unreviewed gate is still unknown feature enablement (fail closed).
+    profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
+    profile["env"]["CLAUDE_CODE_FUTURE_FEATURE"] = "1"
+    monkeypatch.setattr(launch, "_profile_bytes", lambda: json.dumps(profile).encode("utf-8"))
+    second = tmp_path / "second"
+    second.mkdir()
+    flagged = build(second, environ={"WORKFLOWY_MCP_BEARER": TOKEN})
+    flagged_envelope = flagged["safe"]["collector_envelope"]
+    assert flagged_envelope["eligible"] is False
+    assert flagged_envelope["facts"]["unknown_env_names"] == ["CLAUDE_CODE_FUTURE_FEATURE"]
 
 
 def test_collection_refusal_rejudges_stored_unknown_env_names_against_current_lists():
@@ -1027,14 +1053,14 @@ ENVELOPE_REFUSAL_CASES = {
                             "unknown_profile_keys"),
     "unknown profile env": ({"profile_env": {"CLAUDE_CODE_ENABLE_OBSERVER": "1"}},
                             "unknown_env_names"),
-    "unknown inherited enable gate": ({"inherited_env": {"ENABLE_MONITOR": "1"}},
-                                      "unknown_env_names"),
-    "unknown inherited disable gate": ({"inherited_env": {"DISABLE_OBSERVER_LOOP": "1"}},
-                                       "unknown_env_names"),
-    "inherited auxiliary summaries gate": ({"inherited_env": {"ENABLE_PROGRESS_SUMMARIES": "1"}},
-                                           "progress_summaries_requested"),
-    "inherited auxiliary suggestions gate": ({"inherited_env": {"ENABLE_PROMPT_SUGGESTIONS": "1"}},
-                                             "prompt_suggestions_requested"),
+    "unknown profile enable gate": ({"profile_env": {"ENABLE_MONITOR": "1"}},
+                                    "unknown_env_names"),
+    "unknown profile disable gate": ({"profile_env": {"DISABLE_OBSERVER_LOOP": "1"}},
+                                     "unknown_env_names"),
+    "profile auxiliary summaries gate": ({"profile_env": {"ENABLE_PROGRESS_SUMMARIES": "1"}},
+                                         "progress_summaries_requested"),
+    "profile auxiliary suggestions gate": ({"profile_env": {"ENABLE_PROMPT_SUGGESTIONS": "1"}},
+                                           "prompt_suggestions_requested"),
 }
 
 
@@ -1151,33 +1177,39 @@ def test_a_deliberate_profile_gate_value_is_never_forced_over(tmp_path, monkeypa
     assert "cron_gate_open" in reasons and "state_events_missing" in reasons
 
 
-def test_unknown_inherited_feature_gates_make_the_envelope_ineligible(tmp_path, manager_doctrine):
-    """ENABLE_/DISABLE_ gates outside the reviewed list fail closed, like CLAUDE_/ANTHROPIC_."""
-    result = build(tmp_path, role="Manager", environ={
+def test_unknown_profile_feature_gates_make_the_envelope_ineligible(tmp_path, monkeypatch, manager_doctrine):
+    """ENABLE_/DISABLE_ gates outside the reviewed list fail closed from the profile.
+
+    V1b removes the effective-environment half: an inherited gate is dropped by the child rule, so the profile's own
+    ``env`` block is the one source of an unreviewed name left (P5 §3.4, §11.3).
+    """
+    profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
+    profile["env"].update({"ENABLE_MONITOR": "1", "DISABLE_OBSERVER_LOOP": "1"})
+    monkeypatch.setattr(launch, "_profile_bytes", lambda: json.dumps(profile).encode("utf-8"))
+    envelope = build(tmp_path, role="Manager", environ={
         "PATH": "/usr/bin",
         "WORKFLOWY_MCP_BEARER": TOKEN,
-        "ENABLE_MONITOR": "1",
-        "DISABLE_OBSERVER_LOOP": "1",
-    })
-    envelope = result["safe"]["collector_envelope"]
+    })["safe"]["collector_envelope"]
     assert envelope["eligible"] is False
     reasons = " ".join(envelope["reasons"])
     assert "ENABLE_MONITOR" in reasons and "DISABLE_OBSERVER_LOOP" in reasons
     assert envelope["facts"]["unknown_env_names"] == ["DISABLE_OBSERVER_LOOP", "ENABLE_MONITOR"]
 
 
-def test_auxiliary_inference_in_the_effective_environment_is_seen(tmp_path, manager_doctrine):
+def test_auxiliary_inference_in_the_effective_environment_is_seen(tmp_path, monkeypatch, manager_doctrine):
+    profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
+    profile["env"]["ENABLE_PROGRESS_SUMMARIES"] = "1"
+    monkeypatch.setattr(launch, "_profile_bytes", lambda: json.dumps(profile).encode("utf-8"))
     on = build(tmp_path, role="Manager", environ={
         "PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
-        "ENABLE_PROGRESS_SUMMARIES": "1",
     })["safe"]["collector_envelope"]
     assert on["eligible"] is False
     reasons = " ".join(on["reasons"])
     assert "progress_summaries_requested" in reasons and "ENABLE_PROGRESS_SUMMARIES" in reasons
 
+    profile["env"]["ENABLE_PROGRESS_SUMMARIES"] = "0"
     off = build(tmp_path, role="Manager", environ={
         "PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
-        "ENABLE_PROGRESS_SUMMARIES": "0",
     })["safe"]["collector_envelope"]
     assert off["eligible"] is False  # an unreviewed gate name still fails closed
     assert any("unknown_env_names" in reason for reason in off["reasons"])

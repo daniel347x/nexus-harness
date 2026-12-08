@@ -22,7 +22,6 @@ NEON_LOGIN_PATH = Path.home() / '.gemini' / 'antigravity-cli' / 'antigravity-oau
 TERM_S = 10
 KILL_S = 10
 CHILD_TIMEOUT_S = 30.0
-_STRIPPED_ENV_PREFIXES = ('AGY_CONTEXT_', 'CC_CONTEXT_')
 _CHILD_LOCK = threading.Lock()
 _IN_SUBPROCESS = False
 
@@ -86,13 +85,11 @@ def _lock_holders(lock_path, processes):
     return list(result.values())
 
 
-def _child_env():
-    """Minimal child environment with session-binding variables removed so a census child never matches a binding."""
-    return {k: v for k, v in os.environ.items() if not k.startswith(_STRIPPED_ENV_PREFIXES)}
-
-
 def _run_in_child(op, payload):
     """Run one pure /proc scan in a serialized ephemeral stdlib child process, completely off the core GIL."""
+    # Imported here, never at module top: this same file is executed as the `-S` child script, where a
+    # top-level import of a sibling on `scripts` would fail and break every full /proc scan.
+    import service_env
     request = json.dumps({'op': op, 'payload': payload}, ensure_ascii=False, separators=(',', ':'))
     argv = [sys.executable, '-B', '-S', str(Path(__file__).resolve())]
     with _CHILD_LOCK:
@@ -101,7 +98,7 @@ def _run_in_child(op, payload):
             input=request,
             capture_output=True,
             text=True,
-            env=_child_env(),
+            env=service_env.child_environment()[0],
             close_fds=True,
             timeout=CHILD_TIMEOUT_S,
             check=True,

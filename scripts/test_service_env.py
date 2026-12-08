@@ -420,10 +420,17 @@ HOST_LANE_APPROVED_PASSTHROUGHS = {
     ('host.py', 'subscription_preflight'), ('host.py', 'launch'),
     ('login_flow.py', '_manual_exchange'), ('stdio_probe.py', 'probe'),
 }
-V1B_PENDING_HOST_LANE_SITES = {
+V1B_PENDING_HOST_LANE_SITES = set()
+"""Sites V1b has not converted yet: empty since the child rule reached every hand-built host environment."""
+V1B_CONVERTED_HOST_LANE_SITES = {
     ('antigravity.py', 'quota_read'), ('census.py', '_run_in_child'),
     ('agy_observer_worker.py', 'start'), ('projector.py', '_child_from_disk'),
 }
+"""The four host-lane sites V1b converted from a hand-built environment to ``service_env.child_environment``.
+
+They are judged by ``_approved`` like any new site (they are not pass-throughs), and named here so a renamed or
+deleted site fails the pinned guard instead of silently leaving the list.
+"""
 # `build_launch` is not here: it builds an env dict for its caller and starts no child, so an `env=` spawn it ever
 # gains must fail NP3 rather than arrive pre-approved.
 APPROVED_CALLS = {'service_environment', 'service_built', 'child_environment'}
@@ -596,21 +603,32 @@ def test_np3_every_spawn_environment_in_the_v1a_files_is_built_and_traced():
 
 
 def test_np3_the_host_lane_sites_are_pinned_and_nothing_new_is_unapproved():
-    allowed = HOST_LANE_APPROVED_PASSTHROUGHS | V1B_PENDING_HOST_LANE_SITES
+    """Every host-lane spawn site is either an approved pass-through or a converted built-environment site.
+
+    V1b converted the last four hand-built environments (`V1B_CONVERTED_HOST_LANE_SITES`, pending now empty), and each
+    is judged by `_approved` exactly as a new site would be: a hand-built `env=` fails here, and a renamed or deleted
+    converted site fails the pinned guard instead of quietly leaving the list.
+    """
+    allowed = HOST_LANE_APPROVED_PASSTHROUGHS | V1B_CONVERTED_HOST_LANE_SITES
     failures, seen = [], set()
     for path in sorted((HERE / 'claude_headless').glob('*.py')):
         if path.name.startswith('test'):
             continue
-        _tree, sites = _spawn_sites(path)
+        tree, sites = _spawn_sites(path)
+        names, functions = _traced_names(tree)
         for node, env, function, name in sites:
             if _is_systemctl(node):
                 continue
             seen.add((path.name, function))
-            if (path.name, function) not in allowed:
+            if (path.name, function) in HOST_LANE_APPROVED_PASSTHROUGHS:
+                continue  # a real pass-through: the child inherits the caller's whole environment on purpose
+            if not _approved(env, names.get(function, set()), functions):
                 failures.append(f'{path.name}::{function}: env={ast.unparse(env)[:100]}')
+        failures += [f'{path.name}: {problem}' for problem in _unapproved_extras(tree)]
     assert failures == []
     assert ('antigravity.py', 'quota_read') in seen  # the lowercase `popen` target is scanned, not skipped
-    # The pinned sets name today's sites; a renamed or deleted one is reported so V1b clears a real list.
+    assert V1B_PENDING_HOST_LANE_SITES == set()
+    assert V1B_CONVERTED_HOST_LANE_SITES <= seen  # a renamed or deleted site is reported, never silently allowed
     assert seen <= allowed
 
 
@@ -660,6 +678,89 @@ def test_np3_the_scanner_rejects_a_hand_built_environment(tmp_path, label, sourc
     path.write_text(source, encoding='utf-8')
     failures = _np3_failures(path)
     assert bool(failures) is rejected, f'{label}: {failures}'
+
+
+def test_v1b_the_planted_names_reach_no_host_lane_child_and_both_launches_record_the_drops(tmp_path, monkeypatch):
+    """The child rule at all four converted sites (P5 §8 V1b).
+
+    The six namespaced planted names — a Claude, an Antigravity, an ``AGY_``, an OpenCode, the harness's own binding
+    and a Claude session name without a distinguishing prefix — reach neither the Claude launch, the Neon launch, a
+    quota read nor a census child; ``FOO_SESSION_TOKEN`` and ``PYTHONPATH`` survive, and both launch specs record the
+    dropped names (names only, never values).
+    """
+    import asyncio
+    import subprocess as subprocess_module
+    from claude_headless import accounts, antigravity, census, launch
+
+    planted = dict(PLANTED)
+    for name, value in planted.items():
+        monkeypatch.setenv(name, value)
+    dropped_expected = sorted(name for name in planted if name not in ('FOO_SESSION_TOKEN', 'PYTHONPATH'))
+    kept = ('FOO_SESSION_TOKEN', 'PYTHONPATH')
+
+    def namespaced(env):
+        return sorted(name for name in env if name in planted and name not in kept)
+
+    monkeypatch.setattr(accounts, 'selected_account',
+                        lambda **kwargs: {'label': 'scratch', 'config_dir': None, 'identity': 'scratch', 'epoch': 0})
+    monkeypatch.setattr(launch, '_resolve_bearer', lambda environ=None: 'scratch-bearer')
+    monkeypatch.setattr(launch, 'resolve_workflowy_endpoint',
+                        lambda *args, **kwargs: {'url': 'http://127.0.0.1:8766/mcp', 'source': 'explicit'})
+
+    # 1. A Claude launch: sanitize_environment on os.environ.
+    claude = launch.build_launch(
+        tmp_path, native_uuid='3ae84e1e-0d58-47d4-97a9-6111eba2a11d', cwd=str(tmp_path),
+        model='claude-haiku-5-5', effort='low', system_prompt='planted\n',
+        workflowy_url='http://127.0.0.1:8766/mcp')
+    assert namespaced(claude['env']) == []
+    assert {name: claude['env'].get(name) for name in kept} == {name: planted[name] for name in kept}
+    assert set(dropped_expected) <= set(claude['safe']['removed_env_names'])
+
+    # 2. A Neon (Antigravity) launch.
+    fake_agy = tmp_path / 'agy'
+    fake_agy.write_bytes(b'\x7fELF minimal fixture binary')
+    monkeypatch.setattr(antigravity, 'CLI', str(fake_agy))
+    run_dir = tmp_path / 'neon'
+    run_dir.mkdir()
+    neon = antigravity.build_launch(
+        {'execution_id': 'neon-planted', 'generation': 1, 'host_socket': str(tmp_path / 'host.sock'),
+         'run_dir': str(run_dir)}, 'planted-binding')
+    assert namespaced(neon['env']) == []
+    assert {name: neon['env'].get(name) for name in kept} == {name: planted[name] for name in kept}
+    assert set(dropped_expected) <= set(neon['safe']['removed_env_names'])
+
+    # 3. The quota read, through its popen seam.
+    captured = {}
+
+    class _Stop(Exception):
+        """Raised by the fake popen once it has captured the environment."""
+
+    def quota_popen(argv, **kwargs):
+        captured['env'] = kwargs.get('env')
+        raise _Stop
+
+    runtime = antigravity.Runtime.__new__(antigravity.Runtime)
+    runtime.spawn_lock = asyncio.Lock()
+    runtime._before_quota_spawn = None
+    runtime._get_gate = lambda: {'state': 'open'}
+    runtime._pending_open = {}
+    runtime.quota_popen = quota_popen
+    with pytest.raises(_Stop):
+        asyncio.run(runtime.quota_read())
+    assert namespaced(captured['env']) == []
+    assert {name: captured['env'].get(name) for name in kept} == {name: planted[name] for name in kept}
+
+    # 4. The census child.
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen['env'] = kwargs.get('env')
+        return subprocess_module.CompletedProcess(argv, 0, stdout='{}', stderr='')
+
+    monkeypatch.setattr(census.subprocess, 'run', fake_run)
+    assert census._run_in_child('by_binding', {'binding_hash': '', 'env_name': 'X'}) == {}
+    assert namespaced(seen['env']) == []
+    assert {name: seen['env'].get(name) for name in kept} == {name: planted[name] for name in kept}
 
 
 def test_np8_no_record_or_summary_line_carries_a_value(manager):

@@ -159,10 +159,14 @@ def _no_live_claude_host(_no_claude_host_socket, monkeypatch):
 
 
 def _clear_caller_session_env(monkeypatch):
-    """Clear inherited caller-session identity across Claude, OpenCode, and Antigravity (AGY_CONTEXT_*)."""
-    for name in ("CC_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID", "CLAUDE_PID"):
-        monkeypatch.delenv(name, raising=False)
-    for name in tuple(k for k in os.environ if k.startswith("AGY_CONTEXT_")):
+    """Clear every inherited name the child rule drops, so no test inherits a caller session's identity.
+
+    The names are the inventory's answer (:func:`service_env.child_environment`): every runtime's prefixes and
+    ``env`` session entries — a Claude, an Antigravity or an OpenCode caller's alike — so a new session marker needs
+    no change here.
+    """
+    import service_env
+    for name in service_env.child_environment(os.environ)[1]:
         monkeypatch.delenv(name, raising=False)
 
 
