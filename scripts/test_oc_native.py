@@ -453,3 +453,87 @@ def test_unread_names_a_broken_artifacts_cache_and_a_broken_verdict(monkeypatch,
     sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
     (state / f'check-claude-{sha12}.json').write_text('{nope')
     assert 'verdict:claude' in inject(monkeypatch, environ={})['unread']
+
+
+def write_opencode_verdict(state_root: Path, packages: Path, *, sha256: str, **fields) -> dict:
+    """One `check-opencode-<tree sha12>.json`, keyed by a candidate source tree's digest (UP-19, §6.3)."""
+    state_root.mkdir(parents=True, exist_ok=True)
+    document = {'schema': 1, 'runtime': 'opencode', 'binary': {'path': str(packages), 'sha256': sha256},
+                'items': [], 'checks': [], **fields}
+    (state_root / f'check-opencode-{sha256[:12]}.json').write_text(json.dumps(document))
+    return document
+
+
+def test_a_clean_machine_turns_green_with_an_installed_opencode_binary(monkeypatch, tmp_path):
+    """C10: OpenCode has no static binary check, so an installed binary with no UP-19 verdict is not an item."""
+    pin_artifact(monkeypatch, tmp_path, 'claude', verdict={'state': 'clean', 'version': '9.9.9',
+                                                          'at': '2026-12-08T00:00:00Z'})
+    pin_artifact(monkeypatch, tmp_path, 'antigravity', verdict={'state': 'clean', 'version': '1.5.25',
+                                                                'at': '2026-12-08T00:00:00Z'})
+    opencode = pin_artifact(monkeypatch, tmp_path, 'opencode')
+    value = inject(monkeypatch, environ={},
+                   health={'host_pid': HOST_PID, 'native_surface': {'inventory': '3f9a1c0b7e21'}})
+    assert value['items'] == []
+    assert value['unread'] == []
+    sha12 = hashlib.sha256(opencode.read_bytes()).hexdigest()[:12]
+    assert value['runtimes']['opencode'] == {'version': None, 'sha12': sha12, 'verdict': 'none',
+                                             'checked_at': None}
+    assert value['runtimes']['claude']['verdict'] == 'clean'
+    assert value['runtimes']['antigravity']['verdict'] == 'clean'
+
+
+def test_an_opencode_source_tree_verdict_is_read_by_its_newest_file_and_is_no_item(monkeypatch, tmp_path):
+    pin_artifact(monkeypatch, tmp_path, 'opencode')
+    state = oc_native._state_root()
+    write_opencode_verdict(state, tmp_path / 'packages', sha256='0' * 64, state='clean', version='candidate',
+                           at='2026-12-08T00:00:00Z')
+    assert oc_native.installed_verdict('opencode')['state'] == 'clean'
+    value = inject(monkeypatch, environ={})
+    assert [item for item in value['items'] if item['kind'] == 'check'] == []
+    assert value['runtimes']['opencode']['verdict'] == 'clean'
+    assert value['runtimes']['opencode']['version'] == 'candidate'
+
+
+def test_an_opencode_tree_digest_verdict_surfaces_its_unknown_and_reviews_from_source(monkeypatch, tmp_path,
+                                                                                      capsys):
+    packages = tmp_path / 'packages'
+    (packages / 'core/src').mkdir(parents=True)
+    (packages / 'core/src/pty.ts').write_text('const env = {\n  OPENCODE_PTY_FIXTURE: "1",\n}\n')
+    pin_artifact(monkeypatch, tmp_path, 'opencode')
+    state = oc_native._state_root()
+    write_opencode_verdict(state, packages, sha256='ab' * 32, state='items', version='candidate', mode='candidate',
+                           at='2026-12-08T00:00:00Z',
+                           items=[{'surface': 'env', 'name': 'OPENCODE_PTY_FIXTURE', 'change': 'new',
+                                   'check': 'shell_names'}],
+                           checks=[{'id': 'shell_names', 'required': False, 'state': 'found',
+                                    'coverage': '1 assigned shell env name',
+                                    'found': [{'surface': 'env', 'name': 'OPENCODE_PTY_FIXTURE',
+                                               'change': 'new'}]}])
+    verdict = oc_native.installed_verdict('opencode')
+    assert verdict['state'] == 'items' and verdict['binary']['path'] == str(packages)
+    value = inject(monkeypatch, environ={})
+    assert [item['key'] for item in value['items'] if item['kind'] == 'unknown'] == \
+        ['unknown:opencode/env/OPENCODE_PTY_FIXTURE']
+    assert [item for item in value['items'] if item['kind'] == 'check'] == []
+    assert oc_native.main(['review', 'opencode']) == 0
+    (packet,) = state.glob('review-opencode-*.txt')
+    text = packet.read_text()
+    assert 'runtime: opencode' in text and 'current: candidate' in text and 'verdict: items' in text
+    assert '- opencode/env/OPENCODE_PTY_FIXTURE' in text and 'check shell_names' in text
+    assert 'artifact: core/src/pty.ts:' in text and 'OPENCODE_PTY_FIXTURE' in text
+    assert 'previous: none' in text
+    assert str(packet) in capsys.readouterr().out
+
+
+def test_an_inconclusive_opencode_verdict_is_the_one_check_item_with_the_verdicts_sha12(monkeypatch, tmp_path):
+    binary = pin_artifact(monkeypatch, tmp_path, 'opencode')
+    state = oc_native._state_root()
+    write_opencode_verdict(state, tmp_path / 'packages', sha256='cd' * 32, state='inconclusive', version='candidate',
+                           at='2026-12-08T00:00:00Z')
+    value = inject(monkeypatch, environ={})
+    (item,) = [entry for entry in value['items'] if entry['kind'] == 'check']
+    assert item['key'] == 'check:opencode' and item['state'] == 'inconclusive'
+    assert item['sha12'] == 'cdcdcdcdcdcd'
+    binary_sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
+    assert binary_sha12 != item['sha12']
+    assert value['runtimes']['opencode']['verdict'] == 'inconclusive'

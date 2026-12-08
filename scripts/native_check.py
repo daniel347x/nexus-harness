@@ -8,7 +8,8 @@ the verdict nor the names file.
 
 The verdict is one file per artifact, `check-<runtime>-<sha12>.json`, written by a lock-protected merge writer that
 replaces only the checks a run ran (by `id`), beside `names-<runtime>-<sha12>.txt`, the artifact's namespace
-literals for the next artifact's comparison. A runtime keeps its newest 20 verdicts and their names files.
+literals for the next artifact's comparison (written by rename). A runtime keeps its newest 20 verdicts and their
+names files.
 
 Standard library and local repository modules only; the Antigravity login check imports
 `claude_headless.antigravity` lazily inside that one check, and nothing here is imported by `scripts/claude_headless/`.
@@ -37,8 +38,11 @@ ANCHORS = (
     "CLAUDE_CODE_ENTRYPOINT",
 )
 ANCHOR_COUNT = 2
-# The name whose presence proves the namespace scan actually read the artifact's text (§6.3).
-CONTROLS = {"claude": "CLAUDE_CODE_SESSION_ID", "antigravity": "ANTIGRAVITY_AGENT"}
+# The names whose presence proves the namespace scan actually read the artifact's text (§6.3). Any one of a
+# runtime's controls is proof: Antigravity's Go binary glues `ANTIGRAVITY_AGENT` into a concatenated string table, so
+# a cleanly tokenized session name beside it proves the same read.
+CONTROLS = {"claude": ("CLAUDE_CODE_SESSION_ID",),
+            "antigravity": ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID")}
 
 CHECKS = {
     "claude": ("session_lists", "namespace_literals", "cli_flags"),
@@ -184,16 +188,19 @@ def namespace_literals(runtime: str, data: bytes, inventory, state_root: Path, s
                        session_names=()) -> dict:
     """§6.3 `namespace_literals`: this artifact's env names against the previous artifact's names file.
 
-    The control name proves the scan read the text; its absence is `unavailable`. The first artifact for a runtime
-    records its names and is `ok` — it has nothing to compare against, and calling that `unavailable` would make
-    every first verdict inconclusive. For Claude a new name the inventory lacks is a review entry and an item only
-    where `session_lists` also found it; for Antigravity every new `AGY_`/`ANTIGRAVITY_` name is an item.
+    A control name must be extracted by the same scan that lists the names — a raw-byte match is not proof that the
+    extractor read the text — and the previous artifact's names file must carry one too, or the comparison is not a
+    comparison and is `unavailable`. The first artifact for a runtime records its names and is `ok` — it has nothing
+    to compare against, and calling that `unavailable` would make every first verdict inconclusive. For Claude a new
+    name the inventory lacks is a review entry and an item only where `session_lists` also found it; for Antigravity
+    every new `AGY_`/`ANTIGRAVITY_` name is an item.
     """
-    control = CONTROLS[runtime]
+    controls = CONTROLS[runtime]
     names = _embedded_names(data, runtime, inventory)
-    if control not in set(names) and control.encode("ascii") not in data:
+    if not any(name in set(names) for name in controls):
         return {"state": "unavailable", "found": [],
-                "coverage": f"control name {control} absent: the scan did not read the artifact's text"}
+                "coverage": f"none of the control names ({', '.join(controls)}) was extracted: "
+                            "the scan did not read the artifact's text"}
     previous = _previous_names(state_root, runtime, sha12)
     if previous is None:
         return {"state": "ok", "found": [], "_names": names,
@@ -206,6 +213,10 @@ def namespace_literals(runtime: str, data: bytes, inventory, state_root: Path, s
     if previous is None:
         return {"state": "ok", "found": [], "_names": names,
                 "coverage": f"first artifact, {len(names)} names recorded"}
+    if not any(name in prior for name in controls):
+        return {"state": "unavailable", "found": [],
+                "coverage": f"{previous.name} carries none of the control names "
+                            f"({', '.join(controls)}): the previous scan is unverified, so no comparison is made"}
     new = [name for name in names if name not in prior]
     unknown = [name for name in new if not inventory.known(runtime, "env", name)]
     coverage = f"{len(names)} names, {len(new)} new, compared with {previous.name}"
@@ -351,7 +362,7 @@ def _retain(root: Path, runtime: str) -> None:
 #   id=native-check@run,
 #   slice_labels=opc-runtime-compat,
 #   kind=ast,
-#   comment=Runs one runtime's checks on one artifact and writes its verdict; unavailable is never ok; nothing is refused,
+#   comment=Runs one runtime's checks on one artifact and writes its verdict, then its names file by rename; unavailable is never ok; nothing is refused,
 # ]
 def run(runtime: str, path, *, version=None, mode="static", checks=None, state_root=None, inventory=None,
         companion_commit=None, before_finish=None, session_list_extractor=None) -> dict:
@@ -411,6 +422,10 @@ def run(runtime: str, path, *, version=None, mode="static", checks=None, state_r
                             checks=results, state_root=root, companion_commit=commit,
                             inventory=surface.revision())
     if names is not None:
-        (root / f"names-{runtime}-{sha12}.txt").write_text(
-            "".join(f"{name}\n" for name in sorted(names)), encoding="utf-8")
+        # Written by rename: a reader (or `_previous_names`' glob) never sees a half-written names file, and a
+        # dot-prefixed temp name is not matched by `names-<runtime>-*.txt`.
+        target = root / f"names-{runtime}-{sha12}.txt"
+        temporary = root / f".{target.name}.tmp-{os.getpid()}"
+        temporary.write_text("".join(f"{name}\n" for name in sorted(names)), encoding="utf-8")
+        os.replace(temporary, target)
     return verdict

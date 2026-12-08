@@ -41,12 +41,12 @@ SHELL_LOCALE = frozenset({"LC_ALL", "LC_CTYPE", "LANG"})
 # Standard shell plumbing, inherited rather than set by OpenCode: no runtime prefix claims it, and it is not a runtime
 # marker, so it is not a review item (the locale names are the ones the locked spec names; the rest are their kind).
 SHELL_PLUMBING = frozenset({"TERM", "PATH", "HOME", "PWD", "OLDPWD", "SHLVL", "_", "USER", "LOGNAME", "SHELL",
-                            "TMPDIR", "TZ", "OPENCODE_PTY_BIN"})
+                            "TMPDIR", "TZ"})
 SHELL_IGNORED = SHELL_LOCALE | SHELL_PLUMBING
-# `env.NAME =` / `env.NAME ||=` (not `process.env.NAME`, which is a build knob such as OPENCODE_PTY_BIN) and the keys of
-# an `env: { NAME: ... }` map.
-SHELL_ASSIGN = re.compile(r"(?<!process\.)\benv\.([A-Z][A-Z0-9_]+)\s*(?:\|\|=|=)")
-SHELL_OBJECT = re.compile(r"\benv:\s*\{([^{}]*)\}")
+# `env.NAME =`, `env.NAME ||=` and `env.NAME ??=` (never `process.env.NAME`, a build knob) and the keys of an
+# `env: { ... }` or `env = { ... }` map — `core/src/pty.ts` builds its terminal environment as `const env = {…}`.
+SHELL_ASSIGN = re.compile(r"(?<!process\.)\benv\.([A-Z][A-Z0-9_]+)\s*(?:\|\|=|\?\?=|=(?!=))")
+SHELL_OBJECT = re.compile(r"\benv\s*[:=]\s*\{([^{}]*)\}")
 SHELL_KEY = re.compile(r"^\s*([A-Z][A-Z0-9_]+)\s*:")
 
 # The completeness bar for the §9 checks. `ensure_clone` in oc_upgrade.sh owns acquisition; an existing

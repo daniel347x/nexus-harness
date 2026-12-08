@@ -40,6 +40,11 @@ BINARY_PATHS: dict[str, Path] = {
     "antigravity": Path(os.environ.get("OC_AGY_BIN") or os.path.expanduser("~/.local/bin/agy")),
     "opencode": Path(os.environ.get("OC_OPENCODE_BIN") or os.path.expanduser("~/.opencode/bin/opencode")),
 }
+# The runtimes whose verdict is keyed by their installed binary's bytes (§6.2). OpenCode's `shell_names` (`UP-19`)
+# verdict is keyed by the candidate source tree's digest (§6.3): an exact `check-opencode-<binary sha12>.json` can
+# never exist, so its reading falls back to the newest `check-opencode-*.json` and never emits an `unchecked` item
+# that nothing could close.
+BINARY_CHECK_RUNTIMES = frozenset({"claude", "antigravity"})
 SOURCE_LOCI = ("core/src/shell.ts", "core/src/pty.ts", "core/src/tool/plugin/shell.ts")
 
 _SCRIPTS = str(Path(__file__).resolve().parent)
@@ -240,20 +245,51 @@ def artifact_record(runtime: str, *, state_root=None, unread: set | None = None)
     return record
 
 
+def _newest_runtime_verdict(root: Path, runtime: str, unread: set | None = None) -> dict | None:
+    """The newest `check-<runtime>-*.json` under `root`, ordered by (st_mtime_ns, name) descending.
+
+    Used where the artifact's identity is not the installed binary's bytes (OpenCode's `UP-19` verdict keys the
+    candidate source tree's digest). The newest file that does not parse, or is not an object, is `unread` — never
+    silently skipped in favour of an older verdict.
+    """
+    candidates = []
+    for path in root.glob(f"check-{runtime}-*.json"):
+        try:
+            candidates.append((path.stat().st_mtime_ns, path.name, path))
+        except OSError:
+            continue
+    for _, _, path in sorted(candidates, reverse=True):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            if unread is not None:
+                unread.add(f"verdict:{runtime}")
+            return None
+        return data
+    return None
+
+
 def installed_verdict(runtime: str, *, state_root=None, unread: set | None = None) -> dict | None:
-    """The verdict for the installed binary's bytes; None when there is none (a check item, not unread).
+    """The verdict for the installed artifact; None when there is none (a check item, not unread).
 
     A verdict file that exists but does not parse is `unread` for that runtime: the verdict may exist and cannot be
-    read as absent or as clean.
+    read as absent or as clean. Runtimes outside `BINARY_CHECK_RUNTIMES` are keyed by a digest of something other
+    than the installed binary (OpenCode's `UP-19`: the candidate source tree), so their newest verdict is read
+    instead of an exact `check-<runtime>-<binary sha12>.json` no writer can create.
     """
     record = artifact_record(runtime, state_root=state_root, unread=unread)
     if record is None:
         return None
-    path = _state_root(state_root) / f"check-{runtime}-{record['sha12']}.json"
+    root = _state_root(state_root)
+    path = root / f"check-{runtime}-{record['sha12']}.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None
+        if runtime in BINARY_CHECK_RUNTIMES:
+            return None
+        return _newest_runtime_verdict(root, runtime, unread)
     except (OSError, ValueError):
         if unread is not None:
             unread.add(f"verdict:{runtime}")
@@ -310,6 +346,18 @@ def _check_item(runtime: str, record: dict, verdict: dict | None) -> dict | None
     return {"key": f"check:{runtime}", "kind": "check", "state": state, "sha12": sha12, "say": says[state]}
 
 
+def _verdict_only_check_item(runtime: str, record: dict, verdict: dict | None) -> dict | None:
+    """A runtime without a static binary check (OpenCode) is never `unchecked`: only an inconclusive verdict is an item."""
+    if not isinstance(verdict, dict) or verdict.get("state") != "inconclusive":
+        return None
+    binary = verdict.get("binary") if isinstance(verdict.get("binary"), dict) else {}
+    sha12 = str(binary.get("sha256") or "")[:12] or record["sha12"]
+    version = verdict.get("version") or "the installed artifact"
+    return {"key": f"check:{runtime}", "kind": "check", "state": "inconclusive", "sha12": sha12,
+            "say": f"{runtime} {version} (sha12 {sha12}) has an inconclusive verdict ({verdict.get('at')}): "
+                   "a required check could not run."}
+
+
 def _verdict_items(runtime: str, verdict: dict, surface, at: float) -> list[dict]:
     """The verdict-sourced `unknown` and `missing` items, judged against the inventory this process loaded."""
     items: list[dict] = []
@@ -359,13 +407,23 @@ def _artifacts_and_verdicts(items: list[dict], unread: set, surface, at: float) 
             unread.add(f"verdict:{runtime}")
             verdict = None
         state = verdict.get("state") if isinstance(verdict, dict) else None
-        runtimes[runtime] = {
-            "version": verdict.get("version") if isinstance(verdict, dict) else None,
-            "sha12": record["sha12"],
-            "verdict": state or "unchecked",
-            "checked_at": verdict.get("at") if isinstance(verdict, dict) else None,
-        }
-        check = _check_item(runtime, record, verdict)
+        if runtime in BINARY_CHECK_RUNTIMES:
+            runtimes[runtime] = {
+                "version": verdict.get("version") if isinstance(verdict, dict) else None,
+                "sha12": record["sha12"],
+                "verdict": state or "unchecked",
+                "checked_at": verdict.get("at") if isinstance(verdict, dict) else None,
+            }
+            check = _check_item(runtime, record, verdict)
+        else:
+            # The verdict is keyed by another artifact's digest: nothing can make it `unchecked` or `failed_to_run`.
+            runtimes[runtime] = {
+                "version": verdict.get("version") if isinstance(verdict, dict) else None,
+                "sha12": record["sha12"],
+                "verdict": state or "none",
+                "checked_at": verdict.get("at") if isinstance(verdict, dict) else None,
+            }
+            check = _verdict_only_check_item(runtime, record, verdict)
         if check is not None:
             items.append(check)
         if surface is not None and isinstance(verdict, dict):
@@ -377,7 +435,7 @@ def _artifacts_and_verdicts(items: list[dict], unread: set, surface, at: float) 
 #   id=oc-native@reading,
 #   slice_labels=opc-runtime-compat,opc-engine,
 #   kind=ast,
-#   comment=The one reading of open runtime-compatibility items, each judged from its own source at every look: a service whose process holds a name outside its accounted set, an inventory this process could not load, an installed binary with no conclusive verdict, and the verdict's own unknown and missing names. A source it could not read (the host, the manager, a service's /proc entry) is unread, never clean; `runtimes` carries each installed binary's version, sha12 and verdict.,
+#   comment=The one reading of open runtime-compatibility items, each judged from its own source at every look: a service whose process holds a name outside its accounted set, an inventory this process could not load, an installed binary with no conclusive verdict, and the verdict's own unknown and missing names. A source it could not read (the host, the manager, a service's /proc entry) is unread, never clean; `runtimes` carries each installed binary's version, sha12 and verdict. A runtime without a static binary check (OpenCode) reads its newest source-tree UP-19 verdict as-is and never emits an unchecked check item.,
 # ]
 def reading(*, host_health: dict | None = None, now: float | None = None) -> dict:
     """→ the locked six-key reading: {schema, at, inventory, items, unread, runtimes}. Names only, never a value."""
@@ -580,13 +638,21 @@ def review(runtime: str, *, state_root=None, out=print) -> int:
         return 1
     root = _state_root(state_root)
     sha12 = record["sha12"]
-    binary = Path(record["path"])
+    # The verdict's own artifact wins when it is a different one (OpenCode's verdict names the candidate source
+    # tree): its sha256 is the packet's identity and, when that path still exists, the context reads real source
+    # lines. A Claude verdict whose staged `claude-check-*` path was deleted falls back to the installed binary.
+    verdict_binary = verdict.get("binary") if isinstance(verdict.get("binary"), dict) else {}
+    artifact_sha256 = str(verdict_binary.get("sha256") or record["sha256"])
+    artifact_sha12 = artifact_sha256[:12]
+    candidate_path = verdict_binary.get("path")
+    artifact_path = Path(candidate_path) if isinstance(candidate_path, str) and Path(candidate_path).exists() \
+        else Path(record["path"])
     lines = [
         f"runtime: {runtime}",
-        f"current: {verdict.get('version') or '(version unknown)'} sha256 {record['sha256']}",
+        f"current: {verdict.get('version') or '(version unknown)'} sha256 {artifact_sha256}",
         f"verdict: {verdict.get('state')} at {verdict.get('at')} (mode {verdict.get('mode')})",
     ]
-    previous = _newest_other_verdict(root, runtime, sha12)
+    previous = _newest_other_verdict(root, runtime, artifact_sha12)
     lines.append(
         f"previous: {previous.get('version') or '(version unknown)'} sha256 "
         f"{(previous.get('binary') or {}).get('sha256', '')}" if previous is not None else "previous: none")
@@ -614,7 +680,7 @@ def review(runtime: str, *, state_root=None, out=print) -> int:
     lines.append(f"unclassified: {len(unclassified)}")
     for check_id, entry in unclassified:
         surface_name, name = entry["surface"], entry["name"]
-        context = (_source_context(binary, name) if binary.is_dir() else _ascii_context(binary, name)) \
+        context = (_source_context(artifact_path, name) if artifact_path.is_dir() else _ascii_context(artifact_path, name)) \
             or "(not found in the candidate's shell loci)"
         lines.append("")
         lines.append(f"- {runtime}/{surface_name}/{name} · change {entry.get('change') or 'unknown'} · "

@@ -54,6 +54,9 @@ REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}
                   for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2", "2.4.5")]
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json", "plugins/mcp-fetch-timeout.ts")
 
+sys.path.insert(0, str(REPO / "scripts"))
+import oc_upgrade_checks  # noqa: E402 — the direct shell_names()/digest unit checks beside the subprocess ones
+
 @pytest.fixture(autouse=True)
 def _isolated_state(tmp_path, monkeypatch):
     """UP-19 writes a candidate verdict: keep every test's state folder under tmp_path, never the real one."""
@@ -1493,3 +1496,63 @@ def test_up19_candidate_verdict_is_keyed_by_the_scanned_tree_not_by_the_path(tmp
     assert second.returncode == 0
     verdicts = list(state.glob("check-opencode-*.json"))
     assert len(verdicts) == 1 and json.loads(verdicts[0].read_text())["binary"]["sha256"] == digest
+
+
+PTY_HEAD = ('const env = {\n  ...process.env,\n  ...input.env,\n  TERM: "xterm-256color",\n'
+             '  OPENCODE_TERMINAL: "1",\n')
+
+
+def test_up19_reads_the_const_env_object_in_pty_ts(tmp_path):
+    """F4: `core/src/pty.ts` builds its terminal environment in `const env = { ... }`, not `env: { ... }`."""
+    packages = ensure_shell_loci(copy_fixture(tmp_path / "candidate"))
+    (packages / "core/src/pty.ts").write_text(PTY_HEAD + '  OPENCODE_PTY_NEW: "1",\n} as Record<string, string>\n')
+    result = run_checker(packages)
+    assert result.returncode == 0, result.stderr
+    assert failure_count(result.stdout) == 0
+    warnings = [line for line in result.stdout.splitlines() if "UP-19" in line]
+    assert len(warnings) == 1 and "OPENCODE_PTY_NEW" in warnings[0], result.stdout
+    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    (verdict_path,) = state.glob("check-opencode-*.json")
+    verdict = json.loads(verdict_path.read_text())
+    assert verdict["state"] == "items"
+    assert verdict["items"] == [{"surface": "env", "name": "OPENCODE_PTY_NEW", "change": "new",
+                                 "check": "shell_names"}]
+
+
+def test_up19_rejects_equality_comparisons_and_reads_a_nullish_assignment(tmp_path):
+    """F4: `env.X === "1"` is a comparison, `env.X ??= "1"` is an assignment."""
+    equal = ensure_shell_loci(copy_fixture(tmp_path / "equal"))
+    (equal / "core/src/pty.ts").write_text('if (invocation.env.OPENCODE_COMPARE === "1") { use() }\n')
+    quiet = run_checker(equal)
+    assert quiet.returncode == 0, quiet.stderr
+    assert "UP-19" not in quiet.stdout
+    nullish = ensure_shell_loci(copy_fixture(tmp_path / "nullish"))
+    (nullish / "core/src/pty.ts").write_text('invocation.env.OPENCODE_NULLISH ??= "1"\n')
+    result = run_checker(nullish)
+    assert result.returncode == 0, result.stderr
+    warnings = [line for line in result.stdout.splitlines() if "UP-19" in line]
+    assert len(warnings) == 1 and "OPENCODE_NULLISH" in warnings[0], result.stdout
+    digest = oc_upgrade_checks.shell_tree_digest(nullish)
+    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    verdict = json.loads((state / f"check-opencode-{digest[:12]}.json").read_text())
+    assert verdict["items"] == [{"surface": "env", "name": "OPENCODE_NULLISH", "change": "new",
+                                 "check": "shell_names"}]
+
+
+def test_shell_names_reads_pty_ts_and_a_real_release_stays_quiet(tmp_path):
+    """F4: `shell_names()` sees pty.ts itself, and a real upstream tree gains no unknown from the wider scan."""
+    packages = ensure_shell_loci(copy_fixture(tmp_path / "candidate"))
+    (packages / "core/src/pty.ts").write_text(PTY_HEAD + '} as Record<string, string>\n')
+    assert oc_upgrade_checks.shell_names(oc_upgrade_checks.SourceTree(packages, REPO)) == ["OPENCODE_TERMINAL"]
+    real = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.4.5/packages")
+    if not (real / "core/src/pty.ts").is_file():
+        pytest.skip("the v2.4.5 source tree is not on this machine")
+    assert "OPENCODE_TERMINAL" in oc_upgrade_checks.shell_names(oc_upgrade_checks.SourceTree(real, REPO))
+    result = run_checker(real)
+    assert result.returncode == 0, result.stderr
+    assert "UP-19" not in result.stdout
+    assert failure_count(result.stdout) == 0
+    digest = oc_upgrade_checks.shell_tree_digest(real)
+    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    verdict = json.loads((state / f"check-opencode-{digest[:12]}.json").read_text())
+    assert verdict["state"] == "clean" and verdict["items"] == []

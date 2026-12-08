@@ -294,6 +294,85 @@ def test_no_environment_value_ever_reaches_a_verdict_or_a_names_file(tmp_path):
     assert sentinel not in written
 
 
+# ────────────────────────── the extraction control proof, on this artifact and the previous one (F3) ──────────────────────────
+
+def test_a_claude_control_found_only_in_raw_bytes_does_not_prove_the_scan(tmp_path):
+    """`CLAUDE_CODE_SESSION_ID` unquoted: the extractor reads 0 names, so the raw bytes prove nothing."""
+    path = bin_file(tmp_path / "claude", b"#!/bin/sh\nCLAUDE_CODE_SESSION_ID=$1\n")
+    state = tmp_path / "state"
+    verdict = nc.run("claude", path, version="1", checks=("namespace_literals",), state_root=state,
+                     inventory=FixtureInventory())
+    assert verdict["state"] == "inconclusive"
+    (check,) = verdict["checks"]
+    assert check["state"] == "unavailable"
+    assert "none of the control names" in check["coverage"]
+    assert not list(state.glob("names-*.txt"))
+
+
+def test_a_previous_names_file_without_a_control_is_unavailable_never_a_diff(tmp_path):
+    """A prior `names-` file is only a comparison base once it proves its own scan read the artifact."""
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "names-claude-0123456789ab.txt").write_text("CLAUDE_OTHER_NAME\n")
+    path = bin_file(tmp_path / "claude", claude_bytes())
+    verdict = nc.run("claude", path, version="2", checks=("namespace_literals",), state_root=state,
+                     inventory=FixtureInventory())
+    assert verdict["state"] == "inconclusive"
+    (check,) = verdict["checks"]
+    assert check["state"] == "unavailable"
+    assert "names-claude-0123456789ab.txt" in check["coverage"] and "unverified" in check["coverage"]
+
+
+def test_antigravity_accepts_a_tokenized_control_and_rejects_a_glued_only_one(tmp_path):
+    """The glued Go string table hides ANTIGRAVITY_AGENT; a tokenized session name proves the read instead."""
+    state = tmp_path / "state"
+    inventory = FixtureInventory()
+    first = bin_file(tmp_path / "agy-1",
+                     b"#!/bin/sh\nfooANTIGRAVITY_AGENTbar ANTIGRAVITY_CONVERSATION_ID \n")
+    one = nc.run("antigravity", first, version="1", checks=("namespace_literals",), state_root=state,
+                 inventory=inventory)
+    assert one["state"] == "clean" and one["checks"][0]["state"] == "ok"
+    second = bin_file(tmp_path / "agy-2",
+                      b"#!/bin/sh\nfooANTIGRAVITY_AGENTbar ANTIGRAVITY_CONVERSATION_ID \n# fixture\n")
+    two = nc.run("antigravity", second, version="2", checks=("namespace_literals",), state_root=state,
+                 inventory=inventory)
+    assert two["state"] == "clean" and two["checks"][0]["state"] == "ok"
+    assert "compared with names-antigravity-" in two["checks"][0]["coverage"]
+    glued = bin_file(tmp_path / "agy-3", b"#!/bin/sh\nfooANTIGRAVITY_AGENTAPI_EXEbar\n")
+    three = nc.run("antigravity", glued, version="3", checks=("namespace_literals",), state_root=state,
+                   inventory=inventory)
+    assert three["state"] == "inconclusive" and three["checks"][0]["state"] == "unavailable"
+    assert not (state / f"names-antigravity-{sha12(glued)}.txt").exists()
+
+
+def test_the_names_file_is_written_by_rename_from_a_dot_prefixed_temp_file(tmp_path, monkeypatch):
+    path = bin_file(tmp_path / "claude", claude_bytes())
+    state = tmp_path / "state"
+    state.mkdir()
+    replaced = []
+    real_replace = os.replace
+    original_write_text = Path.write_text
+
+    def record_replace(source, destination):
+        replaced.append((Path(source).name, Path(destination).name))
+        return real_replace(source, destination)
+
+    def guarded_write_text(self, *args, **kwargs):
+        assert not self.name.startswith("names-"), f"a names file was written directly: {self}"
+        return original_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(nc.os, "replace", record_replace)
+    monkeypatch.setattr(Path, "write_text", guarded_write_text)
+    verdict = nc.run("claude", path, version="1", checks=("namespace_literals",), state_root=state,
+                     inventory=FixtureInventory())
+    assert verdict["state"] == "clean"
+    names = f"names-claude-{sha12(path)}.txt"
+    assert any(destination == names and source.startswith(".") and names in source and ".tmp-" in source
+               for source, destination in replaced), replaced
+    assert (state / names).read_text().split() == ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"]
+    assert [entry.name for entry in state.iterdir() if ".tmp" in entry.name] == []
+
+
 def test_nothing_in_the_claude_host_imports_native_check():
     import ast
     offenders = []

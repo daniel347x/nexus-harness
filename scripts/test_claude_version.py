@@ -54,6 +54,27 @@ fi
 exit 0
 """
 
+# A fake native installer that honours XDG_DATA_HOME as the real one does, and records the destination it resolved
+# plus the NAME (never a value) of each isolation variable it can still see, to $FAKE_LOG — an absolute path outside
+# the scratch HOME, so the record survives cmd_check's own cleanup.
+FAKE_XDG_INSTALLER = """#!/bin/sh
+me=$(readlink -f "$0")
+if [ "$1" = "--version" ]; then echo "$(basename "$me") (Claude Code)"; exit 0; fi
+if [ "$1" = "install" ]; then
+  v="${2:-2.1.401}"
+  data="${XDG_DATA_HOME:-$HOME/.local/share}"
+  dest="$data/claude/versions/$v"
+  mkdir -p "$(dirname "$dest")"
+  cp "$me" "$dest"
+  {
+    echo "destination $dest"
+    env | sed 's/=.*//' | grep -E '^(XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME|XDG_CONFIG_HOME|CLAUDE_CONFIG_DIR)$' | sed 's/^/leaked /'
+  } >> "$FAKE_LOG"
+  exit 0
+fi
+exit 0
+"""
+
 
 def make_home(tmp_path, versions=("2.1.296", "2.1.299", "2.1.300"), current="2.1.300", settings=SETTINGS,
               fake=FAKE):
@@ -280,6 +301,36 @@ def test_check_of_a_version_not_on_disk_stages_under_a_scratch_home_and_leaves_t
     assert target(home) == "2.1.300"
     (verdict_path,) = state.glob("check-claude-*.json")
     assert json.loads(verdict_path.read_text())["version"] == "2.1.355"
+
+
+def test_staging_scrubs_the_xdg_names_and_claude_config_dir(bound_repo, tmp_path):
+    """F2: the staged installer never sees the caller's XDG dirs or CLAUDE_CONFIG_DIR, so it writes only scratch."""
+    home = make_home(tmp_path, versions=("2.1.300",), fake=FAKE_XDG_INSTALLER)
+    outside = {name: tmp_path / "external" / name
+               for name in ("data", "state", "cache", "config", "claude-config")}
+    for path in outside.values():
+        path.mkdir(parents=True)
+    log = tmp_path / "installer.log"
+    state = tmp_path / "state"
+    code, out = run_bound(home, bound_repo, "check", "2.1.355", "--state-root", str(state), env_extra={
+        "XDG_DATA_HOME": str(outside["data"]),
+        "XDG_STATE_HOME": str(outside["state"]),
+        "XDG_CACHE_HOME": str(outside["cache"]),
+        "XDG_CONFIG_HOME": str(outside["config"]),
+        "CLAUDE_CONFIG_DIR": str(outside["claude-config"]),
+        "FAKE_LOG": str(log),
+    })
+    assert code == 0, out
+    (verdict_path,) = state.glob("check-claude-*.json")
+    staged = Path(json.loads(verdict_path.read_text())["binary"]["path"])
+    assert "claude-check-" in str(staged) and staged.name == "2.1.355"
+    lines = log.read_text().splitlines()
+    # (a) the fake installer honoured the scratch HOME; (b) the five names never reached it; (c) nothing was written.
+    assert any(line.startswith("destination ") and "claude-check-" in line and line.endswith("/2.1.355")
+               for line in lines), lines
+    assert [line for line in lines if line.startswith("leaked ")] == []
+    for name, path in outside.items():
+        assert list(path.iterdir()) == [], (name, list(path.iterdir()))
 
 
 def test_check_of_the_installed_launcher_target_without_a_target(bound_repo, tmp_path):

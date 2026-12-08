@@ -501,9 +501,16 @@ def stage_candidate(paths: Paths, version: str, *, out=print) -> tuple[Path | No
         return None, None
     scratch = Path(tempfile.mkdtemp(prefix="claude-check-"))
     staged = scratch / ".local/share/claude/versions" / version
+    # The staged installer must read and write only the scratch HOME: the real Claude binary honours
+    # XDG_DATA_HOME (versions), XDG_STATE_HOME (locks), XDG_CACHE_HOME (staging) and CLAUDE_CONFIG_DIR, and every
+    # headless session exports CLAUDE_CONFIG_DIR at the live account. HOME alone does not isolate it.
+    stage_env = {name: value for name, value in os.environ.items()
+                 if name not in ("XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+                                 "CLAUDE_CONFIG_DIR")}
+    stage_env["HOME"] = str(scratch)
     try:
         done = subprocess.run([installer, "install", version], stdin=subprocess.DEVNULL,
-                              env={**os.environ, "HOME": str(scratch)}, cwd=str(scratch), timeout=900)
+                              env=stage_env, cwd=str(scratch), timeout=900)
     except (OSError, subprocess.TimeoutExpired) as error:
         out(f"check: staging {version} under a scratch HOME failed: {error}")
         return None, scratch
