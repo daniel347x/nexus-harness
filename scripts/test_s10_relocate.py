@@ -1,23 +1,27 @@
 """P4 rev 2.8 §11c Leg S10.5 acceptance tests: crash-safe relocation to Linux ext4 and read-only E: publication.
 
-Runs strictly on isolated scratch ext4 repositories under pytest tmp_path; NEVER touches live nexus-data,
+Runs strictly on isolated scratch ext4 repositories under pytest tmp_path and isolated scratch drvfs
+repositories under /mnt/c/tmp/s105-drvfs-test-* (cleaned up in finally); NEVER touches live nexus-data,
 live ~/nexus-data, live export.json, live export/status.json, or live systemd timers/services.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import errno
 import functools
 import http.client
 import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from types import SimpleNamespace
+import uuid
 
 import pytest
 
@@ -498,7 +502,7 @@ def test_s10_5_paused_unverified_i_old_holder_aborts_cleanly_with_concurrent_s10
     head_before = R.read_head(e_path)
 
     # Spawn a real unverified holder process holding an open fd to E:'s writer.lock (I_old) with NO waiting/ mark.
-    wlock = e_path / ".git" / "nexus-export" / "writer.lock"
+    wlock = Repo(e_path).writer_lock_path
     wlock.parent.mkdir(parents=True, exist_ok=True)
     wlock.touch()
     holder = _spawn_helper_python(
@@ -614,7 +618,7 @@ def test_s10_5_crash_mid_abort_proofs_i_ii_iii(tmp_path, monkeypatch, phase):
     head_before = R.read_head(e_path)
 
     req_path = _write_pending_request(mem_state, f"req-{phase}", f"memory/{phase}.md", f"body {phase}\n")
-    wlock = e_path / ".git" / "nexus-export" / "writer.lock"
+    wlock = Repo(e_path).writer_lock_path
     wlock.parent.mkdir(parents=True, exist_ok=True)
     wlock.touch()
     holder = _spawn_helper_python(
@@ -694,7 +698,7 @@ def test_s10_5_class1_crash_preserves_c_linux_and_unsets_stray_gpg_program(tmp_p
         if crash_mode == "after_step3":
             hooks = {"after_step3": lambda **kw: (_ for _ in ()).throw(SimulatedCrash("step3"))}
         else:
-            wlock = e_path / ".git" / "nexus-export" / "writer.lock"
+            wlock = Repo(e_path).writer_lock_path
             wlock.parent.mkdir(parents=True, exist_ok=True)
             wlock.touch()
             holder = _spawn_helper_python(
@@ -738,7 +742,7 @@ def test_s10_5_class1_crash_preserves_c_linux_and_unsets_stray_gpg_program(tmp_p
 def test_s10_5_class1_with_remaining_paused_holder_finishes_step5_paused(tmp_path, monkeypatch):
     env = _setup_scratch(tmp_path, monkeypatch)
     e_path, l_path = env["e_path"], env["l_path"]
-    wlock = e_path / ".git" / "nexus-export" / "writer.lock"
+    wlock = Repo(e_path).writer_lock_path
     wlock.parent.mkdir(parents=True, exist_ok=True)
     wlock.touch()
     holder = _spawn_helper_python(
@@ -824,11 +828,14 @@ def test_s10_5_unpaused_pre_s10_lock_nb_and_s10_2_waiting_mark_holders_succeed(t
     # 15a. Unpaused pre-S10 LOCK_NB caller hits Busy, closes I_old, fails closed on retry -> relocate succeeds!
     env_a = _setup_scratch(tmp_path / "case-a", monkeypatch)
     e_a, l_a = env_a["e_path"], env_a["l_path"]
-    wlock_a = e_a / ".git" / "nexus-export" / "writer.lock"
+    wlock_a = Repo(e_a).writer_lock_path
     wlock_a.parent.mkdir(parents=True, exist_ok=True)
     wlock_a.touch()
+    legacy_wlock_a = e_a / ".git" / "nexus-export" / "writer.lock"
     pre_s10 = _spawn_helper_python(f"""
 import fcntl, time
+from pathlib import Path
+from oc_export_git import Repo
 f = open({str(wlock_a)!r}, 'a')
 print('OPENED', flush=True)
 time.sleep(0.25)
@@ -840,8 +847,13 @@ except BlockingIOError:
     print('BUSY_CLOSED', flush=True)
 time.sleep(0.5)
 try:
-    open({str(wlock_a)!r}, 'a')
-    print('RETRY_OPENED', flush=True)
+    open({str(legacy_wlock_a)!r}, 'a')
+    print('RETRY_LEGACY_OPENED', flush=True)
+except OSError as e:
+    print(f'RETRY_LEGACY_FAILED {{type(e).__name__}}', flush=True)
+try:
+    Repo(Path({str(e_a)!r})).lock(wait=False)
+    print('RETRY_LOCK_OPENED', flush=True)
 except OSError as e:
     print(f'RETRY_FAILED {{type(e).__name__}}', flush=True)
 """)
@@ -849,7 +861,7 @@ except OSError as e:
     res_a = R.relocate(to_path=l_a, apply=True, systemd=env_a["systemd"], holder_wait_s=5.0, intake=lambda v, p: True)
     out_a, err_a = pre_s10.communicate(timeout=10)
     assert res_a["applied"] is True and res_a["action"] == "relocated"
-    assert "BUSY_CLOSED" in out_a and "RETRY_FAILED" in out_a, (out_a, err_a)
+    assert "BUSY_CLOSED" in out_a and "RETRY_LEGACY_FAILED" in out_a and "RETRY_FAILED" in out_a, (out_a, err_a)
 
     # 15b. S10.2 Repo.foreground() holder with waiting/<pid>-<start_time> mark does NOT block relocation,
     # wakes at step 5, detects RETIRED/inode mismatch, and commits on Linux!
@@ -903,7 +915,7 @@ def test_s10_5_class3_completed_abort_rerun_after_e_advances_and_step3_isadir_ra
     env = _setup_scratch(tmp_path, monkeypatch)
     e_path, l_path = env["e_path"], env["l_path"]
 
-    wlock = e_path / ".git" / "nexus-export" / "writer.lock"
+    wlock = Repo(e_path).writer_lock_path
     wlock.parent.mkdir(parents=True, exist_ok=True)
     wlock.touch()
     holder = _spawn_helper_python(
@@ -940,3 +952,311 @@ def test_s10_5_class3_completed_abort_rerun_after_e_advances_and_step3_isadir_ra
     assert R.read_head(l_path) == c_e_new
     assert Repo(l_path).show("programs/2026/12/07--AAA111--demo/post-abort.md") == "newer on E\n"
     assert not R.find_crash_temp_folders(l_path)
+
+
+# ============================================================================= 17. Real drvfs & pre-RETIRED unwind
+
+def _assert_drvfs_mount(path: Path) -> None:
+    """Assert that /mnt/c is a genuine WSL drvfs (9p) mount so drvfs tests never silently run on ext4."""
+    mounts = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+    assert any(
+        len(parts := line.split()) >= 4 and parts[1] == "/mnt/c" and "drvfs" in parts[3]
+        for line in mounts.splitlines()
+    ), f"/mnt/c is not a drvfs mount; cannot validate drvfs rename behavior for {path}"
+
+
+def _setup_drvfs_scratch(tmp_path: Path, monkeypatch) -> tuple[Path, dict]:
+    """Create a real drvfs scratch source repo under /mnt/c/tmp/s105-drvfs-test-* with an ext4 destination."""
+    drvfs_base = Path("/mnt/c/tmp")
+    _assert_drvfs_mount(drvfs_base)
+    drvfs_root = drvfs_base / f"s105-drvfs-test-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    e_parent = drvfs_root / "e-repos"
+    e_parent.mkdir(parents=True, exist_ok=True)
+    e_path = e_parent / "nexus-data"
+    l_path = tmp_path / "linux-home" / "nexus-data"
+    l_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    settings_file = cfg_dir / "export.json"
+    status_file = cfg_dir / "status.json"
+    relocate_lock = cfg_dir / "relocate.lock"
+    mem_state = tmp_path / "memory-state"
+    mem_state.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings_file))
+    monkeypatch.setenv("OC_EXPORT_STATUS", str(status_file))
+    monkeypatch.setenv("OC_EXPORT_RELOCATE_LOCK", str(relocate_lock))
+    monkeypatch.setenv("OC_MEMORY_STATE_DIR", str(mem_state))
+
+    repo_e = Repo(e_path)
+    repo_e.init()
+    repo_e.write("programs/2026/12/07--AAA111--demo/CARD.md", b"drvfs card v1\n")
+    repo_e.add(["programs/2026/12/07--AAA111--demo/CARD.md"])
+    repo_e.commit("AAA111 · demo · initial\n\nReason: seed\nJournal-Through: activity-2026-12.jsonl:256\n")
+    state_json = repo_e.state_dir() / "state.json"
+    state_json.write_text(
+        json.dumps({"cursor": "activity-2026-12.jsonl:256",
+                    "units": {"u1": {"kind": "program", "root_id": "u1", "core": "AAA111"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    # Seed stale legacy lock files inside E:/.git/nexus-export/ to match live E:'s pre-fix state.
+    (e_path / ".git" / "nexus-export" / "run.lock").touch()
+    (e_path / ".git" / "nexus-export" / "writer.lock").touch()
+    E.save_settings(E.Settings(repository=e_path, configured=True), settings_file)
+    return drvfs_root, {
+        "e_parent": e_parent,
+        "e_path": e_path,
+        "l_path": l_path,
+        "repo_e": repo_e,
+        "settings_file": settings_file,
+        "status_file": status_file,
+        "relocate_lock": relocate_lock,
+        "mem_state": mem_state,
+        "systemd": FakeSystemd(),
+    }
+
+
+def test_s10_5_real_drvfs_class3_apply_and_publish_view(tmp_path, monkeypatch):
+    """Real WSL drvfs source (/mnt/c/tmp/s105-drvfs-test-*) -> ext4 destination: full Class 3 --apply
+    succeeds without EACCES (even with stale legacy locks in E:/.git/nexus-export/), retires E:,
+    redirects S10.2 writers to Linux, and fast-forwards E: via publish_view."""
+    drvfs_root, env = _setup_drvfs_scratch(tmp_path, monkeypatch)
+    e_path, l_path = env["e_path"], env["l_path"]
+    try:
+        head_before = R.read_head(e_path)
+        res = R.relocate(
+            to_path=l_path, apply=True, systemd=env["systemd"],
+            intake=lambda v, p: True,
+        )
+        assert res["applied"] is True and res["action"] == "relocated" and res["class"] == 3
+        assert env["systemd"].events == ["stop_timer", "restart_phone_links", "start_timer"]
+        assert R.read_head(l_path) == head_before
+        assert R.read_head(e_path) == head_before
+        assert R._read_retired(e_path / ".git" / "nexus-export") == l_path
+        assert (e_path / ".git" / "nexus-export.retired").is_dir()
+        assert R.is_fenced(e_path) is True and R.local_gpg_program(e_path) == "/bin/false"
+        assert R.is_fenced(l_path) is False and R.local_gpg_program(l_path) is None
+        cfg = E.load_settings()
+        assert cfg.repository == l_path and cfg.view_repository == e_path and cfg.view_paused is False
+        l_state = json.loads((l_path / ".git" / "nexus-export" / "state.json").read_text(encoding="utf-8"))
+        assert l_state["cursor"] == "activity-2026-12.jsonl:256"
+
+        # S10.2 writers targeting E: (foreground, bulk, run_lock) follow RETIRED to Linux cleanly.
+        redirected = Repo(e_path)
+        with redirected.foreground(wait_s=5.0):
+            assert redirected.path == l_path
+            redirected.write("programs/2026/12/07--AAA111--demo/CARD.md", b"drvfs card v2\n")
+            redirected.add(["programs/2026/12/07--AAA111--demo/CARD.md"])
+            c2 = redirected.commit("AAA111 · update via redirect\n\nRequest: req-drvfs-1\n")
+        redirected_bulk = Repo(e_path)
+        with redirected_bulk.bulk(wait_s=5.0):
+            assert redirected_bulk.path == l_path
+        redirected_run = Repo(e_path)
+        with redirected_run.run_lock(wait=False):
+            assert redirected_run.path == l_path
+
+        # Post-move publish_view fast-forwards real drvfs E: clone cleanly.
+        vs = E.publish_view(Repo(l_path), cfg, intake=lambda v, p: True)
+        assert vs is not None and vs["view_blocked"] is None and vs["view_head"] == c2
+        assert R.read_head(e_path) == c2
+        assert (e_path / "programs/2026/12/07--AAA111--demo/CARD.md").read_text(encoding="utf-8") == "drvfs card v2\n"
+    finally:
+        shutil.rmtree(drvfs_root, ignore_errors=True)
+        assert not drvfs_root.exists()
+
+
+@pytest.mark.parametrize("fs_kind", ["ext4", "drvfs"])
+@pytest.mark.parametrize("fail_point", ["retire_fn_error", "before_replace_error"])
+def test_s10_5_pre_retired_step3_failure_unwinds_fence_and_timer(tmp_path, monkeypatch, fs_kind, fail_point):
+    """Any step-3 failure before RETIRED is written unwinds E:'s commit fence (commit.gpgsign=false and
+    gpg.program unset), restores E:/.git/nexus-export/, cleans up the zero-commit Linux clone, and
+    restarts oc-export.timer when it was active before --apply."""
+    drvfs_root: Path | None = None
+    if fs_kind == "drvfs":
+        drvfs_root, env = _setup_drvfs_scratch(tmp_path, monkeypatch)
+    else:
+        env = _setup_scratch(tmp_path, monkeypatch)
+    e_path, l_path = env["e_path"], env["l_path"]
+    try:
+        hooks: dict = {}
+        if fail_point == "retire_fn_error":
+            def fail_retire(*args, **kwargs):
+                raise PermissionError(errno.EACCES, "Permission denied", str(e_path / ".git" / "nexus-export"))
+            monkeypatch.setattr(R, "_retire_nexus_export", fail_retire)
+            expected_exc = PermissionError
+        else:
+            def fail_before_replace(attempt: int):
+                raise OSError(errno.EIO, "injected step3 failure before RETIRED")
+            hooks["step3_before_replace"] = fail_before_replace
+            expected_exc = OSError
+
+        with pytest.raises(expected_exc):
+            R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], holder_wait_s=0.3, hooks=hooks)
+
+        # E: MUST NOT be stranded fenced or with oc-export.timer stopped!
+        assert R.is_fenced(e_path) is False
+        assert R.local_gpg_program(e_path) is None
+        assert env["systemd"].timer_active is True
+        assert env["systemd"].events == ["stop_timer", "start_timer"]
+        assert E.load_settings().repository == e_path
+        assert not R._is_regular_file(e_path / ".git" / "nexus-export")
+        assert (e_path / ".git" / "nexus-export").is_dir()
+        assert not (e_path / ".git" / "nexus-export.retired").exists()
+        assert not l_path.exists()
+
+        # E: can commit normally again, and next dry run classifies Class 3 cleanly.
+        c_after = _commit_file(e_path, "programs/2026/12/07--AAA111--demo/post-fail.md", b"still writable\n", "post-fail\n")
+        assert R.read_head(e_path) == c_after
+        dry = R.relocate(to_path=l_path, apply=False, systemd=env["systemd"])
+        assert dry["class"] == 3 and dry["action"] == "relocate"
+    finally:
+        if drvfs_root is not None:
+            shutil.rmtree(drvfs_root, ignore_errors=True)
+            assert not drvfs_root.exists()
+
+
+def test_s10_5_pre_retired_failure_respects_initially_inactive_timer(tmp_path, monkeypatch):
+    """When oc-export.timer was inactive before --apply, pre-RETIRED unwind clears E:'s fence without starting timer."""
+    env = _setup_scratch(tmp_path, monkeypatch)
+    env["systemd"] = FakeSystemd(timer_active=False, timer_enabled=False)
+    e_path, l_path = env["e_path"], env["l_path"]
+
+    def fail_retire(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "injected", str(e_path / ".git" / "nexus-export"))
+
+    monkeypatch.setattr(R, "_retire_nexus_export", fail_retire)
+    with pytest.raises(PermissionError):
+        R.relocate(to_path=l_path, apply=True, systemd=env["systemd"])
+    assert R.is_fenced(e_path) is False
+    assert R.local_gpg_program(e_path) is None
+    assert env["systemd"].timer_active is False
+    assert env["systemd"].events == []
+
+
+def test_s10_5_real_drvfs_abort_4a_4b_4c_race_class1_class2_and_legacy_holder(tmp_path, monkeypatch):
+    """Real drvfs coverage for ALL non-happy-path renames:
+    (a) Step 4 clean abort 4a->4b->4c on drvfs with unverified I_old holder;
+    (b) Class 2 interrupted-abort recovery on drvfs;
+    (c) Step 3 IsADirectoryError race on drvfs (recreated dir with writer.lock);
+    (d) Class 1 crash recovery on drvfs;
+    (e) External paused legacy holder on E:/.git/nexus-export/writer.lock on drvfs unwinds cleanly pre-RETIRED.
+    """
+    # (a) Clean abort 4a -> 4b -> 4c on real drvfs
+    drvfs_a, env_a = _setup_drvfs_scratch(tmp_path / "a", monkeypatch)
+    holder_a = None
+    try:
+        e_a, l_a = env_a["e_path"], env_a["l_path"]
+        wlock_a = Repo(e_a).writer_lock_path
+        wlock_a.parent.mkdir(parents=True, exist_ok=True)
+        wlock_a.touch()
+        holder_a = _spawn_helper_python(
+            f"import time; f = open({str(wlock_a)!r}, 'a'); print('HELD', flush=True); time.sleep(30)"
+        )
+        assert holder_a.stdout.readline().strip() == "HELD"
+        with pytest.raises(R.RelocateAborted) as exc_a:
+            R.relocate(to_path=l_a, apply=True, systemd=env_a["systemd"], holder_wait_s=0.3)
+        assert str(holder_a.pid) in str(exc_a.value)
+        assert R.is_fenced(e_a) is False and R.local_gpg_program(e_a) is None
+        assert (e_a / ".git" / "nexus-export").is_dir() and not R._is_regular_file(e_a / ".git" / "nexus-export")
+        assert R.is_fenced(l_a) is True and R._read_retired(l_a / ".git" / "nexus-export") == e_a
+        assert env_a["systemd"].timer_active is True
+    finally:
+        if holder_a is not None and holder_a.poll() is None:
+            holder_a.kill()
+            holder_a.wait(timeout=5)
+        shutil.rmtree(drvfs_a, ignore_errors=True)
+        assert not drvfs_a.exists()
+
+    # (b) Class 2 interrupted-abort recovery on real drvfs + (c) step-3 race on real drvfs
+    drvfs_b, env_b = _setup_drvfs_scratch(tmp_path / "b", monkeypatch)
+    holder_b = None
+    try:
+        e_b, l_b = env_b["e_path"], env_b["l_path"]
+        wlock_b = Repo(e_b).writer_lock_path
+        wlock_b.parent.mkdir(parents=True, exist_ok=True)
+        wlock_b.touch()
+        holder_b = _spawn_helper_python(
+            f"import time; f = open({str(wlock_b)!r}, 'a'); print('HELD', flush=True); time.sleep(30)"
+        )
+        assert holder_b.stdout.readline().strip() == "HELD"
+        with pytest.raises(SimulatedCrash):
+            R.relocate(
+                to_path=l_b, apply=True, systemd=env_b["systemd"], holder_wait_s=0.2,
+                hooks={"after_4a_retired": lambda **kw: (_ for _ in ()).throw(SimulatedCrash("4a"))},
+            )
+        assert R.classify_state(e_b, l_b, E.load_settings().repository).relocate_class == 2
+        rec_b = R.relocate(to_path=l_b, apply=True, systemd=env_b["systemd"], holder_wait_s=0.2)
+        assert rec_b["class"] == 2 and rec_b["action"] == "completed_interrupted_abort"
+        assert R.is_fenced(e_b) is False and (e_b / ".git" / "nexus-export").is_dir()
+
+        holder_b.kill()
+        holder_b.wait(timeout=5)
+        holder_b = None
+
+        # (c) Step-3 race on real drvfs (recreated .git/nexus-export/ with writer.lock inside)
+        raced = {"done": False}
+
+        def recreate_race_drvfs(attempt: int):
+            if attempt == 0 and not raced["done"]:
+                raced["done"] = True
+                nx = e_b / ".git" / "nexus-export"
+                nx.mkdir(parents=True, exist_ok=True)
+                (nx / "writer.lock").touch()
+
+        res_c = R.relocate(
+            to_path=l_b, apply=True, systemd=env_b["systemd"], holder_wait_s=0.3,
+            hooks={"step3_before_replace": recreate_race_drvfs}, intake=lambda v, p: True,
+        )
+        assert raced["done"] is True
+        assert res_c["applied"] is True and res_c["class"] == 3
+        assert R._read_retired(e_b / ".git" / "nexus-export") == l_b
+    finally:
+        if holder_b is not None and holder_b.poll() is None:
+            holder_b.kill()
+            holder_b.wait(timeout=5)
+        shutil.rmtree(drvfs_b, ignore_errors=True)
+        assert not drvfs_b.exists()
+
+    # (d) Class 1 crash recovery on real drvfs
+    drvfs_d, env_d = _setup_drvfs_scratch(tmp_path / "d", monkeypatch)
+    try:
+        e_d, l_d = env_d["e_path"], env_d["l_path"]
+        with pytest.raises(SimulatedCrash):
+            R.relocate(
+                to_path=l_d, apply=True, systemd=env_d["systemd"], holder_wait_s=0.2,
+                hooks={"after_step3": lambda **kw: (_ for _ in ()).throw(SimulatedCrash("step3"))},
+            )
+        assert R.classify_state(e_d, l_d, E.load_settings().repository).relocate_class == 1
+        res_d = R.relocate(to_path=l_d, apply=True, systemd=env_d["systemd"], holder_wait_s=0.2, intake=lambda v, p: True)
+        assert res_d["class"] == 1 and res_d["action"] == "completed_class1"
+        assert E.load_settings().repository == l_d and R.is_fenced(e_d) is True
+    finally:
+        shutil.rmtree(drvfs_d, ignore_errors=True)
+        assert not drvfs_d.exists()
+
+    # (e) External paused legacy holder on E:/.git/nexus-export/writer.lock on real drvfs
+    drvfs_e, env_e = _setup_drvfs_scratch(tmp_path / "e", monkeypatch)
+    holder_e = None
+    try:
+        e_e, l_e = env_e["e_path"], env_e["l_path"]
+        legacy_wlock = e_e / ".git" / "nexus-export" / "writer.lock"
+        holder_e = _spawn_helper_python(
+            f"import time; f = open({str(legacy_wlock)!r}, 'a'); print('HELD', flush=True); time.sleep(30)"
+        )
+        assert holder_e.stdout.readline().strip() == "HELD"
+        with pytest.raises(R.RelocateAborted) as exc_e:
+            R.relocate(to_path=l_e, apply=True, systemd=env_e["systemd"], holder_wait_s=0.3)
+        assert str(holder_e.pid) in str(exc_e.value)
+        # Pre-RETIRED unwind left E: unfenced, timer active, clone cleaned up, and E:/.git/nexus-export/ intact!
+        assert R.is_fenced(e_e) is False and R.local_gpg_program(e_e) is None
+        assert env_e["systemd"].timer_active is True
+        assert (e_e / ".git" / "nexus-export").is_dir() and not R._is_regular_file(e_e / ".git" / "nexus-export")
+        assert not l_e.exists()
+    finally:
+        if holder_e is not None and holder_e.poll() is None:
+            holder_e.kill()
+            holder_e.wait(timeout=5)
+        shutil.rmtree(drvfs_e, ignore_errors=True)
+        assert not drvfs_e.exists()
+
+

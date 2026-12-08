@@ -25,7 +25,7 @@ from test_oc_export import FakeSource, POLICY_FULL, T0, journal_line, program, u
 
 def _writer_locked(repo: Repo) -> bool:
     """True iff writer.lock is currently held by another open file description."""
-    path = repo.git_dir / "nexus-export" / "writer.lock"
+    path = repo.writer_lock_path
     if not path.exists():
         return False
     with open(path, "a") as probe:

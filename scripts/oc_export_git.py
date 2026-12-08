@@ -6,12 +6,16 @@ The export never walks the working tree (on E: through WSL every file costs a sl
 store (`ls-tree`, `grep` on HEAD), and asks `diff --cached` whether anything changed. A run that changed nothing makes
 no commit.
 
-Locks (P4 rev 2.8 §11c S10.1/S10.2):
+Locks (P4 rev 2.8 §11c S10.1/S10.2, drvfs-safe S10.5 fix-forward):
+- ``run.lock`` and ``writer.lock`` live in ``.git/nexus-export-locks/`` (outside ``.git/nexus-export/``) so
+  renaming ``.git/nexus-export/`` to ``.git/nexus-export.retired/`` on WSL drvfs never holds an open lock
+  descriptor inside the renamed directory (avoiding NTFS ``EACCES``).
 - ``run.lock`` serializes one export run at a time (tick + sweep, checkpoint, export now). Foreground writers never
   take it.
 - ``writer.lock`` is held only for an apply or request drain. Callers enter strictly through ``Repo.foreground()``
-  (writes a live waiting mark before opening ``writer.lock``, takes a blocking flock, verifies ``RETIRED`` + inode) or
-  ``Repo.bulk()`` (yields immediately whenever a live waiting mark stands, polling every 50 ms until clear).
+  (writes a live waiting mark in ``.git/nexus-export/waiting/`` before opening ``writer.lock``, takes a blocking
+  flock, verifies ``RETIRED`` + inode) or ``Repo.bulk()`` (yields immediately whenever a live waiting mark stands,
+  polling every 50 ms until clear).
 - ``Repo.housekeeping()`` runs ``git gc --auto`` at idle priority without holding ``writer.lock`` or ``run.lock``,
   backed by ``core.filesRefLockTimeout=10000`` and ``core.packedRefsTimeout=10000``.
 """
@@ -218,7 +222,7 @@ def _same_inode(handle, path: Path) -> bool:
 #   id=oc-export-git@Repo,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; two locks (run_lock for one export run at a time, writer.lock entered only through foreground() and bulk() with waiting marks, blocking flock, RETIRED 2-hop redirect and post-flock inode verification); sets core.filesRefLockTimeout and core.packedRefsTimeout to 10000 ms; housekeeping runs git gc at idle priority outside both locks; ancestry request-trailer lookup and latest Journal-Through lookup.,
+#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; two locks in dedicated .git/nexus-export-locks/ (outside .git/nexus-export/ for drvfs-safe S10.5 retirement: run_lock for one export run at a time, writer.lock entered only through foreground() and bulk() with waiting marks, blocking flock, RETIRED 2-hop redirect and post-flock RETIRED/inode verification); sets core.filesRefLockTimeout and core.packedRefsTimeout to 10000 ms; housekeeping runs git gc at idle priority outside both locks; ancestry request-trailer lookup and latest Journal-Through lookup.,
 # ]
 class Repo:
     def __init__(self, path: Path):
@@ -249,6 +253,20 @@ class Repo:
         folder = self.git_dir / "nexus-export"
         folder.mkdir(parents=True, exist_ok=True)
         return folder
+
+    def lock_dir(self) -> Path:
+        """Dedicated lock directory inside .git, outside .git/nexus-export/ (drvfs-safe S10.5 retirement)."""
+        folder = self.git_dir / "nexus-export-locks"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    @property
+    def writer_lock_path(self) -> Path:
+        return self.git_dir / "nexus-export-locks" / "writer.lock"
+
+    @property
+    def run_lock_path(self) -> Path:
+        return self.git_dir / "nexus-export-locks" / "run.lock"
 
     def resolve_retired(self, *, retry_double: bool = False) -> Path:
         """Follow bounded 2-hop RETIRED regular-file redirects, updating self.path.
@@ -309,7 +327,10 @@ class Repo:
     # ------------------------------------------------------------------ locks
     def lock(self, *, wait: bool = False, wait_s: float | None = None):
         """Low-level writer.lock acquisition; production callers use Repo.foreground() or Repo.bulk()."""
-        lock_path = self.state_dir() / "writer.lock"
+        nx = self.git_dir / "nexus-export"
+        if _read_retired(nx) is not None:
+            raise FileExistsError(f"nexus-export is RETIRED at {nx}")
+        lock_path = self.lock_dir() / "writer.lock"
         handle = open(lock_path, "a")
         try:
             if wait or wait_s is not None:
@@ -349,7 +370,7 @@ class Repo:
             self.resolve_retired(retry_double=True)
             nx = self.git_dir / "nexus-export"
             waiting = nx / "waiting"
-            lock_path = nx / "writer.lock"
+            lock_path = self.writer_lock_path
             mark = None
             try:
                 mark = _acquire_wait_mark(waiting)
@@ -365,7 +386,9 @@ class Repo:
             except OSError as error:
                 _release_wait_mark(mark)
                 self.unlock()
-                if error.errno in (errno.ENOTDIR, errno.EEXIST, errno.ENOENT):
+                if error.errno in (errno.ENOTDIR, errno.EEXIST, errno.ENOENT) or (
+                    error.errno == errno.EACCES and _read_retired(nx) is not None
+                ):
                     hops += 1
                     if hops > RETIRED_MAX_HOPS + 2:
                         raise Busy(f"nexus-export transition did not settle at {self.path}") from None
@@ -400,7 +423,7 @@ class Repo:
         while True:
             self.resolve_retired(retry_double=False)
             nx = self.git_dir / "nexus-export"
-            lock_path = nx / "writer.lock"
+            lock_path = self.writer_lock_path
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 self.lock(wait=True, wait_s=remaining)
@@ -412,7 +435,9 @@ class Repo:
                 continue
             except OSError as error:
                 self.unlock()
-                if error.errno in (errno.ENOTDIR, errno.EEXIST, errno.ENOENT):
+                if error.errno in (errno.ENOTDIR, errno.EEXIST, errno.ENOENT) or (
+                    error.errno == errno.EACCES and _read_retired(nx) is not None
+                ):
                     hops += 1
                     if hops > RETIRED_MAX_HOPS + 2:
                         raise Busy(f"nexus-export retired while acquiring bulk writer at {self.path}") from None
@@ -447,9 +472,11 @@ class Repo:
         while True:
             self.resolve_retired(retry_double=False)
             nx = self.git_dir / "nexus-export"
-            lock_path = nx / "run.lock"
+            lock_path = self.run_lock_path
             try:
-                nx.mkdir(parents=True, exist_ok=True)
+                if _read_retired(nx) is not None:
+                    raise FileExistsError(f"nexus-export is RETIRED at {nx}")
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
                 handle = open(lock_path, "a")
             except (FileExistsError, NotADirectoryError, FileNotFoundError):
                 hops += 1

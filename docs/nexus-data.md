@@ -9,7 +9,7 @@ and artifacts in Git* in 🧩 shared tooling.
 Dan's memory is the second writer: `oc.sh mem` and `oc.sh desk` keep claims in `memory/claims/`, rulings and
 their grill notes in `memory/rulings/`, plus `memory/horizon.md` and `memory/desk-modes.yaml`.
 `scripts/memory/gitwriter.py` commits exact paths through `MemoryWriter` under the export's same
-`.git/nexus-export/writer.lock`; the export leaves `memory/` alone. See [memory.md](memory.md).
+`.git/nexus-export-locks/writer.lock`; the export leaves `memory/` alone. See [memory.md](memory.md).
 
 ## Where
 
@@ -32,8 +32,10 @@ their grill notes in `memory/rulings/`, plus `memory/horizon.md` and `memory/des
   `scripts/systemd/oc-export.{service,timer}`; tests `scripts/test_oc_export.py`, `scripts/test_s10_export_locks.py`,
   `scripts/test_s10_relocate.py`, `scripts/test_phone_links_server.py`. Slice Catalog tags `opc-export`,
   `opc-html-report`.
-- **Local bookkeeping:** `.git/nexus-export/` in `~/nexus-data` (the cursor between commits, the known programs and
-  Docks, the last sweep, the render scratch, `view-state.json`). After relocation, `E:/.git/nexus-export` is a
+- **Local bookkeeping & locks:** `.git/nexus-export/` in `~/nexus-data` (the cursor between commits, the known programs
+  and Docks, the last sweep, the render scratch, `waiting/` marks, `view-state.json`). `run.lock` and `writer.lock`
+  live in the sibling `.git/nexus-export-locks/` directory (outside `.git/nexus-export/` so WSL drvfs directory
+  retirement never holds an open fd inside the renamed directory). After relocation, `E:/.git/nexus-export` is a
   `RETIRED` regular file pointing to `~/nexus-data`. Status record and relocation lock live in
   `~/.local/state/opencode-companion/export/{status.json,relocate.lock}`. Never committed.
 
@@ -110,7 +112,9 @@ oc.sh export timer --install | --on | --off | --status
   carrying `state.json`, fences E: (`gpg.program=/bin/false`, then `commit.gpgsign=true`), retires `E:/.git/nexus-export`
   to a `RETIRED` regular file pointing to Linux, verifies zero unverified `/proc/<pid>/fd` holders to `I_old` while
   holding both `I_old` and `I_linux` (aborting cleanly via 4a–4c with zero Linux commits if any holder remains), updates
-  `export.json`, configures E:'s `origin`, restarts `oc-phone-links`, and restarts `oc-export.timer`. Interrupted runs
+  `export.json`, configures E:'s `origin`, restarts `oc-phone-links`, and restarts `oc-export.timer`. Any failure
+  before `RETIRED` is durably written and verified unwinds E:'s commit fence, restores `E:/.git/nexus-export/`,
+  removes the zero-commit staging clone, and restarts `oc-export.timer` when previously active. Interrupted runs
   re-classify deterministically into Classes 1–4 with a universal `is_ancestor` commit-preservation guard.
 - **`status`** also names any folder written to after it moved out of `quick/` (a stored path that went stale), and
   reports the E: view clone's `view_head`, lag, pause state, and any blocking files.

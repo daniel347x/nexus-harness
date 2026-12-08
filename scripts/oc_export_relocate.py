@@ -888,17 +888,36 @@ def _write_retired_file_atomic(repo_path: Path, target_repo: Path) -> Path:
     return tmp
 
 
+def _rename_dir_retry_eacces(src: Path, dst: Path, *, wait_s: float = 2.0, poll_s: float = 0.05) -> None:
+    """os.rename(src, dst) with bounded retry on transient drvfs EACCES (e.g. brief waiting/ write)."""
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    while True:
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError:
+            if dst.exists():
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(poll_s, remaining))
+
+
 def _retire_nexus_export(
     repo_path: Path,
     target_repo: Path,
     *,
     race_prefix: str = "nexus-export.race",
+    before_rename_hook: Callable[[], None] | None = None,
     before_replace_hook: Callable[[int], None] | None = None,
+    rename_wait_s: float = 2.0,
 ) -> tuple[Path, list, set[tuple[int, int]], list[Path]]:
     """Rename <repo>/.git/nexus-export/ -> .retired/ and atomically write RETIRED regular file -> target_repo.
 
-    Handles IsADirectoryError races without EVER clearing the repository's commit fence: locks any racing
-    writer.lock (capturing its inode I_race for step 4's /proc scan), moves the race dir aside, and retries.
+    Drvfs-safe: never holds an open fd inside a directory being renamed. Handles IsADirectoryError races without
+    EVER clearing the repository's commit fence: moves the race dir aside FIRST, then locks any racing
+    writer.lock (capturing its inode I_race for step 4's /proc scan), and retries os.replace.
     """
     nx = repo_path / ".git" / "nexus-export"
     retired_dir = repo_path / ".git" / "nexus-export.retired"
@@ -906,12 +925,15 @@ def _retire_nexus_export(
     race_inodes: set[tuple[int, int]] = set()
     waiting_dirs: list[Path] = []
 
+    if before_rename_hook is not None:
+        before_rename_hook()
+
     if nx.is_dir() and not _is_regular_file(nx):
         if retired_dir.exists():
             archived_prev = repo_path / ".git" / f"nexus-export.retired.prev.{os.getpid()}.{int(time.time())}"
-            os.rename(retired_dir, archived_prev)
+            _rename_dir_retry_eacces(retired_dir, archived_prev, wait_s=rename_wait_s)
             waiting_dirs.append(archived_prev / "waiting")
-        os.rename(nx, retired_dir)
+        _rename_dir_retry_eacces(nx, retired_dir, wait_s=rename_wait_s)
     if retired_dir.is_dir():
         waiting_dirs.append(retired_dir / "waiting")
 
@@ -930,16 +952,17 @@ def _retire_nexus_export(
             if not nx.is_dir():
                 raise
             # Racing process recreated .git/nexus-export/ in the rename gap. Never clear commit fence!
-            race_wlock = nx / "writer.lock"
+            # Move the race dir aside FIRST (zero open fds inside nx for drvfs safety), then lock any writer.lock.
+            race_dir = repo_path / ".git" / f"{race_prefix}.{os.getpid()}.{attempt}"
+            _rename_dir_retry_eacces(nx, race_dir, wait_s=min(rename_wait_s, 1.0))
+            waiting_dirs.append(race_dir / "waiting")
+            race_wlock = race_dir / "writer.lock"
             if race_wlock.exists():
                 fh = open(race_wlock, "a")
                 with contextlib.suppress(BlockingIOError, OSError):
                     fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 race_handles.append(fh)
                 race_inodes.add(_inode_of(fh))
-            race_dir = repo_path / ".git" / f"{race_prefix}.{os.getpid()}.{attempt}"
-            os.rename(nx, race_dir)
-            waiting_dirs.append(race_dir / "waiting")
     raise RelocateError(f"exceeded race retries writing RETIRED at {nx}")
 
 
@@ -953,8 +976,8 @@ def _restore_e_directory(
     """Step 4b directory restoration on E: while E:'s commit fence is STILL ON.
 
     Unlinks E: RETIRED regular file and renames .retired/ back to .git/nexus-export/.
-    If a racing process recreated .git/nexus-export/ in the gap, locks its writer.lock, moves the race dir
-    aside, retries rename, and verifies via /proc that no unverified holder remains on the race inode.
+    Drvfs-safe: moves any racing .git/nexus-export/ aside FIRST before opening its writer.lock, retries
+    rename, and verifies via /proc that no unverified holder remains on the race inode.
     Returns (race_handles_to_close_at_4c, remaining_race_holders).
     """
     nx = e_path / ".git" / "nexus-export"
@@ -971,23 +994,23 @@ def _restore_e_directory(
             if before_rename_hook is not None:
                 before_rename_hook(attempt)
             try:
-                os.rename(retired_dir, nx)
+                _rename_dir_retry_eacces(retired_dir, nx, wait_s=min(holder_wait_s, 2.0))
                 break
             except OSError as error:
-                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR) and not nx.is_dir():
+                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR, errno.EACCES) and not nx.is_dir():
                     raise
                 if not nx.is_dir():
                     raise
-                race_wlock = nx / "writer.lock"
+                race_dir = e_path / ".git" / f"nexus-export.restore-race.{os.getpid()}.{attempt}"
+                _rename_dir_retry_eacces(nx, race_dir, wait_s=min(holder_wait_s, 1.0))
+                race_waiting_dirs.append(race_dir / "waiting")
+                race_wlock = race_dir / "writer.lock"
                 if race_wlock.exists():
                     fh = open(race_wlock, "a")
                     with contextlib.suppress(BlockingIOError, OSError):
                         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     race_handles.append(fh)
                     race_inodes.add(_inode_of(fh))
-                race_dir = e_path / ".git" / f"nexus-export.restore-race.{os.getpid()}.{attempt}"
-                os.rename(nx, race_dir)
-                race_waiting_dirs.append(race_dir / "waiting")
         else:
             raise RelocateError(f"exceeded race retries restoring {nx}")
     else:
@@ -1198,7 +1221,7 @@ def _clone_to_staging(e_path: Path, staging: Path, expected_head: str) -> None:
 #   id=oc-export-relocate@relocate,
 #   slice_labels=opc-export,opc-stores,
 #   kind=ast,
-#   comment=Crash-safe S10.5 relocation of nexus-data from E: to Linux ext4 under exclusive export/relocate.lock: classifies durable state (Classes 1-4 + universal is_ancestor commit-preservation guard), refuses standing git-intent.json or dirty/untracked E: artifacts unless --allow-dirty-view pauses publication, runs the 5-step atomic clone/fence/RETIRED//proc-fd-proof handoff and ordered 4a-4c clean abort with zero Linux commits.,
+#   comment=Crash-safe, drvfs-safe S10.5 relocation of nexus-data from E: to Linux ext4 under exclusive export/relocate.lock: locks dedicated .git/nexus-export-locks/{run,writer}.lock outside .git/nexus-export/ (with live legacy-lock drain) so NTFS directory renames never hit EACCES; classifies durable state (Classes 1-4 + universal is_ancestor commit-preservation guard); refuses standing git-intent.json or dirty/untracked E: artifacts unless --allow-dirty-view pauses publication; runs the 5-step atomic clone/fence/RETIRED//proc-fd-proof handoff, ordered 4a-4c clean abort with zero Linux commits, and pre-RETIRED error-path unwind (clearing E: fence, restoring E: dir, removing fresh zero-commit clone, and restarting oc-export.timer).,
 # ]
 def relocate(
     *,
@@ -1342,14 +1365,58 @@ def _apply_class1(
     l_handles: list = []
     target_inodes: set[tuple[int, int]] = set()
     waiting_dirs: list[Path] = []
+    ancestry_failed = False
     try:
-        # Strict lock order: E: (.retired/ if present) -> Linux (run.lock, I_linux).
+        # Strict lock order: E: locks -> Linux locks, both in dedicated .git/nexus-export-locks/
+        # (never opening files inside .git/nexus-export/ or .retired/ before _retire_nexus_export).
+        e_locks = e_path / ".git" / "nexus-export-locks"
+        e_rlock = e_locks / "run.lock"
+        if e_rlock.exists():
+            fh = open(e_rlock, "a")
+            with contextlib.suppress(BlockingIOError, OSError):
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            e_handles.append(fh)
+        e_wlock = e_locks / "writer.lock"
+        if e_wlock.exists():
+            fh = open(e_wlock, "a")
+            with contextlib.suppress(BlockingIOError, OSError):
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            e_handles.append(fh)
+            target_inodes.add(_inode_of(fh))
+
+        l_locks = l_path / ".git" / "nexus-export-locks"
+        l_locks.mkdir(parents=True, exist_ok=True)
+        l_run = _open_flock(l_locks / "run.lock", blocking=True, timeout=60.0)
+        l_handles.append(l_run)
+        l_writer = _open_flock(l_locks / "writer.lock", blocking=True, timeout=60.0)
+        l_handles.append(l_writer)
+
+        # Re-verify ancestry under locks.
+        head_e = read_head(e_path)
+        head_l = read_head(l_path)
+        if not head_e or not head_l or not is_ancestor(l_path, head_e, head_l):
+            ancestry_failed = True
+            raise RelocateError(
+                f"Class 1 ancestry check failed under locks: HEAD_E={head_e} is not ancestor of HEAD_linux={head_l}"
+            )
+
+        # Ensure E:'s commit fence and RETIRED regular file are ON.
+        set_commit_fence(e_path)
+        if not _is_regular_file(e_path / ".git" / "nexus-export"):
+            _, r_handles, r_inodes, r_wdirs = _retire_nexus_export(
+                e_path, l_path, rename_wait_s=min(holder_wait_s, 2.0),
+            )
+            e_handles.extend(r_handles)
+            target_inodes.update(r_inodes)
+            waiting_dirs.extend(r_wdirs)
+
+        # Now that no further E: directory renames occur, collect waiting/ marks and any legacy writer.lock inodes.
         e_ret_dir = e_path / ".git" / "nexus-export.retired"
         if e_ret_dir.is_dir():
             waiting_dirs.append(e_ret_dir / "waiting")
-            e_wlock = e_ret_dir / "writer.lock"
-            if e_wlock.exists():
-                fh = open(e_wlock, "a")
+            legacy_wlock = e_ret_dir / "writer.lock"
+            if legacy_wlock.exists():
+                fh = open(legacy_wlock, "a")
                 with contextlib.suppress(BlockingIOError, OSError):
                     fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 e_handles.append(fh)
@@ -1364,30 +1431,6 @@ def _apply_class1(
                         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     e_handles.append(fh)
                     target_inodes.add(_inode_of(fh))
-
-        l_nx = l_path / ".git" / "nexus-export"
-        l_nx.mkdir(parents=True, exist_ok=True)
-        l_run = _open_flock(l_nx / "run.lock", blocking=True, timeout=60.0)
-        l_handles.append(l_run)
-        l_writer = _open_flock(l_nx / "writer.lock", blocking=True, timeout=60.0)
-        l_handles.append(l_writer)
-
-        # Re-verify ancestry under locks.
-        head_e = read_head(e_path)
-        head_l = read_head(l_path)
-        if not head_e or not head_l or not is_ancestor(l_path, head_e, head_l):
-            raise RelocateError(
-                f"Class 1 ancestry check failed under locks: HEAD_E={head_e} is not ancestor of HEAD_linux={head_l}"
-            )
-
-        # Ensure E:'s commit fence and RETIRED regular file are ON.
-        restore_timer_on_error = False
-        set_commit_fence(e_path)
-        if not _is_regular_file(e_path / ".git" / "nexus-export"):
-            _, r_handles, r_inodes, r_wdirs = _retire_nexus_export(e_path, l_path)
-            e_handles.extend(r_handles)
-            target_inodes.update(r_inodes)
-            waiting_dirs.extend(r_wdirs)
 
         # Ensure Linux has no stray gpg.program (e.g. crash right after 4a gpg.program=/bin/false before gpgsign=true).
         unset_stray_gpg_program(l_path)
@@ -1414,7 +1457,14 @@ def _apply_class1(
             view_paused=effective_pause,
         )
         E.save_settings(updated, settings_file)
-    finally:
+    except BaseException as exc:
+        _close_quiet(l_handles)
+        _close_quiet(e_handles)
+        if isinstance(exc, (Exception, KeyboardInterrupt)) and timer_active and not ancestry_failed:
+            with contextlib.suppress(Exception):
+                systemd.start_timer()
+        raise
+    else:
         # Release Linux locks FIRST, then E: locks.
         _close_quiet(l_handles)
         _close_quiet(e_handles)
@@ -1468,23 +1518,20 @@ def _apply_class2(
     e_handles: list = []
     l_handles: list = []
     try:
-        # Strict lock order: E: locks (wherever they sit) -> Linux locks (wherever they sit).
-        for e_dir in (e_path / ".git" / "nexus-export", e_path / ".git" / "nexus-export.retired"):
-            if e_dir.is_dir() and not _is_regular_file(e_dir):
-                for name in ("run.lock", "writer.lock"):
-                    lp = e_dir / name
-                    if lp.exists():
-                        fh = open(lp, "a")
-                        with contextlib.suppress(BlockingIOError, OSError):
-                            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        e_handles.append(fh)
-        for l_dir in (l_path / ".git" / "nexus-export", l_path / ".git" / "nexus-export.retired"):
-            if l_dir.is_dir() and not _is_regular_file(l_dir):
-                for name in ("run.lock", "writer.lock"):
-                    lp = l_dir / name
-                    if lp.exists():
-                        fh = _open_flock(lp, blocking=True, timeout=60.0)
-                        l_handles.append(fh)
+        # Strict lock order: E: locks -> Linux locks, both in dedicated .git/nexus-export-locks/
+        # (never holding open fds inside .git/nexus-export/ or .retired/ across 4a retire / 4b restore).
+        e_locks = e_path / ".git" / "nexus-export-locks"
+        e_locks.mkdir(parents=True, exist_ok=True)
+        for name in ("run.lock", "writer.lock"):
+            fh = open(e_locks / name, "a")
+            with contextlib.suppress(BlockingIOError, OSError):
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            e_handles.append(fh)
+        l_locks = l_path / ".git" / "nexus-export-locks"
+        l_locks.mkdir(parents=True, exist_ok=True)
+        for name in ("run.lock", "writer.lock"):
+            fh = _open_flock(l_locks / name, blocking=True, timeout=60.0)
+            l_handles.append(fh)
 
         head_e = read_head(e_path)
         head_l = read_head(l_path)
@@ -1496,7 +1543,9 @@ def _apply_class2(
         # 4a idempotent: ensure Linux commit fence ON and reverse RETIRED -> E:.
         set_commit_fence(l_path)
         if not _is_regular_file(l_path / ".git" / "nexus-export"):
-            _, lr_handles, _, _ = _retire_nexus_export(l_path, e_path)
+            _, lr_handles, _, _ = _retire_nexus_export(
+                l_path, e_path, rename_wait_s=min(holder_wait_s, 2.0),
+            )
             l_handles.extend(lr_handles)
 
         # 4b idempotent: restore E: .git/nexus-export/ and verify any restore-race inode before clearing E: fence.
@@ -1559,12 +1608,28 @@ def _apply_class3(
         systemd.stop_timer()
 
     e_handles: list = []
+    legacy_e_handles: list = []
     l_handles: list = []
-    restore_timer_on_error = timer_active or timer_enabled
+    restore_timer_on_error = timer_active
+    e_fenced_by_us = False
+    retired_written = False
+    l_cloned_by_us = False
+    head_e: str | None = None
+    staging: Path | None = None
     aborted = False
     try:
-        # Step 1: confirm oc-export.service inactive, restore any mid-step-3 .retired/ if present, acquire E: locks.
+        # Step 1: confirm oc-export.service inactive, acquire E: locks in dedicated .git/nexus-export-locks/
+        # (outside .git/nexus-export/ so step 3's rename never holds open fds inside the renamed dir on drvfs),
+        # and restore any mid-step-3 .retired/ if present.
         _wait_service_inactive(systemd)
+
+        e_locks = e_path / ".git" / "nexus-export-locks"
+        e_locks.mkdir(parents=True, exist_ok=True)
+        e_run = _open_flock(e_locks / "run.lock", blocking=True, timeout=60.0)
+        e_handles.append(e_run)
+        i_old = _open_flock(e_locks / "writer.lock", blocking=True, timeout=60.0)
+        e_handles.append(i_old)
+        i_old_inode = _inode_of(i_old)
 
         if state.e_retired_dir and not state.e_retired:
             r_handles, r_holders = _restore_e_directory(
@@ -1572,19 +1637,27 @@ def _apply_class3(
             )
             e_handles.extend(r_handles)
             if r_holders:
+                restore_timer_on_error = False
                 pids = ", ".join(str(h["pid"]) for h in r_holders)
                 raise RelocateAborted(
                     f"step-3 recovery race still held by unverified PID(s) {pids}; E: commit fence left ON",
                     holders=r_holders,
                 )
 
+        # Live compatibility with any pre-fix lock files still inside E:/.git/nexus-export/:
+        # drain any in-flight legacy writer now, record legacy writer.lock's inode for /proc scans,
+        # and close our legacy fds AFTER E:'s commit fence is ON and BEFORE step 3 renames the dir.
         e_nx = e_path / ".git" / "nexus-export"
         e_nx.mkdir(parents=True, exist_ok=True)
-        e_run = _open_flock(e_nx / "run.lock", blocking=True, timeout=60.0)
-        e_handles.append(e_run)
-        i_old = _open_flock(e_nx / "writer.lock", blocking=True, timeout=60.0)
-        e_handles.append(i_old)
-        i_old_inode = _inode_of(i_old)
+        legacy_inodes: set[tuple[int, int]] = set()
+        legacy_run_path = e_nx / "run.lock"
+        if legacy_run_path.is_file():
+            legacy_e_handles.append(_open_flock(legacy_run_path, blocking=True, timeout=60.0))
+        legacy_wlock_path = e_nx / "writer.lock"
+        if legacy_wlock_path.is_file():
+            legacy_wlock_fh = _open_flock(legacy_wlock_path, blocking=True, timeout=60.0)
+            legacy_e_handles.append(legacy_wlock_fh)
+            legacy_inodes.add(_inode_of(legacy_wlock_fh))
 
         # Recheck pre-move gates under E: locks.
         intents = find_git_intents(e_path, mem_state)
@@ -1622,36 +1695,65 @@ def _apply_class3(
         clear_commit_fence(e_path)
 
         # Step 2: clone E: -> staging, verify HEAD + clean tree, carry state.json, atomic rename -> ~/nexus-data,
-        # acquire Linux run.lock + I_linux, and set E:'s Git commit fence ON.
+        # acquire Linux run.lock + I_linux in .git/nexus-export-locks/, and set E:'s Git commit fence ON.
         staging = l_path.parent / f"{l_path.name}.staging.{os.getpid()}"
         _clone_to_staging(e_path, staging, expected_head=head_e)
         os.rename(staging, l_path)
+        staging = None
+        l_cloned_by_us = True
 
-        l_nx = l_path / ".git" / "nexus-export"
-        l_nx.mkdir(parents=True, exist_ok=True)
-        l_run = _open_flock(l_nx / "run.lock", blocking=True, timeout=60.0)
+        l_locks = l_path / ".git" / "nexus-export-locks"
+        l_locks.mkdir(parents=True, exist_ok=True)
+        l_run = _open_flock(l_locks / "run.lock", blocking=True, timeout=60.0)
         l_handles.append(l_run)
-        i_linux = _open_flock(l_nx / "writer.lock", blocking=True, timeout=60.0)
+        i_linux = _open_flock(l_locks / "writer.lock", blocking=True, timeout=60.0)
         l_handles.append(i_linux)
 
-        restore_timer_on_error = False
+        # Keep restore_timer_on_error active until RETIRED is durably written and verified in step 3!
+        e_fenced_by_us = True
         set_commit_fence(e_path)
 
         if "after_step2" in hooks:
             hooks["after_step2"](e_path=e_path, l_path=l_path)
 
+        # Release legacy lock fds inside E:/.git/nexus-export/ AFTER E:'s commit fence is ON and BEFORE
+        # step 3 renames E:/.git/nexus-export/ (zero open fds inside nx for drvfs safety; e_locks stay held!).
+        _close_quiet(legacy_e_handles)
+
         # Step 3: retire E:/.git/nexus-export/ -> .retired/ and atomically write RETIRED regular file -> Linux.
-        e_retired_dir, race_handles, race_inodes, waiting_dirs = _retire_nexus_export(
-            e_path, l_path,
-            before_replace_hook=hooks.get("step3_before_replace"),
-        )
+        try:
+            e_retired_dir, race_handles, race_inodes, waiting_dirs = _retire_nexus_export(
+                e_path, l_path,
+                before_rename_hook=hooks.get("step3_before_rename"),
+                before_replace_hook=hooks.get("step3_before_replace"),
+                rename_wait_s=min(holder_wait_s, 2.0),
+            )
+        except PermissionError:
+            if legacy_inodes:
+                legacy_holders = scan_unverified_holders(
+                    legacy_inodes, [e_nx / "waiting"], proc_root=proc_root,
+                )
+                if legacy_holders:
+                    pids = ", ".join(str(h["pid"]) for h in legacy_holders)
+                    details = "; ".join(h.get("reason") or f"pid {h['pid']}" for h in legacy_holders)
+                    raise RelocateAborted(
+                        f"relocation aborted before RETIRED (drvfs rename EACCES; E: restored): "
+                        f"unverified legacy holder PID(s) {pids}: {details}",
+                        holders=legacy_holders,
+                    ) from None
+            raise
+        if not _is_regular_file(e_path / ".git" / "nexus-export"):
+            raise RelocateError(f"step 3 did not verify RETIRED regular file at {e_path / '.git' / 'nexus-export'}")
+        retired_written = True
+        restore_timer_on_error = False
         e_handles.extend(race_handles)
-        target_inodes = {i_old_inode, *race_inodes}
+        target_inodes = {i_old_inode, *legacy_inodes, *race_inodes}
 
         if "after_step3" in hooks:
             hooks["after_step3"](e_path=e_path, l_path=l_path)
 
-        # Step 4: prove zero unverified/pre-S10 open descriptors to I_old (and any I_race) while holding BOTH locks.
+        # Step 4: prove zero unverified/pre-S10 open descriptors to I_old (and any legacy/race inodes)
+        # while holding BOTH locks.
         remaining_holders = wait_for_no_unverified_holders(
             target_inodes, waiting_dirs, wait_s=holder_wait_s, proc_root=proc_root,
         )
@@ -1665,6 +1767,7 @@ def _apply_class3(
             _, lr_handles, _, _ = _retire_nexus_export(
                 l_path, e_path,
                 before_replace_hook=hooks.get("abort_4a_before_replace"),
+                rename_wait_s=min(holder_wait_s, 2.0),
             )
             l_handles.extend(lr_handles)
             if "after_4a_retired" in hooks:
@@ -1688,6 +1791,7 @@ def _apply_class3(
 
             # 4c: release Linux locks FIRST, then E: locks, restore timer if previously active, exit non-zero.
             _close_quiet(l_handles)
+            _close_quiet(legacy_e_handles)
             _close_quiet(e_handles)
             if timer_active or timer_enabled:
                 systemd.start_timer()
@@ -1713,17 +1817,57 @@ def _apply_class3(
         )
         E.save_settings(updated, settings_file)
         restore_timer_on_error = False
-    except BaseException:
-        # Release Linux locks FIRST, then E: locks.
+    except BaseException as exc:
+        is_unwindable = isinstance(exc, (Exception, KeyboardInterrupt))
+        if is_unwindable and not retired_written and not aborted:
+            # Pre-RETIRED unwind: clean staging/zero-commit clone, restore E: dir if step 3 renamed it,
+            # clear E:'s commit fence, release locks, and restart oc-export.timer when previously active.
+            if staging is not None and staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            _close_quiet(l_handles)
+            if l_cloned_by_us and (l_path / ".git").is_dir() and head_e and read_head(l_path) == head_e:
+                stale_target = l_path.parent / f"{l_path.name}.stale.{os.getpid()}"
+                with contextlib.suppress(OSError):
+                    if stale_target.exists():
+                        shutil.rmtree(stale_target, ignore_errors=True)
+                    os.rename(l_path, stale_target)
+                    shutil.rmtree(stale_target, ignore_errors=True)
+            _close_quiet(legacy_e_handles)
+            can_clear_fence = e_fenced_by_us
+            if (e_path / ".git" / "nexus-export.retired").is_dir() and not _is_regular_file(
+                e_path / ".git" / "nexus-export"
+            ):
+                try:
+                    r_handles, r_holders = _restore_e_directory(
+                        e_path, holder_wait_s=min(holder_wait_s, 2.0), proc_root=proc_root,
+                    )
+                    e_handles.extend(r_handles)
+                    if r_holders:
+                        can_clear_fence = False
+                        restore_timer_on_error = False
+                except Exception:  # noqa: BLE001
+                    can_clear_fence = False
+                    restore_timer_on_error = False
+            if can_clear_fence:
+                with contextlib.suppress(Exception):
+                    clear_commit_fence(e_path)
+            _close_quiet(e_handles)
+            if restore_timer_on_error:
+                with contextlib.suppress(Exception):
+                    systemd.start_timer()
+            raise
+        # SimulatedCrash or post-RETIRED failure: release Linux locks FIRST, then E: locks.
         _close_quiet(l_handles)
+        _close_quiet(legacy_e_handles)
         _close_quiet(e_handles)
-        if restore_timer_on_error and not aborted:
+        if is_unwindable and restore_timer_on_error and not aborted:
             with contextlib.suppress(Exception):
                 systemd.start_timer()
         raise
     else:
         # Release Linux locks FIRST (enabling Linux commits), then E: locks.
         _close_quiet(l_handles)
+        _close_quiet(legacy_e_handles)
         _close_quiet(e_handles)
 
     # Record initial view status (and raise nexus:view immediately if paused due to --allow-dirty-view).

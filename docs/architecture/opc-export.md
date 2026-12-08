@@ -13,11 +13,13 @@ clone, and what a writer that cannot get the lock does. Layout, commit format an
 
 ## Two locks, the waiting mark, and who takes them
 
-`oc_export_git.Repo` splits serialization into two distinct `flock` locks plus one waiting mark:
+`oc_export_git.Repo` splits serialization into two distinct `flock` locks in a dedicated lock directory
+(`.git/nexus-export-locks/`, outside `.git/nexus-export/` so WSL drvfs directory retirement never hits open-fd
+`EACCES`) plus one waiting mark:
 
-- **`run.lock` (`.git/nexus-export/run.lock`):** exclusive `flock` taken only by bulk export runs (`cmd_run`,
+- **`run.lock` (`.git/nexus-export-locks/run.lock`):** exclusive `flock` taken only by bulk export runs (`cmd_run`,
   `cmd_now`, `checkpoint`), one bulk run at a time. Foreground writers never touch `run.lock`.
-- **`writer.lock` (`.git/nexus-export/writer.lock`):** exclusive `flock` held only for Git apply + commit + state
+- **`writer.lock` (`.git/nexus-export-locks/writer.lock`):** exclusive `flock` held only for Git apply + commit + state
   save + pending-request drain (never for Workflowy daemon reads, renders, or `git gc`).
 - **Waiting mark (`.git/nexus-export/waiting/<pid>-<token>`):** created by `Repo.foreground()` before blocking on
   `writer.lock` and removed after acquiring (or on exit). `Repo.bulk()` checks for live marks (reaping dead PIDs) and
