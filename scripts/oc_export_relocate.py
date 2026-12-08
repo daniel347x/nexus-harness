@@ -62,10 +62,17 @@ ARTIFACT_STATUS_PATHSPECS = (
     "reports",
 )
 ARTIFACT_IDENT = re.compile(r"[A-Z0-9]{6}|[0-9a-f]{8}")
-SENSITIVE_PROC_RE = re.compile(
-    r"(?:^|/)(?:python(?:\d+(?:\.\d+)*)?|git(?:-[a-z0-9-]+)?|oc\.sh|"
+SYSTEM_ROOT_PYTHON_PREFIXES = (
+    "/usr/share/",
+    "/usr/lib/",
+    "/usr/sbin/",
+    "/usr/libexec/",
+    "/usr/local/lib/oc-tripwire/",
+)
+COMPANION_OR_GIT_RE = re.compile(
+    r"(?:^|/)(?:git(?:-[a-z0-9-]+)?|oc\.sh|"
     r"oc_export(?:_[a-z0-9]+)?\.py|oc_desk\.py|oc_html\.py|oc_mem\.py|"
-    r"phone_links_server\.py|gitwriter\.py)(?:\b|$)|opencode-companion",
+    r"phone_links_server\.py|gitwriter\.py)(?:\b|$)|opencode-companion|nexus-data",
     re.I,
 )
 
@@ -679,9 +686,48 @@ def _read_verified_waiters(waiting_dirs: list[Path]) -> set[tuple[int, str]]:
     return verified
 
 
-def _proc_identity(proc_root: Path, pid: int) -> tuple[bool, str]:
+def _proc_state_in(proc_root: Path, pid: int) -> str | None:
+    """Return single-character Linux process state from /proc/<pid>/stat ('R','S','Z','X',...), or None."""
+    if pid <= 0:
+        return None
+    try:
+        raw = (proc_root / str(pid) / "stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 2:].split()
+    return fields[0] if fields else None
+
+
+def _is_known_root_system_python(argv: list[str], combined: str) -> bool:
+    """True iff argv is a root OS/tripwire Python daemon under a system prefix with no companion/git/nexus-data ref."""
+    if not argv or COMPANION_OR_GIT_RE.search(combined):
+        return False
+    exe = os.path.basename(argv[0])
+    if not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", exe, re.I):
+        return False
+    # Find the first script path argument (skipping interpreter flags like -I, -u, -O, -B, -E, -s, -S, -W ...).
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-W", "-X", "-m", "-c"):
+            return False  # -c/-m inline code is never exempted
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok.startswith(SYSTEM_ROOT_PYTHON_PREFIXES)
+    return False
+
+
+def _proc_identity(proc_root: Path, pid: int, *, my_uid: int | None = None) -> tuple[bool, str]:
     """Return (is_sensitive_or_unreadable, description) for a process whose /proc/<pid>/fd raised PermissionError."""
-    cmdline_text = ""
+    # Dead/zombie processes ('Z', 'X', 'x') have already closed every fd in exit_files(); /proc/<pid>/fd returns EACCES.
+    state = _proc_state_in(proc_root, pid)
+    if state in ("Z", "X", "x"):
+        return False, ""
+    argv: list[str] = []
     comm_text = ""
     unreadable_count = 0
     gone_count = 0
@@ -689,25 +735,33 @@ def _proc_identity(proc_root: Path, pid: int) -> tuple[bool, str]:
         p = proc_root / str(pid) / name
         try:
             raw = p.read_bytes()
-            text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
             if name == "cmdline":
-                cmdline_text = text
+                argv = [tok.decode("utf-8", errors="replace") for tok in raw.split(b"\x00") if tok]
             else:
-                comm_text = text
+                comm_text = raw.decode("utf-8", errors="replace").strip()
         except (FileNotFoundError, ProcessLookupError):
             gone_count += 1
-        except PermissionError:
-            unreadable_count += 1
-        except OSError:
+        except (PermissionError, OSError):
             unreadable_count += 1
     if gone_count == 2:
         return False, ""
     if unreadable_count == 2:
         return True, f"pid {pid} (unreadable /proc/{pid}/fd and identity)"
+    cmdline_text = " ".join(argv).strip()
     combined = f"{comm_text} {cmdline_text}".strip()
-    if SENSITIVE_PROC_RE.search(combined):
-        return True, f"pid {pid} ({combined[:120]}: unreadable /proc/{pid}/fd)"
-    return False, ""
+    if not combined:
+        return False, ""
+    is_python = bool(re.search(r"(?:^|/)python(?:\d+(?:\.\d+)*)?(?:\b|$)", combined, re.I))
+    is_comp_or_git = bool(COMPANION_OR_GIT_RE.search(combined))
+    if not (is_python or is_comp_or_git):
+        return False, ""
+    uid_self = os.geteuid() if my_uid is None else my_uid
+    pid_uid: int | None = None
+    with contextlib.suppress(OSError):
+        pid_uid = os.stat(proc_root / str(pid)).st_uid
+    if pid_uid == 0 and uid_self != 0 and _is_known_root_system_python(argv, combined):
+        return False, ""
+    return True, f"pid {pid} ({combined[:120]}: unreadable /proc/{pid}/fd)"
 
 
 def _proc_start_time_in(proc_root: Path, pid: int) -> str | None:
