@@ -3,12 +3,13 @@
 **Beacon tags:** `opc-export` (this page), with `opc-memory` for the memory's writer that shares the lock
 ([diagram](opc-memory.md)), the Desk's paths that queue through it ([diagram](opc-desk.md)) and `opc-html-report` for
 the report landing.
-**Drawn from:** `main` after P4 S10.1–S10.4 and S10.6 (working copy still on E: until S10.5). This is the architecture
-as it is, faults included; it draws no planned fix.
-**Scope:** every Git committer of the nexus-data repository (`/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data`, on the
-Windows disk through WSL's 9P bridge until S10.5), the two locks (`run.lock` and `writer.lock`) and waiting mark they
-share, what runs outside vs. inside `writer.lock`, how foreground requests persist before waiting, and what a writer
-that cannot get the lock does. Layout, commit format and commands: `docs/nexus-data.md`.
+**Drawn from:** `main` after P4 S10 (S10.1–S10.6 landed; live relocation runs via `oc.sh export relocate --apply`). This
+is the architecture as it is, faults included; it draws no planned fix.
+**Scope:** every Git committer of the nexus-data repository (`~/nexus-data` on WSL ext4 once relocated via S10.5, with
+`/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data` as its read-only fast-forwarded E: view and group K / Library
+backup source), the two locks (`run.lock` and `writer.lock`) and waiting mark they share, what runs outside vs. inside
+`writer.lock`, how foreground requests persist before waiting, how `publish_view` and `cmd_relocate` manage the E:
+clone, and what a writer that cannot get the lock does. Layout, commit format and commands: `docs/nexus-data.md`.
 
 ## Two locks, the waiting mark, and who takes them
 
@@ -47,10 +48,11 @@ flowchart LR
     PREP -->|"only when no waiting mark stands"| W
     MARK -->|"blocking flock: at most one apply ahead"| W
     W --> APPLY["reconcile with HEAD, exact paths, commit by the one trailer rule, cursor;<br/>gitwriter.drain of pending requests"]
-    APPLY --> HOT[("nexus-data working copy<br/>(E: via 9P; ext4 after S10.5)")]
+    APPLY --> HOT[("~/nexus-data on ext4: the one writable copy<br/>(E: until live relocate --apply)")]
     GC["git gc: idle priority, no writer, no run.lock"] -.-> HOT
     AUTH["artifact authors: files written with no lock, as today"] -.-> HOT
     READS["Desk reads: one named ruling; windows by day folder;<br/>open-cards.json; one cat-file --batch"] --> HOT
+    HOT -->|"publish_view pull --ff-only after each export run: about a minute behind"| EV[("E: nexus-data: Dan's read-only view,<br/>group K, the Library capsule")]
     DESK -.->|"level-5 ingest in a detached child"| IDX[("memory index")]
 ```
 
@@ -63,9 +65,11 @@ migration (`migrate_unsynced_runs_once`) and drains any standing requests if `re
 prepares each ripe unit outside `writer.lock` (Workflowy `Source.records` and `Source.render`, writing the unit's
 planned files, removals and message to its render scratch), takes `writer.lock` through `Repo.bulk()` for apply +
 commit + cursor save + `gitwriter.drain` (yielding if a foreground waiting mark arrives), and releases `writer.lock`
-between units. At the end of the run it writes `~/.local/state/opencode-companion/export/status.json` (lock waits,
-commit/run durations, churn, request counts), releases `run.lock`, and if housekeeping is due spawns `git gc --auto`
-detached at idle I/O and CPU priority.
+between units. At the end of the run it publishes the read-only E: clone via `publish_view` when configured (fast-forward
+only, no lock on Linux, raising/clearing `nexus:view` if blocked), writes
+`~/.local/state/opencode-companion/export/status.json` (lock waits, commit/run durations, churn, request counts, and
+`view_*` fields), releases `run.lock`, and if housekeeping is due spawns `git gc --auto` detached at idle I/O and CPU
+priority.
 
 ```mermaid
 sequenceDiagram
@@ -76,7 +80,7 @@ sequenceDiagram
     participant D as Workflowy daemon, cache
     participant X as Exporter
     participant W as writer.lock, through Repo.bulk
-    participant E as nexus-data working copy, ext4 after S10.5
+    participant E as nexus-data working copy (~/nexus-data on ext4 after live relocate)
     T->>R: start, every minute
     R->>RL: lock, non-blocking, one run at a time
     R->>W: drain pending requests, only if one stands
@@ -96,7 +100,7 @@ sequenceDiagram
         X->>D: every live program, prepared and applied unit by unit, the same way
         X->>E: STARRED.md as a unit
     end
-    R->>E: write export/status.json
+    R->>E: publish_view E: by pull --ff-only (when configured), then write export/status.json
     R->>RL: unlock
     R-->>E: git gc as an idle-priority child, with no writer and no run lock
 ```
@@ -135,7 +139,7 @@ sequenceDiagram
 | `cmd_run` (export tick) | `run.lock` non-blocking; `Repo.bulk()` per unit | apply + commit + `save_state` + `gitwriter.drain` (yields to waiting marks) | every minute; sweep once a night | if `run.lock` is held: skips the tick, exit 0; cursor stays for next run |
 | `checkpoint`, `cmd_now` | `run.lock` (up to 600 s `NOW_LOCK_WAIT`); `Repo.foreground()` per unit | apply + commit + `gitwriter.drain` for each prepared unit | before each scripted archive delete; by hand | `Busy`: archive delete fails closed, next archive run retries |
 | `oc_html.land_report` | `MemoryWriter.submit("artifact")` + `Repo.foreground()` (120 s) | `drain`: writes/removes `lead.json` under lock, `commit_artifact` with `Request:` trailer | each report landing | prints `queued · <ident>`, exit 4; request stays `pending` in `requests/active/` and `lead.json` was not written yet |
-| `MemoryWriter` (Desk, claims, horizon, mode, README/open-cards seed) | `MemoryWriter.submit(...)` + `Repo.foreground()` (900 s default) | `drain`: legacy `recover`, `confirm_offer` (offered rules), ancestry check, pure applier from HEAD, commit with `Request:` trailer | each Desk ruling, fate, finish, explain, mode; claims daily at 12:30 UTC | prints `queued · <identity>`, exit 4; request stands durably in `requests/active/` for the next drain |
+| `MemoryWriter` (Desk, claims, horizon, mode, README/open-cards seed) | `MemoryWriter.submit(...)` + `Repo.foreground()` (900 s default) | `drain`: `confirm_offer` (offered rules), ancestry check, pure applier from HEAD, commit with `Request:` trailer | each Desk ruling, fate, finish, explain, mode; claims daily at 12:30 UTC | prints `queued · <identity>`, exit 4; request stands durably in `requests/active/` for the next drain |
 | `open_repo` → `Repo.init` | no lock | creation only | once | first setup only |
 
 Readers take no lock: `memory.l3_nexus.GitRead` and `memory.l45_files` pin one commit and read blobs; `oc_desk` reads
@@ -145,17 +149,16 @@ the phone-links server and the group K backup read files.
 
 ## Where it is fragile today
 
-- **The working copy is still on E: behind 9P (until S10.5).** Each Git call and file write is still slow across 9P
-  (scratch copies: a small commit 2.55 s median on E: against 0.012 s on Linux ext4), so every per-unit apply is longer
-  than its Linux ext4 time until `oc.sh export relocate --to ~/nexus-data` lands in S10.5.
-- **Legacy `git-intent.json` recovery remains until S10.5.** `gitwriter.recover` still runs at the top of `drain()`
-  solely to finish any pre-S10 leftover `git-intent.json` during rollout; no new `git-intent.json` is ever written, and
-  `recover` is deleted in S10.5.
+- **The live working copy stays on E: behind 9P until the Manager runs `oc.sh export relocate --to ~/nexus-data --apply`.**
+  All S10.5 relocation, read-only E: fast-forward publication (`publish_view`), and `nexus:view` watch code is landed on
+  `main` (and `gitwriter.recover` / `git-intent.json` recovery is deleted); `publish_view` remains dormant
+  (`view_*: null`) until that one quiet-moment move completes.
 
 Code: `scripts/oc_export.py` (`cmd_run`, `cmd_now`, `checkpoint`, `Exporter.tick`, `Exporter.sweep`,
 `Exporter.prepare_unit`, `Exporter.apply_unit`, `Exporter.export_unit`, `Exporter.commit_artifact`,
-`Exporter.drain_pending`, `write_status`), `scripts/oc_export_git.py` (`Repo`, `Repo.run_lock`, `Repo.foreground`,
+`Exporter.drain_pending`, `write_status`, `publish_view`, `cmd_relocate`), `scripts/oc_export_relocate.py`
+(`relocate`, `publish_view`, `cmd_relocate`), `scripts/oc_export_git.py` (`Repo`, `Repo.run_lock`, `Repo.foreground`,
 `Repo.bulk`, `Repo.has_live_waiters`, `Repo.ensure_ref_lock_timeouts`, `Repo.find_request_commit`,
 `Repo.housekeeping_detached`), `scripts/memory/gitwriter.py` (`MemoryWriter`, `drain`, `claim_delivery`,
 `reconcile_delivery`, `resolve_delivery`, `advance_active`, `migrate_unsynced_runs_once`), `scripts/oc_html.py`
-(`land_report`), units `scripts/systemd/oc-export.{timer,service}`.
+(`land_report`), `scripts/phone_links_server.py` (`serve`), units `scripts/systemd/oc-export.{timer,service}`.

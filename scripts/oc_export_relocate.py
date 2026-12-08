@@ -351,9 +351,10 @@ def _parse_merge_blocked_files(stderr: str) -> list[str]:
 
 def _default_standing_intake(verb: str, payload: list) -> bool:
     """Invoke `oc.sh standing item raise|clear --json -`, failing soft if intake is unavailable."""
+    from published_source import stable_entry
     try:
         done = subprocess.run(
-            ["/bin/bash", str(HERE / "oc.sh"), "standing", "item", verb, "--json", "-"],
+            ["/bin/bash", str(stable_entry("scripts/oc.sh", origin=__file__)), "standing", "item", verb, "--json", "-"],
             input=json.dumps(payload, ensure_ascii=False),
             capture_output=True, text=True, timeout=60,
         )

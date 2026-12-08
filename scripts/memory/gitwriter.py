@@ -76,7 +76,7 @@ def _iso_now(ts: float | None = None) -> str:
 
 
 def _paths(repo: Repo, paths) -> list[str]:
-    """Keep memory writes and legacy recovery inside memory/, except the root README."""
+    """Keep memory writes inside memory/, except the root README."""
     result = sorted(paths)
     root = repo.path.resolve()
     for rel in result:
@@ -260,37 +260,6 @@ def _request_identity(rec: dict) -> str:
 
 def _standing_key(req_id: str) -> list:
     return [f"desk:uncertain-delivery:{req_id}", 1, "uncertain_delivery"]
-
-
-# ------------------------------------------------------------------ legacy intent recovery (deleted in S10.5)
-
-
-# @beacon[
-#   id=memory-gitwriter@recover,
-#   slice_labels=opc-memory,
-#   kind=ast,
-#   comment=Landing-only recovery for any pre-S10 git-intent.json left before S10.2: under the caller's writer.lock commits surviving intent paths with the memory author and removes the intent file (deleted in S10.5).,
-# ]
-def recover(repo: Repo, state_dir: Path) -> str | None:
-    """Recover an interrupted pre-S10 write. The caller must already hold repo's writer.lock."""
-    intent = Path(state_dir) / "git-intent.json"
-    if not intent.exists():
-        return None
-    record = json.loads(intent.read_text(encoding="utf-8"))
-    paths = _paths(repo, record["paths"])
-    paths = [rel for rel in paths if (repo.path / rel).exists()]
-    try:
-        if repo.staged():
-            repo.reset_index()
-        repo.add(paths)
-        sha = _commit(repo, f"memory · recovered · {len(paths)} files\n\n"
-                      "Reason: recovered an interrupted memory write\n"
-                      "Level: -\nWritten-By: memory recovery\n")
-    except BaseException:
-        repo.reset_index()
-        raise
-    intent.unlink()
-    return sha
 
 
 # ------------------------------------------------------------------ read / status / dedupe queries
@@ -935,13 +904,12 @@ def _confirm_offer(engine_store, offer: dict) -> str:
 #   id=memory-gitwriter@drain,
 #   slice_labels=opc-memory,opc-export,
 #   kind=ast,
-#   comment=Under the caller's writer.lock: recovers any leftover pre-S10 git-intent.json, prunes expired done/ requests, then drains pending requests in seq order (up to max_requests, yielding immediately to live waiting marks when yield_to_waiters is True). Enforces E3.1 batch.confirm_offer before committing offered rule requests (withdrawn -> failed in done/, StoreError/OperationalError stays pending), checks base..HEAD ancestry via Request trailer so replays never overwrite newer effects, runs one pure applier per kind, and writes each state transition under requests.lock before the next request applies.,
+#   comment=Under the caller's writer.lock: prunes expired done/ requests, then drains pending requests in seq order (up to max_requests, yielding immediately to live waiting marks when yield_to_waiters is True). Enforces E3.1 batch.confirm_offer before committing offered rule requests (withdrawn -> failed in done/, StoreError/OperationalError stays pending), checks base..HEAD ancestry via Request trailer so replays never overwrite newer effects, runs one pure applier per kind, and writes each state transition under requests.lock before the next request applies.,
 # ]
 def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waiters: bool = False,
           stop_after_id: str | None = None, engine_store=None, now: float | None = None) -> list[dict]:
     """Drain pending durable requests in seq order while the caller holds repo's writer.lock."""
     state_dir = Path(state_dir)
-    recover(repo, state_dir)
     prune_done_requests(state_dir, now=now)
 
     with requests_lock(state_dir):
