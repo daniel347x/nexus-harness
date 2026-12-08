@@ -619,14 +619,15 @@ def phase_reasons(card):
 #   id=opc@session_card.may_send,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Send admission over card/1; background work admits a Send; a closed Neon session with no stamped account is never resumed, while recorded launch-blocked or launch-failed faults refuse input without refusing an operator close.,
+#   comment=Send admission over card/1; background work admits a Send only when the episode is closed (rule 5 refuses own_turn while it is open, as for a Neon session whose outer ACP prompt is still unanswered during a background wait); a closed Neon session with no stamped account is never resumed, while recorded launch-blocked or launch-failed faults refuse input without refusing an operator close.,
 # ]
 def may_send(card, *, only_if_idle=True):
     """``{ok, code, resume}``: may an input be sent now (§3.3)? ``code`` is ``SendBusy``'s (``not_ready``,
     ``own_turn``, ``pending_input``, ``wake_due``, ``retry``, ``unknown``) or ``closing`` / ``forgotten`` /
     ``account_unknown``; ``resume`` is true when the next input resumes a new generation of a closed session. A closed
     Neon session with no stamped account answers ``account_unknown`` and is never resumed (rev 2.5 §3.3 rule 3).
-    Background tasks admit a Send. Recorded launch faults refuse Send only; neither close predicate nor the settled
+    Background tasks admit a Send when the episode is closed; an open episode (for Neon, an unanswered outer ACP prompt,
+    which can span a background wait) answers ``own_turn``. Recorded launch faults refuse Send only; neither close predicate nor the settled
     clock reads those faults."""
     def no(code):
         return {'ok': False, 'code': code, 'resume': False}

@@ -1644,7 +1644,7 @@ def agy_target(handle: str) -> dict:
 #   id=oc_steer@agy_gate,
 #   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,opc-manager,
 #   kind=ast,
-#   comment=Read-only native gate shared by steer ask and Door: explicit Manager opt-in and same-execution resume remain local, while live work admission delegates to antigravity.idle_blocker and has_background_work. Waiting background tasks alone do not block input; typed ownership durability readiness and own-turn facts retain their existing meanings.,
+#   comment=Read-only native gate shared by steer ask and Door: explicit Manager opt-in and same-execution resume remain local, while live work admission delegates to antigravity.idle_blocker and has_background_work. Background tasks alone do not block input once the episode is closed, but while the outer ACP prompt is unanswered (active_response set, as across a Stop fullyIdle=False wait) idle_blocker answers wait own_turn; typed ownership durability readiness and own-turn facts retain their existing meanings.,
 # ]
 def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
     """Can an idle-only steer reach this Antigravity session now? Uses shared idle_blocker(include_tasks=False)
