@@ -1539,7 +1539,7 @@ def classic_claude_selection(args, program_infos) -> dict:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One inventory and selector pass, the Claude half asked for what it shows (classic_claude_selection). Named programs add kind from the already read root or local evidence and Eastern activity from sessions and History, beside the existing reports and telemetry. Lean recent rows retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
+#   comment=One inventory and selector pass, the Claude half asked for what it shows (classic_claude_selection). Named programs show active + last 3 registry rows (cap line --all) and reports without server totals, telemetry or 96-char bars; lean recent rows retain one relay batch and no histories; exact SID, detail, full, modal and cache-only records semantics stay intact.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
@@ -1664,7 +1664,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                   + (f" · {brief(phase_note(w), 80)}" if phase_note(w) else "")
                   + (f" · ! {brief(owner.problem, 100)}" if owner.problem else ""))
         if len(chosen) < len(workers):
-            emit(f"    … {len(workers) - len(chosen)} older worker/helper rows omitted (--workers all; peek --sid to read one)")
+            from oc_common import cap_line
+            emit("    " + cap_line(len(workers) - len(chosen), flag="--workers all", noun="older workers"))
 
     def emit_session(sid: str, s: dict, why: str, n_lines: int | None = None, workers=None, purpose=False,
                      indent="", gap=True) -> None:
@@ -1720,13 +1721,27 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     def emit_registry(registry: list[dict]) -> None:
         if not registry:
             return
-        print(f"registry ({len(registry)} sessions):")
-        for row in sorted(registry, key=lambda r: int(r.get("number") or 0)):
+        from oc_common import cap_line
+        ordered = sorted(registry, key=lambda r: int(r.get("number") or 0))
+        if getattr(args, "all", False) or args.full:
+            shown = ordered
+        else:
+            keep = max(3, getattr(args, "conductors", 3))
+            tail_ids = {id(r) for r in ordered[-keep:]}
+            shown = [r for r in ordered if id(r) in tail_ids
+                     or str(r.get("state") or "").strip().lower() not in ("", "stopped", "closed", "done")]
+        omitted = len(ordered) - len(shown)
+        print(f"registry ({len(ordered)} sessions):")
+        if omitted:
+            print("  " + cap_line(omitted, flag="--all", noun="earlier registry rows"))
+        for row in shown:
             sid = row_session_id(row)
             claude_unknown = (sid or "").startswith("cc-") and not claude["ok"]
             live = "live" if sid in by_id else ("Claude host UNKNOWN" if claude_unknown else "deleted/absent" if sid else "unbound")
-            print(f"  -{int(row.get('number', 0)):03d} {row.get('entry_action', '?'):7} state={row.get('state', '?'):10} "
-                  f"human_present={row.get('human_present')!s:5} sid={sid or 'null'} [{live}] report={row.get('report') or 'null'}")
+            human = " human" if row.get("human_present") else ""
+            report = f" report={row['report']}" if row.get("report") else ""
+            print(f"  -{int(row.get('number', 0)):03d} {row.get('entry_action', '?'):7} state={row.get('state', '?')}{human} "
+                  f"sid={sid or 'null'} [{live}]{report}")
 
     selected = {}
     info_by_key = {}
@@ -1758,18 +1773,20 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         for e in inventory.job_recent[:args.recent]:
             selected.setdefault(e.key, "recent activity")
 
-    opencode_sessions = [s for s in sessions if s.get("backend") != "claude"]
-    n_top = len([s for s in opencode_sessions if not s.get("parentID")])
     banner = "ONE BOOM" if len(programs) <= 1 else f"ONE BOOM × {len(programs)} PROGRAMS"
     if programs:
         banner += " · " + " · ".join(programs)
-    print(RULE)
-    print(banner)
-    print(f"OpenCode {OPENCODE_BASE}: {len(opencode_sessions)} sessions total, {n_top} top-level"
-          + ("" if status_ok else "  (status UNKNOWN — endpoint unavailable; timestamps are not liveness)"))
-    print(claude["note"] or f"Claude host: {len(sessions) - len(opencode_sessions)} sessions, {len(claude['status'])} live")
-    if args.recent:
-        print(f"Recent: {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries, grouped BEFORE limiting; Manager conversations excluded BEFORE selecting N; newest update/activity first, not creation.")
+    if args.recent and not programs and not args.title and not args.sid:
+        print(f"RECENT · {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries"
+              + ("" if status_ok else " (status UNKNOWN — endpoint unavailable; timestamps are not liveness)"))
+    else:
+        print(banner)
+        if not status_ok:
+            print("note: OpenCode status UNKNOWN — endpoint unavailable; timestamps are not liveness")
+        if args.recent:
+            print(f"Recent: {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries")
+    if claude.get("note"):
+        print(claude["note"])
     for note in verification_notes:
         print(f"note: {note}")
     for note in record_notes:
@@ -1778,18 +1795,17 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         print(workflowy_err)
     if modal_note:
         print(modal_note)
-    if programs and not args.no_workflowy:
-        print(f"Workflowy header/modal: {header_calls} calls; selected report/account reads counted below.")
-    print(RULE)
 
     proxy = None
     lean_lines: list[str] = []
     if any(why == "recent activity" for why in selected.values()) and not args.full and not getattr(args, "detail", False):
         from oc_running import proxy_states
         proxy = proxy_states()
-    for key, why in selected.items():
+    for idx, (key, why) in enumerate(selected.items()):
         e = inventory.groups.get(key)
         info = info_by_key.get(key)
+        if idx > 0:
+            print()
         if e and why == "recent activity" and not args.full and not getattr(args, "detail", False):
             from oc_running import render_lean_entry
             lines = render_lean_entry(inventory, e, status_ok, status, proxy=proxy)
@@ -1800,7 +1816,6 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                 print("  " + record)
             for line in lines[1:]:
                 print(line)
-            print(RULE)
             continue
         print(e.label if e else inventory.owners.label(Owner("program", key[-1], "selector")))
         if key[0] == "program":
@@ -1832,17 +1847,14 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                 print(l)
         if not e:
             print("  No matching observed sessions.")
-            print(RULE)
             continue
         if key in info_by_key or why == "explicit program":
             if not args.full and not getattr(args, "detail", False):
                 from oc_view_reports import program_reports, report_messages
                 lines, emitted = await program_reports(inventory, e, info, args, status_ok, status, report_messages, ago, wf=wf)
                 emitted_histories.update(emitted)
-                from oc_telemetry import view_lines
-                for line in lines + view_lines(key[-1]):
+                for line in lines:
                     print(line)
-                print(RULE)
                 continue
         if e.conductors:
             rows = e.conductors
@@ -1880,7 +1892,6 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             for s in e.members:
                 if s["id"] not in emitted_histories and metadata(s).get("kind") != "warm":
                     emit_session(s["id"], s, "owned worker/helper history", workers=[], indent="  ")
-        print(RULE)
 
     for sid in dict.fromkeys(explicit_sids):
         if sid not in emitted_histories:
@@ -2066,7 +2077,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--json", action="store_true", help="JSON (NOW, --running, --asked/--answer, named -v)")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="rich view: card, messages and standing account")
-    ap.add_argument("--all", action="store_true", help="NOW: include finished programs and idle jobs")
+    ap.add_argument("--all", action="store_true", help="include all capped rows (NOW, named registry, --asked)")
     ap.add_argument("--no-summary", dest="summary", action="store_false",
                     help="omit account; no model/agent (beats --tools/--hint)")
     ap.add_argument("--refresh", action="store_true",
@@ -2234,10 +2245,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.tags and args.modal in ("navigator", "human"):
         args.modal = "tags"
     now_flags = [flag for flag, given in (("--since", args.since), ("--tools", args.tools is not None),
-                                          ("-v", args.verbose), ("--all", args.all),
-                                         ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
+                                          ("-v", args.verbose),
+                                          ("--all", args.all and not args.program),
+                                          ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
                                           ("--research-agent", args.research_agent), ("--no-chinese", args.no_chinese),
-                                           ("--hint", args.hint),
+                                          ("--hint", args.hint),
                                           ("--keep-under", args.keep_under),
                                           ("--prompt-author", args.prompt_author), ("--refresh", args.refresh),
                                           ("--wait", args.wait is not None), ("--wait-on", args.wait_on)) if given]
