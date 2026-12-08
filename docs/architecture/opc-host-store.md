@@ -143,7 +143,7 @@ flowchart TD
     Inline["Syncer._sync_hook → _inline<br/>sync owed raw and new files, then WAL<br/>on the calling core thread"]
     Round["Syncer thread, _cycle / _log_round<br/>capture target, sync raw obligations,<br/>then WAL and publish boundary"]
     Barrier["Syncer.durable<br/>wait for commit target and required channel bytes<br/>before external effect or acceptance"]
-    Fence["Acceptance fence: unsynced_acceptance<br/>(antigravity by operation: an unwritten receipt,<br/>a row with a pending input); core awaits durable,<br/>Reader ends its read, then waits for the boundary"]
+    Fence["Acceptance fence: unsynced_acceptance<br/>(antigravity by operation: an unwritten receipt,<br/>a row with a pending input); core awaits durable,<br/>Reader worker returns fence to Reader front (FR),<br/>which holds up to FENCED_MAX until fence_covered releases it (R8)"]
     Reply["CLI write, process spawn or acknowledged reply"]
     Checkpoint["Checkpoint thread: PASSIVE<br/>core _finish_log tail<br/>copies WAL pages, does not delete records"]
 
@@ -153,6 +153,7 @@ flowchart TD
     Defer -->|"no"| Inline --> Reply
     Defer -->|"yes"| Round --> Barrier --> Reply
     Commit -->|"an answer reporting an admission"| Fence --> Reply
+    Round -.->|"published boundary releases fenced answers (R8)"| Fence
     Round --> Checkpoint
 ```
 
@@ -195,8 +196,11 @@ through `Store.agy_file_put` to the Syncer's group file variants (`Store.group_f
 at `Syncer.durable` first: `Native.send` after its receipt commits and before the prompt frame, the
 `closing` record before ACP `session/close`, the launch facts before the spawn, the `_hook` response
 before it is returned. `Host.dispatch` fences its own Neon answers by
-`syncer.unsynced_acceptance('antigravity', answer, operation)`; the Reader applies the same rule
-and ends its read snapshot before waiting for the durability boundary.
+`syncer.unsynced_acceptance('antigravity', answer, operation)`; the Reader worker captures the
+same fence inside its snapshot (`syncer.reader_fence`) and returns immediately to the Reader
+front, which holds fenced answers (up to `FENCED_MAX=128`) until non-blocking
+`syncer.fence_covered` releases them and stamps post-fence `CorePage` writer age via
+`reader.decorate_writer` on card/`changes` carriers (part 1 R8).
 
 `Runtime.card_publisher` (one task, at most two computations, one per execution) and
 `Runtime.backfill_tick` (from `Host.lifecycle_tick`, one marked execution a tick) run
@@ -426,7 +430,7 @@ Claude and Neon share `host.sqlite3`'s physical durability and page-reclamation/
   `agy_shadow.py` and `agy_observer_worker.py`.
 - `scripts/claude_headless/syncer.py`: `attach`, `_Records`, `Syncer`,
   `_sync_hook`, `_inline`, `_log_round`, `durable`, `reader_fence`,
-  `wait_fence`, `_checkpoints`, `_fall_back`.
+  `fence_covered`, `_checkpoints`, `_fall_back`.
 - `scripts/claude_headless/rows.py` and `projector.py`: `SqliteRows`,
   `SqliteRows.collect_parts`, `RowProjector`, `project_through`,
   `stream_header`, `retirement_plan`, `replay_complete`, `attach`, `answer`,

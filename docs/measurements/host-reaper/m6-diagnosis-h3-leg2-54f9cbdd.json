@@ -1,0 +1,666 @@
+{
+ "commit": "54f9cbddf26c44e23aa0196dd92ce19178e91353",
+ "tree": "df5f46cb57c9b037143e37d0611ca3c372ca33a3",
+ "measurement": "M6 diagnosis: discriminating checks of T1, T2 and T6 before any rerun (no Neon)",
+ "contract": "[ap:DSXMTG] rev 2.6 \u00a77 M6 -> [ap:NQ6Z23] rev 13.2 \u00a77; socket [ap:VA3DVK]; DECISION [ap:0J1J26] Act 2, [ap:NNMAMF] item 3",
+ "diagnoses": "docs/measurements/host-reaper/m6-h3-r8-e767990c.json (7/10; T1, T2, T6 failed)",
+ "source_snapshot": {
+  "path": "/tmp/opencode/2250HK/h3-diag/source/host.sqlite3",
+  "bytes": 13729120256,
+  "sha256": "f1ee65fdbdb1030cf3a15aa1aa32147cf4d903b1e5f3756b6aa4d79ee419fedb",
+  "taken_at": "2026-12-08T07:56Z",
+  "method": "one SQLite online backup (Python sqlite3 Connection.backup, one step) of the live host.sqlite3 opened mode=ro under ionice -c3 nice -n19; file chmod a-w; reused by every run",
+  "executions": 355,
+  "close_pending_rows": {
+   "setup failed": 4,
+   "closing": 1,
+   "closed with an unclosed start_failure": 1
+  },
+  "populate": "neon_read_load.populate() unchanged, every run"
+ },
+ "method": {
+  "host": "one scratch host at a time (kit.start_host, Reader on), own state root and socket, CLAUDE*/CC_CONTEXT_*/AGY_CONTEXT_* removed, Neon gate left closed (activation), no agy process, no Neon or Claude seat, no broad run",
+  "load": "M6's stored-read callers from neon_read_load.Load: 20 waiters, 3 App readers, keeper, History catch-up, memory ingest, inventory, resolves, the unfiltered list each minute",
+  "sampling": "health every 1 s (every slow step with its step, operation, caller; the 60 s lag maximum; health.reader fenced/queued/stages); every request row client-timed",
+  "census_x": "diagnosis-only sitecustomize in the scratch host: census.by_binding scans /proc N times per pass (read-only), emulating a process table N times larger; nothing else changed",
+  "safety": "before each start, no live process carried a close-pending copied binding; 0 orphans_ended events in any scratch store; live PIDs that exited during runs were live seats' own tool children with non-target bindings"
+ },
+ "variants": {
+  "a1": {
+   "variant": "a: 54f9cbdd as is (6 copied close-pending rows), keeper/History changes(since=0) as at M6 t=0",
+   "code_commit": "54f9cbdd",
+   "code_tree": "df5f46cb",
+   "census_x": 1,
+   "window_s": 90.0,
+   "normalized_rows": 0,
+   "close_pending_rows_closed_by_host": 6,
+   "T1": {
+    "loop_lag_ms_max": 65.295,
+    "samples_1s": 90,
+    "samples_over_500": 0,
+    "m6_style_10s_under_500_fraction": 1.0
+   },
+   "T2": {
+    "counted_by_recorder": 3,
+    "seen_at_1s_polls": 3,
+    "seen_at_10s_polls": 3,
+    "max_steps_in_one_10s_poll": 3,
+    "attributed_to_stored_neon": 0,
+    "by_step": {
+     "Supervisor.run": {
+      "count": 2,
+      "max_ms": 64.023
+     },
+     "terminal.<locals>.finish": {
+      "count": 1,
+      "max_ms": 57.273
+     }
+    },
+    "window_s": [
+     1.006,
+     2.072
+    ]
+   },
+   "T6": {
+    "changes_since_0": [
+     {
+      "kind": "history",
+      "at_s": 0.007,
+      "ms": 75.406,
+      "bytes": 1039711,
+      "rows": 110
+     },
+     {
+      "kind": "keeper",
+      "at_s": 5.0,
+      "ms": 56.351,
+      "bytes": 1039711,
+      "rows": 110
+     }
+    ],
+    "p99_ms": {
+     "changes": 75.406,
+     "events": 44.619,
+     "inputs": 2.826,
+     "list": 3.166,
+     "resolve": 2.38,
+     "select": 3.817,
+     "state": 4.052
+    },
+    "max_ms": {
+     "changes": 75.406,
+     "events": 274.667,
+     "inputs": 18.773,
+     "list": 3.166,
+     "resolve": 2.38,
+     "select": 17.335,
+     "state": 15.135
+    },
+    "reader_fenced_count_max": 0,
+    "reader_fenced_peak": 0,
+    "reader_queued_max": 1,
+    "reader_busy": 0
+   },
+   "probe_readings_with_1s_steps_poll": null,
+   "live_processes_signalled_or_touched": null
+  },
+  "a2": {
+   "variant": "a + an M6-like test run at t=0 (run_tests.sh --parallel 4, the H3 seam set, 83 tests)",
+   "code_commit": "6f538792",
+   "code_tree": "23332038",
+   "census_x": 1,
+   "window_s": 90.0,
+   "normalized_rows": 0,
+   "close_pending_rows_closed_by_host": 6,
+   "T1": {
+    "loop_lag_ms_max": 76.783,
+    "samples_1s": 90,
+    "samples_over_500": 0,
+    "m6_style_10s_under_500_fraction": 1.0
+   },
+   "T2": {
+    "counted_by_recorder": 3,
+    "seen_at_1s_polls": 3,
+    "seen_at_10s_polls": 3,
+    "max_steps_in_one_10s_poll": 3,
+    "attributed_to_stored_neon": 0,
+    "by_step": {
+     "Supervisor.run": {
+      "count": 2,
+      "max_ms": 74.711
+     },
+     "terminal.<locals>.finish": {
+      "count": 1,
+      "max_ms": 62.544
+     }
+    },
+    "window_s": [
+     0.992,
+     2.061
+    ]
+   },
+   "T6": {
+    "changes_since_0": [
+     {
+      "kind": "history",
+      "at_s": 0.008,
+      "ms": 73.138,
+      "bytes": 1039711,
+      "rows": 110
+     },
+     {
+      "kind": "keeper",
+      "at_s": 5.0,
+      "ms": 59.095,
+      "bytes": 1039711,
+      "rows": 110
+     }
+    ],
+    "p99_ms": {
+     "changes": 73.138,
+     "events": 49.443,
+     "inputs": 2.734,
+     "list": 2.913,
+     "resolve": 2.474,
+     "select": 5.127,
+     "state": 4.432
+    },
+    "max_ms": {
+     "changes": 73.138,
+     "events": 267.482,
+     "inputs": 16.953,
+     "list": 2.913,
+     "resolve": 2.474,
+     "select": 28.483,
+     "state": 6.099
+    },
+    "reader_fenced_count_max": 0,
+    "reader_fenced_peak": 0,
+    "reader_queued_max": 2,
+    "reader_busy": 0
+   },
+   "probe_readings_with_1s_steps_poll": null,
+   "live_processes_signalled_or_touched": 0
+  },
+  "b1": {
+   "variant": "b: the 6 copied close-pending rows normalized closed/gone before start; 180 s (steady-state window)",
+   "code_commit": "6f538792",
+   "code_tree": "23332038",
+   "census_x": 1,
+   "window_s": 180.0,
+   "normalized_rows": 6,
+   "close_pending_rows_closed_by_host": 0,
+   "T1": {
+    "loop_lag_ms_max": 12.736,
+    "samples_1s": 180,
+    "samples_over_500": 0,
+    "m6_style_10s_under_500_fraction": 1.0
+   },
+   "T2": {
+    "counted_by_recorder": 0,
+    "seen_at_1s_polls": 0,
+    "seen_at_10s_polls": 0,
+    "max_steps_in_one_10s_poll": 0,
+    "attributed_to_stored_neon": 0,
+    "by_step": {},
+    "window_s": [
+     null,
+     null
+    ]
+   },
+   "T6": {
+    "changes_since_0": [
+     {
+      "kind": "history",
+      "at_s": 0.008,
+      "ms": 69.461,
+      "bytes": 1039711,
+      "rows": 110
+     },
+     {
+      "kind": "keeper",
+      "at_s": 5.0,
+      "ms": 55.649,
+      "bytes": 1039490,
+      "rows": 110
+     }
+    ],
+    "p99_ms": {
+     "changes": 69.461,
+     "events": 41.681,
+     "inputs": 2.292,
+     "list": 3.052,
+     "resolve": 2.515,
+     "select": 3.525,
+     "state": 3.885
+    },
+    "max_ms": {
+     "changes": 69.461,
+     "events": 290.113,
+     "inputs": 12.095,
+     "list": 3.052,
+     "resolve": 2.515,
+     "select": 24.919,
+     "state": 5.682
+    },
+    "reader_fenced_count_max": 0,
+    "reader_fenced_peak": 0,
+    "reader_queued_max": 2,
+    "reader_busy": 0
+   },
+   "probe_readings_with_1s_steps_poll": null,
+   "live_processes_signalled_or_touched": 0
+  },
+  "c1": {
+   "variant": "c: H2 syncer-group fix merged locally (origin/2250HK/h2-4 @2c4cad6c into 6f538792 = fbe3959d, unpushed)",
+   "code_commit": "fbe3959d",
+   "code_tree": "28847368",
+   "census_x": 1,
+   "window_s": 90.0,
+   "normalized_rows": 0,
+   "close_pending_rows_closed_by_host": 6,
+   "T1": {
+    "loop_lag_ms_max": 106.351,
+    "samples_1s": 90,
+    "samples_over_500": 0,
+    "m6_style_10s_under_500_fraction": 1.0
+   },
+   "T2": {
+    "counted_by_recorder": 1,
+    "seen_at_1s_polls": 1,
+    "seen_at_10s_polls": 1,
+    "max_steps_in_one_10s_poll": 1,
+    "attributed_to_stored_neon": 0,
+    "by_step": {
+     "Supervisor.run": {
+      "count": 1,
+      "max_ms": 105.584
+     }
+    },
+    "window_s": [
+     1.019,
+     1.019
+    ]
+   },
+   "T6": {
+    "changes_since_0": [
+     {
+      "kind": "history",
+      "at_s": 0.008,
+      "ms": 76.079,
+      "bytes": 1039490,
+      "rows": 110
+     },
+     {
+      "kind": "keeper",
+      "at_s": 5.0,
+      "ms": 56.632,
+      "bytes": 1039269,
+      "rows": 110
+     }
+    ],
+    "p99_ms": {
+     "changes": 76.079,
+     "events": 47.582,
+     "inputs": 2.53,
+     "list": 3.805,
+     "resolve": 5.639,
+     "select": 4.92,
+     "state": 4.378
+    },
+    "max_ms": {
+     "changes": 76.079,
+     "events": 272.234,
+     "inputs": 7.223,
+     "list": 3.805,
+     "resolve": 5.639,
+     "select": 20.185,
+     "state": 16.091
+    },
+    "reader_fenced_count_max": 0,
+    "reader_fenced_peak": 0,
+    "reader_queued_max": 1,
+    "reader_busy": 0
+   },
+   "probe_readings_with_1s_steps_poll": null,
+   "live_processes_signalled_or_touched": 0
+  },
+  "a3": {
+   "variant": "a with census x10 (the scratch host scans /proc 10x per census pass: a ~2,500-process machine)",
+   "code_commit": "6f538792",
+   "code_tree": "23332038",
+   "census_x": 10,
+   "window_s": 90.0,
+   "normalized_rows": 0,
+   "close_pending_rows_closed_by_host": 6,
+   "T1": {
+    "loop_lag_ms_max": 166.254,
+    "samples_1s": 90,
+    "samples_over_500": 0,
+    "m6_style_10s_under_500_fraction": 1.0
+   },
+   "T2": {
+    "counted_by_recorder": 17,
+    "seen_at_1s_polls": 17,
+    "seen_at_10s_polls": 17,
+    "max_steps_in_one_10s_poll": 9,
+    "attributed_to_stored_neon": 0,
+    "by_step": {
+     "Supervisor.run": {
+      "count": 16,
+      "max_ms": 164.576
+     },
+     "terminal.<locals>.finish": {
+      "count": 1,
+      "max_ms": 67.319
+     }
+    },
+    "window_s": [
+     1.088,
+     21.26
+    ]
+   },
+   "T6": {
+    "changes_since_0": [
+     {
+      "kind": "history",
+      "at_s": 0.007,
+      "ms": 69.203,
+      "bytes": 1039711,
+      "rows": 110
+     },
+     {
+      "kind": "keeper",
+      "at_s": 5.0,
+      "ms": 48.089,
+      "bytes": 1039711,
+      "rows": 110
+     }
+    ],
+    "p99_ms": {
+     "changes": 72.77,
+     "events": 48.433,
+     "inputs": 2.746,
+     "list": 4.715,
+     "resolve": 1.558,
+     "select": 4.235,
+     "state": 4.355
+    },
+    "max_ms": {
+     "changes": 72.77,
+     "events": 261.619,
+     "inputs": 7.027,
+     "list": 4.715,
+     "resolve": 1.558,
+     "select": 20.2,
+     "state": 15.332
+    },
+    "reader_fenced_count_max": 0,
+    "reader_fenced_peak": 0,
+    "reader_queued_max": 1,
+    "reader_busy": 0
+   },
+   "probe_readings_with_1s_steps_poll": null,
+   "live_processes_signalled_or_touched": 0
+  },
+  "c2": {
+   "variant": "c with census x10",
+   "code_commit": "fbe3959d",
+   "code_tree": "28847368",
+   "census_x": 10,
+   "window_s": 90.0,
+   "normalized_rows": 0,
+   "close_pending_rows_closed_by_host": 6,
+   "T1": {
+    "loop_lag_ms_max": 201.681,
+    "samples_1s": 90,
+    "samples_over_500": 0,
+    "m6_style_10s_under_500_fraction": 1.0
+   },
+   "T2": {
+    "counted_by_recorder": 17,
+    "seen_at_1s_polls": 17,
+    "seen_at_10s_polls": 17,
+    "max_steps_in_one_10s_poll": 9,
+    "attributed_to_stored_neon": 0,
+    "by_step": {
+     "Supervisor.run": {
+      "count": 17,
+      "max_ms": 199.284
+     }
+    },
+    "window_s": [
+     1.117,
+     18.959
+    ]
+   },
+   "T6": {
+    "changes_since_0": [
+     {
+      "kind": "history",
+      "at_s": 0.008,
+      "ms": 72.434,
+      "bytes": 1039711,
+      "rows": 110
+     },
+     {
+      "kind": "keeper",
+      "at_s": 5.0,
+      "ms": 58.57,
+      "bytes": 1039711,
+      "rows": 110
+     }
+    ],
+    "p99_ms": {
+     "changes": 72.434,
+     "events": 47.78,
+     "inputs": 2.966,
+     "list": 2.661,
+     "resolve": 2.497,
+     "select": 4.218,
+     "state": 4.157
+    },
+    "max_ms": {
+     "changes": 72.434,
+     "events": 267.916,
+     "inputs": 7.878,
+     "list": 2.661,
+     "resolve": 2.497,
+     "select": 22.68,
+     "state": 12.807
+    },
+    "reader_fenced_count_max": 0,
+    "reader_fenced_peak": 0,
+    "reader_queued_max": 1,
+    "reader_busy": 0
+   },
+   "probe_readings_with_1s_steps_poll": {
+    "T1_met": true,
+    "T2": {
+     "attributed": 0,
+     "seen_of_counted": [
+      17,
+      17
+     ]
+    },
+    "T2_met": true,
+    "T6_met": true,
+    "step_polls": 88
+   },
+   "live_processes_signalled_or_touched": 0
+  },
+  "d1": {
+   "variant": "d: keeper/History changes(since=0) delayed to t=60 s, census x10",
+   "code_commit": "6f538792",
+   "code_tree": "23332038",
+   "census_x": 10,
+   "window_s": 100.0,
+   "normalized_rows": 0,
+   "close_pending_rows_closed_by_host": 6,
+   "T1": {
+    "loop_lag_ms_max": 189.687,
+    "samples_1s": 100,
+    "samples_over_500": 0,
+    "m6_style_10s_under_500_fraction": 1.0
+   },
+   "T2": {
+    "counted_by_recorder": 17,
+    "seen_at_1s_polls": 17,
+    "seen_at_10s_polls": 17,
+    "max_steps_in_one_10s_poll": 9,
+    "attributed_to_stored_neon": 0,
+    "by_step": {
+     "Supervisor.run": {
+      "count": 16,
+      "max_ms": 189.328
+     },
+     "terminal.<locals>.finish": {
+      "count": 1,
+      "max_ms": 62.545
+     }
+    },
+    "window_s": [
+     4.674,
+     21.846
+    ]
+   },
+   "T6": {
+    "changes_since_0": [
+     {
+      "kind": "history",
+      "at_s": 67.174,
+      "ms": 66.616,
+      "bytes": 1039711,
+      "rows": 110
+     },
+     {
+      "kind": "keeper",
+      "at_s": 72.166,
+      "ms": 45.523,
+      "bytes": 1039711,
+      "rows": 110
+     }
+    ],
+    "p99_ms": {
+     "changes": 66.616,
+     "events": 46.717,
+     "inputs": 2.75,
+     "list": 3.205,
+     "resolve": 5.003,
+     "select": 7.501,
+     "state": 4.323
+    },
+    "max_ms": {
+     "changes": 66.616,
+     "events": 262.351,
+     "inputs": 16.603,
+     "list": 3.205,
+     "resolve": 5.003,
+     "select": 21.408,
+     "state": 6.881
+    },
+    "reader_fenced_count_max": 0,
+    "reader_fenced_peak": 0,
+    "reader_queued_max": 1,
+    "reader_busy": 0
+   },
+   "probe_readings_with_1s_steps_poll": {
+    "T1_met": true,
+    "T2": {
+     "attributed": 0,
+     "seen_of_counted": [
+      17,
+      17
+     ]
+    },
+    "T2_met": true,
+    "T6_met": true,
+    "step_polls": 99
+   },
+   "live_processes_signalled_or_touched": 0
+  }
+ },
+ "controls": {
+  "m6_e767990c_12_07": {
+   "loop_lag_ms_max": 516.374,
+   "longest_step": {
+    "step": "terminal.<locals>.finish",
+    "ms": 1137.415,
+    "after_bind_s": 12.2
+   },
+   "slow_steps_counted_seen": [
+    48,
+    32
+   ],
+   "changes_p99_ms": 944.747,
+   "reader_max_ms": {
+    "state": 1607.887,
+    "events": 1889.73,
+    "inputs": 576.65
+   },
+   "claude_control_max_ms": {
+    "health": 961.291,
+    "state": 331.501
+   },
+   "reader_fenced_peak": 0
+  },
+  "r7_after_run_95787c42_12_07_16_03Z": {
+   "note": "same probe, same 8-worker broad run, same machine, 20 min before M6; no H2, H3 or R8",
+   "loop_lag_ms_max": 67.686,
+   "slow_steps_counted_seen": [
+    8,
+    8
+   ],
+   "changes_p99_ms": 69.86,
+   "reader_max_ms": {
+    "state": 32.263,
+    "events": 101.711
+   },
+   "claude_control_max_ms": {
+    "health": 30.021,
+    "state": 20.933
+   },
+   "longest_step": {
+    "step": "Native.setup",
+    "ms": 431.604
+   }
+  }
+ },
+ "micro": {
+  "census_pass_ms_at_248_processes": 12.69,
+  "census_us_per_process": 51.2,
+  "loop_step_40_sqlite_commits_ms": {
+   "no_census_thread": 0.17,
+   "one_census_thread": 2.79,
+   "four_census_threads": 69.65
+  },
+  "store_18_agy_put_saves_ms": {
+   "unbatched_quiet": 15.08,
+   "one_deferred_batch_quiet": 1.91,
+   "unbatched_4_census_threads": 217.1,
+   "one_deferred_batch_4_census_threads": 184.49
+  },
+  "note": "GIL convoy: each SQLite call or file read in a core-loop step releases the GIL and waits behind the busy census threads (asyncio.to_thread) to retake it"
+ },
+ "attribution": {
+  "T1": {
+   "cause": "one-time startup: H2's close path on the copied close-pending rows (6 closes, up to 4 in flight, each census pass in asyncio.to_thread) stretches every core step through a GIL convoy for as long as the census threads scan /proc, which scales with the machine's process count; M6's 516 ms lag came from one 1,137 ms terminal.finish step inside that window on the loaded 12-07 machine",
+   "evidence": "a1/a2 quiet: 57-62 ms terminal.finish, lag 65-77 ms; b1 rows normalized: 0 slow steps in 180 s, lag 12.7 ms; a3 census x10: 17 Supervisor.run steps over t=1-20 s, lag 166 ms; c1/c2 with H2 fix: terminal.finish gone, lag 106 / 202 ms (the convoy remains); R7 control same machine 20 min earlier: 67.7 ms",
+   "owner": "H2 (the startup close path: census threads in the core process; 2c4cad6c batches the commits but not the convoy), amplified by the machine load at the time; not H3, not R8"
+  },
+  "T2": {
+   "cause": "instrument coverage: health shows only the newest 20 slow steps and the probe read it every 10 s; M6's startup burst put more than 20 into one 10 s interval (48 counted, 32 seen; 0 attributed to a stored Neon operation among those seen)",
+   "evidence": "every variant: counted == seen at 1 s polls; at 10 s polls complete while no interval exceeds 20 (max 9 per interval at census x10); probe steps poll (29199554) reads 17/17, T2 met, in c2 and d1",
+   "owner": "the M6 instrument (fixed on this branch, 29199554, per P2 rev 2.6 \u00a77 M6 \"If no\"); the burst that exposed it is T1's (H2 x machine load)"
+  },
+  "T6": {
+   "cause": "not Reader fence latency and not claude-rbulk queueing: a stall of the Reader-served path on the 12-07 machine during M6's startup, hitting 2 of the 123 changes calls (nearest-rank p99 of 123 is the 2nd largest); the core-only close burst cannot slow the Reader's separate processes",
+   "evidence": "fenced count and peak 0 in every sample of every run and of M6 (a high-water mark); the two changes(since=0) calls are 5 s apart (History t=0.0, keeper t=5.0), queue max 1-2; changes(since=0) 1.04 MB / 110 rows costs 48-76 ms at t=0, at t=67 (d1), under a test load (a2) and under core contention x10 (a3); in a3/c2 the Reader stayed fast (state max <= 5 ms) while core steps reached 200 ms; M6 stalled Reader reads too (state 1,608, events 1,890 ms) where the R7 control 20 min earlier did not (32, 102 ms)",
+   "owner": "machine load at the time (not R8, not H3); unreproduced on the quiet machine, its exact timing unrecoverable: M6 kept no per-request rows and /tmp was lost"
+  }
+ },
+ "readings": {
+  "flake_fix": "scripts/test_agy_reader_routing.py: 18 passed serially (6f538792, tree 23332038)"
+ },
+ "pass": null
+}

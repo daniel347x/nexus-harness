@@ -93,6 +93,56 @@ Sources: `scripts/session_card.py:may_send`; `scripts/claude_headless/card_write
 `scripts/oc_steer.py:claude_gate,_claude_gate,agy_gate,agy_queue,claude_queue,run_opencode`;
 `scripts/oc_client.py:oc_prompt`; `scripts/engine/door.py:ClaudeAdapter,AgyAdapter,OpenCodeAdapter`.
 
+## The per-generation `source` row: its writers and its readers
+
+Each Neon generation has one `agy_records` row of kind `source`, keyed by execution and
+generation: the native transcript reference (`path`, `artifact_root`, `native_session_id`)
+and what the host has observed of it (`offset`, `prefix_sha256`, `last_step`, `ok`,
+`pending`, `prefix_ok`, `reconciled`, `continuity_lost`, `reason`). Rows are never deleted
+while the execution's records stand, so every superseded generation keeps its row.
+
+```mermaid
+flowchart LR
+  subgraph WRITERS["Writers (host core and observer)"]
+    OBS["Transcript.observe at a hook boundary: path, offset, prefix, last_step"]
+    UNAV["Transcript.unavailable: ok=False, prefix_ok=False, reason; keeps whatever path the stored row had"]
+    ATTACH["agy_lifecycle.reconcile_history_on_attach (resume, load): seeds generation N+1;<br/>no prior transcript reference -> a pathless ok=False row 'awaiting first new-generation hook';<br/>lost continuity, missing file or replaced file -> Transcript.unavailable"]
+    RT["Runtime reconcile_owned and observer frames: reconciled flag, observed increments"]
+  end
+  SRC["agy_records kind=source (execution, generation)"]
+  subgraph READERS["Readers"]
+    CARD["card_writer.neon_card(source=current generation): observation_pending, prefix and continuity facts"]
+    HOSTR["host owners: delivery, collector, observer worker, schedule-prefix and background-task scans (all generations), fork and attach (prior generation)"]
+    USAGE["oc_usage_neon.read_calls: every source row of every execution; strict mode raises on any row without native_session_id or an absolute path"]
+  end
+  OBS --> SRC
+  UNAV --> SRC
+  ATTACH --> SRC
+  RT --> SRC
+  SRC --> CARD
+  SRC --> HOSTR
+  SRC --> USAGE
+```
+
+- **A pathless row is a normal state, not damage.** A generation attached with no prior
+  hook reference stays pathless until its first hook; a generation closed or superseded
+  before that hook keeps its pathless row for good.
+- **The readers disagree about it.** The card writer reads only the current generation's
+  row and treats an unfinished observation as unknown work. The host owners read the rows
+  they need by generation. `oc_usage_neon.read_calls` reads every row and, in strict
+  mode, fails the whole pooled estimate on one pathless row ("A host-observed Neon
+  transcript reference is missing"), so `oc.sh usage` shows `neon:host unavail` while
+  superseded generations stand. No document states what a superseded or unavailable
+  generation's row means to a reader.
+- History's Neon adapter and the conversation readers do not read `source` rows; they read
+  stored `native` rows and host `events`.
+
+Sources: `scripts/claude_headless/agy_context.py:Transcript.source,Transcript.unavailable,Transcript.observe`;
+`scripts/claude_headless/agy_lifecycle.py:reconcile_history_on_attach`;
+`scripts/claude_headless/card_writer.py:neon_card`; `scripts/claude_headless/agy_delivery.py`,
+`collector.py`, `agy_observer_worker.py`, `antigravity.py` (`agy_get('source', …)` and `agy_records('source', …)` call sites);
+`scripts/oc_usage_neon.py:read_calls`.
+
 ## Neon account switch, start gate, and machine quiet reading
 
 Every Neon generation and every `agy usage` quota read passes through one host-owned spawn section (`Runtime.spawn_lock`). No caller compares accounts, and no script invokes `agy` directly (N10).

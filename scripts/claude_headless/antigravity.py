@@ -29,7 +29,7 @@ import time
 from urllib.parse import quote
 import uuid
 
-from . import agy_reads, census, channels
+from . import agy_context, agy_reads, census, channels
 from .errors import (
     ACCOUNT_MISMATCH,
     ACCOUNT_NOT_EXPECTED,
@@ -796,16 +796,20 @@ def _scan_schedule_prefix(path, sid):
             first = (record.get('fork_boundary') or {}).get('source_last_step', -1) + 1
         for generation, source in sorted(sources.items()):
             offset = source.get('offset', 0)
-            if not offset:
-                continue  # No source, or an empty committed source, is not a lost capture.
+            base = source.get('capture_base_offset', 0)
+            if type(base) is not int or base < 0:
+                base = 0
+            if not offset or offset <= base:
+                continue  # No source, or no new bytes captured in this generation, is not a lost capture.
+            expected_len = offset - base
             capture = source.get('capture_path')
             if not capture:
                 capture = str(Path(record['run_dir']).parent / f'generation-{generation}'
                               / f'transcript-{generation}.bin')
             try:
                 with Path(capture).open('rb') as handle:
-                    raw = handle.read(offset)
-                if len(raw) != offset or not raw.endswith(b'\n'):
+                    raw = handle.read(expected_len)
+                if len(raw) != expected_len or not raw.endswith(b'\n'):
                     raise ValueError('retained capture is shorter than its committed prefix')
                 last = first - 1
                 for line in raw.splitlines():
@@ -1890,13 +1894,11 @@ class Native:
     #   id=opc@agy_reconcile_background_tasks,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Reconcile task starts, completions and manage_task observations with the Stop frontier; bind every task to its origin generation, end a proved-absent earlier generation's task as died_with_generation, keep unproved earlier work unknown, prove complete/no-wake only via shared never_turned_record plus own_turn idle, no current progress and zero current-generation receipts (preserving C's replayed_history rows), and infer wakes only from live work.,
+    #   comment=Maintain generation-bound task_scan state on the record and fold only new native rows; bind every task to its origin generation, end a proved-absent earlier generation's task as died_with_generation, keep unproved earlier work unknown, prove complete/no-wake only via shared never_turned_record plus own_turn idle, no current progress and zero current-generation receipts (preserving C's replayed_history rows), and infer wakes only from live work.,
     # ]
     def reconcile_background_tasks(self, *, save=True):
-        """Reconcile generation-bound tasks and wakes; a replay never resurrects a witnessed-absent process's work."""
+        """Fold only new native rows into record['task_scan'] and reconcile generation-bound tasks and wakes."""
         generation = self.record.get('generation')
-        sources = {entry['generation']: entry for entry in self.store.agy_records('source', self.sid)
-                   if type(entry.get('generation')) is int}
         history = {item['generation']: item for item in self.record.get('generation_history') or []
                    if type(item.get('generation')) is int}
 
@@ -1907,26 +1909,67 @@ class Native:
             return (close.get('state') == 'closed' or
                     evidence.get('process_absent') is True and evidence.get('lock_held') is False)
 
-        entries = sorted(
-            (e for e in self.store.agy_records('native', self.sid) if e.get('generation') == generation),
-            key=lambda e: (e.get('normalized') or {}).get('step_index', -1),
+        old_scan = self.record.get('task_scan')
+        valid_scan = (
+            isinstance(old_scan, dict)
+            and old_scan.get('generation') == generation
+            and type(old_scan.get('through_step')) is int
+            and isinstance(old_scan.get('started'), dict)
+            and isinstance(old_scan.get('completed'), dict)
+            and type(old_scan.get('latest_model_step')) is int
+            and type(old_scan.get('max_entry_step')) is int
+            and type(old_scan.get('current_progress')) is bool
         )
-        started = {}
-        completed = {}
-        latest_model_step = -1
-        max_entry_step = -1
-        current_progress = False
+        if valid_scan:
+            through_step = old_scan['through_step']
+            started = copy.deepcopy(old_scan['started'])
+            completed = copy.deepcopy(old_scan['completed'])
+            latest_model_step = old_scan['latest_model_step']
+            max_entry_step = old_scan['max_entry_step']
+            current_progress = old_scan['current_progress']
+        else:
+            through_step = -1
+            started = {}
+            completed = {}
+            latest_model_step = -1
+            max_entry_step = -1
+            current_progress = False
+
+        transcript = getattr(self, 'transcript', None)
+        obs_entries = getattr(transcript, '_last_observed_entries', None)
+        obs_before = getattr(transcript, '_last_observed_before_step', None)
+        if obs_entries is not None and obs_before == through_step:
+            entries = [e for e in obs_entries if e.get('generation') == generation]
+        else:
+            src = self.store.agy_get('source', self.sid, generation) or {}
+            attached = type(src.get('attached_from_generation')) is int
+            attach_step = (src.get('attached_prior_last_step')
+                           if type(src.get('attached_prior_last_step')) is int else None)
+            entries = agy_context.native_entries_range(
+                self.store, self.record, start_step=through_step + 1,
+                include_prior_generations=attached, attach_prior_last_step=attach_step)
+
+        sources = None
         for entry in entries:
             norm = entry.get('normalized') or {}
             step = norm.get('step_index')
-            if type(step) is not int:
+            if type(step) is not int or step <= through_step:
                 continue
-            origin = _origin_generation(entry.get('origin_generation', entry['generation']), step, sources)
+            origin_gen = entry.get('origin_generation', entry['generation'])
+            if origin_gen > 1 or generation > 1:
+                if sources is None:
+                    sources = {s['generation']: s for s in self.store.agy_records('source', self.sid)
+                               if type(s.get('generation')) is int}
+                origin = _origin_generation(origin_gen, step, sources)
+            else:
+                origin = origin_gen
             if (not entry.get('replayed_history') and origin == generation
                     and norm.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE')):
                 current_progress = True
             if step > max_entry_step:
                 max_entry_step = step
+            if step > through_step:
+                through_step = step
             if (norm.get('type') == 'PLANNER_RESPONSE' and norm.get('source') == 'MODEL'
                     and entry.get('status') == 'DONE'):
                 if step > latest_model_step:
@@ -1950,8 +1993,8 @@ class Native:
                             completed[tid] = {
                                 'step': cstep,
                                 'outcome': settlement.get('outcome') or 'finished',
-                                 'cursor': settlement.get('cursor'),
-                                 'generation': origin,
+                                'cursor': settlement.get('cursor'),
+                                'generation': origin,
                             }
             comp = entry.get('task_completion')
             if isinstance(comp, dict) and isinstance(comp.get('task_id'), str):
@@ -1963,8 +2006,8 @@ class Native:
                         completed[tid] = {
                             'step': cstep,
                             'outcome': comp.get('outcome') or 'finished',
-                             'cursor': comp.get('cursor', norm.get('cursor')),
-                             'generation': origin,
+                            'cursor': comp.get('cursor', norm.get('cursor')),
+                            'generation': origin,
                         }
 
         if self.record.get('fully_idle') is True:
@@ -2041,15 +2084,11 @@ class Native:
             old_ids = {i.get('id') for i in old_items if isinstance(i, dict)}
             if any(tid not in old_ids for tid in running_transcript):
                 coverage = 'unknown'
-        has_current_receipt = any(
-            receipt.get('generation') == generation
-            for receipt in self.store.agy_records('receipt', self.sid)
-        )
         never_turned = (
             never_turned_record(self.record)
             and self.record.get('own_turn') == 'idle'
             and not current_progress
-            and not has_current_receipt
+            and not _has_current_generation_receipt(self.store, self.sid, generation)
         )
         running_any = any(item.get('state', 'running') == 'running' for item in merged.values())
         if earlier_unknown:
@@ -2078,10 +2117,23 @@ class Native:
         else:
             new_wake = old_wake
 
-        changed = (new_tasks != old_tasks) or (new_wake != old_wake)
+        new_scan = {
+            'generation': generation,
+            'through_step': through_step,
+            'started': started,
+            'completed': completed,
+            'latest_model_step': latest_model_step,
+            'max_entry_step': max_entry_step,
+            'current_progress': current_progress,
+        }
+        persist_scan = through_step >= 0 or old_scan is not None
+        scan_changed = persist_scan and new_scan != old_scan
+        changed = (new_tasks != old_tasks) or (new_wake != old_wake) or scan_changed
         if changed:
             self.record['tasks'] = new_tasks
             self.record['wake_pending'] = new_wake
+            if persist_scan:
+                self.record['task_scan'] = new_scan
             if save:
                 self.save()
 
@@ -2089,28 +2141,122 @@ class Native:
     #   id=opc-neon-host@Native.reconcile_receipts,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Match each generation receipt within its own turn using native identity or payload evidence, with a flagged exact-text wrapper fallback; preserve completed receipts, update pending inputs and save the execution even without new progress.,
+    #   comment=Read only the current generation's unsettled receipts and each unconsumed receipt's bounded native step range via agy_event_order; preserve completed receipts, update pending inputs and save the execution.,
     # ]
     def reconcile_receipts(self):
-        """Reconcile input receipts strictly inside each receipt's own turn; consumed identity and completed receipts are immutable."""
-        rows = self.transcript.rows()
-        receipts = sorted(
-            (r for r in self.store.agy_records('receipt', self.sid) if r['generation'] == self.record['generation']),
-            key=lambda r: (r.get('accepted_at', 0), r['message_uuid']))
+        """Reconcile only unsettled current-generation receipts inside each receipt's bounded turn step range."""
+        generation = self.record['generation']
+        db = getattr(self.store, 'db', None)
+        overlay = getattr(self.store, 'overlay', None) or {}
+        if db is None:
+            receipts = sorted(
+                (r for r in self.store.agy_records('receipt', self.sid) if r['generation'] == generation),
+                key=lambda r: (r.get('accepted_at', 0), r['message_uuid']))
+            unsettled = [(idx, r) for idx, r in enumerate(receipts) if not r.get('completed')]
+            rows = self.transcript.rows() if any(not r.get('consumed') for _, r in unsettled) else []
+            pending = []
+            for idx, receipt in unsettled:
+                snapshot = copy.deepcopy(receipt)
+                if not receipt.get('consumed'):
+                    lower = receipt.get('native_before_step', -1)
+                    upper = None
+                    if idx + 1 < len(receipts):
+                        nxt = receipts[idx + 1]
+                        if type(nxt.get('consumption_step')) is int:
+                            upper = nxt['consumption_step'] - 1
+                        if type(nxt.get('native_before_step')) is int and nxt['native_before_step'] > lower:
+                            upper = nxt['native_before_step'] if upper is None else min(upper, nxt['native_before_step'])
+                    candidates = [row for row in rows if row['type'] == 'USER_INPUT' and row['source'] == 'USER_EXPLICIT'
+                                  and row['step_index'] > lower and (upper is None or row['step_index'] <= upper)]
+                    matches = _match_receipt_rows(receipt, candidates)
+                    if len(matches) == 1:
+                        receipt.update(consumed=True, consumption_cursor=matches[0]['cursor'],
+                                       consumption_step=matches[0]['step_index'])
+                        receipt.pop('consumption_unknown', None)
+                    elif len(matches) > 1:
+                        receipt.update(consumption_unknown='multiple native explicit inputs match this receipt')
+                receipt['completed'] = bool(receipt.get('consumed') and receipt.get('responded'))
+                if receipt['completed']:
+                    receipt['status'] = 'completed'
+                elif receipt.get('consumption_unknown'):
+                    receipt['status'] = 'consumption_unknown'
+                elif receipt.get('consumed') and receipt.get('status') in ('accepted', 'admitted'):
+                    receipt['status'] = 'consumed'
+                if not receipt['completed']:
+                    pending.append(receipt['message_uuid'])
+                if receipt != snapshot:
+                    self.store.agy_put('receipt', self.sid, receipt, receipt['message_uuid'])
+            self.record['pending_inputs'] = pending
+            self.save()
+            return
+
+        # Indexed selection of unsettled current-generation receipts (completed=0/NULL) plus any pending/active ids
+        # and ShadowStore overlay puts; completed historical receipts are never decoded.
+        unsettled_map = {}
+        for (mid,) in db.execute(
+            "SELECT record_key FROM agy_records INDEXED BY agy_receipts_by_acceptance "
+            "WHERE kind='receipt' AND host_uuid=? AND json_extract(body,'$.generation')=? "
+            "AND COALESCE(json_extract(body,'$.completed'),0)=0 "
+            "ORDER BY COALESCE(json_extract(body,'$.accepted_at'),0), record_key",
+            (self.sid, generation),
+        ).fetchall():
+            rec = self.store.agy_get('receipt', self.sid, mid)
+            if rec is not None and rec.get('generation') == generation and not rec.get('completed'):
+                unsettled_map[rec['message_uuid']] = rec
+        for mid in (*(self.record.get('pending_inputs') or ()), *(self.record.get('pending_message_uuids') or ())):
+            if isinstance(mid, str) and mid not in unsettled_map:
+                rec = self.store.agy_get('receipt', self.sid, mid)
+                if rec is not None and rec.get('generation') == generation and not rec.get('completed'):
+                    unsettled_map[rec['message_uuid']] = rec
+        if overlay:
+            for (kind, owner, key), (_pos, text) in overlay.items():
+                if kind == 'receipt' and owner == self.sid:
+                    rec = json.loads(text)
+                    if rec.get('generation') == generation:
+                        if rec.get('completed'):
+                            unsettled_map.pop(rec.get('message_uuid', key), None)
+                        else:
+                            unsettled_map[rec['message_uuid']] = rec
+
+        unsettled = sorted(unsettled_map.values(), key=lambda r: (r.get('accepted_at', 0), r['message_uuid']))
+        if not unsettled:
+            if self.record.get('pending_inputs') != []:
+                self.record['pending_inputs'] = []
+            self.save()
+            return
+
+        def next_receipt(receipt):
+            pos = (receipt.get('accepted_at', 0), receipt['message_uuid'])
+            following = agy_reads._receipts_after(db, self.sid, pos, generation=generation, limit=1)
+            best = None
+            if following:
+                cand = self.store.agy_get('receipt', self.sid, following[0]['message_uuid'])
+                if cand is not None and cand.get('generation') == generation:
+                    best = cand
+            if overlay:
+                for (kind, owner, _key), (_pos, text) in overlay.items():
+                    if kind == 'receipt' and owner == self.sid:
+                        rec = json.loads(text)
+                        if rec.get('generation') == generation:
+                            rpos = (rec.get('accepted_at', 0), rec['message_uuid'])
+                            if rpos > pos and (best is None or rpos < (best.get('accepted_at', 0), best['message_uuid'])):
+                                best = rec
+            return best
+
         pending = []
-        for idx, receipt in enumerate(receipts):
-            if receipt.get('completed'):
-                continue  # Completed receipts (consumed + responded) are immutable once behind the boundary.
+        for receipt in unsettled:
             snapshot = copy.deepcopy(receipt)
             if not receipt.get('consumed'):
                 lower = receipt.get('native_before_step', -1)
                 upper = None
-                if idx + 1 < len(receipts):
-                    nxt = receipts[idx + 1]
+                nxt = next_receipt(receipt)
+                if nxt is not None:
                     if type(nxt.get('consumption_step')) is int:
                         upper = nxt['consumption_step'] - 1
                     if type(nxt.get('native_before_step')) is int and nxt['native_before_step'] > lower:
                         upper = nxt['native_before_step'] if upper is None else min(upper, nxt['native_before_step'])
+                rows = agy_context.native_rows_range(
+                    self.store, self.record, start_step=lower + 1, end_step=upper)
                 candidates = [row for row in rows if row['type'] == 'USER_INPUT' and row['source'] == 'USER_EXPLICIT'
                               and row['step_index'] > lower and (upper is None or row['step_index'] <= upper)]
                 matches = _match_receipt_rows(receipt, candidates)
@@ -2255,8 +2401,27 @@ class Native:
     # ]
     def prompt_response(self, identity, frame, cursor):
         """Commit a correlated prompt response, including after the awaiting observer left."""
-        receipt = next((row for row in self.store.agy_records('receipt', self.sid)
-                        if row.get('rpc_id') == identity and row['generation'] == self.record['generation']), None)
+        generation = self.record['generation']
+        receipt = None
+        for mid in (*(self.record.get('pending_inputs') or ()), self.record.get('last_input_uuid')):
+            if isinstance(mid, str):
+                cand = self.store.agy_get('receipt', self.sid, mid)
+                if cand is not None and cand.get('rpc_id') == identity and cand.get('generation') == generation:
+                    receipt = cand
+                    break
+        if receipt is None:
+            db = getattr(self.store, 'db', None)
+            if db is not None:
+                row = db.execute(
+                    "SELECT record_key FROM agy_records WHERE kind='receipt' AND host_uuid=? "
+                    "AND json_extract(body,'$.generation')=? AND json_extract(body,'$.rpc_id')=? LIMIT 1",
+                    (self.sid, generation, identity),
+                ).fetchone()
+                if row is not None:
+                    receipt = self.store.agy_get('receipt', self.sid, row[0])
+            else:
+                receipt = next((row for row in self.store.agy_records('receipt', self.sid)
+                                if row.get('rpc_id') == identity and row['generation'] == generation), None)
         if receipt is None:
             self.record['protocol_unknown_reason'] = 'native prompt response has no exact input receipt'
             return
@@ -2370,6 +2535,25 @@ def _current_generation_last_input(record):
     history = record.get('generation_history') or []
     prior = history[-1] if history and isinstance(history[-1], dict) else None
     return prior is None or prior.get('last_input_uuid') != current
+
+
+def _has_current_generation_receipt(store, sid, generation):
+    """O(1) check whether any stored or shadow-overlaid receipt belongs to ``generation``."""
+    overlay = getattr(store, 'overlay', None) or {}
+    for (kind, owner, _key), (_pos, text) in overlay.items():
+        if kind == 'receipt' and owner == sid:
+            rec = json.loads(text)
+            if rec.get('generation') == generation:
+                return True
+    db = getattr(store, 'db', None)
+    if db is None:
+        return any(r.get('generation') == generation for r in store.agy_records('receipt', sid))
+    row = db.execute(
+        "SELECT 1 FROM agy_records WHERE kind='receipt' AND host_uuid=? "
+        "AND json_extract(body,'$.generation')=? LIMIT 1",
+        (sid, generation),
+    ).fetchone()
+    return row is not None
 
 
 # @beacon[
@@ -2489,6 +2673,9 @@ class Runtime:
         # executions skipped (tombstones) or backing off after a failed computation.
         self.order = _OrderBackfill()
         self.warm = {kind: [] for kind in ('adopted', 'ended', 'pipe', 'uncertain')}
+        self._warm_cursor = ''
+        self._warm_done = False
+        self._warm_seen = set()
         self.watches = {}
         self.observer = _Observer()
         self.schedule_tasks = set()
@@ -2536,6 +2723,49 @@ class Runtime:
         task = asyncio.create_task(self.scan_schedule_prefix())
         self.schedule_tasks.add(task)
         task.add_done_callback(self.schedule_tasks.discard)
+        vtask = asyncio.create_task(self.verify_adopted_prefixes())
+        self.schedule_tasks.add(vtask)
+        vtask.add_done_callback(self.schedule_tasks.discard)
+
+    async def verify_adopted_prefixes(self):
+        """Run full-prefix verification off the loop for adopted live sessions past the 64 KiB tail window."""
+        for session in list(self.sessions.values()):
+            if not getattr(session, 'adopted', False) or session.record.get('owner') != 'owned':
+                continue
+            sid, gen = session.sid, session.record.get('generation')
+            source = self.store.agy_get('source', sid, gen) or {}
+            offset = source.get('offset', 0) if type(source.get('offset')) is int else 0
+            tpath = source.get('path')
+            if not tpath or source.get('continuity_lost') or offset <= agy_context.TAIL_WINDOW:
+                continue
+            capture_segments = None
+            if source.get('prefix_sha256') is None:
+                sources = {s['generation']: s for s in self.store.agy_records('source', sid)
+                           if type(s.get('generation')) is int}
+                capture_segments = agy_context.capture_chain_for(
+                    sources, gen, offset, run_dir=session.record.get('run_dir'))
+            result = await asyncio.to_thread(
+                agy_context.verify_full_prefix,
+                tpath, offset,
+                expected_sha256=source.get('prefix_sha256'),
+                expected_tail_sha256=source.get('tail_sha256'),
+                expected_file_id=source.get('file_identity'),
+                capture_segments=capture_segments,
+            )
+            current = self.sessions.get(sid)
+            if current is None or current.record.get('generation') != gen:
+                continue
+            current_source = self.store.agy_get('source', sid, gen)
+            if not isinstance(current_source, dict) or current_source.get('continuity_lost'):
+                continue
+            if not result.get('ok'):
+                current.transcript.unavailable(
+                    'native transcript prefix continuity was lost (full-prefix verification)',
+                    current_source, continuity_lost=True)
+                self.card_mark(sid)
+            elif current_source.get('offset') == offset and current_source.get('prefix_sha256') is None:
+                current_source['prefix_sha256'] = result['prefix_sha256']
+                self.store.agy_put('source', sid, current_source, gen)
 
     # @beacon[
     #   id=opc-session-lifecycle@Runtime.scan_schedule_prefix,
@@ -3829,7 +4059,8 @@ class Runtime:
         computes = agy_reads.READ_COUNTS['card_computes_on_read'] + (
             reader.card_computes_on_read() if hasattr(reader, 'card_computes_on_read') else 0)
         return {'antigravity': {'backfill': backfill, 'observer': self.observer_health(),
-                                'card_computes_on_read': computes},  # §7 T3: the core's reads and the Reader's
+                                'card_computes_on_read': computes,  # §7 T3: the core's reads and the Reader's
+                                'order_fallbacks': agy_context.order_fallbacks()},
                 'antigravity_interface': 1,
                 'antigravity_feed': 1,
                 'antigravity_manager': 1,
@@ -3847,17 +4078,91 @@ class Runtime:
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
 
+    @staticmethod
+    def _needs_startup_reconstruct(record):
+        """True when a stored Neon execution owes live adoption, recovery, or closing work at host start."""
+        if record.get('forgotten'):
+            return False
+        if record.get('owner') != 'gone':
+            return True
+        if record.get('state') in ('closing', 'setup failed'):
+            return True
+        if (record.get('close') or {}).get('state') == 'closing':
+            return True
+        if record.get('close_pending'):
+            return True
+        start_failure = record.get('start_failure')
+        return isinstance(start_failure, dict) and not start_failure.get('closed')
+
+    def reconstruct_startup(self):
+        """Reconstruct only owned, unknown, closing, or setup-failed executions at start; leave gone untouched."""
+        rows = self.store.db.execute(
+            "SELECT body FROM agy_records INDEXED BY agy_records_by_startup "
+            "WHERE kind='execution' AND record_key='' "
+            "AND json_extract(body,'$.forgotten') IS NULL "
+            "AND ("
+            "  COALESCE(json_extract(body,'$.owner'),'') != 'gone' "
+            "  OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup failed') "
+            "  OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing' "
+            "  OR COALESCE(json_extract(body,'$.close_pending'),'') != '' "
+            "  OR (json_type(body,'$.start_failure') = 'object' "
+            "      AND COALESCE(json_extract(body,'$.start_failure.closed'),0) = 0)"
+            ") "
+            "ORDER BY host_uuid"
+        ).fetchall()
+        for (body,) in rows:
+            self.reconstruct(json.loads(body), startup=True)
+
+    def _warm_backfill_slice(self, *, budget_s=0.015):
+        """Fill warm['ended'] and warm['pipe'] from stored gone executions in <= 20 ms slices (P2 H3.3)."""
+        if self._warm_done:
+            return 0
+        started = time.monotonic()
+        added = 0
+        while True:
+            rows = self.store.db.execute(
+                "SELECT host_uuid, json_extract(body,'$.owner'), json_extract(body,'$.channels') IS NULL "
+                "FROM agy_records "
+                "WHERE kind='execution' AND record_key='' AND host_uuid>? "
+                "ORDER BY host_uuid LIMIT 64",
+                (self._warm_cursor,),
+            ).fetchall()
+            if not rows:
+                self._warm_done = True
+                break
+            for sid, owner, is_pipe in rows:
+                self._warm_cursor = sid
+                if owner != 'gone':
+                    continue
+                eid = 'agy-' + sid
+                if eid in self._warm_seen:
+                    continue
+                self._warm_seen.add(eid)
+                self.warm['pipe' if is_pipe else 'ended'].append(eid)
+                added += 1
+            if len(rows) < 64:
+                self._warm_done = True
+                break
+            if time.monotonic() - started >= budget_s:
+                break
+        return added
+
     # @beacon[
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Reattach the witnessed generation without replay; preserve a proved unchanged same-boot settled span through unfinished adoption, and observe unless this generation's obligation ended. Admitted closes resume after serve; failed setups stay close_pending for the collector and are never readied.,
+    #   comment=At host start (Host.__init__ or reconstruct_startup), skip already-gone records untouched while backfill_tick fills warm ended/pipe lists in 20 ms slices; reattach owned, unknown, closing or failed-setup generations without replay, preserving proved settled spans and scheduling worker-thread full-prefix checks for adopted sessions.,
     # ]
-    def reconstruct(self, record):
+    def reconstruct(self, record, *, startup=None):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
         sid = record['host_uuid']
         if sid in self.sessions and record.get('channels') is not None:
             return  # Reconstruction cannot install a second writer in this host.
+        if startup is None:
+            host_startup = getattr(self.host, 'startup', None)
+            startup = isinstance(host_startup, dict) and host_startup.get('reconstruct_ms') is None
+        if startup and not self._needs_startup_reconstruct(record):
+            return  # Already-gone execution stays untouched at start; backfill_tick fills warm ended/pipe.
         self.retract_identity_mismatch(record)
         failed_setup = record.get('state') == 'setup failed' or (
             isinstance(record.get('start_failure'), dict) and not record['start_failure'].get('closed'))
@@ -3965,7 +4270,10 @@ class Runtime:
             self.sessions[sid] = Native(self, record, None, None)
             self.sessions[sid].adopted = False
         self.store.agy_put('execution', sid, record)
-        self.warm[category].append(record['execution_id'])
+        eid = record['execution_id']
+        if eid not in self._warm_seen:
+            self._warm_seen.add(eid)
+            self.warm[category].append(eid)
 
     # @beacon[
     #   id=opc@Runtime.retract_identity_mismatch,
@@ -4012,25 +4320,38 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconcile_owned,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Observe and reconcile over a live or shadow view, never from a read; retain schedule request counts by step and origin generation without latching them, read keyed open calls only for missing hooks, then reconcile delivery, receipts and tasks.,
+    #   comment=Observe and reconcile incrementally over a live or shadow view, never from a read (skipping forgotten tombstones, P4 N1.2); fold only new rows into schedule_scan, Delivery.reconcile, receipts and task_scan, read keyed open calls only for missing hooks, and persist reconciled_through_step.,
     # ]
     def reconcile_owned(self, view):
-        """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2), over ``view`` (a ReconcileView): observe the
-        transcript, union typed schedule requests by step and origin generation without latching them, reconcile
-        delivery, the missing-hook check, receipts and background tasks, save the execution
-        record and, last, mark the source reconciled. Every effect goes through ``view.store``. The context report is
-        not stored here: the card publisher computes it in ``card_body`` (DECISION [ap:MBACWL] item 1). Called at
-        native boundaries (the hook, the prompt response, the bound ``context``, the exit, a fork's source) and by the
-        observer on a shadow view; never from a read. The missing-hook predicate reads only open calls by key.
+        """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2; P2 H3.2), over ``view`` (a ReconcileView):
+        observe the transcript suffix, fold only new rows into schedule_scan, reconcile delivery on new rows and
+        non-terminal results, check keyed open calls for missing hooks, reconcile unsettled receipts and fold new
+        rows into task_scan, save the execution record and, last, mark the source reconciled with its frontier. Every
+        effect goes through ``view.store``. The context report is not stored here: the card publisher computes it in
+        ``card_body`` (DECISION [ap:MBACWL] item 1). Called at native boundaries (the hook, the prompt response, the
+        bound ``context``, the exit, a fork's source) and by the observer on a shadow view; never from a read.
         Answers the observation's continuity; a forgotten execution's tombstone (P4 N1.2) is skipped: None."""
         if view.record.get('forgotten'):
             return None
+        generation = view.record['generation']
+        prev_source = view.store.agy_get('source', view.sid, generation) or {}
+        prev_reconciled_through = prev_source.get('reconciled_through_step')
+        if type(prev_reconciled_through) is not int:
+            prev_reconciled_through = -1
         source = view.transcript.observe(view.hook_reference)
+        observed_before = getattr(view.transcript, '_last_observed_before_step', None)
+        observed_entries = getattr(view.transcript, '_last_observed_entries', None)
+        if observed_entries is not None and observed_before == prev_reconciled_through:
+            new_entries = list(observed_entries)
+        else:
+            new_entries = agy_context.native_entries_range(
+                view.store, view.record, start_step=prev_reconciled_through + 1)
+        new_rows = [entry['normalized'] for entry in new_entries]
+
         scan = view.record.setdefault('schedule_scan', {'requests': {}, 'prefix_through': None, 'live_from': None})
-        sources = {entry['generation']: entry for entry in view.store.agy_records('source', view.sid)
-                   if type(entry.get('generation')) is int}
-        for entry in view.store.agy_records('native', view.sid):
-            if entry.get('generation') != view.record['generation']:
+        sources = None
+        for entry in new_entries:
+            if entry.get('generation') != generation:
                 continue
             row = entry.get('normalized') or {}
             step = row.get('step_index')
@@ -4042,19 +4363,48 @@ class Runtime:
             if boundary.get('established') and scan.get('prefix_through') == boundary.get('source_last_step'):
                 scan['prefix_through'] = boundary['child_start_step'] - 1
             if row.get('type') == 'PLANNER_RESPONSE' and 'schedule' in (row.get('tool_names') or []):
-                origin = _origin_generation(entry.get('origin_generation', entry['generation']), step, sources)
+                origin_gen = entry.get('origin_generation', entry['generation'])
+                if origin_gen > 1 or generation > 1:
+                    if sources is None:
+                        sources = {s['generation']: s for s in view.store.agy_records('source', view.sid)
+                                   if type(s.get('generation')) is int}
+                    origin = _origin_generation(origin_gen, step, sources)
+                else:
+                    origin = origin_gen
                 scan['requests'].setdefault(str(step), origin)
-        view.delivery.reconcile(view.transcript.rows(), source)
+
+        through_step = source.get('last_step') if type(source.get('last_step')) is int else prev_reconciled_through
+        if new_rows:
+            through_step = max(through_step, new_rows[-1]['step_index'])
+        if isinstance(view.delivery, Delivery):
+            awaiting = view.delivery.reconcile(
+                new_rows, source, incremental=True,
+                prev_through_step=prev_reconciled_through,
+                through_step=through_step,
+                prev_source=prev_source,
+            )
+        else:
+            awaiting = view.delivery.reconcile(new_rows, source)
         if any(call and call.get('missing_hook_recorded') and not call.get('native_verified_without_post_hook')
                and call.get('native_status') == 'completed' for call in
                (view.store.agy_get('call', view.sid, identity) for identity in open_workflowy_calls(view))):
             self.missing_hooks(view, 0)
         Native.reconcile_receipts(view)
         Native.reconcile_background_tasks(view)
-        generation = view.record['generation']
         stored = view.store.agy_get('source', view.sid, generation)
-        if stored is not None and stored.get('reconciled') is not True:
-            view.store.agy_put('source', view.sid, {**stored, 'reconciled': True}, generation)
+        if stored is not None:
+            updated = dict(stored)
+            updated['reconciled'] = True
+            if type(stored.get('last_step')) is int:
+                updated['reconciled_through_step'] = max(prev_reconciled_through, stored['last_step'])
+            elif through_step >= 0:
+                updated['reconciled_through_step'] = through_step
+            if awaiting:
+                updated['inline_awaiting_invocation'] = awaiting
+            else:
+                updated.pop('inline_awaiting_invocation', None)
+            if updated != stored:
+                view.store.agy_put('source', view.sid, updated, generation)
         view.save()
         session = self.sessions.get(view.sid)
         if session is not None and session.record is view.record:
@@ -4183,9 +4533,10 @@ class Runtime:
     #   comment=Each lifecycle tick: start publishing at most one persistently marked card (newest write first), and take one bounded step of the kept order: a stray-epoch sweep batch (at start it also finds interrupted builds), or the next step of the one build under way (Store.agy_order_rebuild, at most 500 rows), or a new build for the newest unordered execution. Every card and every order plan or large catch-up is computed in a worker thread over a read-only connection; the loop writes.,
     # ]
     def backfill_tick(self):
-        """One execution at a time (§6 R2, R3): its card, or its kept order, computed in a worker thread and written on
-        the loop, the card only if its version is unchanged, the order in batches of at most ORDER_BATCH rows that
-        catch up at the flip. The loop's part per tick is a few indexed reads and at most one bounded write step."""
+        """One execution at a time (§6 R2, R3) plus a 20 ms warm-list backfill slice (P2 H3.3): its card, or its
+        kept order, computed in a worker thread and written on the loop, the card only if its version is unchanged,
+        the order in batches of at most ORDER_BATCH rows that catch up at the flip."""
+        self._warm_backfill_slice()
         if self.card_pool is None:
             return
         self.order_tick()
@@ -4485,9 +4836,29 @@ class Runtime:
                     self.store.agy_put('call', sid, prior, call.get('id'))
                     open_workflowy_calls(session, prior)
                 elif event == 'PreInvocation':
-                    admitted = bool(session.record.get('active_response')) or any(
-                        receipt.get('generation') == generation and receipt.get('admitted')
-                        and not receipt.get('responded') for receipt in self.store.agy_records('receipt', sid))
+                    admitted = bool(session.record.get('active_response'))
+                    if not admitted:
+                        for mid in (*(session.record.get('pending_inputs') or ()),
+                                    *(session.record.get('pending_message_uuids') or ())):
+                            cand = self.store.agy_get('receipt', sid, mid) if isinstance(mid, str) else None
+                            if (cand is not None and cand.get('generation') == generation
+                                    and cand.get('admitted') and not cand.get('responded')):
+                                admitted = True
+                                break
+                    if not admitted:
+                        db = getattr(self.store, 'db', None)
+                        if db is not None:
+                            admitted = db.execute(
+                                "SELECT 1 FROM agy_records WHERE kind='receipt' AND host_uuid=? "
+                                "AND json_extract(body,'$.generation')=? "
+                                "AND json_extract(body,'$.admitted')=1 "
+                                "AND COALESCE(json_extract(body,'$.responded'),0)=0 LIMIT 1",
+                                (sid, generation),
+                            ).fetchone() is not None
+                        else:
+                            admitted = any(
+                                receipt.get('generation') == generation and receipt.get('admitted')
+                                and not receipt.get('responded') for receipt in self.store.agy_records('receipt', sid))
                     session.record.update(own_turn='running', fully_idle=None, fully_idle_step=None,
                                           turn_started_by='input' if admitted else 'runtime',
                                           turned_generation=generation)
@@ -4762,8 +5133,14 @@ class Runtime:
                     store.agy_put('call', session.sid, call, call['tool_call_id'])
             elif status == 'completed':
                 step = call.get('native_step_index')
-                rows = agy_reads.native_rows_range(store, session.record,
-                                                  start_step=step if type(step) is int else 0)
+                src = store.agy_get('source', session.sid, session.record['generation']) or {}
+                attached = type(src.get('attached_from_generation')) is int
+                attach_step = (src.get('attached_prior_last_step')
+                               if type(src.get('attached_prior_last_step')) is int else None)
+                rows = agy_context.native_rows_range(
+                    store, session.record,
+                    start_step=step if type(step) is int else 0,
+                    include_prior_generations=attached, attach_prior_last_step=attach_step)
                 if rows and session.delivery.verify_without_post_hook(
                         call, rows, cursor, existing_result_id=call.get('missing_hook_result_id')):
                     call['native_verified_without_post_hook'] = True
@@ -4913,11 +5290,56 @@ class Runtime:
             self.setup_tasks[host_uuid] = asyncio.create_task(session.setup())
             return await self.answer_state(record['execution_id'])
 
+    async def _ensure_order_ready(self, sid: str):
+        """Build an unordered execution's kept order via worker-thread compute_order before admitting new input."""
+        ordered, epoch, _ = agy_reads.order_state(self.store.db, sid)
+        if ordered == 1 and epoch:
+            return
+        if self.order.host == sid and self.order.task is not None:
+            task, self.order.task = self.order.task, None
+            try:
+                kind, result = await task
+                if not (kind == 'plan' and result is None):
+                    self.store.agy_order_rebuild(sid, **{kind: result})
+            except Exception:
+                self.store.order_builds.pop(sid, None)
+
+        async def compute(kind: str, mark: int):
+            if self.card_pool is not None:
+                return await asyncio.get_running_loop().run_in_executor(
+                    self.card_pool, self.compute_order, sid, kind, mark)
+            return await asyncio.to_thread(self.compute_order, sid, kind, mark)
+
+        if sid in self.store.order_builds:
+            state = self.store.agy_order_rebuild(sid)
+        else:
+            _, plan = await compute('plan', 0)
+            if plan is None:
+                return
+            state = self.store.agy_order_rebuild(sid, plan=plan)
+        while state not in ('flipped', 'idle'):
+            if state == 'building':
+                await asyncio.sleep(0)
+                state = self.store.agy_order_rebuild(sid)
+            elif state == 'delta':
+                build = self.store.order_builds.get(sid)
+                _, delta = await compute('delta', build.mark if build is not None else 0)
+                state = self.store.agy_order_rebuild(sid, delta=delta)
+            elif state == 'refused':
+                _, plan = await compute('plan', 0)
+                if plan is None:
+                    break
+                state = self.store.agy_order_rebuild(sid, plan=plan)
+            else:
+                break
+        if self.order.host == sid:
+            self.order.host = None
+
     # @beacon[
     #   id=opc@agy_attach,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Refuse a forgotten execution with code forgotten (P4 N1.2) and admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: retain the prior generation's account, close and release proof, reconcile history without replaying input, create the new frontend and binding, and scan retained schedule prefixes in a worker thread.,
+    #   comment=Refuse a forgotten execution with code forgotten (P4 N1.2) and admit through admit_generation against the session's account stamp before writing anything, then resume or load an ended conversation after checked owner absence: build any owed kept order and verify the prior committed prefix in a worker thread, retain the prior generation's account, close and release proof, reconcile history on the increment without replaying native rows, create the new frontend and binding, and scan retained schedule prefixes off the loop.,
     # ]
     async def _attach(self, *, mode: str, execution_id, model=None, effort=None):
         from .host import owner_lock
@@ -4945,6 +5367,29 @@ class Runtime:
             prior_gen = record['generation']
             prior_account = copy.deepcopy(_session_account_stamp(record, mode=mode))
             new_gen = prior_gen + 1
+            # P2 H3.3: build any owed kept order and verify the prior prefix off the event loop before attaching.
+            await self._ensure_order_ready(sid)
+            prior_source = self.store.agy_get('source', sid, prior_gen) or {}
+            prior_offset = prior_source.get('offset', 0) if type(prior_source.get('offset')) is int else 0
+            tpath = prior_source.get('path') or (record.get('last_hook_reference') or {}).get('transcriptPath')
+            aroot = prior_source.get('artifact_root') or (record.get('last_hook_reference') or {}).get('artifactDirectoryPath')
+            prefix_verification = None
+            if (not prior_source.get('continuity_lost')
+                    and isinstance(tpath, str) and tpath and isinstance(aroot, str) and aroot):
+                capture_segments = None
+                if prior_offset > 0 and prior_source.get('prefix_sha256') is None:
+                    sources = {s['generation']: s for s in self.store.agy_records('source', sid)
+                               if type(s.get('generation')) is int}
+                    capture_segments = agy_context.capture_chain_for(
+                        sources, prior_gen, prior_offset, run_dir=record.get('run_dir'))
+                prefix_verification = await asyncio.to_thread(
+                    agy_context.verify_full_prefix,
+                    tpath, prior_offset,
+                    expected_sha256=prior_source.get('prefix_sha256'),
+                    expected_tail_sha256=prior_source.get('tail_sha256'),
+                    expected_file_id=prior_source.get('file_identity'),
+                    capture_segments=capture_segments,
+                )
             history = list(record.get('generation_history') or [])
             history.append({
                 'generation': prior_gen,
@@ -5002,7 +5447,10 @@ class Runtime:
                 snapshots=snapshots,
             )
             self.store.agy_put('execution', sid, record)
-            reconciled = reconcile_history_on_attach(self.store, record, prior_gen, new_gen, mode=mode)
+            reconciled = reconcile_history_on_attach(
+                self.store, record, prior_gen, new_gen, mode=mode,
+                prefix_verification=prefix_verification,
+            )
             record['attach_reconciliation'] = {
                 'mode': mode,
                 'prior_generation': prior_gen,

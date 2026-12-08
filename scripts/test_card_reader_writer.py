@@ -180,25 +180,28 @@ def test_reader_adds_writer_after_the_durability_fence(tmp_path, monkeypatch):
     reads = reader._Reads(root, {'core_page_fd': page.fd})
     try:
         page.write()
-        monkeypatch.setattr(syncer, 'reader_fence', lambda *args: 42)
-
-        def waited(store, fence):
-            assert fence == 42 and not reads.db.in_transaction
-            page.write(tick_mono_ns=time.monotonic_ns() - 10_100_000_000)
-
-        monkeypatch.setattr(syncer, 'wait_fence', waited)
-        response = reads.answer({'method': 'antigravity', 'params': {
-            'operation': 'card', 'execution_id': facts['on_socket'][0]['execution_id']}})
-        assert response['ok'], response
-        body = response['result']['card']
+        fake_fence = ('run-42', (1, 4096, b'\x00' * 8))
+        monkeypatch.setattr(syncer, 'reader_fence', lambda *args: fake_fence)
+        card_packet = {'method': 'antigravity', 'params': {
+            'operation': 'card', 'execution_id': facts['on_socket'][0]['execution_id']}}
+        response, fence = reads.answer(card_packet, with_fence=True)
+        assert response['ok'] and fence == fake_fence and not reads.db.in_transaction
+        assert 'writer' not in response['result']['card']
+        assert 'writer' not in response['result']['card']['card1']
+        # Core stalls after the worker answered and before the Reader front releases the fence (part 1 R8).
+        page.write(tick_mono_ns=time.monotonic_ns() - 10_100_000_000)
+        decorated = reader.decorate_writer(page, card_packet, response['result'])
+        body = decorated['card']
         assert body['writer']['stalled'] is True
         assert body['card1']['writer'] == body['writer']
-        adapted = sc.from_neon_body(body, version=response['result']['version'],
-                                   card_version=response['result']['card_version'], card_pending=False,
-                                   store_identity=response['result']['store'])
+        adapted = sc.from_neon_body(body, version=decorated['version'],
+                                   card_version=decorated['card_version'], card_pending=False,
+                                   store_identity=decorated['store'])
         assert adapted['writer']['stalled'] is True and sc.phase(adapted) == 'unknown'
-        empty = reads.answer({'method': 'antigravity', 'params': {
-            'operation': 'changes', 'since': facts['version']}})['result']
+        changes_packet = {'method': 'antigravity', 'params': {'operation': 'changes', 'since': facts['version']}}
+        empty_resp, empty_fence = reads.answer(changes_packet, with_fence=True)
+        assert empty_resp['ok'] and empty_fence == fake_fence and 'writer' not in empty_resp['result']
+        empty = reader.decorate_writer(page, changes_packet, empty_resp['result'])
         assert empty['rows'] == [] and empty['writer']['stalled'] is True
     finally:
         reads.db.close()

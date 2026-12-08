@@ -18,7 +18,7 @@ flowchart TB
     CoreAccept["Core FrontDoor.listen / take / route"]
     Core["Host.connection → Host.dispatch<br/>one asyncio loop; sole host Store writer"]
     Forker["reader.fork_parent<br/>forked before Host opens Store or starts threads<br/>fixed startup modules; owns child pidfds"]
-    Front["claude-reader<br/>reader._Reader<br/>queue, held callers and nonblocking reply sender"]
+    Front["claude-reader<br/>reader._Reader<br/>queue, held callers, bounded fenced answers (FENCED_MAX=128)<br/>and nonblocking reply sender; stamps post-fence CorePage writer age (R8)"]
     Query["Four claude-rq workers by default<br/>reader._WorkerProcess<br/>one interpreter and read-only connection each"]
     Bulk["One claude-rbulk worker<br/>inventory by all; Neon changes from 0"]
     Catalog["Committed Claude cards and catalog_meta<br/>cards.derive adds card_writer.claude_card as card1<br/>CARD_FORMAT 3: one background restage"]
@@ -47,13 +47,15 @@ flowchart TB
     AgyReads --> DB
     Bulk --> Catalog
     Core -->|"serve creates; measure_loop_lag writes each wake"| Tick
-    Tick -.->|"descriptor handed at child spawn; age read after durability fence"| Query
+    Tick -.->|"descriptor handed at child spawn; unfenced age read in worker"| Query
+    Tick -.->|"post-fence age stamped on fenced card/changes release (R8)"| Front
     Tick -.-> Bulk
     Core --> Native
     Core --> Neon
     Core --> DB
     DB -->|"record hook in the same transaction"| Catalog
     Core --> Sync
+    Sync -.->|"published boundary releases fenced answers via fence_covered (R8)"| Front
     Core --> Projector
     Forker -.-> Door
     Forker -.-> Front
@@ -72,13 +74,19 @@ The Reader switch is stored in `catalog_meta.reader`, defaulting to off;
 An in-process Host without a fork parent has no Reader service.
 
 `Host.serve` creates `reader.CorePage` before starting the attached parts.
-Its descriptor reaches every Reader child, including a replacement child,
-through the fork parent's descriptor handoff. `Host.measure_loop_lag` writes
-the page at every one-second wake; it writes no store row. Query and bulk
-workers compute `writer.tick_age_ms` from the shared monotonic stamp only
-after their durability fence. Host card writers are stalled above 10,000 ms;
-the `session_card` store-kind table also defines the engine's 30,000 ms bound.
-A Reader never asks or waits for the core to supply that age.
+Its descriptor reaches every Reader child, including the Reader front and any
+replacement child, through the fork parent's descriptor handoff.
+`Host.measure_loop_lag` writes the page at every one-second wake; it writes no
+store row. Unfenced answers stamp `writer.tick_age_ms` in the worker via shared
+`reader.decorate_writer`; fenced writer-age carriers (`session`, and
+`antigravity` `card`/`changes`/`select`/`list`, including unchanged held
+`changes` deadline answers) leave `writer` unstamped in the worker so the
+Reader front (`_Reader`, mapping `core_page_fd` read-only via `CorePage`)
+stamps post-fence `writer` via `decorate_writer` immediately after
+`syncer.fence_covered` releases the entry (part 1 R8). Host card writers are
+stalled above 10,000 ms; the `session_card` store-kind table also defines the
+engine's 30,000 ms bound. A Reader never asks or waits for the core to supply
+that age.
 
 Card answers carrying `card1` gain `writer` on the body and on `card1`.
 Every `changes` answer also carries top-level `writer`, including empty and
@@ -86,8 +94,8 @@ held-deadline answers. The stored card remains unchanged. Filtered Neon
 `list` rows are state projections without `card1` and gain neither key;
 callers needing the lifecycle card read `card`. The stored-form adapters
 preserve answer-time age, so `session_card.phase` reads a stalled card
-`unknown`. The Neon legacy phase switch is a separate H2 activation piece
-([ap:W43TUI]), not part of the additive H1 landing.
+`unknown`. Neon's `work_status` reads its `phase` directly from
+`session_card.phase(neon_card(...))` (H2).
 
 ## Exact routing, not a generic read/write split
 
@@ -119,7 +127,8 @@ With the Reader off, `Host.dispatch` awaits `Runtime.dispatch` for every
 `antigravity` operation, and its stored reads run `agy_reads.answer` on the core
 connection: the same function, so the same bytes, but on the loop. A Neon
 `receipt` or `state` the Reader answers takes the durability fence Claude's
-`receipt` takes (`syncer.reader_fence`, `wait_fence`). Bounds are
+`receipt` takes (`syncer.reader_fence` in the worker, held in the Reader front
+until non-blocking `syncer.fence_covered` releases it; part 1 R8). Bounds are
 `agy_reads.answer`'s own: `limit` and the id lists at most 200
 (`limit_too_large`); `changes`, `select`, `list`, `events` and `export_original`
 apply the 1 MiB page rule with at least one whole row. Continue by `next_after`,
@@ -145,7 +154,7 @@ per-verb CPU or wall-time deadline in `Host.dispatch`.
 | Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` drives `close_task.release_tick` on both runtimes, `Host.maintain_working_store`, bounded Neon backfill/observer ticks, and `collector.Collector.tick()` (card-change and deadline judgements over Claude and Neon, capped at 16 judgements/tick and 4 closes in flight, zero observing calls; no 180 s sweep). Card computation belongs to the separate publisher. |
 | Working-store maintenance | `Host.maintain_working_store` runs a cooperative 20 ms / 250-entry slice per 1 s `lifecycle_tick` on the core loop: fetches 61,440 B `SOCK_SEQPACKET` candidate/legacy pages from the Projector link in file mode (or scans inline), deletes obsolete legacy sets, retires closed-stream deltas (`Store.retire_stream_batch`), collects inline `row_parts`, and runs `Store.reclaim_pages(64)`. Batches use deferred durability under group sync (one `Syncer.durable()` fence per file-mode pass); individual SQLite/raw slices remain synchronous on the core thread. |
 | Forget | `Host.run_forgets` deletes up to 2,000 rows per batch across `FORGET_TABLES` (including `working_store`) with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. Individual database work is still synchronous. |
-| Durability | Inline mode syncs synchronously. Group mode defers Neon record, offset and retained-raw writes to the existing `Syncer` round; spawn, prompt frames, ACP close and hook responses await durability. Acceptance reads end their snapshot before the shared fence waits. See [opc-host-store.md](opc-host-store.md), [opc-rows.md](opc-rows.md) and the host manual. |
+| Durability | Inline mode syncs synchronously. Group mode defers Neon record, offset and retained-raw writes to the existing `Syncer` round; spawn, prompt frames, ACP close and hook responses await durability. Acceptance reads end their snapshot and return their fence immediately to the Reader front, which holds fenced answers (bounded by `FENCED_MAX`) until `syncer.fence_covered` releases them (part 1 R8). See [opc-host-store.md](opc-host-store.md), [opc-rows.md](opc-rows.md) and the host manual. |
 
 These are code budgets and cadences, not measured latency guarantees.
 External observations must name the answering host's startup commit and their
@@ -180,11 +189,20 @@ Startup waits at most 5 s for Reader readiness,
 then the host serves regardless. The door waits at most 1 s for an incomplete
 first packet before handing it to the core.
 
-Under group sync, receipt-bearing reads can wait after their read snapshot
-ends for the published durability boundary. This is a separate wait from the
-SQLite statement budget (`syncer.reader_fence`, `wait_fence`).
-Neon answers use that same fence: an unwritten receipt, or a state/card/inventory
-row carrying a pending input, waits for the round. Held Neon changes pass it too.
+Under group sync, receipt-bearing reads capture their durability fence inside
+the read snapshot (`syncer.reader_fence`) and return immediately to the Reader
+front so the query worker stays free for unrelated reads (part 1 R8). The front
+holds fenced answers in its own set beside held callers (outside `HELD_MAX`,
+bounded by `FENCED_MAX=128`, answering `busy` on overflow without reporting an
+admission; no timer releases a fenced answer; disconnects drop and decrement
+`fenced`; reported in `health.reader.fenced` with count and oldest age). On
+each wake and every 1 ms while any fenced answer is held, one shared
+`syncer.fence_covered` check reads the 128-byte published boundary (plus `-shm`
+only while any fence position is unknown, and `meta.sync_run` at most every
+50 ms with zero busy timeout on the watcher connection). Neon answers use that
+same fence: an unwritten receipt, or a state/card/inventory row carrying a
+pending input, waits in the front for the round; held `changes` whose re-query
+is fenced moves from `held` to `fenced` and counts once.
 
 At core EOF the fork parent kills its exact door children immediately, gives
 its other exact children 2 s to end, then reaps them; it never signals a native
@@ -198,7 +216,7 @@ channels have a different lifetime.
 | `metrics.VerbCounters` via `Host.connection` | Parsed core request through written reply: counts, errors/lost replies, total/max latency, latency buckets and reply bytes, per method (`verbs`), per operation (`verbs_by_operation`) and per caller label (`verbs_by_caller`; P1 [ap:NQ6Z23] §5.2). It includes await time; it is not core CPU time and excludes requests routed before the timer starts. |
 | `metrics.StepRecorder` | Individual event-loop callbacks holding the thread at least 50 ms, coroutine/verb/operation/caller and peer-pid attribution and busy fraction. It is not a complete end-to-end request trace. |
 | `Host.measure_loop_lag` | Loop scheduling delay sampled independently; load/startup evidence is exposed by `Host.load_health`. Each wake also writes the memory-only `CorePage` that Readers use for card writer age. |
-| `reader.ReaderLink.health`, `DoorLink` | Reader handoffs, refusals, queues, held/running/sending work, process RSS/CPU, door `to_core` / `to_reader`, stage histograms, and the Reader's answers per operation and per caller (`health.reader.verbs_by_operation`, `verbs_by_caller`: the core's fields and keys, every front since the core started; a held request is timed from its last look). These calls do not enter the core verb timer. |
+| `reader.ReaderLink.health`, `DoorLink` | Reader handoffs, refusals, queues, held/fenced/running/sending work (`health.reader.fenced` count, peak and oldest age), process RSS/CPU, door `to_core` / `to_reader`, stage histograms, and the Reader's answers per operation and per caller (`health.reader.verbs_by_operation`, `verbs_by_caller`: the core's fields and keys, every front since the core started; a held request is timed from its last look). These calls do not enter the core verb timer. |
 | `call_timing.CallTimings.observe` | Native model-call send/first-token/last-token clocks, with late-read qualification. This is not the host IPC latency meter. |
 | `collector.Collector.health` / `measure_lifecycle_memory` | `health.lifecycle` summarizes resident counts by class, `past_grace` (`count`, `by_class`, `without_item`), `causes_open`, `oldest_cause_age_s`, `closes_in_flight`, `close_stuck`, `defunct_children`, `deadlines` and `judged_last_minute` from the collector's in-memory index with zero store reads; `health` with `lifecycle_memory: true` computes `/proc/*/smaps_rollup` RSS/PSS per class and over past-grace sessions in a worker thread. |
 | `metrics.render`, `render_reader`; `scripts/oc_claude.py:main` | `oc.sh claude health` presents the above counters; `--json` retains the underlying fields. Health capability flags do not certify native work, collection or feature acceptance. |

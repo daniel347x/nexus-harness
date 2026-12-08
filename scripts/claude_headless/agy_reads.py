@@ -34,7 +34,7 @@ PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND = 'prefix_ambiguous', 'prefix_not_found'  # `
 # §5.8's byte rule, in this module only: a multi-row page stops before 1 MiB (its envelope's keys inside it), with at
 # least one row; a single record (state, card, receipt, an event row) is answered whole, at the size its writer gave it.
 PAGE_BYTES = (1 << 20) - 4096
-# Worst-case bytes reader._Reads.with_writer appends after agy_reads.answer: one `,"writer":{...}` from
+# Worst-case bytes reader.decorate_writer appends after agy_reads.answer: one `,"writer":{...}` from
 # CorePage.writer() on the top-level `changes` reply, and two (outer `row['writer']` and nested
 # `row['card1']['writer']`) on every row carrying a dict `card1` (`changes`, `select`, `list`).
 _WRITER_BYTES = len(json.dumps(
@@ -1449,13 +1449,13 @@ def _encoded(row):
 
 
 def _writer_bytes(row):
-    """Worst-case bytes ``reader._Reads.with_writer`` adds to one row carrying a dict ``card1``."""
+    """Worst-case bytes ``reader.decorate_writer`` adds to one row carrying a dict ``card1``."""
     return _CARD1_WRITER_BYTES if isinstance(row, dict) and isinstance(row.get('card1'), dict) else 0
 
 
 def _page(entries, build, limit, *, budget=PAGE_BYTES, writer_rows=False):
     """§5.8's bound on a multi-row page: rows built from ``entries`` in order (``build`` answers None for an entry that
-    names no row), at most ``limit`` of them and ``budget`` of encoded rows (reserving ``reader._Reads.with_writer``
+    names no row), at most ``limit`` of them and ``budget`` of encoded rows (reserving ``reader.decorate_writer``
     per-row overhead when ``writer_rows`` is true), at least one (a row larger than the bound is a page by itself,
     whole). Answers the rows and whether entries remain after them."""
     rows, size = [], 0
