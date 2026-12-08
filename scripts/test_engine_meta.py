@@ -124,6 +124,60 @@ def test_w1_fresh_program_does_not_reuse_an_absent_indexed_holder():
     assert current.tenures[-1]["lifecycle_state"] == "ended"
     assert meta.program(P, index_only=True).conductor["session"] == C1
 
+
+def test_k1_shared_card_fixture_forwards_optional_latch():
+    from fixtures.w1_fixtures import make_card1
+    latch = {"decider": {"kind": "manager", "ref": None, "attested": True},
+             "generation": 1, "mode": "forced", "at": T0}
+    assert make_card1("agy-one", operator_force_closed=latch)["operator_force_closed"] == latch
+    assert "operator_force_closed" not in make_card1("agy-one")
+
+
+def test_k1_session_state_latch_is_after_unknown_and_before_other_endings():
+    from fixtures.w1_fixtures import make_card1
+    latch = {"decider": {"kind": "dan", "ref": None, "attested": True},
+             "generation": 1, "mode": "forced", "at": T0}
+    card1 = {**make_card1("agy-one", forgotten=True), "operator_force_closed": latch}
+    assert rules.session_state(card1, archived=True) == ("ended", "force_closed")
+    assert rules.session_state(card1, fresh_socket_gone=True) == ("ended", "fresh_socket_gone")
+    unknown = {**make_card1("agy-one", phase="unknown"), "operator_force_closed": latch}
+    assert rules.session_state(unknown) == (None, None)
+    assert rules.session_state({**card1, "format": "card/old"}) == (None, None)
+
+
+@pytest.mark.parametrize("kind", ["dan", "manager"])
+@pytest.mark.parametrize("close_decider", [None, "different"])
+@pytest.mark.parametrize("owner_gone", [False, True])
+def test_k1_lifecycle_latch_decider_and_explicit_reopen(kind, close_decider, owner_gone):
+    from engine.meta import _lifecycle
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    sid = "agy-00000000-0000-4000-8000-000000000001"
+    decider = {"kind": kind, "ref": "operator request", "attested": True}
+    other = {"kind": "manager" if kind == "dan" else "dan", "ref": None, "attested": False}
+    card1 = make_card1(sid, owner_gone=owner_gone, decider=other if close_decider else None)
+    card1["operator_force_closed"] = {"decider": decider, "generation": 1, "mode": "forced", "at": T0 - 1}
+    row = {"id": sid, "backend": "antigravity", "facts": {"card1": card1}}
+    ended = _lifecycle(row, now=T0)
+    assert (ended["state"], ended["end_reason"], ended["decider"]) == ("ended", "force_closed", decider)
+    assert ended["ended_at"] == T0
+    unchanged = _lifecycle(row, prior=ended, now=T0 + 1)
+    assert unchanged["ended_at"] == unchanged["state_at"] == T0
+    store = make_meta_store(sessions=[row])
+    meta = Meta(store, feeds={})
+    assert meta.holder_live(sid) is False and meta._live([sid])(sid) is False
+    view = meta.session(sid, index_only=True)
+    assert (view.lifecycle_state, view.end_reason, view.decider) == ("ended", "force_closed", decider)
+    history = [{"operator_force_closed": card1.pop("operator_force_closed")}]
+    card1["close"]["decider"] = None  # The new generation has no inherited close decision.
+    reopened = _lifecycle(row, prior=ended, now=T0 + 2)
+    assert reopened["state"] == ("closed" if owner_gone else "open")
+    assert reopened["ended_at"] is reopened["end_reason"] is None
+    assert reopened["decider"] == ({"kind": "unknown", "ref": None, "attested": False} if owner_gone else None)
+    assert history[-1]["operator_force_closed"]["decider"] == decider
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [reopened])
+    assert meta.holder_live(sid) is True and meta._live([sid])(sid) is True
+
 P = "[ap:PROG01]"
 C1, C2 = "cc-11111111-0000-0000-0000-000000000001", "cc-22222222-0000-0000-0000-000000000002"
 W1, H1 = "cc-33333333-0000-0000-0000-000000000003", "cc-44444444-0000-0000-0000-000000000004"

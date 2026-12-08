@@ -1024,3 +1024,96 @@ def test_legacy_card_without_unconsumed_inputs_fails_closed():
     assert built['episode']['consumed'] is False
     assert sc.may_send(built, only_if_idle=True)['code'] == 'pending_input'
     assert sc.may_send(built, only_if_idle=True, bg_prompt_supported=True)['code'] == 'pending_input'
+
+
+def test_k1_card_latch_shape_is_optional_validated_and_independent():
+    latch = {'decider': sc.decider('dan', 'operator request', attested=True),
+             'generation': 7, 'mode': 'forced', 'at': 1796610001.0}
+    built = neon_card(operator_force_closed=latch)
+    assert built['operator_force_closed'] == latch
+    assert built['operator_force_closed'] is not latch
+    assert built['operator_force_closed']['decider'] is not latch['decider']
+    assert 'operator_force_closed' not in neon_card()
+    defaulted = neon_card(operator_force_closed={'generation': None, 'at': float('nan')})
+    assert defaulted['operator_force_closed'] == {'decider': None, 'generation': None, 'mode': 'forced', 'at': None}
+    assert 'operator_force_closed' in sc.SEND_CODES and 'force_closed' not in sc.SEND_CODES
+    for bad in ([], True, 'closed', {'generation': True}, {'generation': '7'}, {'generation': 7.0},
+                {'mode': 'manual'}, {'decider': 'dan'}, {'decider': {'kind': 'unreviewed'}}):
+        with pytest.raises(ValueError):
+            neon_card(operator_force_closed=bad)
+
+
+@pytest.mark.parametrize('kind', ['dan', 'manager'])
+@pytest.mark.parametrize('owner', ['owned', 'gone'])
+def test_k1_neon_latch_projection_roundtrip_and_explicit_reopen(kind, owner):
+    latch = {'decider': sc.decider(kind, 'operator request', attested=True),
+             'generation': 1, 'mode': 'forced', 'at': 1796610001.0}
+    record = execution(
+        execution_id=AGY, owner=owner, last_input_uuid=MID, turned_generation=1,
+        account={'identity': 'fixture identity', 'label': 'neon:fixture'},
+        process_witness=WITNESS, run_dir=PROVED['run_dir'], owner_evidence=copy.deepcopy(PROVED),
+        operator_force_closed=copy.deepcopy(latch), close={'state': 'none'},
+        unconsumed_inputs=[], generation_history=[])
+    before = copy.deepcopy(record)
+    built = card_writer.neon_card(record, source={}, delivery=delivery())
+    assert built.get('operator_force_closed') == latch
+    assert 'operator_force_closed' not in built['close'] and record == before
+    unlatched = {k: v for k, v in record.items() if k != 'operator_force_closed'}
+    plain = card_writer.neon_card(unlatched, source={}, delivery=delivery())
+    assert set(built) == set(plain) | {'operator_force_closed'}
+    assert 'operator_force_closed' not in plain
+    assert 'operator_force_closed' not in card_writer.neon_card(
+        {**unlatched, 'operator_force_closed': {}}, source={}, delivery=delivery())
+    assert built['close'] == plain['close']
+    assert (sc.phase(built), sc.settled(built), sc.may_close(built, mode='operator')) == (
+        sc.phase(plain), sc.settled(plain), sc.may_close(plain, mode='operator'))
+    body = {'id': AGY, 'card1': built}
+    current = sc.from_neon_body(body, version=12, card_version=12, card_pending=False, store_identity='fixture')
+    assert current['operator_force_closed'] == latch
+    for pending, version in ((False, 11), (True, None)):
+        behind = sc.from_neon_body(body, version=12, card_version=version,
+                                   card_pending=pending, store_identity='fixture')
+        assert sc.phase(behind) == 'unknown' and sc.may_send(behind)['code'] == 'unknown'
+        assert 'operator_force_closed' not in behind
+    assert sc.from_claude_row(_claude_row(built), store_identity='fixture')['operator_force_closed'] == latch
+    assert sc.from_meta_row({'id': AGY, 'facts': {'card1': built}},
+                            index_identity='fixture')['operator_force_closed'] == latch
+    # The explicit host reopen archives the latch; history alone must not keep a new card force-closed.
+    record['generation_history'].append({'generation': 1, 'operator_force_closed': record.pop('operator_force_closed')})
+    reopened = card_writer.neon_card(record, source={}, delivery=delivery())
+    assert 'operator_force_closed' not in reopened
+    assert record['generation_history'][-1]['operator_force_closed'] == latch
+    assert sc.may_send(reopened) == {'ok': True, 'code': None, 'resume': owner == 'gone'}
+
+
+@pytest.mark.parametrize('only_if_idle', [True, False])
+@pytest.mark.parametrize('process_state', ['alive', 'absent'])
+def test_k1_may_send_refuses_force_closed_without_resume(only_if_idle, process_state):
+    built = neon_card(process={'state': process_state})
+    built['operator_force_closed'] = {'decider': sc.decider('dan'), 'generation': 1, 'mode': 'forced', 'at': 1.0}
+    before = copy.deepcopy(built)
+    assert sc.may_send(built, only_if_idle=only_if_idle) == {
+        'ok': False, 'code': 'operator_force_closed', 'resume': False}
+    assert built == before
+
+
+def test_k1_pending_message_mirror_dedup_preserves_fail_closed():
+    record = execution(
+        last_input_uuid=MID, turned_generation=1, own_turn='idle', fully_idle=False, wake_pending=False,
+        active_response='background RPC', pending_inputs=[MID], pending_message_uuids=[MID], unconsumed_inputs=[],
+        tasks={'coverage': 'complete', 'items': [{'id': 'background task', 'generation': 1, 'state': 'running'}]})
+    before = copy.deepcopy(record)
+    built = card_writer.neon_card(record, source={})
+    assert built['work']['pending_inputs'] == 1
+    assert built['work']['unconsumed_inputs'] == 0 and built['episode']['consumed'] is True
+    assert sc.may_send(built, bg_prompt_supported=True) == {'ok': True, 'code': None, 'resume': False}
+    assert sc.may_send(built, bg_prompt_supported=False)['code'] == 'bg_rpc_open'
+    cases = [{**record, 'unconsumed_inputs': [MID]},
+             {**record, 'pending_message_uuids': [MID, 'unmirrored UUID']},
+             {k: v for k, v in record.items() if k != 'unconsumed_inputs'}]
+    for raw in cases:
+        blocked = card_writer.neon_card(raw, source={})
+        assert blocked['work']['unconsumed_inputs'] == 1 and blocked['episode']['consumed'] is False
+        assert sc.may_send(blocked, bg_prompt_supported=True) == {
+            'ok': False, 'code': 'pending_input', 'resume': False}
+    assert record == before

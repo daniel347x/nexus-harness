@@ -10,9 +10,9 @@ T0 = 1_800_000_000.0
 
 def make_card1(sid, *, runtime=None, phase="done", lifetime_class="job", process_state="alive",
                owner_gone=False, occupied=False, archived=False, forgotten=False, close_state=None,
-               decider=None, program=None, socket=None, parent=None, role=None, labels=None, version=1,
+               decider=None, operator_force_closed=None, program=None, socket=None, parent=None, role=None, labels=None, version=1,
                updated_at=T0) -> dict:
-    """A constructor-valid card for every runtime and phase; no host or network dependency."""
+    """A constructor-valid card for every runtime and phase, with an optional force-close latch; no host I/O."""
     runtime = runtime or {"claude": "claude", "antigravity": "neon", "opencode": "opencode"}[rules.backend_of(sid)]
     labels = dict(labels or {})
     labels.update({k: v for k, v in {"program": program, "socket": socket, "parent_seat": parent,
@@ -44,6 +44,7 @@ def make_card1(sid, *, runtime=None, phase="done", lifetime_class="job", process
                                                  "closed_at": updated_at if close_state == "closed" else None,
                                                  "decider": decider},
         forgotten={"at": updated_at, "decider": decider} if forgotten or phase == "gone" else None,
+        operator_force_closed=operator_force_closed,
         store={"kind": {"claude": "host_claude", "neon": "host_neon", "opencode": "engine"}[runtime],
                "identity": "w1-fixture"}, version=version, updated_at=updated_at)
     if archived:

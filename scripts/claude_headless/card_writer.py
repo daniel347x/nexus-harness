@@ -212,7 +212,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon from stored execution and source (zero DB reads): emits additive episode.consumed and work.unconsumed_inputs (fail-closed on pre-H4 records, P2 rev 2.7), multi-RPC active_responses, turn.state from own_turn alone, stamped account, positive end_turn outcomes, shared never_turned_record guard, permanent-over-transient observation_pending, absence proof, release, schedule coverage, and delivery faults.,
+#   comment=The one writer of card/1 for Neon from stored execution and source (zero DB reads): projects the full optional operator_force_closed latch without changing close; deduplicates only mirrored pending UUIDs for episode.consumed and work.unconsumed_inputs (pre-H4 and unmirrored inputs fail closed); preserves multi-RPC, own-turn, account, outcome, observation, absence, release, schedule and delivery facts.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5, rev 2.6), never observe, reconcile or decide a phase.
@@ -227,7 +227,7 @@ def neon_card(record, *, source, delivery=None):
     in ``unknown``. Schedule coverage also reads the scan's lost-generation list; the prefix must cover the live
     boundary with no lost capture. Host terminal task states map to ended; all other host statuses map to running,
     preserving ended entries, end reasons and coverage. The constructors own the shape, list caps and defaults; this
-    writer only maps the host's facts."""
+    writer only maps facts, including the full optional force-close latch and consumed-input UUID mirror dedup."""
     from .antigravity import _TERMINAL_TASK_STATES, _is_current_turn_result, never_turned_record, terminal_error
 
     source = source if isinstance(source, dict) else {}
@@ -270,7 +270,9 @@ def neon_card(record, *, source, delivery=None):
                                   *(record.get('pending_message_uuids') or ())]))
     raw_unconsumed = record.get('unconsumed_inputs')
     if isinstance(raw_unconsumed, list):
-        unconsumed = list(dict.fromkeys([*raw_unconsumed, *(record.get('pending_message_uuids') or ())]))
+        pending_set = set(record.get('pending_inputs') or ())
+        extra_pending = [mid for mid in (record.get('pending_message_uuids') or ()) if mid not in pending_set]
+        unconsumed = list(dict.fromkeys([*raw_unconsumed, *extra_pending]))
         unconsumed_count = len(unconsumed)
         episode_consumed = (unconsumed_count == 0)
     else:
@@ -384,7 +386,7 @@ def neon_card(record, *, source, delivery=None):
         id=record.get('execution_id'), runtime='neon', native_id=record.get('native_session_id'), generation=generation,
         lifetime_class=lifetime_class(labels, record.get('role')),
         identity={key: record.get(key) for key in ('program', 'socket', 'parent', 'role', 'agent')}, labels=labels,
-        account=account,
+        account=account, operator_force_closed=record.get('operator_force_closed') or None,
         process=process, turn={'state': turn_state, 'started_by': record.get('turn_started_by'),
                               'boundary_at': record.get('boundary_at')},
         episode=episode, work=work, schedule=_neon_schedule(record, source),

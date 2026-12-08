@@ -62,7 +62,7 @@ FINISHED_BY = (None, 'reply', 'rpc_bound', 'sigterm', 'sigkill', 'natural_exit',
 
 STATE_GROUPS = ('process', 'turn', 'episode', 'work', 'schedule')
 IDENTITY_KEYS = ('program', 'socket', 'parent', 'role', 'agent')
-SEND_CODES = ('forgotten', 'closing', 'unknown', 'account_unknown', 'not_ready', 'own_turn', 'pending_input',
+SEND_CODES = ('forgotten', 'operator_force_closed', 'closing', 'unknown', 'account_unknown', 'not_ready', 'own_turn', 'pending_input',
               'wake_due', 'retry', 'bg_rpc_open', 'episode_open')
 CLOSE_CODES = ('card_behind', 'gone', 'closing', 'owner_uncertain', 'not_ready', 'own_turn', 'pending_input',
                'wake_due', 'retry', 'work_unknown', 'schedule', 'schedule_unknown', 'advisory', 'class_unknown',
@@ -407,12 +407,12 @@ def _shed(card):
 def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknown', identity=None, labels=None,
          account=None, process=None, turn=None, episode=None, work=None, schedule=None, settled_since=None,
          close=None, holds=(), items=(), faults=(), forgotten=None, unknown=(), store=None, version=0,
-         updated_at=None):
-    """Build one ``card/1`` from a writer's facts, every key present. A fact the writer does not pass reads
+         updated_at=None, operator_force_closed=None):
+    """Build one ``card/1`` with every base key present. Unstated facts read
     ``unknown`` (the state groups, the coverages and the wake) or empty (lists), never settled; ``unknown`` lists each
     state group that reads unknown beside the writer's own codes. Lists are capped (``CAPS``) with their full length
     under ``<name>_count``, items keeping the open ones first; vocabularies are checked (``ValueError``); the card is
-    held to 16 KiB. ``writer`` is never stored: the read path adds it at answer time."""
+    held to 16 KiB. ``writer`` is answer-time only; the optional ``operator_force_closed`` latch is omitted if None."""
     if not isinstance(id, str) or not id:
         raise ValueError("a card/1's id is the session's id")
     _one_of('runtime', runtime, RUNTIMES)
@@ -427,6 +427,16 @@ def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknow
         'labels': copy.deepcopy(labels) if isinstance(labels, dict) else {}, 'account': _account(account),
         'process': _process(process), 'turn': _turn(turn), 'episode': _episode(episode), 'work': _work(work),
         'schedule': _schedule(schedule), 'settled_since': _stamp(settled_since), 'close': _close(close, generation)}
+    if operator_force_closed is not None:
+        if not isinstance(operator_force_closed, dict):
+            raise ValueError("a card/1's operator_force_closed is None or a latch dict")
+        gen = operator_force_closed.get('generation')
+        if gen is not None and type(gen) is not int:
+            raise ValueError("operator_force_closed's generation is an int or None")
+        built['operator_force_closed'] = {
+            'decider': _decider_or_none(operator_force_closed.get('decider'), "operator_force_closed's decider"),
+            'generation': gen, 'mode': _one_of('operator_force_closed.mode', operator_force_closed.get('mode', 'forced'), CLOSE_MODES),
+            'at': _number(operator_force_closed.get('at'))}
     holds = [_hold_row(row) for row in holds or ()]
     built['holds'] = holds[:CAPS['holds']]
     if len(holds) > CAPS['holds']:
@@ -630,12 +640,12 @@ def phase_reasons(card):
 #   id=opc@session_card.may_send,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole only_if_idle Send admission over card/1 for Claude and Neon; separates own_turn, turn unknown, bg_rpc_open (or M9-A bg-wait admission when prior inputs are consumed) and episode_open; strictly pre-input.,
+#   comment=Sole only_if_idle Send admission over card/1 for Claude and Neon; operator_force_closed refuses without resume beside forgotten; preserves own_turn, unknown, bg_rpc_open (or M9-A consumed-input bg wait) and episode_open; strictly pre-input.,
 # ]
 def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
     """``{ok, code, resume}``: sole ``only_if_idle`` Send admission predicate over ``card/1`` for Claude and Neon
     (P2 rev 2.7 §3.3). ``code`` is in ``SEND_CODES`` (``not_ready``, ``own_turn``, ``pending_input``, ``wake_due``,
-    ``retry``, ``unknown``, ``bg_rpc_open``, ``episode_open``, ``closing``, ``forgotten``, ``account_unknown``);
+    ``retry``, ``unknown``, ``bg_rpc_open``, ``episode_open``, ``closing``, ``forgotten``, ``operator_force_closed``, ``account_unknown``);
     ``resume`` is true when the next input resumes a new generation of a closed session. Every refusal is strictly
     pre-input (zero bytes written to the runtime before refusal). Background tasks admit a Send when ``turn.state``
     is ``idle`` and no earlier input is unconsumed (directly on Claude/OpenCode and on Neon under M9-A; under M9-B
@@ -648,6 +658,8 @@ def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
 
     if isinstance(card, dict) and card.get('forgotten'):
         return no('forgotten')
+    if isinstance(card, dict) and card.get('operator_force_closed'):
+        return no('operator_force_closed')
     if _get(card, 'close', 'state') == 'closing':
         return no('closing')
     if _not_current(card):

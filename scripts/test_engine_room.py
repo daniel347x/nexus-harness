@@ -405,3 +405,40 @@ def test_room_fresh_indexed_metadata_uses_current_source_row_not_old_index():
     assert index.session(store, C)["title"] == "Old title"
     batch = meta.sessions([C], fresh=True)[C]
     assert batch.title == data["title"] and batch.recency == data["recency"] and batch.parent == N
+
+
+@pytest.mark.parametrize("kind", ["dan", "manager"])
+@pytest.mark.parametrize("owner_gone", [False, True])
+def test_k1_room_force_closed_and_explicit_reopen_share_meta_lifecycle(monkeypatch, kind, owner_gone):
+    from engine.room import Room
+    from test_engine_address import k1_neon_env, WORK_B, PROG, SOCK
+    store, seats, meta, feeds, host, latch = k1_neon_env(monkeypatch, kind=kind, owner_gone=owner_gone)
+    assert meta.step(T0)["errors"] == []
+    room = Room.over(store, meta=meta, seats=seats, clock=lambda: T0)
+    for mode in ({"index_only": True}, {"fresh": True}):
+        session = room.session(WORK_B, **mode)["data"]
+        assert (session["state"], session["end_reason"], session["decider"]) == (
+            "ended", "force_closed", latch["decider"])
+        program = room.program(PROG, sessions=True, **mode)
+        holder = program["data"]["holder"]
+        assert (holder["state"], holder["end_reason"], holder["status"], holder["session"]) == (
+            "ended", "force_closed", "not_live", None)
+        selected = next(s for s in program["items"] if s["id"] == WORK_B)
+        assert selected["decider"] == latch["decider"] and selected["end_reason"] == "force_closed"
+        for target in (f"program:{PROG}", PROG):
+            answer = room.holder(target, **mode)["data"]
+            assert (answer["state"], answer["status"], answer["session"]) == ("ended", "not_live", None)
+        resolved = room.resolve(f"socket:{SOCK}", **mode)["data"]
+        assert resolved["state"] == "ended" and resolved["session"] is None
+    raw = host.cards[WORK_B]
+    history = [{"operator_force_closed": raw.pop("operator_force_closed")}]
+    host.put(WORK_B, close=None, generation_history=history)
+    assert meta.step(T0 + 1)["errors"] == []
+    for mode in ({"index_only": True}, {"fresh": True}):
+        session = room.session(WORK_B, **mode)["data"]
+        assert session["state"] == ("closed" if owner_gone else "open")
+        assert session["ended_at"] is session["end_reason"] is None
+        assert session["decider"] == ({"kind": "unknown", "ref": None, "attested": False} if owner_gone else None)
+        holder = room.holder(f"program:{PROG}", **mode)["data"]
+        assert holder["state"] == session["state"] and holder["status"] == "live" and holder["session"] == WORK_B
+    assert history[-1]["operator_force_closed"] == latch

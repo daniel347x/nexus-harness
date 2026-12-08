@@ -84,7 +84,7 @@ its index functions, standing tenures and event tails through read-only SQL.
 The five entity lists default to 20 with cursor paging; event changes default to 100
 and report retention resets. Explicit larger limits have no ceiling; message bodies
 require `body=True` or `--body`. Every answer carries `as_of`, coverage and stale reasons.
-K1's force-close card surface remains held under [ap:XETEC8]; it is not shipped here.
+K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses without resume, and Meta reads `ended` / `force_closed` with the latch decider until explicit operator reopen clears it.
 
 ## What each signal proves
 

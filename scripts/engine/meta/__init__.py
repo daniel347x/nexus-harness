@@ -2891,7 +2891,7 @@ LIFECYCLE_COLUMNS = ("state", "lifetime_class", "state_at", "state_source", "clo
 
 
 def _lifecycle(row: dict, *, prior=None, now=None, stale=False, fresh_socket_gone=False) -> dict:
-    """The one row derivation for step, backfill, and cold/fresh answers. Unknown never overwrites stored knowledge."""
+    """One row derivation for all reads and writes: unknown retains knowledge; force-close uses its latch decider."""
     card = _card(row)
     state, reason = rules.session_state(card, archived=bool(row.get("archived")), fresh_socket_gone=fresh_socket_gone)
     now = time.time() if now is None else now
@@ -2905,13 +2905,15 @@ def _lifecycle(row: dict, *, prior=None, now=None, stale=False, fresh_socket_gon
     if stale:
         source["stale"] = True
     close, forgotten = card.get("close") or {}, card.get("forgotten") or {}
+    forced = card.get("operator_force_closed") if isinstance(card.get("operator_force_closed"), dict) else {}
     return {**row, "state": state,
             "lifetime_class": card.get("class") if card.get("class") in session_card.LIFETIME_CLASSES else None,
             "state_at": old.get("state_at") if state == old.get("state") and old.get("state_at") is not None else now,
             "state_source": source, "closed_at": close.get("closed_at"),
             "ended_at": (old.get("ended_at") or now) if state == "ended" else None,
-            "end_reason": reason, "decider": forgotten.get("decider") or close.get("decider") or (
-                _close_fact(row)["decider"] if state in ("closed", "ended") else None)}
+            "end_reason": reason, "decider": forced.get("decider") if reason == "force_closed" else (
+                forgotten.get("decider") or close.get("decider") or (
+                    _close_fact(row)["decider"] if state in ("closed", "ended") else None))}
 
 
 def _lifecycle_read(row: dict, coverage: dict) -> str | None:

@@ -1660,7 +1660,7 @@ SESSION_STATES = ("starting", "open", "closed", "ended")
 #   id=engine-meta@session_state,
 #   slice_labels=opc-engine,opc-session-lifecycle,opc-addressing,
 #   kind=ast,
-#   comment=Project lifecycle from the one card phase: unknown stays unwritten; forgotten archived and fresh-socket absence end it; owner-gone Claude and unoccupied Neon done or attention remain closed and resumable. K1 force-close mapping is held for a later leg.,
+#   comment=Project lifecycle from the one card phase: unknown stays unwritten; operator_force_closed ends it with force_closed before forgotten or archived; fresh-socket absence ends it; owner-gone Claude and unoccupied unlatched Neon done or attention remain closed and resumable.,
 # ]
 def session_state(card: dict | None, *, archived: bool = False,
                   fresh_socket_gone: bool = False) -> tuple[str | None, str | None]:
@@ -1670,6 +1670,8 @@ def session_state(card: dict | None, *, archived: bool = False,
     ph = session_card.phase(card)
     if not isinstance(card, dict) or card.get("format") != "card/1" or ph == "unknown":
         return None, None
+    if card.get("operator_force_closed"):
+        return "ended", "force_closed"
     forgotten = card.get("forgotten") or {}
     reason = "trimmed" if (forgotten.get("decider") or {}).get("kind") == "history" else "forgotten"
     if forgotten:

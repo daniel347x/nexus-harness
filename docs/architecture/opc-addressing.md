@@ -121,8 +121,8 @@ default 100 and a retention `reset` flag. Turns use only the existing three-runt
 `oc_claude_view.conversation` router; unreadable copies produce `copy_unavailable`,
 not an empty transcript, and full bodies require `--body`.
 The existing `oc.sh` auto-dispatch discovers `oc_room.py`; no launcher change is needed.
-These branch changes are not activation evidence, do not migrate existing CLI or App
-callers, and leave K1 held under [ap:XETEC8].
+These branch changes are not activation evidence and do not migrate existing CLI or App
+callers; K1's `operator_force_closed` card latch reads `ended` / `force_closed`, never a resumable holder until explicit operator reopen clears it.
 
 ---
 

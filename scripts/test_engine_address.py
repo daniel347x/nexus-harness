@@ -464,6 +464,74 @@ def test_w1_history_pruned_unindexed_conductor_is_ended_and_trimmed():
     assert index.session(store, COND2) is None
 
 
+def k1_neon_env(monkeypatch, *, kind, owner_gone):
+    """The real Neon writer behind the existing stored-feed adapter, with older live holders as controls."""
+    from claude_headless.card_writer import neon_card
+    from session_card import decider
+    from test_agy_feed import execution, delivery
+    store, seats, meta, feeds, host = make_env()
+
+    def stored_row(raw):
+        return {**raw, "card1": neon_card(raw, source={}, delivery=delivery()),
+                "card_version": raw["version"], "card_pending": False}
+
+    monkeypatch.setattr(host, "_row", stored_row)
+    feeds["records"].roots[PROG] = {
+        "name": "K1 program", "note": "", "id": "k1-program",
+        "registry": [reg_row(1, COND1), reg_row(3, WORK_B, backend="antigravity")]}
+    feeds["records"].roots[SOCK] = {"name": "K1 socket", "note": "session_role: IMPLEMENTER", "id": "k1-socket"}
+    feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
+    feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
+    latch = {"decider": decider(kind, "operator request", attested=True),
+             "generation": 1, "mode": "forced", "at": T0 - 1}
+    witness = {"pid": 424242, "start_ticks": 12345, "boot_id": "fixture boot"}
+    record = execution(
+        execution_id=WORK_B, program=PROG, socket=SOCK, role="conductor", created=200.0,
+        labels={"program": PROG, "socket": SOCK, "kind": "conductor", "lifetime_class": "conductor"},
+        phase="done", owner="gone" if owner_gone else "owned", occupied=False,
+        own_turn="idle", unconsumed_inputs=[], account={"identity": "fixture identity", "label": "neon:fixture"},
+        operator_force_closed=latch, close={"state": "none", "decider": decider("manager" if kind == "dan" else "dan")},
+        process_witness=witness, run_dir="/fixture/generation-1",
+        owner_evidence={"process_witness": witness, "generation": 1, "run_dir": "/fixture/generation-1",
+                        "process_checked": True, "process_absent": True, "lock_held": False})
+    host.put(WORK_B, **{k: v for k, v in record.items() if k != "execution_id"})
+    return store, seats, meta, feeds, host, latch
+
+
+@pytest.mark.parametrize("kind", ["dan", "manager"])
+@pytest.mark.parametrize("owner_gone", [False, True])
+def test_k1_force_closed_resolver_and_explicit_reopen_never_revive_predecessors(monkeypatch, kind, owner_gone):
+    from claude_headless.card_writer import neon_card
+    from session_card import may_send
+    store, seats, meta, feeds, host, latch = k1_neon_env(monkeypatch, kind=kind, owner_gone=owner_gone)
+    assert meta.step(T0)["errors"] == []
+    assert meta.holder_live(WORK_B) is False
+    for mode in ({"index_only": True}, {"fresh": True}):
+        for target in (f"program:{PROG}", f"session:{COND1}", f"socket:{SOCK}", WORK_B):
+            result = seats.resolve(target, meta=meta, **mode)
+            assert result.status == addr_mod.ResolveStatus.NOT_LIVE
+            assert result.session is None and result.holder_state == "ended"
+            assert result.end_reason == "force_closed"
+    # The same transition the explicit host reopen performs: archive then pop the latch and reset close.
+    raw = host.cards[WORK_B]
+    history = [{"generation": 1, "operator_force_closed": raw.pop("operator_force_closed")}]
+    host.put(WORK_B, close=None, generation_history=history)
+    reopened = neon_card(host.cards[WORK_B], source={})
+    assert "operator_force_closed" not in reopened and history[-1]["operator_force_closed"] == latch
+    assert may_send(reopened) == {"ok": True, "code": None, "resume": owner_gone}
+    assert meta.step(T0 + 1)["errors"] == []
+    assert meta.holder_live(WORK_B) is True
+    for mode in ({"index_only": True}, {"fresh": True}):
+        for target in (f"program:{PROG}", f"socket:{SOCK}"):
+            result = seats.resolve(target, meta=meta, **mode)
+            assert result.status == addr_mod.ResolveStatus.LIVE and result.session == WORK_B
+            assert result.holder_state == ("closed" if owner_gone else "open")
+            assert result.end_reason is None
+    view = meta.session(WORK_B, index_only=True)
+    assert view.ended_at is view.end_reason is None
+    assert view.decider == ({"kind": "unknown", "ref": None, "attested": False} if owner_gone else None)
+
+
 # ------------------------------------------------------------------ 5. Switchboard._resolve, _wake, _deferred_wakes + real os._exit(99)
 
 def test_switchboard_resolve_unreadable_never_passes_through_and_wake_defers():
