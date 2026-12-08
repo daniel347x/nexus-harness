@@ -21,6 +21,8 @@ import oc_backend
 import oc_common
 import oc_seat
 import oc_steer
+import seat_turn
+from test_turn_end_on_card import phase_card
 from claude_headless.client import HostError
 from claude_headless.errors import SEND_BUSY
 from claude_headless.host import SendBusy
@@ -83,7 +85,7 @@ class FakeAgyHost:
             "antigravity_interface": 1,
             "antigravity_send_only_if_idle": 1,
             "antigravity_operations": ["launch", "state", "list", "receipt", "send", "context", "turn_reply", "close",
-                                       "changes", "resolve"],
+                                       "changes", "card", "select", "resolve"],
         }
         self.records: dict[str, dict] = {}
         if record is not None:
@@ -95,6 +97,25 @@ class FakeAgyHost:
         self.send_errors: list[Exception] = []
         self.context_override: dict | None = None
         self.calls: list[tuple[str, dict]] = []
+        self.version = 1
+
+    def stored_card(self, eid):
+        record = self.records[eid]
+        phase = record.get("phase", "done")
+        if record.get("owner") == "unknown":
+            phase = "unknown"
+        elif record.get("owner") == "owned" and (record.get("own_turn") == "running" or record.get("active_response")):
+            phase = "running"
+        card = phase_card(phase, "neon", eid)
+        if phase == "unknown":
+            card["process"]["state"] = "unknown"
+        card["episode"]["input"] = record.get("last_input_uuid")
+        return {**record, "card1": card, "version": self.version, "card_version": self.version}
+
+    def advance_card(self, eid):
+        if self.states_queue:
+            self.records[eid] = self.states_queue.pop(0)
+            self.version += 1
 
     def call(self, method: str, **params):
         assert method == "antigravity"
@@ -104,7 +125,10 @@ class FakeAgyHost:
             assert params, "never an unfiltered list"
             return list(self.records.values())
         if op == "changes":
-            return {"rows": list(self.records.values()), "has_more": False, "version": len(self.records)}
+            for eid in params.get("ids") or list(self.records):
+                self.advance_card(eid)
+            return {"rows": [self.stored_card(eid) for eid in params.get("ids") or list(self.records)],
+                    "store": "fixture", "has_more": False, "version": self.version, "writer": {"tick_age_ms": 1}}
         if op == "resolve":
             assert set(params) == {"prefix"}
             matches = [eid for eid in self.records if eid[4:].replace("-", "").startswith(params["prefix"])][:2]
@@ -112,7 +136,15 @@ class FakeAgyHost:
                 raise oc_backend.SeatError("The prefix is ambiguous" if matches else "No prefix matches",
                                           code="prefix_ambiguous" if matches else "prefix_not_found")
             return {"execution_id": matches[0]}
-        eid = params["execution_id"]
+        eid = params["value"] if op == "select" else params["execution_id"]
+        if op == "card":
+            if eid not in self.records:
+                return None
+            self.advance_card(eid)
+            return {"card": self.stored_card(eid), "store": "fixture", "version": self.version,
+                    "card_version": self.version, "writer": {"tick_age_ms": 1}}
+        if op == "select":
+            return {"rows": [self.records[eid]] if eid in self.records else [], "has_more": False}
         if op == "state":
             if self.states_queue:
                 rec = self.states_queue.pop(0)
@@ -402,7 +434,7 @@ def test_steer_run_agy_delivers_with_only_if_idle_and_preserves_digest_resume_ca
     assert hooks[0][1]["message_id"] == host.sent[0]["message_uuid"]
 
 
-def test_steer_run_agy_queue_uses_oc_agy_wait_and_delivers_when_idle(monkeypatch, tmp_path):
+def test_steer_run_agy_queue_uses_follow_and_delivers_when_idle(monkeypatch, tmp_path):
     busy_rec = make_record(own_turn="running", active_response="rpc-busy", phase="running")
     idle_rec = make_record(own_turn="idle", active_response=None, phase="done")
     host = FakeAgyHost(busy_rec)
@@ -410,12 +442,14 @@ def test_steer_run_agy_queue_uses_oc_agy_wait_and_delivers_when_idle(monkeypatch
     wf = FakeWF(f"{PROG} Neon", _agy_root_note())
     wait_calls = []
 
-    def spy_wait(eid, **kw):
+    real_follow = seat_turn.follow
+    def spy_follow(eid, **kw):
         wait_calls.append((eid, kw))
-        return oc_backend.EXIT_RUNNING
+        yield from real_follow(eid, **kw)
 
     monkeypatch.setattr(oc_agy, "connect", lambda **k: host)
-    monkeypatch.setattr(oc_agy, "wait", spy_wait)
+    monkeypatch.setattr(seat_turn, "follow", spy_follow)
+    monkeypatch.setattr(oc_agy, "wait", lambda *_a, **_kw: pytest.fail("A queued steer must not nest another wait"))
     monkeypatch.setattr(oc_steer, "Workflowy", lambda: wf)
     monkeypatch.setattr(oc_steer, "WorkflowyHTTP", lambda: wf)
     monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [])

@@ -17,8 +17,9 @@ stores. Cadences are source constants, not measured rates.
 ```mermaid
 flowchart LR
     subgraph Browser["sessions.js (desktop and phone frame)"]
-        Poll["poll(): 600 ms tick, each read on its own clock,<br/>paused while the page or frame is hidden"]
-        List["list(): Claude + Neon rows<br/>every 3 s, one in flight, since-delta"]
+        Poll["poll(): 600 ms tick, each read on its own clock,<br/>paused while the page or frame is hidden;<br/>events pages only while card.turn is in progress or once on card move"]
+        Hold["held /api/cards?ids=…&since=V&hold=25:<br/>one parked request per page (desktop conversation + composer)"]
+        List["list(): Claude + Neon rows + reaping line<br/>every 3 s, one in flight, since-delta"]
         OC["ocList(): OpenCode rows, 15 s"]
         Cards["loadProgramCards: 10 s, held revision;<br/>full reads walk 100-core pages before adoption"]
         Progress["loadProgramProgress: 10 s, selected cores only"]
@@ -28,7 +29,8 @@ flowchart LR
         Hist["useSource(true): 📦 History pages, on switch"]
     end
     subgraph Server["App server (one process, every tab)"]
-        CR["Handler._claude_route<br/>→ ClaudeFacade.sessions → ClaudeList.answer<br/>(snapshot + 10-min change log only)"]
+        CR["Handler._claude_route<br/>→ ClaudeFacade.sessions → ClaudeList.answer<br/>(snapshot + 10-min change log + reaping + card flags)"]
+        CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (8 s cache)<br/>/ .activity (1 s cache)"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
         Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins, seal ledger,<br/>evidence and Program Core pauses;<br/>rebuild changed cores, publish cards and seals together"]
@@ -37,6 +39,7 @@ flowchart LR
         HR["Handler._history_route → HistoryArchive<br/>(local SQLite, no host)"]
     end
     Poll --> List --> CR
+    Hold --> CARDS
     Poll --> OC --> OR
     Poll --> Cards --> PC
     Poll --> Progress --> PC
@@ -49,9 +52,21 @@ flowchart LR
 
 A list GET never reads the host: it answers from `ClaudeList`'s immutable snapshot,
 as a delta when its `since` token names the same instance inside the 10-minute log,
-else as a paged full list (200 rows or 4 MiB per page, cursors held 120 s). An exact-row
-GET (`executionId=` or `uuid=`) answers the newer of the snapshot's row and the lookup
-table's; a row the snapshot lacks is the lookup lane's (below).
+else as a paged full list (200 rows or 4 MiB per page, cursors held 120 s). The same
+immutable snapshot publishes the follower's watched `card/1` map (`{session: card}` for
+every session selected, opened or carrying an unresolved receipt within the last 600 s),
+so server session-state answers make zero host `state` polls (P3 W2.1 + W2.2). Each
+desktop and phone page holds one parked `GET /api/cards?ids=…&since=V&hold=25` request in
+that same `<instance>.<rev>` revision space across Claude, Neon and OpenCode; a foreign
+instance token (after an App restart) answers at once with every requested card, and
+`PaneHTTPServer.shutdown()` closes `ClaudeList.condition` so every parked request answers
+`503` immediately (P3 W2.3). First-page list replies and initial `/api/cards` answers also
+carry P3 §4.8's `reaping` summary (combining cached `health.lifecycle` with read-only
+`Meta.reaping` from the watch queue), painted in `#sessions-reaping` beside
+`#sessions-host-load`, while `card/1` flags paint closed resumable sessions as
+`closed · resumable`, apart from `gone` (P3 W2.5r). An exact-row
+GET (`executionId=` or `uuid=`) watches its card and answers the newer of the snapshot's row
+and the versioned lookup table's; a row the snapshot lacks is the lookup lane's (below).
 
 Program cards use one immutable publication for every tab. A matching `rev` answers only
 `{schemaVersion:1,revision:R,unchanged:true}`; otherwise `after` and `limit` walk at most
@@ -67,42 +82,52 @@ revision; the marks client adopts the complete same-revision walk under its exis
 read and write fences. A moved revision restarts at the current first page.
 Item favourites implementation: `f098a19a` (P3 W2.4; [ap:CNEDRD]).
 
-## The App's links to the host: the list follower and the lookup lane
+## The App's links to the host: the list follower, the card map and the lookup lane
 
 ```mermaid
 flowchart TD
-    Follower["ClaudeList: one 'claude-list-follower' thread per App server<br/>≤ 1 lap per second while a view was asked within 600 s;<br/>sleeps after 60 s without a request"]
+    Follower["ClaudeList: one 'claude-list-follower' thread per App server<br/>≤ 1 lap per second while a view or watched card was asked within 600 s;<br/>sleeps after 60 s without a request"]
     Lap["ClaudeList.follow (one lap)"]
     Health["health every 10 s"]
     Changes["Claude: changes(since=version, fields=summary, limit=100), paged"]
     Neon["Neon: antigravity(operation=changes, since, limit=200), paged"]
+    Cards["_sync_cards (P3 W2.1): watched card/1 map ({session: card}, 600 s);<br/>seat_turn.changes(cursor, ids=…, hold_s=0) per store reusing drained Neon<br/>and quiet Claude changes (+ read-only engine index for OpenCode);<br/>newly entering idle id read once with seat_turn.card(id, fresh_if_stale=False)"]
     Fill["_fill on a store change or a host 'questions' signal:<br/>list(role=Manager) · antigravity select role=Manager ·<br/>one list per view (_load_view: week, month, all, live)"]
     Members["_membership: universe() per view over all evidence;<br/>list(programs=[…]) / list(execution_ids=[…]) /<br/>antigravity select per missing id, until no new edge"]
     Activity["program_activity every universe_idle_scan_minutes"]
-    Build["_build: changed rows only (ClaudeFacade._list_row),<br/>labels, publish one immutable snapshot + seq log"]
-    Lane["ClaudeList.lookup, on the asking request: an exact row the snapshot lacks;<br/>list(execution_ids=[id]) or antigravity select by execution_id;<br/>one read per id at a time, at most 4 in flight across the App"]
-    Table["lookup table (locked): read by exact-row answers;<br/>a row leaves once a published snapshot holds its id at its version"]
+    Build["_build: changed rows only (ClaudeFacade._list_row),<br/>labels, publish one immutable snapshot + seq log + cards/card_rev"]
+    Lane["ClaudeList.lookup (P3 W2.6 + W2.1), on the asking request:<br/>seat_turn.card(id, fresh_if_stale=False) (Claude session(fields=card),<br/>Neon antigravity(operation=card), OpenCode engine index);<br/>integer card/1 versions; one read per id at a time, at most 4 in flight"]
+    Table["lookup table (locked): read by exact-row and card answers;<br/>a row leaves once a published snapshot holds its id at its card/1 version or later"]
     Client["PaneHostClient.call: one method per fresh Unix socket,<br/>12 s budget, caller: app (R0, f8305a07)"]
-    Host["Claude host (one core loop)"]
+    Host["Claude host (one core loop + Reader)"]
+    Engine["engine Store.reader (read-only SQLite, OpenCode cards)"]
 
     Follower --> Lap
-    Lap --> Health & Changes & Neon & Fill & Members & Activity
-    Health & Changes & Neon & Fill & Members & Activity --> Client --> Host
+    Lap --> Health & Changes & Neon & Cards & Fill & Members & Activity
+    Health & Changes & Neon & Cards & Fill & Members & Activity --> Client --> Host
+    Cards --> Engine
     Lap --> Build
     Lane --> Client
+    Lane --> Engine
     Lane --> Table
     Table -->|"_drain_lookups at each lap's start"| Build
 ```
 
 Every browser tab, the desktop page and the phone frame share this one follower; the
-browser's 3-second list read only reads its snapshot.
-An exact-row lookup (one execution, such as a just-launched Manager's row) that the snapshot
-lacks is read by the asking request itself, the lookup lane (P3 W2.6, `ClaudeList.lookup`):
-one stored read, never a wait on the follower's lap. The row goes into a locked table that
-exact-row answers read; each lap's start drains it into a build only where the follower's row
-is older (a lower Neon card version, or none held: a Claude row carries no version until
-W2.1's `card/1`, so it never displaces a held row). A lap can stretch from about a second to
-minutes when the App is saturated; a lap of 30 s or more logs its wall and CPU time.
+browser's 3-second list read only reads its snapshot, and server session-state routes
+(`/api/claude/state`, `/api/claude/target`, `target_info`, `manager_operation` identity,
+`_agy_context` checks) read the snapshot's watched `card/1` map with zero host `state`
+polls (P3 W2.1 + W2.2). On a quiet lap, `_sync_cards` reuses the follower's already-drained
+Neon `changes` and quiet Claude `changes` envelopes, so a quiet lap stays one `changes`
+request per host backend (plus a local read-only SQLite check when OpenCode sessions are
+watched). An exact-row lookup (one execution, such as a just-launched Manager's row) that
+the snapshot lacks is read by the asking request itself, the lookup lane (P3 W2.6 + W2.1,
+`ClaudeList.lookup`): one stored `seat_turn.card` read, never a wait on the follower's lap.
+Both Claude and Neon lookup entries carry integer `card/1` versions, so the same version
+rule applies to both: the locked table is drained at each lap's start only where the
+follower's held card/row is older, and a table row retires only once a published snapshot
+holds that id at its version or later. A lap can stretch from about a second to minutes
+when the App is saturated; a lap of 30 s or more logs its wall and CPU time.
 
 ## OpenCode rows, cards and seals
 

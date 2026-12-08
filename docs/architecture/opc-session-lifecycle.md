@@ -1,7 +1,97 @@
-# Session lifecycle and the Neon account switch
+# Session lifecycle: Send admission, delivery, and the Neon account switch
 
-Beacon topic: `opc-session-lifecycle` (with Neon host nodes in `opc-neon-host`).
+Beacon topic: `opc-session-lifecycle` (with Neon host nodes in `opc-neon-host`, caller gates in
+`opc-seat-lifecycle` and `opc-claude-seats`, OpenCode delivery in `opc-opencode-sessions`).
 Contract authority: P2 `[ap:DSXMTG]` rev 2.5 / rev 2.6 (§3, §4.8.2, §5, §9.1).
+This describes existing behavior on `main`, not a target design.
+
+## Send admission and delivery across the three runtimes
+
+A message reaches a session through one of three runtime paths. Only Neon's passes
+through `card/1`'s `session_card.may_send`; Claude's host applies its own record gate,
+and OpenCode admits every prompt into its native inbox.
+
+```mermaid
+flowchart TD
+  subgraph CALLERS["Senders"]
+    STEER["oc_steer.run: resolves the address once (Seats.resolve), then run_claude / run_agy / run_opencode"]
+    QUEUE["--queue hold (claude_queue / agy_queue): follows the holder's card; re-resolves the logical address on every hold and before admission"]
+    ASK["oc_ask.ask: same gates; --when-idle revalidates the target"]
+    DOOR["engine Door.send: ClaudeAdapter / AgyAdapter (always only_if_idle) / OpenCodeAdapter"]
+  end
+
+  subgraph CLAUDE["Claude Code (cc-)"]
+    CG["oc_steer.claude_gate on the host record: open (idle, or own turn closed with background tasks) · steer (own turn open) · resume (process ended) · wait · refuse"]
+    CS["NativeSession.send: only_if_idle refuses own_turn (own_turn_busy: primary_turn_open), pending_input, wake_due, retry; a steer is never only_if_idle"]
+    CQ["Claude Code native queue: a steer joins the open turn at its next tool step"]
+    CIN["stdin stream-json user message"]
+  end
+
+  subgraph NEON["Neon / Antigravity (agy-)"]
+    AG["oc_steer.agy_gate: Manager opt-in, ownership, durability, readiness, then antigravity.idle_blocker"]
+    IB["antigravity.idle_blocker: card_writer.neon_card(record) then session_card.may_send(card, only_if_idle=True); wake_pending None is read as none for a Send"]
+    MS["session_card.may_send rule 5: turn not idle OR episode open -> own_turn; rule 6: pending_inputs -> pending_input"]
+    NS["Native.send: idle_blocker again in the command lock; pending_inputs non-empty raises 'another exact input is unresolved' even without only_if_idle"]
+    NP["Native.prompt: own_turn=running, active_response=rpc id; one ACP session/prompt"]
+    STOP["Stop hook: own_turn=idle, fully_idle=payload.fullyIdle; active_response untouched"]
+    RESP["Native.prompt_response: active_response=None; receipt responded; pending_inputs cleared once consumed and responded"]
+    INJ["PreInvocation hook: Delivery.prepare returns injectSteps userMessage (used today only for retained tool results)"]
+  end
+
+  subgraph OPENCODE["OpenCode (ses_)"]
+    OP["oc_client.oc_prompt: POST /api/session/ID/prompt, delivery steer (next step boundary) or queue (after the turn); always admitted, 200 is the inbox item"]
+  end
+
+  STEER --> CG
+  QUEUE --> CG
+  QUEUE --> AG
+  ASK --> CG
+  ASK --> AG
+  DOOR --> CG
+  DOOR --> AG
+  DOOR --> OP
+  STEER --> OP
+  CG -->|"open / resume"| CS --> CIN
+  CG -->|"steer"| CQ
+  AG --> IB --> MS
+  MS -->|"ok"| NS --> NP
+  MS -->|"own_turn / pending_input: caller waits (--queue) or gives up"| QUEUE
+  NP -->|"agy acp holds the RPC open across Stop(fullyIdle=False) waits and wake turns"| STOP
+  STOP -->|"fullyIdle=True: the RPC answers"| RESP
+  STOP -.->|"fullyIdle=False: episode stays open (active_response set)"| MS
+  NP -.->|"each model step"| INJ
+```
+
+| Fact | Claude (`cc-`) | Neon (`agy-`) | OpenCode (`ses_`) |
+| --- | --- | --- | --- |
+| Who decides admission | `own_turn_busy` and the host's own checks in `NativeSession.send`; caller `claude_gate` | `session_card.may_send` over `neon_card`, through `idle_blocker`; caller `agy_gate` | OpenCode's server admits; `run_opencode`'s own refusals are policy (an idle worker), never turn state |
+| A mid-turn message | admitted as a steer (native queue, next tool step) | refused `own_turn` | admitted (`delivery: steer`, next step boundary) |
+| A background wait after the model's turn | admitted (`primary_turn_open` is false, so the episode is closed) | refused `own_turn`: `active_response` keeps `episode.state == 'open'` until the outer `session/prompt` answers, which is after `Stop(fullyIdle=True)` | admitted |
+| A second input while one is unanswered | a steer joins the turn | refused (`pending_input`, and `Native.send` raises) | queued |
+| The refusal's words | `own_turn` names the open turn | `own_turn`: "the native session is working on its own turn", also during a background wait | none |
+
+**The open Neon episode.** `card_writer.neon_card` opens `episode` while `active_response`
+is set or any input is pending (P2 §3.5); `Native.prompt` sets `active_response` and only
+`Native.prompt_response` clears it. Because `agy acp` answers the outer `session/prompt`
+only once the session is fully idle, a Neon session that waits on background work keeps
+its episode open, and `may_send` rule 5 refuses it `own_turn`, while P2 §3.3 rule 10
+says background tasks admit a Send. `agy_gate`'s `has_background_work` branch ("its own
+turn is closed, waiting in the background") is therefore reached only when the episode
+has already closed. `session_card.may_send`'s beacon ("background work admits a Send")
+holds for Claude and OpenCode cards, not for a Neon card in a background wait.
+
+**What is not measured on `main`:** whether `agy acp` accepts a second `session/prompt`
+while the first is open; the host never tries (`Native.send`'s `pending_inputs` check).
+The one host path into a running Neon turn is the `PreInvocation` hook's `injectSteps`,
+which fires only when the model starts a step, so it cannot reach a session that is
+waiting idle on background work.
+
+Sources: `scripts/session_card.py:may_send`; `scripts/claude_headless/card_writer.py:neon_card`;
+`scripts/claude_headless/antigravity.py:idle_blocker,Native.send,Native.prompt,Native.prompt_response,Runtime.hook`
+(the `Stop` and `PreInvocation` branches); `scripts/claude_headless/agy_delivery.py:Delivery.prepare`;
+`scripts/claude_headless/host.py:own_turn_busy,NativeSession.send`;
+`scripts/oc_steer.py:claude_gate,_claude_gate,agy_gate,agy_queue,claude_queue,run_opencode`;
+`scripts/oc_client.py:oc_prompt`; `scripts/engine/door.py:ClaudeAdapter,AgyAdapter,OpenCodeAdapter`.
 
 ## Neon account switch, start gate, and machine quiet reading
 

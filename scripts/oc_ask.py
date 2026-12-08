@@ -1028,31 +1028,31 @@ def agy_answer(host, eid: str, receipt: dict, mid: str, *, record: dict | None =
 #   id=oc_ask@wait_agy,
 #   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Poll one Neon question receipt and unfinished state with 2 s sleeps until its deadline; completed receipts read stored turn_reply instead. Direct asks own this loop while keeper batch reads pass an immediate deadline for one observation; preserve exact answer identity and unknown rather than infer completion from silence.,
+#   comment=Follow one stored card version while reading the question's exact receipt and committed turn_reply; no state read or timer sleep. Immediate-deadline keeper calls still inspect once, and receipt gaps retain the existing unknown answer without resending.,
 # ]
 def wait_agy(host, eid: str, mid: str, *, deadline: float, clock=time.monotonic,
              sleep=time.sleep) -> tuple[str, str]:
-    """Poll the Antigravity question receipt until agy_answer decides (reading committed rows via oc_agy.turn_reply)
+    """Follow the stored card until agy_answer decides (reading committed rows via oc_agy.turn_reply)
     or the deadline expires -> ("answered", text) | ("attention" | "not yet" | "unknown", why)."""
     receipt: dict = {}
-    while True:
-        gap, got = None, None
-        try:
-            receipt = _agy_call(host, "receipt", wait=False, execution_id=eid, message_uuid=mid) or {}
-            record = None
-            if oc_agy.receipt_state(receipt) != "completed":
-                record = _agy_call(host, "state", wait=False, execution_id=eid)
-            got = agy_answer(host, eid, receipt, mid, record=record)
-        except (SeatError, RuntimeError, OSError) as e:
-            gap = str(e).splitlines()[0][:200]
-        if got:
-            return got
-        if clock() >= deadline:
-            if gap:
-                return "unknown", f"the question was sent, but its receipt cannot be read now ({gap})"
-            rstate = oc_agy.receipt_state(receipt) if receipt else "unknown"
-            return "not yet", f"its turn on the question is still running (receipt state: {rstate})"
-        sleep(POLL)
+    gap = None
+    with seat_turn._watch_holds(None, host=host, clock=clock):
+        for current in seat_turn.follow(eid, deadline=deadline):
+            gap, got = None, None
+            try:
+                receipt = _agy_call(host, "receipt", wait=False, execution_id=eid, message_uuid=mid) or {}
+                record = None
+                if oc_agy.receipt_state(receipt) != "completed":
+                    record = seat_turn.turn_end(eid, host=host, record=current).evidence.get("record")
+                got = agy_answer(host, eid, receipt, mid, record=record)
+            except (SeatError, RuntimeError, OSError) as e:
+                gap = str(e).splitlines()[0][:200]
+            if got:
+                return got
+    if gap:
+        return "unknown", f"the question was sent, but its receipt cannot be read now ({gap})"
+    rstate = oc_agy.receipt_state(receipt) if receipt else "unknown"
+    return "not yet", f"its turn on the question is still running (receipt state: {rstate})"
 
 
 # ----------------------------------------------------------------------------- OpenCode
