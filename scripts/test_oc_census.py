@@ -1044,3 +1044,45 @@ def test_memory_state_trim_claude_side_and_journal_lines(census, tmp_path):
     assert all(entry["classes"] == ["store:claude-live"] for entry in data["entries"])
     assert census._parse_journal_bytes("Archived and active journals take up 2.0G in the file system.") == 2 * (1 << 30)
     assert census._parse_journal_bytes("Archived and active journals take up 512.0M in the file system.") == 512 * (1 << 20)
+
+
+def test_census_status_text_shows_crossed_partial_unknown_and_items_without_entry_dump(census, tmp_path, monkeypatch, capsys):
+    report = {
+        "line": "Stores: 1 lines crossed · oldest item 2.0 hours",
+        "at": census.stamp(NOW),
+        "revision": "P4-2.8-1",
+        "lines": [
+            {"id": "workflowy", "value": 240_000_000, "line": 50_000_000, "judgment": "crossed"},
+            {"id": "store:runtime-source", "value": 648_000_000, "line": 2_000_000_000, "judgment": "partial",
+             "partial": True, "entry_count": 200000},
+            {"id": "memory:host", "value": None, "line": 2_147_483_648, "judgment": "unknown",
+             "missing": "no process matched"},
+            {"id": "store:host", "value": 5_000_000_000, "line": 12_000_000_000, "judgment": "clear"},
+            {"id": "store:usage", "value": 1_000_000_000, "line": 8_000_000_000, "judgment": "pending activation"},
+        ],
+        "entries": [{"path": f"/tmp/e{i}", "value": 0, "classes": []} for i in range(50)],
+        "items": [{"key": ["workflowy", "P4-2.8-1", "over_line"], "reason": "over_line",
+                   "detail": {"owner": "the Manager on duty", "value": 240_000_000, "line": 50_000_000,
+                              "record": {"line": "Workflowy: 240.0 MB of text against a 50 MB budget"}}}],
+    }
+    monkeypatch.setattr(census, "status", lambda: report)
+    assert census.main(["--status"]) == 0
+    out = capsys.readouterr().out
+    assert "Summary: 5 lines (1 crossed, 1 partial, 1 unknown, 1 pending activation, 1 clear)" in out
+    assert "50 filesystem entries (in --json)" in out
+    assert "workflowy: 240.0 MB · limit 50.0 MB · crossed" in out
+    assert "store:runtime-source: 648.0 MB · limit 2.00 GB · partial · 200000 entries" in out
+    assert "memory:host: null · limit 2.15 GB · unknown · no process matched" in out
+    assert "+2 more clear/pending lines · --all" in out
+    assert "store:host:" not in out and "Entry /tmp/e0" not in out
+    assert "Item workflowy [over_line] · owner: the Manager on duty · 240.0 MB / 50.0 MB" in out
+
+    assert census.main(["--status", "--all"]) == 0
+    all_out = capsys.readouterr().out
+    assert "store:host: 5.00 GB" in all_out and "store:usage: 1.00 GB" in all_out
+    assert "+2 more clear/pending lines" not in all_out and "Entry /tmp/e0" not in all_out
+
+    assert census.main(["--status", "--json"]) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert len(parsed["entries"]) == 50 and len(parsed["lines"]) == 5
+
