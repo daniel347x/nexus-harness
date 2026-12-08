@@ -737,7 +737,8 @@ Workflowy error or 20 s without a reply prints one `⚠️ … not pre-created` 
 own. On Claude the receipt is made before the launch, because the first message names it, and a launch
 refused before the fork exists deletes it (an unknown outcome keeps it); on OpenCode it is made just after
 the native fork. The fork ends with `oc.sh seat report`, which creates the `🗣️ For the human` child,
-appends the linked report below the stub and prints the exact final message: the result's AP-ID, then
+appends the linked report below the stub and prints a two-line receipt naming the receipt and human child
+AP-IDs (not the report body); the fork ends with the result's AP-ID on line 1, then its report:
 `ROUTE:` and one sentence of comparison, the `Worker: ‹id› · fork of Manager-Session-NNN (…)` line (the
 fork's own id; `forklift of` with the hint), a Purpose paragraph per launch, the `Programs:` block (each
 program engaged, resumed, created or declined, or `- none · ‹why›`; the command refuses a report without

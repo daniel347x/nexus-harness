@@ -1233,7 +1233,8 @@ session Dock, a Workflowy error, or no reply within 20 s) means the fork creates
 block (`- engaged|resumed|created|declined [ap:ROOT] · ‹phrase› · …`, or `- none · ‹why›`; refused without it), a
 standalone `For the human →` placeholder, the rest, and last a `RING:` line when the launch doctrine asks for one. The
 command writes the human child, appends the linked report below the stub, renames a `🍴 Result` page `🚜 Forklift`
-once the fork launched, and prints the final message to end with.
+once the fork launched, and prints a two-line receipt naming the receipt and human child AP-IDs (not the report body);
+the fork ends with `[ap:R]` on line 1 followed by its `report.md` with `For the human → [ap:H]` filled in.
 **Finding it later.** `oc.sh view --find-file F` indexes every result page, live or archived (title, Manager session,
 dates, ROUTE, `Programs:` lines, its human account's first lines) and may answer with one; `oc.sh view "[ap:R]"` shows
 the fork's record (its id, human child, programs and last words; a question there points to `oc.sh ask ‹fork id›`);

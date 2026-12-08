@@ -3194,7 +3194,7 @@ def drop_fork_receipt(receipt: str) -> None:
 #   id=oc-seat@cmd_report,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Finish a Manager fork in one call: literal file/stdin readers preserve the existing newline-only trim. Validate ROUTE and Programs, capture the linked child as record_kind human unless --no-human, append below the receipt stub, retitle a launched forklift, and print the final message only after acknowledged writes. The doorbell still reads that message.,
+#   comment=Finish a Manager fork in one call: literal file/stdin readers preserve the existing newline-only trim. Validate ROUTE and Programs, capture the linked child as record_kind human unless --no-human, append below the receipt stub, retitle a launched forklift, and print a two-line receipt (receipt AP-ID, human child AP-ID, size, retitle status) without echoing the report body. The fork ends with its own report for the doorbell.,
 # ]
 def cmd_report(a: argparse.Namespace) -> int:
     """Write the fork's records in order. A failed append names the existing child for repair, never recaptures it.
@@ -3255,8 +3255,18 @@ def cmd_report(a: argparse.Namespace) -> int:
         else:
             print("Read the receipt's children before retrying an uncertain capture.", file=sys.stderr)
         return 1
-    retitle_launched(a.receipt, report, title=a.title)
-    print(f"{a.receipt}\n{body}")
+    renamed = retitle_launched(a.receipt, report, title=a.title)
+    parts = [f"✅ report appended → {a.receipt}",
+             "no human child" if no_human else f"human → {child}",
+             f"{len(body.encode('utf-8'))} B"]
+    if renamed:
+        parts.append(f"retitled {renamed}")
+    print(" · ".join(parts))
+    if no_human:
+        print(f"Final message: {a.receipt} on line 1, then your report.md starting with ROUTE:.")
+    else:
+        print(f"Final message: {a.receipt} on line 1, then your report.md starting with ROUTE: "
+              f"(fill `For the human → {child}`).")
     return 0
 
 
@@ -3460,7 +3470,7 @@ In your report, each program you launched has its `- created` line and, below th
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every Manager fork's first message and inherited-read menu: the same-turn reading plan must lead straight to tool calls, and only seat report output is the final reply. Preserve identity, routing, launch authority and native wording through _native.,
+#   comment=Every Manager fork's first message and inherited-read menu: the same-turn reading plan must lead straight to tool calls, and the final reply leads with the receipt AP-ID followed by report.md with the human child AP-ID from seat report's two-line receipt. Preserve identity, routing, launch authority and native wording through _native.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -3634,8 +3644,9 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
         '--human-file ‹human file› --report-file ‹report file›`. The command captures the one '
         "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), adds "
         "its `Full record →` backlink, and appends the report below the receipt's stub with the child's AP-ID "
-        "filled in. End with exactly the command's output, under 20,000 characters: the receipt's AP-ID first, "
-        "then the report starting with ROUTE. The doorbell prints that message. The Manager quotes and links the "
+        "filled in, and prints a two-line receipt naming the human child's AP-ID (not the report body). "
+        "End with the receipt's AP-ID first, then the report starting with ROUTE (your report.md, with "
+        "`For the human → [ap:…]` filled in), under 20,000 characters. The doorbell prints that message. The Manager quotes and links the "
         "child to Dan. A fork boom appends each boom's own final output to the receipt byte for byte "
         "(`node.append_note` with `text_file`) and writes no human child: it finishes with the same command and "
         "`--no-human` in place of the human file, so its report lands below that output."), runtime)
@@ -6915,9 +6926,9 @@ def fork_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             oc_agy.deliver(
                 host, fork, record["generation"],
                 "Your last turn announced a reading plan but made no tool calls and did not finish the job. "
-                "Continue the existing assignment now: make the planned reads, do the work, and finish with "
-                "exactly the output of oc.sh seat report: the receipt AP-ID first, then ROUTE:, Worker: and "
-                "Programs:. Do not repeat a launch or any already completed work. If you cannot proceed, "
+                "Continue the existing assignment now: make the planned reads, do the work, run oc.sh seat report, "
+                "and finish with the receipt AP-ID first, then your report starting with ROUTE:, Worker:, "
+                "Programs: and the human child AP-ID filled in from the receipt. Do not repeat a launch or any already completed work. If you cannot proceed, "
                 "write that outcome through seat report instead of ending on another plan.",
                 message_uuid, only_if_idle=True)
         if code == oc_backend.EXIT_HANDED_OVER:
@@ -7983,7 +7994,7 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true", help="emit trailing Contract C JSON receipt")
     q.set_defaults(fn=cmd_quick)
     r = sub.add_parser("report", help="write Manager fork human child and receipt",
-                       description="Write a Manager fork's human child and report to its receipt AP, then print its final message.",
+                       description="Write a Manager fork's human child and report to its receipt AP, then print a two-line receipt.",
                        epilog="Docs: docs/REFERENCE.md (Manager forks and forklifts).")
     r.add_argument("--receipt", required=True, help="AP-ID of the fork's receipt or Result")
     prose_flag(r, "--title", required=True, help="fork title (used for human child name)")

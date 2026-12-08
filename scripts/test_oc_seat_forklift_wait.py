@@ -742,7 +742,14 @@ def test_a_program_the_inbox_watches_rings_once_at_its_stop_settled_only_on_its_
             report_patch.setattr(oc_seat, "WorkflowyHTTP", ReportWrites)
             assert oc_seat.cmd_report(SimpleNamespace(receipt="[ap:RECEIPT]", title="Routine launch",
                                                       human_file=human_file, report_file=report_file)) == 0
-        final = capsys.readouterr().out
+        receipt_out = capsys.readouterr().out
+        receipt_lines = receipt_out.splitlines()
+        assert len(receipt_lines) == 2
+        assert receipt_lines[0].startswith("✅ report appended → [ap:RECEIPT] · human → [ap:HUMAN1] · ")
+        assert "ROUTE: PROCEED" not in receipt_out and "For the human → [ap:HUMAN1]" in receipt_lines[1]
+        # The fork constructs its final message from its own report.md plus the receipt's [ap:HUMAN1].
+        final = "[ap:RECEIPT]\n" + report_file.read_text(encoding="utf-8").replace(
+            "For the human →", "For the human → [ap:HUMAN1]", 1)
         assert final.startswith("[ap:RECEIPT]\nROUTE: PROCEED") and "For the human → [ap:HUMAN1]" in final
 
     if restated:

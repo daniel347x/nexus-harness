@@ -622,8 +622,8 @@ def test_a_forklift_keeps_the_shared_note_and_adds_its_own_stamp(native, capsys)
     assert BELLS["auto"] in native["sends"][0]["prompt"]
     assert "The call carries `--forklift`" in native["sends"][0]["prompt"]
     for words in (f"`🚜 Forklift · {TITLE}`, `ap_id: auto`", f"forklift of Manager-Session-227 ({ME})",  # as on Claude
-                  'oc.sh seat report --receipt "[ap:RECEIPT]"', "the receipt's AP-ID first, then the report "
-                  "starting with ROUTE", "`verb: point.capture`, with `ap_id: auto`"):
+                  'oc.sh seat report --receipt "[ap:RECEIPT]"', "prints a two-line receipt naming the human child's AP-ID",
+                  "the receipt's AP-ID first, then the report starting with ROUTE", "`verb: point.capture`, with `ap_id: auto`"):
         assert words in native["sends"][0]["prompt"], words
     assert f"🚜 FORKLIFT {NEW} · fork of {ME} (Manager-Session-227)" in capsys.readouterr().out
 

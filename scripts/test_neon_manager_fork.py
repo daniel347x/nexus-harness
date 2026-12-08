@@ -142,6 +142,8 @@ def test_zero_tool_native_fork_gets_one_receipt_keyed_continue_then_an_honest_be
     assert oc_seat.fork_wait(EID2, doorbell="auto", max_s=60, caller=None) == expected
     assert len(host.sent) == 1 and len(waits) == 2
     assert host.sent[0]["only_if_idle"] is True
+    assert "run oc.sh seat report, and finish with the receipt AP-ID first" in host.sent[0]["submitted"]
+    assert "exactly the output of oc.sh seat report" not in host.sent[0]["submitted"]
     assert waits[1]["message_uuid"] == host.sent[0]["message_uuid"]
     output = capsys.readouterr().out
     assert output.count("continuing once") == 1 and "✅" not in output

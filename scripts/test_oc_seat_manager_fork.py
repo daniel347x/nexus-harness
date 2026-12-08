@@ -208,8 +208,9 @@ PINNED_REPORT_CALL = (
     '--human-file ‹human file› --report-file ‹report file›`. The command captures the one '
     "`🗣️ For the human` child titled for this fork (`prog-human`, `ap_id: auto`, no `Created by` line), adds "
     "its `Full record →` backlink, and appends the report below the receipt's stub with the child's AP-ID "
-    "filled in. End with exactly the command's output, under 20,000 characters: the receipt's AP-ID first, "
-    "then the report starting with ROUTE. The doorbell prints that message."
+    "filled in, and prints a two-line receipt naming the human child's AP-ID (not the report body). "
+    "End with the receipt's AP-ID first, then the report starting with ROUTE (your report.md, with "
+    "`For the human → [ap:…]` filled in), under 20,000 characters. The doorbell prints that message."
 )
 
 
@@ -1550,7 +1551,12 @@ def test_report_with_no_human_appends_the_boom_report_as_written(tmp_path, monke
               "- engaged [ap:ROOT1] · the parser rewrite · asked the boom (run r1, 🧾 [ap:ANS1])\nBoom above.")
     assert oc_seat.cmd_report(report_args(tmp_path, report, human=None, no_human=True)) == 0
     assert [verb for verb, _ in log] == ["append_note"] and log[0][1]["text"] == report
-    assert capsys.readouterr().out == f"{RCPT}\n{report}\n"
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert len(lines) == 2
+    assert lines[0] == f"✅ report appended → {RCPT} · no human child · {len(report.encode('utf-8'))} B"
+    assert lines[1] == f"Final message: {RCPT} on line 1, then your report.md starting with ROUTE:."
+    assert "Boom above." not in out and "ROUTE: PROCEED" not in out
     with pytest.raises(SystemExit, match="or --no-human for a boom-only result"):
         oc_seat.cmd_report(report_args(tmp_path, report, human=None))
 
@@ -1577,7 +1583,16 @@ def test_report_retitles_a_result_page_once_its_fork_launched(tmp_path, monkeypa
         {"handle": RCPT, "operation": "remove", "tags": [oc_seat.FORK_RESULT_TAG]},
         {"handle": RCPT, "operation": "add", "tags": [oc_seat.FORKLIFT_TAG]},
     ]}] if renamed else [])
-    assert capsys.readouterr().out.startswith(f"{RCPT}\nROUTE: PROCEED")
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert len(lines) == 2
+    expected_head = f"✅ report appended → {RCPT} · human → [ap:HUMAN1] · "
+    assert lines[0].startswith(expected_head)
+    if renamed:
+        assert f"retitled {renamed}" in lines[0]
+    else:
+        assert "retitled" not in lines[0]
+    assert f"For the human → [ap:HUMAN1]" in lines[1] and "ROUTE: PROCEED" not in out
 
 
 def test_a_failed_retitle_is_one_line_and_never_fails_the_report(tmp_path, monkeypatch, capsys):
