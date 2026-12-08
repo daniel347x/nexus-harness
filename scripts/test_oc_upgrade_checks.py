@@ -49,9 +49,16 @@ OVERLAY_2_3 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.3.0
 OVERLAY_2_4_5 = REPO / "scripts" / "fixtures" / "upgrade_source" / "overlay-v2.4.5"
 CHECKER = REPO / "scripts" / "oc_upgrade_checks.py"
 UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
+SHELL_FILES = ("core/src/shell.ts", "core/src/pty.ts", "core/src/tool/plugin/shell.ts")
 REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}/packages")
                   for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2", "2.4.5")]
 LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json", "plugins/mcp-fetch-timeout.ts")
+
+@pytest.fixture(autouse=True)
+def _isolated_state(tmp_path, monkeypatch):
+    """UP-19 writes a candidate verdict: keep every test's state folder under tmp_path, never the real one."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
               "UP-13", "UP-14", "UP-15", "UP-16", "UP-17", "UP-18", "WR-01", "WR-02", "WR-03")
@@ -1411,3 +1418,78 @@ def test_up09_requires_the_prepare_anchor(tmp_path):
     output = run_checker(packages).stdout
     assert row_marks(output)["UP-09"] == "❌", output
     assert "inside SessionModelRequest.prepare" in output
+
+
+# ───────────────────────────── UP-19: the shell env names (advisory) ─────────────────────────────
+
+def ensure_shell_loci(packages: Path) -> Path:
+    """The fixture keeps only the loci the checker reads; UP-19 needs the three shell files to exist to be mutated."""
+    for rel in SHELL_FILES:
+        path = packages / rel
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("// fixture: no env assignment here\n")
+    return packages
+
+
+def test_up19_is_quiet_on_the_candidate_and_writes_a_clean_verdict(tmp_path):
+    result = run_checker(FIXTURE)
+    assert result.returncode == 0, result.stderr
+    assert "UP-19" not in result.stdout
+    assert failure_count(result.stdout) == 0
+    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    (verdict_path,) = state.glob("check-opencode-*.json")
+    verdict = json.loads(verdict_path.read_text())
+    assert verdict["runtime"] == "opencode" and verdict["mode"] == "candidate"
+    assert verdict["version"] == "candidate" and verdict["state"] == "clean"
+    (check,) = verdict["checks"]
+    assert check["id"] == "shell_names" and check["required"] is False and check["state"] == "ok"
+    assert check["found"] == []
+
+
+def test_up19_reports_a_new_shell_name_without_failing_a_row_or_the_run(tmp_path):
+    packages = ensure_shell_loci(copy_fixture(tmp_path / "candidate"))
+    shell = packages / "core/src/tool/plugin/shell.ts"
+    shell.write_text(shell.read_text() + '\ninvocation.env.OPENCODE_FIXTURE_NEW = "1"\n')
+    result = run_checker(packages)
+    assert result.returncode == 0, result.stderr
+    assert failure_count(result.stdout) == 0
+    assert set(row_marks(result.stdout)) == set(ALL_GROUPS)
+    warnings = [line for line in result.stdout.splitlines() if "UP-19" in line]
+    assert len(warnings) == 1 and "OPENCODE_FIXTURE_NEW" in warnings[0]
+    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    (verdict_path,) = state.glob("check-opencode-*.json")
+    verdict = json.loads(verdict_path.read_text())
+    assert verdict["state"] == "items"
+    assert verdict["items"] == [{"surface": "env", "name": "OPENCODE_FIXTURE_NEW", "change": "new",
+                                 "check": "shell_names"}]
+    assert verdict["binary"]["path"] == str(packages)
+
+
+def test_up19_ignores_locale_names_and_already_known_names(tmp_path):
+    packages = ensure_shell_loci(copy_fixture(tmp_path / "candidate"))
+    (packages / "core/src/pty.ts").write_text(
+        'env.LC_ALL = "C.UTF-8"\nenv.LANG = "C.UTF-8"\nenv.AI_AGENT ||= "opencode"\n'
+        'invocation.env.OPENCODE = "1"\ninvocation.env.AGENT = "1"\n')
+    (packages / "core/src/shell.ts").write_text('env: { AGENT: "1", TERM: "xterm" }\n')
+    result = run_checker(packages)
+    assert result.returncode == 0
+    assert "UP-19" not in result.stdout
+    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    verdict = json.loads(next(state.glob("check-opencode-*.json")).read_text())
+    assert verdict["state"] == "clean"
+
+
+def test_up19_candidate_verdict_is_keyed_by_the_scanned_tree_not_by_the_path(tmp_path):
+    packages = ensure_shell_loci(copy_fixture(tmp_path / "candidate"))
+    first = run_checker(packages)
+    assert first.returncode == 0
+    state = Path(os.environ["XDG_STATE_HOME"]) / "opencode-companion" / "native-surface"
+    (verdict_path,) = state.glob("check-opencode-*.json")
+    digest = json.loads(verdict_path.read_text())["binary"]["sha256"]
+    copy = tmp_path / "elsewhere" / "packages"
+    shutil.copytree(packages, copy)
+    second = run_checker(copy)
+    assert second.returncode == 0
+    verdicts = list(state.glob("check-opencode-*.json"))
+    assert len(verdicts) == 1 and json.loads(verdicts[0].read_text())["binary"]["sha256"] == digest

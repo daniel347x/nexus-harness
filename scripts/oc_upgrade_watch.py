@@ -87,6 +87,15 @@ def gather() -> dict:
     found["claude_installed"] = ".".join(map(str, version_key(out))) if version_key(out) else None
     code, out = run(["npm", "view", CLAUDE_PACKAGE, "version"], 120)
     found["claude_newest"] = ".".join(map(str, version_key(out))) if code == 0 and version_key(out) else None
+    # Antigravity's installed hash and its last verdict (P5 §6.4); lazy so the watch still answers without oc_native.
+    try:
+        import oc_native
+        record = oc_native.artifact_record("antigravity")
+        verdict = oc_native.installed_verdict("antigravity")
+    except Exception:  # noqa: BLE001 — a broken reader is reported as unknown, never as up to date
+        record, verdict = None, None
+    found["antigravity_installed"] = record.get("sha12") if isinstance(record, dict) else None
+    found["antigravity_verdict"] = verdict.get("state") if isinstance(verdict, dict) else None
     return found
 
 
@@ -248,7 +257,7 @@ def status() -> int:
 #   id=opc@upgrade_watch_main,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Weekly upgrade watch: installed vs newest downloadable OpenCode and Claude Code; a read-only oc_upgrade.sh --check on a newer OpenCode; Pocock's skills fetched and checked, never adopted (oc_pocock.weekly); tells the Manager on duty only when something is behind, changed or unreadable; --install sets the weekly systemd user timer. It does not look at Antigravity.,
+#   comment=Weekly upgrade watch: installed vs newest downloadable OpenCode and Claude Code; a read-only oc_upgrade.sh --check on a newer OpenCode; Pocock's skills fetched and checked, never adopted (oc_pocock.weekly); and Antigravity's installed sha12 and last verdict, recorded but kept out of the message and needs_attention (its alerts belong to the minute check). Tells the Manager on duty only when something is behind, changed or unreadable; --install sets the weekly systemd user timer.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])

@@ -106,3 +106,57 @@ def test_contract_check_reads_receipt_and_never_falls_back_to_prose(tmp_path, mo
     assert w.contract_check("v2.3.2", tmp_path)["verdict"] == "exit 1"
     stub_run(0, "all checks pass\n")
     assert w.contract_check("v2.3.3", tmp_path)["verdict"] == "exit 0"
+
+
+# ---------------------------------------------------------------- Antigravity in gather() (V3)
+
+def test_gather_records_antigravity_hash_and_verdict_without_changing_the_message(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    binary = home / ".local/bin/agy"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"#!/bin/sh\nANTIGRAVITY_AGENT=1\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    import oc_native
+    monkeypatch.setitem(oc_native.BINARY_PATHS, "antigravity", binary)
+    sha = __import__("hashlib").sha256(binary.read_bytes()).hexdigest()
+    state = oc_native._state_root()
+    state.mkdir(parents=True, exist_ok=True)
+    (state / f"check-antigravity-{sha[:12]}.json").write_text(
+        __import__("json").dumps({"schema": 1, "runtime": "antigravity", "state": "items",
+                                  "binary": {"path": str(binary), "sha256": sha}}))
+
+    answers = {
+        ("opencode", "--version"): (0, "2.4.5\n"),
+        ("gh", "api"): (0, "[]"),
+        ("claude", "--version"): (0, "2.1.337 (Claude Code)\n"),
+        ("npm", "view"): (0, "2.1.337\n"),
+    }
+
+    def fake_run(cmd, timeout):
+        for key, answer in answers.items():
+            if tuple(cmd[:len(key)]) == key:
+                return answer
+        return (1, "")
+
+    monkeypatch.setattr(w, "run", fake_run)
+    found = dict(w.gather(), report="/x/report.txt")
+    assert found["antigravity_installed"] == sha[:12]
+    assert found["antigravity_verdict"] == "items"
+    plain = {k: v for k, v in found.items() if not k.startswith("antigravity_")}
+    assert w.message(found) == w.message(plain)
+    assert w.needs_attention(found) == w.needs_attention(plain)
+
+
+def test_gather_records_no_antigravity_when_its_binary_is_absent(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    import oc_native
+    monkeypatch.setattr(oc_native, "BINARY_PATHS", {})
+
+    def fake_run(cmd, timeout):
+        return (1, "")
+
+    monkeypatch.setattr(w, "run", fake_run)
+    found = w.gather()
+    assert found["antigravity_installed"] is None and found["antigravity_verdict"] is None

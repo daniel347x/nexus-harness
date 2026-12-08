@@ -22,14 +22,32 @@ text. The positive and altered-witness fixtures live in scripts/test_oc_upgrade_
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
 from pathlib import Path
 
+import native_check
+import native_surface
+
 # A locus upstream renamed with its behaviour unchanged: the same source under each release's name, newest first.
 # 2.4.5 renamed the step's provider-event publisher (createLLMEventPublisher → createStreamEventPublisher).
 STREAM_PUBLISHER = ("core/src/session/runner/publish-stream-event.ts", "core/src/session/runner/publish-llm-event.ts")
+
+# UP-19 reads exactly these three files: the ones that build the environment of OpenCode's shells and terminals.
+SHELL_LOCI = ("core/src/shell.ts", "core/src/pty.ts", "core/src/tool/plugin/shell.ts")
+SHELL_LOCALE = frozenset({"LC_ALL", "LC_CTYPE", "LANG"})
+# Standard shell plumbing, inherited rather than set by OpenCode: no runtime prefix claims it, and it is not a runtime
+# marker, so it is not a review item (the locale names are the ones the locked spec names; the rest are their kind).
+SHELL_PLUMBING = frozenset({"TERM", "PATH", "HOME", "PWD", "OLDPWD", "SHLVL", "_", "USER", "LOGNAME", "SHELL",
+                            "TMPDIR", "TZ", "OPENCODE_PTY_BIN"})
+SHELL_IGNORED = SHELL_LOCALE | SHELL_PLUMBING
+# `env.NAME =` / `env.NAME ||=` (not `process.env.NAME`, which is a build knob such as OPENCODE_PTY_BIN) and the keys of
+# an `env: { NAME: ... }` map.
+SHELL_ASSIGN = re.compile(r"(?<!process\.)\benv\.([A-Z][A-Z0-9_]+)\s*(?:\|\|=|=)")
+SHELL_OBJECT = re.compile(r"\benv:\s*\{([^{}]*)\}")
+SHELL_KEY = re.compile(r"^\s*([A-Z][A-Z0-9_]+)\s*:")
 
 # The completeness bar for the §9 checks. `ensure_clone` in oc_upgrade.sh owns acquisition; an existing
 # packages/core/src alone is NOT enough — the model-effort chain lives in packages/ai/src. A tuple entry is one locus
@@ -1712,6 +1730,66 @@ def check_chatgpt_readiness(rep: Report, src: SourceTree) -> None:
     ))
 
 
+# ───────────────────────────── UP-19: the shell env names, advisory ─────────────────────────────
+
+def shell_names(src: SourceTree) -> list[str]:
+    """Every environment name the candidate's own shell/terminal source assigns, deduplicated (§6.3 UP-19)."""
+    names: list[str] = []
+    for rel in SHELL_LOCI:
+        text = src.read(rel)
+        if text is None:
+            continue
+        names += [match.group(1) for match in SHELL_ASSIGN.finditer(text)]
+        for match in SHELL_OBJECT.finditer(text):
+            for part in match.group(1).split(","):
+                key = SHELL_KEY.match(part)
+                if key:
+                    names.append(key.group(1))
+    return sorted({name for name in names if name not in SHELL_IGNORED})
+
+
+def shell_tree_digest(packages: Path) -> str:
+    """A deterministic identity for the scanned source tree: the sorted loci and their bytes, hashed."""
+    digest = hashlib.sha256()
+    for rel in sorted(SHELL_LOCI):
+        digest.update(rel.encode("utf-8") + b"\0")
+        try:
+            digest.update((packages / rel).read_bytes())
+        except OSError:
+            digest.update(b"-missing-")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def check_up19(src: SourceTree, *, version: str | None = None) -> None:
+    """UP-19 (advisory): the shell env names the candidate's source adds, against the inventory.
+
+    It prints a warning only when a name is new and writes the candidate-tree verdict; it adds no `Report` row, so
+    `Report.fails` and the upgrade's exit status are unchanged, and the existing refusal policy stays that script's.
+    """
+    names = shell_names(src)
+    items = []
+    for name in names:
+        runtime = native_surface.env_runtime(name)
+        if runtime is not None and native_surface.known(runtime, "env", name):
+            continue
+        items.append({"surface": "env", "name": name, "change": "new", "evidence": "declared"})
+    if items:
+        print(f"  ⚠️ UP-19 · native-surface shell env names: {', '.join(item['name'] for item in items)} "
+              f"(new in this candidate; review config/native_surface.toml)")
+    try:
+        native_check.write_verdict(
+            "opencode", binary_path=src.packages, sha256=shell_tree_digest(src.packages),
+            version=version or "candidate", mode="candidate",
+            checks=[{"id": "shell_names", "required": False,
+                     "state": "found" if items else "ok",
+                     "coverage": f"{len(names)} assigned shell env names in {len(SHELL_LOCI)} files",
+                     "found": items}],
+            state_root=native_check.state_dir(), inventory=native_surface.revision())
+    except Exception as error:  # noqa: BLE001 — an unwritten advisory verdict never changes the upgrade's own result
+        print(f"  ⚠️ UP-19 · the candidate verdict could not be written ({type(error).__name__}: {error})")
+
+
 # ───────────────────────────── orchestration ─────────────────────────────
 
 # @beacon[
@@ -1901,7 +1979,7 @@ def check_pty_handoff(rep: Report, src: SourceTree) -> None:
                         'yield* ShellTool.reattach({ shell, jobs, sessions: notices, sessionID, info })'))
 
 
-def run(packages: Path, repo: Path) -> Report:
+def run(packages: Path, repo: Path, *, version: str | None = None) -> Report:
     src = SourceTree(packages, repo)
     rep = Report()
     check_up02(rep, src)
@@ -1929,6 +2007,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_restart_continuity(rep, src)
     check_strand_sources(rep, src)
     check_pty_handoff(rep, src)
+    check_up19(src, version=version)
     return rep
 
 
@@ -1936,19 +2015,20 @@ def run(packages: Path, repo: Path) -> Report:
 #   id=auto-beacon@oc_upgrade_checks-main,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions model effort plugin hooks Workflowy invocation managed boot continuity ChatGPT catalog readiness and the loaded-location debug list; each row names its locus and live limit and feeds the existing exit-4/--force policy.,
+#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions model effort plugin hooks Workflowy invocation managed boot continuity ChatGPT catalog readiness and the loaded-location debug list; each row names its locus and live limit and feeds the existing exit-4/--force policy. UP-19 adds only an advisory print and a candidate-tree verdict for the shell env names, never a row or a failure.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="§9 dependency contract checks for oc_upgrade.sh --check")
     ap.add_argument("--packages", required=True, help="the candidate clone's packages/ directory")
     ap.add_argument("--repo", default=str(Path(__file__).resolve().parents[1]),
                     help="the companion repository root (default: this script's repository)")
+    ap.add_argument("--version", help="the candidate version, recorded in the UP-19 verdict (default: candidate)")
     args = ap.parse_args(argv)
     packages = Path(args.packages)
     if not packages.is_dir():
         print(f"  ❌ UP-02 SOURCE: candidate source set: {packages} is not a directory", file=sys.stderr)
         return 2
-    print(run(packages, Path(args.repo)).render())
+    print(run(packages, Path(args.repo), version=args.version).render())
     return 0
 
 

@@ -43,6 +43,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from oc_common import prose_flag
 
@@ -310,13 +311,28 @@ def keep_copy(paths: Paths, version: str, *, dry_run: bool) -> Path:
     return dest
 
 
+def last_verdict(paths: Paths, version: str, *, state_root: str | None = None) -> str | None:
+    """The state of the newest verdict for this exact binary (its sha12), or None when there is none."""
+    binary = paths.versions / version
+    if not binary.is_file():
+        return None
+    import native_check
+    root = Path(state_root) if state_root else native_check.state_dir()
+    try:
+        data = json.loads((root / f"check-claude-{sha256(binary)[:12]}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data.get("state") if isinstance(data, dict) else None
+
+
 # @beacon[
 #   id=opc@claude_version.cmd_mark_good,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Records a version as known-good and keeps a hard link of its binary so the installer's pruning cannot take it away.,
+#   comment=Records a version as known-good, keeps a hard link of its binary so the installer's pruning cannot take it away, and prints the last static check's verdict for those bytes (or none).,
 # ]
-def cmd_mark_good(paths: Paths, version: str | None, note: str | None, *, dry_run=False, out=print) -> int:
+def cmd_mark_good(paths: Paths, version: str | None, note: str | None, *, dry_run=False, out=print,
+                  state_root: str | None = None) -> int:
     version = version or current_version(paths)
     if not version:
         raise Refused("no version given and the launcher's current version is unknown")
@@ -345,7 +361,8 @@ def cmd_mark_good(paths: Paths, version: str | None, note: str | None, *, dry_ru
         out(f"DRY RUN: would mark {version} good in {paths.record} and keep its binary in {paths.copies}")
         return 0
     write_json_atomic(paths.record, record)
-    out(f"marked {version} good ({paths.record}); binary kept at {entry['kept_copy']}")
+    out(f"marked {version} good · verdict: {last_verdict(paths, version, state_root=state_root) or 'none'} "
+        f"({paths.record}); binary kept at {entry['kept_copy']}")
     return 0
 
 
@@ -435,6 +452,170 @@ def cmd_freeze(paths: Paths, frozen: bool, *, dry_run=False, out=print) -> int:
         out("Automatic updates are back on: the next interactive `claude` start updates to the newest "
             "release on your channel. Mark it good once it has run real work: claude_version.sh mark-good")
     return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# Static checks (V3): `check` and `update`
+# ---------------------------------------------------------------------------------------------
+
+def installer_binary(paths: Paths) -> str | None:
+    """`claude install` runs through the launcher's binary when present, else the newest binary on disk."""
+    if paths.launcher.is_file():
+        try:
+            return str(Path(os.path.realpath(paths.launcher)))
+        except OSError:
+            return str(paths.launcher)
+    on_disk = versions_on_disk(paths)
+    return str(paths.versions / on_disk[-1]) if on_disk else None
+
+
+def verdict_line(verdict: dict) -> str:
+    """One concise NP8-clean line: state, item count and names (at most 20; never a value)."""
+    items = verdict.get("items") or []
+    names = sorted({str(item.get("name")) for item in items if item.get("name")})
+    shown = ", ".join(names[:20]) + (f", +{len(names) - 20} more" if len(names) > 20 else "")
+    return (f"check {verdict.get('runtime')} {verdict.get('version') or '(version unknown)'}: "
+            f"{verdict.get('state')} — {len(items)} item(s)" + (": " + shown if names else ""))
+
+
+def run_check(path, *, version, mode="static", state_root, out=print) -> dict | None:
+    """Run the static checks on exactly `path`, print the summary; → the verdict, or None when no verdict was written."""
+    import native_check
+    try:
+        verdict = native_check.run("claude", path, version=version, mode=mode, state_root=state_root)
+    except (OSError, ValueError) as error:
+        out(f"check: {type(error).__name__}: {error}")
+        return None
+    if verdict.get("aborted"):
+        out(f"check: {path} changed while it was read; nothing was written for sha12 {verdict.get('sha12')}")
+        return None
+    out(verdict_line(verdict))
+    return verdict
+
+
+def stage_candidate(paths: Paths, version: str, *, out=print) -> tuple[Path | None, Path | None]:
+    """Install `version` under a scratch HOME; → (the staged binary inside it, the scratch dir) or (None, scratch)."""
+    installer = installer_binary(paths)
+    if not installer:
+        out("check: no installer binary is available (no launcher, no version on disk)")
+        return None, None
+    scratch = Path(tempfile.mkdtemp(prefix="claude-check-"))
+    staged = scratch / ".local/share/claude/versions" / version
+    try:
+        done = subprocess.run([installer, "install", version], stdin=subprocess.DEVNULL,
+                              env={**os.environ, "HOME": str(scratch)}, cwd=str(scratch), timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        out(f"check: staging {version} under a scratch HOME failed: {error}")
+        return None, scratch
+    if done.returncode != 0:
+        out(f"check: `claude install {version}` under a scratch HOME exited {done.returncode}; nothing checked")
+        return None, scratch
+    if not staged.is_file() or staged.stat().st_size == 0:
+        out(f"check: staging produced no binary at {staged}")
+        return None, scratch
+    resolved = staged.resolve()
+    inside = scratch.resolve()
+    if resolved != inside and inside not in resolved.parents:
+        out(f"check: the staged binary resolves outside the scratch HOME ({resolved}); not reading it")
+        return None, scratch
+    return resolved, scratch
+
+
+def cmd_check(paths: Paths, target: str | None, *, state_root: str | None = None, out=print) -> int:
+    """`check [TARGET]`: a file, a version on disk, a version staged under a scratch HOME, or the launcher's target.
+
+    Exit 0 whenever a verdict was written (even `items` or `inconclusive`); 1 only when resolution or staging failed
+    or the run aborted with nothing written. It never executes the checked artifact.
+    """
+    import native_check
+    real_state_root = Path(state_root) if state_root else native_check.state_dir()
+    if target is not None and Path(target).is_file():
+        name = Path(target).name
+        version = name if VERSION_RE.match(name) else "unknown"
+        return 0 if run_check(Path(target).resolve(), version=version, state_root=real_state_root,
+                              out=out) else 1
+    if target is None:
+        if not paths.launcher.is_file():
+            out(f"check: no launcher at {paths.launcher}")
+            return 1
+        resolved = Path(os.path.realpath(paths.launcher))
+        if not resolved.is_file():
+            out(f"check: the launcher target {resolved} does not exist")
+            return 1
+        return 0 if run_check(resolved, version=current_version(paths) or "unknown",
+                              state_root=real_state_root, out=out) else 1
+    if VERSION_RE.match(target) and (paths.versions / target).is_file():
+        return 0 if run_check(paths.versions / target, version=target, state_root=real_state_root,
+                              out=out) else 1
+    if not VERSION_RE.match(target):
+        out(f"check: {target!r} is neither an existing file nor a version number like 2.1.300")
+        return 1
+    staged, scratch = stage_candidate(paths, target, out=out)
+    try:
+        if staged is None:
+            return 1
+        return 0 if run_check(staged, version=target, state_root=real_state_root, out=out) else 1
+    finally:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+def install_now(installer: str, version: str | None, *, out=print) -> int:
+    """Run `[installer, install, VERSION?]` under the real HOME; → the installer's exact exit code."""
+    command = [installer, "install"] + ([version] if version else [])
+    out(f"installing{' ' + version if version else ' the newest release'} under the real HOME ({installer})")
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        out(f"install failed: {error}")
+        return 1
+    return done.returncode
+
+
+def cmd_update(paths: Paths, target: str | None, *, state_root: str | None = None, out=print) -> int:
+    """`update [VERSION]`: check the candidate first, then install; the install's exit code is the command's.
+
+    A red or inconclusive verdict is printed and never changes what happens: nothing is refused.
+    """
+    import native_check
+    real_state_root = Path(state_root) if state_root else native_check.state_dir()
+    installer = installer_binary(paths)
+    if not installer:
+        out("update: no installer binary is available (no launcher, no version on disk)")
+        return 1
+    if target is not None:
+        verdict = None
+        if VERSION_RE.match(target) and (paths.versions / target).is_file():
+            verdict = run_check(paths.versions / target, version=target, state_root=real_state_root, out=out)
+        elif VERSION_RE.match(target):
+            staged, scratch = stage_candidate(paths, target, out=out)
+            try:
+                if staged is not None:
+                    verdict = run_check(staged, version=target, state_root=real_state_root, out=out)
+            finally:
+                if scratch is not None:
+                    shutil.rmtree(scratch, ignore_errors=True)
+        else:
+            out(f"update: {target!r} is not a version number like 2.1.300")
+            return 1
+        code = install_now(installer, target, out=out)
+        if verdict is not None:
+            if code != 0:
+                out(f"the install exited {code}; the candidate verdict above stands: {verdict.get('state')}")
+            else:
+                out(f"candidate verdict: {verdict.get('state')}")
+        return code
+    code = install_now(installer, None, out=out)
+    if paths.launcher.is_file():
+        resolved = Path(os.path.realpath(paths.launcher))
+        if resolved.is_file():
+            run_check(resolved, version=current_version(paths) or "unknown", mode="post-install",
+                      state_root=real_state_root, out=out)
+        else:
+            out(f"post-install: the launcher target {resolved} does not exist; no check ran")
+    else:
+        out("post-install: no launcher exists; no check ran")
+    return code
 
 
 def restore_binary(paths: Paths, version: str, *, dry_run: bool, out) -> str:
@@ -544,12 +725,20 @@ def cmd_rollback(paths: Paths, requested: str | None, *, freeze=True, dry_run=Fa
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="claude_version.sh",
-        description="Claude Code (native WSL install) version status, known-good record, rollback and update freeze.",
+        description="Claude Code (native WSL install) version status, static checks, update, known-good record, "
+                    "rollback and update freeze.",
         epilog=f'From PowerShell: wsl bash -lc "bash {SCRIPT} rollback"')
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="current version, versions on disk, known-good, update state")
+    check = sub.add_parser("check", help="static checks on a version or a binary file; writes its verdict")
+    check.add_argument("target", nargs="?", help="a version (staged under a scratch HOME when absent), or a file path")
+    check.add_argument("--state-root", help="where verdicts and names files live (default: XDG_STATE_HOME)")
+    upd = sub.add_parser("update", help="check the candidate, then install it (a check never refuses an install)")
+    upd.add_argument("version", nargs="?", help="the version to install (default: the newest release)")
+    upd.add_argument("--state-root", help="where verdicts and names files live (default: XDG_STATE_HOME)")
     mark = sub.add_parser("mark-good", help="record a version (default: current) as known-good")
     mark.add_argument("version", nargs="?")
+    mark.add_argument("--state-root", help="where to read the last verdict (default: XDG_STATE_HOME)")
     prose_flag(mark, "--note", help="why it is good (stored in the record)")
     mark.add_argument("--dry-run", action="store_true")
     unmark = sub.add_parser("unmark", help="remove a version from the known-good record")
@@ -569,7 +758,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=opc@claude_version.main,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Entry point of scripts/claude_version.sh (status · mark-good · unmark · rollback · freeze · unfreeze); every path from $HOME. There is no install or check verb: an update is a bare claude install outside this script.,
+#   comment=Entry point of scripts/claude_version.sh (status · check · update · mark-good · unmark · rollback · freeze · unfreeze); every path from $HOME. check binds the static checks to one artifact (a version not on disk is staged under a scratch HOME); update checks the candidate and then installs, and no check ever refuses it.,
 # ]
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
@@ -577,8 +766,13 @@ def main(argv=None) -> int:
     try:
         if args.command == "status":
             return cmd_status(paths)
+        if args.command == "check":
+            return cmd_check(paths, args.target, state_root=args.state_root)
+        if args.command == "update":
+            return cmd_update(paths, args.version, state_root=args.state_root)
         if args.command == "mark-good":
-            return cmd_mark_good(paths, args.version, args.note, dry_run=args.dry_run)
+            return cmd_mark_good(paths, args.version, args.note, dry_run=args.dry_run,
+                                 state_root=args.state_root)
         if args.command == "unmark":
             return cmd_unmark(paths, args.version, dry_run=args.dry_run)
         if args.command == "rollback":

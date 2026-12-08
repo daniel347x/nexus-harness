@@ -97,9 +97,10 @@ not change, so what was checked is what starts. This adds no operational refusal
 cannot load its inventory could never have started the service, and today that class is found after
 the old process is stopped.
 
-A few probes and one-off children do build their environment from named names and nothing else
-(`history_restore_proof.py`, `oc_prose_probe.py`, `claude_headless/stdio_probe.py`,
-`fork_notice.py`, `annual_enrollment.py`, the tripwire's `runuser` call). No service does.
+Every service builds its environment from named sources (§1.1). A few probes and one-off children build
+the same way outside a service start (`history_restore_proof.py`, `oc_prose_probe.py`,
+`claude_headless/stdio_probe.py`, `fork_notice.py`, `annual_enrollment.py`, the tripwire's
+`runuser` call).
 
 `oc_warm_handoff_check.main` is the one live proof of this rule: on a throwaway OpenCode service it
 plants one fake value per runtime prefix and per session name of the inventory, and the new server,
@@ -123,13 +124,15 @@ V1b, the launch's own lists. A name absent from a list is kept and passed on.
 
 A service's names are one reviewed inventory: a name a runtime's namespace claims is dropped from
 the manager's environment, and a name a service needs is declared for it or not present at all. The
-launch's lists are V1b's to fold into the same inventory: `_PARENT_SESSION_ENV_NAMES` writes the
-Claude names a second time, and neither it nor the inventory's `env` surface names an
-`ANTIGRAVITY_*` or `AGY_*` name, so a launch from a Neon session's shell still passes that session's
-context, its `AGY_CONTEXT_*` binding included, until the child rule lands. Of the two production
-session launches, `sanitize_environment` keeps that binding in every Claude child and
-`antigravity.build_launch` removes it. `Runtime.quota_read` and the census child also remove it,
-for their own one-shot children.
+inventory now names each runtime's prefixes and every session name (`ANTIGRAVITY_*` and `AGY_*`
+included), so `service_env.child_environment` already drops them for the detached children it
+builds. The launch's own lists remain until V1b folds them into the same inventory:
+`_PARENT_SESSION_ENV_NAMES` writes the Claude names a second time, and `sanitize_environment` still
+judges a Claude child by those lists, so a launch from a Neon session's shell passes that session's
+context until the child rule lands. Of the two production session launches,
+`sanitize_environment` keeps that binding in every Claude child and `antigravity.build_launch`
+removes it. `Runtime.quota_read` and the census child also remove it, for their own one-shot
+children.
 
 ### 1.3 What a native child is given
 
@@ -171,38 +174,40 @@ flowchart LR
         OCR --> OCM["smoke: the binary and the server report the version;<br/>history.tsv; --rollback"]
     end
 
-    subgraph CL["Claude Code: no wrapper around the install"]
-        CLI["claude install VERSION by hand,<br/>or the interactive UI's own updater"] --> CLL["~/.local/bin/claude repointed:<br/>every new launch runs it, the host's included"]
+    subgraph CL["Claude Code: a wrapper, and the UI's own updater"]
+        CLI["claude_version.sh update [VERSION]:<br/>the static checks on the candidate, then claude install;<br/>a red or inconclusive check prints and never refuses"] --> CLL["~/.local/bin/claude repointed:<br/>every new launch runs it, the host's included"]
         CLL --> CLP["the host's next launch sees a new binary identity and<br/>re-proves the stdio channels (a fork also re-proves its fork notice);<br/>neither proof refuses a launch"]
-        CLP --> CLS["a smoke by hand, then<br/>claude_version.sh mark-good, or rollback (freeze, repoint)"]
+        CLP --> CLS["a smoke by hand, then<br/>claude_version.sh mark-good (prints the verdict), or rollback (freeze, repoint)"]
     end
 
-    subgraph AG["Antigravity: it updates itself"]
+    subgraph AG["Antigravity: it updates itself; the wrapper only reads"]
         AGU["agy's own updater replaces ~/.local/bin/agy in place"] --> AGH["the first generation on it: the host reads agentInfo.version<br/>and runs the login-structure check once for that version"]
+        AGU --> AGC["agy_version.sh check: the static checks on the installed binary,<br/>mode post-install; mark-good keeps a copy, rollback restores one"]
     end
 
-    WATCH["oc-upgrade-watch.timer, Sundays: oc_upgrade_watch.py<br/>installed against newest for OpenCode and Claude Code;<br/>a read-only oc_upgrade.sh --check on a newer OpenCode"]
+    WATCH["oc-upgrade-watch.timer, Sundays: oc_upgrade_watch.py<br/>installed against newest for OpenCode and Claude Code;<br/>a read-only oc_upgrade.sh --check on a newer OpenCode;<br/>Antigravity's installed sha12 and last verdict recorded"]
     WATCH -.->|"tells the Manager on duty when behind"| OCU
     WATCH -.-> CLI
 ```
 
 | | OpenCode | Claude Code | Antigravity |
 |---|---|---|---|
-| Wrapper | `oc_upgrade.sh` with `oc_upgrade_checks.py` | `claude_version.sh` → `claude_version.py`: `status`, `mark-good`, `unmark`, `rollback`, `freeze`, `unfreeze`. It has no `update` and no `check`: the install is a bare `claude install VERSION`. | None. |
-| Checked before it is installed | The contract rows (`UP-…`, `WR-…`), every one read from the target's source and its OpenAPI file as text. Nothing runs the candidate. | Nothing | Nothing: it has already replaced itself |
+| Wrapper | `oc_upgrade.sh` with `oc_upgrade_checks.py` | `claude_version.sh` → `claude_version.py`: `status`, `check`, `update`, `mark-good`, `unmark`, `rollback`, `freeze`, `unfreeze`. `check` binds the static checks to one artifact; a version not on disk is staged under a scratch `HOME`, and the real launcher is never touched. `update` checks the candidate and then installs. | `agy_version.sh` → `agy_version.py`: `status`, `check`, `mark-good`, `rollback`. No `update` verb, and no script runs `agy`: Antigravity updates itself. |
+| Checked before it is installed | The contract rows (`UP-…`, `WR-…`), every one read from the target's source and its OpenAPI file as text. Nothing runs the candidate. | The static checks of §6.3, read from the candidate's bytes (`check`, and `update` before it installs). A red or inconclusive verdict is printed and never refuses the install. | Nothing before: it has already replaced itself. `agy_version.sh check` reads the installed binary (`mode: "post-install"`). |
 | First run, and what is checked before it carries production work | After the install, before the service is replaced: `probe_candidate_config` starts the new binary on a throwaway server. A config or plugin it rejects refuses the restart; the old server keeps running while the new binary is already on disk. | Under the launch lock, before each new generation whose binary identity differs from the one last proved, `Host.prove_stdio` runs the new binary in a credential-free probe. `Host.prove_fork_notice` is reached only for a fork or a resumed fork. Whatever either verdict, that generation then starts on the new binary. | Nothing: its first run is a production frontend or the host's `agy usage` |
-| Checked once it is in production | The smoke; by hand `oc.sh cache_check`, `mcp_silence_test`, `prose_probe` | Each generation proves itself: the launch preflight, the `initialize` and effective-settings readback that `rules.collection_refusal` requires, and `NativeSession.root_search_witness` (was the hook called for a `Bash`, `Grep` or `Glob` call). By hand: a quick seat, a fork, a steer, the root-search and delete guards. | Each launch requires the `systemPrompt.append` capability. After the first `initialize` reply of a version this host run has not checked, `antigravity.check_login_structure` (also `oc.sh neon_switch check`): the login file's key names, the enrolled account, the binary's program name |
-| A red check | Refuses the upgrade unless `--force`; a red smoke warns | A failed stdio proof selects pipes for that generation and raises one warning incident (`Host.warn_stdio`). A failed fork-notice proof leaves that fork's notice off: its source-alive name is not set. Neither refuses a launch. | Shown in `health.lifecycle.neon.login_check`, which nothing reads. Separately, the start gate refuses a launch whose login account it cannot identify. |
-| Rollback | `oc_upgrade.sh --rollback` (within a major, or `--binary` with a kept copy) | `claude_version.sh rollback`: freezes updates, repoints the launcher to a version marked good | None |
+| Checked once it is in production | The smoke; by hand `oc.sh cache_check`, `mcp_silence_test`, `prose_probe`; the advisory `UP-19` on the candidate's shell env names | Each generation proves itself: the launch preflight, the `initialize` and effective-settings readback that `rules.collection_refusal` requires, and `NativeSession.root_search_witness` (was the hook called for a `Bash`, `Grep` or `Glob` call). By hand: a quick seat, a fork, a steer, the root-search and delete guards. A verdict is stored per binary hash. | Each launch requires the `systemPrompt.append` capability. After the first `initialize` reply of a version this host run has not checked, `antigravity.check_login_structure` (also `oc.sh neon_switch check`): the login file's key names, the enrolled account, the binary's program name. A verdict is stored per binary hash. |
+| A red check | Refuses the upgrade unless `--force`; a red smoke warns | Printed and recorded in the verdict; it never refuses an install or a launch. A failed stdio proof selects pipes for that generation and raises one warning incident (`Host.warn_stdio`). A failed fork-notice proof leaves that fork's notice off: its source-alive name is not set. | Shown in `health.lifecycle.neon.login_check`, and in the verdict as the `login_shape` item. Separately, the start gate refuses a launch whose login account it cannot identify. |
+| Rollback | `oc_upgrade.sh --rollback` (within a major, or `--binary` with a kept copy) | `claude_version.sh rollback`: freezes updates, repoints the launcher to a version marked good | `agy_version.sh rollback`: restores the newest kept copy (`mark-good` keeps two at most) |
 | Updates by itself | No, as deployed: it moves only when `oc_upgrade.sh` runs | Only from the interactive UI, which the headless host never runs | Yes |
 | The running version, as the harness sees it | `GET /api/info`, printed at each restart and compared only in the upgrade's smoke | `claude_code_version` in each `initialize` reply, kept as `native_cli_version` on the session record; `claude --version` in `host.subscription_preflight` | `agentInfo.version` at `initialize`, kept as `binary_version`; the binary's path and SHA-256 in each launch record, compared with nothing |
-| Version watch | The Sunday timer | The Sunday timer | None |
+| Version watch | The Sunday timer | The Sunday timer | Recorded by the Sunday timer: the installed `sha12` and the last verdict |
 
 `scripts/test_no_version_gates.py` fails any exact-version gate on an external tool, so every
-safety here is a check or a rollback, never a pin. The two Claude capability proofs are the only
-checks keyed to the binary that will run, and they live in the host's memory. No stored record
-says which version, or which binary, has been checked: a version is recorded per session and
-compared with nothing.
+safety here is a check or a rollback, never a pin. A verdict is keyed by the binary's SHA-256, not a
+version string: `check-‹runtime›-‹sha12›.json` carries every check that ran, each with its own time,
+mode and companion commit, and the names file beside it records the namespace literals for the next
+artifact's comparison. `oc.sh native status` reads the installed binaries' verdicts, and
+`oc.sh native review RUNTIME` writes one evidence packet for the names no entry covers.
 
 ## 3. The native vocabulary the harness reads, and what an unknown does today
 
@@ -211,20 +216,20 @@ compared with nothing.
 | Claude · stream frame types | `host.KNOWN_TYPES`, read in `NativeSession.frame` | Kept as an `unknown_frame` event; the record gets `protocol_attention`. |
 | Claude · `system` subtypes | An inline tuple in `NativeSession.project` | An `unknown_system_subtype` event; the subtype joins the record's `unknown_system_subtypes`, and `rules.collection_refusal` then refuses that generation (`unknown_subtype`). One `collection_refused` item per session. |
 | Claude · the hook the host registers | `host.INITIALIZE_HOOKS`: `PreToolUse` on `Bash\|Grep\|Glob` | A renamed tool no longer reaches the root-search and delete guards. `NativeSession.root_search_witness` flags a call by one of the three names it knows that ran unseen; it cannot see a new name. |
-| Claude · environment names | The lists of 1.2 | Kept and passed on. In a feature-gate namespace it also marks the launch envelope (`unknown_env_names`). |
+| Claude · environment names | The inventory's `env` entries, read by `service_environment` and `child_environment`, and the launch's lists of §1.2 | Kept and passed on. In a feature-gate namespace it also marks the launch envelope (`unknown_env_names`). The static checks report an embedded session-list name the inventory lacks (`session_lists`) and, in review, a namespaced literal new since the previous artifact. |
 | Claude · settings and readback keys | `ENVELOPE_REVIEWED_PROFILE_KEYS`, `_REQUIRED_FALSE_PROFILE_KEYS`; the readback checks in `rules.collection_refusal` | An unreviewed profile key marks the envelope (`unknown_profile_keys`). A missing or renamed readback key refuses every generation (`setting_not_false:‹key›`, `no_env_block`, `cron_gate_open`, `state_events_off`). |
 | Claude · control requests the host sends | `controls.CONTROL_METHODS` | Ours to change. |
 | Antigravity · ACP methods and capabilities | Inline in `antigravity.Native` | A missing `systemPrompt.append` capability fails the setup. |
 | Antigravity · `sessionUpdate` kinds | Inline in `Native.project`: `usage_update`, `config_option_update`, `tool_call`, `tool_call_update`, `agent_message_chunk` | Any other kind changes nothing and leaves no mark that it was unknown. The raw frame stays in the run folder. |
 | Antigravity · hook events | `antigravity.HOOK_EVENTS`, six names | An event outside the six is never registered, so it never arrives; a hook post naming one is refused. |
 | Antigravity · transcript step types and statuses | Matched by name in `agy_context.Transcript.observe` (`CHECKPOINT`, `SYSTEM_MESSAGE`, `PLANNER_RESPONSE`) and in the delivery and lifecycle readers | Any other type is normalized and kept, and drives nothing. |
-| Antigravity · environment names | The removal loop in `antigravity.build_launch` | Kept and passed on; nothing judges them. |
+| Antigravity · environment names | The inventory's `env` entries (each is a session name), and `antigravity.build_launch`'s removal loop | Kept and passed on by the launch; the static check reports a new `AGY_` or `ANTIGRAVITY_` literal the inventory lacks. |
 | OpenCode · API and plugin contract | `oc_upgrade_checks.py`'s rows | A failed row at upgrade time. |
-| OpenCode · shell markers | `_OPENCODE_PARENT_ENV_NAMES` | Kept and passed on. |
+| OpenCode · shell markers | The inventory's `env` entries, and `_OPENCODE_PARENT_ENV_NAMES` until V1b | Declared names are dropped from a child; the advisory `UP-19` prints a candidate's own new shell env name and never fails the upgrade. |
 
-Each vocabulary is a list or an inline comparison in the module that reads it. None is shared
-between the launch, the stream reader and the update checks, and the update checks read none of
-the host's lists.
+The environment vocabulary is one reviewed file, read by the services' builder, the detached children's
+builder and the static checks; the checks read it and never edit it. The frame types, subtypes, hook
+events, tool names and flags remain per-module lists until V4 makes each a view of the same inventory.
 
 ## 4. Where an unknown surfaces today
 
@@ -293,9 +298,12 @@ flowchart TB
 ## 5. The faults today
 
 - **The lists are maintained by incident.** A new session-context name from a runtime update is
-  unknown to every list until someone adds it to each one, in two files that must agree.
-- **The removal is by exact name, and one runtime's family is missing.** `CLAUDE*` names are
-  removed one at a time; `ANTIGRAVITY_*` and `AGY_*` (other than the binding) are never removed.
+  unknown to every list until someone adds it to each one, in two files that must agree. The checks
+  now find the names a new artifact carries, but reviewing them is still a commit by hand.
+- **The child rule is still by exact name.** `ANTIGRAVITY_*` and `AGY_*` are in the inventory and
+  `service_env.child_environment` drops every runtime's prefixes and session names, but the Claude
+  launch's own lists (`_PARENT_SESSION_ENV_NAMES`) still govern what a Claude child receives until
+  V1b folds them into the inventory; `CLAUDE*` names are removed one at a time there.
 - **An unknown is quiet until it strands sessions.** An unreviewed name is a to-do that nothing
   escalates. An unknown that refuses collection is one item per session, and reaches the Manager
   at once only as the minute check's leak count, after those sessions have outstayed their grace
@@ -307,7 +315,10 @@ flowchart TB
   A proved exit and a new generation replace them, because the next generation's record is built
   anew. `protocol_attention` holds automatic settlement only; a deliberate operator close treats
   it as advisory.
-- **Two runtimes are updated with no check of their names or vocabulary.** After a Claude Code
-  update the host re-proves two capabilities and nothing else; the rest is real work. Antigravity
-  updates itself and only its login file's shape is looked at, in a result nothing reads.
-- **No record ties an observed unknown to the version that brought it.**
+- **A check reads names, not conditions.** The static checks compare an artifact's names against
+  the inventory, so a default that changed with no new name, a message whose meaning changed, or a
+  server-side change is not found by them: a changed default is met only by the reaper, one refused
+  generation at a time. No check refuses an install, and none starts a session or a model.
+- **A record ties names to the artifact, not to the session.** A verdict carries the binary's
+  SHA-256 and version, so a name a new artifact brought is recorded against it; the host's own
+  register of unknown items is not stamped with the binary version that carried each one.

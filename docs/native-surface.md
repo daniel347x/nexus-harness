@@ -52,12 +52,27 @@ To review an item is to commit an entry to `config/native_surface.toml` on `main
   their legs, unknown names, consumed names a binary lost, a full register and binaries without a conclusive verdict.
 - `oc.sh native probe [--json]` — what the calling shell holds that nothing accounts for, by name only. It is how a
   new marker with no known prefix is found.
-- `oc.sh native review RUNTIME` (from its leg) — writes one evidence packet beside the verdict and prints the fixed
-  prompt below with the packet's path. The Manager on duty runs it as a quick job when the tell names unclassified
-  items.
+- `oc.sh native review RUNTIME` — writes one evidence packet beside the verdict and prints the fixed prompt below
+  with the packet's path. The Manager on duty runs it as a quick job when the tell names unclassified items.
 
 Nothing is blocked while an item is open: names are dropped, sessions are collected, and the item stays in the App
 and is told again once a day.
+
+## The checks and the verdict
+
+Each runtime's wrapper runs its artifact's checks and writes the verdict: `claude_version.sh check` (a version not
+on disk is staged under a scratch `HOME`; the real launcher is untouched), `agy_version.sh check` (mode
+`post-install`; never runs `agy`), and `oc_upgrade.sh --check`'s advisory `UP-19`. The checks are static — bytes and
+one file, never a session, a model or a refusal — and a run is bound to one resolved path: the file is hashed first,
+only that path is read, and it is stat'ed again at the end, so bytes that changed during the run write nothing for
+the old hash.
+
+The verdict is `~/.local/state/opencode-companion/native-surface/check-‹runtime›-‹sha12›.json`: `schema`, `runtime`,
+`version`, `binary` (path and SHA-256), `at`, `companion_commit`, `inventory` revision, `mode`, `checks`, `items`,
+`state`. A check that could not run is `unavailable`, never `ok`; `state` is `inconclusive` when a required check
+could not run, else `items` when anything was found, else `clean`. The writer merges by check id under a lock, so
+two runs on the same bytes keep each other's checks, and the newest 20 verdicts per runtime are kept with their
+`names-‹runtime›-‹sha12›.txt` files. Nothing reads a verdict as permission: `oc.sh native status` only reports it.
 
 ## Fixed review prompt
 

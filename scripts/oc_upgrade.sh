@@ -291,7 +291,7 @@ if [ ! -f "$CHECKER" ]; then
 elif ! command -v python3 >/dev/null 2>&1; then
   bad "dependency contract: python3 not found — the §9 checks cannot run"
 else
-  CHECK_OUT="$(python3 "$CHECKER" --packages "$P" --repo "$REPO" 2>&1)"; CHECK_RC=$?
+  CHECK_OUT="$(python3 "$CHECKER" --packages "$P" --repo "$REPO" --version "$TARGET" 2>&1)"; CHECK_RC=$?
   printf '%s\n' "$CHECK_OUT" | grep -v '^__oc_upgrade_fails__=' || true
   CHECK_FAILS="$(printf '%s\n' "$CHECK_OUT" | sed -n 's/^__oc_upgrade_fails__=//p' | tail -1)"
   if [ "$CHECK_RC" -ne 0 ] || [ -z "$CHECK_FAILS" ]; then

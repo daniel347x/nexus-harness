@@ -4,6 +4,7 @@ accounted set, `unread`, the inventory item, and the two commands. Run: bash scr
 scripts/test_oc_native.py
 """
 import json
+import hashlib
 import os
 import shutil
 import subprocess
@@ -24,9 +25,17 @@ MANAGER = {'HOME': '/home/someone', 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
 HOST_PID = 4242
 
 
-def inject(monkeypatch, *, environ=None, manager=MANAGER, health=None, pid=HOST_PID, service='claude-host'):
+@pytest.fixture(autouse=True)
+def _no_host_binaries(tmp_path, monkeypatch):
+    """No test hashes a real installed binary or writes the real state folder."""
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'xdg'))
+    monkeypatch.setattr(oc_native, 'BINARY_PATHS', {})
+
+
+def inject(monkeypatch, *, environ=None, manager=MANAGER, health=None, pid=HOST_PID, service='claude-host',
+           surface=None):
     """Every source of a reading, injected: no live host, no manager, no /proc."""
-    monkeypatch.setattr(oc_native, '_load_inventory', lambda: native_surface)
+    monkeypatch.setattr(oc_native, '_load_inventory', lambda: surface or native_surface)
     if manager is None:
         def unreadable():
             raise OSError('no user manager')
@@ -269,3 +278,178 @@ def test_probe_warns_and_uses_the_base_when_the_manager_is_unreadable(monkeypatc
     assert 'FOO_SESSION_TOKEN' in value['unaccounted']
     assert 'HOME' not in value['unaccounted']
     assert 'user manager is unreadable' in capsys.readouterr().err
+
+
+# ------------------------------------------------- installed artifacts, verdicts and checks (V3)
+
+class KnowingInventory:
+    """native_surface, plus a test's extra known names and consumed/set entries."""
+
+    def __init__(self, *, known=(), consumed=()):
+        self.known_names = set(known)
+        self.consumed = set(consumed)
+
+    def known(self, runtime, surface, name):
+        return name in self.known_names or native_surface.known(runtime, surface, name)
+
+    def names(self, runtime, surface, status=None):
+        base = native_surface.names(runtime, surface, status)
+        if status in ('consumed', 'set'):
+            base = base | (self.consumed if status == 'consumed' else set())
+        return base
+
+    def env_runtime(self, name):
+        return native_surface.env_runtime(name)
+
+    def service(self, name):
+        return native_surface.service(name)
+
+    def revision(self):
+        return 'knowing'
+
+
+def pin_artifact(monkeypatch, tmp_path, runtime='claude', *, data=b'#!/bin/sh\nfixture\n', verdict=None):
+    """A fixture binary the reading judges, with an optional verdict for exactly its bytes."""
+    binary = tmp_path / f'{runtime}-bin'
+    binary.write_bytes(data)
+    monkeypatch.setitem(oc_native.BINARY_PATHS, runtime, binary)
+    if verdict is not None:
+        state = oc_native._state_root()
+        state.mkdir(parents=True, exist_ok=True)
+        sha = hashlib.sha256(data).hexdigest()
+        verdict = {'schema': 1, 'runtime': runtime, 'binary': {'path': str(binary), 'sha256': sha},
+                   'items': [], 'checks': [], **verdict}
+        (state / f"check-{runtime}-{sha[:12]}.json").write_text(json.dumps(verdict))
+    return binary
+
+
+def test_runtimes_name_each_installed_binary_and_its_verdict(monkeypatch, tmp_path):
+    binary = pin_artifact(monkeypatch, tmp_path, 'claude', verdict={
+        'state': 'items', 'version': '9.9.9', 'at': '2026-12-08T00:00:00Z',
+        'items': [{'surface': 'env', 'name': 'CLAUDE_FUTURE_X', 'change': 'new', 'check': 'session_lists'}]})
+    value = inject(monkeypatch, environ={})
+    sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
+    assert value['runtimes']['claude'] == {'version': '9.9.9', 'sha12': sha12, 'verdict': 'items',
+                                           'checked_at': '2026-12-08T00:00:00Z'}
+    assert [item for item in value['items'] if item['kind'] == 'check'] == []
+
+
+def test_the_check_item_judges_unchecked_running_failed_to_run_and_inconclusive(monkeypatch, tmp_path):
+    binary = pin_artifact(monkeypatch, tmp_path, 'claude')
+    sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
+    monkeypatch.setattr(oc_native, '_unit_active', lambda runtime, sha: False)
+    monkeypatch.setattr(oc_native, '_check_started', lambda runtime, sha: False)
+    item = next(i for i in inject(monkeypatch, environ={})['items'] if i['kind'] == 'check')
+    assert item['key'] == 'check:claude' and item['state'] == 'unchecked' and item['sha12'] == sha12
+    monkeypatch.setattr(oc_native, '_unit_active', lambda runtime, sha: True)
+    assert next(i for i in inject(monkeypatch, environ={})['items'] if i['kind'] == 'check')['state'] == 'running'
+    monkeypatch.setattr(oc_native, '_unit_active', lambda runtime, sha: False)
+    monkeypatch.setattr(oc_native, '_check_started', lambda runtime, sha: True)
+    assert next(i for i in inject(monkeypatch, environ={})['items']
+                if i['kind'] == 'check')['state'] == 'failed_to_run'
+    pin_artifact(monkeypatch, tmp_path, 'claude', verdict={'state': 'inconclusive', 'version': '9.9.9',
+                                                          'at': '2026-12-08T00:00:00Z'})
+    item = next(i for i in inject(monkeypatch, environ={})['items'] if i['kind'] == 'check')
+    assert item['state'] == 'inconclusive'
+
+
+def test_row_memory_reads_the_locked_engine_check_schema(monkeypatch, tmp_path):
+    binary = pin_artifact(monkeypatch, tmp_path, 'claude')
+    sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
+    monkeypatch.setattr(oc_native, '_unit_active', lambda runtime, sha: False)
+    engine = tmp_path / 'xdg/opencode-companion/engine'
+    engine.mkdir(parents=True)
+
+    def memory(payload):
+        (engine / 'engine-check.json').write_text(json.dumps(payload) if not isinstance(payload, str) else payload)
+        return next(i for i in inject(monkeypatch, environ={})['items'] if i['kind'] == 'check')['state']
+
+    assert memory({'native-surface': {'check_started': {'claude': {'sha12': sha12, 'at': '2026-12-08T00:00:00Z'}}}}) \
+        == 'failed_to_run'
+    assert memory({'native-surface': {'check_started': {'claude': {sha12: '2026-12-08T00:00:00Z'}}}}) \
+        == 'failed_to_run'
+    assert memory({'native-surface': {'check_started': {'claude': {'sha12': '0' * 12}}}}) == 'unchecked'
+    assert memory('{not json') == 'unchecked'
+
+
+def test_verdict_unknown_names_open_until_the_inventory_knows_them(monkeypatch, tmp_path):
+    pin_artifact(monkeypatch, tmp_path, 'claude', verdict={
+        'state': 'items', 'version': '9.9.9', 'at': '2026-12-08T00:00:00Z',
+        'items': [{'surface': 'env', 'name': 'CLAUDE_FUTURE_X', 'change': 'new', 'check': 'session_lists'}]})
+    item = next(i for i in inject(monkeypatch, environ={})['items'] if i['kind'] == 'unknown')
+    assert item['key'] == 'unknown:claude/env/CLAUDE_FUTURE_X'
+    assert item['source'] == 'verdict' and item['effect'] == 'review' and item['count'] == 1
+    assert item['versions'] == ['9.9.9'] and item['first_at'] == '2026-12-08T00:00:00Z'
+    assert 'CLAUDE_FUTURE_X' in item['say']
+    assert [i for i in inject(monkeypatch, environ={},
+                              surface=KnowingInventory(known={'CLAUDE_FUTURE_X'}))['items']
+            if i['kind'] == 'unknown'] == []
+
+
+def test_verdict_missing_names_require_a_consumed_or_set_entry(monkeypatch, tmp_path):
+    for name, expected in (('CLAUDE_CODE_SESSION_ID', False), ('CLAUDE_CONSUMED_FIXTURE', True)):
+        pin_artifact(monkeypatch, tmp_path, 'claude', verdict={
+            'state': 'items', 'version': '9.9.9', 'at': '2026-12-08T00:00:00Z',
+            'items': [{'surface': 'env', 'name': name, 'change': 'missing', 'check': 'cli_flags'}]})
+        missing = [i for i in inject(monkeypatch, environ={},
+                                     surface=KnowingInventory(consumed={'CLAUDE_CONSUMED_FIXTURE'}))['items']
+                   if i['kind'] == 'missing']
+        assert bool(missing) is expected
+        if expected:
+            assert missing[0]['key'] == f'missing:claude/env/{name}' and missing[0]['source'] == 'verdict'
+
+
+def test_review_writes_a_packet_and_prints_the_fixed_prompt(monkeypatch, tmp_path, capsys):
+    pin_artifact(monkeypatch, tmp_path, 'claude', verdict={
+        'state': 'items', 'version': '9.9.9', 'at': '2026-12-08T00:00:00Z', 'mode': 'static',
+        'items': [{'surface': 'env', 'name': 'CLAUDE_FUTURE_X', 'change': 'new', 'check': 'session_lists'}],
+        'checks': [{'id': 'namespace_literals', 'state': 'ok', 'coverage': 'x', 'found': [],
+                    'review': [{'surface': 'env', 'name': 'CLAUDE_REVIEW_Y', 'change': 'new',
+                                'evidence': 'embedded'}]}]})
+    assert oc_native.main(['review', 'claude']) == 0
+    out = capsys.readouterr().out
+    state = oc_native._state_root()
+    (packet,) = state.glob('review-claude-*.txt')
+    text = packet.read_text()
+    assert 'runtime: claude' in text and 'current: 9.9.9' in text and 'verdict: items' in text
+    assert '- claude/env/CLAUDE_FUTURE_X' in text and 'check session_lists' in text
+    assert '- claude/env/CLAUDE_REVIEW_Y' in text and 'check namespace_literals' in text
+    assert '[surface.claude.env]' in text
+    assert str(packet) in out
+    doc = (REPO / 'docs/native-surface.md').read_text(encoding='utf-8')
+    start = doc.find('## Fixed review prompt')
+    block = doc[doc.find('```', start):doc.find('\n```', doc.find('```', start) + 3) + 4]
+    assert block in out
+    # A runtime without a verdict or without a binary exits 1 and writes no packet.
+    state.mkdir(parents=True, exist_ok=True)
+    for path in state.glob('check-claude-*.json'):
+        path.unlink()
+    assert oc_native.main(['review', 'claude']) == 1
+    monkeypatch.setattr(oc_native, 'BINARY_PATHS', {})
+    assert oc_native.main(['review', 'claude']) == 1
+    assert oc_native.main(['review', 'nope']) == 1
+
+
+def test_artifact_record_hashes_only_when_the_fingerprint_changes(monkeypatch, tmp_path):
+    binary = pin_artifact(monkeypatch, tmp_path, 'claude')
+    calls = []
+    real = oc_native._sha256
+    monkeypatch.setattr(oc_native, '_sha256', lambda path: (calls.append(path), real(path))[1])
+    first = oc_native.artifact_record('claude')
+    assert len(calls) == 1 and first['sha12'] == first['sha256'][:12]
+    second = oc_native.artifact_record('claude')
+    assert len(calls) == 1 and second == first
+    binary.write_bytes(b'#!/bin/sh\ndifferent bytes\n')
+    third = oc_native.artifact_record('claude')
+    assert len(calls) == 2 and third['sha256'] != first['sha256']
+
+
+def test_unread_names_a_broken_artifacts_cache_and_a_broken_verdict(monkeypatch, tmp_path):
+    binary = pin_artifact(monkeypatch, tmp_path, 'claude')
+    state = oc_native._state_root()
+    state.mkdir(parents=True, exist_ok=True)
+    (state / 'artifacts.json').write_text('{nope')
+    assert 'artifacts' in inject(monkeypatch, environ={})['unread']
+    sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
+    (state / f'check-claude-{sha12}.json').write_text('{nope')
+    assert 'verdict:claude' in inject(monkeypatch, environ={})['unread']

@@ -8,6 +8,7 @@ Runs in WSL/Linux: ``python3 -m pytest scripts/test_claude_version.py -q``.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import sys
 import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO = SCRIPTS_DIR.parent
 WRAPPER = SCRIPTS_DIR / "claude_version.sh"
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="symlinks and shell fakes: WSL/Linux only")
@@ -35,14 +37,32 @@ exit 0
 
 SETTINGS = {"permissions": {"allow": ["Bash"]}, "model": "opus", "autoUpdatesChannel": "latest", "theme": "dark"}
 
+# A fake installer that creates the scratch HOME's directories itself (the real one does), can install the newest
+# release when no version is given, and reports a configurable exit code. It never downloads anything.
+FAKE_INSTALLER = """#!/bin/sh
+me=$(readlink -f "$0")
+if [ "$1" = "--version" ]; then echo "$(basename "$me") (Claude Code)"; exit 0; fi
+if [ "$1" = "install" ]; then
+  mkdir -p "$HOME/.local/share/claude/versions" "$HOME/.local/bin"
+  v="${2:-2.1.401}"
+  echo "install $v" >> "$HOME/install.log"
+  cp "$me" "$HOME/.local/share/claude/versions/$v"
+  ln -sfn "$HOME/.local/share/claude/versions/$v" "$HOME/.local/bin/claude"
+  [ -f "$HOME/.fail-install" ] && exit 7
+  exit 0
+fi
+exit 0
+"""
 
-def make_home(tmp_path, versions=("2.1.296", "2.1.299", "2.1.300"), current="2.1.300", settings=SETTINGS):
+
+def make_home(tmp_path, versions=("2.1.296", "2.1.299", "2.1.300"), current="2.1.300", settings=SETTINGS,
+              fake=FAKE):
     home = tmp_path / "home"
     vdir = home / ".local/share/claude/versions"
     vdir.mkdir(parents=True)
     (home / ".local/bin").mkdir(parents=True)
     for version in versions:
-        (vdir / version).write_text(FAKE)
+        (vdir / version).write_text(fake)
         (vdir / version).chmod(0o755)
     os.symlink(vdir / current, home / ".local/bin/claude")
     (home / ".claude").mkdir()
@@ -53,12 +73,24 @@ def make_home(tmp_path, versions=("2.1.296", "2.1.299", "2.1.300"), current="2.1
     return home
 
 
-def run(home, *args):
+def run(home, *args, wrapper=WRAPPER, env_extra=None):
     env = {k: v for k, v in os.environ.items()
            if k not in ("DISABLE_AUTOUPDATER", "DISABLE_UPDATES", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")}
     env["HOME"] = str(home)
-    result = subprocess.run(["bash", str(WRAPPER), *args], env=env, capture_output=True, text=True, timeout=120)
+    env.update(env_extra or {})
+    result = subprocess.run(["bash", str(wrapper), *args], env=env, capture_output=True, text=True, timeout=300)
     return result.returncode, result.stdout + result.stderr
+
+
+@pytest.fixture(scope="session")
+def bound_repo(tmp_path_factory):
+    """A bound view of this checkout, so the wrapper runs THIS commit's claude_version.py, not origin/main's."""
+    from test_published_source_fixture import stage_bound_worktree_view
+    return stage_bound_worktree_view(tmp_path_factory.mktemp("bound") / "repo", checkout=REPO)
+
+
+def run_bound(home, bound, *args, env_extra=None):
+    return run(home, *args, wrapper=bound / "scripts/claude_version.sh", env_extra=env_extra)
 
 
 def target(home):
@@ -213,3 +245,99 @@ def test_refusals(tmp_path):
     (home / ".claude/settings.json").write_text("{ broken")
     code, out = run(home, "freeze")
     assert code == 3 and "not valid JSON" in out
+
+
+# ------------------------------------------------------------------- check, update and the verdict line (V3)
+
+def sha12(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
+def test_check_of_a_binary_file_writes_its_verdict_and_a_missing_path_exits_one(bound_repo, tmp_path):
+    home = make_home(tmp_path)
+    state = tmp_path / "state"
+    fixture = tmp_path / "2.1.355"
+    fixture.write_text("#!/bin/sh\nCLAUDE_CODE_SESSION_ID=fixture\n")
+    code, out = run_bound(home, bound_repo, "check", str(fixture), "--state-root", str(state))
+    assert code == 0, out
+    verdict = json.loads((state / f"check-claude-{sha12(fixture)}.json").read_text())
+    assert verdict["version"] == "2.1.355" and verdict["mode"] == "static"
+    assert verdict["binary"]["path"] == str(fixture.resolve())
+    written = set(state.glob("check-*"))
+    code, out = run_bound(home, bound_repo, "check", str(tmp_path / "missing"), "--state-root", str(state))
+    assert code == 1 and "neither an existing file nor a version number" in out
+    assert set(state.glob("check-*")) == written
+
+
+def test_check_of_a_version_not_on_disk_stages_under_a_scratch_home_and_leaves_the_real_install_untouched(bound_repo, tmp_path):
+    home = make_home(tmp_path, versions=("2.1.300",), fake=FAKE_INSTALLER)
+    state = tmp_path / "state"
+    versions_before = {p.name: p.read_bytes() for p in (home / ".local/share/claude/versions").iterdir()}
+    code, out = run_bound(home, bound_repo, "check", "2.1.355", "--state-root", str(state))
+    assert code == 0, out
+    assert not (home / "install.log").exists()                      # the scratch HOME took the install
+    assert {p.name: p.read_bytes() for p in (home / ".local/share/claude/versions").iterdir()} == versions_before
+    assert target(home) == "2.1.300"
+    (verdict_path,) = state.glob("check-claude-*.json")
+    assert json.loads(verdict_path.read_text())["version"] == "2.1.355"
+
+
+def test_check_of_the_installed_launcher_target_without_a_target(bound_repo, tmp_path):
+    home = make_home(tmp_path, fake=FAKE_INSTALLER)
+    state = tmp_path / "state"
+    code, out = run_bound(home, bound_repo, "check", "--state-root", str(state))
+    assert code == 0, out
+    verdict = json.loads(next(state.glob("check-claude-*.json")).read_text())
+    assert verdict["version"] == "2.1.300"
+    assert verdict["binary"]["path"] == str((home / ".local/share/claude/versions/2.1.300").resolve())
+    (home / ".local/bin/claude").unlink()
+    code, out = run_bound(home, bound_repo, "check", "--state-root", str(state))
+    assert code == 1 and "no launcher" in out
+
+
+def test_mark_good_prints_the_verdict_state_beside_the_version(bound_repo, tmp_path):
+    home = make_home(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    binary = home / ".local/share/claude/versions/2.1.300"
+    (state / f"check-claude-{sha12(binary)}.json").write_text(json.dumps({"state": "clean"}))
+    code, out = run_bound(home, bound_repo, "mark-good", "--state-root", str(state))
+    assert code == 0, out
+    assert "verdict: clean" in out
+    empty = tmp_path / "empty-state"
+    code, out = run_bound(home, bound_repo, "mark-good", env_extra={"XDG_STATE_HOME": str(empty)})
+    assert code == 0, out
+    assert "verdict: none" in out
+
+
+def test_update_with_a_version_checks_first_and_returns_the_installers_exact_exit_code(bound_repo, tmp_path):
+    home = make_home(tmp_path, fake=FAKE_INSTALLER)
+    state = tmp_path / "state"
+    code, out = run_bound(home, bound_repo, "update", "2.1.355", "--state-root", str(state))
+    assert code == 0, out
+    assert "check claude 2.1.355" in out
+    assert (home / "install.log").read_text().strip() == "install 2.1.355"
+    assert (home / ".local/share/claude/versions/2.1.355").is_file()
+    (verdict_path,) = state.glob("check-claude-*.json")
+    verdict = json.loads(verdict_path.read_text())
+    assert verdict["state"] == "inconclusive"       # a fixture binary has no anchored session list
+    assert verdict["version"] == "2.1.355"
+    # A red or inconclusive verdict never refuses the install: the installer's own exit code comes back.
+    (home / "install.log").unlink()
+    (home / ".fail-install").touch()   # the scratch staging succeeds; the real install fails
+    code, out = run_bound(home, bound_repo, "update", "2.1.356", "--state-root", str(tmp_path / "state2"))
+    assert code == 7, out
+    assert (home / "install.log").read_text().strip() == "install 2.1.356"
+    assert "candidate verdict above stands" in out
+
+
+def test_update_without_a_version_runs_the_installer_then_checks_post_install(bound_repo, tmp_path):
+    home = make_home(tmp_path, fake=FAKE_INSTALLER)
+    state = tmp_path / "state"
+    code, out = run_bound(home, bound_repo, "update", "--state-root", str(state))
+    assert code == 0, out
+    assert "install 2.1.401" in (home / "install.log").read_text()
+    assert target(home) == "2.1.401"
+    verdict = json.loads(next(state.glob("check-claude-*.json")).read_text())
+    assert verdict["mode"] == "post-install" and verdict["version"] == "2.1.401"
+    assert "check claude 2.1.401" in out
