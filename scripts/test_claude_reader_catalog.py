@@ -1,6 +1,7 @@
 """The Catalog's verbs through the Reader (line B, contract rev 1 §6, §7; rulings 30, 31, 48-50, 73): with the Reader on,
 v1 ``list``, ``state``, ``program_activity`` and the six questions are answered by the Reader byte for byte as the core
-answers them from its Catalog, every page and every refusal; the ``session`` and ``changes`` holds wake on cards; the
+answers them from its Catalog, apart from the live writer decoration checked separately below; every page and every
+refusal is compared. The ``session`` and ``changes`` holds wake on cards; the
 switch is ``catalog_meta.reader``, read at start and applied at once; a fork parent that fails shows in ``health``.
 
 The store is line A's random store (``test_claude_catalog_v1.build``): tombstones, records with no timestamp,
@@ -179,6 +180,34 @@ def _answers(sock, walks):
     return [_walk(sock, method, params) for method, params in walks]
 
 
+def _without_writer(reply):
+    """Compare every stored field while checking the answer-time writer shape separately."""
+    def strip(value):
+        if isinstance(value, dict):
+            carrier = isinstance(value.get('card1'), dict)
+            card = value.get('format') == 'card/1'
+            if 'writer' in value and (carrier or card or 'rows' in value or 'changed' in value):
+                writer = value.pop('writer')
+                assert isinstance(writer, dict)
+                assert {'tick_age_ms', 'stalled'} <= writer.keys() <= {'tick_age_ms', 'stalled', 'behind'}
+                age = writer['tick_age_ms']
+                assert (age is None and card) or (type(age) in (int, float) and age >= 0)
+                assert type(writer['stalled']) is bool
+                if 'behind' in writer:
+                    assert type(writer['behind']) is bool
+                if carrier:
+                    assert value['card1']['writer']['tick_age_ms'] == age
+                    assert value['card1']['writer']['stalled'] == writer['stalled']
+            for child in value.values():
+                strip(child)
+        elif isinstance(value, list):
+            for child in value:
+                strip(child)
+    answer = json.loads(reply)
+    strip(answer)
+    return json.dumps(answer, ensure_ascii=False, separators=(',', ':')).encode()
+
+
 def _switch(sock, to):
     answer = call(sock, 'reader_switch', to=to)
     until(lambda: health(sock)['reader']['state'] == ('serving' if to == 'on' else 'off'), timeout=10)
@@ -189,7 +218,7 @@ def test_catalog_verbs_are_byte_identical_with_the_reader_on_and_off(tmp_path):
     """Reader off (the core answers from its Catalog), Reader on through the door (DECISION [ap:QEPPTB]: the core's
     process stopped meanwhile, so the door takes every connection and the context is the one it computes from the
     core's anchors) and Reader on through the core's own hand-off (the door stopped meanwhile): every page and every
-    refusal byte for byte the same."""
+    refusal byte for byte the same after removing the separately checked live writer decoration."""
     rng, records = _store(tmp_path, 23, 260)
     core = Core(tmp_path, 'off')
     sock = core.sock
@@ -221,8 +250,10 @@ def test_catalog_verbs_are_byte_identical_with_the_reader_on_and_off(tmp_path):
         after = _answers(sock, walks)
         assert before == after  # the frozen core answers the same twice: nothing moved between the passes
         for (method, params), off, on, cored in zip(walks, before, with_reader, by_core):
-            assert on == off, (method, params, [page[:400] for page in on], [page[:400] for page in off])
-            assert cored == off, (method, params, [page[:400] for page in cored], [page[:400] for page in off])
+            assert list(map(_without_writer, on)) == list(map(_without_writer, off)), (
+                method, params, [page[:400] for page in on], [page[:400] for page in off])
+            assert list(map(_without_writer, cored)) == list(map(_without_writer, off)), (
+                method, params, [page[:400] for page in cored], [page[:400] for page in off])
         decoded = [json.loads(page) for replies in with_reader for page in replies]
         assert pages > len(walks) + 60  # the walks really paged
         assert {answer['error'] for answer in decoded if not answer['ok']} >= {'QuestionRefused', 'ValueError',
@@ -274,8 +305,9 @@ def test_session_and_changes_holds_wake_on_cards(tmp_path):
         assert health(sock)['since_wait'] == 1
         ordinary = exchange(sock, {'method': 'session', 'params': {'id': eid}})
         version = json.loads(ordinary)['result']['version']
-        # Something past V already: exactly the ordinary answer, no added key (ruling 49).
-        assert exchange(sock, {'method': 'session', 'params': {'id': eid, 'since': 0, 'wait': 5}}) == ordinary
+        # Something past V already: the ordinary answer, apart from live writer age (P2 §3.6; ruling 49).
+        assert _without_writer(exchange(sock, {
+            'method': 'session', 'params': {'id': eid, 'since': 0, 'wait': 5}})) == _without_writer(ordinary)
         # Nothing past V: the deadline answer carries the version the answer is complete through.
         started = time.monotonic()
         unchanged = json.loads(exchange(sock, {'method': 'session', 'params': {'id': eid, 'since': version,
@@ -326,7 +358,8 @@ def test_session_and_changes_holds_wake_on_cards(tmp_path):
             last = call(sock, 'changes', since=last['version'], limit=500)
         deadline = json.loads(exchange(sock, {'method': 'changes', 'params': {'since': last['version'], 'wait': 1,
                                                                                'program': 'AAAAAA'}}))
-        assert deadline == {'ok': True, 'result': {'changed': False, 'version': last['version']}}
+        assert _without_writer(json.dumps(deadline)) == _without_writer(json.dumps({
+            'ok': True, 'result': {'changed': False, 'version': last['version']}}))
     finally:
         core.stop()
 

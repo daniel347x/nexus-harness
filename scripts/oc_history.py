@@ -3024,7 +3024,7 @@ def _neon_read_card(host, eid, health, *, wait=False):
 
 
 def _restore_antigravity(original, sources, host, item):
-    """Restore a Neon original's run folder and native files without replacement, then call paged reinstate (P4 §6.1 N1.3), checking per-page restored running totals before commit."""
+    """Restore a Neon original's files without replacement, then call paged reinstate (P4 §6.1 N1.3); an execution-only original sends one empty records page, with running totals checked before commit."""
     if host is None:
         from oc_backend import HostConnection, host_socket
         host = HostConnection(host_socket())
@@ -3087,7 +3087,8 @@ def _restore_antigravity(original, sources, host, item):
         non_exec = [r for r in original['records'] if not (r['kind'] == 'execution' and r['record_key'] == '')]
         sent = {'records': 0, 'events': 0}
         for part, rows in (('records', non_exec), ('events', original['events'])):
-            for batch in _neon_reinstate_pages(rows):
+            pages = _neon_reinstate_pages(rows) if rows or part != 'records' or original['events'] else [[]]
+            for batch in pages:
                 page_ans = host.call('reinstate', execution_id=eid, part=part, rows=batch, wait=True)
                 if isinstance(page_ans, dict) and page_ans.get('reinstated') is False and page_ans.get('from') == 'live':
                     live_early = True

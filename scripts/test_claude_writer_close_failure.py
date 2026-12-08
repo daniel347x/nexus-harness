@@ -47,7 +47,7 @@ BLOCKED = ('end_session withheld', 'revoked while storage failed', 'revocation w
            'revoked with storage working')
 AFTER = ('stdin_closed fails', *STOOD, 'the sync of stdin_closed')  # failures once the end_session is written
 REVOCATION = [('state', 'ready'), ('close_reason', None), ('collected_settled_age_seconds', None),
-              ('collection_proof', None)]  # the ordinary revocation's record update on 95318504, in its order
+              ('collection_proof', None), ('close', {'state': 'none', 'generation': 1})]  # P2 rev 2.6, in its order
 
 
 @pytest.fixture(params=['inline', 'group'])
