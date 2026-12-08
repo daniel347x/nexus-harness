@@ -127,6 +127,12 @@ def _private_stream_native_root(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _private_memory_state_dir(tmp_path, monkeypatch):
+    """Keep memory state private per test; a test can set its own directory after this default."""
+    monkeypatch.setenv("OC_MEMORY_STATE_DIR", str(tmp_path / "memory-state"))
+
+
+@pytest.fixture(autouse=True)
 def _scratch_history_settings(tmp_path, tmp_path_factory, monkeypatch):
     """Isolate marks/locks without adding the guard's config to a test's output directory."""
     import oc_history_settings
