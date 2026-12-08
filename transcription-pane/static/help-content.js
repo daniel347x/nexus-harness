@@ -3835,7 +3835,7 @@ window.opcHelpContent = {
           {
             id: 'ib-c-log', cat: 'ib-record', name: 'Its history', cmd: 'oc.sh inbox_agent log',
             in: 'Every message in, and what became of it.',
-            lives: 'One line an event: in, held, urgent, settled, answered or ruled by the inbox, batch sent, answered by the primary, relayed, noted; and the engine\'s watches: each program\'s new input and its cause, each ring, each turn end only logged. `--since 2h` (24 hours by default; `0` for everything), `--json`.',
+            lives: 'One line an event: in, held, urgent, settled, answered or ruled by the inbox, batch sent, answered by the primary, relayed, noted; and the engine\'s watches: each program\'s new input and its cause, each ring, each turn end only logged. `--since 2h` (6 hours and newest 50 events by default; `0` or `all` for everything), `--all` (or `--limit 0`) for every event in the window, `-v` for low-level engine journal lines, `--json`.',
             back: '**Code** writes it as it goes; anyone reads it.',
             runLabel: 'How it reads (an example)',
             run: [
@@ -6863,7 +6863,7 @@ window.opcHelpContent = {
             ['`oc.sh unfreeze "[ap:X]" … --reason-file F`', 'Reopens a page whose work continues. A page that is only inside a frozen page is refused, naming the page to unfreeze.'],
             ['`oc.sh pin "[ap:X]" … --reason-file F` · `oc.sh unpin`', 'Marks a page that will still be written, so that it cannot be frozen; or clears the mark.'],
             ['`oc.sh card "[ap:PROG]" --result-file F --halted --pin "[ap:X]"`', 'The one act at a halt: the card is written, and each named page is pinned for the resume. `--pin` repeats.'],
-            ['`oc.sh frozen "[ap:PROG]" [--json]`', 'A listing: the program\'s frozen pages, the complete work days each has waited, its pins, its release, and the journal lines counted and left out.'],
+            ['`oc.sh frozen "[ap:PROG]" [--all] [--json]`', 'A summary: ripe and waiting counts for the program\'s frozen roots, any root needing attention, the top 20 ripe roots with the complete work days each has waited (`--all` for every frozen root), its pins, its release, and the journal lines counted and left out.'],
             ['`oc.sh freeze_sweep "[ap:PROG]" [--apply]`', 'A listing: what the records show finished, and what holds each page. `--apply` freezes the pages nothing holds.'],
             ['`oc.sh release "[ap:PROG]" --by Dan --reason-file F [--revoke]`', 'Records your word for a program that is not running: {{ab-workflowy/ab-y-release|A release, a seal, or waiting}}.'],
             ['The daemon\'s verbs, for agents', '`node.freeze`, `node.unfreeze`, `node.pin`, `node.unpin`, `node.freeze.reaffirm`, `node.freeze.release` and `node.freeze.release_revoked` change a mark or the record. `node.freeze.status` and `node.activity` only read. `node.freeze.verify` reads, and records a page it finds changed as contested.'],
@@ -6894,7 +6894,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['The numbers', 'Two work days, New York time: `window_work_days` and `day_zone` in `config/session-history.json`.'],
-              ['See it for one program', '`oc.sh frozen "[ap:PROG]"` shows each frozen page with the work days it has waited, and the work days themselves.'],
+              ['See it for one program', '`oc.sh frozen "[ap:PROG]"` summarizes ripe and waiting counts, any root needing attention, and the top 20 ripe roots with the work days each has waited (`--all` for every frozen root), alongside the work days themselves.'],
               ['Where it is written', 'MasterSpec [ap:NMAS6N] §5. Code: `work_days`, `waited` and `program_facts` in `scripts/oc_freeze.py`.'],
             ],
           },
@@ -6994,7 +6994,7 @@ window.opcHelpContent = {
             fields: [
               ['Whole subtrees', 'A frozen page leaves with everything beneath it, and never without its frozen root.'],
               ['No model is asked', 'The same records give the same freezes, and the same freeze facts the same plan.'],
-              ['By hand', '`oc.sh freeze_sweep "[ap:PROG]"` lists every match and what holds it, and changes nothing. `--apply` freezes the matches nothing holds.'],
+              ['By hand', '`oc.sh freeze_sweep "[ap:PROG]"` prints summary counts, the top 25 actionable candidates, blocking holds (pin, live socket, facts unreadable) and live sessions, and changes nothing (`--all` lists every match, including already frozen and window holds). `--apply` freezes the matches nothing holds.'],
               ['Its list can fall short', 'The sweep reads records as best it can, and it errs toward not freezing, so a missed page simply stays. It can miss a result written in an unusual shape, a finished decision whose title still carries a status word such as HELD, and an acceptance worded unusually. A record inside an accepted piece, or inside a closed audit Dock directly under the program\'s root, is not listed by itself: it freezes with that piece or Dock, and waits with it when something holds it. Deeper down an audit Dock never closes whole: each settled verdict in it is taken on its own.'],
               ['Where it is written', 'MasterSpec [ap:NMAS6N] §7; [ap:8Z49BK], *Archiving a live program*. Code: `close_evidence`, `matches`, `gate` and `sweep` in `scripts/oc_freeze_sweep.py`; `socket_overlap` in `scripts/oc_freeze.py`; `ripeness` in `scripts/oc_archive_cut.py`.'],
             ],
