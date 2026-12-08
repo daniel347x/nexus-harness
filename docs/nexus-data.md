@@ -33,7 +33,11 @@ their grill notes in `memory/rulings/`, plus `memory/horizon.md` and `memory/des
   `scripts/test_s10_relocate.py`, `scripts/test_phone_links_server.py`. Slice Catalog tags `opc-export`,
   `opc-html-report`.
 - **Local bookkeeping & locks:** `.git/nexus-export/` in `~/nexus-data` (the cursor between commits, the known programs
-  and Docks, the last sweep, the render scratch, `waiting/` marks, `view-state.json`). `run.lock` and `writer.lock`
+  and Docks, the last sweep, per-unit staged render files under `render/`, `waiting/` marks, `view-state.json`).
+  Workflowy daemon `output_file` scratch (`Source.records` / `Source.render`, via `render_scratch_dir`) uses a
+  Windows-visible directory — `/mnt/c/tmp/oc-export-render/` on WSL when the repository sits on Linux ext4 (or
+  `OC_EXPORT_RENDER_DIR` when set; `.git/nexus-export/render/` when already under `/mnt/<drive>/` or outside WSL) — with
+  per-PID temp files (`records-<pid>.json`, `render-<pid>.md`) unlinked in `finally:`. `run.lock` and `writer.lock`
   live in the sibling `.git/nexus-export-locks/` directory (outside `.git/nexus-export/` so WSL drvfs directory
   retirement never holds an open fd inside the renamed directory). After relocation, `E:/.git/nexus-export` is a
   `RETIRED` regular file pointing to `~/nexus-data`. Status record and relocation lock live in

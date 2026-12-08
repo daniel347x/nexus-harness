@@ -37,7 +37,7 @@ enforces `core.filesRefLockTimeout=3000` and `core.packedRefsTimeout=3000`.
 flowchart LR
     subgraph RUN["export run: run.lock, one at a time"]
         TICK["oc-export.timer: Exporter.tick, the nightly sweep"]
-        PREP["prepare, no writer: Source.records and render;<br/>a unit's files, removals and message in its render scratch"]
+        PREP["prepare, no writer: Source.records and render (Windows-visible scratch);<br/>a unit's files, removals and message staged under .git/nexus-export/render/"]
         TICK --> PREP
     end
     subgraph FG["foreground: Dan waits"]
@@ -64,8 +64,11 @@ flowchart LR
 (`oc.sh export run`, `RuntimeMaxSec=6h`, `Nice=10`). `cmd_run` takes `run.lock` non-blocking; if another export run
 holds it, the tick skips cleanly (`exit 0`). Inside `run.lock`, the run first runs the one-time legacy Desk receipt
 migration (`migrate_unsynced_runs_once`) and drains any standing requests if `requests/active/` has pending work, then
-prepares each ripe unit outside `writer.lock` (Workflowy `Source.records` and `Source.render`, writing the unit's
-planned files, removals and message to its render scratch), takes `writer.lock` through `Repo.bulk()` for apply +
+prepares each ripe unit outside `writer.lock` (Workflowy `Source.records` and `Source.render` pass Windows-visible
+`output_file` paths from `render_scratch_dir` — `/mnt/c/tmp/oc-export-render` on WSL when the repo lives on Linux ext4,
+or `OC_EXPORT_RENDER_DIR`, or `.git/nexus-export/render` when already under `/mnt/<drive>/` or non-WSL — with per-PID
+`records-<pid>.json` / `render-<pid>.md` files unlinked in `finally:`, while the unit's planned files, removals and
+message stage locally under `.git/nexus-export/render/`), takes `writer.lock` through `Repo.bulk()` for apply +
 commit + cursor save + `gitwriter.drain` (yielding if a foreground waiting mark arrives), and releases `writer.lock`
 between units. At the end of the run it publishes the read-only E: clone via `publish_view` when configured (fast-forward
 only, no lock on Linux, raising/clearing `nexus:view` if blocked), writes
@@ -156,7 +159,7 @@ the phone-links server and the group K backup read files.
   `main` (and `gitwriter.recover` / `git-intent.json` recovery is deleted); `publish_view` remains dormant
   (`view_*: null`) until that one quiet-moment move completes.
 
-Code: `scripts/oc_export.py` (`cmd_run`, `cmd_now`, `checkpoint`, `Exporter.tick`, `Exporter.sweep`,
+Code: `scripts/oc_export.py` (`Source`, `render_scratch_dir`, `cmd_run`, `cmd_now`, `checkpoint`, `Exporter.tick`, `Exporter.sweep`,
 `Exporter.prepare_unit`, `Exporter.apply_unit`, `Exporter.export_unit`, `Exporter.commit_artifact`,
 `Exporter.drain_pending`, `write_status`, `publish_view`, `cmd_relocate`), `scripts/oc_export_relocate.py`
 (`relocate`, `publish_view`, `cmd_relocate`), `scripts/oc_export_git.py` (`Repo`, `Repo.run_lock`, `Repo.foreground`,

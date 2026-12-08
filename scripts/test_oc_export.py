@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -820,3 +821,150 @@ def test_render_units_names_the_canonical_stable_entry_and_never_the_snapshot(tm
         assert str(snap) not in text and "/var/lib/opencode-companion/runtime" not in text
         if name.endswith(".service"):
             assert f'ExecStart=/bin/bash "{checkout}/scripts/oc.sh"' in text
+
+
+# ----------------------------------------------------------------------------- Windows-visible Source scratch (S10.5)
+
+def test_render_scratch_dir_selects_windows_visible_path_on_wsl(tmp_path, monkeypatch):
+    monkeypatch.delenv("OC_EXPORT_RENDER_DIR", raising=False)
+    monkeypatch.setattr(E, "_is_wsl_drive_mount", lambda mount_point=E.WSL_C_DRIVE: True)
+
+    linux_repo = Repo(Path("/home/daniel347x/nexus-data"))
+    assert E.render_scratch_dir(linux_repo) == Path("/mnt/c/tmp/oc-export-render")
+
+    tmp_repo = Repo(tmp_path / "nexus-data")
+    assert E.render_scratch_dir(tmp_repo) == Path("/mnt/c/tmp/oc-export-render")
+
+    win_repo = Repo(Path("/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data"))
+    assert E.render_scratch_dir(win_repo) == win_repo.git_dir / "nexus-export" / "render"
+
+    # Non-WSL environment falls back to <repo>/.git/nexus-export/render.
+    monkeypatch.setattr(E, "_is_wsl_drive_mount", lambda mount_point=E.WSL_C_DRIVE: False)
+    assert E.render_scratch_dir(tmp_repo) == tmp_repo.git_dir / "nexus-export" / "render"
+
+    # Explicit OC_EXPORT_RENDER_DIR override wins for both Linux and Windows-mounted repos.
+    custom = tmp_path / "custom-render"
+    monkeypatch.setenv("OC_EXPORT_RENDER_DIR", str(custom))
+    monkeypatch.setattr(E, "_is_wsl_drive_mount", lambda mount_point=E.WSL_C_DRIVE: True)
+    assert E.render_scratch_dir(linux_repo) == custom
+    assert E.render_scratch_dir(win_repo) == custom
+
+
+def test_source_records_uses_per_pid_file_and_cleans_up_on_success_and_error(tmp_path):
+    from workflowy_invocation import ReplyTooLarge
+
+    scratch = tmp_path / "render-scratch"
+    expected_name = f"records-{os.getpid()}.json"
+    seen: list[dict] = []
+
+    class LargeWF:
+        def __init__(self, mode: str):
+            self.mode = mode
+
+        async def call(self, family, verb, params):
+            assert (family, verb) == ("node", "export")
+            seen.append(dict(params))
+            if "output_file" not in params:
+                raise ReplyTooLarge("too big")
+            target = Path(params["output_file"])
+            assert target.parent == scratch and target.name == expected_name
+            if self.mode == "ok":
+                target.write_text(json.dumps({"nodes": [{"id": uid(1), "name": "root"}]}), encoding="utf-8")
+                return json.dumps({"success": True, "output_file": str(target)})
+            if self.mode == "daemon_error":
+                target.write_text('{"partial": true', encoding="utf-8")
+                return json.dumps({"success": False, "error": {"code": "export_failed", "message": "boom"}})
+            if self.mode == "bad_json":
+                target.write_text("{not valid json", encoding="utf-8")
+                return json.dumps({"success": True, "output_file": str(target)})
+            raise AssertionError(self.mode)
+
+    rows = run(E.Source(LargeWF("ok"), scratch).records(uid(1)))
+    assert rows == [{"id": uid(1), "name": "root"}]
+    assert list(scratch.iterdir()) == []
+    assert any(p.get("output_file") == str(scratch / expected_name) for p in seen)
+
+    with pytest.raises(E.ExportFailed):
+        run(E.Source(LargeWF("daemon_error"), scratch).records(uid(1)))
+    assert list(scratch.iterdir()) == []
+
+    with pytest.raises(ValueError):
+        run(E.Source(LargeWF("bad_json"), scratch).records(uid(1)))
+    assert list(scratch.iterdir()) == []
+
+
+def test_source_render_cleans_up_temp_file_on_success_and_error(tmp_path):
+    scratch = tmp_path / "render-scratch"
+    expected_name = f"render-{os.getpid()}.md"
+
+    class RenderWF:
+        def __init__(self, mode: str):
+            self.mode = mode
+
+        async def call(self, family, verb, params):
+            assert (family, verb) == ("glimpse", "run")
+            target = Path(params["output_file"])
+            assert target.parent == scratch and target.name == expected_name
+            if self.mode == "ok":
+                target.write_text("# Heading\n\nBody\n", encoding="utf-8")
+                return json.dumps({"success": True, "output_file": str(target)})
+            if self.mode == "daemon_error":
+                target.write_text("partial render output", encoding="utf-8")
+                return json.dumps({"success": False, "error": {"code": "glimpse_request_failed", "message": "fail"}})
+            if self.mode == "bad_utf8":
+                target.write_bytes(b"\xff\xfe\xfd")
+                return json.dumps({"success": True, "output_file": str(target)})
+            raise AssertionError(self.mode)
+
+    rendered = run(E.Source(RenderWF("ok"), scratch).render(uid(1), alone=True))
+    assert rendered == "# Heading\n\nBody"
+    assert list(scratch.iterdir()) == []
+
+    with pytest.raises(E.ExportFailed):
+        run(E.Source(RenderWF("daemon_error"), scratch).render(uid(1), alone=True))
+    assert list(scratch.iterdir()) == []
+
+    with pytest.raises(UnicodeDecodeError):
+        run(E.Source(RenderWF("bad_utf8"), scratch).render(uid(1), alone=True))
+    assert list(scratch.iterdir()) == []
+
+
+def test_checkpoint_and_with_source_wire_render_scratch_dir(tmp_path, monkeypatch):
+    repo = Repo(tmp_path / "nexus-data")
+    repo.init()
+    settings = E.Settings(repository=repo.path, configured=True)
+    settings_file = tmp_path / "export.json"
+    E.save_settings(settings, settings_file)
+    custom_scratch = tmp_path / "win-scratch"
+    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings_file))
+    monkeypatch.setenv("OC_EXPORT_RENDER_DIR", str(custom_scratch))
+
+    seen_scratches: list[Path] = []
+
+    class DummyWF:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    import oc_view
+    monkeypatch.setattr(oc_view, "Workflowy", DummyWF)
+
+    async def capture_body(exporter):
+        seen_scratches.append(exporter.source.scratch)
+        return []
+
+    run(E.with_source(repo, settings, capture_body, journal=False))
+    assert seen_scratches == [custom_scratch]
+
+    captured_ckpt: list[Path] = []
+
+    async def fake_now(self, handle, reason, *, leaving=False, archive=None):
+        captured_ckpt.append(self.source.scratch)
+        return []
+
+    monkeypatch.setattr(E.Exporter, "now", fake_now)
+    monkeypatch.setattr(E, "journal_folder", lambda: tmp_path / "journal")
+    run(E.checkpoint(DummyWF(), uid(1)))
+    assert captured_ckpt == [custom_scratch]
