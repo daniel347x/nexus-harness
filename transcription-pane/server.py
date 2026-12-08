@@ -70,8 +70,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                    Ordinary program reuse lasts 600 s unless refresh; same origin policy as /m
   GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
                                    each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
-  GET  /api/neon/sessions          fresh distinct session and native process counts from `oc.sh neon_close --open --json`;
-                                   stored host cards name only those live processes; no cache, history walk or count timeout
+  GET  /api/neon/sessions          fresh distinct session and native process counts from `oc.sh neon_switch quiet --json`,
+                                   enriched optionally from `health.lifecycle.neon.live` and keyed host cards; no cache or timeout
   GET  /api/claude/open-sessions   a fresh open Claude session count from `oc.sh unbog show --json`;
                                    pages the host's live inventory; no cache, history walk or count timeout
   GET  /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]  the inbox's history (`oc.sh inbox_agent log --json`),
@@ -2865,6 +2865,295 @@ def _project_card_state(facade, sid, card, base=None):
     return out
 
 
+_NEON_EID_RE = re.compile(r"agy-[0-9A-Za-z][0-9A-Za-z-]{0,63}")
+_NEON_QUIET_REASON_RE = re.compile(r"(?:proc_hidepid:hidepid=[A-Za-z0-9_.-]{1,24}|[A-Za-z0-9_:,.-]{1,80})")
+_NEON_ROLE_LABELS = {
+    "inbox": "inbox",
+    "desk": "Desk",
+    "allocator": "allocator",
+    "engine": "engine",
+    "wallclock_optimizer": "wall-clock once-over",
+    "wall_clock_optimizer": "wall-clock once-over",
+    "wallclock_once_over": "wall-clock once-over",
+    "optimizer": "optimizer",
+    "manager": "Manager",
+    "conductor": "Conductor",
+}
+_NEON_ROW_LABELS = (
+    ("MGR_TOOL.inbox", "inbox"),
+    ("MGR_TOOL.allocator", "allocator"),
+    ("ANALYST.wallclock", "wall-clock once-over"),
+)
+_NEON_CLASS_LABELS = {
+    "manager": "Manager",
+    "conductor": "Conductor",
+    "standing": "standing session",
+    "base": "warm base",
+}
+
+
+def _neon_live_from_health(health) -> dict:
+    """Index ``health.lifecycle.neon.live`` by execution_id (optional display/membership metadata only)."""
+    live = (((health or {}).get("lifecycle") or {}).get("neon") or {}).get("live") if isinstance(health, dict) else None
+    if not isinstance(live, list):
+        return {}
+    return {
+        row["execution_id"]: row
+        for row in live
+        if isinstance(row, dict) and isinstance(row.get("execution_id"), str) and row["execution_id"]
+    }
+
+
+def _neon_program_core(card) -> str | None:
+    """Extract a 6-character program core from a host card or embedded card/1 identity."""
+    if not isinstance(card, dict):
+        return None
+    labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
+    card1 = card.get("card1") if isinstance(card.get("card1"), dict) else {}
+    identity = card1.get("identity") if isinstance(card1.get("identity"), dict) else {}
+    for value in (card.get("program"), labels.get("program"), labels.get("program_core"), identity.get("program")):
+        if isinstance(value, str):
+            match = re.fullmatch(r"\s*(?:\[ap:)?([A-Za-z0-9]{6})\]?\s*", value)
+            if match:
+                return match.group(1).upper()
+    return None
+
+
+def _neon_session_name(card, live_row, program_cards) -> tuple[str | None, str]:
+    """Derive ``(program, label)`` from typed host facts and local program cards; never guess from titles."""
+    cls = None
+    if isinstance(card, dict):
+        core = _neon_program_core(card)
+        if core:
+            saved = None
+            if program_cards is not None:
+                try:
+                    saved = program_cards.load(core)
+                except (OSError, ValueError):
+                    saved = None
+            title = saved.get("title") if isinstance(saved, dict) and isinstance(saved.get("title"), str) else None
+            prog_title = card.get("program_title") if isinstance(card.get("program_title"), str) else None
+            return f"[ap:{core}]", title or prog_title or "program title unavailable"
+        labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
+        for value in (labels.get("standing_role"), labels.get("session_role"), labels.get("seat_role"),
+                      labels.get("memory_role"), labels.get("kind"), card.get("role")):
+            key = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+            if key in _NEON_ROLE_LABELS:
+                return None, _NEON_ROLE_LABELS[key]
+        for row_name, label in _NEON_ROW_LABELS:
+            if labels.get("row") == row_name:
+                return None, label
+        card1 = card.get("card1") if isinstance(card.get("card1"), dict) else {}
+        if isinstance(card1.get("class"), str):
+            cls = card1["class"]
+    if cls is None and isinstance(live_row, dict) and isinstance(live_row.get("class"), str):
+        cls = live_row["class"]
+    if cls in _NEON_CLASS_LABELS:
+        return None, _NEON_CLASS_LABELS[cls]
+    return None, "quick session"
+
+
+def _neon_quiet_read_at(quiet: dict, clock=time.time) -> int:
+    """Observation completion time in epoch milliseconds from ``neon_switch quiet --json``."""
+    obs = quiet.get("observed_at")
+    end_ts = obs.get("end") if isinstance(obs, dict) else None
+    if type(end_ts) in (int, float) and math.isfinite(end_ts) and end_ts > 0:
+        return int(end_ts * 1000)
+    return int(clock() * 1000)
+
+
+def _neon_host_enrichment(eids, *, source=None, enricher=None, facade=None):
+    """Read optional ``health.lifecycle.neon.live`` and keyed host cards for live execution ids.
+
+    Never decides process counts or sign-in safety: any host failure degrades to ``namingError``.
+    """
+    if not eids:
+        return {}, {}, None, {}
+    if source == "local":
+        return {}, {}, "Host names unavailable", {}
+    if callable(enricher):
+        return enricher(eids)
+    if facade is None:
+        return {}, {}, None, {}
+    snapshot = getattr(getattr(facade, "claude_list", None), "snapshot", None)
+    snap_health = snapshot.health if snapshot is not None and isinstance(snapshot.health, dict) else None
+    snap_records = snapshot.records if snapshot is not None and isinstance(snapshot.records, dict) else {}
+    live_by_eid = _neon_live_from_health(snap_health)
+    cards_by_eid = {}
+    host_error = None
+    per_eid_errors = {}
+    if snap_health is None and hasattr(facade, "_inventory_call"):
+        try:
+            live_by_eid = _neon_live_from_health(facade._inventory_call("health"))
+        except Exception as exc:  # noqa: BLE001 — optional host enrichment never hides a completed count
+            host_error = f"Host names unavailable ({type(exc).__name__})"
+    for eid in eids:
+        snap_rec = snap_records.get(eid)
+        if isinstance(snap_rec, dict):
+            cards_by_eid[eid] = snap_rec
+            continue
+        if host_error is None and hasattr(facade, "_inventory_call"):
+            try:
+                answer = facade._inventory_call("antigravity", operation="select", by="execution_id", value=eid)
+                rows = answer.get("rows") if isinstance(answer, dict) else None
+                cards_by_eid[eid] = next(
+                    (normalize_agy_record(r) for r in (rows or ())
+                     if isinstance(r, dict) and r.get("execution_id") == eid),
+                    None,
+                )
+            except Exception as exc:  # noqa: BLE001 — naming failure never hides a live process
+                per_eid_errors[eid] = f"Session name unavailable ({type(exc).__name__})"
+    return live_by_eid, cards_by_eid, host_error, per_eid_errors
+
+
+def _neon_sessions_from_quiet(code, out, *, enricher=None, facade=None, program_cards=None, clock=time.time) -> dict:
+    """Project ``oc.sh neon_switch quiet --json`` into the App UI's ``GET /api/neon/sessions`` schema."""
+    try:
+        quiet = json.loads(out)
+    except (ValueError, TypeError):
+        quiet = None
+    if not isinstance(quiet, dict):
+        raise ToolError(502, "Neon session count unavailable: the quiet reading did not return a complete reading")
+    if quiet.get("ok") is False:
+        err = quiet.get("error")
+        if isinstance(err, str) and err:
+            raise ToolError(502, err)
+        if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"]:
+            raise ToolError(502, err["message"])
+        raise ToolError(502, "Neon session count unavailable: the quiet reading failed")
+
+    verdict = quiet.get("verdict")
+    is_quiet = quiet.get("quiet")
+    complete = quiet.get("complete")
+    processes = quiet.get("processes")
+    holders = quiet.get("token_holders")
+    comm_errors = quiet.get("comm_errors")
+    host_fd_unread = quiet.get("host_fd_unread", 0)
+    login_file = quiet.get("login_file")
+    login_changed = login_file.get("changed_during_scan") if isinstance(login_file, dict) else None
+    login_stat_failed = isinstance(login_file, dict) and login_file.get("exists") is None
+
+    if (type(complete) is not bool or not isinstance(processes, list)
+            or (holders is not None and not isinstance(holders, list))
+            or (comm_errors is not None and not isinstance(comm_errors, list))
+            or type(host_fd_unread) is not int or host_fd_unread < 0):
+        raise ToolError(502, "Neon session count unavailable: the quiet reading did not return a complete reading")
+    holders = holders or []
+    comm_errors = comm_errors or []
+
+    if verdict == "yes":
+        if (code != 0 or is_quiet is not True or complete is not True
+                or processes or holders or comm_errors or login_changed is True):
+            raise ToolError(502, "Neon session count unavailable: the quiet reading was inconsistent")
+        return {
+            "schemaVersion": 1,
+            "ok": True,
+            "count": 0,
+            "sessionCount": 0,
+            "readAt": _neon_quiet_read_at(quiet, clock),
+            "sessions": [],
+        }
+
+    if verdict == "unknown":
+        reason = quiet.get("reason")
+        if isinstance(reason, str) and _NEON_QUIET_REASON_RE.fullmatch(reason):
+            raise ToolError(502, f"Neon session count unavailable: machine quiet reading incomplete ({reason})")
+        raise ToolError(502, "Neon session count unavailable: machine quiet reading incomplete")
+
+    if verdict != "no" or code != 1 or is_quiet is not False:
+        raise ToolError(502, "Neon session count unavailable: the quiet reading did not return a complete reading")
+    if comm_errors:
+        raise ToolError(502, "Neon session count unavailable: machine process scan incomplete (comm_unreadable)")
+    if not complete and host_fd_unread == 0 and not login_stat_failed:
+        raise ToolError(502, "Neon session count unavailable: machine process scan incomplete")
+
+    seen_pids = set()
+    for row in processes:
+        if (not isinstance(row, dict)
+                or type(row.get("pid")) is not int or row["pid"] <= 0
+                or row["pid"] in seen_pids
+                or (row.get("session") is not None and not isinstance(row["session"], str))
+                or (row.get("known") is not None and type(row["known"]) is not bool)):
+            raise ToolError(502, "Neon session count unavailable: the quiet reading did not return a complete reading")
+        seen_pids.add(row["pid"])
+
+    if not processes:
+        details = []
+        if holders:
+            holder_bits = []
+            for holder in holders[:5]:
+                if isinstance(holder, dict) and type(holder.get("pid")) is int and holder["pid"] > 0:
+                    comm = holder.get("comm") if isinstance(holder.get("comm"), str) else ""
+                    safe_comm = re.sub(r"[^A-Za-z0-9_.()/-]", "", comm)[:32]
+                    holder_bits.append(f"PID {holder['pid']}" + (f" ({safe_comm})" if safe_comm else ""))
+            suffix = f" ({', '.join(holder_bits)}{', ...' if len(holders) > 5 else ''})" if holder_bits else ""
+            noun = "process" if len(holders) == 1 else "processes"
+            details.append(f"Neon login file held open by {len(holders)} {noun}{suffix}")
+        if login_changed is True:
+            details.append("Neon login file changed during scan")
+        if not details:
+            raise ToolError(502, "Neon session count unavailable: the quiet reading was inconsistent")
+        raise ToolError(502, "Not safe to sign in: " + "; ".join(details))
+
+    normalized = []
+    eids_to_enrich = []
+    seen_eids = set()
+    for row in processes:
+        raw_session = row.get("session")
+        eid = raw_session if isinstance(raw_session, str) and _NEON_EID_RE.fullmatch(raw_session) else None
+        normalized.append((row, eid))
+        if eid and row.get("known") is not False and eid not in seen_eids:
+            seen_eids.add(eid)
+            eids_to_enrich.append(eid)
+
+    live_by_eid, cards_by_eid, host_error, per_eid_errors = _neon_host_enrichment(
+        eids_to_enrich, source=quiet.get("source"), enricher=enricher, facade=facade,
+    )
+
+    sessions = []
+    for row, eid in normalized:
+        pid = row["pid"]
+        known = row.get("known")
+        live_row = live_by_eid.get(eid) if eid and known is not False else None
+        card = cards_by_eid.get(eid) if eid and known is not False else None
+        if eid is None:
+            on_host_list = False
+        elif type(known) is bool:
+            on_host_list = known
+        elif live_row is not None or card is not None:
+            on_host_list = True
+        elif host_error is None and eid not in per_eid_errors and (facade is not None or callable(enricher)):
+            on_host_list = False
+        else:
+            on_host_list = None
+        program, label = (
+            _neon_session_name(card, live_row, program_cards)
+            if eid and known is not False
+            else (None, "quick session")
+        )
+        entry = {
+            "pid": pid,
+            "execution_id": eid,
+            "program": program,
+            "label": label,
+            "onHostList": on_host_list,
+        }
+        naming_error = (per_eid_errors.get(eid) or host_error) if eid and known is not False else None
+        if naming_error:
+            entry["namingError"] = naming_error
+        sessions.append(entry)
+
+    session_count = len({row["execution_id"] or row["pid"] for row in sessions})
+    return {
+        "schemaVersion": 1,
+        "ok": True,
+        "count": len(sessions),
+        "sessionCount": session_count,
+        "readAt": _neon_quiet_read_at(quiet, clock),
+        "sessions": sessions,
+    }
+
+
 # @beacon[
 #   id=opc-pane@PaneHTTPServer,
 #   slice_labels=opc-pane,opc-programs,opc-host-callers,
@@ -4445,10 +4734,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._neon_sessions_route,
     #   slice_labels=opc-pane,opc-neon-host,
     #   kind=ast,
-    #   comment=GET /api/neon/sessions runs the existing neon_close --open --json census through the shared child runner without cache or timeout. Distinct live execution ids count sessions, with each unidentified process counted separately; the independent native process figure decides sign-in. Shared origin checks apply; incomplete readings are unavailable, never zero.,
+    #   comment=GET /api/neon/sessions runs oc.sh neon_switch quiet --json through the shared child runner without cache or timeout and projects the machine quiet reading (optionally enriched from health.lifecycle.neon.live, ClaudeList snapshot or keyed host select, and local program cards, which never decide counts or sign-in safety) into the App UI's Neon sign-in counter schema. Distinct live execution ids count sessions with each unidentified process counted separately; safe to sign in requires verdict yes (zero agy processes, zero login holders, complete scan); incomplete or non-process-quiet readings return 502 unavailable, never zero.,
     # ]
     def _neon_sessions_route(self, query):
-        """One deliberate native census: sessions count identities, while sign-in still counts every process."""
+        """One deliberate machine quiet reading: sessions count identities, while sign-in requires quiet yes."""
         try:
             self._claude_origin()
             if self.command != "GET":
@@ -4457,26 +4746,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise ToolError(400, "Neon session counts take no query")
             runner = getattr(self.server, "neon_sessions_runner", standing_agents.run_child)
             code, out, _ = runner(["bash", str(HERE.parent / "scripts" / "oc.sh"),
-                                   "neon_close", "--open", "--json"], HERE.parent, timeout=None)
-            try:
-                reading = json.loads(out)
-            except (ValueError, TypeError):
-                reading = None
-            if isinstance(reading, dict) and reading.get("ok") is False and isinstance(reading.get("error"), str):
-                return self._json(502, reading)
-            if (code != 0 or not isinstance(reading, dict) or reading.get("schemaVersion") != 1
-                    or reading.get("ok") is not True or type(reading.get("count")) is not int
-                    or reading["count"] < 0 or not isinstance(reading.get("sessions"), list)
-                    or len(reading["sessions"]) != reading["count"]
-                    or not all(isinstance(row, dict) and type(row.get("pid")) is int and row["pid"] > 0
-                               and isinstance(row.get("label"), str)
-                               and (row.get("execution_id") is None or isinstance(row["execution_id"], str))
-                               for row in reading["sessions"])
-                    or len({row["pid"] for row in reading["sessions"]}) != reading["count"]
-                    or type(reading.get("sessionCount")) is not int
-                    or reading["sessionCount"] != len({
-                        row.get("execution_id") or row["pid"] for row in reading["sessions"]})):
-                raise ToolError(502, "Neon session count unavailable: the census did not return a complete reading")
+                                   "neon_switch", "quiet", "--json"], HERE.parent, timeout=None)
+            # Production uses _claude_reader; unit tests injecting neon_sessions_runner without claude_reader stay offline.
+            if hasattr(self.server, "claude_reader"):
+                facade = self.server.claude_reader
+            elif hasattr(self.server, "neon_sessions_runner"):
+                facade = None
+            else:
+                facade = _claude_reader
+            reading = _neon_sessions_from_quiet(
+                code, out,
+                enricher=getattr(self.server, "neon_sessions_enricher", None),
+                facade=facade,
+                program_cards=getattr(self.server, "program_cards", _program_cards),
+            )
             return self._glimpse_json(200, reading)
         except (ReaderError, ToolError) as error:
             return self._json(error.code, {"schemaVersion": 1, "ok": False, "error": str(error)})

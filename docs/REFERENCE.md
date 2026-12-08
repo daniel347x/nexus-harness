@@ -2464,14 +2464,14 @@ boom gatherer/answerer/finder and their helpers; other model families remain sub
 Retained background Neon executions cannot create a new resume/load generation. Ordinary program workers,
 Conductors and Dan's own Manager conversation are not banned.
 
-For an account-switch census, `oc.sh neon_close --quiesce --json` reads **all** stored host executions and the
-machine's live `agy` processes independently. Programless, standing and unknown-owner host records count even
-when they are ineligible for the by-hand close; a detached process counts without a host record. `quiet: true`
-requires both complete counts to be zero (exit 0); not quiet exits 1 and wholly unknown quietness exits 3.
-This is a snapshot, not a launch freeze or an account switch, and it closes, resumes and signals nothing.
-The login button's `--open --json` native-process-only counter is unchanged. Normal `neon_close` prints a one-line
-census summary of both populations, any unattributed PIDs, only eligible-to-close (and unattached) rows, skip-reason
-counts and a cap line (`--all` adds skipped and already-closed tables) without changing its close eligibility rules.
+For a Neon account switch, `oc.sh neon_switch quiet [--json]` is the machine's quiet reading (`census.agy_processes`,
+via host `health(neon_quiet=true)` with a 10 s local `/proc` fallback when the host does not answer): it checks every
+exact `comm == "agy"` process across all users, every host-user descriptor on the shared Neon login file (naming the
+ruled host-user `systemd --user` / `(sd-pam)` exemptions), and whether the login file changed during the scan — never
+stored host records. It closes, resumes and signals nothing, exiting `0` only on `verdict: "yes"` (`quiet: true`), `1`
+on `"no"` (`quiet: false`), and `2` on `"unknown"`. The Manager App's `GET /api/neon/sessions` login counter reads this
+same quiet output (enriched with host session names without letting host records decide the count). Full switch control
+(`drain`, `gate status|close|open`, `check`): `docs/claude-headless-host.md` and [ap:DSXMTG] §4.8.2.
 
 - `start "[ap:ROOT]" [--mode clock|tower] [--note-file F] [--agent A] [--dry-run]`: in `clock` mode (default), refuses
   while a clock pass runs (exit 2); builds the digest; picks the first open rung (not closed by the program's allocator
