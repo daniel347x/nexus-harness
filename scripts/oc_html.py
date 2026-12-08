@@ -115,10 +115,10 @@ def _caller() -> str:
 
 def _exporter(wf=None, clock=time.time) -> oc_export.Exporter:
     """The export, on the door's own clock: a page in no program gets its reports/‹yyyy›/‹mm›/ folder from the same
-    clock that stamps its head."""
+    clock that stamps its head. Daemon scratch uses the export's Windows-visible selector, not the artifact repository."""
     settings = oc_export.load_settings()
     repo = oc_export.open_repo(settings, create=False)
-    source = oc_export.Source(wf, repo.state_dir() / 'render') if wf is not None else None
+    source = oc_export.Source(wf, oc_export.render_scratch_dir(repo)) if wf is not None else None
     return oc_export.Exporter(repo, source, settings, journal=None, clock=clock, log=lambda *a: None)
 
 

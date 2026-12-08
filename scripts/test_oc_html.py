@@ -185,6 +185,41 @@ def note(world, handle):
 
 # ----------------------------------------------------------------------------- open
 
+@pytest.mark.parametrize('override', [False, True])
+def test_html_exporter_uses_shared_daemon_scratch_for_an_ext4_repository(tmp_path, monkeypatch, override):
+    repo = Repo(tmp_path / 'nexus-data')
+    repo.init()
+    settings = oc_export.Settings(repository=repo.path, configured=True)
+    monkeypatch.setattr(oc_export, 'load_settings', lambda: settings)
+    monkeypatch.setattr(oc_export, '_is_wsl_drive_mount', lambda: True)
+    default_scratch = tmp_path / 'windows-stage'
+    monkeypatch.setattr(oc_export, 'WSL_RENDER_SCRATCH', default_scratch)
+    monkeypatch.delenv('OC_EXPORT_RENDER_DIR', raising=False)
+    scratch = tmp_path / 'override-stage' if override else default_scratch
+    if override:
+        monkeypatch.setenv('OC_EXPORT_RENDER_DIR', str(scratch))
+
+    # Folder-only lookups still need neither a daemon nor render scratch.
+    assert H._exporter().source is None
+    assert not scratch.exists()
+    calls = []
+
+    class WindowsDaemon:
+        async def call(self, family, verb, params):
+            assert (family, verb) == ('glimpse', 'run')
+            path = Path(params['output_file'])
+            assert path.parent == scratch, 'the Windows daemon cannot write into the ext4 repository'
+            calls.append(path)
+            path.write_text('# Report\n\nPreserved words → Git.\n', encoding='utf-8')
+            return json.dumps({'success': True})
+
+    exporter = H._exporter(WindowsDaemon())
+    assert exporter.repo.path == repo.path
+    assert run(exporter.source.render('report', alone=True)) == '# Report\n\nPreserved words → Git.'
+    assert len(calls) == 1
+    assert list(scratch.iterdir()) == []
+
+
 def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     lines = opened(world, human=['[ap:HUMAN1]'])
     quick = 'programs/2026/11/quick/28--PROGAA--a-scratch-program/artifacts/RPT001'

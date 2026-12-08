@@ -37,7 +37,8 @@ their grill notes in `memory/rulings/`, plus `memory/horizon.md` and `memory/des
   Workflowy daemon `output_file` scratch (`Source.records` / `Source.render`, via `render_scratch_dir`) uses a
   Windows-visible directory — `/mnt/c/tmp/oc-export-render/` on WSL when the repository sits on Linux ext4 (or
   `OC_EXPORT_RENDER_DIR` when set; `.git/nexus-export/render/` when already under `/mnt/<drive>/` or outside WSL) — with
-  per-PID temp files (`records-<pid>.json`, `render-<pid>.md`) unlinked in `finally:`. `run.lock` and `writer.lock`
+  per-PID temp files (`records-<pid>.json`, `render-<pid>.md`) unlinked in `finally:`. The timer, archive checkpoint and
+  HTML report door share that selector; artifact folders and local staging stay in the configured repository. `run.lock` and `writer.lock`
   live in the sibling `.git/nexus-export-locks/` directory (outside `.git/nexus-export/` so WSL drvfs directory
   retirement never holds an open fd inside the renamed directory). After relocation, `E:/.git/nexus-export` is a
   `RETIRED` regular file pointing to `~/nexus-data`. Status record and relocation lock live in
