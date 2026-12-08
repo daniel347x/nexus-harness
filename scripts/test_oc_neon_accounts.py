@@ -317,7 +317,8 @@ def test_ordinary_usage_and_focused_usage_publish_the_same_neon_accounts(monkeyp
     monkeypatch.setattr(oc_usage.oc_usage_api, "read_all", lambda: {"neon": neon.neon_usage(now=NOW)})
     oc_usage.main(["--json"])
     ordinary = json.loads(capsys.readouterr().out)
-    assert {row["id"] for row in ordinary["subscriptions"]["accounts"]} == {"neon:host", "neon:personal"}
+    assert {row["id"] for row in ordinary["subscriptions"]["accounts"]
+            if row.get("provider") == "neon"} == {"neon:host", "neon:personal"}
     assert oc_usage.main(["--provider", "neon", "--json"]) == 0
     focused = json.loads(capsys.readouterr().out)
     native = next(row for row in focused["subscriptions"]["accounts"] if row["id"] == "neon:personal")

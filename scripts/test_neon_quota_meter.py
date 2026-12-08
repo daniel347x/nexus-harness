@@ -7,11 +7,14 @@ never runs agy, never starts a Neon session, and never reads or mutates a real l
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import threading
+import time
 
 import pytest
 
@@ -28,6 +31,7 @@ import usage_db_quota as quota  # noqa: E402
 import usage_db_store  # noqa: E402
 
 REAL_NATIVE_COMMAND = neon._native_command  # captured before conftest's per-test offline patch
+REAL_LOGIN_ACCOUNT = antigravity.login_account  # captured before isolated_registry's autouse patch
 NOW = 1_800_000_000.0
 EMAIL_A = "alice@example.invalid"
 EMAIL_B = "bob@example.invalid"
@@ -764,3 +768,207 @@ def test_n10_source_scan_oc_usage_neon_never_runs_agy_itself():
             assert node.module != "subprocess"
         elif isinstance(node, ast.Attribute):
             assert node.attr not in ("Popen", "system", "execv", "execve", "execvp", "execvpe")
+
+
+def test_n10_source_scan_scripts_tree_never_execs_agy_outside_antigravity_spawn_section():
+    """N10: across all non-test scripts in scripts/ (.py and .sh), zero code executes agy outside
+    scripts/claude_headless/antigravity.py's spawn sections (Native.setup and Runtime.quota_read).
+    """
+    exec_attrs = {
+        ("subprocess", "run"), ("subprocess", "Popen"), ("subprocess", "call"),
+        ("subprocess", "check_call"), ("subprocess", "check_output"),
+        ("os", "system"), ("os", "popen"),
+        ("os", "execv"), ("os", "execve"), ("os", "execvp"), ("os", "execvpe"),
+        ("os", "execl"), ("os", "execle"), ("os", "execlp"), ("os", "execlpe"),
+        ("os", "spawnv"), ("os", "spawnve"), ("os", "spawnvp"), ("os", "spawnvpe"),
+        ("os", "spawnl"), ("os", "spawnle"), ("os", "spawnlp"), ("os", "spawnlpe"),
+        ("asyncio", "create_subprocess_exec"), ("asyncio", "create_subprocess_shell"),
+        ("channels", "spawn"), ("channels", "spawn_pipes"),
+    }
+    agy_bin_re = re.compile(r"""['"](?:[^'"]*/)?agy['"]""")
+    violations: list[str] = []
+    antigravity_spawns: list[tuple[str, str]] = []
+
+    for path in sorted(SCRIPTS.rglob("*.py")):
+        rel = path.relative_to(SCRIPTS).as_posix()
+        if path.name.startswith("test_") or "/tests/" in f"/{rel}" or "/fixtures/" in f"/{rel}":
+            continue
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=rel)
+
+        agy_consts: set[str] = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                rhs = ast.get_source_segment(text, stmt.value) or ""
+                if agy_bin_re.search(rhs):
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            agy_consts.add(target.id)
+
+        class _Visitor(ast.NodeVisitor):
+            def __init__(self):
+                self.stack: list[str] = []
+
+            def visit_ClassDef(self, node):
+                self.stack.append(node.name)
+                self.generic_visit(node)
+                self.stack.pop()
+
+            def visit_FunctionDef(self, node):
+                self.stack.append(node.name)
+                self.generic_visit(node)
+                self.stack.pop()
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Attribute(self, node):
+                if isinstance(node.value, ast.Name) and (node.value.id, node.attr) in exec_attrs:
+                    scope = ".".join(self.stack) or "<module>"
+                    api_name = f"{node.value.id}.{node.attr}"
+                    if rel == "claude_headless/antigravity.py":
+                        antigravity_spawns.append((scope, api_name))
+                self.generic_visit(node)
+
+            def visit_Call(self, node):
+                matched = None
+                if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                    pair = (node.func.value.id, node.func.attr)
+                    if pair in exec_attrs:
+                        matched = f"{pair[0]}.{pair[1]}"
+                if matched and rel != "claude_headless/antigravity.py":
+                    seg = ast.get_source_segment(text, node) or ""
+                    uses_agy_const = any(re.search(rf"\b{re.escape(name)}\b", seg) for name in agy_consts)
+                    if agy_bin_re.search(seg) or uses_agy_const:
+                        scope = ".".join(self.stack) or "<module>"
+                        violations.append(f"{rel}:{node.lineno} [{scope}] {matched}")
+                self.generic_visit(node)
+
+        _Visitor().visit(tree)
+
+    assert sorted(antigravity_spawns) == [
+        ("Native.setup", "channels.spawn"),
+        ("Native.setup", "channels.spawn_pipes"),
+        ("Runtime.quota_read", "subprocess.Popen"),
+    ]
+    assert violations == [], f"Unexpected agy exec outside antigravity.py spawn section: {violations}"
+
+    sh_violations: list[str] = []
+    sh_agy_re = re.compile(r"""(?:^|[/\s;&|('"`])agy(?:$|[\s;&|)'"`])""")
+    for path in sorted(SCRIPTS.rglob("*.sh")):
+        rel = path.relative_to(SCRIPTS).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            code = line.split("#", 1)[0]
+            if sh_agy_re.search(code):
+                sh_violations.append(f"{rel}:{lineno}: {line.strip()}")
+    assert sh_violations == [], f"Unexpected agy exec in shell scripts: {sh_violations}"
+
+
+def test_live_host_seam_quota_read_drain_open_and_r3_1_on_real_runtime(tmp_path, monkeypatch):
+    """Production seam verification against the real landed claude_headless.antigravity.Runtime over real IPC:
+    verifies login_account, quota_read, neon_gate_closed, validation_required (with local validation_url),
+    drain -> save_for_drain, neon_gate open -> first_read_for_open, and R3-1 paused-read drain race.
+    Never executes real agy (uses fake quota_popen and fake /proc).
+    """
+    import session_card as sc
+    from claude_headless.client import HostError
+    from test_neon_account import AccountHarness, fake_quota_popen, write_login
+
+    monkeypatch.setattr(antigravity, "login_account", REAL_LOGIN_ACCOUNT, raising=False)
+    monkeypatch.setattr(neon, "_native_command", REAL_NATIVE_COMMAND)
+    monkeypatch.setattr(neon, "NATIVE_STATE", tmp_path / neon.NATIVE_STATE.name)
+
+    async def scenario():
+        base_now = max(NOW, time.time() + 7200)
+        rig = AccountHarness(tmp_path, monkeypatch, accounts={"personal": EMAIL_A, "second": EMAIL_B},
+                             initial_email=EMAIL_A)
+        rt = rig.host.antigravity
+        # Exercise the real production hooks in antigravity.py -> oc_usage_neon.save_for_drain / first_read_for_open.
+        rt.quota_save_hook = None
+        rt.quota_open_hook = None
+        monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(rig.host.socket_path))
+        await rig.start()
+        try:
+            # 1. Gate is closed on startup: real oc_usage_neon.refresh_native_quota -> real IPC quota_read -> skipped.
+            closed_state = await asyncio.to_thread(neon.refresh_native_quota, now=base_now)
+            assert closed_state["last_read_status"] == "skipped"
+            assert closed_state["last_skip_reason"] == "neon_gate_closed"
+            assert rig.quota_calls == []
+
+            # 2. neon_gate open on account A -> real Runtime._record_open_quota -> real oc_usage_neon.first_read_for_open.
+            rt.quota_popen = fake_quota_popen(payload=quota_payload(0.82, now=base_now + 10), calls=rig.quota_calls)
+            await rig.open_gate("neon:personal")
+            assert len(rig.quota_calls) == 1
+            after_open = neon.native_state(tmp_path)
+            assert after_open["accounts"][ID_A]["attribution"] == {
+                "kind": "native_verified", "identity": ID_A, "label": "personal",
+            }
+            assert after_open["accounts"][ID_A]["windows"][0]["remaining"] == pytest.approx(82)
+
+            # 3. Hourly refresh_native_quota over real IPC while gate is open -> native_verified via real login_account.
+            rt.quota_popen = fake_quota_popen(payload=quota_payload(0.65, now=base_now + 3700), calls=rig.quota_calls)
+            refreshed = await asyncio.to_thread(neon.refresh_native_quota, now=base_now + 3700)
+            assert refreshed["last_read_status"] == "ok"
+            assert refreshed["accounts"][ID_A]["windows"][0]["remaining"] == pytest.approx(65)
+            assert len(rig.quota_calls) == 2
+
+            # 4. R3-1 on real Runtime: pause inside host before spawn_lock, run real drain (which calls save_for_drain),
+            # resume quota_read -> zero spawns, recorded as skipped, and save_for_drain stamped account A without deadlock.
+            paused = asyncio.Event()
+            resume = asyncio.Event()
+
+            async def pause_before_spawn():
+                if not paused.is_set():
+                    paused.set()
+                    await resume.wait()
+
+            rt._before_quota_spawn = pause_before_spawn
+            calls_before_r3 = len(rig.quota_calls)
+            r3_task = asyncio.create_task(asyncio.to_thread(neon.refresh_native_quota, now=base_now + 7400))
+            await asyncio.wait_for(paused.wait(), timeout=5.0)
+            drain_ans = await rig.client.acall("drain", runtime="neon", decider=sc.decider("dan", "r3-1-seam"))
+            assert drain_ans["gate"]["state"] == "closed"
+            resume.set()
+            r3_state = await asyncio.wait_for(r3_task, timeout=5.0)
+            rt._before_quota_spawn = None
+            assert len(rig.quota_calls) == calls_before_r3  # zero agy spawns!
+            assert r3_state["last_read_status"] == "skipped"
+            assert r3_state["last_skip_reason"] == "neon_gate_closed"
+            assert neon.native_state(tmp_path)["accounts"][ID_A].get("saved_at_drain") is not None
+
+            # 5. Switch login to account B, hit 403 VALIDATION_REQUIRED in private --log-file during neon_gate open:
+            # real Runtime._record_open_quota -> real first_read_for_open records local validation_url and closes Neon.
+            write_login(rig.login_file, EMAIL_B)
+            rt.quota_popen = fake_quota_popen(
+                returncode=1,
+                log_text=json.dumps(error_info_payload(url=VERIFY_URL)),
+                calls=rig.quota_calls,
+            )
+            with pytest.raises(HostError) as exc_vr:
+                await rig.open_gate("neon:second")
+            assert exc_vr.value.code == host_errors.VALIDATION_REQUIRED
+            assert exc_vr.value.extra.get("validation_url") == VERIFY_URL
+            vr_saved = neon.native_state(tmp_path)["accounts"][ID_B]["validation_required"]
+            assert vr_saved["state"] == "validation_required"
+            assert vr_saved["validation_url"] == VERIFY_URL
+            assert "neon" in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+
+            # 6. Verification completes -> neon_gate open succeeds -> clears validation_required & lifts closure.
+            rt.quota_popen = fake_quota_popen(payload=quota_payload(0.95, now=base_now + 7500), calls=rig.quota_calls)
+            await rig.open_gate("neon:second")
+            assert "validation_required" not in neon.native_state(tmp_path)["accounts"][ID_B]
+            assert "neon" not in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+
+            # 7. Open gate + hourly refresh_native_quota hits 403 VALIDATION_REQUIRED via real IPC quota_read.
+            rt.quota_popen = fake_quota_popen(
+                returncode=1,
+                log_text=json.dumps(error_info_payload(url=VERIFY_URL)),
+                calls=rig.quota_calls,
+            )
+            hourly_vr = await asyncio.to_thread(neon.refresh_native_quota, now=base_now + 11200)
+            assert hourly_vr["last_read_status"] == "validation_required"
+            assert hourly_vr["accounts"][ID_B]["validation_required"]["validation_url"] == VERIFY_URL
+            assert "neon" in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+        finally:
+            await rig.finish()
+
+    asyncio.run(scenario())
