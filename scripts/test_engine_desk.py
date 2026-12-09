@@ -672,8 +672,15 @@ def test_legacy_delivery_resolution_is_explicit_and_query_only(desk, ruling_payl
     assert len(desk.legacy_open_deliveries()) == 1
     assert desk.resolve_legacy_delivery(d["delivery_key"], action="reconcile",
         look_fn=lambda *a: Native("delivered", "", text="wrong"))["state"] == "uncertain"
+    cleared = []
+    def clear(verb, keys):
+        assert not desk.store.db.in_transaction
+        assert raw_delivery(desk, d["delivery_key"])["state"] == "delivered"
+        cleared.append((verb, keys))
     assert desk.resolve_legacy_delivery(d["delivery_key"], action="reconcile",
-        look_fn=lambda *a: Native("delivered", "", text="exact"), now_ms=NOW+1)["state"] == "delivered"
+        look_fn=lambda *a: Native("delivered", "", text="exact"), standing_fn=clear, now_ms=NOW+1)["state"] == "delivered"
+    assert cleared == [("clear", ["desk:uncertain-delivery:" + d["delivery_key"],
+                                 "desk:failed-delivery:" + d["delivery_key"]])]
     assert desk.legacy_open_deliveries() == []
     assert raw_ruling(desk, ruling["id"])["delivery_state"] == "delivered"
 

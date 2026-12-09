@@ -189,7 +189,7 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. Finish reuses failed notices without requeuing a bound dispatch identity. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
+#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. Finish never requeues a bound notice; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
 # ]
 class Desk:
     """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
@@ -692,8 +692,12 @@ class Desk:
 
     def resolve_legacy_delivery(self, delivery_key: str, *, action: str, note: str | None = None,
                                 actor_ref: str | None = None, look_fn: Callable | None = None,
+                                standing_fn: Callable | None = None,
                                 now_ms: int | None = None) -> dict:
-        """Resolve imported ambiguity explicitly; reconcile is query-only against an exactly bound native id."""
+        """Resolve imported ambiguity explicitly; exact-id reconciliation is query-only.
+
+        If supplied, standing_fn clears the delivery's alerts after the resolution commits, never inside the write.
+        """
         at = _now(now_ms)
         with self.store.read_snapshot() as snap:
             rows = snap.read("SELECT * FROM desk_deliveries WHERE delivery_key=? AND legacy_imported=1", (delivery_key,))
@@ -725,4 +729,7 @@ class Desk:
                 tx.execute("UPDATE desk_rulings SET delivery_state=? WHERE ruling_id=?", (target, d["ruling_id"]))
                 if d["state"] != target:
                     self._advance_ruling(tx, d["ruling_id"], at)
-            return dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (delivery_key,)).fetchone())
+            result = dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (delivery_key,)).fetchone())
+        if standing_fn is not None:
+            standing_fn("clear", ["desk:uncertain-delivery:" + delivery_key, "desk:failed-delivery:" + delivery_key])
+        return result
