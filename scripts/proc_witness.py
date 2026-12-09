@@ -79,11 +79,17 @@ def _start_ticks(value) -> int | None:
     return None
 
 
+# @beacon[
+#   id=proc-witness@witness_matches,
+#   slice_labels=opc-engine,opc-host-callers,
+#   kind=ast,
+#   comment=Compare live PID and start ticks without rereading the boot inside proc_witness; honor an explicit current boot and reject an unverified or mismatched recorded boot while retaining legacy witnesses without boot IDs.,
+# ]
 def witness_matches(recorded: dict | None, *, current_boot_id: str | None = None) -> bool | None:
     """Whether a recorded witness still names the same live process; None when the record is unusable.
 
-    False is the fail-closed answer for a gone, zombie, reused or cross-boot PID; a record from another boot
-    can never match, whatever its start tick, because PIDs restart from the kernel's counter at reboot.
+    False is the fail-closed answer for a gone, zombie, reused or cross-boot PID, or an unverified recorded boot.
+    An explicit current boot is authoritative; legacy witnesses without a boot ID still compare PID and ticks.
     """
     if not isinstance(recorded, dict):
         return None
@@ -93,11 +99,9 @@ def witness_matches(recorded: dict | None, *, current_boot_id: str | None = None
         return None
     boot = recorded.get("boot_id")
     current = current_boot_id if current_boot_id is not None else boot_id()
-    if boot is not None and current is not None and boot != current:
+    if boot is not None and (current is None or boot != current):
         return False
-    live = proc_witness(pid, include_boot_id=current is not None)
+    live = proc_witness(pid, include_boot_id=False)
     if live is None or live["start_ticks"] != start_ticks:
-        return False
-    if boot is not None and live["boot_id"] is not None and boot != live["boot_id"]:
         return False
     return True

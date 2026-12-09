@@ -112,3 +112,18 @@ def test_witness_matches_is_false_for_a_zombie_or_absent_process(synthetic):
 ])
 def test_witness_matches_returns_none_for_malformed_records(recorded):
     assert proc_witness.witness_matches(recorded) is None
+
+
+def test_c1_f2_witness_honors_explicit_current_boot_id():
+    live = proc_witness.proc_witness(os.getpid(), include_boot_id=False)
+    recorded = {**live, "boot_id": "synthetic-boot"}
+    assert proc_witness.witness_matches(recorded, current_boot_id="synthetic-boot") is True
+    assert proc_witness.witness_matches(recorded, current_boot_id="other-boot") is False
+
+
+def test_c1_f2_witness_rejects_unverified_boot_but_preserves_legacy(monkeypatch):
+    live = proc_witness.proc_witness(os.getpid(), include_boot_id=False)
+    monkeypatch.setattr(proc_witness, "boot_id", lambda: None)
+    assert proc_witness.witness_matches({**live, "boot_id": "previous-boot"}, current_boot_id=None) is False
+    assert proc_witness.witness_matches(live) is True
+    assert proc_witness.witness_matches({k: v for k, v in live.items() if k != "boot_id"}) is True

@@ -441,6 +441,41 @@ def test_w1_f1_assessment_unknown_is_not_idle_or_authorized(coverage, writer):
         assert f'writer_{flag}' in result['diagnostics']['codes']
 
 
+@pytest.mark.parametrize('coverage', ['silent', 'not_offered', 'not_indexed', 'unknown'])
+@pytest.mark.parametrize('ph', ['running', 'waiting', 'attention', 'done'])
+def test_c1_f4_unknown_coverage_masks_stored_phase_reasons(coverage, ph):
+    from fixtures.w1_fixtures import make_card1
+    card = make_card1('ses_coverage', phase=ph)
+    before = copy.deepcopy(card)
+    result = sc.assess(card, context={'coverage_state': coverage})
+    assert result['observation']['status'] == 'unknown' and result['work']['phase'] == 'unknown'
+    assert result['diagnostics']['reasons'] == [f'backend coverage is {coverage}']
+    assert card == before
+
+
+@pytest.mark.parametrize('writer,reason', [
+    ({'stalled': True, 'tick_age_ms': 12000}, "the card's writer has not ticked for 12000 ms"),
+    ({'behind': True}, 'the stored card is behind its record'),
+])
+def test_c1_f4_unknown_coverage_preserves_writer_reasons(writer, reason):
+    card = neon_card(turn={'state': 'in_progress'})
+    card['writer'] = writer
+    result = sc.assess(card, context={'coverage_state': 'silent'})
+    assert result['work']['phase'] == 'unknown' and result['observation']['status'] == 'unknown'
+    assert reason in result['diagnostics']['reasons']
+    assert 'its own turn is in progress' not in result['diagnostics']['reasons']
+
+
+@pytest.mark.parametrize('coverage', ['ok', 'stale'])
+def test_c1_f4_current_and_stale_phase_reasons_remain_unmasked(coverage):
+    result = sc.assess(neon_card(turn={'state': 'in_progress'}), context={'coverage_state': coverage})
+    assert result['observation']['status'] == ('stale' if coverage == 'stale' else 'current')
+    assert result['diagnostics']['reasons'] == ['its own turn is in progress']
+    watched = sc.assess(neon_card(), context={'coverage_state': coverage, 'watched_count': 1})
+    assert watched['work']['phase'] == 'waiting'
+    assert watched['diagnostics']['reasons'] == ['1 owned watch still open']
+
+
 def test_w1_f1_assessment_settlement_parity_and_context_projections():
     for changes in [{}, *SETTLED_BREAKERS]:
         card = neon_card(**changes)
