@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""oc.sh room: thirteen read-only questions, compact by default; --json preserves the complete answer envelope."""
+"""oc.sh room: compact read questions and explicit allocator set/import commands; --json keeps the Room envelope."""
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
 import sqlite3
@@ -10,6 +11,8 @@ import sys
 import time
 
 from engine.room import Room
+from engine.alloc import ConflictError
+from engine.store import StoreError
 
 
 class _Parser(argparse.ArgumentParser):
@@ -26,7 +29,7 @@ def parser():
     root = _Parser(description=__doc__, parents=[common])
     verbs = root.add_subparsers(dest="verb", required=True, parser_class=_Parser)
     for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes",
-                 "programs", "holds", "health"):
+                 "programs", "holds", "health", "allocator"):
         p = verbs.add_parser(name, parents=[common])
         if name in ("resolve", "program", "holder", "tenures", "session", "socket", "turns", "holds"):
             p.add_argument("target")
@@ -44,6 +47,23 @@ def parser():
         if name == "holds":
             p.add_argument("--session")
             p.add_argument("--role", default="conductor")
+        if name == "allocator":
+            p.add_argument("target", nargs="?")
+            p.add_argument("program", nargs="?")
+            p.add_argument("--state", choices=("active", "paused", "stopped", "halted"))
+            p.add_argument("--close", action="append", default=[])
+            p.add_argument("--open", action="append", default=[])
+            p.add_argument("--seat", action="append", default=[])
+            p.add_argument("--extra-seat", action="append", default=[])
+            p.add_argument("--lines-cap", type=int)
+            p.add_argument("--summary")
+            p.add_argument("--summary-file")
+            p.add_argument("--source", default="manager",
+                           choices=("allocator_loop", "allocator_seat", "manager", "dan", "seed"))
+            p.add_argument("--expect-version", type=int)
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument("--dry-run", action="store_true")
+            mode.add_argument("--apply", action="store_true")
         if name in ("program", "sessions"):
             p.add_argument("--state")
         if name == "sessions":
@@ -75,6 +95,16 @@ def dispatch(room, args):
         raise ValueError("--fresh is not supported for the read-only health query")
     modes = {"fresh": fresh, "index_only": indexed}
     page = {"limit": a.get("limit", 100 if verb == "changes" else 20), "cursor": a.get("cursor")}
+    if verb == "allocator":
+        if fresh:
+            raise ValueError("allocator reads are index-only")
+        if a.get("target") == "set":
+            return _allocator_set(room, a)
+        if a.get("target") == "import-legacy":
+            return _allocator_import(room, a)
+        if not a.get("target") or a.get("program"):
+            raise ValueError("expected allocator PROGRAM, allocator set PROGRAM, or allocator import-legacy")
+        return room.allocator(a["target"])
     if verb == "me":
         return room.me(fresh=fresh, index_only=not fresh)
     if verb == "programs":
@@ -105,6 +135,84 @@ def dispatch(room, args):
             "last", "around", "grep", "body", "include_tool_bodies", "tool_name_filter", "original")}, **page)
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
+
+
+def _allocator_set(room, args):
+    from engine.alloc import Allocator
+    from engine.meta import calling_session
+    from engine.store import Store
+    from conductor_fence import require_conductor_hold
+    from pathlib import Path
+    program = args.get("program")
+    if not program:
+        raise ValueError("allocator set requires a program")
+    require_conductor_hold(program)
+    seats = {}
+    for value in args["seat"]:
+        role, sep, seat = value.partition("=")
+        if not sep or not role.strip() or not seat.strip():
+            raise ValueError("--seat expects ROLE=SEAT")
+        seats[role] = seat
+    fields = {k: args[k] for k in ("state", "lines_cap") if args.get(k) is not None}
+    if args.get("summary_file") is not None:
+        fields["line_summary"] = Path(args["summary_file"]).read_text(encoding="utf-8")
+    elif args.get("summary") is not None:
+        fields["line_summary"] = args["summary"]
+    with (Store.open(room.store.path) if room.store.path is not None else nullcontext(room.store)) as store:
+        Allocator(store).set_policy(program, **fields, add_closed=args["close"], remove_closed=args["open"],
+                                   set_seats=seats, add_extra=args["extra_seat"], source=args["source"],
+                                   updated_by=calling_session() or "operator",
+                                   expect_version=args.get("expect_version"))
+    return room.allocator(program)
+
+
+def _allocator_import(room, args):
+    """Explicit cutover only; steady-state allocator reads never enter this source-reading path."""
+    import asyncio
+    import html
+    from engine.alloc import import_legacy
+    from engine.alloc.store import _legacy_block
+    from engine.store import Store
+    from oc_allocator_compile import state_dir
+    from oc_common import WorkflowyHTTP
+    programs, cursor = [], None
+    while True:
+        page = room.programs(limit=100, cursor=cursor)
+        if not page.get("ok") or page.get("error"):
+            return page
+        programs.extend(page.get("items") or [])
+        if not page.get("has_more"):
+            break
+        cursor = page["next_cursor"]
+
+    async def notes():
+        out = []
+        async with WorkflowyHTTP() as wf:
+            for row in programs:
+                item = {"program": row["program"], "status": row.get("status")}
+                try:
+                    item["note"] = html.unescape((await wf.read_note(row["program"]))[1] or "")
+                    interface = _legacy_block(item["note"], "program_interface") or {}
+                    if interface.get("state"):
+                        item["state_note"] = html.unescape((await wf.read_note(interface["state"]))[1] or "")
+                        if _legacy_block(item["state_note"], "conductor_state") is None:
+                            raise ValueError("active ConductorState does not parse")
+                except Exception as error:
+                    item["error"] = str(error)
+                out.append(item)
+        return out
+
+    entries = asyncio.run(notes())
+    if args.get("apply"):
+        from conductor_fence import require_conductor_hold
+        for row in entries:
+            require_conductor_hold(row["program"])
+        with (Store.open(room.store.path) if room.store.path is not None else nullcontext(room.store)) as store:
+            report = import_legacy(store, programs=entries, state_json_path=state_dir() / "state.json", dry_run=False)
+    else:
+        report = import_legacy(room.store, programs=entries, state_json_path=state_dir() / "state.json", dry_run=True)
+    return room._answer(data=report, coverage={"allocator": "unknown" if report["errors"] else "ok"},
+                        error=("invalid_argument", "; ".join(report["errors"])) if report["errors"] else None)
 
 
 def exit_code(answer):
@@ -142,6 +250,15 @@ def present(answer, verb):
                          f" · {(row.get('counts') or {}).get('active_sessions', 0)} active · as of {at}")
         if not answer["items"]:
             lines.append(f"no matching programs · as of {at}")
+    elif verb == "allocator" and data:
+        if "dry_run" in data:
+            lines.append(f"allocator import · {'dry run' if data['dry_run'] else 'applied'}"
+                         f" · {len(data['policies'])} policies · {len(data['looks'])} looks"
+                         f" · {len(data['errors'])} errors")
+        else:
+            lines.append(f"{data.get('program') or 'global'} · {data['state']}"
+                         f" · closed: {', '.join(data['closed_families']) or 'none'}"
+                         f" · policy version {data.get('policy_version')} · as of {at}")
     elif verb == "holds" and data:
         verdict = {True: "holds", False: "does not hold", None: "unknown"}.get(data.get("ok"), "unknown")
         lines.append(f"{data.get('scope') or 'unknown scope'} · {data.get('role') or 'conductor'}"
@@ -221,7 +338,7 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,
 #   kind=ast,
-#   comment=Thirteen read-only Room CLI verbs with compact rows or the uniform JSON envelope and explicit stale evidence. Programs and health stay indexed; holds can read fresh program authority and exits 5 only while unknown. Health unknown exits 5 and degraded exits 0. Indexed lists reject fresh with invalid_argument exit 2. Program --running uses canonical live phases. Turns use the existing copy reader and oc.sh auto-dispatch is unchanged.,
+#   comment=Compact Room reads and explicit allocator set or one-time import commands preserve the nine-key envelope. Allocator unknown coverage exits 5 with no YAML fallback; holds exit 0 for a definitive refusal and mutating owners inspect data.ok. Program work and clock projections remain Meta-owned.,
 # ]
 def main(argv=None):
     """Parse one question, honor source freshness or reject unsupported fresh mode, and close the store reader."""
@@ -234,7 +351,9 @@ def main(argv=None):
         answer = dispatch(room, args)
     except ValueError as error:
         answer = _failure("invalid_argument", str(error))
-    except (OSError, RuntimeError, sqlite3.Error) as error:
+    except ConflictError as error:
+        answer = _failure("conflict", str(error))
+    except (OSError, RuntimeError, sqlite3.Error, StoreError) as error:
         answer = _failure("unknown_coverage", str(error))
     finally:
         if room is not None:

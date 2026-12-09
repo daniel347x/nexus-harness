@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import sqlite3
 
@@ -598,6 +598,10 @@ def build_problem(windows, programs, prices, state, now):
                     p["speed"].setdefault(left, 1 / ratio)
         p["rule"] = copy.deepcopy(saved.get("rule", {}))
         p["wait"] = copy.deepcopy(saved.get("wait"))
+        if saved.get("core_paused"):        # only a paused program carries the fact: base bytes stay clean
+            p["core_paused"] = True
+        if saved.get("core_unknown"):
+            p["core_unknown"] = True
         p["committed_p90"] = copy.deepcopy(measured.get("committed_p90", {}))
         if "running_accounts" in saved:
             p["running_accounts"] = sorted({w["account"] for w in adapted if
@@ -643,7 +647,7 @@ def build_problem(windows, programs, prices, state, now):
                 p, prices.get("demand", {}).get(p["key"]), now=now,
                 first_period_hours=period_hours, windows=adapted)
     current_costs = {p["key"]: cost_profile(p, p["current"], adapted, period_hours, trusted=True)
-                     for p in rows if p["state"] == "running"}
+                     for p in rows if p["state"] in {"running", "planned_running"}}
     for w in adapted:
         for field, parts in (
                 ("committed_p90", [costs[w["id"]] for costs in current_costs.values() if w["id"] in costs]),
@@ -688,7 +692,7 @@ def update_credits(problem, state, spend, *, since):
         rates = saved.setdefault("credit_rates", {})
         resets = saved.setdefault("credit_resets", {})
         starts = saved.setdefault("credit_period_starts", {})
-        accruing = saved.get("state", p["state"]) in {"running", "paused"}
+        accruing = saved.get("state", p["state"]) in {"running", "paused", "planned_running"}
         for w in problem["windows"]:
             if scoped_window(w) or w["account"] not in program_accounts(p, problem["windows"]):
                 continue
@@ -937,7 +941,7 @@ def overrun_seats(p, window, windows, saved):
 #   kind=ast,
 #   comment=Closes overrun routes rather than programs; ChatGPT turns and throttle use one combined fleet line and reset-local credit while other accounts and every native hard wall keep their rules.,
 # ]
-def apply_rules(problem, state, *, hard_accounts=None):
+def apply_rules(problem, state, *, hard_accounts=None, watch_accounts=None):
     """Close routes before either decider tries the other admitted logins and seats."""
     now, cfg, windows = problem["now"], problem["language"]["defaults"], problem["windows"]
     pools, watch, hard = {}, set(), set()
@@ -1160,6 +1164,8 @@ def apply_rules(problem, state, *, hard_accounts=None):
         p["current"]["lines"] = lines
     if hard_accounts is not None:
         hard_accounts.update(hard)
+    if watch_accounts is not None:
+        watch_accounts.update(watch)
     return problem
 
 
@@ -2229,6 +2235,19 @@ def fill_program(problem, p, room, *, extra=False, _permission_retry=False, fres
                    seats={}, role_seats={},
                    wait=allocation_wait(p, problem["windows"], now))
         return row
+    if p.get("core_paused"):
+        row.update(state="paused", lines=0, seats={}, role_seats={}, wait=None, core_paused=True,
+                   why="Dan paused this program in Program Core; the allocator starts and steers nothing")
+        return row
+    if p.get("core_unknown"):
+        row.update(state="waiting", lines=0, seats={}, role_seats={}, wait=None, core_unknown=True,
+                   why="Program Core cannot read this program's state (unknown); the allocator starts it no work")
+        return row
+    if p["state"] == "planned_running":
+        row.update(state="planned_running", lines=0, seats={}, role_seats={}, wait=None,
+                   why="a launch was attempted for this program and no session is observed now; "
+                       "it is never started twice and no steer is sent")
+        return row
     if p.get("hold") and p["state"] != "running":
         row.update(state="held", lines=0, why="Dan holds its place in the queue; it is not started or resumed")
         return row
@@ -2670,7 +2689,7 @@ def greedy_fill(problem, *, fresh_logins=None):
 def summary_headline(rows, needs):
     running = sum(row["state"] == "running" or row["state"] == "starting" and not row.get("preview_only")
                   for row in rows)
-    waiting = sum(row["state"] in {"waiting", "paused", "held", "halted"} for row in rows)
+    waiting = sum(row["state"] in {"waiting", "paused", "held", "halted", "planned_running"} for row in rows)
     return f"{running} running, {waiting} waiting · " + (f"{len(needs)} needs you" if needs else "nothing needs you")
 
 
@@ -2860,7 +2879,7 @@ def keep_stable(row, p, cfg, now, *, windows=(), period0=None):
 #   id=oc-allocator-loop@change_for,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Formats the surviving seat and audit changes through the one steer grammar; an unknown dormant audit sends no field and sensitive payload semantics stay unchanged.,
+#   comment=Formats the surviving seat and audit changes through the one steer grammar; an unknown dormant audit sends no field and sensitive payload semantics stay unchanged. A planned launch, Dan's Program Core pause and an unread program state send no steer at all.,
 # ]
 def change_for(row, p, now):
     """Expand the surviving choices; an unknown audit is not a requested change."""
@@ -2868,7 +2887,7 @@ def change_for(row, p, now):
     change = {"verb": "run", "program": p.get("program") or p["key"], "words": p["words"],
               "why": row["why"], "look": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M")}
     permission_wait = row["state"] == "waiting" and bool(forbidden_assignments(p, before))
-    if row["state"] in {"starting", "held", "halted", "not_on_queue"} or (
+    if row.get("core_paused") or row["state"] in {"starting", "held", "halted", "not_on_queue", "planned_running"} or (
             row["state"] == "waiting" and not permission_wait):
         return None
     if row["state"] == "paused" or permission_wait:
@@ -4576,20 +4595,181 @@ def observed_seat(row):
     return {"agent": row["agent"], "seat": f"{name}@{level}"}
 
 
+def _answer_error(answer, what):
+    """One sentence for a refused or unreadable Room answer; never an empty answer read as zero work."""
+    error = answer.get("error") or {}
+    message = error.get("message") if isinstance(error, dict) else None
+    detail = message or "; ".join(str(reason) for reason in (answer.get("stale") or ())) or (
+        error.get("code") if isinstance(error, dict) else None) or "coverage is not ok"
+    return ValueError(f"the engine cannot read {what}: {detail}")
+
+
+# @beacon[
+#   id=oc-allocator-loop@room_programs,
+#   slice_labels=opc-allocator,opc-room-api,
+#   kind=ast,
+#   comment=Page every indexed program's Program Core reading once for a look: canonical status, Dan's pause, live turn and active sessions. An absent index refuses the look instead of reading as no programs.,
+# ]
+def room_programs(room, *, limit=200):
+    """Every indexed program's core reading, paged: {handle: {status, paused, unknown, ...}}."""
+    rows, cursor, page = {}, None, {}
+    while True:
+        page = room.programs(limit=limit, cursor=cursor)
+        if not page.get("ok") or page.get("error") or not isinstance(page.get("items"), list):
+            raise _answer_error(page, "its programs")
+        for row in page["items"]:
+            if not isinstance(row, dict) or not row.get("program"):
+                continue
+            rows[row["program"]] = {
+                "status": row.get("status"), "paused": bool(row.get("paused")),
+                "unknown": str(row.get("status") or "").upper() == "UNKNOWN",
+                "turn_live": row.get("turn_live"), "quiet_since": row.get("quiet_since"),
+                "active_sessions": list(row.get("active_sessions") or ())}
+        if not page.get("has_more"):
+            return rows, page
+        cursor = page.get("next_cursor")
+
+
+# @beacon[
+#   id=oc-allocator-loop@room_sessions,
+#   slice_labels=opc-allocator,opc-room-api,
+#   kind=ast,
+#   comment=Page every live indexed session for a look, admitting starting and recovering phases by Room's own rule. Refuses an unreadable answer; a silent backend becomes an explicit note instead of an empty list.,
+# ]
+def room_sessions(room, *, limit=200):
+    """Every live session row Room admits (starting, running, waiting, recovering), paged."""
+    rows, cursor, page = [], None, {}
+    while True:
+        page = room.sessions(running=True, limit=limit, cursor=cursor)
+        if not page.get("ok") or page.get("error") or not isinstance(page.get("items"), list):
+            raise _answer_error(page, "its live sessions")
+        rows.extend(row for row in page["items"] if isinstance(row, dict) and row.get("id"))
+        if not page.get("has_more"):
+            return rows, page
+        cursor = page.get("next_cursor")
+
+
+def coverage_state(entry):
+    """One answer's per-source coverage state: Room's answers carry the typed state itself."""
+    if isinstance(entry, str):
+        return entry
+    return entry.get("state") if isinstance(entry, dict) else None
+
+
+def coverage_notes(coverage, stale=()):
+    """Name every backend whose live-session listing that look could not trust (not_offered is normal)."""
+    notes, flagged = [], set()
+    for backend in ("claude", "opencode", "antigravity"):
+        state = coverage_state((coverage or {}).get(backend))
+        if state in ("silent", "stale", "unknown", "not_indexed") or (
+                state == "not_offered" and backend != "antigravity"):
+            notes.append(f"{backend} live sessions are {state or 'unknown'}")
+            flagged.add(backend)
+    for reason in stale or ():
+        if str(reason).split(":", 1)[0].strip().lower() in flagged:
+            notes.append(str(reason))
+    return notes
+
+
+# @beacon[
+#   id=oc-allocator-loop@room_execution,
+#   slice_labels=opc-allocator,opc-room-api,
+#   kind=ast,
+#   comment=Build one look's observed execution from Room programs and live sessions, joining the running envelope's seat attribution when it is readable. Room is the only liveness verdict; pools, agents and models never decide what is running.,
+# ]
+def room_execution(*, room=None, attribution=None):
+    """The look's observed execution envelope: Room's verdict plus readable seat attribution.
+
+    ``attribution`` is the shared running envelope (sid, pool, agent, model, seat_role, owner), or None
+    when it could not be read: the look then proceeds on Room's rows and says what it lacks. An
+    unreadable engine, or an index the keeper's Meta step has never built, raises: no observation is
+    never the same answer as nothing running.
+    """
+    owned = room is None
+    if owned:
+        from engine.room import Room
+        try:
+            room = Room.open()
+        except Exception as error:  # an unopened engine is unknown observation, never an empty fleet
+            raise ValueError(f"the engine cannot answer for observed execution: {error}") from error
+    try:
+        programs, program_page = room_programs(room)
+        program_coverage = program_page.get("coverage") or {}
+        if coverage_state(program_coverage.get("index")) == "absent":
+            raise ValueError("the engine's index is absent: the keeper's Meta step has not run, so no session's "
+                             "lifecycle can be read and this look refuses to act on an unknown fleet")
+        live, session_page = room_sessions(room)
+        as_of = session_page.get("as_of") or program_page.get("as_of")
+    finally:
+        if owned:
+            room.store.close()
+    coverage = {**program_coverage, **(session_page.get("coverage") or {})}
+    notes = coverage_notes(coverage, session_page.get("stale") or ())
+    known, status = {}, "ok"
+    if isinstance(attribution, dict):
+        for row in attribution.get("sessions") or []:
+            if isinstance(row, dict) and row.get("sid"):
+                known[row["sid"]] = row
+        for note in attribution.get("notes") or []:
+            if note not in notes:
+                notes.append(note)
+        if attribution.get("status") == "partial" or notes:
+            status = "partial"
+    else:
+        notes.append("the running envelope's seat attribution is unreadable: pools, agents and models are unknown "
+                     "for this look, so its lines and in-flight commitments are partly unmeasured")
+        status = "partial"
+    sessions = []
+    for item in live:
+        seat = known.get(item["id"]) or {}
+        row = {"sid": item["id"], "backend": item.get("backend"), "program": item.get("program"),
+               "socket": item.get("socket"), "parent": item.get("parent"), "title": item.get("title"),
+               "state": item.get("state"), "phase": item.get("phase"), "kind": item.get("kind"),
+               "owner_kind": seat.get("owner_kind"), "manager": bool(seat.get("manager")),
+               "role": seat.get("role") or item.get("role") or "unknown",
+               "seat_role": seat.get("seat_role") or item.get("role"),
+               "agent": seat.get("agent"), "model": seat.get("model"), "pool": seat.get("pool")}
+        if item.get("accounting_owner"):
+            row["accounting_owner"] = item["accounting_owner"]
+        sessions.append(row)
+    return {"schemaVersion": 1, "mode": "running",
+            "asOf": int(float(as_of) * 1000) if number(as_of) else 0, "status": status,
+            "notes": notes, "error": None, "sessions": sessions, "core_programs": programs,
+            "source": "room"}
+
+
 # @beacon[
 #   id=oc-allocator-loop@observe,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Seeds observed seats and repairs impossible running zeros; active holds pauses halts and positive ceilings stand while a released hold rejoins the ordinary queue path.,
+#   comment=Reads actual execution only from this look's observed sessions and keeps an unobserved launch as planned_running, never as running; honors Program Core's pause and refuses to fill a program whose core state is unknown. Repairs impossible running zeros and releases lifted holds without bypassing Start.,
 # ]
 def observe(programs, running, state, counts=None):
-    """Repair running zeros and release lifted holds without bypassing Start."""
+    """Separate observed execution from a saved plan, repair running zeros and release lifted holds.
+
+    ``running`` is this look's one observation (Room's live sessions with their seat attribution). A
+    program with no live session reads planned_running once a launch was attempted for it, so a stale
+    saved state never claims work that is not running; a program Dan paused in Program Core reads
+    paused, and one whose core state cannot be read is never started. Only an impossible running zero
+    (running, no line, sessions observed) is repaired; a saved line is otherwise the serving cap.
+    """
     rows = running.get("sessions", [])
+    core = running.get("core_programs") or {}
     counts = counts or {}
     for p in programs["programs"]:
         saved = state["programs"].setdefault(p["key"], {})
-        mine = [r for r in rows if r.get("program") in {p["key"], p.get("program"), saved.get("started_root")}
-                and r.get("program")]
+        roots = {p["key"], p.get("program"), saved.get("started_root")}
+        mine = [r for r in rows if r.get("program") and r.get("program") in roots]
+        info = next((core[handle] for handle in (p.get("program"), saved.get("started_root"), p["key"])
+                     if handle and handle in core), {})
+        if info.get("paused"):
+            saved["core_paused"] = True
+        else:
+            saved.pop("core_paused", None)
+        if info.get("unknown") and not info.get("paused"):
+            saved["core_unknown"] = True
+        else:
+            saved.pop("core_unknown", None)
         if counts.get(p["key"], {}).get("lines") is not None:
             observed = counts[p["key"]]["lines"]
         else:
@@ -4599,21 +4779,31 @@ def observe(programs, running, state, counts=None):
                 "_", " ").casefold() in roles for r in mine)
         saved["observed_lines"] = observed
         if mine:
-            windows_accounts = {r.get("pool") for r in mine if r.get("pool")}
-            saved["running_accounts"] = sorted(windows_accounts)
-            for account in windows_accounts:
-                if ":" in account:
-                    pool, login = account.split(":", 1)
-                    saved.setdefault("logins", {})[pool] = login
-        if saved.get("state") == "held" and not p.get("hold"):
-            saved["state"] = "running" if mine or saved.get("started_root") else "queued"
+            accounts = {r.get("pool") for r in mine if r.get("pool")}
+            if accounts:
+                saved["running_accounts"] = sorted(accounts)
+                for account in accounts:
+                    if ":" in account:
+                        pool, login = account.split(":", 1)
+                        saved.setdefault("logins", {})[pool] = login
+        previous = saved.get("state")
+        if previous == "held" and not p.get("hold"):
+            previous = None
+        if previous in {"halted", "paused", "held"}:
+            execution = previous
+        elif mine:
+            execution = "running"
+        elif previous in {"running", "planned_running"} or saved.get("start_attempted") or saved.get("started_root"):
+            # A launch was attempted; nothing is observed now. It is a plan, never a running program.
+            execution = "planned_running"
+        else:
+            execution = "queued"
+        if p.get("hold") and not mine:
+            execution = "held"
+        saved["state"] = execution
         if "lines" not in saved or (saved.get("state") == "running" and
                                    saved["lines"] == 0 and observed > 0):
             saved["lines"] = observed
-        if "state" not in saved or saved["state"] not in {"halted", "paused", "held"}:
-            saved["state"] = "running" if mine or saved.get("started_root") or saved.get("state") == "running" else "queued"
-        if p.get("hold") and not mine:
-            saved["state"] = "held"
         saved.setdefault("seats", {})
         saved.setdefault("role_seats", {})
         if not saved["seats"]:
@@ -4682,13 +4872,111 @@ def unseen_priced_cells(cells, state, now):
     return selected
 
 
+@contextmanager
+def open_allocator(allocator=None):
+    """Yield the Allocator writer: the one given, or the live engine store's, opened for this call only."""
+    if allocator is not None:
+        yield allocator
+        return
+    from engine.alloc import Allocator
+    from engine.store import Store
+    with Store.open() as store:
+        yield Allocator(store)
+
+
+# @beacon[
+#   id=oc-allocator-loop@record_look,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Persist one look's closure set through the Allocator sole writer: the global hard and watch accounts and each program's own hard accounts, closed routes and watch accounts. Room.allocator reads these rows at every seat start, so a failed write refuses the look instead of leaving a mirror ahead of the store.,
+# ]
+def record_look(problem, now, *, hard_accounts=(), watch_accounts=(), allocator=None):
+    """Write this look's alloc_look_state rows: '*' for programless work, one per program handle."""
+    rows = {}
+    with open_allocator(allocator) as write:
+        try:
+            rows["*"] = write.record_look("*", hard_accounts=sorted(hard_accounts),
+                                          closed_routes={}, watch_accounts=sorted(watch_accounts), look_at=now)
+            for p in problem["programs"]:
+                handle = p.get("program")
+                if not handle:
+                    continue
+                rule = p.get("rule") or {}
+                rows[handle] = write.record_look(
+                    handle, hard_accounts=rule.get("hard") or [], closed_routes=rule.get("closed_routes") or {},
+                    watch_accounts=rule.get("watch") or [], look_at=now)
+        except ValueError:
+            raise
+        except Exception as error:  # the store refused or could not be read: no look acts on unwritten closures
+            raise ValueError(f"the allocator policy store refused this look's closures: {error}") from error
+    return rows
+
+
+# @beacon[
+#   id=oc-allocator-loop@write_policy,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Write one delivered allocation change as alloc_program_policy through the Allocator sole writer, with the composed allocator line kept as a display-only summary. Dan's or a Manager's pause is never cleared by a routine run, and the summary is never parsed back into policy.,
+# ]
+def write_policy(handle, change, *, now=None, source="allocator_loop", updated_by="allocator_loop", allocator=None):
+    """Persist a delivered change's line cap, role seats, pause state and display text; None when it changes none.
+
+    A run clears only a pause the allocator itself set (the row's source says so); a pause by Dan, a
+    Manager or a seat stands. ``line_summary`` is display text: nothing reads it back as a decision.
+    A queue entry that is not yet a program (its key is a digest of Dan's words) has no policy row.
+    """
+    from engine.alloc import canonical_program
+    try:
+        canonical_program(handle)
+    except ValueError:
+        return None
+    fields, seats = {}, {}
+    for roles, chosen in (change.get("seats") or {}).items():
+        rows = chosen if isinstance(chosen, list) else [chosen]
+        agent = next((str(row.get("agent")) for row in rows if isinstance(row, dict) and row.get("agent")), None)
+        if agent:
+            for role in (part.strip() for part in str(roles).split(",")):
+                if role:
+                    seats[role] = agent
+    if change.get("conductor"):
+        seats["conductor"] = str(change["conductor"])
+    with open_allocator(allocator) as write:
+        try:
+            current = None
+            if change.get("verb") != "pause":
+                from engine.alloc import read_policy
+                current = read_policy(write.store, handle)
+            if "lines" in change:
+                fields["lines_cap"] = int(change["lines"])
+            if seats:
+                fields["set_seats"] = seats
+            if change.get("verb") == "pause":
+                fields["state"] = "paused"
+            elif current is None or current.get("state", "active") == "active" or (
+                    current.get("state") == "paused" and current.get("source") in ("allocator_loop", "allocator_seat")):
+                # A run clears only the allocator's own pause; Dan's, a Manager's or a seat's stands.
+                fields["state"] = "active"
+            summary = change.get("line_summary")
+            if not fields and not summary:
+                return None
+            if summary:
+                fields["line_summary"] = str(summary)
+            return write.set_policy(handle, source=source, updated_by=updated_by,
+                                    now=time.time() if now is None else now, **fields)
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError(f"the allocator policy store refused {handle}'s change: {error}") from error
+
+
 # @beacon[
 #   id=oc-allocator-loop@perform_look,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=One look of the deterministic allocator loop (oc.sh allocator run, or its 15-minute user timer when installed): join the live reads, decide, journal every decision with its timing and exposure, submit the actions (steers, line counts, recovered starts), annotate them, and write the look's state.json last, which seat starts then read as the look's closures.,
+#   comment=One look of the deterministic allocator loop (oc.sh allocator run, or its 15-minute user timer when installed): join the live reads, decide, record the look's closures through the Allocator, journal every decision with its timing and exposure, submit the actions (steers, recovered starts) and write each delivered policy change, annotate them, and write the look's state.json last. A refused closure write refuses the look before anything is sent.,
 # ]
-def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None):
+def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None,
+                 allocator=None):
     """Commit spend and structured Extras with actionable starts and local forced changes.
 
     Login actions precede program launches and never mutate program state.
@@ -4705,6 +4993,10 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     the account; historical balances and every rule input remain unchanged.
     Action recovery uses the indexed journal; final start roots and login
     outcomes join it before the complete audit look is saved.
+    This look's closures reach alloc_look_state through the Allocator before any action, and each
+    delivered allocation change writes alloc_program_policy; a refused write refuses the look, so
+    Workflowy's allocator line is never ahead of the store. ``allocator`` is a test seam only: a
+    supplied writer replaces the live store's.
     """
     state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
     timings = {"basis": "Wall seconds; nested and concurrent intervals overlap, with no per-thread CPU claim.",
@@ -4748,9 +5040,10 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         for p in problem["programs"]:
             if not p["can_act"]:
                 p["preview_only"] = True
-    hard_accounts = set()
-    apply_rules(problem, state, hard_accounts=hard_accounts)
+    hard_accounts, watch_accounts = set(), set()
+    apply_rules(problem, state, hard_accounts=hard_accounts, watch_accounts=watch_accounts)
     apply_login_stands(problem, state, running)
+    record_look(problem, now, hard_accounts=hard_accounts, watch_accounts=watch_accounts, allocator=allocator)
     last = latest_record(directory, state)
     fresh_logins = {}
     allocation = decide(problem, last.get("allocation"), fresh_logins=fresh_logins, timings=timings["solves"])
@@ -4880,6 +5173,10 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                   "attempted": can_act(state, p)}
         record_action(record, path, action, execute=action["attempted"])
         if action["attempted"] and action.get("receipt", {}).get("delivery_state") != "not sent":
+            policy = write_policy(change["program"], {**change, "line_summary": row["steer"]}, now=now,
+                                  allocator=allocator)
+            if policy is not None:
+                action["policy"] = policy
             saved["previous_allocation"] = allocation_fields(p["current"])
             if saved.get("lines") != row["lines"]:
                 saved["credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))
@@ -5038,7 +5335,7 @@ def read_statements(directory):
 #   id=oc-allocator-loop@read_live,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Overlaps fresh statements ledger running and usage reads with one thread-owned snapshot; shares fleet counts with per-root fallback and keeps cash after snapshot closure plus out-of-band reader timings.,
+#   comment=Overlaps fresh statements ledger running and usage reads with one thread-owned snapshot; observed execution is Room's live sessions joined to the running envelope's seat attribution, keeps cash after snapshot closure plus out-of-band reader timings, and refuses the look when the engine cannot answer.,
 # ]
 def read_live(args, state):
     """Collect independent fresh readers concurrently, then join their dependencies.
@@ -5046,6 +5343,8 @@ def read_live(args, state):
     SQLite is opened, prepared, consumed and closed in its own worker thread.
     The migrating cash CLI runs only after that worker finishes. Diagnostics
     ride on a dict attribute so no join, price hash or saved input gains a key.
+    Without a labelled --running fixture the observation is Room's: an engine that cannot answer
+    raises, because no observation and nothing running are different facts.
     """
     started = time.perf_counter()
     timings = {}
@@ -5063,15 +5362,20 @@ def read_live(args, state):
         return copied, exposure
 
     def observe_running():
-        try:
-            value = (read_json(args.running) if args.running else
-                     _launch(["view", "--running", "--json", "--no-workflowy"]))
+        # A labelled fixture is used exactly as given; live execution always comes from Room, and an
+        # unreadable engine raises here so the look never acts on an empty answer (see room_execution).
+        if args.running:
+            value = read_json(args.running)
             valid = (isinstance(value, dict) and value.get("status") != "error" and
                      isinstance(value.get("sessions"), list))
-            return value, valid, []
-        except Exception as exc:
-            notes = [f"running observation unreadable: {exc}"]
-            return {"sessions": [], "notes": notes}, False, notes
+            if not valid:
+                raise ValueError(f"the running fixture {args.running} is not a running envelope")
+            return value, True, []
+        try:
+            seat_attribution = _launch(["view", "--running", "--json", "--no-workflowy"])
+        except Exception as exc:  # attribution is optional; Room alone decides what is running
+            seat_attribution = {"sessions": [], "notes": [f"seat attribution unreadable: {exc}"]}
+        return room_execution(attribution=seat_attribution), True, []
 
     if args.programs:
         programs = _timed(timings, "programs.file", read_json, args.programs)
@@ -5148,7 +5452,7 @@ def read_live(args, state):
             reserve_weights=weights, reserve_account=running.get("claude_default_for_new_work"), cash_spend=cash)
     counts = {}
     counts_started = time.perf_counter()
-    if not args.running:
+    if not args.running and running_observed:
         try:
             actuation = importlib.import_module("allocator_actuation")
         except ModuleNotFoundError:
@@ -5157,12 +5461,10 @@ def read_live(args, state):
             roots = {p["key"]: p["program"] for p in programs["programs"] if p.get("program")}
             roots.update({r["program"]: r["program"] for r in running.get("sessions", []) if r.get("program")})
             for key, root in sorted(roots.items()):
-                counts[key] = (_timed(timings, "counts." + key, actuation.count_lines_from_running, root, running)
-                               if running_observed else _timed(timings, "counts." + key, actuation.count_lines, root))
+                counts[key] = _timed(timings, "counts." + key, actuation.count_lines_from_running, root, running)
     timings["counts"] = time.perf_counter() - counts_started
     timings["counts_source"] = ("fixture running input; no live line count reads" if args.running else
-                               "shared running envelope" if running_observed else
-                                 "per-root fresh observations after shared observation failed")
+                                "the look's one Room observation")
     prices = chatgpt_same_plan_priors(prices, windows, programs)
     if not args.prices:
         try:
@@ -5332,6 +5634,7 @@ def main(argv=None):
                 saved.update(pinned_until=now + cfg["seat_stand_hours"] * 3600,
                              pinned_allocation=copy.deepcopy(previous))
                 undo_not_sent = False
+                undo_policy_error = None
                 # Undo uses the same post-override cap owner as a normal look.
                 # Its recorded observations stay booked until the next look.
                 cap_problem = copy.deepcopy(record["problem"])
@@ -5370,8 +5673,15 @@ def main(argv=None):
                         undo_not_sent = action.get("receipt", {}).get("delivery_state") == "not sent"
                         if not undo_not_sent:
                             saved.update(copy.deepcopy(previous), last_steer_at=now)
+                            try:
+                                # Dan's undo is a policy update too: the store follows the steer it sent.
+                                write_policy(key, {**change, "line_summary": action["text"]}, now=now)
+                            except ValueError as error:
+                                undo_policy_error = str(error)
                 text = (f"undo for {args.program} was not sent; serving allocation unchanged; requested pin lasts six hours"
                         if undo_not_sent else f"restored {args.program}; pinned for six hours")
+                if not undo_not_sent and undo_policy_error:
+                    text += f"; its allocator policy was not written ({undo_policy_error})"
             atomic_json(directory / "state.json", state)
             print(text)
             return 0

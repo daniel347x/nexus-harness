@@ -53,7 +53,7 @@ import time
 from typing import Any, Iterator, Sequence
 import weakref
 
-MODULES = ("engine", "seats", "meta", "sb")   # each writes only tables named "<module>_…" ("sb" is the Switchboard)
+MODULES = ("engine", "seats", "meta", "sb", "alloc")   # each writes only its own prefix
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
 BUSY_SECONDS = 30.0   # how long a writer waits for another process's transaction before giving up
@@ -95,10 +95,12 @@ META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed
 # an action's outcome.
 SB_KINDS: tuple = ("socket.landed", "seat.halted", "seat.gone", "seat.failed", "seat.rested", "seat.stalled",
                    "seat.waiting", "timer.fired", "commitment.changed", "action.done")
-EVENT_KINDS: tuple = META_KINDS + SB_KINDS
+ALLOC_KINDS: tuple = ("alloc.policy_changed", "alloc.look_recorded")
+EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
-WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS}}
+WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
+                **{k: ("alloc",) for k in ALLOC_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()

@@ -82,10 +82,22 @@ flowchart LR
     RULES --> META["engine/meta · Meta.programs / _program_view / _session_view / _lifecycle_fix1_reclassify"]
     META --> ROOM["engine/room.py (Store.reader only) · programs / program(running=) / sessions(running=) / session(+accounting_owner,+assess) / holds / health"]
     SEATSQL["seats_tenures / seats_items / seats_duties / engine_heartbeat (read-only SQL)"] --> ROOM
-    ROOM --> CLI["oc.sh room · 13 read-only verbs"]
-    PROC["scripts/proc_witness.py · stdlib /proc Z/X + boot_id"] -. "consumed by W1-F2" .-> W1F2["W1-F2 (parallel) & W1-G (parallel)"]
-    ROOM -. "sole prerequisite" .-> W1F2
+    ROOM --> CLI["oc.sh room · read questions and explicit allocator writes"]
+    PROC["scripts/proc_witness.py · stdlib /proc Z/X + boot_id"] --> HW["host.witness"]
+    ROOM --> HOLD["Room.holds(program, session, index_only=True)<br/>answered envelope plus data.ok is True"]
+    HOLD --> FENCE["conductor_fence: CLI mutations exit 5<br/>wait arm and each lap: handed over or honest unknown"]
+    HOLD --> PRE["OpenCode retired-conductor-guard plugin<br/>Claude dedicated PreToolUse callback<br/>Neon direct and lazy Workflowy pre_tool"]
+    PRE --> WF["Contracted mutating node / anchor / tag verbs only<br/>read-only inspection remains available"]
 ```
+
+These fences apply only to birth-stamped Conductor lifetimes with a bound program,
+including Conductor forks; Managers, workers and operators retain their existing
+paths. A definitive hold refusal is still a successful Room read (`envelope.ok` is
+true, `data.ok` is false, and `room holds` exits 0); mutation owners require both
+levels to authorize the effect. Unknown authority exits 5, never a fabricated
+handover. The OpenCode plugin calls the canonical `oc.sh room holds` launcher
+with a 5 s bound, not duplicate SQL. Claude and Neon call the same Python Room
+authority in process. Self-resume checks the old caller before binding a successor.
 
 ## Send admission and delivery across the three runtimes
 

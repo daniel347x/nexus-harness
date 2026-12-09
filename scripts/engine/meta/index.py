@@ -68,6 +68,8 @@ SCHEMA = (
      "CREATE INDEX IF NOT EXISTS meta_sessions_state ON meta_sessions(state, backend)",
      "UPDATE meta_sessions SET socket = '[ap:' || UPPER(socket) || ']' "
      "WHERE socket IS NOT NULL AND socket != '' AND socket NOT LIKE '[ap:%]'"),
+    # 7 · F2-B: the accepted assignment's clock; closes uses its own meta.closes namespace.
+    ("ALTER TABLE meta_sessions ADD COLUMN assignment_at REAL",),
 )
 VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
@@ -75,7 +77,8 @@ TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_t
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
                    "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment", "version",
-                   "state", "lifetime_class", "state_at", "state_source", "closed_at", "ended_at", "end_reason", "decider")
+                   "state", "lifetime_class", "state_at", "state_source", "closed_at", "ended_at", "end_reason", "decider",
+                   "assignment_at")
 PROGRAM_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
                    "conductor_n", "launched_by", "read_at", "version", "updated_at", "records")
 LEG_COLUMNS = ("socket", "program", "line", "leg", "title", "status", "heading", "result", "dispatched_at",

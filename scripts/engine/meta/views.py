@@ -298,6 +298,10 @@ class ProgramView:
     turn_live: bool | None = None
     quiet_since: float | None = None
     active_sessions: tuple[str, ...] = ()
+    work_facts: dict = field(default_factory=lambda: {
+        "qualifying_units": [], "latest_at": None, "active_qualifying": False, "coverage": "unknown"})
+    clock_passes: dict = field(default_factory=lambda: {
+        "passes": [], "latest": None, "running": None, "excluded_towers": [], "coverage": "unknown"})
 
 
 @dataclass(frozen=True)

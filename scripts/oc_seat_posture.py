@@ -26,9 +26,8 @@ unnamed-cash, or forbidden standing/background Neon seat; a closed DeepSeek pool
 relay step-down implementers), and an explicit non-DeepSeek worker on a closed family steps down its role's ladder from
 the allocator's `roles:` map.
 
-Each live read of a program's line and of the ladders page is kept as its last live reading (`last-read/` beside the
-allocator's state). A helper start whose read fails in time binds those copies, named with when they were read, so a
-slow Workflowy never lets a recorded closure lapse; a worker start's unreadable line still closes nothing (Desk-213).
+Program closures and role defaults come only from Room.allocator. Unread authority refuses admission;
+posture bands remain advisory, and the ladders page may use its existing compiled cache.
 """
 from __future__ import annotations
 
@@ -54,10 +53,8 @@ LADDERS_READ_S = 8
 ROLE_WORDS = {"conductor": "Conductor", "implementers": "worker"}
 HELPERS = "helpers"        # the seat ladders page's ladder for quick helpers and helper bases
 DEEPSEEK_POOLS = frozenset(("go", "ollama", "cmdcode", "opendesign"))
-CLOSED_READ_S = 10         # a helper start's one bounded read of its program's line in force (root note, then state)
 FAMILY_WORDS = {"gpt": "chatgpt", "z.ai": "glm", "opencode go": "go", "command code": "cmdcode",
                 "open design": "opendesign"}   # spoken names a line may use, beside the family and provider names
-CLOSED_FIELD = re.compile(r"·\s*closed:\s*([^·]*?)\s*(?=·|$)")
 
 sys.path.insert(0, str(HERE))
 
@@ -113,8 +110,7 @@ def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str | None
 
 
 def _read_ladders_block() -> tuple[dict | None, str]:
-    """(the full seat-ladders/1 YAML block, where it came from): the page live (kept as its last live reading), else the
-    allocator's cached statements, else the page as last read live here (`_last_read`)."""
+    """Read the ladder page, else its existing compiled copy; never use a cached program closure."""
     try:
         from oc_common import WorkflowyHTTP, extract_yaml_block, run_bounded
 
@@ -123,7 +119,6 @@ def _read_ladders_block() -> tuple[dict | None, str]:
                 return (await wf.read_note(LADDERS_PAGE))[1]
         block = extract_yaml_block(run_bounded(read, LADDERS_READ_S) or "", "seat_ladders")
         if isinstance(block, dict) and isinstance(block.get("seat_ladders"), dict):
-            _remember("ladders", block)
             return block, LADDERS_PAGE
     except Exception:  # noqa: BLE001 — the cached compile below is the fallback
         pass
@@ -134,39 +129,7 @@ def _read_ladders_block() -> tuple[dict | None, str]:
             return block, f"{LADDERS_PAGE} (the allocator's cached copy)"
     except (OSError, ValueError, AttributeError):
         pass
-    block, at = _last_read("ladders")
-    if isinstance(block, dict) and isinstance(block.get("seat_ladders"), dict):
-        return block, f"{LADDERS_PAGE} (as last read live {at})"
     return None, LADDERS_PAGE
-
-
-def _last_read_path(name: str) -> Path:
-    from oc_allocator_compile import state_dir
-    return state_dir() / "last-read" / f"{re.sub(r'[^A-Za-z0-9_-]+', '', name)}.json"
-
-
-def _remember(name: str, value) -> None:
-    """Keep `value` as the last live reading of `name` (the ladders page, a program's line), one file each beside the
-    allocator's state, replaced atomically. A failed write never fails the read that made it."""
-    path = _last_read_path(name)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        spare = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        spare.write_text(json.dumps({"at": time.time(), "value": value}, ensure_ascii=False, default=str),
-                         encoding="utf-8")
-        os.replace(spare, path)
-    except (OSError, TypeError, ValueError):
-        pass
-
-
-def _last_read(name: str) -> tuple[object, str | None]:
-    """(the last live reading of `name`, when it was read, UTC) or (None, None) when none is kept or it cannot be read."""
-    try:
-        kept = json.loads(_last_read_path(name).read_text(encoding="utf-8"))
-        at = datetime.fromtimestamp(float(kept["at"]), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        return kept["value"], at
-    except (OSError, ValueError, KeyError, TypeError, OverflowError):
-        return None, None
 
 
 def read_ladders() -> tuple[dict | None, str]:
@@ -443,77 +406,16 @@ def family_words(value) -> set[str]:
     return found
 
 
-def line_closed(block) -> set[str]:
-    """The families one recorded allocator block closes (a ConductorState's `allocator:`, a quick program's
-    `quick_state.allocator`): its `closed:` list, else the `closed:` field of its `last_line` (the newest line applied,
-    verbatim); `set_aside` never counts. No block, or neither field: none."""
-    if not isinstance(block, dict):
-        return set()
-    if block.get("closed") is not None:
-        return family_words(block["closed"])
-    found = CLOSED_FIELD.search(str(block.get("last_line") or "").split(" · why: ", 1)[0])
-    return family_words(found.group(1)) if found else set()
-
-
-def look_closed(program: str | None) -> set[str]:
-    """The families the allocator's last look closes for `program`: its rule's `hard` and `closed_routes` accounts in
-    state.json (admission.read's own source), each read as its meter family. No look (no state.json): none."""
-    from oc_allocator_compile import state_dir
-    from oc_posture import METER_FAMILIES
-    try:
-        state = json.loads((state_dir() / "state.json").read_text(encoding="utf-8"))
-        rule = ((state.get("programs") or {}).get(program) or {}).get("rule") or {}
-        accounts = set(rule.get("hard") or ()) | set(rule.get("closed_routes") or {})
-    except (OSError, ValueError, AttributeError, TypeError):
-        return set()
-    return {f for f in (METER_FAMILIES.get(str(a).split(":", 1)[0]) for a in accounts) if f}
-
-
-async def _recorded_blocks(program: str) -> list[tuple[str, dict | None]]:
-    """[(where, allocator block)] from the program's own records: the root note's `quick_state` (a quick program), then
-    the ConductorState its `program_interface.state` names. Raises when the root names neither, or a state is unreadable."""
-    import html
-    from oc_common import WorkflowyHTTP, extract_yaml_block
-    found = []
-    async with WorkflowyHTTP() as wf:
-        note = html.unescape((await wf.read_note(program))[1] or "")
-        quick = (extract_yaml_block(note, "quick_state") or {}).get("quick_state")
-        if isinstance(quick, dict):
-            found.append((f"{program} quick_state", quick.get("allocator")))
-        interface = (extract_yaml_block(note, "program_interface", history=False) or {}).get("program_interface")
-        pointer = interface.get("state") if isinstance(interface, dict) else None
-        if pointer:
-            state = html.unescape((await wf.read_note(str(pointer)))[1] or "")
-            record = (extract_yaml_block(state, "conductor_state") or {}).get("conductor_state")
-            if not isinstance(record, dict):
-                raise ValueError(f"its ConductorState {pointer} does not parse")
-            found.append((f"ConductorState {pointer}", record.get("allocator")))
-    if not found:
-        raise ValueError(f"{program}'s root names no quick_state and no ConductorState")
-    return found
-
-
-def recorded_blocks(program: str) -> list[tuple[str, dict | None]]:
-    """_recorded_blocks, bounded by CLOSED_READ_S (a helper start never hangs on it). What it reads is kept as the
-    program's line as last read live (`_remember`), which a helper start binds when a later read fails."""
-    from oc_common import run_bounded
-    blocks = run_bounded(lambda: _recorded_blocks(program), CLOSED_READ_S)
-    _remember(_line_name(program), [[where, block] for where, block in blocks])
-    return blocks
-
-
-def _line_name(program: str) -> str:
-    return f"line-{program}"
-
-
 @dataclass(frozen=True)
 class Closure:
-    """One program overlay: each closed family → its source, the recorded role seat defaults, why the recorded
-    line could not be read (`warning`, None when it was), and any extra seat names named in multi-seat `seats:` lines."""
+    """One answered allocator overlay, including typed role defaults and line policy."""
     where: dict = field(default_factory=dict)
     warning: str | None = None
     seats: dict = field(default_factory=dict)
     extra_seats: frozenset = field(default_factory=frozenset)
+    state: str = "active"
+    lines_cap: int | None = None
+    line_summary: str | None = None
 
     @property
     def families(self) -> frozenset:
@@ -532,11 +434,8 @@ class Closure:
 
 def neon_validation_closed() -> str | None:
     """Return a URL-free closure source when the signed-in Neon account carries validation_required."""
-    try:
-        import oc_usage_neon
-        info = oc_usage_neon.signed_in_validation_required()
-    except Exception:  # noqa: BLE001 — an unreadable meter closes nothing beyond what is known
-        return None
+    import oc_usage_neon
+    info = oc_usage_neon.signed_in_validation_required()
     if not info:
         return None
     label = info.get("label") or "neon"
@@ -547,50 +446,26 @@ def neon_validation_closed() -> str | None:
 #   id=oc-seat-posture@closed_families,
 #   slice_labels=opc-allocator,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read a program's allocator overlay once per start: closed families are the union of the deterministic loop's last look (state.json), the allocator line recorded in the program (quick_state.allocator, else ConductorState allocator block), and Neon automatically closed while the signed-in Neon account carries validation_required in the quota meter (lifted at once when switched to another account or cleared on the next successful read). Keeps role seat defaults and named routes; bounded Workflowy read with last-read fallback for helpers.,
+#   comment=Read the sole Room.allocator closure authority, retaining exact source labels, role seats and line policy. Unread coverage raises before admission; no Workflowy, state-file or last-known closure fallback remains.,
 # ]
-def closed_families(program: str | None, *, recorded=None, last_known: bool = False) -> Closure:
-    """The allocator's look, recorded line in force, and Neon validation_required closure as one Closure.
-    A read that fails or times out is named in `warning`; it adds no recorded restrictions, except that `last_known`
-    (a helper start) binds the program's line as last read live (recorded_blocks keeps each reading), its sources
-    marked with when it was read."""
-    where: dict = {}
-    for family in sorted(look_closed(program)):
-        where.setdefault(family, []).append("the allocator's look")
-    neon_closed = neon_validation_closed()
-    if neon_closed:
-        where.setdefault("neon", []).append(neon_closed)
-    warning = None
+def closed_families(program: str | None) -> Closure:
+    """An answered Room allocator policy, or explicit failure before a launch can use it."""
+    from engine.room import Room
     try:
-        blocks = (recorded or recorded_blocks)(program) if program else []
-    except Exception as error:  # noqa: BLE001 — an unreadable line closes nothing: the start goes on as asked
-        warning = (f"{program}'s allocator line in force could not be read "
-                   f"({' '.join(str(error).split())[:160] or type(error).__name__})")
-        blocks = []
-        kept, at = _last_read(_line_name(program)) if last_known else (None, None)
-        if isinstance(kept, list):
-            blocks = [(f"{row[0]}, as last read {at}", row[1]) for row in kept
-                      if isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)]
-            warning += f"; its line as last read live, {at}, binds"
-    seats = {}
-    extra: set[str] = set()
-    for source, block in blocks:
-        for family in sorted(line_closed(block)):
-            where.setdefault(family, []).append(source)
-        if isinstance(block, dict):
-            defaults = block.get("seats")
-            if not isinstance(defaults, dict):
-                line = str(block.get("last_line") or "").split(" · why: ", 1)[0]
-                found = re.search(r"·\s*seats:\s*([^·]*)", line)
-                defaults = {}
-                for entry in found[1].split(";") if found else ():
-                    match = re.fullmatch(r"\s*(.+?)\s+([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)\s*", entry)
-                    if match:
-                        defaults.update((role.strip(), match[2]) for role in match[1].split(","))
-                    else:
-                        extra.update(re.findall(r"\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+\b", entry))
-            seats.update((" ".join(str(role).lower().split()), value) for role, value in defaults.items())
-    return Closure(where, warning, seats, frozenset(extra))
+        room = Room.open()
+        try:
+            answer = room.allocator(program)
+        finally:
+            room.store.close()
+    except Exception as error:
+        raise RuntimeError(f"allocator authority unreadable: {error}") from error
+    data = answer.get("data")
+    if (not answer.get("ok") or answer.get("error") or answer.get("coverage", {}).get("allocator") != "ok"
+            or not isinstance(data, dict)):
+        raise RuntimeError("allocator authority unreadable: "
+                           + str((answer.get("error") or {}).get("message") or answer.get("stale") or "unknown coverage"))
+    return Closure(data["closed_sources"], None, data["role_seats"], frozenset(data["extra_seats"]),
+                   data["state"], data["lines_cap"], data["line_summary"])
 
 
 @dataclass(frozen=True)

@@ -476,3 +476,69 @@ def test_cli_accepts_a_decision_on_stdin(monkeypatch, capsys):
     monkeypatch.setattr(a, "send_steer", lambda program, d, **kw: {"exit_code": 0, "message": a.format_steer(program, d)})
     assert al.main(["actuate", "steer", PROGRAM, "--decision", "-"]) == 0
     assert json.loads(capsys.readouterr().out)["message"].startswith("🎛️ ALLOCATOR")
+
+
+def test_a_delivered_steer_writes_the_policy_once(monkeypatch):
+    a = module()
+    import oc_allocator_loop as loop
+    stub(monkeypatch, a, transcript(f"✅ delivered: Claude received message {MID} (mid-turn)"))
+    seen = []
+    monkeypatch.setattr(loop, "write_policy",
+                        lambda handle, change, **kwargs: seen.append((handle, change, kwargs)) or {"program": handle})
+    result = a.send_steer(PROGRAM, decision(seats={"implementers": [
+        {"seat": "gpt-6.1-sol@xhigh", "lines": 2}]}), record=False)
+    assert result["policy_state"] == "written" and result["policy"] == {"program": PROGRAM}
+    assert len(seen) == 1 and seen[0][0] == PROGRAM
+    assert seen[0][1]["line_summary"] == result["message"]
+    assert seen[0][1]["seats"] == {"implementers": [{"agent": "gpt-6.1-sol@xhigh", "lines": 2}]}
+    assert seen[0][2] == {"source": "allocator_seat", "updated_by": "allocator_seat"}
+    assert result["error"] is None
+
+
+@pytest.mark.parametrize("test,footer,state", [
+    (True, f"✅ delivered: Claude received message {MID} (mid-turn)", "not requested"),
+    (False, "NOT SENT: starting. Re-run with --queue.", "not written"),
+    (False, "❌ the steer's outcome is unknown (IPC reply lost; message %s). It was NOT repeated." % MID, "not written"),
+])
+def test_a_test_marker_or_an_unconfirmed_steer_writes_no_policy(monkeypatch, test, footer, state):
+    a = module()
+    import oc_allocator_loop as loop
+    stub(monkeypatch, a, transcript(footer), code=1 if state != "not requested" else 0)
+    seen = []
+    monkeypatch.setattr(loop, "write_policy", lambda *args, **kwargs: seen.append(args) or None)
+    result = a.send_steer(PROGRAM, decision(), test=test, record=False)
+    assert result["policy_state"] == state and result["policy"] is None
+    assert seen == []
+
+
+def test_a_refused_policy_write_is_reported_after_the_send_and_never_resent(monkeypatch):
+    a = module()
+    import oc_allocator_loop as loop
+    calls = stub(monkeypatch, a, transcript(f"✅ delivered: Claude received message {MID} (mid-turn)"))
+
+    def refuse(*args, **kwargs):
+        raise ValueError("the allocator policy store refused the change")
+
+    monkeypatch.setattr(loop, "write_policy", refuse)
+    result = a.send_steer(PROGRAM, decision(), record=False)
+    assert len(calls) == 1
+    assert result["delivery_state"] == "delivered"
+    assert result["policy_state"] == "failed"
+    assert "do not resend" in result["error"] and "refused the change" in result["error"]
+
+
+def test_the_policy_row_lands_in_the_engine_store(monkeypatch):
+    a = module()
+    stub(monkeypatch, a, transcript(f"✅ delivered: Claude received message {MID} (mid-turn)"))
+    result = a.send_steer(PROGRAM, decision(), test=False, record=False)
+    from engine.alloc import read_policy
+    from engine.store import Store
+    store = Store.open()
+    try:
+        row = read_policy(store, PROGRAM)
+    finally:
+        store.close()
+    assert row["lines_cap"] == 2 and row["state"] == "active"
+    assert (row["source"], row["updated_by"]) == ("allocator_seat", "allocator_seat")
+    assert row["line_summary"] == result["message"]
+    assert result["policy_state"] == "written" and result["policy"]["version"] == 1

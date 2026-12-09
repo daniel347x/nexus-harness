@@ -15,8 +15,11 @@ the formatter says "program", rather than making a Workflowy naming read).
 
 Commands run once through oc.sh, from this module's checkout. A timeout, parse
 failure or failed record is evidence to report, never an instruction to resend.
-The caller owns cross-look decisions and persistence; this layer has no retry,
-damping, confirmation prompt, rate limit, session control or real launch path.
+A confirmed steer also writes the program's alloc_program_policy through the
+Allocator, with the composed line as display text; a policy failure is reported
+beside the delivery and is reconciled, never resent. The caller owns cross-look
+decisions and persistence; this layer has no retry, damping, confirmation
+prompt, rate limit, session control or real launch path.
 """
 from __future__ import annotations
 
@@ -59,15 +62,8 @@ def _lines(value) -> int:
     return value
 
 
-# @beacon[
-#   id=allocator-actuation@format_steer,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Adapts only the six existing legacy actions to the locked compose_steer formatter with unchanged fill order and test marker; it never sends.,
-# ]
-def format_steer(program, decision) -> str:
-    """Translate the six existing legacy actions, then delegate every wire field."""
-    from oc_allocator_loop import compose_steer
+def _change(program, decision) -> dict:
+    """The locked change dictionary the six legacy actions adapt to; format_steer and the policy writer share it."""
     handle, name = _program(program)
     name = name or str(decision.get("program_name") or "program").strip()
     action = decision["action"]
@@ -99,7 +95,19 @@ def format_steer(program, decision) -> str:
     for field in ("conductor", "until", "sensitive"):
         if field in decision:
             change[field] = decision[field]
-    return ("TEST: no action needed\n" if decision.get("test") else "") + compose_steer(change)
+    return change
+
+
+# @beacon[
+#   id=allocator-actuation@format_steer,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Adapts only the six existing legacy actions to the locked compose_steer formatter with unchanged fill order and test marker, through the one change mapping the policy writer also reads; it never sends.,
+# ]
+def format_steer(program, decision) -> str:
+    """Translate the six existing legacy actions, then delegate every wire field."""
+    from oc_allocator_loop import compose_steer
+    return ("TEST: no action needed\n" if decision.get("test") else "") + compose_steer(_change(program, decision))
 
 
 def _utc() -> str:
@@ -182,11 +190,27 @@ def _steer_receipt(result, record) -> dict:
             "error": "; ".join(errors) or None}
 
 
+def policy_receipt(handle, change, message, delivery, *, test=False) -> dict:
+    """Persist a delivered decision as alloc_program_policy; a failed write never resends the steer."""
+    if test:
+        return {"policy_state": "not requested", "policy": None}
+    if delivery.get("delivery_state") not in ("delivered", "acknowledged", "queued", "pending", "accepted"):
+        return {"policy_state": "not written", "policy": None}
+    try:
+        from oc_allocator_loop import write_policy
+        row = write_policy(handle, {**change, "line_summary": message},
+                           source="allocator_seat", updated_by="allocator_seat")
+    except (ValueError, OSError) as error:
+        return {"policy_state": "failed", "policy": None,
+                "policy_error": f"the policy update failed after the send: {error}; reconcile it, do not resend"}
+    return {"policy_state": "not written" if row is None else "written", "policy": row}
+
+
 # @beacon[
 #   id=allocator-actuation@send_steer,
 #   slice_labels=opc-allocator,opc-addressing,
 #   kind=ast,
-#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends. _steer_receipt parses both compact and legacy steer receipts and classifies backend across Claude (cc-), Antigravity/Neon (agy-), and OpenCode (ses_) via rules.backend_of.,
+#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends. A confirmed delivery also writes alloc_program_policy through the Allocator, so a refused policy write is reported after the send, never retried as a resend. _steer_receipt parses both compact and legacy steer receipts and classifies backend across Claude (cc-), Antigravity/Neon (agy-), and OpenCode (ses_) via rules.backend_of.,
 # ]
 def send_steer(program, decision, *, test=False, record=True) -> dict:
     """Send once as Seat allocator with --allocator, never with a borrowed session identity.
@@ -197,15 +221,22 @@ def send_steer(program, decision, *, test=False, record=True) -> dict:
     acceptance, not that the Conductor has read it. stdout retains every byte of
     the command's printed labelled message and receipt; a record failure is
     separate from delivery. Timeouts preserve any output already received.
+    The delivered change also reaches alloc_program_policy (source allocator_seat); its line form
+    is kept as display text only, and a policy failure is reported beside a delivered receipt.
     """
+    from oc_allocator_loop import compose_steer
     handle, _ = _program(program)
-    message = format_steer(program, {**decision, "test": test})
+    change = _change(program, decision)
+    message = ("TEST: no action needed\n" if test else "") + compose_steer(change)
     result = _invoke(["steer", handle, "--allocator", "--asks", "--file", "-"] + (["--record"] if record else []), message)
     result.update(_steer_receipt(result, record))
     result.update(program=handle, message=message, test=test,
                   sent_at=result["started_at"] if result["delivery_state"] in
                   ("delivered", "acknowledged", "queued", "pending", "accepted") else None,
                   sent_at_basis="UTC command submission time; the host's exact send time is not printed")
+    result.update(policy_receipt(handle, change, message, result, test=test))
+    if result.get("policy_error"):
+        result["error"] = "; ".join(part for part in (result.get("error"), result["policy_error"]) if part)
     return result
 
 

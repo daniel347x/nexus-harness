@@ -1,0 +1,470 @@
+"""F2-B C22: the retired-Conductor fence's shared helper and its three runtime guards.
+
+Everything here is offline: the engine is a real `Store` on an ext4 temp path or in memory, the
+OpenCode plugin is exercised by Node against a bound snapshot of this worktree, and no host process,
+live database, Workflowy daemon or network is touched. The CLI verbs the helper fences are proven by
+the CLI side's own tests, not here.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+import pytest
+
+from conductor_fence import (MUTATING_VERBS, ConductorHoldUnknown, conductor_hold_refusal,
+                             conductor_program, conductor_wait_superseded, mutating_call,
+                             require_conductor_hold, room_hold_refusal, workflowy_refusal)
+from engine.meta import _lifecycle, index, rules
+from engine.store import FILE_NAME, Store
+from fixtures.w1_fixtures import T0, make_card1
+
+P = "[ap:PROG01]"
+N = "agy-00000000-0000-4000-8000-000000000003"      # the program's current Conductor
+C = "cc-00000000-0000-4000-8000-000000000001"       # the retired Conductor -002
+W = "cc-00000000-0000-4000-8000-000000000002"       # an ordinary worker
+SCRIPTS = Path(__file__).resolve().parent
+WORKTREE = SCRIPTS.parent
+
+
+def _cards():
+    return [make_card1(N, phase="done", lifetime_class="conductor", program=P, role="conductor"),
+            make_card1(C, phase="done", lifetime_class="conductor", program=P, role="conductor"),
+            make_card1(W, phase="running", lifetime_class="job")]
+
+
+def _plant(store, *, cards, programmes, tenures, silent=()):
+    """The producer fixture's own write seams, on any store (memory or the ext4 file reader tests open)."""
+    rows = []
+    for card in cards:
+        row = {"id": card["id"], "facts": {"card1": card}, **card.get("identity", {})}
+        row.setdefault("backend", rules.backend_of(row["id"]))
+        row.setdefault("created", T0)
+        row.setdefault("recency", T0)
+        row.setdefault("updated_at", T0)
+        row.setdefault("facts", {})
+        row.setdefault("busy", 0)
+        row.setdefault("tracked", 1)
+        row.setdefault("archived", 0)
+        row.setdefault("place", "UNPLACED")
+        rows.append(_lifecycle(row, now=T0))
+    with store.write("meta") as tx:
+        index.put_sessions(tx, rows)
+        for backend in ("claude", "opencode", "antigravity", "workflowy"):
+            if backend in silent:
+                index.set_silent(tx, backend, "fixture source is silent", now=T0)
+            else:
+                index.set_cursor(tx, backend, "0", now=T0)
+        index.set_cursor(tx, "opencode.history", "0", now=T0)
+        for row in programmes:
+            index.put_program(tx, {"updated_at": T0, "version": 0, **row})
+        grouped = {}
+        for row in tenures:
+            grouped.setdefault(row["program"], []).append(row)
+        for programme, held in grouped.items():
+            index.put_tenures(tx, programme, held)
+    with store.write("engine") as tx:
+        tx.execute("INSERT OR REPLACE INTO engine_heartbeat(id, pass, started_at, ended_at) VALUES (1, 1, ?, ?)",
+                   (T0, T0))
+
+
+def _engine_dir(folder: Path, *, silent=()) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    store = Store.open(folder / FILE_NAME)
+    try:
+        index.ensure(store)
+        from engine.seats import tenures as standing
+        standing.ensure(store)
+        _plant(store, cards=_cards(), programmes=[{"handle": P, "name": "Demo", "kind": "full"}],
+               tenures=[{"program": P, "number": 2, "session": C, "state": "closed", "since": T0},
+                        {"program": P, "number": 3, "session": N, "state": "closed", "since": T0}],
+               silent=silent)
+    finally:
+        store.close()
+    return folder
+
+
+@pytest.fixture
+def engine_dir(tmp_path, monkeypatch):
+    """An isolated real engine the fence's own `Room.open()` reads (never the live store)."""
+    folder = _engine_dir(tmp_path / "engine")
+    monkeypatch.setenv("OC_ENGINE_DIR", str(folder))
+    return folder
+
+
+# ------------------------------------------------------------------ the shared helper: verb set and birth
+
+def test_mutating_call_reads_the_closed_verb_set_across_native_spellings():
+    for family, verbs in MUTATING_VERBS.items():
+        for verb in verbs:
+            assert mutating_call(f"mcp__workflowy__{family}", {"verb": verb, "params": {}}) == (family, verb)
+            assert mutating_call(f"mcp_workflowy_{family}", {"verb": verb}) == (family, verb)
+            assert mutating_call(f"workflowy_{family}", {"verb": verb}) == (family, verb)
+            lazy = {"ServerName": "workflowy", "ToolName": family,
+                    "Arguments": json.dumps({"verb": verb, "params": {}})}
+            assert mutating_call("call_mcp_tool", lazy) == (family, verb)
+    for verb in ("read", "search", "ancestors", "resolve", "describe", "scry", "export"):
+        assert mutating_call("mcp__workflowy__node", {"verb": verb}) is None
+    for verb in ("dock.peek", "dock.render", "dock.list", "point.read", "point.resolve"):
+        assert mutating_call("mcp__workflowy__anchor", {"verb": verb}) is None
+    for verb in ("purge.preview", "describe"):
+        assert mutating_call("mcp__workflowy__tag", {"verb": verb}) is None
+    for other in ("mcp__workflowy__glimpse", "mcp__workflowy__beacon", "mcp__workflowy__slice_group",
+                  "mcp__workflowy__system", "workflowy_glimpse", "shell", "read", ""):
+        assert mutating_call(other, {"verb": "edit"}) is None
+    assert mutating_call("call_mcp_tool", {"ServerName": "ssh-gpu1", "ToolName": "node",
+                                           "Arguments": {"verb": "edit"}}) is None
+    assert mutating_call("mcp__workflowy__node", "not json") is None
+    assert mutating_call("mcp__workflowy__node", {"verb": "EDIT"}) is None
+
+
+def test_the_three_runtimes_share_one_closed_verb_set():
+    source = (WORKTREE / "plugins" / "retired-conductor-guard.ts").read_text(encoding="utf-8")
+    table = source.split("export const MUTATING_VERBS", 1)[1].split("\n}", 1)[0]
+    for family, verbs in MUTATING_VERBS.items():
+        block = re.search(rf"{family}: new Set\(\[(.*?)\]\)", table, re.S)
+        assert block, f"the plugin has no {family} set"
+        assert set(re.findall(r'"([^"]+)"', block.group(1))) == set(verbs), family
+    host = (WORKTREE / "scripts" / "claude_headless" / "host.py").read_text(encoding="utf-8")
+    neon = (WORKTREE / "scripts" / "claude_headless" / "antigravity.py").read_text(encoding="utf-8")
+    assert "from conductor_fence import workflowy_refusal" in host
+    assert "from conductor_fence import workflowy_refusal" in neon
+
+
+def test_conductor_program_reads_the_birth_and_never_a_title():
+    assert conductor_program({"lifetime_class": "conductor", "program": P}) == P
+    assert conductor_program({"kind": "conductor", "program": P}) == P
+    assert conductor_program({"kind": "conductor_fork", "program": P}) == P
+    assert conductor_program({"standing_role": "conductor", "program": P}) == P
+    assert conductor_program({"lifetime_class": "job", "program": P}) is None
+    assert conductor_program({"lifetime_class": "manager", "program": P}) is None
+    assert conductor_program({"lifetime_class": "conductor"}) is None
+    assert conductor_program({}, role="Manager") is None
+    assert conductor_program(None) is None
+
+
+# ------------------------------------------------------------------ the one Room.holds authority
+
+def test_room_hold_refusal_allows_the_holder_and_refuses_the_retired(engine_dir):
+    assert room_hold_refusal(P, N) is None
+    assert room_hold_refusal(f"program:{P}", N) is None
+    assert room_hold_refusal(P, C) == f"You are retired: Conductor -003 holds {P}; end your turn."
+
+
+def test_room_hold_refusal_fails_closed_on_an_unreadable_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "missing"))
+    refusal = room_hold_refusal(P, N)
+    assert refusal.startswith(f"Cannot verify Conductor hold for {P}:")
+    assert refusal.endswith("; refusing write.")
+
+
+def test_room_hold_refusal_fails_closed_on_unknown_coverage(engine_dir):
+    _engine_dir(engine_dir, silent=("antigravity",))
+    refusal = room_hold_refusal(P, N)
+    assert refusal.startswith(f"Cannot verify Conductor hold for {P}:")
+    assert "refusing write" in refusal
+
+
+def test_conductor_hold_refusal_no_ops_for_every_other_role(engine_dir):
+    assert conductor_hold_refusal(P, session=W) is None        # a worker is never fenced
+    assert conductor_hold_refusal(P, session=N) is None        # the holder may write
+    assert conductor_hold_refusal(P, session=C) is not None    # the retired Conductor may not
+    assert conductor_hold_refusal(P, session="cc-not-a-session") is None
+    assert conductor_hold_refusal("", session=C) is None
+
+
+def test_require_conductor_hold_prints_the_canonical_reason_and_exits_five(engine_dir, capsys):
+    require_conductor_hold(P, session=N)                        # the holder passes untouched
+    require_conductor_hold(P, session=W)                        # a worker passes untouched
+    with pytest.raises(SystemExit) as stop:
+        require_conductor_hold(P, session=C)
+    assert stop.value.code == 5
+    assert capsys.readouterr().err.strip() == f"You are retired: Conductor -003 holds {P}; end your turn."
+
+
+def test_conductor_wait_superseded_reports_only_a_definitive_handover(engine_dir):
+    assert conductor_wait_superseded(P, N)() is False
+    assert conductor_wait_superseded(P, C)() is True
+    _engine_dir(engine_dir, silent=("antigravity",))
+    with pytest.raises(ConductorHoldUnknown) as unknown:
+        conductor_wait_superseded(P, C)()
+    assert unknown.value.program == P and "unknown" in str(unknown.value)
+
+
+# ------------------------------------------------------------------ the runtime records' one shared check
+
+def test_workflowy_refusal_reads_birth_metadata_not_titles(engine_dir):
+    conductor = {"labels": {"lifetime_class": "conductor", "program": P}, "role": "worker"}
+    worker = {"labels": {"lifetime_class": "job"}, "role": "worker"}
+    assert workflowy_refusal(conductor, C, "mcp__workflowy__node", {"verb": "edit"}) == (
+        f"You are retired: Conductor -003 holds {P}; end your turn.")
+    assert "You do not hold Conductor for" in workflowy_refusal(
+        conductor, W, "mcp__workflowy__node", {"verb": "edit"})
+    assert workflowy_refusal(conductor, C, "mcp__workflowy__node", {"verb": "read"}) is None
+    assert workflowy_refusal(conductor, C, "mcp__workflowy__glimpse", {"verb": "run"}) is None
+    assert workflowy_refusal(worker, C, "mcp__workflowy__node", {"verb": "edit"}) is None
+
+
+# ------------------------------------------------------------------ runtime 2: the Claude host callback
+
+class FakeHookSession:
+    """Only what `NativeSession.hook_callback` touches on the retired-conductor-guard path."""
+
+    from claude_headless.host import NativeSession as _NativeSession
+    retired_conductor_hook = _NativeSession.retired_conductor_hook
+    sid = C[3:]                                   # the retired Conductor -002's bare UUID
+    generation = 1
+    bash_in_flight = frozenset()
+    adopted_turn = False
+
+    def __init__(self, *, labels=None, program=None, role=None):
+        self.record = {"labels": labels or {}, "program": program, "role": role}
+        self.events, self.enqueued, self.bodies = [], [], []
+        self.store = type("Store", (), {"permission": self._permission})()
+
+    def _permission(self, sid, generation, rid, body=None, *, view="receipt", request_ref=None):
+        if body is None:
+            return None
+        self.bodies.append(body)
+        return {"behavior": body["behavior"]}
+
+    def reset_settlement(self):
+        pass
+
+    def update(self, **values):
+        self.record.update(values)
+
+    def event(self, kind, body=None):
+        self.events.append((kind, body))
+        return len(self.events)
+
+    def enqueue(self, data, kind, body):
+        self.enqueued.append((kind, body, data))
+
+
+def _claude_callback(session, tool_name, tool_input, rid="hook-1"):
+    from claude_headless.host import NativeSession
+    request = {"callback_id": "retired-conductor-guard",
+               "input": {"hook_event_name": "PreToolUse", "tool_name": tool_name, "tool_input": tool_input}}
+    text = json.dumps({"type": "control_request", "request": request})
+    NativeSession.hook_callback(session, {"request_id": rid, "request": request}, text, 7)
+    return json.loads(session.enqueued[-1][2].decode())["response"]["response"]
+
+
+def test_claude_callback_denies_a_retired_conductor_mutating_workflowy_call(engine_dir):
+    session = FakeHookSession(labels={"lifetime_class": "conductor", "program": P}, program=P, role="worker")
+    answer = _claude_callback(session, "mcp__workflowy__node", {"verb": "edit", "params": {}})
+    assert answer["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert answer["hookSpecificOutput"]["permissionDecisionReason"] == (
+        f"You are retired: Conductor -003 holds {P}; end your turn.")
+    assert session.bodies[-1]["behavior"] == "deny"
+    assert session.bodies[-1]["retired_conductor_guard"]["reason"].startswith("You are retired:")
+    assert [kind for kind, _ in session.events].count("retired_conductor_guard") == 1
+    assert session.events[-1][1]["denied"] is True
+
+
+def test_claude_callback_allows_reads_and_every_other_role(engine_dir):
+    conductor = FakeHookSession(labels={"lifetime_class": "conductor", "program": P}, program=P)
+    assert _claude_callback(conductor, "mcp__workflowy__node", {"verb": "read"}) == {}
+    assert conductor.bodies[-1]["behavior"] == "no_opinion"
+    worker = FakeHookSession(labels={"lifetime_class": "job"}, role="worker")
+    assert _claude_callback(worker, "mcp__workflowy__node", {"verb": "edit"}) == {}
+    assert worker.bodies[-1]["behavior"] == "no_opinion"
+
+
+def test_claude_initialize_registers_the_deny_only_guard():
+    from claude_headless.host import INITIALIZE_HOOKS, RETIRED_CONDUCTOR_HOOK, ROOT_SEARCH_HOOK
+    assert INITIALIZE_HOOKS["PreToolUse"][0]["hookCallbackIds"] == [ROOT_SEARCH_HOOK]
+    assert INITIALIZE_HOOKS["PreToolUse"][0]["matcher"] == "Bash|Grep|Glob"
+    guard = INITIALIZE_HOOKS["PreToolUse"][1]
+    assert guard["hookCallbackIds"] == [RETIRED_CONDUCTOR_HOOK]
+    assert set(guard["matcher"].split("|")) == {"mcp__workflowy__node", "mcp__workflowy__anchor",
+                                                "mcp__workflowy__tag"}
+    assert guard["timeout"] == 3600
+
+
+def test_host_witness_delegates_to_proc_witness():
+    from claude_headless.host import witness
+    from proc_witness import proc_witness
+    live = proc_witness(os.getpid())
+    assert live is not None
+    assert witness(os.getpid()) == {"pid": os.getpid(), "start_ticks": str(live["start_ticks"]),
+                                    "boot_id": live["boot_id"]}
+    assert witness(2 ** 31 - 1) is None
+
+
+# ------------------------------------------------------------------ runtime 3: the Neon pre-tool refusal
+
+class FakeAgyStore:
+    def __init__(self):
+        self.events = []
+
+    def agy_event(self, sid, generation, kind, body=None, **kwargs):
+        self.events.append((kind, body))
+        return len(self.events)
+
+
+def test_neon_pre_tool_denies_before_any_workflowy_invocation(engine_dir):
+    import asyncio
+    from types import SimpleNamespace
+    from claude_headless.antigravity import Runtime
+    runtime = object.__new__(Runtime)
+    runtime.store = FakeAgyStore()
+    session = SimpleNamespace(sid=C, record={"execution_id": C, "generation": 1, "program": P,
+                                            "labels": {"lifetime_class": "conductor", "program": P}})
+    call = {"id": "call-1", "name": "mcp_workflowy_node", "args": {"verb": "edit", "params": {}}}
+    answer = asyncio.run(Runtime.pre_tool(runtime, session, {"toolCall": call}, "", {}, 3))
+    assert json.loads(answer) == {"decision": "deny",
+                                 "reason": f"You are retired: Conductor -003 holds {P}; end your turn."}
+    assert runtime.store.events[-1][0] == "retired_conductor_guard"
+    assert runtime.store.events[-1][1]["tool_call_id"] == "call-1"
+
+
+def test_neon_refusal_covers_the_lazy_route_and_leaves_other_roles_alone(engine_dir):
+    from types import SimpleNamespace
+    from claude_headless.antigravity import Runtime
+    runtime = object.__new__(Runtime)
+    runtime.store = FakeAgyStore()
+    conductor = SimpleNamespace(sid=C, record={"execution_id": C, "generation": 1, "program": P,
+                                              "labels": {"lifetime_class": "conductor", "program": P}})
+    lazy = {"id": "call-2", "name": "call_mcp_tool",
+            "args": {"ServerName": "workflowy", "ToolName": "anchor",
+                     "Arguments": json.dumps({"verb": "point.capture", "params": {}})}}
+    assert Runtime.retired_conductor_refusal(runtime, conductor, lazy).startswith("You are retired:")
+    read = {"id": "call-3", "name": "mcp_workflowy_node", "args": {"verb": "read", "params": {}}}
+    assert Runtime.retired_conductor_refusal(runtime, conductor, read) is None
+    worker = SimpleNamespace(sid=W, record={"execution_id": W, "generation": 1, "labels": {}})
+    edit = {"id": "call-4", "name": "mcp_workflowy_node", "args": {"verb": "edit"}}
+    assert Runtime.retired_conductor_refusal(runtime, worker, edit) is None
+
+
+# ------------------------------------------------------------------ runtime 1: the OpenCode plugin, by Node
+
+GUARD_PROBE = r'''
+import assert from "node:assert/strict"
+const plugin = await import(process.env.GUARD_PLUGIN_URL)
+
+const viewed = JSON.parse(process.env.GUARD_METADATA)
+const program = viewed.program
+const holder = process.env.GUARD_HOLDER
+const sessions = {
+  [holder]: { id: holder, metadata: { lifetime_class: "conductor", program } },
+  [process.env.GUARD_RETIRED]: { id: process.env.GUARD_RETIRED,
+                                metadata: { lifetime_class: "conductor", program } },
+  [process.env.GUARD_WORKER]: { id: process.env.GUARD_WORKER, metadata: { lifetime_class: "job" } },
+}
+const spawns = []
+const realRun = async (command, args, timeout) => {
+  spawns.push([command, ...args])
+  return plugin.processJSON(command, args, timeout)
+}
+const stubRun = async (command, args) => {
+  spawns.push([command, ...args])
+  return viewed.answer
+}
+
+function context() {
+  const hooks = {}
+  return { hooks, ctx: {
+    session: { get: async ({ sessionID }) => ({ data: sessions[sessionID] }) },
+    tool: { hook: async (name, callback) => { hooks[name] = callback } },
+    permission: { hook: async (name, callback) => { hooks["permission." + name] = callback } },
+  } }
+}
+
+async function decide(hooks, tool, input, sessionID, id) {
+  await hooks["execute.before"]({ tool, input, sessionID, id })
+  const event = { source: { type: "tool", id }, sessionID }
+  hooks["permission.evaluate"](event)
+  return event.effect === "deny" ? event.message : null
+}
+
+const out = { verbs: Object.fromEntries(Object.entries(plugin.MUTATING_VERBS).map(([k, v]) => [k, [...v]])),
+              argv: plugin.holdCommand(program, holder), deadline: plugin.HOLD_DEADLINE_MS,
+              oc_sh: process.env.GUARD_OC_SH }
+const stub = context()
+await plugin.setupRetiredConductorGuard(stub.ctx, { run: stubRun, ocSh: "/bound/scripts/oc.sh" })
+out.stubbed_active = await decide(stub.hooks, "workflowy_node", { verb: "edit" }, holder, "c1")
+assert.equal(spawns.at(-1)[0], "bash")
+assert.deepEqual(spawns.at(-1).slice(1), ["/bound/scripts/oc.sh", ...out.argv])
+out.spawns_for_stub = spawns.length
+
+const live = context()
+await plugin.setupRetiredConductorGuard(live.ctx, { ocSh: process.env.GUARD_OC_SH, run: realRun })
+spawns.length = 0
+out.active = await decide(live.hooks, "workflowy_node", { verb: "edit" }, holder, "c2")
+out.retired = await decide(live.hooks, "workflowy_node", { verb: "edit" }, process.env.GUARD_RETIRED, "c3")
+out.read_only = await decide(live.hooks, "workflowy_node", { verb: "read" }, holder, "c4")
+out.glimpse = await decide(live.hooks, "workflowy_glimpse", { verb: "run" }, holder, "c5")
+out.worker = await decide(live.hooks, "workflowy_node", { verb: "edit" }, process.env.GUARD_WORKER, "c6")
+out.live_spawns = spawns.length
+out.argv_live = spawns[0]
+console.log(JSON.stringify(out))
+'''
+
+
+def _bound_snapshot(tmp_path: Path) -> Path:
+    from test_published_source_fixture import stage_bound_worktree_view
+    return stage_bound_worktree_view(tmp_path / "snapshot")
+
+
+def _run_guard_probe(tmp_path, engine: Path, *, program=P, answer='{"ok": true, "data": {"ok": true}}'):
+    snapshot = _bound_snapshot(tmp_path)
+    script = tmp_path / "guard_probe.mjs"
+    script.write_text(GUARD_PROBE, encoding="utf-8")
+    env = {**os.environ, "OC_ENGINE_DIR": str(engine), "GUARD_PLUGIN_URL": (WORKTREE / "plugins" /
+           "retired-conductor-guard.ts").as_uri(), "GUARD_OC_SH": str(snapshot / "scripts" / "oc.sh"),
+           "GUARD_METADATA": json.dumps({"program": program, "answer": json.loads(answer)}),
+           "GUARD_HOLDER": N, "GUARD_RETIRED": C, "GUARD_WORKER": W}
+    done = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=180, env=env)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_opencode_plugin_denies_through_the_exact_launcher(tmp_path):
+    engine = _engine_dir(tmp_path / "engine")
+    out = _run_guard_probe(tmp_path, engine)
+    assert out["stubbed_active"] is None           # both ok's true: the call proceeds
+    assert out["active"] is None
+    assert out["retired"] == f"You are retired: Conductor -003 holds {P}; end your turn."
+    assert out["read_only"] is None and out["glimpse"] is None and out["worker"] is None
+    assert out["spawns_for_stub"] == 1            # the stub run saw exactly one question
+    assert out["live_spawns"] == 2                # only the two mutating Conductor calls reached the launcher
+    assert out["argv"][:2] == ["room", "holds"] and out["argv"][2] == f"program:{P}"
+    assert out["argv"][3:] == ["--session", N, "--index-only", "--json"]
+    assert out["argv_live"] == ["bash", out["oc_sh"], *out["argv"]]
+    assert out["deadline"] == 5000
+    assert {family: sorted(verbs) for family, verbs in out["verbs"].items()} == {
+        family: sorted(verbs) for family, verbs in MUTATING_VERBS.items()}
+
+
+def test_opencode_plugin_fails_closed_when_the_engine_is_unreadable(tmp_path):
+    out = _run_guard_probe(tmp_path, tmp_path / "missing", answer='{"ok": true, "data": {"ok": null}}')
+    assert out["active"].startswith(f"Cannot verify Conductor hold for {P}:")
+    assert out["retired"].startswith(f"Cannot verify Conductor hold for {P}:")
+    assert out["retired"].endswith("; refusing write.")
+
+
+def test_the_exact_launcher_answers_holds_in_a_whole_isolated_snapshot(tmp_path):
+    from test_published_source_fixture import stage_bound_worktree_view
+    engine = _engine_dir(tmp_path / "engine")
+    snapshot = stage_bound_worktree_view(tmp_path / "snapshot")
+    env = {**os.environ, "OC_ENGINE_DIR": str(engine)}
+    command = ["bash", str(snapshot / "scripts" / "oc.sh"), "room", "holds", f"program:{P}",
+               "--session", N, "--index-only", "--json"]
+    active = subprocess.run(command, capture_output=True, text=True, timeout=120, env=env)
+    assert active.returncode == 0, active.stderr
+    assert json.loads(active.stdout)["data"]["ok"] is True
+    retired = subprocess.run([*command[:6], C, *command[7:]], capture_output=True, text=True, timeout=120, env=env)
+    assert retired.returncode == 0, retired.stderr
+    envelope = json.loads(retired.stdout)
+    assert envelope["ok"] is True and envelope["data"]["ok"] is False
+    assert envelope["data"]["refusal"] == f"You are retired: Conductor -003 holds {P}; end your turn."
+    absent = {**os.environ, "OC_ENGINE_DIR": str(tmp_path / "missing")}
+    unknown = subprocess.run(command, capture_output=True, text=True, timeout=120, env=absent)
+    assert unknown.returncode == 5
+    envelope = json.loads(unknown.stdout)
+    assert envelope["data"] is None and envelope["error"]["code"] == "unknown_coverage"

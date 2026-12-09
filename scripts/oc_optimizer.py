@@ -7,6 +7,7 @@
     bash …/oc.sh optimizer release "[ap:ROOT]" --session ID --why-file F
     bash …/oc.sh optimizer status ["[ap:ROOT]"] [--json]
     bash …/oc.sh optimizer digest "[ap:ROOT]" [--since 2026-12-03T16:45Z] [--until 2026-12-04T13:40Z] [--json] [--out DIR]
+    bash …/oc.sh optimizer backfill-state [--dry-run | --apply]
     bash …/oc.sh optimizer sweep [--dry-run] · fleet [--dry-run] · install [--dry-run]
 
 The wall-clock optimizer (design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]) is a frontier seat the Conductor starts
@@ -15,27 +16,37 @@ tower outside the program clearing mapped-source specifications in one combined 
 and landing). `start` is the one command: in
 clock mode it refuses while a pass runs (exit 2), builds the digest, picks the seat from the `wallclock_optimizers`
 ladder (exit 3 when no rung is open), writes the socket and its prompt, starts the seat --no-wait and prints the
-background wait. With `--mode tower` it uses the same frontier ladder and `--row ANALYST.wallclock` support stamp,
+background wait. With `--mode tower` it uses the same frontier ladder and the distinct `ANALYST.tower` birth row,
 builds no digest, writes a Tower clearance prompt, leaves clock-mode pass state (`last_start`, `last_done`, `skip`,
-`reminders`) and the hot list untouched, and never calls `done` (recorded under `tower_history` so `pass_timing` keeps
-clock cadence isolated). Clock passes end with `done`, which says when the next is due; `skip` is the Conductor's
-recorded exception; `release` is the operator's word that a pass which cannot settle holds its slot no longer (a native
-pass the host shows never ran is released without it); `status` says what is due where. `sweep` is the
+`reminders`) and the hot list untouched, and never asks the Tower to call `done` (its session is recorded under
+`tower_history` so the single clock-pass projection keeps clock cadence isolated). Clock passes end with `done`, which
+records what the pass assessed; `skip` is the Conductor's recorded exception; `release` is the operator's word that a
+pass which cannot settle holds its slot no longer; `status` says what is due where. `sweep` is the
 oc-optimizer.timer's doorbell (every 30 minutes, installed by `install` on the Manager's or the Desk's word): it reminds
 an overdue program's Conductor, tells the inbox after two unanswered reminders, and starts `fleet`, the once-over across
 programs, every six hours while two or more programs run. It starts nothing inside a program.
+
+Program facts and passes are Room's alone (`Room.program(P)`): the accepted `work_facts`, the single `clock_passes`
+projection (Tower flights excluded there, never reclassified here) and the SQLite `allocator`. No private Meta read and
+no ConductorState/YAML allocator scan remains. The pass state is one `wallclock-state/2` JSON per program in
+…/optimizer/programs/‹core›.json, every write through `mutate_state` under an exclusive per-program flock; a legacy
+`wallclock-state/1` file reads until its next write upgrades it. `backfill-state` seeds a missing file once from Room's
+clock passes and the program's `🏎️ Wall-clock hot list` header, typed (`next_check: none` becomes `next=None,
+none=True`, never the string "none"). After `done`, cadence is API-driven: due = the earliest accepted work unit the
+pass did not assess + 2 h; no uncovered work is `none` until new work re-arms it.
 
 The digest (§3) is where a program's hours went, in one file, built by script so the frontier pass reads instead of
 gathers: the critical path (when no primary worker was working, and what else ran then), per-session time with the
 model time spent on test and fixture work (oc_telemetry.test_side_of), test runs, transitions between primary workers,
 single-tool round trips, and what several sessions read or ran again. Every number is a proxy from tool inputs and
 clocks, said so on the page. It writes only ~/.local/state/opencode-companion/optimizer/‹program›/‹stamp›/ (digest.md,
-digest.json), the newest few kept. The pass state is one JSON per program in …/optimizer/programs/.
+digest.json), the newest few kept.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -483,9 +494,14 @@ def _handle(text: str) -> str:
 
 # ------------------------------------------------------------------------------------- the pass: state and timing
 
-PROGRAMS = STATE / "programs"         # one small JSON per program: its last pass, the next due, a skip, reminders
+PROGRAMS = STATE / "programs"         # one wallclock-state/2 JSON per program: its last pass, its assessed work, skips
 FLEET_DIR = STATE / "fleet"           # the once-over's run folders, FO-‹stamp›/
-ROW = "ANALYST.wallclock"             # the pass's stamp row (oc_stamp.ROWS): Program Core files it as support
+ROW = "ANALYST.wallclock"             # the clock pass's stamp row (oc_stamp.ROWS): the one clock-pass projection reads it
+TOWER_ROW = "ANALYST.tower"           # the Tower's own birth row: never a clock pass, never a due anchor
+STATE_SCHEMA = "wallclock-state/2"    # the pass state this module writes
+LEGACY_SCHEMA = "wallclock-state/1"   # read in place until the next write upgrades it
+HISTORY_CAP = 20                      # clock-pass starts kept in `history`, and Tower session IDs in `tower_history`
+HOT_SCHEMA = "wallclock-hotlist/1"    # the 🏎️ Wall-clock hot list's YAML header schema (backfill's one source)
 LADDER = "wallclock_optimizers"       # the seat ladders page's ladder for this role ([ap:UM3CSW])
 DEFAULT_LADDER = {"preferred": ["sol61-xhigh", "opus55-xhigh"], "acceptable": ["sol61-max", "opus55-max"],
                   "last_resort": []}  # design §4, used only when the page has no such ladder
@@ -495,7 +511,7 @@ MANUAL = "[ap:3XGMY1]"
 FIRST_PASS_AFTER_S = 2 * 3600         # a program's first pass is due once it has run this long
 NO_DONE_NEXT_S = 2 * 3600             # a pass that ended without `done` (its seat died): the next is due this long after
 NEXT_RANGE_S = (3600, 12 * 3600)      # `done --next` takes 1h–12h, or none
-RUNNING_STATES = ("busy", "waiting")  # Program Core's session readings that mean a pass still runs
+LIVE_PASS_STATES = ("starting", "open")   # clock_passes.passes[].state is the session lifecycle state
 BAND_RANK = {"cold": 0, "on line": 1, "unknown": 2, "hot": 3}
 META_READ_S = 60                      # Program Core's index read, bounded
 WORKFLOWY_READ_S = 60                 # the root, its children, Working notes and the StageConfiguration, bounded
@@ -508,15 +524,16 @@ SID = re.compile(r"\b(ses_[0-9A-Za-z]{10,40}|(?:cc|agy)-[0-9a-f]{8}-[0-9a-f]{4}-
 
 
 def is_pass_session(session: dict, target: dict | None = None) -> bool:
-    """A session that is one of the optimizer's own passes: its typed launch row is ANALYST.wallclock."""
+    """A session that is one of the optimizer's own: its typed launch row is ANALYST.wallclock (a clock pass) or
+    ANALYST.tower (a Tower flight); both are support in the digest, and only the first is in `clock_passes`."""
     import oc_stamp
     for source in (session, target, (session or {}).get("record") if isinstance(session, dict) else None,
                    (target or {}).get("record") if isinstance(target, dict) else None):
         if not isinstance(source, dict):
             continue
-        if source.get("row") == ROW:
+        if source.get("row") in (ROW, TOWER_ROW):
             return True
-        if (oc_stamp.read_launch_stamp(source) or {}).get("row") == ROW:
+        if (oc_stamp.read_launch_stamp(source) or {}).get("row") in (ROW, TOWER_ROW):
             return True
     return False
 
@@ -557,11 +574,90 @@ def parse_time(text, now: float) -> float | None:
     return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp()
 
 
+def _core(program: str) -> str:
+    return re.sub(r"[^0-9A-Za-z]", "", str(program or "").replace("[ap:", "")) or "program"
+
+
 def state_file(program: str) -> Path:
-    return PROGRAMS / f"{re.sub(r'[^0-9A-Za-z]', '', program.replace('[ap:', '')) or 'program'}.json"
+    return PROGRAMS / f"{_core(program)}.json"
+
+
+def lock_file(program: str) -> Path:
+    """The per-program state lock `mutate_state` holds (never the state file itself)."""
+    return PROGRAMS / f"{_core(program)}.lock"
+
+
+def _number(value) -> float | None:
+    """A stored epoch as a float, else None: never a string, a bool or a NaN handed to timestamp math."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _text(value) -> str | None:
+    text = value.strip() if isinstance(value, str) else ""
+    return text or None
+
+
+def _start_state(start) -> dict | None:
+    """One clock-pass start as `wallclock-state/2` keeps it (a legacy /1 entry reads the same)."""
+    if not isinstance(start, dict) or not _text(start.get("session")):
+        return None
+    ids = start.get("assessed_work_ids")
+    return {"at": _number(start.get("at")), "session": _text(start.get("session")),
+            "socket": _text(start.get("socket")), "agent": _text(start.get("agent")),
+            "digest": _text(start.get("digest")), "mode": "clock",
+            "assessed_work_ids": [str(x) for x in ids] if isinstance(ids, list) else None,
+            "assessed_coverage": "complete" if start.get("assessed_coverage") == "complete" else "unknown"}
+
+
+def _done_state(done) -> dict | None:
+    """One finished pass as `wallclock-state/2` keeps it. A legacy /1 string `next` is normalized here, never compared:
+    a case-insensitive "none" reads none=True with next=None; any other non-numeric value reads next=None. `next` is
+    always a float or None, so no string ever reaches timestamp math."""
+    if not isinstance(done, dict) or not any(k in done for k in ("at", "session", "hot_list", "next", "none")):
+        return None
+    raw_next, next_at = done.get("next"), _number(done.get("next"))
+    none = done.get("none") is True or (isinstance(raw_next, str) and raw_next.strip().casefold() == "none")
+    if none:
+        next_at = None   # Suppressed none wins over any stale numeric next in a legacy record.
+    ids = done.get("assessed_work_ids")
+    return {"at": _number(done.get("at")), "session": _text(done.get("session")),
+            "next": next_at, "none": none, "why": _text(done.get("why")),
+            "hot_list": _text(done.get("hot_list")),
+            "assessed_work_ids": [str(x) for x in ids] if isinstance(ids, list) else None,
+            "assessed_coverage": "complete" if done.get("assessed_coverage") == "complete" else "unknown"}
+
+
+def _tower_id(entry) -> str | None:
+    """One `tower_history` entry: /2 keeps bare session IDs; a legacy /1 dict ({at, session, socket, agent}) reads."""
+    return _text(entry.get("session")) if isinstance(entry, dict) else _text(entry)
+
+
+def normalize_state(program: str, st: dict) -> dict:
+    """One state file as `wallclock-state/2`, upgrading any legacy /1 shape in memory before it is written."""
+    st = st if isinstance(st, dict) else {}
+    starts = [s for s in (_start_state(x) for x in st.get("history") or ()) if s]
+    releases = {}
+    for sid, record in (st.get("releases") or {}).items() if isinstance(st.get("releases"), dict) else ():
+        if isinstance(record, dict):
+            releases[str(sid)] = {"at": _number(record.get("at")), "why": _text(record.get("why")) or "",
+                                  "read": bool(record.get("read"))}
+    towers = list(dict.fromkeys(t for t in (_tower_id(x) for x in st.get("tower_history") or ()) if t))
+    skip = st.get("skip") if isinstance(st.get("skip"), dict) else None
+    if skip:
+        skip = {"at": _number(skip.get("at")), "until": _number(skip.get("until")),
+                "until_done": skip.get("until_done") is True, "why": _text(skip.get("why")),
+                "session": _text(skip.get("session"))}
+    reminders = st.get("reminders") if isinstance(st.get("reminders"), dict) else {}
+    return {"schema": STATE_SCHEMA, "program": program, "updated": _now(),
+            "last_start": _start_state(st.get("last_start")), "last_done": _done_state(st.get("last_done")),
+            "history": starts[:HISTORY_CAP], "tower_history": towers[:HISTORY_CAP],
+            "skip": skip, "releases": releases, "reminders": reminders}
 
 
 def load_state(program: str) -> dict:
+    """The program's stored state exactly as written (a legacy /1 file reads as it is; every writer normalizes)."""
     try:
         st = json.loads(state_file(program).read_text(encoding="utf-8"))
         return st if isinstance(st, dict) else {}
@@ -569,15 +665,43 @@ def load_state(program: str) -> dict:
         return {}
 
 
+def _write_state(path: Path, st: dict) -> None:
+    """Write one state file whole, through a temporary file beside it (never half written)."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def save_state(program: str, st: dict) -> Path:
-    """Write the program's state file whole, through a temporary file beside it (never half written)."""
+    """Seed one normalized `wallclock-state/2` file through the same locked writer (tests and one-shot writers; every
+    command uses `mutate_state`). The current file's contents are replaced, never merged."""
+    mutate_state(program, lambda _current: dict(st))
+    return state_file(program)
+
+
+# @beacon[
+#   id=oc-optimizer@mutate_state,
+#   slice_labels=opc-optimizer-clock,opc-basic,
+#   kind=ast,
+#   comment=The one serialized pass-state writer: fn(state) under an exclusive fcntl.flock on PROGRAMS/‹core›.lock, then one atomic os.replace of wallclock-state/2. fn returns the state to write or None to decline. Two passes can never lose one another's update; legacy /1 is normalized in the same write.,
+# ]
+def mutate_state(program: str, fn):
+    """Run `fn(state)` under the per-program flock and write the state it returns (normalized /2), or write nothing
+    when it returns None. Returns the written state, else None. Every state writer uses this."""
+    import fcntl
     path = state_file(program)
     path.parent.mkdir(parents=True, exist_ok=True)
-    st.update(schema="wallclock-state/1", program=program, updated=_iso(_now()))
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    tmp.replace(path)
-    return path
+    with open(lock_file(program), "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            out = fn(load_state(program))
+            if out is None:
+                return None
+            written = normalize_state(program, out)
+            _write_state(path, written)
+            return written
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _bounded(fn, seconds: float):
@@ -596,23 +720,21 @@ FINISHED = ("done", "halted", "sealed")   # a program's own record says it has s
 
 # @beacon[
 #   id=oc-optimizer@declared_status,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=A program's own record's status, its sessions' liveness aside: retain Program Core's paused answer before considering its underlying records; otherwise use Program Core's one status rule (engine.meta.rules.program_status) over the view's lifecycle (seal records, program_interface.seal), its 📇 card's current Result and its root's quick_state with no open work, as oc_seal_status.record_finished reads "the record says finished". The doorbell, status and the once-over read it through finished_reason(), so leftover LIVE sessions never make a done, halted or sealed program look running. None while the root is unread and Core has no pause answer.,
+#   comment=A program's own record's status from Room's program projection, its sessions' liveness aside: retain Program Core's paused answer before considering its underlying records; otherwise use Program Core's one status rule (engine.meta.rules.program_status) over Room's lifecycle (seal records) and records (📇 card Result, quick_state) at open_work=False, as oc_seal_status.record_finished reads "the record says finished". The doorbell, status and the once-over read it through finished_reason(), so leftover LIVE sessions never make a done, halted or sealed program look running. None while the root is unread and Core has no pause answer.,
 # ]
-def declared_status(view) -> str | None:
-    """The program's own record's status, its sessions' liveness aside: Program Core's one status rule
-    (engine.meta.rules.program_status) over the view's lifecycle (the seal records, program_interface.seal), its 📇
-    card's current Result and its root's quick_state, with no open work, as oc_seal_status.record_finished reads "the
-    record says finished" → sealed · paused · done · halted · running · UNKNOWN. Program Core's paused status wins
-    over the underlying record, without re-reading or deciding its pause here; None when the root is not read yet."""
-    if getattr(view, "status", None) == "paused":
+def declared_status(facts: dict) -> str | None:
+    """The program's own record's status from Room's data (lifecycle + records), its sessions' liveness aside →
+    sealed · paused · done · halted · running · UNKNOWN; None while the root is unread. No Meta read and no YAML."""
+    if facts.get("status") == "paused" or facts.get("paused"):
         return "paused"
-    from engine.meta import rules
-    records, lifecycle = getattr(view, "records", None), getattr(view, "lifecycle", None)
-    if not isinstance(records, dict) and not (lifecycle or {}).get("sealed"):
+    records = facts.get("records") if isinstance(facts.get("records"), dict) else None
+    lifecycle = facts.get("lifecycle") if isinstance(facts.get("lifecycle"), dict) else None
+    if records is None and not (lifecycle or {}).get("sealed"):
         return None
-    records = records if isinstance(records, dict) else {}
+    from engine.meta import rules
+    records = records or {}
     quick = records.get("quick") if isinstance(records.get("quick"), dict) else {}
     return rules.program_status(lifecycle, open_work=False, card=records.get("card"), quick_state=quick.get("state"))
 
@@ -636,163 +758,183 @@ def pass_sessions(st: dict) -> list[str]:
     return list(dict.fromkeys(s.get("session") for s in starts if isinstance(s, dict) and s.get("session")))
 
 
-def never_started(record: dict) -> str | None:
-    """Why a native pass provably never ran, or None. The host knows its owner gone (no live process: an observed exit,
-    or no process witness and no owner lock; known only on a durability-verified record, as oc_agy.socket_occupied
-    reads ownership) and its hook counts show SessionStart exactly 0: it never reached its first turn. A missing or
-    non-integer count, any other owner or an unverified record is unknown, and the pass stays occupied."""
-    coverage = record.get("hook_coverage")
-    counts = coverage.get("counts") if isinstance(coverage, dict) else None
-    session_start = counts.get("SessionStart") if isinstance(counts, dict) else None
-    if (record.get("owner") == "gone" and record.get("durability") == "verified"
-            and type(session_start) is int and session_start == 0):
-        return "owner gone, never reached SessionStart"
-    return None
+def _room_program(program: str) -> dict:
+    """Room.program(P)'s nine-key envelope, opened strictly through Room's read-only store: no Meta object, no YAML."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        return room.program(program, index_only=True)
+    finally:
+        room.store.close()
+
+
+def _pass_live(row: dict) -> bool:
+    """Whether one projected pass row reads live, by the producer's own rule: lifecycle starting/open and a live card
+    phase (`session_card.LIVE_PHASES` is the sole live-phase set)."""
+    import session_card
+    return row.get("state") in LIVE_PASS_STATES and row.get("phase") in session_card.LIVE_PHASES
+
+
+def _pass_rows(clock: dict) -> list[dict]:
+    """`clock_passes.passes` as the timing code reads them, newest first. The producer already excluded every Tower:
+    nothing here reclassifies a session."""
+    rows = []
+    for p in (clock or {}).get("passes") or ():
+        if not isinstance(p, dict) or not p.get("session"):
+            continue
+        rows.append({"sid": p["session"], "started": _number(p.get("started_at")), "at": _number(p.get("ended_at")),
+                     "state": p.get("state"), "phase": p.get("phase"), "socket": p.get("socket"),
+                     "mode": p.get("mode") or "clock"})
+    rows.sort(key=lambda r: (-(r["started"] or float("-inf")), r["sid"]))
+    return rows
 
 
 # @beacon[
-#   id=oc-optimizer@native_pass,
-#   slice_labels=opc-basic,opc-allocator,
+#   id=oc-optimizer@program_facts,
+#   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Read a recorded native optimizer pass through the existing host adapter until Meta supports that backend. Reuse its socket occupancy owner so attention or unavailable release never hides a live pass; the one exception is a pass that provably never ran (never_started: the host knows its owner gone and SessionStart is 0), released with its reason. Start no recovery or replacement.,
+#   comment=One Room.program(P) call, and every fact from it: accepted work_facts, the single clock_passes projection (Tower flights excluded there), the SQLite allocator (None with its reason when unreadable), Room's coverage and the program's own-record status at open_work=False (declared). There is no private Meta read, no state-file pass scan, no native-pass reclassification and no engine-down fallback: an unreadable answer is `error`, never a guess.,
 # ]
-def native_pass(session: str) -> dict | None:
-    """A native pass's host observation, or None for a session owned by Meta's existing backends. `released` says why
-    a socket the adapter still reads occupied holds no slot: the pass never ran (never_started)."""
-    import oc_agy
-    import oc_backend
-    if not oc_backend.is_agy_handle(session):
-        return None
-    row = {"sid": session, "started": None, "state": "unknown", "at": None, "occupied": True}
+def program_facts(program: str) -> dict:
+    """Room.program(P) once → {handle, kind, name, status, declared, paused, conductor, last_active,
+    active_qualifying, work_facts, clock_passes, allocator, allocator_error, coverage, passes, error}. The conductor
+    carries Room's holder status/state/phase; `passes` is the clock projection only."""
     try:
-        record = oc_agy.state(oc_agy.connect(wait=False), session)
-    except oc_backend.SeatError as error:
-        return {**row, "error": str(error)}
-    if record is None:
-        return {**row, "error": "native host has no matched record; release is unknown"}
-    occupied = oc_agy.socket_occupied(record)
-    released = never_started(record) if occupied else None
-    phase = record.get("phase") or "unknown"
-    return {**row, "started": record.get("created_at"), "at": record.get("updated_at"), "state": phase,
-            "owner": record.get("owner"), "occupied": occupied and not released,
-            **({"released": released} if released else {})}
-
-
-def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
-    """What Program Core's index holds about a program and its passes → {handle, kind, name, status, declared (its own
-    record's status: declared_status), activity, conductor, first_started, last_active (a member busy now, else its
-    newest reading), passes: [{sid, started, state, at}] newest first}, or {error, passes: []}. The passes are its
-    members stamped ANALYST.wallclock plus `known` (pass_sessions: the starts its state file recorded, because Program
-    Core may carry no stamp row for a pass, as for OpenCode seats); with `fresh`, each pass's state is read from its
-    backend now, so a pass still busy reads running. Recorded native ids use the host's existing occupancy owner
-    until Meta supports that backend; attention is not proof of release."""
-    def ask() -> dict:
-        import oc_meta
-        native = [row for sid in known if (row := native_pass(sid)) is not None]
-        native_ids = {row["sid"] for row in native}
-        meta = oc_meta.open_meta()
-        view = meta.program(program)
-        members = [sid for sid in view.members or () if sid not in native_ids]
-        sessions = meta.sessions(members) if members else {}
-        ids = list(dict.fromkeys([*(s.id for s in sessions.values() if (s.role or "") == ROW),
-                                  *(k for k in known or () if k and k not in native_ids)]))
-        read = {}
-        if ids:
-            try:
-                read = meta.sessions(ids, fresh=fresh)
-            except Exception:  # noqa: BLE001 — a fresh read refused: the index's readings stand
-                read = meta.sessions(ids)
-        passes = [read.get(i) or sessions.get(i) for i in ids if read.get(i) or sessions.get(i)]
-        started = [s.started for s in sessions.values() if s.started]
-        clock = time.time()
-        active = [clock if s.state.value == "busy" else (s.state.at or s.started) for s in sessions.values()]
-        try:
-            declared = declared_status(view)
-        except Exception:  # noqa: BLE001 — an unreadable record leaves today's reading in force
-            declared = None
-        return {"handle": view.handle, "kind": view.kind, "name": view.name, "status": view.status,
-                "declared": declared, "activity": view.activity, "conductor": view.conductor, "lifecycle": view.lifecycle,
-                "first_started": min(started) if started else None,
-                "last_active": max((a for a in active if a), default=None),
-                 "passes": sorted([*native, *({"sid": s.id, "started": s.started, "state": s.state.value, "at": s.state.at}
-                                   for s in passes)], key=lambda p: -(p["started"] or 0))}
-    try:
-        return _bounded(ask, META_READ_S)
-    except Exception as e:  # noqa: BLE001 — an unreadable Program Core is a reading, never a crash
-        return {"error": " ".join(str(e).split())[:200] or type(e).__name__,
-                "passes": [{"sid": sid, "started": None, "state": "unknown", "at": None, "occupied": True}
-                           for sid in known if str(sid).startswith("agy-")]}
+        answer = _room_program(program)
+    except Exception as error:
+        answer = {"ok": False, "data": None, "coverage": {"store": "silent"}, "stale": [],
+                  "error": {"code": "unknown_coverage", "message": str(error)}}
+    data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+    work = data.get("work_facts") if isinstance(data.get("work_facts"), dict) else {}
+    clock = data.get("clock_passes") if isinstance(data.get("clock_passes"), dict) else {}
+    allocator = data.get("allocator") if isinstance(data.get("allocator"), dict) else None
+    holder = data.get("holder") if isinstance(data.get("holder"), dict) else None
+    error = None
+    if isinstance(answer.get("error"), dict):
+        error = f"{answer['error'].get('code')}: {answer['error'].get('message')}".strip(": ")
+    elif not data:
+        error = "Room returned no program data"
+    allocator_error = next((str(s) for s in answer.get("stale") or () if str(s).startswith("allocator:")), None)
+    if allocator is None and error is None:
+        error = allocator_error or "allocator authority is unreadable"
+    facts = {"handle": data.get("program") or program, "kind": data.get("kind"), "name": data.get("name"),
+             "status": data.get("status"), "paused": bool(data.get("paused")),
+             "conductor": ({"session": holder.get("session"), "number": holder.get("number"),
+                            "status": holder.get("status"), "state": holder.get("state"),
+                            "phase": holder.get("phase"), "turn_live": holder.get("turn_live")}
+                           if holder and holder.get("session") else None),
+             "last_active": _number(work.get("latest_at")),
+             "active_qualifying": work.get("active_qualifying") is True,
+             "work_facts": work, "clock_passes": clock, "allocator": allocator,
+             "allocator_error": allocator_error, "coverage": answer.get("coverage") or {},
+             "records": data.get("records"), "lifecycle": data.get("lifecycle"),
+             "passes": _pass_rows(clock), "error": error}
+    facts["declared"] = None if error else declared_status(facts)
+    return facts
 
 
 # @beacon[
 #   id=oc-optimizer@pass_timing,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Share pass timing between status and the doorbell: Program Core's paused status suspends due reporting without changing any stored schedule; otherwise a busy or waiting session or an unreleased native socket keeps the current pass, unless that pass is released (the host shows it never ran, or the operator's release record in the state file names it); finished records never become due. Excludes recorded Tower-mode sessions (tower_history) so Tower passes never block or reset clock cadence. Otherwise honor skip and next settings or the existing two hour first and ended-pass cadence. Carries the newest finished pass's hot list even when a newer start never finished.,
+#   comment=Project clock timing in contractual precedence: unknown facts, paused policy, actual running clock, finished program, then skip. Suppressed none re-arms from complete accepted work at one stable first-uncovered anchor; otherwise preserve explicit numeric next and sourced ended-pass cadence. Towers never select last or due, and missing source times stay unknown.,
 # ]
 def pass_timing(st: dict, facts: dict, now: float) -> dict:
     """→ {state, due_at, last, why, running, released, hot_list}: state is paused · running · finished · skipped · none ·
-    due · later · unknown. Paused is Program Core's answer; the stored schedule is untouched for unpause.
-    `last` is the newest pass on record ({session, started, ended, hot_list, source}), the state
-    file's, else Program Core's. `released`: the passes that hold no slot though their reading would, one the host
-    shows never ran ({session, by: host, why}; native_pass) or one the operator released ({session, by: operator, at,
-    why, read}; cmd_release). `hot_list`: the newest finished pass's ({handle, done_at, session}), kept when a newer
-    start never finished."""
-    tower = {s.get("session") for s in (st.get("tower_history") or []) if isinstance(s, dict) and s.get("session")}
-    passes = [p for p in (facts.get("passes") or []) if p.get("sid") not in tower]
+    due · later · unknown. Suppressed `none` re-arms from accepted work; an explicit numeric `done.next`
+    keeps its requested schedule. `last` is the newest clock pass on record ({session, started, ended, hot_list, source}),
+    the state file's start, else `clock_passes.latest`. `released`: operator releases from the state file that name a
+    projected pass. `hot_list`: the newest finished pass's ({handle, done_at, session}), kept when a newer start never
+    finished."""
+    work = facts.get("work_facts") if isinstance(facts.get("work_facts"), dict) else {}
+    clock = facts.get("clock_passes") if isinstance(facts.get("clock_passes"), dict) else {}
+    units = [u for u in work.get("qualifying_units") or ()
+             if isinstance(u, dict) and _text(u.get("id")) and _number(u.get("at")) is not None]
+    coverage = work.get("coverage") if work.get("coverage") in ("complete", "partial", "unknown") else "unknown"
+    passes = facts.get("passes") or _pass_rows(clock)
     releases = st.get("releases") if isinstance(st.get("releases"), dict) else {}
-    released = []
-    for p in passes:
-        if isinstance(releases.get(p["sid"]), dict):
-            released.append({**releases[p["sid"]], "session": p["sid"], "by": "operator"})
-        elif p.get("released"):
-            released.append({"session": p["sid"], "by": "host", "why": p["released"]})
+    released = [{**rel, "session": sid, "by": "operator"} for sid, rel in releases.items()
+                if isinstance(rel, dict) and any(p.get("sid") == sid for p in passes)]
     free = {r["session"] for r in released}
-    running = next((p for p in passes if p["sid"] not in free
-                    and (p.get("state") in RUNNING_STATES or p.get("occupied"))), None)
-    start, done = st.get("last_start") or {}, st.get("last_done") or {}
+    running = None
+    row = clock.get("running") if isinstance(clock.get("running"), dict) else None
+    if row and row.get("session") and row["session"] not in free:
+        running = {"sid": row["session"], "state": row.get("state"), "phase": row.get("phase")}
+    if running is None:
+        running = next((p for p in passes if p.get("sid") not in free and _pass_live(p)), None)
+    start, done = _start_state(st.get("last_start")), _done_state(st.get("last_done"))
     newest = passes[0] if passes else None
     last = None
     if start:
-        last = {"session": start.get("session"), "started": start.get("at"), "socket": start.get("socket"),
+        last = {"session": start["session"], "started": start["at"], "socket": start.get("socket"),
                 "agent": start.get("agent"), "source": "state"}
-    if newest and newest["sid"] != (last or {}).get("session") and (
-            not last or (newest.get("started") or 0) > (last.get("started") or 0) + 120):
-        last = {"session": newest["sid"], "started": newest.get("started"), "source": "program core"}
-    if last and newest and newest["sid"] == last.get("session") and newest.get("state") not in RUNNING_STATES:
+    if newest and (not last or newest["sid"] != last["session"]):
+        if not last or (newest.get("started") or 0) > (last.get("started") or 0):
+            last = {"session": newest["sid"], "started": newest.get("started"), "socket": newest.get("socket"),
+                    "source": "clock pass"}
+    if last and newest and newest["sid"] == last.get("session") and not _pass_live(newest):
         last["ended"] = newest.get("at")
-    finished = bool(done) and (done.get("at") or 0) >= ((last or {}).get("started") or 0)
+    finished = bool(done) and (
+        not last or done.get("session") and done.get("session") == last.get("session")
+        or done.get("at") is not None and done["at"] >= ((last or {}).get("started") or 0))
     if finished:
         last = {**(last or {}), "ended": done.get("at"), "hot_list": done.get("hot_list")}
     hot = ({"handle": done["hot_list"], "done_at": done.get("at"), "session": done.get("session")}
-           if done.get("hot_list") else None)
+           if done and done.get("hot_list") else None)
     out = {"last": last, "running": running and running["sid"], "released": released, "hot_list": hot}
-    if facts.get("status") == "paused":
+    if facts.get("error") or facts.get("status") in (None, "UNKNOWN"):
+        return {**out, "state": "unknown", "due_at": None,
+                "why": f"the program's facts are unreadable ({facts.get('error') or 'status UNKNOWN'})"}
+    policy_pause = paused_by_line(facts.get("allocator"))
+    if facts.get("status") == "paused" or facts.get("paused") or policy_pause:
         return {**out, "state": "paused", "due_at": None,
-                "why": "Program Core reads paused; the optimizer schedule is kept until unpause"}
+                "why": (policy_pause or "Program Core reads paused") + "; the schedule is kept until unpause"}
     if running:
         return {**out, "state": "running", "due_at": None,
-                "why": f"pass {running['sid']} is {running['state']}"
-                + ("; native socket release is not verified" if running.get("occupied") else "")}
+                "why": f"pass {running['sid']} is {running.get('state')}"}
     if stopped := finished_reason(facts):
         return {**out, "state": "finished", "due_at": None, "why": stopped}
-    skip = st.get("skip") or {}
-    if skip and ((skip.get("until_done") and facts.get("status") not in FINISHED)
-                 or (skip.get("until") or 0) > now):
-        until = "the program is done" if skip.get("until_done") else _iso(skip.get("until"))
-        return {**out, "state": "skipped", "due_at": skip.get("until"), "why": f"skipped until {until}: {skip.get('why')}"}
-    if finished and done.get("none"):
-        return {**out, "state": "none", "due_at": None, "why": f"the last pass set none: {done.get('why') or '—'}"}
-    if finished and done.get("next"):
+    skip = st.get("skip") if isinstance(st.get("skip"), dict) else {}
+    skip_until = _number(skip.get("until"))
+    if skip and ((skip.get("until_done") and facts.get("status") not in FINISHED) or (skip_until or 0) > now):
+        until = "the program is done" if skip.get("until_done") else _iso(skip_until)
+        return {**out, "state": "skipped", "due_at": skip_until, "why": f"skipped until {until}: {skip.get('why')}"}
+    if finished and done.get("none") is True:
+        # C21: a suppressed clock re-arms from accepted work, before considering explicit next or no-done cadence.
+        if coverage != "complete" or (done.get("assessed_work_ids") is None and not done.get("at")):
+            return {**out, "state": "unknown", "due_at": None,
+                    "why": f"work coverage is {coverage} or the last pass recorded no assessed work and no end; "
+                           "the re-arm cannot be computed"}
+        assessed = done.get("assessed_work_ids")
+        if assessed is not None:
+            seen = set(assessed)
+            uncovered = [u for u in units if u["id"] not in seen]
+        else:
+            uncovered = [u for u in units if (u.get("at") or 0) > (done.get("at") or 0)]
+        if not uncovered:
+            extra = f": {done.get('why')}" if done.get("none") and done.get("why") else ""
+            return {**out, "state": "none", "due_at": None,
+                    "why": f"nothing uncovered since the pass at {_iso(done.get('at'))}{extra}"}
+        anchor = min(u["at"] for u in uncovered)
+        due = anchor + FIRST_PASS_AFTER_S
+        return {**out, "state": "due" if due <= now else "later", "due_at": due,
+                "why": f"{len(uncovered)} accepted work unit(s) the pass did not assess; due 2 h after the earliest "
+                       f"({_iso(anchor)})"}
+    if finished and done.get("next") is not None:
         due, why = done["next"], f"set by the last pass's done ({_iso(done.get('at'))})"
     elif last:
-        ended = last.get("ended") or last.get("started") or now
+        ended = last.get("ended") or last.get("started")
+        if ended is None:
+            return {**out, "state": "unknown", "due_at": None, "why": "the clock pass has no sourced timing"}
         due, why = ended + NO_DONE_NEXT_S, "the last pass ended without done: 2 h after it"
-    elif facts.get("first_started"):
-        due, why = facts["first_started"] + FIRST_PASS_AFTER_S, "no pass yet: 2 h after the program's first session"
+    elif coverage == "complete" and units:
+        due, why = min(u["at"] for u in units) + FIRST_PASS_AFTER_S, \
+            "no pass yet: 2 h after the earliest accepted qualifying work"
+    elif coverage == "complete":
+        return {**out, "state": "unknown", "due_at": None, "why": "no accepted qualifying work yet"}
     else:
         return {**out, "state": "unknown", "due_at": None,
-                "why": f"Program Core has no start for it ({facts.get('error') or 'no sessions'})"}
+                "why": f"no pass and no complete work facts (work coverage {coverage})"}
     return {**out, "state": "due" if due <= now else "later", "due_at": due, "why": why}
 
 
@@ -908,14 +1050,19 @@ def program_records(program: str) -> dict:
     return run_bounded(lambda: _records(program), WORKFLOWY_READ_S)
 
 
-def allocator_line(program: str) -> tuple[list, str | None]:
-    """[(where, block)] of the program's recorded allocator line in force (oc_seat_posture.recorded_blocks), and why
-    it could not be read (None when it was)."""
-    from oc_seat_posture import recorded_blocks
-    try:
-        return recorded_blocks(program), None
-    except Exception as e:  # noqa: BLE001 — an unreadable line closes nothing; the prompt says so
-        return [], " ".join(str(e).split())[:160] or type(e).__name__
+def _allocator_line(allocator: dict | None, closed) -> str:
+    """The allocator line the prompt shows, from Room.allocator alone: its typed state, lines cap and display-only
+    summary plus the effective closed families. `line_summary` is never parsed by code."""
+    data = allocator if isinstance(allocator, dict) else {}
+    bits = [f"state {data.get('state') or 'unknown'}"]
+    if _number(data.get("lines_cap")) is not None:
+        bits.append(f"lines cap {data['lines_cap']}")
+    if data.get("line_summary"):
+        bits.append(" ".join(str(data["line_summary"]).split())[:300])
+    if data.get("updated_by"):
+        bits.append(f"set by {data['updated_by']}")
+    bits.append("closed: " + (", ".join(sorted(closed)) or "none"))
+    return " · ".join(bits)
 
 
 def _title(name: str) -> str:
@@ -934,25 +1081,19 @@ def socket_title(since: float, agent: str, *, mode: str = "clock") -> str:
 
 # @beacon[
 #   id=oc-optimizer@compose_prompt,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-optimizer-clock,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Composes the Tower-mode or clock-mode optimizer prompt, emitting canonical scripts/oc.sh commands via published_source.stable_entry.,
+#   comment=Composes the Tower-mode or clock-mode optimizer prompt from Room's allocator projection and the program's records, emitting canonical scripts/oc.sh commands via published_source.stable_entry; the Tower prompt asks for a clearance ruling and never for optimizer done.,
 # ]
 def compose_prompt(*, program: str, records: dict, since: float | None = None, until: float | None = None,
-                   digest_path: str | None = None, previous: dict | None = None, blocks: list,
-                   line_error: str | None, closed, note: str | None, mode: str = "clock") -> str:
+                   digest_path: str | None = None, previous: dict | None = None,
+                   allocator: dict | None = None, closed, note: str | None, mode: str = "clock") -> str:
     """The pass's socket note: clock mode ([ap:65EZ1F] §7 + specific doubts) or Tower mode ([ap:MYMMK5] §4)."""
     plan = records.get("plan")
     plan_line = (f"the job {plan}" if records.get("quick") else f"ConductorState {plan}") if plan else "none recorded"
     maps = ", ".join(records.get("maps") or []) or (f"see the StageConfiguration {records['stage']}"
                                                      if records.get("stage") else "none recorded")
-    newest = next(((where, b) for where, b in reversed(blocks) if isinstance(b, dict)), None)
-    if newest:
-        line = " ".join(str(newest[1].get("last_line") or json.dumps(newest[1], ensure_ascii=False)).split())[:300]
-        alloc = f"{line} (from {newest[0]})"
-    else:
-        alloc = f"none recorded{f' (unreadable: {line_error})' if line_error else ''}"
-    alloc += f" · closed: {', '.join(sorted(closed)) or 'none'}"
+    alloc = _allocator_line(allocator, closed)
     title = _title(records.get("name") or "")
     note_text = note.strip() if note and note.strip() else "nothing"
     if mode == "tower":
@@ -1030,19 +1171,24 @@ def write_socket(parent: str, name: str, content: str, tags=("prog-recon",)) -> 
     return run_bounded(lambda: _capture(parent, name, content, tags), WORKFLOWY_READ_S)
 
 
-def seat_command(agent: str, socket: str, program: str | None, *, script: Path | None = None) -> list[str]:
-    """The one start of an optimizer seat: oc_seat.sh quick --row ANALYST.wallclock --no-wait --json, with --program for a
-    program's pass and without it for the once-over, which belongs to no program."""
+def seat_command(agent: str, socket: str, program: str | None, *, row: str = ROW, role: str | None = None,
+                 script: Path | None = None) -> list[str]:
+    """The one start of an optimizer seat: oc_seat.sh quick --row ‹row› --no-wait --json, with --program for a
+    program's clock pass and without it for the once-over, which belongs to no program. A Tower flight is born with the
+    distinct `ANALYST.tower` row and the background role `the tower`, so the clock-pass projection can never mistake it
+    for clock cadence and the Neon exclusion reads it."""
     from background_seat_policy import check_launch
-    check_launch(agent=agent, row=ROW)
+    check_launch(agent=agent, row=row, role=role)
     return ["bash", str(script or SEAT_SCRIPT), "quick", "--agent", agent, "--socket", socket,
-            *(["--program", program] if program else []), "--row", ROW, "--no-wait", "--json"]
+            *(["--program", program] if program else []), "--row", row, "--no-wait", "--json"]
 
 
-def start_seat(agent: str, socket: str, program: str | None) -> tuple[str | None, str, int]:
-    """oc_seat.sh quick … --row ANALYST.wallclock --no-wait --json → (its session id, its output, its exit code)."""
+def start_seat(agent: str, socket: str, program: str | None, *, row: str = ROW,
+               role: str | None = None) -> tuple[str | None, str, int]:
+    """oc_seat.sh quick … --row ‹row› --no-wait --json → (its session id, its output, its exit code)."""
     from oc_receipt import split_receipt
-    done = subprocess.run(seat_command(agent, socket, program, script=HERE / "oc_seat.sh"), capture_output=True, text=True, encoding="utf-8",
+    done = subprocess.run(seat_command(agent, socket, program, row=row, role=role, script=HERE / "oc_seat.sh"),
+                          capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=SEAT_START_S)
     display, receipt = split_receipt(done.stdout or "")
     out = display + (done.stderr or "")
@@ -1061,28 +1207,47 @@ def _read_text(path: str | None) -> str | None:
 
 
 # @beacon[
-#   id=oc-optimizer@cmd_start,
-#   slice_labels=opc-basic,
+#   id=oc-optimizer@require_conductor_hold,
+#   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=Start a clock optimizer or Tower through the same non-Neon frontier ladder; explicit Neon overrides refuse before record reads or writes. Clock mode preserves its single-pass gate digest and cadence; Tower mode records only tower_history and leaves the hot list untouched. Both retain ANALYST.wallclock and dry-run reads only.,
+#   comment=The C22 fence every program mutation calls first: a bound Conductor or its fork must still hold the program through index-only Room.holds, and a refusal or unreadable answer exits 5 before any Workflowy, host or state effect; Managers, Desk, workers, helpers and operators pass at once.,
+# ]
+def _require_conductor_hold(program: str) -> None:
+    """The C22 fence every program mutation calls first: a bound Conductor (or its fork) must still hold the program
+    through index-only Room.holds; a refusal or an unreadable answer exits 5 before any Workflowy, host or state effect.
+    A non-Conductor (Manager, Desk, worker, helper, operator) passes at once."""
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(program)
+
+
+# @beacon[
+#   id=oc-optimizer@cmd_start,
+#   slice_labels=opc-optimizer-clock,opc-basic,
+#   kind=ast,
+#   comment=Start a clock optimizer or a Tower through the same non-Neon frontier ladder; explicit Neon overrides refuse before record reads or writes. Facts, passes and closure are Room's (work_facts, clock_passes, allocator); unreadable facts or allocator authority refuse. Clock mode snapshots the pass's assessed work IDs and coverage at start, preserves its single-pass digest cadence and clears skip/reminders under mutate_state; Tower mode births with the ANALYST.tower row, records only tower_history and leaves the hot list untouched. Dry runs read only.,
 # ]
 def cmd_start(program: str, *, agent: str | None = None, note: str | None = None, dry_run: bool = False,
               mode: str = "clock") -> int:
     if mode not in MODES:
         print(f"❌ --mode {mode!r}: choose clock or tower")
         return 2
+    _require_conductor_hold(program)
+    tower = mode == "tower"
+    row, role = (TOWER_ROW, "the tower") if tower else (ROW, None)
     from background_seat_policy import check_launch
     try:
-        check_launch(agent=agent if not agent or agent.startswith("quick-") else f"quick-{agent}", row=ROW)
+        check_launch(agent=agent if not agent or agent.startswith("quick-") else f"quick-{agent}", row=row, role=role)
     except ValueError as error:
         print(f"❌ {error}")
         return 3
-    tower = mode == "tower"
     now = _now()
     st = load_state(program)
-    facts, timing = None, None
+    facts = program_facts(program)
+    if facts.get("error"):
+        print(f"❌ {program}'s program facts could not be read ({facts['error']}); nothing started")
+        return 1
+    timing = None
     if not tower:
-        facts = program_facts(program, known=pass_sessions(st))
         timing = pass_timing(st, facts, now)
         if timing["state"] == "running":
             print(f"⛔ a wall-clock optimizer pass already runs in {program}: {timing['running']} "
@@ -1094,9 +1259,13 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         print(f"❌ {program}'s records could not be read ({' '.join(str(e).split())[:200] or type(e).__name__}); "
               "nothing started")
         return 1
-    blocks, line_error = allocator_line(program)
-    from oc_seat_posture import call_families, closed_families, read_bands, read_ladders
-    closure = closed_families(program, recorded=lambda _p: blocks)
+    try:
+        from oc_seat_posture import call_families, closed_families, read_bands, read_ladders
+        closure = closed_families(program)
+    except Exception as e:  # noqa: BLE001 — unreadable closure authority refuses admission
+        print(f"❌ {program}'s allocator authority could not be read ({' '.join(str(e).split())[:200] or
+                                                                       type(e).__name__}); nothing started")
+        return 1
     ladders, source = read_ladders()
     bands, at, band_error = read_bands()
     if agent:
@@ -1111,10 +1280,12 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         print(f"🏎️ Wall-clock optimizer · {program} · {'quick' if records['quick'] else 'full'} · "
               f"{_title(records['name'])[:90]}")
         print(f"   last pass: {timing['last'] and timing['last'].get('session') or 'none'} · {timing['why']}")
-    print(f"   posture {at or 'unreadable' + (f' ({band_error})' if band_error else '')} · ladder "
-          f"{LADDER} from {source if ladder_rungs(ladders)[1] else 'the built-in default'} · closed: "
-          f"{', '.join(sorted(closure.families)) or 'none'}"
-          + (f" · ⚠️ allocator line unreadable: {line_error}" if line_error else ""))
+    posture = at or "unreadable"
+    if band_error:
+        posture += f" ({band_error})"
+    print(f"   posture {posture} · ladder "
+          f"{LADDER} from {source if ladder_rungs(ladders)[1] else 'the built-in default'} · allocator "
+          f"{_allocator_line(facts.get('allocator'), closure.families)}")
     if not seat:
         print(f"⏳ no rung of {LADDER} is open: {'; '.join(passed) or 'the ladder is empty'}. Nothing below frontier "
               "runs this pass: retry at the next doorbell (30 min) or once `oc.sh posture` shows ChatGPT or Claude "
@@ -1123,29 +1294,31 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
     print(f"   seat: {seat['agent']} ({seat['tier']}" + (f", {seat['family']} {seat['band']}" if seat.get('family') else "")
           + ")" + (f" · passed over: {'; '.join(passed)}" if passed else ""))
     parent = records["working"]["uuid"] if records.get("working") else program
+    work = facts.get("work_facts") if isinstance(facts.get("work_facts"), dict) else {}
     digest_path, window_since = None, None
     if tower:
         title = socket_title(now, seat["agent"], mode="tower")
-        prompt = compose_prompt(program=program, records=records, blocks=blocks, line_error=line_error,
+        prompt = compose_prompt(program=program, records=records, allocator=facts.get("allocator"),
                                 closed=closure.families, note=note, mode="tower")
     else:
         previous = timing["last"]
         since = (previous or {}).get("started")
         if dry_run:
-            core = re.sub(r"[^0-9A-Za-z]", "", program.replace("[ap:", ""))
-            digest_path, window_since = f"{STATE}/{core}/‹stamp›/digest.md", since or facts.get("first_started")
+            first_work = min((_number(u.get("at")) for u in work.get("qualifying_units") or ()
+                              if isinstance(u, dict) and _number(u.get("at")) is not None), default=None)
+            digest_path, window_since = f"{STATE}/{_core(program)}/‹stamp›/digest.md", since or first_work
         else:
             path, d = digest(program, int(since * 1000) if since else None)
             digest_path, window_since = str(path), (d["window"]["since"] or 0) / 1000 or since
             print(f"   digest: {digest_path}")
         title = socket_title(window_since or now, seat["agent"])
         prompt = compose_prompt(program=program, records=records, since=window_since, until=now,
-                                digest_path=digest_path, previous=previous, blocks=blocks, line_error=line_error,
+                                digest_path=digest_path, previous=previous, allocator=facts.get("allocator"),
                                 closed=closure.families, note=note)
     if dry_run:
         print(f"   socket (not written): {title} #prog-recon beneath {parent}")
         print("   its prompt:\n" + "\n".join("     │ " + line for line in prompt.rstrip("\n").splitlines()))
-        print("   would run: " + " ".join(seat_command(seat["agent"], "[ap:‹socket›]", program)))
+        print("   would run: " + " ".join(seat_command(seat["agent"], "[ap:‹socket›]", program, row=row, role=role)))
         print(f"🧪 dry run: nothing written, nothing started. A real start prints its background wait: "
               f"{wait_line('‹session›')}")
         return 0
@@ -1156,32 +1329,41 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
         return 1
     print(f"   socket: {socket}")
     try:
-        sid, out, code = start_seat(seat["agent"], socket, program)
+        sid, out, code = start_seat(seat["agent"], socket, program, row=row, role=role)
     except (OSError, subprocess.SubprocessError) as e:
         sid, out, code = None, f"{type(e).__name__}: {e}", 1
     if not sid:
         tail = "\n".join(out.strip().splitlines()[-6:])
         print(f"❌ the seat did not start (exit {code}); the socket {socket} is written. Start it by hand:\n   "
-              + " ".join(seat_command(seat["agent"], socket, program)) + f"\n{tail}")
+              + " ".join(seat_command(seat["agent"], socket, program, row=row, role=role)) + f"\n{tail}")
         return 1
     import oc_doorbell
     bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
     if tower:
-        entry = {"at": now, "session": sid, "socket": socket, "agent": seat["agent"]}
-        st["tower_history"] = ([entry] + list(st.get("tower_history") or []))[:20]
-        save_state(program, st)
+        def remember(state):
+            state["tower_history"] = [sid, *(t for t in state.get("tower_history") or () if t != sid)][:HISTORY_CAP]
+            return state
+        mutate_state(program, remember)
         print(f"🚀 Tower started: {sid} · {seat['agent']} · socket {socket}")
         print(f"🛎️ Collect it beside your wait, {bg}; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
         print(f"   Record it as support (quick_state.support, or ConductorState in_flight): the Tower · "
               f"{socket} · {sid}. Its Result carries its clearance ruling (cleared or not cleared); "
               "it leaves the clock-mode hot list and `oc.sh optimizer done` untouched.")
         return 0
-    st["last_start"] = {"at": now, "session": sid, "socket": socket, "agent": seat["agent"], "digest": digest_path,
-                        "since": window_since}
-    st["history"] = ([st["last_start"]] + list(st.get("history") or []))[:20]
-    st.pop("skip", None)
-    st.pop("reminders", None)
-    save_state(program, st)
+    assessed = work.get("coverage") == "complete"
+    entry = {"at": now, "session": sid, "socket": socket, "agent": seat["agent"], "digest": digest_path,
+             "since": window_since, "mode": "clock",
+             "assessed_work_ids": ([str(u["id"]) for u in work.get("qualifying_units") or ()
+                                    if isinstance(u, dict) and u.get("id")] if assessed else None),
+             "assessed_coverage": "complete" if assessed else "unknown"}
+
+    def opened(state):
+        state["last_start"] = dict(entry)
+        state["history"] = ([dict(entry)] + list(state.get("history") or []))[:HISTORY_CAP]
+        state.pop("skip", None)
+        state.pop("reminders", None)
+        return state
+    mutate_state(program, opened)
     print(f"🚀 pass started: {sid} · {seat['agent']} · socket {socket}")
     print(f"🛎️ Collect it beside your wait, {bg}; exit 2 = still running, start the same wait again:\n   {wait_line(sid)}")
     print(f"   Record it as support (quick_state.support, or ConductorState in_flight): wall-clock optimizer · "
@@ -1189,13 +1371,45 @@ def cmd_start(program: str, *, agent: str | None = None, note: str | None = None
     return 0
 
 
+def _caller() -> str | None:
+    """The session this command runs in, across the three runtimes (engine.meta's one reading), or None for an operator."""
+    from engine.meta import calling_session
+    return calling_session()
+
+
+def _done_target(st: dict, caller: str | None) -> tuple[dict | None, str | None]:
+    """The recorded start this `done` completes, or why it must not write (the pass-session CAS): the caller's own
+    last start; else a history start the caller owns that no newer start has superseded; an operator with no calling
+    session completes the newest recorded start. Any start is also superseded by a skip recorded after it."""
+    start = _start_state(st.get("last_start"))
+    history = [s for s in (_start_state(x) for x in st.get("history") or ()) if s]
+    if caller and start and start.get("session") == caller:
+        target = start
+    elif caller:
+        target = next((s for s in history if s.get("session") == caller), None)
+        if target is None:
+            return None, f"{caller} is not a pass this program's state file recorded"
+        if start and start.get("session") != target.get("session"):
+            return None, (f"a newer pass ({start.get('session')}) started at {_iso(start.get('at'))} after that one; "
+                          "its done cannot be written")
+    elif start:
+        target = start
+    else:
+        return None, "no pass is on record to complete"
+    skip = st.get("skip") if isinstance(st.get("skip"), dict) else {}
+    if (_number(skip.get("at")) or 0) > (target.get("at") or 0):
+        return None, "a skip was recorded after that pass started; its done cannot be written"
+    return target, None
+
+
 # @beacon[
 #   id=oc-optimizer@cmd_done,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none [--why-file F]: a wall-clock optimizer pass's last act. Records when it ended, its hot list and when the next pass is due (none needs a why), and clears the doorbell's reminders for the period. Writes only the program's state file.,
+#   comment=oc.sh optimizer done "[ap:ROOT]" --hot-list "[ap:H]" --next 1h–12h|none [--why-file F]: a clock pass's last act. Under mutate_state it checks the pass-session CAS (the caller's own start, or a history start no newer start or skip superseded), then records last_done in wallclock-state/2 with the start's assessed work IDs and coverage, its typed next/none/why and the hot list, and clears the doorbell's reminders. Refuses (exit 2, no write) when the CAS fails. Nothing stored is a string "none".,
 # ]
 def cmd_done(program: str, hot_list: str, next_text: str, why: str | None) -> int:
+    _require_conductor_hold(program)
     now = _now()
     hot = _handle(hot_list)
     if not re.fullmatch(r"\[ap:[A-Z0-9]{6}\]|[0-9a-f]{8}(?:-[0-9a-f-]{27})?", hot):
@@ -1212,55 +1426,75 @@ def cmd_done(program: str, hot_list: str, next_text: str, why: str | None) -> in
             print(f"❌ --next {next_text!r}: give a duration from 1h to 12h (e.g. 3h, 2h30m), or none")
             return 2
         next_at = now + seconds
-    st = load_state(program)
-    st["last_done"] = {"at": now, "hot_list": hot, "next": next_at, "none": next_at is None,
-                       "why": (why or "").strip() or None, "session": (st.get("last_start") or {}).get("session")}
-    st.pop("reminders", None)
-    save_state(program, st)
+    caller = _caller()
+    refusal = {}
+
+    def finish(state):
+        target, why_not = _done_target(state, caller)
+        if target is None:
+            refusal["why"] = why_not
+            return None
+        state["last_done"] = {"at": now, "session": target.get("session"), "next": next_at,
+                              "none": next_at is None, "why": (why or "").strip() or None, "hot_list": hot,
+                              "assessed_work_ids": target.get("assessed_work_ids"),
+                              "assessed_coverage": target.get("assessed_coverage") or "unknown"}
+        state.pop("reminders", None)
+        return state
+
+    written = mutate_state(program, finish)
+    if written is None:
+        print(f"❌ {program}: {refusal.get('why') or 'the pass state changed'}; nothing recorded")
+        return 2
+    done = written.get("last_done") or {}
     print(f"✅ pass recorded for {program}: ended {_iso(now)} · hot list {hot} · next "
-          + (f"due {_iso(next_at)} (in {_span(next_at - now)})" if next_at else f"none: {st['last_done']['why']}"))
+          + (f"due {_iso(next_at)} (in {_span(next_at - now)})" if next_at else f"none: {done.get('why')}"))
     return 0
 
 
 # @beacon[
 #   id=oc-optimizer@cmd_skip,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer skip "[ap:ROOT]" --until UTC|duration|done --why-file F, or --clear: the Conductor's recorded exception (Dan: a truly short program, very high confidence it is not needed, or another reason). Silences the doorbell until then; start clears it. Writes only the program's state file.,
+#   comment=oc.sh optimizer skip "[ap:ROOT]" --until UTC|duration|done --why-file F, or --clear: the Conductor's recorded exception (Dan: a truly short program, very high confidence it is not needed, or another reason). Silences the doorbell until then; a clock start clears it. Written through mutate_state, so a concurrent start or done never loses it.,
 # ]
 def cmd_skip(program: str, until: str | None, why: str | None, clear: bool) -> int:
+    _require_conductor_hold(program)
     now = _now()
-    st = load_state(program)
     if clear:
-        had = st.pop("skip", None)
-        save_state(program, st)
-        print(f"✅ skip cleared for {program}" if had else f"✅ {program} had no skip")
+        seen = {}
+
+        def clear_skip(state):
+            seen["record"] = state.pop("skip", None)
+            return state
+        mutate_state(program, clear_skip)
+        print(f"✅ skip cleared for {program}" if seen.get("record") else f"✅ {program} had no skip")
         return 0
     if not until or not (why or "").strip():
         print("❌ skip needs --until ‹UTC time|duration|done› and --why-file F (or --clear)")
         return 2
     if until.strip().lower() == "done":
-        st["skip"] = {"at": now, "until": None, "until_done": True, "why": why.strip()}
+        skip = {"at": now, "until": None, "until_done": True, "why": why.strip(), "session": _caller()}
     else:
         when = parse_time(until, now)
         if when is None or when <= now:
             print(f"❌ --until {until!r}: give a future UTC time (2026-12-05T03:00Z), a duration (4h) or done")
             return 2
-        st["skip"] = {"at": now, "until": when, "until_done": False, "why": why.strip()}
-    save_state(program, st)
+        skip = {"at": now, "until": when, "until_done": False, "why": why.strip(), "session": _caller()}
+    mutate_state(program, lambda state: {**state, "skip": dict(skip)})
     print(f"✅ {program}: no wall-clock optimizer pass until "
-          + ("the program is done" if st["skip"]["until_done"] else _iso(st["skip"]["until"]))
-          + f" ({st['skip']['why'][:160]}). Add one line to your next DECISION (or quick_state's notes).")
+          + ("the program is done" if skip["until_done"] else _iso(skip["until"]))
+          + f" ({skip['why'][:160]}). Add one line to your next DECISION (or quick_state's notes).")
     return 0
 
 
 # @beacon[
 #   id=oc-optimizer@cmd_release,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer release "[ap:ROOT]" --session ID --why-file F: the operator's recorded word that one pass this program's state file recorded holds its slot no longer (a seat that cannot settle, as a native pass that died with none of the idle facts its host needs). Reads the pass now; when the host reads it owned (or Program Core busy or waiting) it says so plainly and records the release all the same, so a new pass may run beside it. Writes only the program's state file; status names the release, its time, its reason and that reading.,
+#   comment=oc.sh optimizer release "[ap:ROOT]" --session ID --why-file F: the operator's recorded word that one pass this program's state file recorded holds its slot no longer (a seat that cannot settle). Reads the pass from Room's clock projection now; when it still reads busy or waiting it says so plainly and records the release all the same, so a new pass may run beside it. Written through mutate_state; status names the release, its time, its reason and that reading.,
 # ]
 def cmd_release(program: str, session: str, why: str | None) -> int:
+    _require_conductor_hold(program)
     now = _now()
     session, why = (session or "").strip(), (why or "").strip()
     if not session or not why:
@@ -1272,41 +1506,53 @@ def cmd_release(program: str, session: str, why: str | None) -> int:
         print(f"❌ {session} is not a pass {program}'s state file recorded ("
               + (f"its starts: {', '.join(known)}" if known else "it records no start") + "); nothing recorded")
         return 2
-    facts = program_facts(program, known=known)
+    facts = program_facts(program)
     row = next((p for p in facts.get("passes") or [] if p.get("sid") == session), None)
-    native = bool(row) and "owner" in row
-    if row and row.get("error"):
-        read = f"the host could not be read ({row['error']})"
-    elif native:
-        read = (f"the host read owner {row.get('owner') or 'unknown'} · phase {row.get('state') or 'unknown'}"
-                + (f" · {row['released']}" if row.get("released") else " · socket occupied" if row.get("occupied")
-                   else ""))
-    elif row and not facts.get("error"):
-        read = f"Program Core read it {row.get('state') or 'unknown'}"
+    if facts.get("error"):
+        read = f"Room could not be read ({facts['error']})"
+    elif row:
+        read = f"Room read it {row.get('state') or 'unknown'} · phase {row.get('phase') or 'unknown'}"
     else:
-        read = f"no reading of it now ({facts.get('error') or 'Program Core lists no such session'})"
-    if native and row.get("owner") == "owned":
-        print(f"⚠️ the host reads {session} owned now: its native process may still be live, and a new pass may run "
-              "beside it. Released on your word all the same.")
-    elif row and not native and row.get("state") in RUNNING_STATES:
-        print(f"⚠️ Program Core reads {session} {row['state']} now: it may still be working, and a new pass may run "
-              "beside it. Released on your word all the same.")
-    releases = st.get("releases") if isinstance(st.get("releases"), dict) else {}
-    st["releases"] = {sid: record for sid, record in {**releases, session: {"at": now, "why": why, "read": read}}.items()
-                      if sid in known}
-    save_state(program, st)
+        read = "Room's clock passes list no such session"
+    running_sid = ((facts.get("clock_passes") or {}).get("running") or {}).get("session")
+    if running_sid == session:
+        print(f"⚠️ Room reads {session} running now: it may still be working, and a new pass may run beside it. "
+              "Released on your word all the same.")
+
+    def release(state):
+        releases = state.get("releases") if isinstance(state.get("releases"), dict) else {}
+        state["releases"] = {**releases, session: {"at": now, "why": why, "read": bool(row)}}
+        return state
+    mutate_state(program, release)
     print(f"✅ {program}: pass {session} released at {_iso(now)} ({why[:160]}). It no longer counts as running, so "
           f"the next pass may start. At release, {read}. Add one line to your next DECISION (or quick_state's notes).")
     return 0
 
 
 def running_programs() -> tuple[list[str], str | None]:
-    """The programs Program Core's index reads as running (overview(): no fresh read), or ([], why). Leftover sessions
-    can make a finished program read running here, so every consumer (sweep's doorbell and its active count, status,
-    fleet's brief) judges each one again by its own record: program_facts' declared status, read by finished_reason."""
+    """Room.programs(running=True), every page of it, or ([], why). Leftover sessions can make a finished program read
+    running here, so every consumer (sweep's doorbell and its active count, status, fleet's brief) judges each one again
+    by its own record: facts' declared status, read by finished_reason."""
     def ask():
-        import oc_meta
-        return [c.handle for c in oc_meta.open_meta().overview().programs if c.status == "running"]
+        from engine.room import Room
+        room = Room.open()
+        handles, cursor = [], None
+        try:
+            while True:
+                answer = room.programs(running=True, limit=100, cursor=cursor)
+                if answer.get("ok") is False or answer.get("error") or (
+                        (answer.get("coverage") or {}).get("index") in ("absent", "silent", "unknown", "not_indexed")):
+                    raise RuntimeError(((answer.get("error") or {}).get("message") or "programs unreadable"))
+                for row in answer.get("items") or ():
+                    handle = row.get("program") if isinstance(row, dict) else None
+                    if handle and handle not in handles:
+                        handles.append(handle)
+                if not answer.get("has_more") or not answer.get("next_cursor"):
+                    break
+                cursor = answer["next_cursor"]
+        finally:
+            room.store.close()
+        return handles
     try:
         return _bounded(ask, META_READ_S), None
     except Exception as e:  # noqa: BLE001
@@ -1315,12 +1561,162 @@ def running_programs() -> tuple[list[str], str | None]:
 
 def program_status(program: str, now: float) -> dict:
     st = load_state(program)
-    facts = program_facts(program, known=pass_sessions(st))
+    facts = program_facts(program)
     timing = pass_timing(st, facts, now)
     return {"program": program, "name": facts.get("name"), "status": facts.get("status"), "kind": facts.get("kind"),
             "declared": facts.get("declared"), "finished": finished_reason(facts),
             "timing": timing, "skip": st.get("skip"), "reminders": st.get("reminders"),
             "last_done": st.get("last_done"), "error": facts.get("error")}
+
+
+def hot_list_header(note: str) -> dict | None:
+    """The `wallclock-hotlist/1` YAML header a hot list's note carries (fenced), or None."""
+    import yaml
+    for block in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", flags=re.S):
+        try:
+            parsed = yaml.safe_load(block)
+        except Exception:  # noqa: BLE001 — a malformed block is not this header
+            continue
+        if isinstance(parsed, dict) and str(parsed.get("schema") or "") == HOT_SCHEMA:
+            return parsed
+    return None
+
+
+def _hot_time(value) -> float | None:
+    """A UTC epoch from an ISO timestamp or a positive epoch number, else None (a duration is not a timestamp here)."""
+    from datetime import datetime, timezone
+    if isinstance(value, datetime):
+        value = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+        return _number(value.timestamp())
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        at = _number(value)
+        return at if at is not None and at > 0 else None
+    text = _text(value)
+    if not text or not re.match(r"^\d{4}-\d{2}-\d{2}([T ]|$)", text):
+        return None
+    return parse_time(text, 0.0)
+
+
+def _next_check(header: dict) -> dict:
+    """The hot list's typed `next_check` (C21): case-insensitive "none" → next=None, none=True, why=<its reason>; a
+    valid ISO/epoch timestamp → next=float, none=False; absent, null or unparseable → next=None, none=False, why=None.
+    Never the string "none" in `next`, never an invented due."""
+    raw = header.get("next_check")
+    reason = _text(header.get("reason")) or _text(header.get("why"))
+    if isinstance(raw, str) and raw.strip().casefold() == "none":
+        return {"next": None, "none": True, "why": reason}
+    at = _hot_time(raw)
+    return {"next": at, "none": False, "why": None} if at is not None else {"next": None, "none": False, "why": None}
+
+
+def _hot_done(header: dict, clock_sessions: set, hot_list: str) -> dict | None:
+    """The `wallclock-state/2` last_done the hot list's header proves, matched against Room's clock passes: its `pass`
+    must be one, and its end is `window.until`, else `window.as_of`, else the header's `as_of`."""
+    pass_id = _text(header.get("pass"))
+    if not pass_id or pass_id not in clock_sessions:
+        return None
+    window = header.get("window") if isinstance(header.get("window"), dict) else {}
+    at = _hot_time(window.get("until")) or _hot_time(window.get("as_of")) or _hot_time(header.get("as_of"))
+    if at is None:
+        return None
+    return {"at": at, "session": pass_id, "hot_list": hot_list,
+            "assessed_work_ids": None, "assessed_coverage": "unknown", **_next_check(header)}
+
+
+def hot_list_note(handle: str) -> str:
+    """The hot list node's live note, bounded: backfill's one Workflowy read."""
+    from oc_common import run_bounded
+
+    async def read() -> str:
+        from oc_common import WorkflowyHTTP
+        async with WorkflowyHTTP() as wf:
+            return (await wf.read_note(handle))[1] or ""
+    return run_bounded(read, WORKFLOWY_READ_S)
+
+
+# @beacon[
+#   id=oc-optimizer@backfill_state,
+#   slice_labels=opc-optimizer-clock,opc-basic,
+#   kind=ast,
+#   comment=One-time idempotent wallclock-state/2 cutover: for each running program with no state file, seed last_start only from a running clock pass, tower_history only from Room's excluded_towers (bounded 20), and last_done only from the 🏎️ Wall-clock hot list's wallclock-hotlist/1 header when its pass matches a clock pass — typed next_check (case-insensitive none → next=None, none=True, why; ISO/epoch → float; else nothing) and no invented due. A present file, or a pass that appears mid-write, is never overwritten; --dry-run reads only.,
+# ]
+def backfill_state(*, dry_run: bool = True, programs: list[str] | None = None) -> dict:
+    """Seed missing state files once → {schema, dry_run, at, programs: [{program, action, why, towers, last_done}],
+    unread}. `programs`, when given, limits the set; the default is Room's running programs, every page."""
+    now = _now()
+    listed, unread = (list(programs), None) if programs is not None else running_programs()
+    report = {"schema": "wallclock-backfill/1", "dry_run": dry_run, "at": _iso(now), "programs": [], "unread": unread}
+    for program in listed:
+        row = {"program": program, "action": "skipped", "why": None, "towers": 0, "last_done": None}
+        if state_file(program).exists():
+            row["why"] = "a state file is already present"
+            report["programs"].append(row)
+            continue
+        facts = program_facts(program)
+        if facts.get("error"):
+            row.update(action="error", why=facts["error"])
+            report["programs"].append(row)
+            continue
+        clock = facts.get("clock_passes") if isinstance(facts.get("clock_passes"), dict) else {}
+        sessions = {p.get("session") for p in clock.get("passes") or () if isinstance(p, dict) and p.get("session")}
+        seed = {"tower_history": [str(s) for s in clock.get("excluded_towers") or () if s][:HISTORY_CAP], "history": []}
+        running = clock.get("running") if isinstance(clock.get("running"), dict) else None
+        if running and running.get("session"):
+            seed["last_start"] = {"at": _number(running.get("started_at")), "session": running.get("session"),
+                                  "socket": running.get("socket"), "agent": None, "digest": None, "mode": "clock",
+                                  "assessed_work_ids": None, "assessed_coverage": "unknown"}
+            seed["history"] = [dict(seed["last_start"])]
+        try:
+            records = program_records(program)
+            hot = records.get("hot_list") if isinstance(records, dict) else None
+        except Exception as e:  # noqa: BLE001 — no records read: last_done stays empty, nothing invented
+            hot = None
+            row["why"] = f"its hot list could not be read ({' '.join(str(e).split())[:120]})"
+        if hot and hot.get("handle"):
+            try:
+                header = hot_list_header(hot_list_note(str(hot["handle"])))
+            except Exception:  # noqa: BLE001 — an unreadable hot list leaves last_done empty
+                header = None
+            done = _hot_done(header, sessions, str(hot["handle"])) if header else None
+            if done:
+                seed["last_done"] = done
+                row["last_done"] = {"session": done["session"], "at": _iso(done["at"]),
+                                    "next": _iso(done["next"]) if done["next"] else None,
+                                    "none": done["none"], "why": done.get("why")}
+        row["towers"] = len(seed["tower_history"])
+        row["action"] = "would write" if dry_run else "written"
+        if not dry_run:
+            seen = {}
+
+            def seed_file(state, seed=seed, seen=seen):
+                if state_file(program).exists():
+                    seen["why"] = "a pass state appeared while backfilling"
+                    return None
+                return {**state, **seed}
+            if mutate_state(program, seed_file) is None:
+                row["action"] = "skipped"
+                row["why"] = seen.get("why") or "the state changed"
+        report["programs"].append(row)
+    return report
+
+
+def cmd_backfill(*, dry_run: bool, programs: list[str] | None = None) -> int:
+    report = backfill_state(dry_run=dry_run, programs=programs)
+    print(f"🏎️ wallclock-state/2 backfill · {report['at']} · "
+          + ("dry run: nothing written" if dry_run else "apply"))
+    if report.get("unread"):
+        print(f"   ⚠️ running programs unread: {report['unread']}")
+    for row in report["programs"]:
+        extra = ""
+        if row.get("last_done"):
+            d = row["last_done"]
+            extra = (f" · last_done {d['session']} at {d['at']}"
+                     + (" none" if d["none"] else f" next {d['next']}") + (f" ({d['why']})" if d.get("why") else ""))
+        print(f" {row['action']:12} {row['program']} · towers {row['towers']}{extra}"
+              + (f" · {row['why']}" if row.get("why") else ""))
+    if not report["programs"]:
+        print("   no running program lacks a state file")
+    return 1 if any(r["action"] == "error" for r in report["programs"]) else 0
 
 
 def hot_list_text(timing: dict) -> str | None:
@@ -1357,7 +1753,7 @@ def render_status(row: dict, now: float, *, compact: bool = False) -> list[str]:
            f"   why: {why}",
            "   last pass: " + (f"{last.get('session') or '—'} started {_iso(last.get('started')) or '—'}"
                                f" · ended {_iso(last.get('ended')) or '—'}" + hot
-                               + (" (from Program Core: no state file)" if last.get("source") == "program core" else "")
+                               + (" (from Room's clock passes: no state file)" if last.get("source") == "clock pass" else "")
                                if last else "none" + hot)]
     for r in t.get("released") or []:
         out.append(f"   released: {r.get('session')} · " + (
@@ -1426,45 +1822,46 @@ AUTHORITY = "[ap:P7G3HA]"             # ⚖️ Authority, §🏎️ The wall-clo
 PAUSED_STATES = frozenset({"paused", "pause", "stopped", "stop", "halted", "halt"})
 
 
-def paused_by_line(blocks: list) -> str | None:
-    """Why the program's recorded allocator block keeps it from starting anything (typed ``state`` paused/stopped/halted
-    or typed ``lines == 0``), else None. The newest block decides; prose ``last_line`` is never parsed."""
-    newest = next((b for _where, b in reversed(blocks or []) if isinstance(b, dict)), None)
-    if not newest:
+def paused_by_line(allocator: dict | None) -> str | None:
+    """Why Room.allocator(P) keeps the program from starting anything (typed `state` paused/stopped/halted or
+    `lines_cap == 0`), else None. Room's allocator is the only source; `line_summary` is display-only, never parsed."""
+    if not isinstance(allocator, dict):
         return None
-    state = str(newest.get("state") or "").strip().lower()
+    state = str(allocator.get("state") or "").strip().lower()
     if state in PAUSED_STATES:
-        return f"its allocator line's state is {state}"
-    lines_val = newest.get("lines")
-    if (isinstance(lines_val, int) and not isinstance(lines_val, bool) and lines_val == 0) or str(lines_val) == "0":
-        return "its allocator line allows 0 lines"
+        return f"its allocator state is {state}"
+    if _number(allocator.get("lines_cap")) == 0:
+        return "its allocator allows 0 lines"
     return None
 
 
 # @beacon[
 #   id=oc-optimizer@doorbell,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=The doorbell's decision for one program (design §5), pure: ring its Conductor, tell the inbox, or nothing and why. Nothing for a program done, halted or sealed by its own record (finished_reason(): the seal, its card's current Result or quick_state, whatever its leftover sessions read); otherwise nothing unless Program Core reads it running with a live Conductor and work in the last 30 minutes, no pass runs, it is not skipped or set to none, and its pass is due and 30 minutes past due. One reminder per 2-hour due period; after two reminders with no pass and no skip, one notice to the inbox, then silence until a pass, a skip or a new due. The allocator-line pause is checked by the sweep after this (a Workflowy read, only for programs this would ring).,
+#   comment=The doorbell's decision for one program (design §5), pure: ring its Conductor, tell the inbox, or nothing and why. Nothing for a program done, halted or sealed by its own record (finished_reason(), whatever its leftover sessions read); otherwise nothing unless Room reads it running with a live Conductor (holder status live, known phase) and accepted qualifying work in the last 30 minutes, no pass runs, it is not skipped or none, its pass is due and 30 minutes past due, and Room's allocator authority is readable and not paused/stopped/halted at 0 lines. One reminder per 2-hour due period; after two reminders with no pass and no skip, one notice to the inbox, then silence until a pass, a skip or a new due.,
 # ]
 def doorbell(st: dict, facts: dict, now: float) -> tuple[str, str, dict]:
     """→ (action: ring · inbox · none, why, the reminders record this period would carry)."""
     rem = st.get("reminders") or {}
     if facts.get("error"):
-        return "none", f"Program Core unreadable ({facts['error']})", rem
+        return "none", f"Room unreadable for the program ({facts['error']})", rem
     if stopped := finished_reason(facts):
         return "none", stopped, rem
     if facts.get("status") != "running":
         return "none", f"status {facts.get('status') or 'unknown'}", rem
     conductor = facts.get("conductor") or {}
-    if not conductor or conductor.get("state") in (None, "ended", "UNKNOWN") \
-            or facts.get("activity") in ("no live Conductor", "UNKNOWN"):
+    if (not conductor or conductor.get("status") != "live"
+            or conductor.get("phase") in (None, "ended", "unknown")):
         return "none", "no live Conductor", rem
-    if (facts.get("last_active") or 0) < now - ACTIVE_WITHIN_S:
+    if (facts.get("last_active") or 0) < now - ACTIVE_WITHIN_S and not facts.get("active_qualifying"):
         return "none", "no work in the last 30 minutes", rem
     timing = pass_timing(st, facts, now)
     if timing["state"] != "due":
         return "none", f"{timing['state']}: {timing['why']}", rem
+    if facts.get("allocator") is None:
+        return "none", ("allocator authority unreadable: "
+                        + str(facts.get("allocator_error") or "unknown coverage")), rem
     due = timing["due_at"]
     if now < due + GRACE_S:
         return "none", f"due {_iso(due)}, inside the 30-minute grace", rem
@@ -1600,19 +1997,19 @@ class _Lock:
 
 # @beacon[
 #   id=oc-optimizer@sweep,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer sweep [--dry-run], the oc-optimizer.timer's job every 30 minutes: for each program Program Core reads as running, the doorbell's decision (doorbell: a program done, halted or sealed by its own record is never rung and never counted active), then for one it would ring a check of its recorded allocator line (a pause, halt, stop or lines 0 rings nothing); rings the Conductor with one steer labelled Wall-clock doorbell (ring_conductor) or tells the inbox once (tell_inbox), recording each send in the program's state file; then starts the once-over (fleet) when two or more programs are active and the last once-over is six hours old, unless --no-fleet (the installed unit passes it until the once-over can start on the ladder's room check). Starts nothing inside a program; does nothing while the tripwire's halt stands; one sweep at a time (a lock). --dry-run decides and sends nothing.,
+#   comment=oc.sh optimizer sweep [--dry-run], the oc-optimizer.timer's job every 30 minutes: for each program Room.programs(running=True) lists, the doorbell's decision (a program done, halted or sealed by its own record is never rung and never counted active) from Room's work_facts and clock_passes, then its Room.allocator pause (paused/stopped/halted or 0 lines rings nothing); rings the Conductor with one steer labelled Wall-clock doorbell (ring_conductor) or tells the inbox once (tell_inbox), recording each send through mutate_state; then starts the once-over (fleet) when two or more programs are active and the last once-over is six hours old, unless --no-fleet. Starts nothing inside a program; does nothing while the tripwire's halt stands; one sweep at a time (a lock). --dry-run decides and sends nothing.,
 # ]
 def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=None, start_fleet=None,
-          lines=None, no_fleet: bool = False) -> dict:
+          no_fleet: bool = False) -> dict:
     """→ {state: swept · halted · busy, programs: [{program, action, why, sent}], fleet: {...} | None}. `ring`,
-    `inbox`, `start_fleet` and `lines` (tests) stand in for ring_conductor, tell_inbox, fleet and allocator_line.
-    `no_fleet`: the doorbell only; the once-over is never started (its row says so)."""
+    `inbox` and `start_fleet` (tests) stand in for ring_conductor, tell_inbox and fleet. `no_fleet`: the doorbell only;
+    the once-over is never started (its row says so)."""
     now = _now() if now is None else now
     if halt := halted():
         return {"state": "halted", "why": f"{halt}: the doorbell rings nothing while it stands", "programs": []}
-    ring, inbox, lines = ring or ring_conductor, inbox or tell_inbox, lines or allocator_line
+    ring, inbox = ring or ring_conductor, inbox or tell_inbox
     with _Lock(STATE / "sweep.lock") as lock:
         if not lock.held:
             return {"state": "busy", "why": "another sweep is running", "programs": []}
@@ -1620,13 +2017,14 @@ def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=N
         rows, active = [], []
         for program in programs:
             st = load_state(program)
-            facts = program_facts(program, known=pass_sessions(st))
-            if facts.get("status") == "running" and (facts.get("last_active") or 0) >= now - ACTIVE_WITHIN_S \
-                    and facts.get("conductor") and not finished_reason(facts):
+            facts = program_facts(program)
+            if (facts.get("status") == "running"
+                    and (facts.get("active_qualifying") or (facts.get("last_active") or 0) >= now - ACTIVE_WITHIN_S)
+                    and facts.get("conductor") and not finished_reason(facts)):
                 active.append(program)
             action, why, rem = doorbell(st, facts, now)
             row = {"program": program, "name": facts.get("name"), "action": action, "why": why, "sent": None}
-            if action != "none" and (pause := paused_by_line(lines(program)[0])):
+            if action != "none" and (pause := paused_by_line(facts.get("allocator"))):
                 row.update(action="none", why=f"{pause}: no reminder while it holds")
             elif action != "none" and not dry_run:
                 timing = pass_timing(st, facts, now)
@@ -1634,12 +2032,17 @@ def sweep(now: float | None = None, *, dry_run: bool = False, ring=None, inbox=N
                               else inbox(inbox_text(program, facts.get("name"), rem)))
                 row["sent"] = {"code": code, "said": said}
                 if code == 0:
-                    if action == "ring":
-                        rem = {**rem, "sent": [*(rem.get("sent") or []), now]}
-                    else:
-                        rem = {**rem, "inbox": now}
-                    st["reminders"] = rem
-                    save_state(program, st)
+                    def remember(state, action=action, rem=rem):
+                        current = state.get("reminders") if isinstance(state.get("reminders"), dict) else {}
+                        base = current if current.get("due") == rem.get("due") else rem
+                        if action == "ring":
+                            state["reminders"] = {**base, "due": rem.get("due"),
+                                                  "sent": [*(base.get("sent") or []), now],
+                                                  "inbox": base.get("inbox")}
+                        else:
+                            state["reminders"] = {**base, "due": rem.get("due"), "inbox": now}
+                        return state
+                    mutate_state(program, remember)
             rows.append(row)
         fleet_row = None
         last = fleet_newest()
@@ -1724,14 +2127,18 @@ def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: 
 
 
 def _fleet_busy(session: str) -> bool:
-    """Whether the previous pass is still occupied: the native host owner (released only for a pass that provably
-    never ran, as native_pass reads it), otherwise Program Core."""
+    """Whether the previous once-over still works, from Room's fresh session projection: starting/open with a live
+    phase. No host adapter and no second liveness oracle."""
     def ask() -> bool:
-        if native := native_pass(session):
-            return native["occupied"]
-        import oc_meta
-        view = oc_meta.open_meta().sessions([session], fresh=True).get(session)
-        return bool(view and view.state.value in RUNNING_STATES)
+        import session_card
+        from engine.room import Room
+        room = Room.open()
+        try:
+            answer = room.session(session, fresh=True)
+        finally:
+            room.store.close()
+        data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+        return data.get("state") in ("starting", "open") and data.get("phase") in session_card.LIVE_PHASES
     return _bounded(ask, META_READ_S)
 
 
@@ -1942,7 +2349,8 @@ def cmd_sweep(*, dry_run: bool = False, as_json: bool = False, no_fleet: bool = 
 
 def _since_default(program: str) -> int | None:
     """The digest's default --since: the last pass's start in the state file, else None (the first worker's)."""
-    at = (load_state(program).get("last_start") or {}).get("at")
+    start = _start_state(load_state(program).get("last_start"))
+    at = start.get("at") if start else None
     return int(at * 1000) if at else None
 
 
@@ -1998,6 +2406,11 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--out", help="write digest.md/digest.json into this folder instead of the state folder")
     d.add_argument("--json", action="store_true", help="print the digest's JSON instead of its path")
     d.add_argument("--no-cache", action="store_true", help="read every message again (telemetry's cache untouched)")
+    bk = sub.add_parser("backfill-state", help="one-time idempotent wallclock-state/2 seed for running programs that "
+                                               "lack a state file (Room's clock passes + the hot list header)")
+    bk.add_argument("--apply", action="store_true", help="write the seeded files (default: dry run)")
+    bk.add_argument("--dry-run", action="store_true", help="read and print only (the default)")
+    bk.add_argument("--program", action="append", help='limit to this program handle (repeatable), e.g. "[ap:P]"')
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -2023,6 +2436,11 @@ def main(argv: list[str] | None = None) -> int:
         return int(result.get("code") or 0)
     if args.verb == "install":
         return install(dry_run=args.dry_run)
+    if args.verb == "backfill-state":
+        if args.apply and args.dry_run:
+            ap.error("choose --apply or --dry-run, not both")
+        return cmd_backfill(dry_run=not args.apply,
+                            programs=[_handle(p) for p in args.program] if args.program else None)
     import oc_telemetry as T
     try:
         since = T.iso_to_ms(args.since) if args.since else _since_default(_handle(args.program))
