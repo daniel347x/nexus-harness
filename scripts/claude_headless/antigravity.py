@@ -4636,24 +4636,42 @@ class Runtime:
         for (body,) in rows:
             self.reconstruct(json.loads(body), startup=True)
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime._warm_backfill_slice,
+    #   slice_labels=opc-neon-host,opc-host-store,
+    #   kind=ast,
+    #   comment=Reuse the bounded startup warm-list walk to mark only gone executions whose stored release is missing from an otherwise published card. The existing publisher repairs that cache; no lifecycle state changes or second historical scan.,
+    # ]
     def _warm_backfill_slice(self, *, budget_s=0.015):
-        """Fill warm['ended'] and warm['pipe'] from stored gone executions in <= 20 ms slices (P2 H3.3)."""
+        """Fill warm lists and repair omitted release publication in the existing <= 20 ms, 64-row slices."""
         if self._warm_done:
             return 0
         started = time.monotonic()
         added = 0
         while True:
             rows = self.store.db.execute(
-                "SELECT host_uuid, json_extract(body,'$.owner'), json_extract(body,'$.channels') IS NULL "
-                "FROM agy_records "
-                "WHERE kind='execution' AND record_key='' AND host_uuid>? "
-                "ORDER BY host_uuid LIMIT 64",
+                "SELECT e.host_uuid, json_extract(e.body,'$.owner'), json_extract(e.body,'$.channels') IS NULL, "
+                "json_type(e.body,'$.release')='object' "
+                "AND COALESCE(json_type(c.body,'$.card1.release'),'null')!='object' "
+                "AND b.card=1 AND b.forgotten=0 "
+                "FROM agy_records e LEFT JOIN agy_cards c ON c.host_uuid=e.host_uuid "
+                "LEFT JOIN agy_backfill b ON b.host_uuid=e.host_uuid "
+                "WHERE e.kind='execution' AND e.record_key='' AND e.host_uuid>? "
+                "ORDER BY e.host_uuid LIMIT 64",
                 (self._warm_cursor,),
             ).fetchall()
             if not rows:
                 self._warm_done = True
                 break
-            for sid, owner, is_pipe in rows:
+            republish = [sid for sid, owner, is_pipe, missing_release in rows if owner == 'gone' and missing_release]
+            if republish:
+                with self.store.deferred(), self.store.batch():
+                    self.store.db.executemany(
+                        "UPDATE agy_backfill SET card=0 WHERE host_uuid=? AND forgotten=0",
+                        [(sid,) for sid in republish])
+                for sid in republish:
+                    self.card_mark(sid)
+            for sid, owner, is_pipe, missing_release in rows:
                 self._warm_cursor = sid
                 if owner != 'gone':
                     continue
@@ -5064,7 +5082,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.backfill_tick,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Each lifecycle tick: start publishing at most one persistently marked card (newest write first), and take one bounded step of the kept order: a stray-epoch sweep batch (at start it also finds interrupted builds), or the next step of the one build under way (Store.agy_order_rebuild, at most 500 rows), or a new build for the newest unordered execution. Every card and every order plan or large catch-up is computed in a worker thread over a read-only connection; the loop writes.,
+    #   comment=Each lifecycle tick: reuse the bounded warm slice to mark omitted release fields, publish at most one persistently marked card, and take one bounded kept-order step. Card and order computation stays off the loop; only existing cache markers and publications are written here.,
     # ]
     def backfill_tick(self):
         """One execution at a time (§6 R2, R3) plus a 20 ms warm-list backfill slice (P2 H3.3): its card, or its

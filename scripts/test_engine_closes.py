@@ -1200,3 +1200,78 @@ def test_joined_opencode_retirement_uses_real_http_delete_and_preserves_calling_
         peer.server_close()
         thread.join()
         store.close()
+
+
+def test_joined_upgrade_restages_a_finished_claude_cached_release_without_another_close_rpc(
+        tmp_path, monkeypatch, mode):
+    """A producer upgrade must reach unchanged historical cards, not only freshly written records."""
+    mode("group")
+    async def scenario():
+        import json
+        from claude_headless.catalog import cards, rules, schema
+        from engine.meta import _claude_row
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, "cached finished worker")
+            session.process.terminate()
+            await until(lambda: session.record.get("release", {}).get("released_at") is not None)
+            await until(lambda: not host.catalog.has_work() and all(t.done() for t in host.close_tasks.values()))
+            stored = host.store.db.execute("SELECT card FROM cards WHERE sid=?", (session.sid,)).fetchone()
+            body = json.loads(stored[0])
+            assert body["card1"]["release"]["released_at"] is not None
+            body["card1"].pop("release")
+            with host.store.deferred(), host.store.batch():
+                host.store.db.execute("UPDATE cards SET card=? WHERE sid=?", (json.dumps(body), session.sid))
+                schema.meta_set(host.store.db, "rules_version", f"{rules.RULES_VERSION}.3")
+        async with hosted(tmp_path) as restarted:
+            await until(lambda: not restarted.catalog.has_work())
+            cursor = restarted.store.db.execute(
+                "SELECT c.*,s.rowid AS session_rowid FROM cards c JOIN sessions s ON s.sid=c.sid WHERE c.sid=?",
+                (session.sid,))
+            snapshot = dict(zip([column[0] for column in cursor.description], cursor.fetchone()))
+            assert json.loads(snapshot["card"])["card1"]["release"]["released_at"] is not None
+            assert schema.meta_get(restarted.store.db, "rules_version") == cards.DERIVATION
+            row = _claude_row(snapshot)
+            async with joined(restarted, monkeypatch, [row]) as (store, meta, close, door, room):
+                admit(close, session.record["execution_id"])
+                report = await joined_pass(restarted, close)
+                assert report["dispatched"] == 0 and not close._pending
+                assert for_session(store, session.record["execution_id"])[0]["state"] == "released"
+    asyncio.run(scenario())
+
+
+def test_joined_upgrade_republishes_a_finished_neon_cached_release_in_the_existing_warm_slice(
+        tmp_path, monkeypatch, mode):
+    mode("group")
+    async def scenario():
+        from claude_headless import agy_reads, close_task
+        from engine.meta import _antigravity_row
+        from test_neon_close_task import native
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            session, _ = native(host.antigravity, monkeypatch, tmp_path)
+            host.syncer = sync
+            (tmp_path / "owner.lock").touch()
+            session.process.exit()
+            await close_task.terminal(host.antigravity, session)
+            await until(lambda: not host.antigravity.card_tasks and not host.antigravity.cards_woken)
+            record = host.store.agy_get("execution", session.sid)
+            body = agy_reads.card_body(agy_reads.StoredRecords(host.store.db), record)
+            assert body["card1"]["release"]["released_at"] is not None
+            body["card1"].pop("release")
+            version, _ = agy_reads.version_of(host.store.db, session.sid)
+            assert host.antigravity.store_card(session.sid, version, body)
+        async with hosted(tmp_path) as restarted:
+            runtime = restarted.antigravity
+            await until(lambda: runtime._warm_done and not runtime.card_tasks and not runtime.cards_woken)
+            version, body = agy_reads.stored_card(restarted.store.db, session.sid)
+            assert body["card1"]["release"]["released_at"] is not None
+            assert restarted.store.agy_get("execution", session.sid)["owner"] == "gone"
+            row = _antigravity_row({**body, "id": session.record["execution_id"],
+                                    "version": version, "card_version": version, "card_pending": False})
+            async with joined(restarted, monkeypatch, [row]) as (store, meta, close, door, room):
+                admit(close, session.record["execution_id"])
+                report = await joined_pass(restarted, close)
+                assert report["dispatched"] == 0 and not close._pending
+                assert for_session(store, session.record["execution_id"])[0]["state"] == "released"
+    asyncio.run(scenario())
