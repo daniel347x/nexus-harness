@@ -21,8 +21,9 @@
 #   OC_CHROME_TIMEOUT           seconds before the run is killed (default 30; timeout --kill-after=5)
 #   OC_CHROME_TMPROOT           parent of the private tree (default /tmp; a test gives it its own root)
 #
-# A caller's own --user-data-dir is dropped: the run is always confined to $P (its profile, XDG homes and every
-# SQLite database inside), and $P is always removed. Exit status is the browser's own (124 = OC_CHROME_TIMEOUT
+# A caller's own --user-data-dir keeps its place in the command line, but this wrapper's --user-data-dir="$P/profile"
+# goes last and Chrome takes the last one, so the run is always confined to $P (its profile, XDG homes and every
+# SQLite database inside) and $P is always removed. Exit status is the browser's own (124 = OC_CHROME_TIMEOUT
 # expired, 137 = it had to be SIGKILLed, 130/143 = this wrapper was interrupted).
 set -euo pipefail
 
@@ -74,8 +75,7 @@ find_full_chrome() {
   return 1
 }
 
-# --full-chrome is this script's own switch, never Chrome's; so is --print-browser, which only reports the choice. A
-# caller's own --user-data-dir is dropped: the run is always confined to this wrapper's private tree.
+# --full-chrome is this script's own switch, never Chrome's; so is --print-browser, which only reports the choice.
 want_full=0
 headless_flag=0
 print_browser=0
@@ -84,7 +84,6 @@ for arg in "$@"; do
   case "$arg" in
     --full-chrome) want_full=1 ;;
     --print-browser) print_browser=1 ;;
-    --user-data-dir|--user-data-dir=*) ;;
     --headless|--headless=*|--headless-shell) headless_flag=1; args+=("$arg") ;;
     *) args+=("$arg") ;;
   esac
@@ -111,7 +110,7 @@ fi
 [ -x "$browser" ] || die "not executable: $browser (set OC_CHROME_BIN, or OC_CHROME_HEADLESS_SHELL / OC_CHROME_FULL_CHROME)"
 if [ "$print_browser" -eq 1 ]; then printf 'browser=%s\n' "$browser"; exit 0; fi
 
-# One delete target for this whole run, and the profile path that names exactly this run's browser processes. It
+# One delete target for this whole run, and the profile path that names exactly this run's browser processes. Ours
 # goes last on the command line, so Chrome takes it and never a path a caller named.
 P="$(mktemp -d "${OC_CHROME_TMPROOT:-/tmp}/oc-chrome-XXXXXX")"
 mkdir -p -- "$P/config" "$P/cache" "$P/data" "$P/state" "$P/profile"
@@ -168,12 +167,13 @@ trap 'cleanup 130' INT
 trap 'cleanup 143' TERM
 
 status=0
+# --user-data-dir="$P/profile" comes last on purpose: Chrome takes the last one, so this run is always confined to $P.
 if [ "$wants_headless_shell" -eq 0 ] && [ "$headless_flag" -eq 0 ] && [ "${browser##*/}" != "chrome-headless-shell" ]; then
   timeout --kill-after=5 "${OC_CHROME_TIMEOUT:-30}" "$browser" --headless=new \
-    --user-data-dir="$profile" "${args[@]}" &
+    "${args[@]}" --user-data-dir="$profile" &
 else
   timeout --kill-after=5 "${OC_CHROME_TIMEOUT:-30}" "$browser" \
-    --user-data-dir="$profile" "${args[@]}" &
+    "${args[@]}" --user-data-dir="$profile" &
 fi
 child=$!
 wait "$child" || status=$?
