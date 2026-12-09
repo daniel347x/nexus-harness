@@ -253,7 +253,7 @@ def test_L06_unknown_room_lifecycle_stays_visible_but_never_becomes_live_or_idle
     assert sid in {row["executionId"] for row in rows}, "L06: unknown liveness must not hide a readable inventory row"
     evidence = evidence_rows(rig)["claude:" + sid]
     assert evidence["live"] is False, "L06: native enrichment overrode Room's unknown lifecycle"
-    card = facade.claude_list.card_for(sid)
+    card, _ = facade.claude_list.card_for(sid)
     assert isinstance(card, dict) and session_card.phase(card) == "unknown"
 
 
