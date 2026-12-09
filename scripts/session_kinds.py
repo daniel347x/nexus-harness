@@ -5,17 +5,23 @@ No runtime, engine, or third-party dependency is needed to read this catalog.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 import re
 import tomllib
+from types import MappingProxyType
 
 from session_card import LIFETIME_CLASSES
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "session_kinds.toml"
+# The default path is a git-tracked regular file, never a live-retargeted symlink: resolving it once at import
+# keeps the /mnt/e 9P path walk off every read while the stat key still reloads a live edit.
+_DEFAULT_RAW = DEFAULT_PATH
+_DEFAULT_RESOLVED = DEFAULT_PATH.resolve()
 TRAITS = ("is_conductor", "is_manager", "is_work", "is_seat", "is_fork")
-_cache: tuple[tuple[Path, int, int], dict[str, SessionKind]] | None = None
+_cache: tuple[tuple[Path, int, int], Mapping[str, SessionKind]] | None = None
 
 
 class UnknownSessionKind(KeyError):
@@ -78,24 +84,38 @@ def _parse_and_validate(path: Path) -> dict[str, SessionKind]:
     return result
 
 
-def _load(path: Path | None = None) -> dict[str, SessionKind]:
+def _load(path: Path | None = None) -> Mapping[str, SessionKind]:
     global _cache
-    resolved = Path(path if path is not None else DEFAULT_PATH).resolve()
+    if path is None and Path(DEFAULT_PATH) == _DEFAULT_RAW:
+        resolved = _DEFAULT_RESOLVED
+    else:
+        resolved = Path(path if path is not None else DEFAULT_PATH).resolve()
     stat = resolved.stat()
     key = (resolved, stat.st_mtime_ns, stat.st_size)
     cached = _cache
     if cached is not None and cached[0] == key:
         return cached[1]
-    rows = _parse_and_validate(resolved)
+    rows = MappingProxyType(_parse_and_validate(resolved))
     _cache = (key, rows)
     return rows
+
+
+# @beacon[
+#   id=session-kinds@catalog,
+#   slice_labels=opc-session-lifecycle,opc-program-core,
+#   kind=ast,
+#   comment=Return the immutable session-kind catalog over the module's sole cache; a hoisting caller pays one stat for any number of members, and the default path skips resolve() while still reloading on a live edit.,
+# ]
+def catalog(*, path: Path | None = None) -> Mapping[str, SessionKind]:
+    """Return the immutable catalog, sharing the one cache with every other reader."""
+    return _load(path)
 
 
 # @beacon[
 #   id=session-kinds@get_kind,
 #   slice_labels=opc-session-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=Read one validated session kind from the sole TOML registry with a resolved-path mtime-nanoseconds and size cache key; edits reload in the same process without restarting a resident.,
+#   comment=Read one validated session kind from the sole TOML registry; the default path resolves once at import and then pays one stat per read, while an explicit or monkeypatched path resolves fresh, and edits reload in the same process without restarting a resident.,
 # ]
 def get_kind(kind: str, *, path: Path | None = None) -> SessionKind:
     """Return the registered kind, reloading the catalog when its stat key changes."""
@@ -145,15 +165,14 @@ def accounting_owner(kind: str, *, program: str | None = None, standing_role: st
 #   id=session-kinds@has_trait,
 #   slice_labels=opc-session-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=Read one registry-owned kind trait; absent or legacy unknown kinds return false so historical fork compatibility stays explicit at each reader.,
+#   comment=Read one registry-owned kind trait, from a caller's hoisted catalog when given so a per-member loop costs no stat; absent or legacy unknown kinds return false so historical fork compatibility stays explicit at each reader.,
 # ]
-def has_trait(kind: str | None, trait: str, *, path: Path | None = None) -> bool:
-    """Read a declared trait; historical kinds and a missing kind have none."""
+def has_trait(kind: str | None, trait: str, *, path: Path | None = None,
+              catalog: Mapping[str, SessionKind] | None = None) -> bool:
+    """Read a declared trait from the sole registry or a caller's hoisted catalog."""
     if trait not in TRAITS:
         raise ValueError(f"unknown session kind trait: {trait!r}")
     if kind is None:
         return False
-    try:
-        return getattr(get_kind(kind, path=path), trait)
-    except UnknownSessionKind:
-        return False
+    row = (catalog if catalog is not None else _load(path)).get(kind)
+    return False if row is None else bool(getattr(row, trait))

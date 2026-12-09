@@ -267,7 +267,7 @@ CLAUDE_BASE = {'execution_id': CC, 'generation': 1, 'owner': 'host', 'state': 'r
                'pending_message_uuids': [], 'background_tasks': {}, 'labels': {'kind': 'seat', 'quick': True}}
 A2_FACTS = {'primary_turn_cursor': 1, 'native_state_push_cursor': 1, 'background_level_known': True}
 
-# name, record facts, the result on its receipt, card/1's phase, settled, (today's phase, why) or None.
+# name, record facts, its receipt result, card/1 phase, settled, (historical receipt-only difference, why) or None.
 CLAUDE_ROWS = [
     ('U1 running with an open own turn', {'native_session_state': 'running'}, None, 'running', False, None),
     ('U1 idle work, resident owner (never tasked)', {}, None, 'done', False, None),
@@ -292,6 +292,7 @@ CLAUDE_ROWS = [
 
 @pytest.mark.parametrize('name,facts,result,phase,settled,changed', CLAUDE_ROWS, ids=[r[0] for r in CLAUDE_ROWS])
 def test_claude_rows_through_card1_and_today(monkeypatch, name, facts, result, phase, settled, changed):
+    """Compare the writer with today's stored-card reader; receipt-only outcomes stay a separate fact."""
     from claude_headless.settlement import settlement_blockers
     monkeypatch.setattr(oc_claude, '_owned_watches', lambda _: 0)
     monkeypatch.setattr(switchboard, 'owned_watches', lambda _: 0)
@@ -302,6 +303,11 @@ def test_claude_rows_through_card1_and_today(monkeypatch, name, facts, result, p
     receipt = {'message_uuid': MID, 'completed': True, 'results': [result] if result else []}
 
     def call(method, **params):
+        if method == 'session':
+            assert params == {'id': CC, 'fields': 'card'}
+            return {'row': {'id': CC, 'card1': card, 'resident': int(resident), 'version': 1,
+                            'record_rowid': 1, 'session_rowid': 1, 'writer': {'tick_age_ms': 0}},
+                    'store': 'fixture catalog'}
         if method == 'state':
             return copy.deepcopy(record)
         if method == 'receipt':
@@ -310,7 +316,11 @@ def test_claude_rows_through_card1_and_today(monkeypatch, name, facts, result, p
             return []
         raise AssertionError((method, params))
     today = oc_claude._read_turn(CC, host=SimpleNamespace(call=call)).phase
-    assert today == (changed[0] if changed else phase)
+    assert today == phase
+    if changed:
+        # The historical terminal-error difference is still proved, but only an exact input receipt
+        # may supply it; no current-session reader reconstructs a second phase from receipt text.
+        assert seat_turn.turn_end(CC, receipt=receipt).phase == changed[0]
     assert (settlement_blockers(record, require_native=True) == []) is settled
 
 
@@ -357,6 +367,102 @@ def test_session_card_is_pure_standard_library():
     imported |= {node.module.split('.')[0] for node in ast.walk(tree)
                  if isinstance(node, ast.ImportFrom) and node.module}
     assert imported <= {'__future__', 'copy', 'json', 'math', 're'}
+
+
+def test_w1_f1_assessment_groups_and_pure_oracles():
+    assert sc.LIVE_PHASES == frozenset({'starting', 'running', 'waiting', 'recovering'})
+    assert sc.stalled_bound is sc.collection_bound
+    card = neon_card()
+    before = copy.deepcopy(card)
+    result = sc.assess(card, observed_at=10, now=12)
+    assert set(result) == {'identity', 'observation', 'lifecycle', 'work', 'collection', 'diagnostics'}
+    assert result['observation']['as_of'] == 12 and result['observation']['observed_at'] == 10
+    assert result['identity']['native_id'] == card['native_id']
+    assert result['work']['turn_live'] is False
+    assert result['work']['turn_completed'] is True and result['work']['ended_class'] == 'ended'
+    assert result['lifecycle']['process_kept'] is True
+    assert result['work']['settled'] is True
+    assert result['collection']['close_eligibility']['eligible'] is None
+    assert result['collection']['close_eligibility']['code'] == 'clock_not_supplied'
+    assert card == before
+    # No imported clock or I/O capability, and no dynamic access to either.
+    tree = ast.parse(Path(sc.__file__).read_text(encoding='utf-8'))
+    forbidden = {'open', 'exec', 'eval', '__import__', 'time', 'monotonic', 'perf_counter', 'read_text', 'read_bytes'}
+    assert not [n for n in ast.walk(tree) if isinstance(n, ast.Call) and (
+        isinstance(n.func, ast.Name) and n.func.id in forbidden
+        or isinstance(n.func, ast.Attribute) and n.func.attr in forbidden)]
+
+
+def test_w1_f1_assessment_advisory_watch_and_automatic_close():
+    advisory = sc.assess(neon_card(work={'advisories': ['background_level_unknown']}))
+    assert advisory['work']['phase'] == 'done' and advisory['work']['turn_live'] is False
+    assert advisory['work']['settled'] is False
+    assert advisory['work']['settlement_blockers'] == ['advisory:background_level_unknown']
+    assert advisory['collection']['close_eligibility']['code'] == 'advisory'
+    assert advisory['collection']['close_eligibility']['advisory_detail'] == ['background_level_unknown']
+    assert advisory['collection']['collection_bound'] == sc.GRACE['job']
+    assert 'collection_blocked:advisory' in advisory['diagnostics']['codes']
+    assert not any(code.startswith('stalled:') for code in advisory['diagnostics']['codes'])
+    for context in ({'watched_count': 2}, {'watched_count': 2, 'now_mono': 10000, 'boot_id': BOOT}):
+        watched = sc.assess(neon_card(), context=context)
+        assert sc.effective_phase(neon_card(), watched_count=2) == 'waiting'
+        assert watched['work']['phase'] == 'waiting' and watched['work']['turn_live'] is True
+        assert watched['work']['settled'] is False and watched['work']['settlement_blockers'] == ['watched']
+        assert watched['collection']['close_eligibility']['code'] == 'watched'
+    assert sc.assess(neon_card(), context={'now_mono': 10000, 'boot_id': BOOT})[
+        'collection']['close_eligibility']['eligible'] is True
+
+
+@pytest.mark.parametrize('ph,changes', [('starting', {'process': {'state': 'starting'}}),
+                                       ('recovering', {'work': {'recovery': True}})])
+def test_w1_f1_assessment_live_turns(ph, changes):
+    work = sc.assess(neon_card(**changes))['work']
+    assert work['phase'] == ph and work['turn_live'] is True and work['turn_completed'] is False
+    assert work['ended_class'] is None and work['recoverable'] is (ph == 'recovering')
+
+
+@pytest.mark.parametrize('coverage', ['silent', 'not_offered', 'not_indexed', 'unknown', None])
+@pytest.mark.parametrize('writer', [{}, {'stalled': True}, {'behind': True}])
+def test_w1_f1_assessment_unknown_is_not_idle_or_authorized(coverage, writer):
+    if coverage is None and not writer:
+        return
+    card = neon_card()
+    card['writer'] = writer
+    result = sc.assess(card, context={'coverage_state': coverage})
+    assert result['observation']['status'] == 'unknown'
+    assert result['lifecycle']['state'] is None and result['lifecycle']['socket_occupied'] is True
+    assert result['lifecycle']['process_kept'] is None
+    assert result['work']['phase'] == 'unknown' and result['work']['turn_live'] is None
+    assert result['work']['settled'] is None
+    assert result['work']['settlement_blockers'] == ['observation_unknown']
+    assert result['work']['can_receive_now']['ok'] is False
+    assert result['collection']['close_eligibility']['eligible'] is None
+    for flag in writer:
+        assert f'writer_{flag}' in result['diagnostics']['codes']
+
+
+def test_w1_f1_assessment_settlement_parity_and_context_projections():
+    for changes in [{}, *SETTLED_BREAKERS]:
+        card = neon_card(**changes)
+        assert sc.assess(card)['work']['settled'] is sc.settled(card)
+    for bad in (None, {}, {'format': 'card/0'}, {'format': 'card/1', 'work': 'malformed'},
+                {**neon_card(), 'faults': 42}, {**neon_card(), 'holds': 42},
+                {**neon_card(), 'work': {'advisories': 42}}):
+        result = sc.assess(bad)
+        assert result['observation']['status'] == 'unknown' and result['lifecycle']['socket_occupied'] is True
+    ctx = {'landing': {'landed': True, 'attributed_input': 'm1', 'collection_outcome': None},
+           'holder': {'state': 'covering'}, 'accounting_owner': 'standing:inbox',
+           'close_row': {'state': 'release_stuck', 'close_id': 3, 'generation': 2,
+                         'mode': 'automatic', 'decider': {'kind': 'keeper'}, 'release_outstanding': ['pipe'],
+                         'stuck_since': 9}}
+    before = copy.deepcopy(ctx)
+    result = sc.assess(neon_card(), context=ctx)
+    assert result['identity']['accounting_owner'] == 'standing:inbox'
+    assert result['work']['authored_landing'] == ctx['landing']
+    assert result['collection']['release']['state'] == 'release_stuck'
+    assert result['collection']['release']['outstanding'] == ['pipe']
+    assert result['diagnostics']['stuck'] and result['diagnostics']['health'] == ctx['holder']
+    assert ctx == before
 
 
 # ------------------------------------------------------------------------------------------------------ phase (§3.3)

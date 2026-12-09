@@ -219,6 +219,9 @@ class SessionView:
     kind: str | None = None
     recency: float | None = None
     title: str | None = None
+    accounting_owner: str | None = None
+    watched_count: int = 0
+    assessment: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -292,6 +295,9 @@ class ProgramView:
     pause: dict | None = None
     # Optional same-snapshot member details for program(sessions=True); members keeps its legacy session-ID tuple.
     session_views: tuple[SessionView, ...] = ()
+    turn_live: bool | None = None
+    quiet_since: float | None = None
+    active_sessions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

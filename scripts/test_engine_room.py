@@ -114,6 +114,34 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
         return result
 
     monkeypatch.setattr(Store, "reader", classmethod(reader))
+    from engine.seats import tenures, queue, clock
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Room must not call a standing schema admission")
+
+    monkeypatch.setattr(tenures, "ensure", forbidden)
+    monkeypatch.setattr(queue, "ensure", forbidden)
+    monkeypatch.setattr(clock, "ensure", forbidden)
+    import oc_claude_view
+    monkeypatch.setattr(oc_claude_view, "conversation", lambda *args, **kw: {
+        "messages": [], "copy": "live", "label": "fixture conversation", "notes": []})
+
+    def new_questions(room):
+        monkeypatch.setattr(room.meta, "_port", forbidden)
+        room.programs()
+        room.holds(f"program:{P}", session=N, index_only=True)
+        room.holds("role:primary", session=N, index_only=True)
+        room.holds("manager", session=N, index_only=True)  # LG-22: no resolve -> health -> ensure path.
+        room.health()
+        room.sessions(running=True)
+        room.tenures("manager", index_only=True)
+        room.resolve("manager", index_only=True)
+        room.holder("role:primary", index_only=True)
+        room.me(env={"AGY_CONTEXT_EXECUTION_ID": N})
+        room.socket(S, index_only=True)
+        room.changes()
+        room.turns(N)
+
     with Store.open(path) as writer:
         with writer.write("meta"):
             room = Room.open(path)
@@ -122,6 +150,7 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
             assert room.session(N, index_only=True)["data"]["state"] == "closed"
             assert room.program(P, index_only=True)["data"]["holder"]["state"] == "closed"
             assert room.resolve(f"program:{P}", index_only=True)["data"]["state"] == "closed"
+            new_questions(room)
             with pytest.raises(WriteRefused):
                 with room.store.write("meta"):
                     pass
@@ -135,7 +164,15 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
     old_room = Room.open(old)
     assert old_room.session(N, index_only=True)["data"]["state"] == "unknown"
     assert old_room.resolve(f"program:{P}", index_only=True)["data"]["status"] == "unknown"
+    new_questions(old_room)
+    assert old_room.programs()["items"] == []
+    assert old_room.programs()["coverage"]["index"] == "absent"
+    assert old_room.holds("role:primary", session=N, index_only=True)["data"]["ok"] is None
+    assert old_room.holds("manager", session=N, index_only=True)["data"]["ok"] is None
+    assert old_room.health()["data"]["status"] == "unknown"
     old_room.store.close()
+    assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
+                   for s in statements)
 
 
 def test_room_entity_lists_default_twenty_explicit_larger_and_cursor_paging():
@@ -306,7 +343,7 @@ def test_room_changes_sequence_paging_retention_reset_and_no_body():
 
 
 @pytest.mark.parametrize("verb", ["me", "resolve", "program", "holder", "tenures",
-                                  "session", "sessions", "socket", "turns", "changes"])
+                                  "session", "sessions", "socket", "turns", "changes", "programs", "holds", "health"])
 def test_room_cli_all_ten_verbs_dispatch_and_preserve_paging_defaults(verb, capsys):
     import oc_room
     calls = []
@@ -320,12 +357,12 @@ def test_room_cli_all_ten_verbs_dispatch_and_preserve_paging_defaults(verb, caps
             return call
 
     argv = [verb, "--json"]
-    if verb in ("resolve", "program", "holder", "tenures", "session", "socket", "turns"):
+    if verb in ("resolve", "program", "holder", "tenures", "session", "socket", "turns", "holds"):
         argv.insert(1, N if verb in ("session", "turns") else P)
     args = oc_room.parser().parse_args(argv)
     answer = oc_room.dispatch(FakeRoom(), args)
     assert calls[0][0] == verb and answer["ok"]
-    if verb in ("program", "tenures", "sessions", "socket", "turns", "changes"):
+    if verb in ("program", "tenures", "sessions", "socket", "turns", "changes", "programs"):
         assert calls[0][2]["limit"] == (100 if verb == "changes" else 20)
 
 
@@ -525,7 +562,7 @@ def test_wo3_cli_me_fresh_observes_unindexed_phase_change(monkeypatch, capsys):
     assert answer["data"]["phase"] == "running" and answer["data"]["state"] == "open"
 
 
-@pytest.mark.parametrize("verb", ["sessions", "tenures", "changes"])
+@pytest.mark.parametrize("verb", ["sessions", "tenures", "changes", "programs", "health"])
 def test_wo3_cli_indexed_verbs_reject_fresh_with_invalid_argument(verb, monkeypatch, capsys):
     import oc_room
     from engine.room import Room
@@ -601,3 +638,224 @@ def test_wo4_cold_program_members_match_counts_and_preserve_filters_and_paging()
     assert len(room.program(P, sessions=True, state="open")["items"]) == 3
     assert room.program(P, sessions=True, state="unknown")["items"] == []
     assert index.program(store, P) is None and index.sessions(store) == []
+
+
+def test_w1_f1_room_running_includes_starting_and_owned_watches_on_both_paths(monkeypatch):
+    cards = [make_card1(f"ses_{ph}", phase=ph, program=P) for ph in (
+        "starting", "running", "waiting", "recovering", "done", "attention", "unknown", "gone")]
+    watched = make_card1("ses_watched", program=P)
+    cards.append({"id": watched["id"], "program": P, "facts": {"card1": watched, "watched": 1}})
+    store = make_meta_store(sessions=cards, programs=[{"handle": P, "kind": "full"}])
+    room = room_over(store)
+    wanted = {"ses_starting", "ses_running", "ses_waiting", "ses_recovering", "ses_watched"}
+    assert {r["id"] for r in room.sessions(running=True)["items"]} == wanted
+    assert {r["id"] for r in room.program(P, sessions=True, running=True, index_only=True)["items"]} == wanted
+    assert [r["id"] for r in room.sessions(running=True, state="starting")["items"]] == ["ses_starting"]
+    for state in ("closed", "ended", "unknown"):
+        assert room.sessions(running=True, state=state)["items"] == []
+    # Exercise the fresh and include_history selection branches over real same-snapshot Meta views.
+    program_read, session_read = room.meta.program, room.meta.session
+    monkeypatch.setattr(room.meta, "program", lambda handle, **kw: program_read(handle, sessions=True, index_only=True))
+    monkeypatch.setattr(room.meta, "session", lambda sid, **kw: session_read(sid, index_only=True))
+    for kwargs in ({"fresh": True}, {"include_history": True}):
+        assert {r["id"] for r in room.program(P, sessions=True, running=True, **kwargs)["items"]} == wanted
+        assert room.program(P, sessions=True, running=True, state="closed", **kwargs)["items"] == []
+    with store.write("meta") as tx:
+        index.set_silent(tx, "opencode", "fixture outage", now=T0)
+    assert room.sessions(running=True)["items"] == []
+
+
+@pytest.mark.parametrize("owner,where", [("standing:inbox", "metadata"), ("desk", "labels"), ("program:birth", "card")])
+def test_w1_f1_room_session_assessment_reads_birth_attribution(owner, where):
+    card = make_card1("cc-attributed")
+    facts = {"card1": card}
+    if where == "card":
+        card["labels"]["accounting_owner"] = owner
+    else:
+        facts[where] = {"accounting_owner": f" {owner} "}
+    row = {"id": card["id"], "backend": "claude", "facts": facts}
+    data = room_over(make_meta_store(sessions=[row])).session(card["id"], index_only=True)["data"]
+    assert data["program"] is None and data["accounting_owner"] == owner
+    assert data["turn_live"] is False and data["settled"] is True
+    assert data["process_kept"] is True and data["socket_occupied"] is False and data["watched_count"] == 0
+    assert data["assessment"]["identity"]["accounting_owner"] == owner
+
+
+def test_w1_f1_room_programs_filters_execution_bundle_and_keyset_pages():
+    programs, cards = [], []
+    for n in range(25):
+        handle = f"[ap:LIST{n:02d}]"
+        programs.append({"handle": handle, "kind": "full" if n % 2 else "quick", "status": "done"})
+        cards.append(make_card1(f"ses_list{n}", program=handle, phase="running" if n % 3 else "done"))
+    room = room_over(make_meta_store(programs=programs, sessions=cards))
+    first = room.programs()
+    assert len(first["items"]) == 20 and first["has_more"] and first["next_cursor"]
+    second = room.programs(cursor=first["next_cursor"])
+    assert len(second["items"]) == 5 and not second["has_more"]
+    rows = first["items"] + second["items"]
+    assert len({r["program"] for r in rows}) == 25
+    assert rows == sorted(rows, key=lambda r: (r["status"] != "running", r["program"]))
+    for row in rows:
+        assert set(row) == {"program", "name", "kind", "status", "paused", "holder", "turn_live", "quiet_since",
+                            "active_sessions", "open_legs", "counts"}
+        assert row["counts"]["active_sessions"] == len(row["active_sessions"])
+        assert "turn_live" in row["holder"]
+    assert all(r["status"] == "running" for r in room.programs(running=True)["items"])
+    assert all(r["status"] == "done" for r in room.programs(status="done")["items"])
+    assert all(r["kind"] == "quick" for r in room.programs(kind="quick")["items"])
+    assert room.programs(index_only=False)["error"]["code"] == "invalid_argument"
+    assert room.programs(status="invalid")["error"]["code"] == "invalid_argument"
+    assert room.programs(kind="invalid")["error"]["code"] == "invalid_argument"
+    assert room.programs(limit=0)["error"]["code"] == "invalid_argument"
+    assert room.programs(cursor="bad")["error"]["code"] == "invalid_argument"
+
+
+def test_w1_f1_room_programs_sealed_filter_uses_local_seal_reader(monkeypatch):
+    from test_engine_address import wo1_sealed_env, PROG
+    store, _, meta, _, _ = wo1_sealed_env(monkeypatch, state="open", outcome="completed")
+    room = room_over(store, meta=meta)
+    assert room.programs()["items"] == []
+    assert room.programs(include_sealed=True)["items"][0]["status"] == "sealed"
+    assert room.programs(status="sealed")["items"][0]["program"] == PROG
+
+
+@pytest.mark.parametrize("status,records,phase,want", [
+    ("done", {"pause": {"problem": "unread"}}, "running", "UNKNOWN"),
+    ("done", {"pause": {"paused_at": "2026-01-01T00:00:00Z"}}, "running", "paused"),
+    ("done", {"card": {"state": "halted"}}, "waiting", "running"),
+    ("done", {"card": {"state": "halted"}}, None, "halted"),
+    ("seeded", None, None, "running"),
+    ("done", None, None, "done"),
+    (None, None, None, "UNKNOWN"),
+])
+def test_w1_f1_room_programs_status_rows(status, records, phase, want):
+    store = make_meta_store(programs=[{"handle": P, "kind": "quick", "status": status, "records": records}],
+                            sessions=[make_card1(N, phase=phase, program=P)] if phase else [])
+    data = room_over(store).programs()["items"][0]
+    assert data["status"] == want
+    assert data["paused"] is (want == "paused")
+
+
+def test_w1_f1_room_holds_program_active_retired_unknown_and_sealed(monkeypatch):
+    from oc_room import exit_code
+    store = conductor_store()
+    with store.write("meta") as tx:
+        index.put_tenures(tx, P, [{"number": 2, "session": C}, {"number": 3, "session": N}])
+    room = room_over(store)
+    assert room.holds(f"program:{P}", session=N, index_only=True)["data"]["ok"] is True
+    retired = room.holds(P, session=C, index_only=True)
+    assert retired["data"]["ok"] is False and retired["data"]["ended_reason"] == "handed_over"
+    assert retired["data"]["refusal"] == f"You are retired: Conductor -003 holds {P}; end your turn."
+    assert retired["ok"] is True and retired["error"] is None and exit_code(retired) == 0
+    with store.write("meta") as tx:
+        index.set_silent(tx, "antigravity", "fixture outage", now=T0)
+    unknown = room.holds(P, session=N, index_only=True)
+    assert unknown["data"]["ok"] is None and unknown["error"]["code"] == "unknown_coverage"
+    assert exit_code(unknown) == 5
+    from test_engine_address import wo1_sealed_env, PROG, COND1
+    store, _, meta, _, _ = wo1_sealed_env(monkeypatch, state="open", outcome="completed")
+    sealed = room_over(store, meta=meta).holds(PROG, session=COND1, index_only=True)
+    assert sealed["data"]["ok"] is False and sealed["data"]["ended_reason"] == "sealed"
+    assert exit_code(sealed) == 0
+
+
+def test_w1_f1_room_holds_standing_elected_manager_and_unreadable_store(monkeypatch):
+    store = make_meta_store(sessions=[make_card1(N)], seats_tenures=[
+        {"role": "inbox", "number": 1, "session": C, "ended_at": T0 - 10, "ending": "handover"},
+        {"role": "inbox", "number": 2, "session": N}])
+    room = room_over(store)
+    for scope, role in (("", "inbox"), ("role:inbox", "conductor"), ("watch", "conductor"), ("manager", "conductor")):
+        assert room.holds(scope, session=N, role=role, index_only=True)["data"]["ok"] is True
+    retired = room.holds("inbox", session=C, index_only=True)
+    assert retired["data"]["ok"] is False and retired["data"]["ended_reason"] == "handover"
+    assert retired["data"]["refusal"] == "You are retired: Fixture holder holds the inbox; end your turn."
+    for key in ("CC_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    assert room.holds(P)["error"]["code"] == "invalid_argument"
+    assert room.holds(P, session=N, fresh=True, index_only=True)["error"]["code"] == "invalid_argument"
+    store.close()
+    unread = room.holds(P, session=N, index_only=True)
+    assert unread["data"]["ok"] is None and unread["error"]["code"] == "unknown_coverage"
+
+
+def _w1_f1_health_room(*, duties=(), phase="done", heartbeat=T0, started=T0 - 10000, how="held"):
+    from engine.room import Room
+    from engine.seats import Seats, queue
+    from engine.seats.roles import Role, Roles
+    store = make_meta_store(sessions=[make_card1(N, phase=phase)], heartbeat_at=heartbeat,
+                            seats_tenures=[{"role": "watch", "session": N, "started_at": started}])
+    queue.ensure(store)
+    roles = Roles({"watch": Role("watch", how, duties=tuple(duties), grace=30)})
+    return Room.over(store, seats=Seats(store, roles=roles),
+                     meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+
+
+@pytest.mark.parametrize("beat", [None, T0 - 301])
+def test_w1_f1_room_health_missing_or_stale_keeper_is_unknown(beat):
+    room = _w1_f1_health_room(heartbeat=beat)
+    health = room.health()["data"]
+    assert health["status"] == "unknown" and health["keeper"]["stale"]
+    assert all(r["state"] == "unknown" for r in health["roles"].values())
+
+
+@pytest.mark.parametrize("phase,state,kind,status", [
+    ("done", "covering", None, "ok"), ("gone", "overdue", "holder_gone", "degraded"),
+    ("unknown", "unknown", None, "unknown")])
+def test_w1_f1_room_health_holder_liveness_and_stub(phase, state, kind, status):
+    health = _w1_f1_health_room(phase=phase).health()["data"]
+    assert health["status"] == status
+    role = health["roles"]["watch"]
+    assert role["state"] == state and role["overdue_kind"] == kind and role["holder_exists"]
+    assert role["resumable_holder"] is (True if phase == "done" else False if phase == "gone" else None)
+    assert health["watch_backlog"] == {"items_open": 0, "oldest_item_s": None}
+    assert health["closes"] == {
+        "populated_by": "w1-f1-stub", "closes_in_flight": {"claude": 0, "neon": 0, "opencode": 0},
+        "close_stuck": [], "release_stuck": [], "host_durability": {"status": "not_populated", "unhealthy": []}}
+
+
+@pytest.mark.parametrize("kind", ["wake", "nudge", "batch"])
+def test_w1_f1_room_health_late_duty_is_not_holder_gone(kind):
+    from engine.seats.roles import Duty
+    duty = Duty("check", kind, every=100, after=100)
+    room = _w1_f1_health_room(duties=[duty])
+    with room.store.write("seats") as tx:
+        if kind in ("wake", "batch"):
+            tx.execute("INSERT INTO seats_duties(role,duty,due_at) VALUES ('watch',?,?)",
+                       ("check" if kind == "wake" else "batch", T0 - 601))
+        else:
+            body = {"n": 1, "state": "new", "at": T0 - 101, "item": {"raised_at": T0 - 101}}
+            tx.execute("INSERT INTO seats_items(role,n,state,at,body) VALUES ('watch',1,'new',?,?)",
+                       (T0 - 101, json.dumps(body)))
+    result = room.health()["data"]
+    assert result["status"] == "degraded" and result["roles"]["watch"]["state"] == "overdue"
+    assert result["roles"]["watch"]["overdue_kind"] == "duty_late"
+    assert result["roles"]["watch"]["resumable_holder"] is True
+
+
+def test_w1_f1_room_health_missing_due_unknown_and_non_gating_watch_backlog():
+    from types import SimpleNamespace
+    from engine.seats.roles import Duty
+    room = _w1_f1_health_room(duties=[Duty("check", "wake", every=100)])
+    assert room.health()["data"]["roles"]["watch"]["state"] == "unknown"
+    nongating = SimpleNamespace(name="items", kind="nudge", after=10, gates_coverage=False)
+    room = _w1_f1_health_room(duties=[nongating])
+    with room.store.write("seats") as tx:
+        body = {"n": 1, "state": "new", "at": T0 - 100, "item": {"raised_at": T0 - 100}}
+        tx.execute("INSERT INTO seats_items(role,n,state,at,body) VALUES ('watch',1,'new',?,?)",
+                   (T0 - 100, json.dumps(body)))
+    result = room.health()["data"]
+    assert result["status"] == "ok" and result["roles"]["watch"]["state"] == "covering"
+    assert result["watch_backlog"] == {"items_open": 1, "oldest_item_s": 100}
+    with room.store.write("engine") as tx:
+        tx.execute("UPDATE engine_heartbeat SET errors=?", (json.dumps({"fixture step": "unread"}),))
+    assert room.health()["data"]["status"] == "degraded"
+
+
+def test_w1_f1_cli_program_running_and_health_payload_exits():
+    import oc_room
+    room = room_over(conductor_store())
+    args = oc_room.parser().parse_args(["program", P, "--sessions", "--running", "--index-only"])
+    assert oc_room.dispatch(room, args)["items"] == []
+    for status, code in (("unknown", 5), ("degraded", 0), ("ok", 0)):
+        answer = room._answer(data={"status": status})
+        assert oc_room.exit_code(answer) == code

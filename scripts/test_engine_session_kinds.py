@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -543,3 +543,85 @@ def test_every_literal_vocab_start_kind_is_registered_and_no_ambiguous_fork_rema
                             violations.append(f"{path.relative_to(ROOT)}:{node.lineno}: {kind.value!r}")
     assert checked > 20
     assert not violations, "\n".join(violations)
+
+
+def _path_call_counts(monkeypatch):
+    """Count Path.resolve()/Path.stat() calls so the /mnt/e 9P cost stays a measured contract."""
+    counts = {"resolve": 0, "stat": 0}
+    resolve, stat = Path.resolve, Path.stat
+
+    def counting_resolve(self, *args, **kwargs):
+        counts["resolve"] += 1
+        return resolve(self, *args, **kwargs)
+
+    def counting_stat(self, *args, **kwargs):
+        counts["stat"] += 1
+        return stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", counting_resolve)
+    monkeypatch.setattr(Path, "stat", counting_stat)
+    return counts
+
+
+def test_catalog_is_one_immutable_mappingproxy_over_the_single_cache(tmp_path):
+    sk = registry()
+    path = catalog(tmp_path)
+    first = sk.catalog(path=path)
+    assert isinstance(first, MappingProxyType)
+    assert sk._cache[1] is first
+    with pytest.raises(TypeError):
+        first["witness_trial"] = None
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('\n[kinds.witness_trial]\nlifetime_class = "job"\naccounting_owner = "witness"\n'
+                     'description = "A temporary witness kind."\n')
+    second = sk.catalog(path=path)
+    assert second is not first and "witness_trial" in second
+    assert sk._cache[1] is second
+    with pytest.raises(TypeError):
+        second["witness_trial"] = None
+
+
+def test_default_path_catalog_skips_resolve_and_takes_one_stat(monkeypatch):
+    sk = registry()
+    warm = sk.catalog()
+    counts = _path_call_counts(monkeypatch)
+    assert sk.catalog() is warm
+    assert counts == {"resolve": 0, "stat": 1}
+
+
+def test_explicit_and_monkeypatched_paths_resolve_fresh(monkeypatch, tmp_path):
+    sk = registry()
+    path = catalog(tmp_path)
+    counts = _path_call_counts(monkeypatch)
+    sk.catalog(path=path)
+    assert counts["resolve"] >= 1 and counts["stat"] >= 1
+    counts.update(resolve=0, stat=0)
+    monkeypatch.setattr(sk, "DEFAULT_PATH", path)
+    sk.catalog()
+    assert counts["resolve"] >= 1 and counts["stat"] >= 1
+
+
+def test_has_trait_with_a_hoisted_catalog_takes_no_stat(monkeypatch):
+    sk = registry()
+    hoisted = sk.catalog()
+    counts = _path_call_counts(monkeypatch)
+    assert sk.has_trait("seat", "is_seat", catalog=hoisted) is True
+    assert sk.has_trait("conductor", "is_work", catalog=hoisted) is False
+    assert sk.has_trait(None, "is_work", catalog=hoisted) is False
+    assert sk.has_trait("legacy-fork", "is_work", catalog=hoisted) is False
+    assert counts == {"resolve": 0, "stat": 0}
+    with pytest.raises(ValueError):
+        sk.has_trait("seat", "not_a_trait", catalog=hoisted)
+
+
+@pytest.mark.parametrize("members,stats", [(0, 0), (20, 1)])
+def test_rules_worked_at_pays_zero_stats_when_empty_and_one_for_any_member_count(monkeypatch, members, stats):
+    from engine.meta import rules
+    sk = registry()
+    sk.catalog()  # warm the sole cache and the deferred oc_stamp import before counting
+    rows = [{"created": 100.0 + n,
+             "facts": {"metadata": {"kind": "probe", "program": "[ap:PROG01]"}}}
+            for n in range(members)]
+    counts = _path_call_counts(monkeypatch)
+    assert rules.worked_at([], rows, "[ap:PROG01]") is None
+    assert counts == {"resolve": 0, "stat": stats}

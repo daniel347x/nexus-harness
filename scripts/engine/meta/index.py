@@ -157,6 +157,7 @@ def session_cursor(row) -> str:
 def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None, phase=None,
              parents=None, state=None, lifetime_class=None, kind=None, backend=None, limit=None,
              cursor=None) -> list[dict]:
+    """Read indexed sessions; state accepts a scalar or a sequence, with unchanged keyset paging."""
     where, args = [], []
     if phase is not None:
         where.append("phase=?")
@@ -179,7 +180,15 @@ def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=N
     if socket is not None:
         where.append("socket=?")
         args.append(socket_handle(socket))
-    for column, value in (("state", state), ("lifetime_class", lifetime_class), ("kind", kind), ("backend", backend)):
+    if isinstance(state, (tuple, list)):
+        if not state:
+            return []
+        where.append(f"state IN ({','.join('?' for _ in state)})")
+        args.extend(state)
+    elif state is not None:
+        where.append("state=?")
+        args.append(state)
+    for column, value in (("lifetime_class", lifetime_class), ("kind", kind), ("backend", backend)):
         if value is not None:
             where.append(f"{column}=?")
             args.append(value)

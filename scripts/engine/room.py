@@ -17,6 +17,9 @@ from .meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, calling_sess
 from .meta.views import coverage_state, format_coverage
 from .seats import Seats, ResolveStatus
 from .seats.address import _page_key
+from .seats.health import LATE_AFTER, STALE_AFTER
+from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
+from .seats.tenures import Hold, Tenure
 from .store import Store, StoreError
 
 
@@ -82,20 +85,47 @@ def _uncursor(kind, value):
 
 
 def _session_data(view):
+    assessment = view.assessment or {}
+    work, lifecycle = assessment.get("work") or {}, assessment.get("lifecycle") or {}
     return {"id": view.id, "backend": view.backend, "program": view.program, "socket": view.socket,
             "parent": view.parent, "kind": view.kind, "role": view.role, "lifetime_class": view.lifetime_class,
             "state": view.lifecycle_state or "unknown", "phase": view.phase,
             "state_at": view.state_at, "state_source": view.state_source,
             "closed_at": view.closed_at, "ended_at": view.ended_at, "end_reason": view.end_reason,
             "decider": view.decider, "created": view.started, "recency": view.recency, "title": view.title,
-            "problems": list(view.problems)}
+            "problems": list(view.problems), "accounting_owner": view.accounting_owner,
+            "turn_live": work.get("turn_live"), "settled": work.get("settled"),
+            "process_kept": lifecycle.get("process_kept"), "socket_occupied": lifecycle.get("socket_occupied", True),
+            "watched_count": view.watched_count, "assessment": view.assessment}
+
+
+def _program_data(view):
+    """Present one canonical ProgramView identically in a detail answer and a listing."""
+    reading = rules.acting_conductor(view)
+    latest = max((t for t in view.tenures if t.get("session")),
+                 key=lambda t: int(t.get("number") or 0), default={})
+    current = reading.tenure or latest
+    ph = current.get("phase") or "unknown"
+    holder = {"session": reading.tenure.get("session") if reading.tenure else None,
+              "number": current.get("number"), "backend": rules.backend_of(current.get("session") or ""),
+              "state": current.get("lifecycle_state") or "unknown", "phase": ph,
+              "state_at": current.get("state_at"), "state_source": current.get("state_source"),
+              "status": reading.status.value, "why": reading.why, "end_reason": current.get("end_reason"),
+              "since": current.get("since"), "page": current.get("page"),
+              "turn_live": None if reading.tenure is None or ph == "unknown" else ph in session_card.LIVE_PHASES}
+    return {"program": view.handle, "name": view.name, "kind": view.kind, "status": view.status,
+            "paused": bool((view.pause or {}).get("in_force")), "holder": holder,
+            "turn_live": view.turn_live, "quiet_since": view.quiet_since,
+            "active_sessions": list(view.active_sessions), "open_legs": [asdict(leg) for leg in view.running],
+            "counts": {"sessions": len(view.members), "tenures": len(view.tenures),
+                       "open_legs": len(view.running), "active_sessions": len(view.active_sessions)}}
 
 
 # @beacon[
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,
 #   kind=ast,
-#   comment=Read-only facade over Meta views and index queries, Seats resolution, and the sole conversation copy reader. Program member pages preserve Meta's cold and History snapshots; concrete state filters exclude unread cards and feeds while scanning to fill pages. Me supports fresh reads, sessions is strictly indexed, entity pages default to 20 and event tails to 100 without explicit limit ceilings.,
+#   comment=Thirteen read-only questions over canonical Meta facts, declaration-driven standing SQL and the sole conversation reader. Programs share execution assessments, holds fails closed on unread authority, health separates holder loss from late duties, and Store.reader never writes or migrates.,
 # ]
 class Room:
     """One answer shape for existing facts, with no writer, migration or resident machinery."""
@@ -121,7 +151,7 @@ class Room:
         for source, entry in raw.items():
             state = coverage_state(entry) if isinstance(entry, dict) else str(entry)
             cov[source] = state or "unknown"
-            if state in ("silent", "stale", "not_indexed", "not_offered", "unknown", "unnoted") or (
+            if state in ("silent", "stale", "not_indexed", "not_offered", "unknown", "unnoted", "absent") or (
                     isinstance(entry, dict) and entry.get("incomplete")):
                 reasons.append(f"{source}: {format_coverage(entry)}")
         code, message = error if error else (None, None)
@@ -142,7 +172,36 @@ class Room:
             args.append(session)
         return [dict(r) for r in self.store.read(
             "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where) if where else "")
-            + " ORDER BY number DESC", args)]
+             + " ORDER BY number DESC", args)]
+
+    def _table_rows(self, table, where="", args=()):
+        """Read an explicitly owned standing or engine table only if its schema is already present."""
+        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)):
+            return []
+        return [dict(r) for r in self.store.read(f"SELECT * FROM {table}" + (" WHERE " + where if where else ""), args)]
+
+    def _standing_holder(self, role):
+        """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
+        decl = self.seats.roles.roles[role]
+        current = next((r for r in self._standing(role=role) if r["ended_at"] is None), None)
+        fallback = ELECT_FALLBACK.get(decl.elect) if decl.how == "elected" else None
+        if current is None and fallback:
+            current = next((r for r in self._standing(role=fallback) if r["ended_at"] is None), None)
+        return current
+
+    def _role_name(self, scope, role="conductor"):
+        """Resolve a standing name or the manager declaration using the same read-only health projection."""
+        name = str(scope or "").removeprefix("role:").lower() or role.lower()
+        if name == "manager" and name not in self.seats.roles.roles:
+            declaration = self.seats.roles.addresses.get("manager")
+            if declaration is None:
+                raise ValueError("manager is not declared")
+            first, fallback = ADDRESS_RULES[declaration.rule]
+            roles = (self.health().get("data") or {}).get("roles") or {}
+            name = first if (roles.get(first) or {}).get("state") in ("covering", "starting") else fallback
+        if name not in self.seats.roles.roles:
+            raise ValueError(f"no standing role {name!r} is declared")
+        return name
 
     @_query
     def me(self, *, env=None, fresh: bool = False, index_only: bool | None = None) -> dict:
@@ -174,6 +233,25 @@ class Room:
             raise ValueError("address must not be empty")
         text = str(address).strip().strip("`'\"")
         low = text.lower()
+        if low in ("manager", *self.seats.roles.roles) or low.startswith("role:"):
+            role = self._role_name(low)
+            held = self._standing_holder(role)
+            coverage = self.meta._coverage()
+            view = self.meta.session(held["session"], fresh=fresh, index_only=index_only) if held else None
+            state, ph = (view.lifecycle_state, view.phase) if view else (None, None)
+            status = "unknown" if view and state is None else "live" if held else "unheld"
+            data = {"address": address, "canonical": f"role:{role}", "kind": "role", "status": status,
+                    "session": held["session"] if held else None, "state": state or "unknown",
+                    "phase": ph or "unknown", "role": role, "program": None, "socket": None,
+                    "redirect": f"{address} → role:{role}" if low == "manager" else None,
+                    "reason": "holder lifecycle is unknown" if status == "unknown" else "" if held else
+                    f"nobody holds the {role}", "state_at": view.state_at if view else None,
+                    "state_source": view.state_source if view else None, "end_reason": view.end_reason if view else None}
+            if held:
+                data.update(number=held["number"], backend=held["backend"], page=held["page"], since=held["started_at"])
+            return self._answer(data=data, coverage=view.coverage if view else coverage,
+                                error=("unknown_coverage", data["reason"]) if status == "unknown" else
+                                ("not_found", data["reason"]) if not held else None)
         if low not in ("manager", *self.seats.roles.roles) and not low.startswith("role:"):
             if low.startswith("session:") or text.startswith(("cc-", "ses_", "agy-")):
                 _sid(text)
@@ -209,7 +287,8 @@ class Room:
         return self._answer(data=data, coverage=coverage)
 
     @_query
-    def program(self, handle: str, *, sessions: bool = False, state: str | None = None, limit: int = 20,
+    def program(self, handle: str, *, sessions: bool = False, running: bool = False,
+                state: str | None = None, limit: int = 20,
                 cursor: str | None = None, fresh: bool = False, index_only: bool = False,
                 include_history: bool = False) -> dict:
         _modes(fresh, index_only)
@@ -217,19 +296,7 @@ class Room:
         p = _handle(handle)
         view = self.meta.program(p, fresh=fresh, index_only=index_only, sessions=sessions)
         reading = rules.acting_conductor(view)
-        latest = max((t for t in view.tenures if t.get("session")),
-                     key=lambda t: int(t.get("number") or 0), default={})
-        current = reading.tenure or latest
-        holder = {"session": reading.tenure.get("session") if reading.tenure else None,
-                  "number": current.get("number"), "backend": rules.backend_of(current.get("session") or ""),
-                  "state": current.get("lifecycle_state") or "unknown", "phase": current.get("phase") or "unknown",
-                  "state_at": current.get("state_at"), "state_source": current.get("state_source"),
-                  "status": reading.status.value, "why": reading.why, "end_reason": current.get("end_reason"),
-                  "since": current.get("since"), "page": current.get("page")}
-        data = {"program": p, "name": view.name, "kind": view.kind, "status": view.status,
-                "paused": bool((view.pause or {}).get("in_force")), "holder": holder,
-                "open_legs": [asdict(leg) for leg in view.running],
-                "counts": {"sessions": len(view.members), "tenures": len(view.tenures), "open_legs": len(view.running)}}
+        data = _program_data(view)
         items, more, next_cursor, session_stale = None, False, None, []
         if sessions:
             if fresh or include_history or (
@@ -251,6 +318,9 @@ class Room:
                 rows.sort(key=lambda r: (r.get("recency") or r.get("created") or 0, r["id"]), reverse=True)
                 if state is not None:
                     rows = [r for r in rows if r["state"] == state]
+                if running:
+                    rows = [r for r in rows if r["state"] in ("starting", "open")
+                            and r["phase"] in session_card.LIVE_PHASES]
                 key = _uncursor(f"program:{p}", cursor)
                 if key is not None:
                     rows = [r for r in rows if [r.get("recency") or r.get("created") or 0, r["id"]] < key]
@@ -259,7 +329,7 @@ class Room:
                     r = items[-1]
                     next_cursor = _cursor(f"program:{p}", [r.get("recency") or r.get("created") or 0, r["id"]])
             else:
-                page = self.sessions(program=p, state=state, limit=limit, cursor=cursor)
+                page = self.sessions(program=p, running=running, state=state, limit=limit, cursor=cursor)
                 if not page["ok"]:
                     return page
                 items, more, next_cursor = page["items"], page["has_more"], page["next_cursor"]
@@ -267,6 +337,43 @@ class Room:
         return self._answer(data=data, items=items, coverage=view.coverage, more=more, cursor=next_cursor,
                             stale=[*session_stale, *([reading.why] if unknown else [])],
                             error=("unknown_coverage", reading.why) if unknown else None)
+
+    # @beacon[
+    #   id=engine-room@Room.programs,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Page indexed canonical ProgramViews in running-first handle order with status kind and sealed filters; strict index-only reads and opaque keyset cursors never trigger a cold fallback.,
+    # ]
+    @_query
+    def programs(self, *, running: bool = False, status: str | None = None, kind: str | None = None,
+                 include_sealed: bool = False, limit: int = 20, cursor: str | None = None,
+                 index_only: bool = True) -> dict:
+        """List indexed programs with the same execution bundle as program detail."""
+        _limit(limit)
+        if not index_only:
+            raise ValueError("programs is strictly index_only")
+        if status is not None and status not in ("sealed", "paused", "running", "halted", "done", "UNKNOWN"):
+            raise ValueError("invalid program status")
+        if kind is not None and kind not in ("full", "quick"):
+            raise ValueError("kind must be full or quick")
+        views = self.meta.programs()
+        coverage = views[0].coverage if views else self.meta._listing(self.meta._coverage())
+        if not index.present(self.store):
+            coverage = {**coverage, "index": {"state": "absent", "why": "the keeper's Meta step has not run"}}
+        rows = [_program_data(v) for v in views if
+                (include_sealed or status == "sealed" or v.status != "sealed")
+                and (not running or v.status == "running") and (status is None or v.status == status)
+                and (kind is None or v.kind == kind)]
+        rows.sort(key=lambda r: (r["status"] != "running", r["program"]))
+        key = _uncursor("programs", cursor)
+        if key is not None:
+            if not (isinstance(key, list) and len(key) == 2 and isinstance(key[0], bool) and isinstance(key[1], str)):
+                raise ValueError("invalid programs cursor")
+            rows = [r for r in rows if [r["status"] != "running", r["program"]] > key]
+        more, items = len(rows) > limit, rows[:limit]
+        return self._answer(items=items, coverage=coverage, more=more,
+                            cursor=_cursor("programs", [items[-1]["status"] != "running", items[-1]["program"]])
+                            if more else None)
 
     @_query
     def holder(self, target: str, *, fresh: bool = False, index_only: bool = False) -> dict:
@@ -305,7 +412,7 @@ class Room:
         role = str(scope).removeprefix("role:").lower()
         coverage = None
         if role == "manager":
-            role = self.seats.resolve("manager", meta=self.meta, index_only=index_only).role
+            role = self._role_name(role)
         if role in self.seats.roles.roles:
             rows = self._standing(role=role)
             views = self.meta.sessions([r["session"] for r in rows])
@@ -354,10 +461,13 @@ class Room:
         if program is not None:
             program = _handle(program)
         coverage = self.meta._listing(self.meta._coverage())
+        if running and state not in (None, "starting", "open"):
+            return self._answer(items=[], coverage=coverage)
         rows, after = [], cursor
         # Running and concrete states exclude unknown evidence, even when a stored state was retained.
         while len(rows) <= limit:
-            batch = index.sessions(self.store, program=program, state="open" if running else (
+            batch = index.sessions(self.store, program=program, state=(("starting", "open") if state is None else state)
+                                   if running else (
                 None if state == "unknown" else state), kind=kind, lifetime_class=(
                 None if lifetime_class == "unknown" else lifetime_class), backend=backend, limit=limit + 1, cursor=after)
             if not batch:
@@ -366,9 +476,10 @@ class Room:
                 entry = coverage.get(row["backend"])
                 unknown = coverage_state(entry) in ("silent", "not_offered") or rules.session_state(
                     (row.get("facts") or {}).get("card1"))[0] is None
-                ph = "unknown" if unknown else session_card.phase((row.get("facts") or {}).get("card1"))
-                if running and (unknown or ph not in ("starting", "running", "waiting", "recovering")
-                                or state not in (None, "open")):
+                watched = (row.get("facts") or {}).get("watched", 0)
+                ph = "unknown" if unknown else session_card.effective_phase(
+                    (row.get("facts") or {}).get("card1"), watched_count=watched)
+                if running and (unknown or ph not in session_card.LIVE_PHASES):
                     continue
                 if state == "unknown" and not unknown:
                     continue
@@ -388,6 +499,178 @@ class Room:
         items = [_session_data(views[r["id"]]) for r in selected]
         return self._answer(items=items, coverage=coverage, more=more,
                             cursor=index.session_cursor(selected[-1]) if more else None)
+
+    # @beacon[
+    #   id=engine-room@Room.holds,
+    #   slice_labels=opc-room-api,opc-engine,opc-addressing,
+    #   kind=ast,
+    #   comment=Read program or declared standing authority without writes or YAML fallback; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths.,
+    # ]
+    @_query
+    def holds(self, scope: str, *, session: str | None = None, role: str = "conductor",
+              fresh: bool = False, index_only: bool = False) -> dict:
+        """Check holder authority; an unread store never authorizes a mutation."""
+        _modes(fresh, index_only)
+        caller = session if session is not None else calling_session()
+        if not caller:
+            raise ValueError("session is required when this process names no calling session")
+        sid = _sid(caller)
+        data = {"ok": None, "scope": "", "role": role, "session": sid, "holder_session": None,
+                "holder_number": None, "ended_reason": None, "coverage": {}, "refusal": None}
+        coverage = {"store": "silent"}
+        try:
+            coverage = self.meta._coverage()
+            text = str(scope or "").strip()
+            low = text.lower()
+            if not text or low.startswith("role:") or low in ("manager", *self.seats.roles.roles):
+                name = self._role_name(low, role)
+                data.update(scope=f"role:{name}", role=name)
+                if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
+                    return self._holds_unknown(data, coverage, "standing tenures table not present")
+                rows = self._standing(role=name)
+                current = self._standing_holder(name)
+                mine = next((r for r in rows if r["session"] == sid), None)
+                if mine is None and current and current["role"] != name:
+                    mine = next((r for r in self._standing(role=current["role"]) if r["session"] == sid), None)
+                hold = Hold(name, sid, Tenure(**mine) if mine else None, Tenure(**current) if current else None)
+                data.update(ok=hold.ok, holder_session=current["session"] if current else None,
+                            holder_number=current["number"] if current else None,
+                            ended_reason=None if hold.ok else (mine.get("ending") if mine else
+                                                               "not_holder" if current else "unheld"),
+                            refusal=hold.refusal)
+            else:
+                if role != "conductor":
+                    raise ValueError("program scopes check the conductor role")
+                p = _handle(text.removeprefix("program:"))
+                data["scope"] = f"program:{p}"
+                view = self.meta.program(p, fresh=fresh, index_only=index_only)
+                coverage = view.coverage
+                reading = rules.acting_conductor(view)
+                holder = reading.tenure
+                number = holder.get("number") if holder else None
+                if reading.status == rules.ConductorStatus.UNKNOWN:
+                    data["refusal"] = f"holder authority unknown for {p}: {reading.why}"
+                    return self._holds_unknown(data, coverage, reading.why)
+                data.update(holder_session=holder.get("session") if holder else None, holder_number=number)
+                if reading.status == rules.ConductorStatus.SEALED:
+                    data.update(ok=False, ended_reason="sealed", refusal=f"Program {p} is sealed; end your turn.")
+                elif holder and holder.get("session") == sid:
+                    data["ok"] = True
+                elif holder and any(t.get("session") == sid and int(t.get("number") or 0) < int(number or 0)
+                                    for t in view.tenures):
+                    data.update(ok=False, ended_reason="handed_over",
+                                refusal=f"You are retired: Conductor -{number:03d} holds {p}; end your turn.")
+                elif reading.status == rules.ConductorStatus.NOT_LIVE:
+                    data.update(ok=False, ended_reason="not_live",
+                                refusal=f"Conductor authority is not live for {p} ({reading.why}); nothing changed.")
+                elif reading.status == rules.ConductorStatus.NO_ROW:
+                    data.update(ok=False, ended_reason="unheld", refusal=f"No Conductor holds {p}; nothing changed.")
+                else:
+                    data.update(ok=False, ended_reason="not_holder",
+                                refusal=f"You do not hold Conductor for {p} (Conductor -{number:03d} holds {p}); nothing changed.")
+            answer = self._answer(data=data, coverage=coverage)
+            data["coverage"] = dict(answer["coverage"])
+            return answer
+        except (StoreError, sqlite3.Error, OSError) as error:
+            return self._holds_unknown(data, {"store": "silent"}, str(error))
+
+    def _holds_unknown(self, data, coverage, why):
+        data.update(ok=None, holder_session=None, holder_number=None, ended_reason=None)
+        data["refusal"] = data["refusal"] or f"holder authority unknown: {why}"
+        answer = self._answer(data=data, coverage=coverage, stale=[why], error=("unknown_coverage", why))
+        data["coverage"] = dict(answer["coverage"])
+        return answer
+
+    def _role_health(self, role, keeper, now):
+        """Project existing standing facts with no queue, clock or holder admission calls."""
+        decl = self.seats.roles.roles[role]
+        holder = self._standing_holder(role)
+        result = {"role": role, "state": "unknown", "overdue_kind": None,
+                  "reason": "the keeper heartbeat is missing or stale", "holder_exists": holder is not None,
+                  "resumable_holder": None, "holder": holder, "facts": {}}
+        if not keeper["present"] or keeper["stale"]:
+            return result
+        if holder is None:
+            result.update(state="unknown" if decl.how == "adopted" else "stopped",
+                          reason=f"no {role} has been adopted" if decl.how == "adopted" else f"nobody holds the {role}")
+            return result
+        live = self.meta.holder_live(holder["session"])
+        result["resumable_holder"] = live
+        result["facts"]["alive"] = live
+        if live is not True:
+            result.update(state="overdue" if live is False else "unknown",
+                          overdue_kind="holder_gone" if live is False else None,
+                          reason="holder lifecycle is ended" if live is False else "holder lifecycle is unknown")
+            return result
+        facts = result["facts"]
+        if holder["role"] != role:
+            facts["through"] = holder["role"]
+        kinds = {d.kind: d for d in decl.duties}
+        late, unknown = None, None
+        duties = {r["duty"]: r for r in self._table_rows("seats_duties", "role=?", (role,))}
+        if "nudge" in kinds or "batch" in kinds:
+            items = [{**r, **json.loads(r["body"])} for r in self._table_rows("seats_items", "role=?", (role,))]
+            open_items = [r for r in items if r.get("state") in ("new", "held", "urgent")]
+            out = [r["id"] for r in self._table_rows("seats_batches", "role=?", (role,))
+                   if r["state"] in ("composed", "sent", "replied")]
+            due = (duties.get("batch") or {}).get("due_at")
+            facts.update(open=sum(r.get("state") != "new" for r in open_items),
+                         unhandled=sum(r.get("state") == "new" for r in open_items),
+                         due_at=due, out=out[0] if out else None)
+            nudge = kinds.get("nudge")
+            if nudge and getattr(nudge, "gates_coverage", True) and nudge.after:
+                stale = [r for r in open_items if r.get("state") == "new" and now - float(r["at"]) > nudge.after]
+                if stale:
+                    late = f"item {stale[0]['n']} waits for its disposition"
+            if late is None and "batch" in kinds and due is not None and now > due + LATE_AFTER and not out:
+                late = "a due batch has not gone out"
+        for duty in decl.duties:
+            if duty.kind != "wake":
+                continue
+            row = duties.get(duty.name) or {}
+            due = row.get("due_at")
+            facts.update(last_done_at=row.get("last_done_at"), next_due_at=due, duty=duty.name)
+            if due is None and now > holder["started_at"] + (duty.every or 0) + LATE_AFTER:
+                unknown = f"the {duty.name} duty has no recorded due time"
+            elif late is None and due is not None and now > due + LATE_AFTER and (row.get("last_done_at") or 0) < due:
+                late = f"the {duty.name} duty was missed"
+        if late:
+            result.update(state="overdue", overdue_kind="duty_late", reason=late)
+        elif unknown:
+            result.update(state="unknown", reason=unknown)
+        elif decl.how == "held" and now - holder["started_at"] <= (decl.grace or 0):
+            result.update(state="starting", reason=f"{holder['title']} is within its first-wake grace")
+        else:
+            result.update(state="covering", reason=f"{holder['title']} holds the {role}")
+        return result
+
+    # @beacon[
+    #   id=engine-room@Room.health,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read keeper standing duty and separate watch-backlog health through existing SQL and Meta only; missing heartbeats or unread holders never read healthy. Distinguish holder_gone from duty_late and reserve close release and durability slots for W1-G.,
+    # ]
+    @_query
+    def health(self) -> dict:
+        """Read current store health without ensure, migrations, host RPCs or a second liveness oracle."""
+        now = float(self.clock())
+        rows = self._table_rows("engine_heartbeat", "id=1")
+        beat = rows[0] if rows else {}
+        at = max(float(beat.get("started_at") or 0), float(beat.get("ended_at") or 0)) if rows else None
+        keeper = {"present": bool(rows), "pass": beat.get("pass"), "started_at": beat.get("started_at"),
+                  "ended_at": beat.get("ended_at"), "at": at, "age_s": now - at if at is not None else None,
+                  "stale": at is None or now - at > STALE_AFTER,
+                  "errors": json.loads(beat["errors"]) if beat.get("errors") else {}}
+        roles = {name: self._role_health(name, keeper, now) for name in self.seats.roles.roles}
+        closes = {"populated_by": "w1-f1-stub", "closes_in_flight": {"claude": 0, "neon": 0, "opencode": 0},
+                  "close_stuck": [], "release_stuck": [],
+                  "host_durability": {"status": "not_populated", "unhealthy": []}}
+        degraded = (bool(keeper["errors"]) or any(r["state"] == "overdue" for r in roles.values())
+                    or bool(closes["close_stuck"] or closes["release_stuck"] or closes["host_durability"]["unhealthy"]))
+        unknown = not keeper["present"] or keeper["stale"] or any(r["state"] == "unknown" for r in roles.values())
+        data = {"status": "degraded" if degraded else "unknown" if unknown else "ok",
+                "keeper": keeper, "roles": roles, "watch_backlog": self.meta.reaping(now=now), "closes": closes}
+        return self._answer(data=data)
 
     @_query
     def socket(self, handle: str, *, limit: int = 20, cursor: str | None = None,

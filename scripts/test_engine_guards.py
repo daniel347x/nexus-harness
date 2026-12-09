@@ -23,6 +23,11 @@ U03, a program's paused state (spec [ap:2UPBBM] §9 P1, §11 DoD 21–22), adds 
 10. ``rules.pause_now`` reading a clock (its own source, and every module function it calls);
 11. a call of ``program_cards.group`` outside tests without ``pause=``: since P3 ``group`` takes its ``pause`` keyword
     and every caller passes it (staged as a strict expected failure from P1 until then; an ordinary test now).
+
+W1-F1 (spec [ap:N1Y42G] §9.2.7) adds one:
+
+12. ``scripts/engine/room.py`` never spells the full live-phase set as a tuple, set or list literal; its running
+    filter uses ``session_card.LIVE_PHASES``, the set's one home.
 """
 from __future__ import annotations
 
@@ -672,3 +677,37 @@ def test_meta_never_writes_the_card_record(planted, where, code):
     path.write_text((path.read_text(encoding="utf-8") if path.exists() else "") + code, encoding="utf-8")
     assert sorted({v.split(":")[0] for v in card_record_writes(engine)}) == [where]
     assert card_record_writes(ENGINE) == []   # the repository as it is
+
+
+# ------------------------------------------------------------------ W1-F1 ([ap:N1Y42G] §9.2.7): room.py's one live-phase set
+
+def room_live_phase_literals(path: Path) -> list[str]:
+    """A tuple, set or list literal in ``room.py`` that spells the full canonical live-phase set: the set has one
+    home, ``session_card.LIVE_PHASES``, and a second literal copy drifts silently."""
+    import session_card
+    found = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, (ast.Tuple, ast.Set, ast.List)):
+            values = {e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+            if session_card.LIVE_PHASES <= values:
+                found.append(f"{path.name}:{node.lineno} spells the live phases")
+    return found
+
+
+def test_w1f1_room_uses_only_session_cards_live_phase_set(planted):
+    """W1-F1 §9.2.7 and §14.1: ``scripts/engine/room.py`` carries no literal full live-phase tuple, set or list, and
+    its running filter uses ``session_card.LIVE_PHASES``. Shown to bite on each literal form, then to pass on the
+    repository as it is."""
+    room = ENGINE / "room.py"
+    assert "LIVE_PHASES" in room.read_text(encoding="utf-8")        # the canonical import, not a copy
+    assert room_live_phase_literals(room) == []                     # the repository as it is
+    copy = planted / "scripts" / "engine" / "room.py"
+    assert room_live_phase_literals(copy) == []
+    text = copy.read_text(encoding="utf-8")
+    for literal in ('("starting", "running", "waiting", "recovering")',
+                    '{"starting", "running", "waiting", "recovering"}',
+                    '["starting", "running", "waiting", "recovering"]'):
+        copy.write_text(f"{text}\nPLANTED = {literal}\n", encoding="utf-8")
+        assert [v.split(":")[0] for v in room_live_phase_literals(copy)] == ["room.py"]
+    copy.write_text(f'{text}\nPLANTED = ("starting", "running")\n', encoding="utf-8")
+    assert room_live_phase_literals(copy) == []                     # a partial phase tuple is not a copy
