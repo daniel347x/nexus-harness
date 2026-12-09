@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oc_allocator_agent as agent  # noqa: E402
 from engine.seats import Seats  # noqa: E402
+from fixtures.w1_fixtures import plant_heartbeat  # noqa: E402
 
 T0 = 1_795_000_000.0
 MIN = 60.0
@@ -51,6 +52,22 @@ def now_status(state_dir, now, **kw):
     return agent.status(now=now, state=agent.load(state_dir), **kw)
 
 
+@pytest.fixture(autouse=True)
+def _keeper_heartbeat(monkeypatch):
+    """Allocator tests check holder/wake state, not keeper absence; plant a fresh beat at each status clock."""
+    real_status = agent.status
+
+    def status_with_beat(*, now=None, **kw):
+        s = agent.seats()
+        try:
+            plant_heartbeat(s.store, at=time.time() if now is None else now)
+        finally:
+            s.store.close()
+        return real_status(now=now, **kw)
+
+    monkeypatch.setattr(agent, "status", status_with_beat)
+
+
 def test_nobody_registered_reads_stopped(tmp_path):
     report = now_status(tmp_path, T0, alive=alive)
     assert report["status"] == "stopped" and agent.EXIT[report["status"]] == 5
@@ -82,7 +99,9 @@ def test_a_dead_session_reads_overdue_and_an_unreadable_host_changes_nothing(tmp
     gone = now_status(tmp_path, T0 + 5 * MIN, alive=dead)
     assert gone["status"] == "overdue" and "the host has no live session" in gone["reason"]
     unknown = now_status(tmp_path, T0 + 5 * MIN, alive=unreadable)
-    assert unknown["status"] == "starting" and unknown["host"].startswith("host unreadable")
+    # W1-C §5.2 Step 4b (T22/T42a) made an unread host fail closed: health.state is "unknown", which this untouched
+    # legacy shim maps to "stopped" (its EXIT table has no "unknown").
+    assert unknown["status"] == "stopped" and unknown["alive"] is None and unknown["host"].startswith("host unreadable")
 
 
 def test_start_reads_starting_through_its_grace_and_covering_after_it(tmp_path):
@@ -91,6 +110,7 @@ def test_start_reads_starting_through_its_grace_and_covering_after_it(tmp_path):
     assert report["status"] == "starting" and agent.EXIT["starting"] == 3
     assert calls == [("[ap:PAGE01]", "Allocator-001", "quick-opus55-max")]
     assert now_status(tmp_path, T0 + 30 * MIN, alive=alive)["status"] == "starting"
+    agent.beat(ONE, "[ap:PAGE01]", 50 * MIN, now=T0 + 50 * MIN, state_dir=tmp_path)   # its first wake came due
     assert now_status(tmp_path, T0 + 66 * MIN, alive=alive)["status"] == "covering"   # nothing says it missed a wake
 
 

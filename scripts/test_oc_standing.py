@@ -311,6 +311,21 @@ STATUS_KEYS = ("status", "state", "reason", "session", "page", "title", "agent",
 
 
 def test_health_json_is_the_status_shape_every_role_reading_shares(recovery, capsys):
+    from engine.meta import _lifecycle, index
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import make_card1, plant_heartbeat
+    now = time.time()
+    s = Seats.open()
+    plant_heartbeat(s.store, at=now)                  # the keeper ran: readings are the roles', not W5's unknown
+    index.ensure(s.store)                             # the inbox holder is an open OpenCode session in the index
+    card = make_card1(INBOX_ID, phase="done", updated_at=now)
+    with s.store.write("meta") as tx:
+        index.put_sessions(tx, [_lifecycle(
+            {"id": INBOX_ID, "backend": "opencode", "created": now, "recency": now, "updated_at": now,
+             "facts": {"card1": card}, "busy": 0, "tracked": 1, "archived": 0, "place": "UNPLACED",
+             **card.get("identity", {})}, now=now)])
+        index.set_cursor(tx, "opencode", "0", now=now)
+        index.set_cursor(tx, "opencode.history", "0", now=now)
     assert standing.main(["health", "--json", "--no-host"]) == 0
     readings = json.loads(capsys.readouterr().out)
     assert set(readings) == {"inbox", "allocator", "primary", "watch"}

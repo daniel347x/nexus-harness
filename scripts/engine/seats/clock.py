@@ -207,7 +207,7 @@ def retry_arrivals(seats, role: str, *, now: float) -> str | None:
 #   id=engine-seats@nudge,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The keeper's step for a nudge duty (§12.1, §13.3): first retries any new queue item waiting on a busy-holder arrival retry (retry_arrivals, every RETRY_AFTER 30 s), then while the role's queue holds items still new past after (the inbox's undisposed, 20 minutes), its holder NOW is told which (📥N and since when), once per after that the oldest has waited, so an item a retiring holder never saw reaches its successor; past twice that the batch carries it as not seen by the inbox.,
+#   comment=The keeper's step for a nudge duty (§12.1, §13.3, Amendment B): first retries any new queue item waiting on a busy-holder arrival retry (retry_arrivals, every RETRY_AFTER 30 s), then while the role's queue holds items still new past after (the inbox's undisposed, 20 minutes), its holder NOW is told which (📥N and since when), once per after that the oldest has waited, so an item a retiring holder never saw reaches its successor; past twice that the batch carries it as not seen by the inbox. A watch item a rule already ended (its default's how is None) is skipped: it stays in the queue and never nudges futilely; an inbox item carries no default key, so no inbox item is ever skipped.,
 # ]
 def nudge(seats, role: str, duty_, *, now: float, **_) -> str | None:
     """One pass of a ``nudge`` duty → what it sent, or None."""
@@ -217,6 +217,7 @@ def nudge(seats, role: str, duty_, *, now: float, **_) -> str | None:
     retried = retry_arrivals(seats, role, now=now)
     from . import queue
     stale = queue.unseen(queue.read(seats.store, role), older_than=duty_.after, now=now)
+    stale = [e for e in stale if not ("default" in e and (e["default"] or {}).get("how") is None)]
     if not stale:
         return retried
     first = stale[0]
