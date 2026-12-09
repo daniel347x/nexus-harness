@@ -644,13 +644,16 @@ def test_u06_l5_boom_agy_newest_messages_a3_busy_latest_error_a4_and_view_reader
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: FakeHost())
     import oc_meta
     from engine.meta import Meta
+    from engine.meta.feeds import HostAntigravity, MemoryAntigravity
     from engine.seats import Seats
     from fixtures.w1_fixtures import T0, make_meta_store
 
     def open_meta(**kwargs):
         store = make_meta_store(sessions=[{"id": EID, "backend": "antigravity",
             "facts": dict(card), "created": card["created"], "recency": card["recency"]}])
-        return Meta(store, Seats(store), feeds={}, clock=lambda: T0)
+        host = MemoryAntigravity()
+        host.put(EID, **{k: v for k, v in card.items() if k not in ("id", "execution_id")})
+        return Meta(store, Seats(store), feeds={"antigravity": HostAntigravity(host)}, clock=lambda: T0)
 
     monkeypatch.setattr(oc_meta, "open_meta", open_meta)
     texts, latest_tool = N.balloon(EID)

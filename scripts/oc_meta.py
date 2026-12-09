@@ -164,7 +164,7 @@ def _room_pages(fetch) -> tuple[list[dict], list[dict]]:
 #   id=oc-meta@_room_typed_coverage,
 #   slice_labels=opc-room-api,opc-addressing,
 #   kind=ast,
-#   comment=Bridge every Room page's flattened coverage back to typed Meta metadata without re-reading membership or lifecycle. Preserve incomplete floors and original reasons; any degraded page wins, fresh successful reads can clear old source silence, and store failures never become complete listings.,
+#   comment=Bridge every Room page's current coverage back to typed Meta metadata without re-reading membership or lifecycle. Preserve incomplete floors and original reasons while cold successful reads clear never-read source metadata; any degraded page wins and store failures never become complete listings.,
 # ]
 def _room_typed_coverage(room, envelopes, *, listing=False, fresh=False, include_linked=False) -> dict[str, dict]:
     """Supplement Room coverage with the original typed reasons, backfill floor and linked-index metadata."""
@@ -202,8 +202,7 @@ def _room_typed_coverage(room, envelopes, *, listing=False, fresh=False, include
                 entry.update(incomplete=True, floor=original.get("floor"))
             seen[source] = entry
     for source, entry in seen.items():
-        if fresh or entry["state"] in degraded or source not in base:
-            base[source] = entry
+        base[source] = entry
     if store_problem:
         for source in {"claude", "opencode", "antigravity", *base}:
             old = base.get(source) or {}
@@ -275,13 +274,12 @@ async def program_now(handle: str):
 
 # @beacon[
 #   id=oc-meta@members,
-#   slice_labels=opc-engine,opc-basic,
+#   slice_labels=opc-engine,opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=Which sessions belong to these programs, for a command-line reader that shows them (spec VXED27 §5 M3 NOW, M6 telemetry): Meta's program(p).members (its index as a display reader reads it, else its fresh read), always asked on a worker thread so a caller inside a running event loop is safe (Meta's records reads run loops of their own). → (member ids, the handles it could not answer whole: unreadable, or read with a backend silent: a lower bound, never none); a program no source has is none.,
+#   comment=Collect canonical program members through fully drained Room pages on one worker thread. Preserve complete-copy selection, parent links and every page's typed lower-bound coverage; a proved missing program is empty, not unread.,
 # ]
 def members(handles, *, meta=None) -> tuple[set, list]:
-    """(the member ids of these programs, ``[[handle], …]`` for each program Meta could not answer whole) from ``meta``
-    (default: ``open_meta()``), on a worker thread."""
+    """Canonical Room member ids and unread handles, over supplied or owned Meta, on a worker thread."""
     return _gather(handles, meta, "program")
 
 
@@ -306,12 +304,12 @@ def members_now(handle, also=(), *, meta=None):
 
 # @beacon[
 #   id=oc-meta@on_sockets,
-#   slice_labels=opc-engine,opc-basic,
+#   slice_labels=opc-engine,opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=Read sessions attributed to named AP sockets through Meta on one worker thread: indexed membership first, with cold discovery across all three offered backends when needed. Return ids and the sockets whose membership could not be read whole as a lower bound, never an empty proof. Handles without a socket core are not queried.,
+#   comment=Drain Room socket member pages on one worker thread across all three backends, retaining every page's typed coverage and incomplete floor. Return canonical ids and unread handles without adding socket-title or native-liveness rules.,
 # ]
 def on_sockets(handles, *, meta=None) -> tuple[set, list]:
-    """(the ids of every session ever on these sockets, ``[[handle], …]`` for each socket Meta could not answer whole)
+    """(the ids of every Room session ever on these sockets, ``[[handle], …]`` for each unread socket)
     from ``meta`` (default: ``open_meta()``), on a worker thread. Only an ``[ap:…]`` handle names a socket's sessions
     (``rules.socket_core``, the rule ``Meta.socket`` answers by): any other handle has none, so it is not asked (its
     answer would cost a records read for no session)."""
@@ -381,8 +379,7 @@ def places(ids, *, meta=None) -> dict:
 
 
 def _gather(handles, meta, question: str) -> tuple[set, list]:
-    """One of Meta's questions (``program`` → its members, ``socket`` → its sessions) for each handle, off any running
-    event loop (Meta's records reads run loops of their own): (the ids, the handles it could not answer whole)."""
+    """Collect Room program or socket pages off any running caller event loop."""
     handles = [h for h in dict.fromkeys(handles) if h]
     if not handles:
         return set(), []
@@ -392,24 +389,25 @@ def _gather(handles, meta, question: str) -> tuple[set, list]:
 
 
 def _ask(handles, meta, question: str) -> tuple[set, list]:
-    from engine.meta import NoSuchProgram, NoSuchSocket
     from engine.meta.views import unread as coverage_unread
     found, unread = set(), []
     try:
-        meta = meta or open_meta()
-    except Exception:  # noqa: BLE001 — Meta could not be opened: every handle unread
+        with open_room(meta=meta) as room:
+            for handle in handles:
+                try:
+                    rows, pages = _room_pages(lambda cursor: room.program(
+                        handle, sessions=True, include_history=True, cursor=cursor) if question == "program" else
+                        room.socket(handle, cursor=cursor))
+                    if all((p.get("error") or {}).get("code") == "not_found" for p in pages):
+                        continue
+                    found.update(row["id"] for row in rows)
+                    cov = _room_typed_coverage(room, pages, listing=True)
+                    if any(p.get("error") or (p.get("coverage") or {}).get("store") != "ok" for p in pages) or coverage_unread(cov):
+                        unread.append([handle])
+                except Exception:  # noqa: BLE001 — a lower bound, never an empty proof
+                    unread.append([handle])
+    except Exception:  # noqa: BLE001 — no canonical acquisition for any handle
         return found, [list(handles)]
-    for handle in handles:
-        try:
-            view = meta.program(handle) if question == "program" else meta.socket(handle)
-        except (NoSuchProgram, NoSuchSocket):   # every source answered and none has it (§3): no sessions
-            continue
-        except Exception:  # noqa: BLE001 — this handle's sessions unread: said, never none
-            unread.append([handle])
-            continue
-        found.update(view.members if question == "program" else (s.id for s in view.sessions))
-        if coverage_unread(view.coverage):
-            unread.append([handle])   # silent, or OpenCode history not whole: a lower bound, never none
     return found, unread
 
 

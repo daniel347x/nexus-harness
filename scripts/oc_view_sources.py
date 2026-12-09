@@ -387,8 +387,14 @@ def _ms(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
+# @beacon[
+#   id=oc-view-sources@_liveness,
+#   slice_labels=opc-room-api,opc-boom,
+#   kind=ast,
+#   comment=Project collected boom status without I/O: explicit canonical unknown stays unknown, while trimmed, known idle or busy and absent-status wording retain their existing display meanings.,
+# ]
 def _liveness(session):
-    """live busy (its own turn is open) · live idle · live (state unknown) · trimmed. A Claude session's phase stands in
+    """live busy · live idle · unknown · trimmed; an absent status retains its existing label. A Claude phase stands in
     when the owner passed no status; waiting on background tasks is idle (askable)."""
     if session.get("trimmed"):
         return "trimmed"
@@ -401,7 +407,9 @@ def _liveness(session):
                              busy_kinds=info.get("busy_kinds")) or "idle"
     else:
         return "live"
-    if state in (None, "unknown", "UNKNOWN"):
+    if state in ("unknown", "UNKNOWN"):
+        return "unknown"
+    if state is None:
         return "live"
     return "live idle" if state in ("idle", "idle?", "bg-wait") else "live busy"
 
