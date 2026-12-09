@@ -14,7 +14,7 @@ import pytest
 import oc_allocator
 import oc_allocator_loop as loop
 
-from engine.store import Store
+from engine.alloc import Allocator
 from fixtures.w1_fixtures import T0, make_card1, make_meta_store
 
 
@@ -3682,11 +3682,8 @@ def test_allocator_undo_sends_with_its_own_identity(fixture, tmp_path, monkeypat
     assert loop.parse_steer(calls[0][1])["lines"] == 2
     # Dan's undo is a policy update too: the store follows the steer it sent.
     from engine.alloc import read_policy
-    store = Store.open()
-    try:
-        policy = read_policy(store, "[ap:EXAMPLE]")
-    finally:
-        store.close()
+    with Allocator.open() as writer:
+        policy = read_policy(writer.store, "[ap:EXAMPLE]")
     assert (policy["lines_cap"], policy["source"]) == (2, "allocator_loop")
     assert policy["line_summary"] == calls[0][1]
 
@@ -4700,7 +4697,7 @@ def test_a_pause_lifting_does_not_make_the_allocator_resume_by_itself(fixture):
 
 def test_one_look_records_global_and_per_program_closures(fixture):
     from engine.alloc import Allocator, read_look
-    store = Store.memory()
+    store = Allocator.memory().store
     writer = Allocator(store)
     pr, _ = problem(fixture, seeded(fixture, running=True))
     pr["programs"][0]["rule"] = {
@@ -4790,7 +4787,7 @@ def test_a_delivered_steer_writes_its_policy_and_a_not_sent_one_does_not(fixture
 
 def test_pause_and_run_policies_keep_dans_state_and_clear_the_allocators_own():
     from engine.alloc import Allocator
-    store = Store.memory()
+    store = Allocator.memory().store
     writer = Allocator(store)
     paused = loop.write_policy("[ap:EXAMPLE]", {"verb": "pause", "line_summary": "🎛️ ALLOCATOR · pause · mine"},
                                now=100.0, allocator=writer)
@@ -4811,7 +4808,7 @@ def test_pause_and_run_policies_keep_dans_state_and_clear_the_allocators_own():
 
 def test_a_steers_seats_map_becomes_role_seats_and_a_queue_entry_writes_nothing():
     from engine.alloc import Allocator
-    writer = Allocator(Store.memory())
+    writer = Allocator.memory()
     row = loop.write_policy("[ap:EXAMPLE]", {"verb": "run", "seats": {
         "implementers": [{"agent": "sol61-high", "lines": 2}],
         "line A, line B": [{"agent": "kimi31-max"}]}}, allocator=writer)
@@ -4856,7 +4853,7 @@ def test_room_execution_joins_seat_attribution_without_letting_it_decide_livenes
 def test_room_execution_refuses_an_index_the_keeper_never_built():
     from engine.meta import Meta
     from engine.room import Room
-    store = Store.memory()
+    store = Allocator.memory().store
     room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
     with pytest.raises(ValueError, match="index is absent"):
         loop.room_execution(room=room)

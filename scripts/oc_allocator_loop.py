@@ -4879,9 +4879,8 @@ def open_allocator(allocator=None):
         yield allocator
         return
     from engine.alloc import Allocator
-    from engine.store import Store
-    with Store.open() as store:
-        yield Allocator(store)
+    with Allocator.open() as writer:
+        yield writer
 
 
 # @beacon[

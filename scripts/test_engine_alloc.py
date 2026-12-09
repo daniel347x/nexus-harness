@@ -37,6 +37,15 @@ def test_alloc_policy_patch_cas_and_event_receipt(store):
     assert json.loads(events[-1]["body"])["policy"] == changed
 
 
+def test_alloc_factories_keep_store_opening_inside_the_module(tmp_path):
+    with Allocator.open(tmp_path / "allocation.db") as writer:
+        writer.set_policy(P, source="seed", updated_by="fixture")
+        assert read_policy(writer.store, P)["version"] == 1
+    writer = Allocator.memory()
+    assert read_policy(writer.store, P) is None
+    writer.store.close()
+
+
 @pytest.mark.parametrize("fields", [
     {"state": "quiet"}, {"closed_families": ["made-up"]}, {"closed_families": "none"},
     {"role_seats": []}, {"role_seats": {"worker": ["sol61-xhigh"]}},

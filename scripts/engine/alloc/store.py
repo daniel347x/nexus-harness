@@ -9,8 +9,9 @@ import math
 from pathlib import Path
 import re
 import time
+from contextlib import contextmanager
 
-from ..store import StoreError
+from ..store import Store, StoreError
 from .schema import ensure
 
 UNSET = object()
@@ -131,7 +132,7 @@ def read_look(store, program):
 #   id=engine-alloc@Allocator,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Own whole-row allocator policy and look writes in alloc transactions with enum codecs, version CAS and event receipts. Readers never initialize schema or scrape legacy records.,
+#   comment=Own allocator policy and look writes with codecs, version CAS and event receipts. File and memory factories keep engine storage opening inside this package, separate from callers' operational SQLite journals. Readers never initialize schema or scrape legacy records.,
 # ]
 class Allocator:
     """The sole writer of allocator policy and observed look closures."""
@@ -139,6 +140,18 @@ class Allocator:
     def __init__(self, store):
         self.store = store
         ensure(store)
+
+    @classmethod
+    @contextmanager
+    def open(cls, path=None):
+        """Own one file writer's lifetime without exposing an engine file opener to a caller's journal code."""
+        with Store.open(path) as store:
+            yield cls(store)
+
+    @classmethod
+    def memory(cls):
+        """The same writer over the Store's in-memory adapter, for isolated tests."""
+        return cls(Store.memory())
 
     def set_policy(self, program, *, state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(),
                    role_seats=UNSET, set_seats=None, extra_seats=UNSET, add_extra=(), lines_cap=UNSET,
