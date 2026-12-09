@@ -178,3 +178,42 @@ def test_real_raw_sync_failure_retains_the_reader_and_send_fences_until_recovery
                     await asyncio.wait_for(asyncio.shield(waiting), 5)
                 reads.db.close()
     asyncio.run(scenario())
+
+
+def test_actual_raw_file_fsync_precedes_wal_and_send_acceptance(tmp_path, mode, monkeypatch):
+    """Observe actual descriptor fsyncs, not a replacement log or a fabricated durability answer."""
+    mode('group')
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            from test_claude_syncer_group import send
+            session = await launch(host, tmp_path)
+            sync = host.syncer
+            await sync.durable(session=session)
+            sync.hold.set()
+            await until(lambda: not sync.in_cycle)
+            raw = str(host.store.path(session.sid, session.generation, 'stdin'))
+            wal = str(host.store.db_path) + '-wal' if hasattr(host.store, 'db_path') else str(host.root / 'host.sqlite3-wal')
+            events = []
+            original = syncer.os.fsync
+            def observed(fd):
+                try:
+                    path = os.readlink(f'/proc/self/fd/{fd}')
+                except OSError:
+                    path = None
+                answer = original(fd)
+                if path in (raw, wal):
+                    events.append(path)
+                return answer
+            monkeypatch.setattr(syncer.os, 'fsync', observed)
+            sending = asyncio.create_task(send(session, 'raw before WAL'))
+            try:
+                await until(lambda: any(waiter[0] > sync.durable_seq for waiter in sync.waiters))
+                assert not sending.done()
+                sync.hold.clear()
+                await asyncio.wait_for(sending, 5)
+                assert raw in events and wal in events, events
+                assert events.index(raw) < events.index(wal), events
+            finally:
+                sync.hold.clear()
+                await asyncio.gather(sending, return_exceptions=True)
+    asyncio.run(scenario())

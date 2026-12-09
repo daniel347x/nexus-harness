@@ -347,12 +347,16 @@ def _schedule(given):
 
 def _close(given, generation):
     given = given if isinstance(given, dict) else {}
-    return {'state': _one_of('close.state', given.get('state', 'none'), CLOSE_STATES),
+    value = {'state': _one_of('close.state', given.get('state', 'none'), CLOSE_STATES),
             'step': _one_of('close.step', given.get('step'), CLOSE_STEPS),
             'generation': given.get('generation', generation), 'timed_out': given.get('timed_out') is True,
             'finished_by': _one_of('close.finished_by', given.get('finished_by'), FINISHED_BY),
             'decider': _decider_or_none(given.get('decider'), 'close.decider'),
             'requested_at': _number(given.get('requested_at')), 'closed_at': _number(given.get('closed_at'))}
+    # Additive engine actuator evidence: historical card/1 closes retain their exact
+    # shape, while new admissions and preemptions survive publication and restart.
+    value.update({key: given[key] for key in ('close_id', 'mode', 'preempted') if key in given})
+    return value
 
 
 def _hold_row(row):
@@ -411,12 +415,13 @@ def _shed(card):
 def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknown', identity=None, labels=None,
          account=None, process=None, turn=None, episode=None, work=None, schedule=None, settled_since=None,
          close=None, holds=(), items=(), faults=(), forgotten=None, unknown=(), store=None, version=0,
-         updated_at=None, operator_force_closed=None):
+         updated_at=None, operator_force_closed=None, release=None):
     """Build one ``card/1`` with every base key present. Unstated facts read
     ``unknown`` (the state groups, the coverages and the wake) or empty (lists), never settled; ``unknown`` lists each
     state group that reads unknown beside the writer's own codes. Lists are capped (``CAPS``) with their full length
     under ``<name>_count``, items keeping the open ones first; vocabularies are checked (``ValueError``); the card is
-    held to 16 KiB. ``writer`` is answer-time only; the optional ``operator_force_closed`` latch is omitted if None."""
+    held to 16 KiB. ``writer`` is answer-time only; optional force and generation
+    release evidence is omitted when absent, never replaced by a fabricated empty checklist."""
     if not isinstance(id, str) or not id:
         raise ValueError("a card/1's id is the session's id")
     _one_of('runtime', runtime, RUNTIMES)
@@ -431,6 +436,8 @@ def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknow
         'labels': copy.deepcopy(labels) if isinstance(labels, dict) else {}, 'account': _account(account),
         'process': _process(process), 'turn': _turn(turn), 'episode': _episode(episode), 'work': _work(work),
         'schedule': _schedule(schedule), 'settled_since': _stamp(settled_since), 'close': _close(close, generation)}
+    if release is not None:
+        built['release'] = copy.deepcopy(release)
     if operator_force_closed is not None:
         if not isinstance(operator_force_closed, dict):
             raise ValueError("a card/1's operator_force_closed is None or a latch dict")
@@ -880,10 +887,10 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
 #   id=opc@collection_bound,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=Canonical collection-blocked span without an age read; own_turn uses STALL_BUSY during active work and QUIET otherwise. Close.step projects refusals as collection_blocked rather than work stalls.,
+#   comment=Canonical collection-blocked span without an age read; own_turn uses STALL_BUSY during active work and QUIET otherwise. Unknown work schedule ownership and other collection-only refusals use the existing class grace and become collection_blocked rather than work stalls.,
 # ]
 def collection_bound(card: dict | None, code: str | None) -> int | None:
-    """The collection deadline's span, never an age read; codes with their own item return None."""
+    """The collection deadline's span, never an age read; unknown collection evidence uses the class grace."""
     card = card if isinstance(card, dict) else {}
     if code == 'own_turn':
         if any(row.get('reason') == 'self_started_turn' and row.get('disposed') is None
@@ -898,7 +905,8 @@ def collection_bound(card: dict | None, code: str | None) -> int | None:
         return STALL_BUSY
     if code in ('pending_input', 'not_ready'):
         return QUIET
-    if code == 'advisory':
+    if code in ('advisory', 'work_unknown', 'schedule_unknown', 'owner_uncertain',
+                'never_started', 'class_unknown', 'collection_refused'):
         return GRACE[card.get('class', 'unknown')]
     return None
 

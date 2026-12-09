@@ -1,11 +1,8 @@
 """R2 actuator evidence on real host handlers and writers, with no live service or substitute close policy."""
 import asyncio
 import copy
-import importlib
 import json
 import signal
-import sys
-from types import ModuleType
 
 import pytest
 
@@ -17,14 +14,11 @@ from test_claude_syncer_group import hosted, launch, send
 
 
 @pytest.fixture
-def engine_wire(monkeypatch):
-    """The F1 base lacks R1's module. Inject only its frozen mode-mapping interface, never may_close policy."""
-    try:
-        importlib.import_module('engine.meta.closes')
-    except ModuleNotFoundError:
-        wire = ModuleType('engine.meta.closes')
-        wire.card_close_mode = lambda mode: 'forced' if mode in ('force', 'setup_cleanup') else mode
-        monkeypatch.setitem(sys.modules, 'engine.meta.closes', wire)
+def engine_wire():
+    """The joined suite requires the real Engine boundary; no absent-module substitute remains."""
+    from engine.meta import closes
+    assert closes.card_close_mode('force') == 'forced'
+    return closes
 
 
 def request(record, mode='operator'):

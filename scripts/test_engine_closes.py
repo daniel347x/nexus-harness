@@ -544,9 +544,15 @@ def test_close_page_cursors_do_not_hide_old_generations_or_starve_reconciliation
 # boundaries (a held durability fence, a descriptor failure, a process signal) are
 # injected. No substitute may_close, card_close_mode, Close or host RPC result.
 def host_card(host, session):
-    from claude_headless.card_writer import claude_card
+    from claude_headless.catalog.cards import derive
+    from engine.meta import _claude_row
     record = host.store.get("sessions", session.sid) if session.sid not in host.sessions else session.record
-    return claude_card(record, live=(session.sid in host.sessions, None, False, None))
+    resident = session.sid in host.sessions
+    # Pin an explicitly current snapshot at the same boundary as the Catalog's flat
+    # answered rows; exercise its real derive, card adapter and Meta mapping too.
+    columns, body = derive(record, (resident, T0 - 20000, False, None))
+    snapshot = {**body, **columns, "version": 1, "record_rowid": 1, "session_rowid": 1}
+    return _claude_row(snapshot)["facts"]["card1"]
 
 
 @asynccontextmanager
@@ -591,12 +597,25 @@ def mature(session):
     assert gate["ok"] or gate["code"] == "work_unknown", (gate, card)
 
 
-def test_joined_room_close_real_claude_socket_and_group_watch_release(tmp_path, monkeypatch, mode):
+def release_fault_cards():
+    """Injected old-generation resource faults, not actuator responses or substitute close policies."""
+    cards = [close_card(f"agy-joined-release-{n}", owner_gone=True) for n in range(5)]
+    for card in cards:
+        card["release"] = {"generation": 1, "outstanding": ["syncer_watch"], "released_at": None}
+        card["exited_at"] = T0 - 301
+    return cards
+
+
+@pytest.mark.parametrize("fault", [None, "release_stuck", "close_stuck"])
+def test_joined_room_close_real_claude_socket_and_group_watch_release(tmp_path, monkeypatch, mode, fault):
     mode("group")
     async def scenario():
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
             await send(session, "joined close")
+            mature(session)
+            faults = release_fault_cards() if fault == "release_stuck" else (
+                [close_card(f"cc-joined-wedged-{n}") for n in range(4)] if fault == "close_stuck" else [])
             retirements = []
             original = host.syncer.release_session_watches
             def observed(sid, generation, **kwargs):
@@ -604,14 +623,24 @@ def test_joined_room_close_real_claude_socket_and_group_watch_release(tmp_path, 
                 retirements.append((sid, generation, kwargs["timeout_s"], answer))
                 return answer
             monkeypatch.setattr(host.syncer, "release_session_watches", observed)
-            async with joined(host, monkeypatch, [host_card(host, session)]) as (store, meta, close, door, room):
-                answer = await asyncio.to_thread(room.close, session.record["execution_id"],
-                                                 mode="operator", why="joined socket proof")
-                assert answer["ok"] and answer["data"]["state"] in ("terminating", "process_absent", "released")
+            async with joined(host, monkeypatch, [*faults, host_card(host, session)]) as (store, meta, close, door, room):
+                from engine.meta.closes import _cas
+                for old in faults:
+                    row = admit(close, old["id"])
+                    if fault == "close_stuck":
+                        _cas(store, row, state="terminating", terminate_started_at=T0)
+                if fault is None:
+                    answer = await asyncio.to_thread(room.close, session.record["execution_id"],
+                                                     mode="operator", why="joined socket proof")
+                    assert answer["ok"] and answer["data"]["state"] in ("terminating", "process_absent", "released")
+                else:
+                    await joined_pass(host, close, now=T0 + 60)
+                    await settle_transport(host, close, now=T0 + 60)
+                    assert all(for_session(store, old["id"])[0]["state"] == fault for old in faults)
                 await until(lambda: session.record.get("release", {}).get("released_at") is not None)
                 replace_card(store, host_card(host, session))
-                await joined_pass(host, close)
-                [row] = room.closes()["items"]
+                await joined_pass(host, close, now=T0 + 65)
+                [row] = room.closes(session=session.record["execution_id"])["items"]
                 assert row["state"] == "released" and row["absence_proved"] == 1
                 assert row["release_outstanding"] == [] and row["released_at"] is not None
                 assert any(sid == session.sid and generation == session.generation and budget == .05
@@ -619,6 +648,9 @@ def test_joined_room_close_real_claude_socket_and_group_watch_release(tmp_path, 
                 assert not host.releasing
                 assert room.health()["data"]["closes"]["closes_in_flight"] == {
                     "claude": 0, "neon": 0, "opencode": 0}
+                if fault:
+                    assert_joined_health(host, room, monkeypatch, stuck=4 if fault == "close_stuck" else 0,
+                                         releases=5 if fault == "release_stuck" else 0)
     asyncio.run(scenario())
 
 
@@ -752,7 +784,9 @@ def test_joined_preempted_receipt_survives_an_intermediate_closing_publication(t
                 await joined_pass(host, close)
                 await asyncio.wait_for(entered.wait(), 5)
                 assert session.record["close"]["state"] == "closing"
-                replace_card(store, host_card(host, session))
+                closing_card = host_card(host, session)
+                assert closing_card["close"]["close_id"] == f"close:{card['id']}:{session.generation}"
+                replace_card(store, closing_card)
                 await joined_pass(host, close, now=T0 + 1)
                 session.record["holds"] = [sc.hold("stays", "late hold", admitted_at=T0,
                                                    admitted_by=decider("dan", "late race"))]
@@ -765,4 +799,166 @@ def test_joined_preempted_receipt_survives_an_intermediate_closing_publication(t
                 assert row["state"] == "cancelled" and row["last_error"] == "close_preempted:held"
                 assert session.process.returncode is None
                 session.record["holds"] = []
+    asyncio.run(scenario())
+
+
+def assert_joined_health(host, room, monkeypatch, *, stuck=0, releases=0, unhealthy=False):
+    """The actual Room → managers → server projection, without opening a production store."""
+    import importlib
+    from pathlib import Path
+    from types import SimpleNamespace
+    import oc_managers
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "transcription-pane"))
+    server = importlib.import_module("server")
+    answer = room.health()
+    assert answer["data"]["status"] != "ok"
+    reaping = oc_managers.reaping_health({"reaping": {"items_open": 0, "oldest_item_s": None}},
+                                       health={}, room_health=answer)
+    projected = server._reaping_status(SimpleNamespace(
+        reaping_reader=lambda: {"items_open": 0, "oldest_item_s": None},
+        reaping_health_reader=room.health), None)
+    for result in (reaping, projected):
+        assert result["close_stuck"] == stuck and result["release_stuck"] == releases
+        assert result["host_durability_unhealthy"] is unhealthy
+        assert result["ok"] is False and result["degraded"] is True and "⚠" in result["line"]
+    return projected
+
+
+def test_joined_slow_cycle_and_worker_exhaustion_reach_every_health_projection(tmp_path, monkeypatch, mode):
+    mode("group")
+    async def scenario():
+        from claude_headless import syncer
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            async with joined(host, monkeypatch, []) as (store, meta, close, door, room):
+                sync.hold.set()
+                sync.last_cycle = time.monotonic() - 6
+                sync._tick()
+                assert sync.state == "running" and sync.mode == "group"
+                await joined_pass(host, close)
+                assert_joined_health(host, room, monkeypatch, unhealthy=True)
+                sync.hold.clear()
+                await until(lambda: not sync.syncer_lag)
+                real, remaining = sync._cycle, 3
+                def broken(woke=None):
+                    nonlocal remaining
+                    if remaining:
+                        remaining -= 1
+                        raise OSError("joined worker death")
+                    return real(woke)
+                monkeypatch.setattr(sync, "_cycle", broken)
+                sync._kick()
+                await until(lambda: sync.worker_restarts == syncer.MAX_WORKER_RESTARTS and sync.cycles > 0)
+                await sync.durable()
+                def dies(woke=None):
+                    raise OSError("joined worker exhaustion")
+                monkeypatch.setattr(sync, "_cycle", dies)
+                sync._kick()
+                await until(lambda: sync.state == "unhealthy")
+                with pytest.raises(OSError, match="host_durability_unhealthy"):
+                    await sync.durable()
+                await joined_pass(host, close)
+                assert_joined_health(host, room, monkeypatch, unhealthy=True)
+                assert sync.worker_restarts == 3 and sync.mode == "group"
+    asyncio.run(scenario())
+
+
+def test_joined_seed_readback_crosses_real_socket_with_four_terminating_rows(tmp_path, monkeypatch, mode):
+    mode("group")
+    async def scenario():
+        from claude_headless import collection
+        from engine.meta.closes import _cas
+        from engine.seats.watch import indexed
+        monkeypatch.setattr(collection, "READBACK_FRESH_SECONDS", .05)
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            session.record["background_level_known"] = False
+            session.update()
+            card = host_card(host, session)
+            full = [close_card(f"cc-terminating-{n}") for n in range(4)]
+            async with joined(host, monkeypatch, [*full, card]) as (store, meta, close, door, room):
+                for busy in full:
+                    row = admit(close, busy["id"])
+                    _cas(store, row, state="terminating", terminate_started_at=T0)
+                report = await joined_pass(host, close)
+                assert report["seed_readbacks"] == 1
+                await until(lambda: all(f.done() for f in close._seed_pending.values()))
+                answers = [f.result() for f in close._seed_pending.values()]
+                assert len(answers) == 1 and answers[0]["status"] == "queued"
+                await joined_pass(host, close, now=T0 + 5)
+                assert room.health()["data"]["closes"]["closes_in_flight"]["claude"] == 4
+                assert not for_session(store, card["id"])
+                assert not [r for r in indexed(store) if r["item"]["reason"].startswith("stalled:")]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_stuck_releases", [False, True])
+def test_joined_native_handover_uses_real_runtime_writer_and_cancels_waits(
+        tmp_path, monkeypatch, mode, with_stuck_releases):
+    """The native peer is inert; every Engine, Host, Runtime and close-policy owner is real."""
+    mode("group")
+    async def scenario():
+        import json
+        from claude_headless import close_task
+        from claude_headless.card_writer import neon_card
+        from test_neon_close_task import native
+        async with hosted(tmp_path) as host:
+            sync = host.syncer
+            session, _ = native(host.antigravity, monkeypatch, tmp_path)
+            host.syncer = sync
+            (tmp_path / "owner.lock").touch()
+            from claude_headless.collector import BOOT_ID
+            session.record.update(program=P, role="conductor")
+            session.record["labels"].update(lifetime_class="job" if with_stuck_releases else "conductor")
+            session.record.update(wake_pending=not with_stuck_releases, fully_idle=with_stuck_releases,
+                                  settled_since={"mono": time.monotonic() - 20000, "boot_id": BOOT_ID})
+            for name in ("recovery_task", "background_wait_task"):
+                setattr(session, name, asyncio.create_task(asyncio.sleep(3600)))
+            signals = []
+            def signal_exit(proof, sig):
+                signals.append(sig)
+                session.process.exit()
+                return True
+            monkeypatch.setattr(close_task, "_signal", signal_exit)
+            def peer(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session/close":
+                    session.pending[frame["id"]].set_result({})
+            async def drain():
+                pass
+            session.process.stdin.write = peer
+            session.process.stdin.drain = drain
+            writer = asyncio.create_task(session.writer())
+            card = neon_card(session.record, source=session.transcript.source())
+            current = close_card("ses_joined_successor", lifetime_class="conductor", program=P)
+            current["settled_since"] = None
+            faults = release_fault_cards() if with_stuck_releases else []
+            async with joined(host, monkeypatch, [*faults, card, current], programs=[{"handle": P, "kind": "full"}],
+                    tenures=[{"program": P, "number": 1, "session": card["id"], "state": "closed"},
+                             {"program": P, "number": 2, "session": current["id"], "state": "open"}]
+                    ) as (store, meta, close, door, room):
+                try:
+                    for old in faults:
+                        admit(close, old["id"])
+                    report = await joined_pass(host, close)
+                    assert report["handover_admitted" if not with_stuck_releases else "admitted"] == 1
+                    assert report["dispatched"] == 1
+                    await settle_transport(host, close)
+                    await until(lambda: session.record.get("release", {}).get("released_at") is not None)
+                    replace_card(store, neon_card(session.record, source=session.transcript.source()))
+                    await joined_pass(host, close, now=T0 + 5)
+                    [row] = for_session(store, card["id"])
+                    assert row["mode"] == ("automatic" if with_stuck_releases else "handover")
+                    assert row["state"] == "released"
+                    if not with_stuck_releases:
+                        assert session.recovery_task.cancelled() and session.background_wait_task.cancelled()
+                    else:
+                        assert_joined_health(host, room, monkeypatch, releases=5)
+                    assert len(signals) == 1 and not for_session(store, current["id"])
+                finally:
+                    writer.cancel()
+                    await asyncio.gather(writer, return_exceptions=True)
+                    for name in ("recovery_task", "background_wait_task"):
+                        getattr(session, name).cancel()
+                    await asyncio.gather(session.recovery_task, session.background_wait_task, return_exceptions=True)
     asyncio.run(scenario())

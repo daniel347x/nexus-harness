@@ -329,6 +329,7 @@ class Close:
         return row
 
     def _response(self, row, response, now):
+        """Apply the exact actuator receipt without rolling a newer absence or timeout witness backward."""
         if not isinstance(response, dict):
             return _cas(self.store, row, last_error="host_unreachable")
         if (response.get("close_id", row["close_id"]) != row["close_id"]
@@ -336,9 +337,13 @@ class Close:
             return _cas(self.store, row, last_error="witness_missing")
         status = response.get("status")
         if status in ("admitted", "already_closing"):
+            if row["absence_proved"] or row["state"] == "close_stuck":
+                return row
             return _cas(self.store, row, state="terminating", terminate_started_at=row["terminate_started_at"] or now,
                         last_witness_at=now, last_error=None)
         if status == "preempted":
+            if row["absence_proved"]:
+                return row
             return _cas(self.store, row, state="cancelled", finished_by="preempted",
                         last_error=response.get("code") or "close_preempted")
         if status == "already_absent" and response.get("absence_proved") is True:
@@ -380,6 +385,11 @@ class Close:
         else:
             facts = source.get("facts") or {}
             same = _generation(card) == generation
+            closing = card.get("close") or {}
+            if (same and not row["absence_proved"] and closing.get("close_id") == row["close_id"]
+                    and closing.get("preempted")):
+                return _cas(self.store, row, state="cancelled", finished_by="preempted",
+                            last_witness_at=now, last_error=closing["preempted"]) or row
             release = _release(card, facts, generation)
             changes.update(last_witness_at=now, owner_uncertain=int((card.get("process") or {}).get("state") == "unknown"),
                            last_error="close_stuck:timeout_60s" if row["state"] == "close_stuck" else None)
@@ -493,10 +503,10 @@ class Close:
     #   id=engine-meta-closes@Close.step,
     #   slice_labels=opc-session-lifecycle,opc-engine,
     #   kind=ast,
-    #   comment=Advance bounded 64-row close and candidate pages each keeper pass. Reconcile matching-generation witnesses before handover and strict automatic admission; poll injected transport futures under separate per-runtime cap 4 pacing; seed readbacks and releases hold zero slots; publish close and durability causes through Meta intake.,
+    #   comment=Advance bounded 64-row close and candidate pages each keeper pass. Reconcile matching-generation release and preemption witnesses before handover and strict automatic admission; retain pending actuator receipts across intermediate closing publications without rolling absence or timeout backward; seed readbacks and releases hold zero slots under per-runtime cap 4 pacing.,
     # ]
     def step(self, *, now=None, host_health=None, read_watches=None):
-        """Level-triggered A–E close pass; no native read, blocking wait or Workflowy write."""
+        """Level-triggered A–E pass; poll final actuator receipts even after an intermediate closing publication."""
         now = float(self.clock() if now is None else now)
         ensure(self.store)
         index.ensure(self.store)
@@ -518,7 +528,7 @@ class Close:
         # Poll previously dispatched admissions before counting and launching any more.
         for key, future in builtins.list(self._pending.items()):
             existing = _one(self.store, *key)
-            if existing is None or existing["state"] != "admitted":
+            if existing is None or existing["state"] in TERMINAL_STATES:
                 del self._pending[key]
                 continue
             if not future.done():
@@ -529,7 +539,7 @@ class Close:
                 response = future.result()
             except Exception:
                 response = {"status": "host_unreachable"}
-            if row is not None and row["state"] == "admitted":
+            if row is not None and row["state"] not in TERMINAL_STATES:
                 row = self._response(row, response, now) or row
                 projected.add(row["session_id"])
                 if row["last_error"] == "host_unreachable":
@@ -618,7 +628,9 @@ class Close:
         _remember(self.store, "candidate_cursor", index.session_cursor(candidates[-1]) if
                   len(candidates) == PAGE else None, now)
         counts = _counts(self.store)
-        pending_counts = {rt: sum(_runtime(sid) == rt for sid, gen in self._pending) for rt in counts}
+        pending_counts = {rt: sum(_runtime(sid) == rt and
+                                 (_one(self.store, sid, gen) or {}).get("state") == "admitted"
+                                 for sid, gen in self._pending) for rt in counts}
         dispatch_after = _memo(self.store, "dispatch_cursor")
         where, args = "state='admitted'", []
         if dispatch_after:
