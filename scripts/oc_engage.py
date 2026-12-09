@@ -308,10 +308,10 @@ def is_conductor(session: dict, numbers: dict) -> bool:
 #   id=oc-engage@conductor_card,
 #   slice_labels=opc-engage,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Project an engage Conductor from the collected Room holder across all three backends, retaining legacy ProgramView inputs. Unknown remains undecided, closed remains current and resumable, and context capacity is metadata only.,
+#   comment=Project an engage Conductor from the collected Room holder across all three backends, retaining legacy ProgramView inputs. Preserve attention as needs attention, unknown as undecided and closed as current and resumable; context capacity is metadata only.,
 # ]
 def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms, view_error: str | None = None) -> dict:
-    """Project a collected Room holder or legacy ProgramView; the NOW window and context never override it."""
+    """Project a collected Room holder or legacy ProgramView without erasing attention; NOW and context never override it."""
     from engine.meta.rules import ConductorStatus, acting_conductor, backend_of
     from oc_common import row_session_id
     if view is None:
@@ -329,8 +329,7 @@ def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms,
         if status == "live" and (not h.get("session") or h.get("state") not in ("starting", "open", "closed")):
             status = "unknown"
         current = ({**h, "state": {"running": "busy", "starting": "busy", "recovering": "busy",
-                                  "waiting": "waiting", "done": "idle",
-                                  "attention": "idle"}.get(h.get("phase"), h.get("phase"))}
+                                  "waiting": "waiting", "done": "idle"}.get(h.get("phase"), h.get("phase"))}
                    if status == "live" and h.get("session") else None)
         status = status if status in {s.value for s in ConductorStatus} else "unknown"
         reading = ConductorReading(current, why, ConductorStatus(status))

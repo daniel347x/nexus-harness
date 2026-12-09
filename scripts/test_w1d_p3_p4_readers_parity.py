@@ -134,6 +134,70 @@ def test_d3_05_source_label_does_not_call_explicit_unknown_live():
     )
 
 
+@pytest.mark.parametrize("status", ["gone", "ended", "not_found"])
+def test_chain1_f3_terminal_status_is_ended_unless_the_row_is_actually_trimmed(status):
+    """Terminal status wording is distinct from both positive liveness and History trimming."""
+    from oc_view_sources import _liveness
+
+    member = {"id": IDS["opencode"], "status": status}
+    assert _liveness(member) == "ended"
+    assert _liveness({**member, "trimmed": True}) == "trimmed"
+
+
+@pytest.mark.parametrize("backend", IDS)
+@pytest.mark.parametrize("phase, expected", [("gone", "ended"), ("unknown", "unknown")])
+def test_chain1_f3_room_members_keep_ended_and_unknown_out_of_busy_selection(scene, monkeypatch, backend, phase, expected):
+    """Carry real Room evidence through acquisition, wording and the always-listed busy selection."""
+    import oc_view_run
+    import oc_view_sources as sources
+
+    state = scene(backend=backend, phase=phase, workers=False)
+    wire_sources(state, monkeypatch)
+    [member] = oc_view_run._members_now(deepcopy(state.native))
+    calls = state.require("session", scenario="Chain 1 F3", fresh=True)
+    assert calls[-1][3]["data"]["state"] == ("ended" if phase == "gone" else "unknown")
+    assert member["status"] == ("gone" if phase == "gone" else "unknown")
+    assert sources._liveness(member) == expected
+    assert "status" not in state.native[0]
+
+    shown = sources.session_lines([member], [], now=T0 + sources.LIVE_SECONDS + 100)
+    [row] = [row for row in shown["rows"] if row["kind"] == "session"]
+    assert row["fields"][0]["qualifiers"]["liveness"] == expected
+    assert "live busy" not in "\n".join(shown["lines"])
+    assert "trimmed" not in row["fields"][0]["note"]
+
+    # An old helper has no other route into the always-listed set: listing it would prove busy was set.
+    helper = {**member, "title": "Fixture helper", "metadata": {"kind": "helper", "row": "HELPER"}}
+    selected = sources.session_lines([helper], [], now=T0 + sources.LIVE_SECONDS + 100)
+    assert selected["counts"]["listed"] == 0
+    assert selected["counts"]["helpers"] == 1
+    assert not any(row["kind"] == "session" for row in selected["rows"])
+
+
+@pytest.mark.parametrize("answer", [
+    {"data": {"state": "ended", "phase": "done"}, "error": None},
+    {"data": {"state": "open", "phase": "gone"}, "error": None},
+    {"data": None, "error": {"code": "not_found"}},
+], ids=["ended", "gone-phase", "not-found"])
+def test_chain1_f3_terminal_room_projections_are_gone_not_idle_or_busy(monkeypatch, answer):
+    """A gone phase and a missing canonical row follow the same terminal path as an ended lifecycle."""
+    from contextlib import contextmanager
+    import oc_meta
+    import oc_view_run
+    import oc_view_sources as sources
+
+    @contextmanager
+    def open_room():
+        yield SimpleNamespace(session=lambda *args, **kwargs: deepcopy(answer))
+
+    monkeypatch.setattr(oc_meta, "open_room", open_room)
+    [member] = oc_view_run._members_now([{"id": IDS["opencode"]}])
+    assert member["status"] == "gone"
+    assert sources._liveness(member) == "ended"
+    [row] = sources.session_lines([member], [])["rows"]
+    assert row["fields"][0]["qualifiers"]["liveness"] == "ended"
+
+
 def test_d3_06_compact_room_and_rich_copy_share_the_real_non_recursive_backend(scene, monkeypatch, history_db):
     """D3.06 preserved: native reasoning/metadata remain in rich copies, not invented compact fields."""
     import oc_claude_view as cv

@@ -391,10 +391,10 @@ def _ms(value):
 #   id=oc-view-sources@_liveness,
 #   slice_labels=opc-room-api,opc-boom,
 #   kind=ast,
-#   comment=Project collected boom status without I/O: explicit canonical unknown stays unknown, while trimmed, known idle or busy and absent-status wording retain their existing display meanings.,
+#   comment=Project collected boom status without I/O: gone or ended is ended and never busy, explicit canonical unknown stays unknown, and only a trimmed row is labelled trimmed; known idle or busy and absent-status wording keep their existing meanings.,
 # ]
 def _liveness(session):
-    """live busy · live idle · unknown · trimmed; an absent status retains its existing label. A Claude phase stands in
+    """live busy · live idle · ended · unknown · trimmed; an absent status retains its existing label. A Claude phase stands in
     when the owner passed no status; waiting on background tasks is idle (askable)."""
     if session.get("trimmed"):
         return "trimmed"
@@ -409,6 +409,8 @@ def _liveness(session):
         return "live"
     if state in ("unknown", "UNKNOWN"):
         return "unknown"
+    if state in ("gone", "ended", "not_found"):
+        return "ended"
     if state is None:
         return "live"
     return "live idle" if state in ("idle", "idle?", "bg-wait") else "live busy"
@@ -456,7 +458,7 @@ def _who(session, usage):
 #   id=oc-view-sources@session_lines,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Part B of the other-sources index: the program's sessions from the NOW snapshot's members plus registry-only Conductors (trimmed), one line each (id · row code and its oc_stamp label · agent or model#level · live idle | live busy | trimmed, -NNN for a Conductor, the socket for a worker); the row from the launch stamp, else the usage database's session_rows (read-only, two-second bound), else the title-derived role marked (from title); lists every live session (busy now or active within a day), the newest 20 Conductors and the newest 30 others (a helper only while live), then one count line.,
+#   comment=Part B of the other-sources index: the program's sessions from the NOW snapshot's members plus registry-only Conductors (trimmed), one line each (id · row code and its oc_stamp label · agent or model#level · live idle | live busy | ended | unknown | trimmed, -NNN for a Conductor, the socket for a worker); the row from the launch stamp, else the usage database's session_rows (read-only, two-second bound), else the title-derived role marked (from title); lists busy or recently active sessions, the newest 20 Conductors and the newest 30 others (a helper only while busy or recent), then one count line; ended and unknown labels never set busy.,
 # ]
 def session_lines(members, registry, *, usage_db=None, now=None, program=None):
     """Part B: {"lines", "rows" (the JSON twin's part-B rows), "counts"}.
@@ -464,8 +466,9 @@ def session_lines(members, registry, *, usage_db=None, now=None, program=None):
     ``members`` are the program's sessions as the NOW snapshot holds them (``oc_view_run._row_data``'s "members"):
     {id, title, agent, model {providerID, id, variant}, time {created, updated} in ms, metadata (OpenCode's, with its
     launch stamp; a Claude session's kind, socket, conductor_n …), parentID}, a Claude one with "backend": "claude"
-    and "claude": {phase, reasons}; optionally "status" (the NOW window's state: busy, retry, bg-wait or idle; None
-    unknown) and "trimmed": True for a session History alone still holds. ``registry`` is the packet's normalized
+    and "claude": {phase, reasons}; optionally "status" (the collected state: busy, retry, bg-wait, idle, gone or
+    explicit unknown; None retains legacy unspecified wording) and "trimmed": True for a session History alone
+    still holds. ``registry`` is the packet's normalized
     registry; its Conductors absent from ``members`` are listed as trimmed. ``usage_db`` is the usage database's
     path, or None. ``now`` (Unix seconds) defaults to the newest member activity, so the same inputs give the same
     lines. ``program`` is the handle the count line's command names."""

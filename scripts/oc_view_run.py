@@ -1745,10 +1745,10 @@ async def _tool_ceiling(cache, run, current, build, handoff, *, ceiling, trim, w
 #   id=oc-view-run@_members_now,
 #   slice_labels=opc-room-api,opc-boom,
 #   kind=ast,
-#   comment=Refresh selected boom members through fresh Room session evidence on a worker thread. Project canonical busy, settled, gone and unknown states without independent backend status readers, retaining only known-done recorded-watch waiting; an unavailable opener adds no fabricated idle label.,
+#   comment=Refresh selected boom members through fresh Room session evidence on a worker thread. Project ended lifecycle, gone phase or not_found to gone, preserve canonical busy and unknown states without independent backend status readers, and retain only known-done recorded-watch waiting; an unavailable opener adds no fabricated idle label.,
 # ]
 def _members_now(members):
-    """Give selected boom members fresh canonical state without changing their complete-copy metadata."""
+    """Give selected boom members fresh canonical state, preserving terminal readings and complete-copy metadata."""
     import oc_meta
     from concurrent.futures import ThreadPoolExecutor
     members = [dict(member) for member in members or [] if isinstance(member, dict)]
@@ -1762,7 +1762,7 @@ def _members_now(members):
                 if token != "unknown" and oc_meta._room_watch_wait(room, data):
                     token = "bg-wait"
                 member["status"] = (token if token is not None else
-                                    "gone" if data.get("state") == "ended" or
+                                    "gone" if data.get("state") == "ended" or data.get("phase") == "gone" or
                                     (answer.get("error") or {}).get("code") == "not_found" else "idle")
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:

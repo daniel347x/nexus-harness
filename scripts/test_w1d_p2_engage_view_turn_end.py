@@ -185,7 +185,7 @@ def prohibit_leftover_calls(monkeypatch):
 
 
 @pytest.mark.parametrize("backend", IDS)
-@pytest.mark.parametrize("phase", ["running", "done", "unknown", "gone"])
+@pytest.mark.parametrize("phase", ["running", "done", "attention", "unknown", "gone"])
 def test_d2_01_engage_acquires_room_without_losing_its_card(scene, monkeypatch, capsys, backend, phase):
     """D2.01 migration: exercise the actual CLI acquisition, not a replacement build_card."""
     import oc_engage as engage
@@ -211,8 +211,44 @@ def test_d2_01_engage_acquires_room_without_losing_its_card(scene, monkeypatch, 
         assert conductor["status"] == "gone" and conductor["live"] is False
     else:
         assert conductor["session"] == state.sid and conductor["live"] is True
+        if phase == "attention":
+            assert conductor["status"] == "attention" and conductor["why"] == "needs attention"
     assert set(shown) >= {"card", "workers", "moves", "company_facing", "state"}
     state.require("program", "holder", scenario="D2.01")
+
+
+@pytest.mark.parametrize("backend", IDS)
+@pytest.mark.parametrize("phase, expected, wording", [
+    ("running", "mid-turn", "mid-turn"),
+    ("starting", "mid-turn", "mid-turn"),
+    ("recovering", "mid-turn", "mid-turn"),
+    ("waiting", "background", "its turn is closed; a background wait runs"),
+    ("done", "idle", "idle"),
+    ("attention", "attention", "needs attention"),
+])
+def test_chain1_f4_conductor_card_preserves_room_holder_phase(backend, phase, expected, wording):
+    """The canonical holder envelope must not erase attention or change the other phase projections."""
+    import oc_engage
+    from test_oc_engage import Rooms
+
+    holder = {"session": IDS[backend], "number": 7, "status": "live", "state": "open", "phase": phase}
+    card = oc_engage.conductor_card({"data": {"holder": holder}, "error": None}, {}, None, [], Rooms())
+    assert card["session"] == IDS[backend] and card["backend"] == backend
+    assert card["live"] is True
+    assert (card["status"], card["why"]) == (expected, wording)
+
+
+@pytest.mark.parametrize("backend", IDS)
+def test_chain1_f4_unknown_coverage_does_not_present_holder_attention_as_known(backend):
+    """Keep the existing unknown-coverage precedence even when the envelope contains an attention phase."""
+    import oc_engage
+    from test_oc_engage import Rooms
+
+    holder = {"session": IDS[backend], "number": 7, "status": "live", "state": "open", "phase": "attention"}
+    view = {"data": {"holder": holder}, "error": {"code": "unknown_coverage", "message": "Coverage is unknown."}}
+    card = oc_engage.conductor_card(view, {}, None, [], Rooms())
+    assert card["status"] == "unknown" and card["live"] is None
+    assert card["why"] == "Coverage is unknown."
 
 
 @pytest.mark.parametrize("boundary", ["window", "program-members", "neon"], ids=[
