@@ -200,6 +200,7 @@ def test_export_card_frontmatter_keeps_colons_and_literal_title_text(tmp_path):
 
 # levels 4 and 5
 
+from engine.desk import Desk
 from memory import formats, l45_files as l45
 
 
@@ -256,16 +257,40 @@ def test_claims_recheck_quotes_and_replace_declared_edges(tmp_path):
     db.close()
 
 
+def live_desk(tmp_path):
+    """A private live Desk store: the L5 ingest's only source, never a live database."""
+    desk = Desk.open(tmp_path / "desk-test.sqlite3")
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_counters SET value=1, text_value='live' WHERE key='cutover_state'")
+    return desk
+
+
+def issue_ruling(desk, *, run_id="DK-20261202-120000", item_ref="B0231.1",
+                 now_ms=1796200000000, **changes):
+    """Issue one ruling through the real Desk facade and return its legacy projection."""
+    desk.create_run(run_id, "Desk-001", "B0231",
+                    [{"ref": item_ref, "program": "[ap:ROOTAP]", "sender": "Conductor",
+                      "inbox_n": 1, "at": now_ms}],
+                    desk_session="Manager-Session-351", now_ms=now_ms)
+    ruling, _, _ = desk.commit_ruling(
+        run_id, item_ref, ruling_fixture(**changes),
+        delivery={"target_address": "program:[ap:ROOTAP]", "voice_label": "Desk-001",
+                  "message_text": "The Desk's ruling."}, now_ms=now_ms)
+    return ruling
+
+
 def test_rulings_summary_grill_notes_relationships_and_stamp_cut(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     seed_l1(db)
-    repo = fixture_repo(tmp_path)
-    path = "memory/rulings/2026/12/02/DR-20261202-001--ROOTAP--bring-memory-live.md"
-    ruling = ruling_fixture(ruling="Yes. [desk:DR-20261201-002] A copied ruling. [/desk:DR-20261201-002]")
-    commit(repo, {path: formats.render_ruling(ruling)})
-    assert l45.ingest_rulings(args(db), config(repo))["documents"] == 1
+    desk = live_desk(tmp_path)
+    ruling = issue_ruling(
+        desk, ruling="Yes. [desk:DR-20261201-002] A copied ruling. [/desk:DR-20261201-002]")
+    cfg = {"engine_store_path": str(desk.store.path)}
+    first = l45.ingest_rulings(args(db), cfg, desk=desk)
+    assert first["mode"] == "rebuild" and first["documents"] == 1
     doc = db.execute("SELECT * FROM docs WHERE level=5").fetchone()
     assert doc["author"] == "desk" and doc["kind"] == "ruling"
+    assert doc["path"] == "desk:" + ruling["id"]
     chunks = db.execute("SELECT seq,class,retrievable,text FROM chunks WHERE doc_id=? ORDER BY seq",
                         (doc["doc_id"],)).fetchall()
     assert [(row["class"], row["retrievable"]) for row in chunks] == [
@@ -275,63 +300,85 @@ def test_rulings_summary_grill_notes_relationships_and_stamp_cut(tmp_path):
     rels = {row["rel"] for row in db.execute("SELECT rel FROM edges")}
     assert {"owns", "rests_on", "for_item", "see_also", "about", "appears_in"} <= rels
     assert db.execute("SELECT how FROM edges WHERE rel='rests_on'").fetchone()[0] == "verified"
-    ruling["notes"][0]["quote"] = "An invented statement that was never said."
-    ruling["see_also"] = []
-    commit(repo, {path: formats.render_ruling(ruling)})
-    l45.ingest_rulings(args(db), config(repo))
+    # The ruling is immutable; a later rebuild re-verifies its evidence against the current L1.
+    db.upsert_doc({"key": "h:fixture#turn", "level": 1, "author": "dan", "kind": "turn",
+                   "session": "Manager-Session-351", "event_ts": 1796199000000},
+                  [{"seq": 0, "text": "An invented statement that was never said.", "class": "said"}])
+    db.commit()
+    second = l45.ingest_rulings(args(db, full=True), cfg, desk=desk)
+    assert second["mode"] == "rebuild"
     assert db.execute("SELECT how FROM edges WHERE rel='rests_on'").fetchone()[0] == "declared"
-    assert db.execute("SELECT count(*) FROM edges WHERE rel='see_also'").fetchone()[0] == 0
     db.close()
+    desk.close()
 
 
 def test_independent_level_four_and_five_watermarks_do_not_skip_other_files(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     seed_l1(db)
     repo = fixture_repo(tmp_path)
+    desk = live_desk(tmp_path)
+    issue_ruling(desk)
     claim_path = "memory/claims/memory.md"
-    ruling_path = "memory/rulings/2026/12/02/DR-20261202-001--ROOTAP--bring-memory-live.md"
-    sha = commit(repo, {
-        claim_path: formats.render_topic_file({"title": "Memory", "header": "", "claims": [claim_fixture()]}),
-        ruling_path: formats.render_ruling(ruling_fixture())})
+    sha = commit(repo, {claim_path: formats.render_topic_file(
+        {"title": "Memory", "header": "", "claims": [claim_fixture()]})})
     assert l45.ingest_claims(args(db), config(repo))["documents"] == 1
-    assert store.get_meta(db, "l4_commit") == sha and store.get_meta(db, "l45_commit") is None
-    assert l45.ingest_rulings(args(db), config(repo))["documents"] == 1
-    assert store.get_meta(db, "l5_commit") == sha and store.get_meta(db, "l45_commit") == sha
+    assert store.get_meta(db, "l4_commit") == sha
+    assert store.get_meta(db, "l5_desk_seq") is None
+    cfg = config(repo, engine_store_path=str(desk.store.path))
+    first = l45.ingest_rulings(args(db), cfg, desk=desk)
+    assert first["mode"] == "rebuild" and first["documents"] == 1
+    assert store.get_meta(db, "l4_commit") == sha
+    assert store.get_meta(db, "l5_commit") is None and store.get_meta(db, "l45_commit") is None
+    seq = desk.seq_witness(0)[1]
+    assert store.get_meta(db, "l5_desk_store_id") == first["store_id"]
+    assert store.get_meta(db, "l5_desk_seq") == str(seq)
+    assert store.get_meta(db, "l5_desk_chain_hash") == first["chain_hash"]
     changes = db.total_changes
-    assert l45.ingest_claims(args(db), config(repo))["files"] == 0
-    assert l45.ingest_rulings(args(db), config(repo))["files"] == 0
+    assert l45.ingest_claims(args(db), cfg)["files"] == 0
+    assert l45.ingest_rulings(args(db), cfg, desk=desk)["documents"] == 0
     assert db.total_changes == changes
     db.close()
+    desk.close()
 
 
 def test_empty_claim_and_ruling_sources_succeed_without_documents(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     repo = fixture_repo(tmp_path)
-    assert l45.ingest_claims(args(db), config(repo))["documents"] == 0
-    assert l45.ingest_rulings(args(db), config(repo))["documents"] == 0
+    desk = live_desk(tmp_path)
+    cfg = config(repo, engine_store_path=str(desk.store.path))
+    assert l45.ingest_claims(args(db), cfg)["documents"] == 0
+    # No desk= seam: the ingest opens Desk.reader(cfg['engine_store_path']) itself.
+    result = l45.ingest_rulings(args(db), cfg)
+    assert result["documents"] == 0
+    assert store.get_meta(db, "l5_desk_seq") == "0"
     assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
     db.close()
+    desk.close()
 
 
 def test_ruling_refresh_preserves_stamps_owned_by_other_pages(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     seed_l1(db)
-    repo = fixture_repo(tmp_path)
-    path = "memory/rulings/2026/12/02/DR-20261202-001--ROOTAP--bring-memory-live.md"
-    ruling = ruling_fixture()
-    commit(repo, {path: formats.render_ruling(ruling)})
-    stamp_edge = {"src": "ruling:DR-20261202-001", "rel": "appears_in", "dst": "wf:external-page",
+    desk = live_desk(tmp_path)
+    ruling = issue_ruling(desk)
+    cfg = {"engine_store_path": str(desk.store.path)}
+    key = "ruling:" + ruling["id"]
+    assert l45.ingest_rulings(args(db), cfg, desk=desk)["documents"] == 1
+    before = db.execute("SELECT page_sha,content_sha FROM docs WHERE key=?", (key,)).fetchone()
+    stamp_edge = {"src": key, "rel": "appears_in", "dst": "wf:external-page",
                   "src_level": 5, "dst_level": 3, "how": "mechanical"}
     db.upsert_doc({"key": "wf:external-page", "level": 3, "author": "program-agent",
                    "kind": "steer", "event_ts": 1796200000000},
                   [{"text": "The program's own retained text.", "class": "program"}], [stamp_edge])
-    l45.ingest_rulings(args(db), config(repo))
-    assert db.execute("SELECT dst FROM edges WHERE rel='appears_in'").fetchone()[0] == "wf:external-page"
-    ruling["state"] = "confirmed"
-    commit(repo, {path: formats.render_ruling(ruling)})
-    l45.ingest_rulings(args(db), config(repo))
+    db.commit()
+    desk.record_fate(ruling["id"], "confirm", actor_kind="manager", now_ms=1796200100000)
+    assert l45.ingest_rulings(args(db), cfg, desk=desk)["documents"] == 1
+    after = db.execute("SELECT page_sha,content_sha FROM docs WHERE key=?", (key,)).fetchone()
+    assert after["page_sha"] == before["page_sha"]
+    assert after["content_sha"] != before["content_sha"]
     assert db.execute("SELECT dst FROM edges WHERE rel='appears_in'").fetchone()[0] == "wf:external-page"
     db.close()
+    desk.close()
 
 
 def test_claim_quotation_cannot_verify_pasted_words_in_the_named_turn(tmp_path):

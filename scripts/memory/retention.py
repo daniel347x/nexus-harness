@@ -8,6 +8,10 @@ leaves the index whole (docs, chunks, vec, external FTS5, edges, embedding_docs)
 and pruned levels refresh their vectors/ NumPy cache so aged-out rows leave the
 search cache too. Removing the five misfiled Oct/Nov program-cut Docks from L2 is
 a separate explicit one-off operator command, never run implicitly by ingest.
+
+Desk run scratch folders under <state_dir>/desk/runs are trimmed only by
+trim_desk_runs, and only after the exact live-Desk gate: aged terminal runs leave,
+while active, recent and unknown folders stay.
 """
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ import fcntl
 import json
 from pathlib import Path
 import re
+import shutil
 import time
 
 from memory import compact, store, vectors
@@ -30,6 +35,9 @@ DEFAULT_RETENTION_DAYS: dict[int, int | None] = {
     5: 730,
     6: None,
 }
+TERMINAL_DESK_RUN_STATES = frozenset(("finished", "failed", "withdrawn", "none accepted",
+                                      "abandoned", "imported_orphan"))
+DESK_RUN_SCRATCH_DAYS = 30
 EARLIER_CUT = re.compile(r"·\s*earlier record,\s*cut at -\d+\b", re.I)
 
 
@@ -125,12 +133,16 @@ def _refresh_level_caches(db, cfg: dict | None, levels: list[int]) -> list[int]:
 #   id=opc-memory@prune_expired,
 #   slice_labels=opc-memory,opc-memory-time,opc-desk-rulings,
 #   kind=ast,
-#   comment=Deletes whole aged-out documents above level 1 across docs, chunks, vec, external FTS5, edges and embedding_docs under the configured per-level retention_days windows (default L2 730d, L3 180d, L5 730d), bumps vec_generation and refreshes pruned levels' vectors/ caches so aged-out rows leave the search cache too.,
+#   comment=Deletes whole aged-out documents above level 1 across docs, chunks, vec, external FTS5, edges and embedding_docs under the configured per-level retention_days windows (default L2 730d, L3 180d, L5 730d), bumps vec_generation and refreshes pruned levels' vectors/ caches so aged-out rows leave the search cache too. With trim_runs and a configured state_dir it also trims aged terminal Desk run scratch folders (trim_desk_runs) and attaches its counts as desk_runs.,
 # ]
 def prune(db, cfg: dict | None = None, *, now_ms: int | None = None,
           levels: list[int] | None = None, refresh_vectors: bool = True,
-          dry_run: bool = False) -> dict:
-    """Delete whole aged-out documents above L1 and synchronize pruned vectors/ caches."""
+          dry_run: bool = False, desk=None, trim_runs: bool = False) -> dict:
+    """Delete whole aged-out documents above L1 and synchronize pruned vectors/ caches.
+
+    trim_runs also trims aged terminal Desk run scratch folders after the exact
+    live-Desk gate and attaches trim_desk_runs' counts as desk_runs.
+    """
     started = time.monotonic()
     now = int(time.time() * 1000) if now_ms is None else int(now_ms)
     table = windows(cfg)
@@ -177,7 +189,7 @@ def prune(db, cfg: dict | None = None, *, now_ms: int | None = None,
         db.commit()
         if refresh_vectors:
             refreshed = _refresh_level_caches(db, cfg, pruned_levels)
-    return {
+    result = {
         "dry_run": dry_run,
         "now_ms": now,
         "windows": window_summary(cfg),
@@ -188,6 +200,63 @@ def prune(db, cfg: dict | None = None, *, now_ms: int | None = None,
         "vectors_refreshed": refreshed,
         "seconds": round(time.monotonic() - started, 3),
     }
+    if trim_runs and cfg and cfg.get("state_dir"):
+        result["desk_runs"] = trim_desk_runs(cfg, desk=desk, now_ms=now, dry_run=dry_run)
+    return result
+
+
+# @beacon[
+#   id=opc-memory@trim_desk_runs,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Removes aged terminal Desk run scratch folders under state_dir/desk/runs after the exact live-Desk gate: one 200-run-id indexed read per short snapshot, then rmtree outside it, using finished_at_ms when set and started_at_ms otherwise (default 30 days, cfg desk_run_scratch_days). Starting, running, recent and unknown folders stay; run.json and receipts_synced are never read, and a dry run removes nothing.,
+# ]
+def trim_desk_runs(cfg: dict, *, desk=None, now_ms: int | None = None,
+                   keep_days: int | None = None, dry_run: bool = False) -> dict:
+    """Delete only aged terminal Desk run scratch folders; every other folder stays.
+
+    The live-Desk gate runs first, so a pre-flip or importing store removes nothing.
+    A caller-injected ``desk`` is never closed here; an owned reader always is.
+    """
+    owned = None
+    if desk is None:
+        from engine.desk import Desk
+        desk = owned = Desk.reader(cfg.get("engine_store_path"))
+    try:
+        desk.require_live()
+        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        days = int(cfg.get("desk_run_scratch_days", DESK_RUN_SCRATCH_DAYS) if keep_days is None else keep_days)
+        cutoff = now - days * DAY_MS
+        runs = Path(cfg["state_dir"]) / "desk" / "runs"
+        candidates = (sorted(p for p in runs.iterdir() if p.name.startswith("DK-") and p.is_dir())
+                      if runs.is_dir() else [])
+        removed: list[str] = []
+        kept_active = kept_recent = kept_unknown = 0
+        for start in range(0, len(candidates), 200):
+            page = candidates[start:start + 200]
+            with desk.store.read_snapshot() as snap:
+                marks = ",".join("?" for _ in page)
+                rows = {row["run_id"]: row for row in snap.read(
+                    "SELECT run_id,state,started_at_ms,finished_at_ms FROM desk_runs"
+                    f" WHERE run_id IN ({marks})", [path.name for path in page])}
+            for path in page:
+                row = rows.get(path.name)
+                if row is None:
+                    kept_unknown += 1
+                elif row["state"] not in TERMINAL_DESK_RUN_STATES:
+                    kept_active += 1
+                elif int(row["finished_at_ms"] or row["started_at_ms"]) >= cutoff:
+                    kept_recent += 1
+                else:
+                    if not dry_run:
+                        shutil.rmtree(path)
+                    removed.append(path.name)
+        return {"removed": len(removed), "removed_run_ids": removed, "kept_active": kept_active,
+                "kept_recent": kept_recent, "kept_unknown": kept_unknown,
+                "dry_run": dry_run, "keep_days": days}
+    finally:
+        if owned is not None:
+            owned.close()
 
 
 def _find_misfiled_l2(db) -> list[dict]:
