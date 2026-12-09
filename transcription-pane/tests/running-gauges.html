@@ -6,7 +6,7 @@
 // the three under test: tokens-core.js, running-gauges.js and running-strip.js, which mounts itself as on the real page.
 // The Programs list is a stand-in opcSidebar on the page's own sessions frame; POST /api/tokens is inert and answered from
 // fixtures/tokens/gauges.json, pane_tokens' own answers for its synthetic ledger (test_pane_tokens.py proves it).
-// ?shot=1 stops with the gauges on screen for a screenshot (chrome --headless=new --screenshot=… …/running-gauges.html?shot=1).
+// ?shot=1 stops with the gauges on screen for a screenshot (bash scripts/headless_chrome.sh --screenshot=… …/running-gauges.html?shot=1).
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});document.getElementById('results').textContent='running… '+checks.length+' checks, the last: '+name.slice(0,100);return !!ok;};
   const errors=[],sleep=ms=>new Promise(r=>setTimeout(r,ms)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b),sum=list=>list.reduce((a,b)=>a+b,0);

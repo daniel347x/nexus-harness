@@ -13,7 +13,7 @@
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   // ?shot=view|usage|stars|all stops the run there, leaving that state on screen for a Chrome screenshot
-  // (chrome --headless=new --window-size=1400,1000 --screenshot=… …/pane-toggles.html?shot=view).
+  // (bash scripts/headless_chrome.sh --window-size=1400,1000 --screenshot=… …/pane-toggles.html?shot=view).
   const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
   try{
     const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+

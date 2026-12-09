@@ -57,7 +57,7 @@
     };`;
   // ?shot=pickers-docks|pickers-groups|pickers-desktop stops the run there, that picker open, for a Chrome screenshot;
   // ?shot=layout-collapsed|layout-open|layout-open-chooser stops after the first Dock pick, the Controls bar so
-  // (chrome --headless=new --window-size=390,1100 --screenshot=… …/glimpse-view.html?shot=pickers-docks).
+  // (bash scripts/headless_chrome.sh --window-size=390,1100 --screenshot=… …/glimpse-view.html?shot=pickers-docks).
   const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
   let w,d,api;
   try {
