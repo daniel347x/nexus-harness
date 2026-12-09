@@ -1,4 +1,4 @@
-"""OpenCode sessions for the sidebar's trees, and one session's glance (read-only, bounded).
+"""Room-owned OpenCode inventory for the sidebar, with native display and activity enrichment.
 
 The pane lists the OpenCode sessions that belong to a program (Conductors, seats, helpers, workers and the subagent
 children under them), so a mixed program reads as one tree beside its Claude Code sessions, and freestanding sessions
@@ -7,9 +7,10 @@ folder). The shared universe decides inclusion, without a second age filter or c
 sessions and keep their existing exclusion. This module supplies glances (status, outcome, model, cost and
 the last few text messages); opencode_conversation supplies the full conversation rows separately.
 
-Every read goes through the pane server with OpenCode's Basic auth added here (never sent to the browser), with short
-timeouts and size bounds; the Claude rows never wait on it (the browser asks separately), and a failure is reported
-as `unavailable`, never as an empty program.
+Room owns inventory membership and placement; native HTTP reads retain their timeouts, size bounds and server-held
+Basic auth (never sent to the browser). HTTP outages keep Room rows with `httpDegraded`; failed Room drains retain
+a complete cache with `roomDegraded`, or report `unavailable` without one. With no Room store the legacy HTTP-only
+inventory remains available, reporting HTTP failure as `unavailable`. Claude rows never wait on these reads.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import pane_room
 from universe import UniverseEvidence, session_key
 
 READ_LIMIT = 16 * 1024 * 1024        # one OpenCode response, bytes
@@ -45,6 +47,7 @@ ACTIVITY_MESSAGES = 4                # small tail pages; continue past notificat
 SESSION_ID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
 SHELL_ID = re.compile(r"sh_[A-Za-z0-9]{8,64}")
 CLAUDE_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+AGY_ID = re.compile(r"agy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
 
 
@@ -127,7 +130,8 @@ def _directory(session: dict) -> str | None:
 
 
 def _identity(value) -> str | None:
-    return value if isinstance(value, str) and (SESSION_ID.fullmatch(value) or CLAUDE_ID.fullmatch(value)) else None
+    return value if isinstance(value, str) and (
+        SESSION_ID.fullmatch(value) or CLAUDE_ID.fullmatch(value) or AGY_ID.fullmatch(value)) else None
 
 
 def _forked(metadata) -> bool:
@@ -292,15 +296,17 @@ def program_rows(sessions: list, busy: set, now: float | None = None, places: di
     return out
 
 
-def opencode_evidence(rows):
-    """Normalize legacy display seconds to evidence ms; activity is max(updated, idle).
+def opencode_evidence(rows, *, unknown_ids=()):
+    """Normalize display seconds to evidence ms; Room-unknown sessions are never live.
 
     The raw OpenCode time.* values are ms. opencode_row's existing display fields
     are seconds (shared with the browser/History); never guess their unit here.
     """
+    unknown = frozenset(unknown_ids) if unknown_ids else frozenset()
     return [{'key': 'opencode:' + row['id'], 'program': row.get('program'),
-             'parent_key': session_key(row.get('parentId') or row.get('parentSeat')),
-             'manager': row.get('manager') is True, 'live': row.get('busy') is True or row.get('waiting') is True,
+             'parent_key': session_key(row.get('parent') or row.get('parentId') or row.get('parentSeat')),
+             'manager': row.get('manager') is True,
+             'live': False if row['id'] in unknown else (row.get('busy') is True or row.get('waiting') is True),
              'last_at': max(row.get('updatedAt', 0), row.get('idleAt', 0)) * 1000}
             for row in rows]
 
@@ -345,7 +351,7 @@ def _message_text(m: dict) -> str:
 
 
 class OpenCodePrograms:
-    """Independent incremental inventory, periodic full catch-up and per-session glances."""
+    """Coherent Room inventory with optional native enrichment, activity diagnostics and glances."""
 
     def __init__(self, request=default_request, clock=time.time, spawn=None, *, universe_state=None, places=None):
         self.request, self.clock = request, clock
@@ -357,6 +363,7 @@ class OpenCodePrograms:
                                                              name="opencode-programs-refresh").start())
         self.lock = threading.Lock()
         self.cached: tuple[float, dict] | None = None
+        self._room_unknown: frozenset[str] = frozenset()
         self.refreshing = False
         self.universe = universe_state if universe_state is not None else UniverseEvidence()
         self.sessions_by_id = {}
@@ -431,44 +438,161 @@ class OpenCodePrograms:
         except Exception:  # noqa: BLE001 — Meta unreadable: the stamps' reading, never an empty list
             return {}
 
-    def _read(self, limit: float, *, full=False) -> dict:
+    # @beacon[
+    #   id=opc-pane@OpenCodePrograms._read_snapshot,
+    #   slice_labels=opc-pane,opc-programs,opc-room-api,
+    #   kind=ast,
+    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence; HTTP outages degrade Room rows, failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
+    # ]
+    def _read_snapshot(self, limit: float, *, full=False) -> dict:
+        """Build rows, unknown IDs and evidence without publishing any inventory state."""
+        room = None
         try:
-            sessions = self._list(limit, full=full)
-            busy = self._busy(GLANCE_TIMEOUT)
-            rows = program_rows(sessions, busy, places=self._placed(sessions))
-            evidence = opencode_evidence(rows)
-            self.universe.publish('opencode', evidence)
-            if self._last_list_full or self.last_full_scan is None:
+            room = pane_room.open_room()
+            if room is None:
+                try:
+                    sessions = self._list(limit, full=full)
+                    busy = self._busy(GLANCE_TIMEOUT)
+                    rows = program_rows(sessions, busy, places=self._placed(sessions))
+                    return {
+                        "result": {"schemaVersion": 1, "backend": "opencode", "status": "complete",
+                                   "sessions": rows, "read": len(sessions), "observedAt": self.clock()},
+                        "unknown_ids": frozenset(), "evidence": opencode_evidence(rows),
+                        "full_scan": bool(self._last_list_full), "room_error": None,
+                    }
+                except Unavailable as error:
+                    return {
+                        "result": {"schemaVersion": 1, "backend": "opencode", "status": "unavailable",
+                                   "error": str(error), "sessions": []},
+                        "unknown_ids": frozenset(), "evidence": None, "full_scan": False, "room_error": None,
+                    }
+            try:
+                room_items, oc_ans = pane_room.drain_sessions(room, backend='opencode', page_size=200)
+                if not pane_room.drain_ok(oc_ans):
+                    error = oc_ans.get('error') if isinstance(oc_ans, dict) else None
+                    message = error.get('message') if isinstance(error, dict) else str(error) if error else None
+                    return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
+                            "room_error": message or "Room OpenCode inventory drain failed"}
+            except pane_room.ROOM_READ_ERRORS as error:
+                return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
+                        "room_error": str(error) or "Room OpenCode inventory drain failed"}
+            room_by_id = {item['id']: item for item in room_items
+                          if isinstance(item, dict) and isinstance(item.get('id'), str)}
+            progs = sorted({item['program'] for item in room_by_id.values()
+                            if isinstance(item.get('program'), str) and item['program']})
+            for prog in progs:
+                try:
+                    _, members, answer = pane_room.drain_program_sessions(room, prog, page_size=200, index_only=True)
+                except pane_room.ROOM_READ_ERRORS:
+                    continue  # The successful global inventory still owns these records.
+                if pane_room.drain_ok(answer):
+                    for item in members:
+                        if (isinstance(item, dict) and isinstance(item.get('id'), str) and
+                                (item.get('backend') == 'opencode' or SESSION_ID.fullmatch(item['id']))):
+                            room_by_id[item['id']] = item
+            native_sessions, native_busy, http_degraded = [], set(), None
+            try:
+                native_sessions = self._list(limit, full=full)
+                native_busy = self._busy(GLANCE_TIMEOUT)
+            except Unavailable as error:
+                native_busy = set()
+                http_degraded = str(error)
+            native_by_id = {s['id']: dict(s) for s in native_sessions
+                            if isinstance(s, dict) and isinstance(s.get('id'), str)}
+            by_id = {}
+            for sid, item in room_by_id.items():
+                if sid in native_by_id:
+                    by_id[sid] = dict(native_by_id[sid])
+                else:
+                    by_id[sid] = {
+                        'id': sid, 'title': item.get('title') or sid,
+                        'time': {'created': int(round((item.get('created') or 0) * 1000)),
+                                 'updated': int(round((item.get('recency') or item.get('created') or 0) * 1000))},
+                        'metadata': {key: value for key, value in (
+                            ('program', item.get('program')), ('socket', item.get('socket')),
+                            ('kind', item.get('kind')), ('role', item.get('role')),
+                            ('parent_seat', item.get('parent'))) if value is not None},
+                    }
+            places = dict(self._placed(list(by_id.values())))
+            for sid, item in room_by_id.items():
+                entry = dict(places.get(sid) or {})
+                if isinstance(item.get('program'), str) and item['program']:
+                    entry['program'] = item['program']
+                if isinstance(item.get('parent'), str) and item['parent']:
+                    entry['parent'] = item['parent']
+                if entry:
+                    places[sid] = entry
+                else:
+                    places.pop(sid, None)
+            unknown_ids = frozenset(sid for sid, item in room_by_id.items()
+                                    if (item.get('state') or 'unknown') == 'unknown')
+            rows = program_rows(list(by_id.values()), native_busy - unknown_ids, places=places)
+            return {
+                "result": {"schemaVersion": 1, "backend": "opencode", "status": "complete", "sessions": rows,
+                           "read": len(by_id), "observedAt": self.clock(),
+                           **({"httpDegraded": http_degraded} if http_degraded else {})},
+                "unknown_ids": unknown_ids, "evidence": opencode_evidence(rows, unknown_ids=unknown_ids),
+                "full_scan": True, "room_error": None,
+            }
+        finally:
+            pane_room.close_room(room)
+
+    # @beacon[
+    #   id=opc-pane@OpenCodePrograms._publish_snapshot,
+    #   slice_labels=opc-pane,opc-programs,opc-room-api,
+    #   kind=ast,
+    #   comment=The sole inventory commit point swaps rows unknown IDs scan time and universe evidence under one lock; failed Room drains retain the complete cache and its evidence or report unavailable without publishing an empty census.,
+    # ]
+    def _publish_snapshot(self, snap: dict) -> dict:
+        """Commit one coherent generation; Room drain failures retain the cache current at commit time."""
+        now = self.clock()
+        with self.lock:
+            if snap['room_error'] is not None:
+                if self.cached is not None and self.cached[1].get('status') == 'complete':
+                    retained = {**self.cached[1], 'roomDegraded': snap['room_error']}
+                    self.cached = (now, retained)
+                    return retained
+                result = {"schemaVersion": 1, "backend": "opencode", "status": "unavailable",
+                          "error": snap['room_error'], "sessions": []}
+                self.cached = (now, result)
+                self._room_unknown = frozenset()
+                return result
+            result = snap['result']
+            self.cached = (now, result)
+            self._room_unknown = snap['unknown_ids']
+            if result.get('status') != 'complete':
+                return result
+            self.universe.publish('opencode', snap['evidence'])
+            if snap['full_scan'] or self.last_full_scan is None:
                 activity = {}
-                for row in evidence:
+                for row in snap['evidence']:
                     if row.get('program') and not row.get('manager'):
                         core = row['program']
                         activity[core] = max(activity.get(core, 0), row['last_at'])
-                self.universe.publish_idle('opencode', activity, self.clock() * 1000)
-                if self._last_list_full:
-                    self.last_full_scan = self.clock()
-            return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
-                    "sessions": rows, "read": len(sessions), "observedAt": self.clock()}
-        except Unavailable as e:
-            return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "error": str(e), "sessions": []}
+                self.universe.publish_idle('opencode', activity, now * 1000)
+                if snap['full_scan']:
+                    self._last_list_full = True
+                    self.last_full_scan = now
+            return result
+
+    def _read(self, limit: float, *, full=False) -> dict:
+        return self._publish_snapshot(self._read_snapshot(limit, full=full))
 
     def _refresh(self, *, full=False) -> None:
         try:
-            result = self._read(REFRESH_TIMEOUT, full=full)
-            with self.lock:
-                self.cached = (self.clock(), result)
+            self._read(REFRESH_TIMEOUT, full=full)
         finally:
             with self.lock:
                 self.refreshing = False
 
     # @beacon[
     #   id=opc-pane@OpenCodePrograms.programs,
-    #   slice_labels=opc-pane,opc-programs,
+    #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=GET /api/opencode/programs: project the shared whole-unit universe over independent cached inventory plus fresh owned-shell waits; incremental reads stop at unchanged members and uncapped background enumeration catches old members/deletions. Never waits for activity; source busy timestamps stay unchanged.,
+    #   comment=GET /api/opencode/programs: Room owns uncapped membership and placement; rows unknown IDs scan time and evidence publish coherently under one lock. Unknown overrides native busy/shell waits; HTTP degrades Room rows and failed Room drains retain the cache. Shared week/month/all whole-unit windowing and native browser IDs stay unchanged.,
     # ]
     def programs(self, view='all') -> dict:
-        """Read a page-local view; no query preserves the Manager picker's all scope."""
+        """Project a coherent Room snapshot with unknown precedence, preserving the picker's all scope."""
         if view not in ('week', 'month', 'all'):
             raise ValueError('view must be week, month or all')
         now = self.clock()
@@ -480,36 +604,40 @@ class OpenCodePrograms:
                 self.refreshing = True
         if first:
             # Nothing to serve yet: this one read waits (bounded below the browser's 12 s).
-            result = self._read(LIST_TIMEOUT)
-            with self.lock:
-                self.cached = (self.clock(), result)
+            first_result = self._read(LIST_TIMEOUT)
             # One page is enough to work. Old members and deletions arrive from
             # the background enumeration, never from the other backend's read.
-            if self.last_full_scan is None:
-                with self.lock:
+            with self.lock:
+                if first_result.get('status') == 'complete' and self.last_full_scan is None:
                     start = not self.refreshing
                     if start:
                         self.refreshing = True
-                full = True
+                    full = True
         if start:
             self.spawn(lambda: self._refresh(full=full))
+        # Read activity first, then release its condition before taking the inventory lock.
+        with self.activity_cond:
+            activity = self.activity_cached[1] if self.activity_cached and not self.activity_last_error else {}
+        owners = {row['id'] for row in activity.get('sessions', []) if row.get('runningShells') and
+                  now - row.get('shellObservedAt', 0) <= 15}
         with self.lock:
             result = dict(self.cached[1])
             result['refreshing'] = self.refreshing
+            unknown_ids = self._room_unknown
+            if result.get('status') == 'complete':
+                result['sessions'] = [
+                    {**row, 'busy': False if row['id'] in unknown_ids else bool(row.get('busy')),
+                     'waiting': (row['id'] not in unknown_ids) and (row['id'] in owners) and not row.get('busy')}
+                    for row in result['sessions']
+                ]
+                evidence = opencode_evidence(result['sessions'], unknown_ids=unknown_ids)
+                self.universe.publish('opencode', evidence)
+            else:
+                evidence = None
         window = (self.universe.settings.view_window_days if view == 'week' else
                   self.universe.settings.view_wide_window_days if view == 'month' else None)
         result['windowDays'] = window
-        if result.get('status') == 'complete':
-            # A multi-day shell wait keeps its whole unit available, without
-            # making the slow inventory wait for the fast activity lane.
-            with self.activity_cond:
-                activity = self.activity_cached[1] if self.activity_cached and not self.activity_last_error else {}
-            owners = {row['id'] for row in activity.get('sessions', []) if row.get('runningShells') and
-                      now - row.get('shellObservedAt', 0) <= 15}
-            result['sessions'] = [{**row, 'waiting': row['id'] in owners and not row.get('busy')}
-                                  for row in result['sessions']]
-            evidence = opencode_evidence(result['sessions'])
-            self.universe.publish('opencode', evidence)  # Claude members of an old mixed unit stay available too.
+        if evidence is not None:
             units, assignment = self.universe.project(view, now * 1000, opencode=evidence)
             result['sessions'] = [row for row in result['sessions']
                                   if assignment['opencode:' + row['id']] in units]
@@ -517,11 +645,51 @@ class OpenCodePrograms:
 
     # @beacon[
     #   id=opc-pane@OpenCodePrograms.activity,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-room-api,
     #   kind=ast,
-    #   comment=GET /api/opencode/activity: independent busy facts plus owned running shells from currently loaded OpenCode locations, including idle owners absent from inventory. The debug location list never boots an evicted directory; no inventory/default fallback. Location-shell and foreground-call reads share one fanout/deadline; failures remain unknown by source. One-second single-flight cache retains real observation timestamps and stale disclosure; no outputs or execution changes.,
+    #   comment=GET /api/opencode/activity: Room-unknown sessions are omitted from active/sessions after the raw single-flight cache releases its condition. Known sessions keep native busy/call and loaded-location shell diagnostics with original clocks and stale disclosure; cold per-session Room reads cover unindexed or newly unknown owners. No outputs or execution changes.,
     # ]
     def activity(self) -> dict:
+        """Overlay Room-unknown precedence without changing cached native diagnostics or Send."""
+        return self._overlay_activity_unknown(self._activity_raw())
+
+    def _overlay_activity_unknown(self, result: dict) -> dict:
+        """Suppress unknown activity after the activity condition is released, never nesting the two locks."""
+        if not isinstance(result, dict) or result.get('status') != 'complete':
+            return result
+        candidate_ids = {sid for sid in (result.get('active') or ()) if isinstance(sid, str)} | {
+            row['id'] for row in (result.get('sessions') or ())
+            if isinstance(row, dict) and isinstance(row.get('id'), str)
+        }
+        if not candidate_ids:
+            return result
+        with self.lock:
+            unknown_ids = self._room_unknown
+        remaining = candidate_ids - unknown_ids
+        if remaining:
+            room, extra = None, set()
+            try:
+                room = pane_room.open_room()
+                if room is not None:
+                    for sid in remaining:
+                        try:
+                            answer = room.session(sid, index_only=True)
+                            data = answer.get('data') if isinstance(answer, dict) else None
+                            if not isinstance(data, dict) or (data.get('state') or 'unknown') == 'unknown':
+                                extra.add(sid)
+                        except pane_room.ROOM_READ_ERRORS:
+                            extra.add(sid)
+            finally:
+                pane_room.close_room(room)
+            if extra:
+                unknown_ids = unknown_ids | frozenset(extra)
+        if not unknown_ids:
+            return result
+        return {**result, 'active': [sid for sid in result.get('active', []) if sid not in unknown_ids],
+                'sessions': [row for row in result.get('sessions', [])
+                             if not (isinstance(row, dict) and row.get('id') in unknown_ids)]}
+
+    def _activity_raw(self) -> dict:
         """Busy turns and owned running shells (idle owners included), single-flight cached ~1 s."""
         now = self.clock()
         work, result = None, None
