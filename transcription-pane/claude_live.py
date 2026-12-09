@@ -1230,7 +1230,7 @@ class ClaudeList:
     #   kind=ast,
     #   comment=Close view membership through Room program pages and exact session reads; commit coverage and signatures only after successful closure so failures retain publication and retry unchanged demand. Unknown Room rows remain in non-live views but never enter live; initial no-store closure keeps native selectors.,
     # ]
-    def _membership(self, views, touched, force):
+    def _membership(self, views, touched, force, *, room_full_fill=False):
         """Close program and parent edges without caching failed Room reads as covered."""
         f, now = self.facade, self.clock()
         pins, ledger = f.universe.membership(), f.universe.ledger()
@@ -1297,6 +1297,12 @@ class ClaudeList:
             cores = set().union(*wanted_cores.values()) if wanted_cores else set()
             ids = set().union(*wanted_ids.values()) if wanted_ids else set()
             missing_cores, missing_ids = cores - requested_programs, ids - requested_ids
+            if room_full_fill and (missing_cores or missing_ids):
+                # Room _fill just drained every claude and antigravity row uncapped, so all
+                # indexed program members and parents for those backends are already in self.rows.
+                requested_programs.update(missing_cores)
+                requested_ids.update(missing_ids)
+                missing_cores, missing_ids = set(), set()
             if not missing_cores and not missing_ids:
                 # New edges can name rows already held for a different view. Close
                 # them before stopping, but never let that wider view seed this one.
@@ -1920,7 +1926,7 @@ class ClaudeList:
                             touched.update(found)
                         self.minute = minute
                         self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
-                    members = self._membership(views, touched, force)
+                    members = self._membership(views, touched, force, room_full_fill=refill)
                     self._build(touched, members, complete=True)
                     if not refill and reconcile_ok:
                         self.room_cursor = pending_cursor

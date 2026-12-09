@@ -478,8 +478,15 @@ class OpenCodePrograms:
                         "room_error": str(error) or "Room OpenCode inventory drain failed"}
             room_by_id = {item['id']: item for item in room_items
                           if isinstance(item, dict) and isinstance(item.get('id'), str)}
-            progs = sorted({item['program'] for item in room_by_id.values()
-                            if isinstance(item.get('program'), str) and item['program']})
+            recent_cutoff = self.clock() - 86400
+            progs = sorted({
+                item['program'] for item in room_by_id.values()
+                if isinstance(item.get('program'), str) and item['program'] and (
+                    item.get('phase') in ('starting', 'running', 'waiting')
+                    or (isinstance(ts := (item.get('recency') or item.get('created') or 0), (int, float))
+                        and ts >= recent_cutoff)
+                )
+            })
             for prog in progs:
                 try:
                     _, members, answer = pane_room.drain_program_sessions(room, prog, page_size=200, index_only=True)

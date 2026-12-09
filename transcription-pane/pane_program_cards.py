@@ -793,10 +793,18 @@ class SnapshotBuilder:
                         if prog_refreshed:
                             self._room_indexed_cores = next_indexed_cores
                             self._room_prog_witness = next_prog_witness
-                            for identity in set(self._room_facts_cache) - self._room_indexed_cores:
-                                self._room_facts_cache.pop(identity, None)
-                        refresh_cores = sorted(cores & self._room_indexed_cores) if room_dirty else sorted(
-                            (cores & self._room_indexed_cores) - set(self._room_facts_cache))
+                        need_fallback = {
+                            identity for identity in (cores & self._room_indexed_cores)
+                            if not (
+                                isinstance((card := self._cards_cache.get(identity)), (dict, MappingProxyType))
+                                and card.get('title')
+                                and card.get('kind')
+                            )
+                        }
+                        for identity in set(self._room_facts_cache) - need_fallback:
+                            self._room_facts_cache.pop(identity, None)
+                        refresh_cores = sorted(need_fallback) if room_dirty else sorted(
+                            need_fallback - set(self._room_facts_cache))
                         for identity in refresh_cores:
                             ans = self._room.program(f'[ap:{identity}]', index_only=True)
                             if isinstance(ans, dict) and ans.get('ok') and isinstance(ans.get('data'), dict):
