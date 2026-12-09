@@ -676,6 +676,13 @@ def _move_requests(state, manifest, run_id):
     return moved
 
 
+def import_from_path(cfg, *, flip=False, dry_run=False):
+    """CLI connection acquisition stays inside the engine, before the importer's own schema and preflight timing."""
+    from ..store import Store
+    with (Store.reader() if dry_run else Store.open()) as store:
+        return import_legacy(store, cfg, flip=flip, dry_run=dry_run)
+
+
 # @beacon[
 #   id=engine-desk@import_legacy,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,

@@ -2497,15 +2497,13 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
 def cmd_import_legacy(args, cfg, *, caller_details=None):
     """Additive offline importer; existing live command handlers retain their original owners."""
     from dataclasses import asdict
-    from engine.desk import import_legacy
+    from engine.desk.migrate import import_from_path
     refused = caller_allowed(caller_details=caller_details, categories=("manager", "terminal"))
     if refused:
         print("REFUSED: " + refused, file=sys.stderr)
         return 1
-    # The importer, not a live Desk path, owns its preconditions and schema timing.
-    from engine.store import Store
-    with (Store.reader() if args.dry_run else Store.open()) as store:
-        result = import_legacy(store, cfg, flip=args.flip, dry_run=args.dry_run)
+    # The engine owns connection acquisition; the importer retains its precondition and schema timing.
+    result = import_from_path(cfg, flip=args.flip, dry_run=args.dry_run)
     emit(asdict(result), args)
     return 0
 

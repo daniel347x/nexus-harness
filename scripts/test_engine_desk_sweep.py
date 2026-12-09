@@ -145,6 +145,41 @@ def test_actual_additive_sweep_handler_maps_protocol_refusal_to_75(desk, monkeyp
     assert oc_desk.main(["sweep", "--json"]) == 75
 
 
+def test_authorized_import_handler_uses_the_engine_connection_owner(monkeypatch, capsys):
+    import oc_desk
+    from engine.desk.migrate import ImportSummary
+    owner = importlib.import_module("engine.desk.migrate")
+    seen = []
+    def imported(cfg, **kwargs):
+        seen.append((cfg, kwargs))
+        return ImportSummary(dry_run=True)
+    monkeypatch.setattr(owner, "import_from_path", imported)
+    args = oc_desk.build_parser().parse_args(["import-legacy", "--dry-run", "--json"])
+    assert oc_desk.cmd_import_legacy(args, {"fixture": True},
+        caller_details=lambda: {"category": "manager"}) == 0
+    assert seen == [({"fixture": True}, {"flip": False, "dry_run": True})]
+    assert json.loads(capsys.readouterr().out)["dry_run"]
+
+
+def test_import_connection_adapter_opens_only_the_shared_store(desk, monkeypatch):
+    from contextlib import contextmanager
+    import engine.store
+    from engine.desk.migrate import ImportSummary
+    owner = importlib.import_module("engine.desk.migrate")
+    seen = []
+    @contextmanager
+    def opened():
+        yield desk.store
+    monkeypatch.setattr(engine.store.Store, "reader", lambda *a: opened())
+    def imported(store, cfg, **kwargs):
+        assert store is desk.store
+        seen.append(kwargs)
+        return ImportSummary(dry_run=True)
+    monkeypatch.setattr(owner, "import_legacy", imported)
+    assert owner.import_from_path({}, dry_run=True).dry_run
+    assert seen == [{"flip": False, "dry_run": True}]
+
+
 def test_new_exports_preserve_every_producer_exception_and_core_symbol():
     import engine.desk as package
     from engine.desk import store, schema
