@@ -47,7 +47,7 @@ SEVERAL = "+"                # serves several declared units, listed in `serves`
 COLUMNS = ("session_id", "program_root", "program_shape", "launched_quick", "line", "line_basis", "serves", "kind",
            "kind_basis", "component", "component_basis", "rules")
 ONE_LINE_KINDS = {"job": "job: one line", "manager": "Manager conversation: one line",
-                  "session": "one-session program: one line"}
+                  "session": "one-session program: one line", "lane": "lane: one line"}
 
 _PREFIX = re.compile(r"^\[ap:[A-Za-z0-9]+\]-\d+\s*")            # the launch title's `[ap:PROG]-NNN ` prefix
 _HANDLES = re.compile(r"\[ap:[A-Za-z0-9]+\]|\b[0-9a-f]{8}\b")    # socket handles and commit or UUID segments
@@ -152,7 +152,7 @@ def _is_helper(row) -> bool:
 #   id=usage-db-lines@label,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, else Meta's line; never guessed from title unit tokens), kind (typed launch stamp row family, else seat role; never title words) and component, each with its basis; unplaced stays NULL.,
+#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job, a lane or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, else Meta's line; never guessed from title unit tokens), kind (typed launch stamp row family, else seat role; never title words) and component, each with its basis; unplaced stays NULL.,
 # ]
 def label(sessions, lines=None) -> list[dict]:
     """One label dict (COLUMNS) per session dict, from `id, program_root, program_kind, seat_role, row_code,

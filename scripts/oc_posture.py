@@ -293,14 +293,27 @@ def role_group(row_code, seat_role, agent=None, title=None) -> str:
     return meta_rules.role_group(meta_rules.role_reading(row_code, seat_role, title=title, agent=agent)[0])
 
 
-def outside_lane(root) -> str:
+# @beacon[
+#   id=oc-posture@outside_lane,
+#   slice_labels=opc-allocator-agent,opc-data-map,
+#   kind=ast,
+#   comment=Attribute non-program spend from birth-stamped accounting_owner (or lane:<owner> root) with display names from config/standing_roles.toml and compatibility Manager/fork labels, keeping pre-cutover job:manager-label rows unchanged.,
+# ]
+def outside_lane(root, accounting_owner=None) -> str:
+    from usage_db_sources import birth_lane_owner, lane_display_name
+
     text = str(root or "")
     if text.startswith("manager:"):
         return "Managers"
-    if text.startswith("job:manager-label:"):
-        return "Manager jobs"
     if text.startswith("job:manager:"):
         return "forks"
+    owner = birth_lane_owner(accounting_owner)
+    if owner is None and text.startswith("lane:"):
+        owner = birth_lane_owner(text.removeprefix("lane:"))
+    if owner:
+        return lane_display_name(owner)
+    if text.startswith("job:manager-label:"):
+        return "Manager jobs"
     return "other"
 
 
@@ -440,7 +453,7 @@ def api_point_rates(usd_by_family, family_points) -> dict[str, float | None]:
 #   id=oc-posture@read_spend,
 #   slice_labels=opc-allocator-agent,opc-boom,
 #   kind=ast,
-#   comment=Read a half-open call window with program ownership and role evidence. The usage boom rolls calls up in SQLite by session, provider and billing account and keeps separate price and credit totals plus the count of calls with neither.,
+#   comment=Read a half-open call window with program ownership, birth-stamped accounting_owner from session metadata, and role evidence (read-only compatible with older ledgers). The usage boom rolls calls up in SQLite by session, provider and billing account and keeps separate price and credit totals plus the count of calls with neither.,
 # ]
 def read_spend(conn, start: float, end: float, *, by_session: bool = False) -> list[dict]:
     """Read calls or session rollups in [start, end), joined to the same program and role evidence."""
@@ -456,7 +469,10 @@ def read_spend(conn, start: float, end: float, *, by_session: bool = False) -> l
         bounds = "ORDER BY c.session_id, c.provider, c.billing_account"
     base = ("SELECT c.session_id, c.timestamp, c.provider, c.billing_account, c.api_proxy_usd, "
             "s.program_root, s.stamp_program, s.seat_role, s.agent, s.title, p.kind AS program_kind, "
-            f"p.name AS program_name, {{code}} AS row_code{extra} FROM {calls} "
+            "p.name AS program_name, "
+            "CASE WHEN json_valid(s.metadata) THEN json_extract(s.metadata, '$.accounting_owner') END "
+            "AS accounting_owner, "
+            f"{{code}} AS row_code{extra} FROM {calls} "
             "LEFT JOIN sessions s ON s.id=c.session_id LEFT JOIN programs p ON p.id=s.program_root {join}" + bounds)
     try:
         return _rows(conn, base.format(code="sr.row_code",
@@ -696,7 +712,7 @@ def aggregate_spend(calls: list[dict], *, now: float, family_points: dict[str, f
                 claude["h1"] += usd
                 claude["h1_programs"] += usd if program else 0.0
         if not program:
-            lane = outside_lane(call["program_root"])
+            lane = outside_lane(call["program_root"], accounting_owner=call.get("accounting_owner"))
             outside.setdefault(family, {}).setdefault(lane, 0.0)
             outside[family][lane] += usd
             continue

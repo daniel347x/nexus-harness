@@ -2698,13 +2698,13 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Open the exclusive Store, capture immutable startup published-source identity for health and start receipts, and preserve committed annual revocations under revision-only keys before normal Catalog and native reconstruction. Attach existing Reader, rows, sync and separate Antigravity ownership; retain indexed settled-card skips and route sign-in notices only from the primary host.,
+    #   comment=Open the exclusive Store, enforce that optional test_config_dir is allowed only on isolated non-production hosts outside ~/.claude (B3), capture immutable startup published-source identity for health and start receipts, and preserve committed annual revocations under revision-only keys before normal Catalog and native reconstruction. Attach existing Reader, rows, sync and separate Antigravity ownership; retain indexed settled-card skips and route sign-in notices only from the primary host.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
                  grace_override=None, host_lock_fd=None,
                  operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None,
-                 login_observer=None, agy_launch_builder=None):
+                 login_observer=None, agy_launch_builder=None, test_config_dir=None):
         from .accounts import observe_login
         from .host_start import _identity_from_file
         self.source = _identity_from_file(__file__)
@@ -2715,6 +2715,15 @@ class Host:
         self.next_orphan_check = monotonic() + 60
         self.next_observer_publish = 0  # due on the first lifecycle tick, then every OBSERVER_PUBLISH_CADENCE
         self.root, self.socket_path = Path(root), Path(socket_path)
+        self.test_config_dir = None
+        if test_config_dir is not None:
+            if self.root.expanduser().resolve() == STATE_ROOT.expanduser().resolve():
+                raise ValueError('test_config_dir is only permitted on an isolated non-production host')
+            resolved_cfg = Path(test_config_dir).expanduser().resolve()
+            default_claude = (Path.home() / '.claude').resolve()
+            if resolved_cfg == default_claude or default_claude in resolved_cfg.parents:
+                raise ValueError('test_config_dir must be outside ~/.claude')
+            self.test_config_dir = resolved_cfg
         private_dir(self.root)
         from .host_start import start_admission
         with start_admission(self.root, operation_id, inherited=host_lock_fd is not None):
@@ -5065,11 +5074,36 @@ class Host:
         if not same_login_folder(peer):
             raise RuntimeError('the recovery peer no longer holds the admitted Max login')
 
+    def _prepare_test_config_dir(self, account, *, use_stored_oauth: bool) -> Path:
+        """Prepare an isolated test-host Claude config folder with its own private projects/ directory.
+
+        Never symlinks projects/ to ~/.claude/projects/; copies read-only credential/state snapshots
+        from the admitted account into the isolated folder so production ~/.claude* files stay untouched.
+        """
+        cfg = private_dir(self.test_config_dir)
+        projects = cfg / 'projects'
+        if projects.is_symlink():
+            raise ValueError(f'{projects}: isolated test projects directory must not be a symlink')
+        private_dir(projects)
+        source_dir = (Path(account['config_dir']).expanduser() if account.get('config_dir')
+                      else (Path.home() / '.claude'))
+        source_state = (Path(account['config_dir']).expanduser() / '.claude.json'
+                        if account.get('config_dir') else (Path.home() / '.claude.json'))
+        if use_stored_oauth:
+            src_cred = source_dir / '.credentials.json'
+            dst_cred = cfg / '.credentials.json'
+            if src_cred.is_file() and not dst_cred.exists():
+                private_file(dst_cred, src_cred.read_bytes())
+        dst_state = cfg / '.claude.json'
+        if source_state.is_file() and not dst_state.exists():
+            private_file(dst_state, source_state.read_bytes())
+        return cfg
+
     # @beacon[
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Consume the existing UUID ticket once. Under the launch lock catalog.check_launch judges optional preconditions first (contract rev 1 §5; K0 judges none). Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; the actual generation owns its public binding. Snapshot and single-owner proofs are unchanged; a return fork's proof (fork_return_proof, spec [ap:1AJIEE] §6.3) is verified outside the lock and by fork_base's third branch under it, never persisted. Under group sync (line R2) its journal is two deferred scopes, a barrier before the spawn and one before the answer, and its directories and files, its own and the builder's, are made with no sync on the core's thread and synced by the round the barrier before the spawn waits for (clarification 134(2)(ii), item 139); its parts are timed (134(2)(iii)).,
+    #   comment=Consume the existing UUID ticket once. Under the launch lock catalog.check_launch judges optional preconditions first (contract rev 1 §5; K0 judges none). Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; on an isolated non-production test host with test_config_dir, passes an isolated config_dir with private projects/ to build_launch without relaxing launch.sanitize_environment or accounts.account_environment and points native_transcript_path_expected there (B3). Snapshot, single-owner, return-fork proof, and R2 deferred-scope barrier semantics are unchanged.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -5205,6 +5239,10 @@ class Host:
                     labels = old.get('labels')
                 before = None
                 route_kwargs = {}
+                launch_account = account
+                if self.test_config_dir is not None:
+                    self._prepare_test_config_dir(account, use_stored_oauth=credential is None)
+                    launch_account = {**account, 'config_dir': str(self.test_config_dir)}
                 if credential is not None:
                     route_kwargs = {'annual_credential': credential}
                     auth = await subscription_preflight(account, **route_kwargs)
@@ -5234,7 +5272,7 @@ class Host:
                 spec = (self.launch_builder or build_launch)(run_dir, native_uuid=sid, cwd=cwd,
                     model=model, effort=effort, system_prompt=system_prompt, resume=resume and base is None,
                     workflowy_url=workflowy_url,
-                    **({'role': role, 'account': account, **({'snapshot_source': old['run_dir']} if old else {}), **fork_kwargs}
+                    **({'role': role, 'account': launch_account, **({'snapshot_source': old['run_dir']} if old else {}), **fork_kwargs}
                        if not self.launch_builder else {}), **route_kwargs,
                     **({'write': group.write_private} if group is not None else {}))
                 laps.lap('builder')
@@ -5308,7 +5346,7 @@ class Host:
                            if credential is not None else None)
                 if (before and auth.get('authMethod') == 'claude.ai' and not auth_override
                         and 'CLAUDE_CONFIG_DIR' not in profile_env
-                        and child_env.get('CLAUDE_CONFIG_DIR') == account['config_dir']):
+                        and child_env.get('CLAUDE_CONFIG_DIR') == launch_account['config_dir']):
                     after, basis, _ = self.login_observer(account, STORED_OAUTH)
                     if after == before:
                         binding = after
@@ -5367,8 +5405,10 @@ class Host:
                     'holds': copy.deepcopy((old or {}).get('holds') or []),
                     'items': copy.deepcopy((old or {}).get('items') or []),
                     'prompt_sha256': hashlib.sha256(system_prompt.encode()).hexdigest(),
-                    'native_transcript_path_expected': str(Path.home() / '.claude/projects' /
-                         re.sub(r'[^a-zA-Z0-9]', '-', cwd) / (sid + '.jsonl')),
+                    'native_transcript_path_expected': str(
+                        ((self.test_config_dir / 'projects') if self.test_config_dir is not None
+                         else (Path.home() / '.claude/projects')) /
+                        re.sub(r'[^a-zA-Z0-9]', '-', cwd) / (sid + '.jsonl')),
                     # Whether this generation's Glob honours .gitignore (its settings env says
                     # CLAUDE_CODE_GLOB_NO_IGNORE=false: launch.FORCED_PROFILE_ENV on a fresh launch; a resume
                     # keeps its stored profile, which may predate it). The root-search guard reads it.
