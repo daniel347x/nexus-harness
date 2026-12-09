@@ -66,7 +66,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
-import hashlib
 import io
 import json
 import math
@@ -373,8 +372,6 @@ class Job(NamedTuple):
 
 
 MINUTE, HOUR, DAY = 60.0, 3600.0, 86400.0
-NATIVE_REVIEW_GRACE = 15 * MINUTE
-NATIVE_NON_BLOCKING_EFFECTS = frozenset({"recorded", "dropped", "review"})
 # The Claude host's own answer, judged apart from its process count (Desk-108, [ap:R0UWHX]): both rows read the one
 # answer the host gives at each look (job_readings), so neither outage hides the other.
 CLAUDE_HEALTH = "claude-host-health"
@@ -1112,28 +1109,11 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
             for job in JOBS}
 
 
-def _native_reviewed_waiting(item: dict | None) -> bool:
-    """True when an already-reviewed unknown only waits for a restart to clear from the host register."""
-    return isinstance(item, dict) and "reviewed; takes effect" in str(item.get("say") or "")
-
-
-def _native_reviewable_unknown(item: dict | None) -> bool:
-    """True when a native-surface item is an unclassified runtime unknown eligible for one automated review."""
-    return (isinstance(item, dict) and item.get("kind") == "unknown"
-            and isinstance(item.get("key"), str) and bool(item["key"])
-            and not _native_reviewed_waiting(item))
-
-
-def _native_non_blocking_unknown(item: dict | None) -> bool:
-    """True when a reviewable unknown blocks nothing now (eligible for the 15-minute quiet review grace window)."""
-    return _native_reviewable_unknown(item) and item.get("effect") in NATIVE_NON_BLOCKING_EFFECTS
-
-
 # @beacon[
 #   id=oc-engine@_job_verdict,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, port or task-file freshness, and the native-surface row: unread alone is watching, unchecked checks ride out as checks, unclassified unknowns ride out once per key as reviews (never persisted) with a 15-minute quiet grace for non-blocking unknowns while their review runs, and blocking or unresolved items tell as kind unreviewed (a retell lists untold keys first). Tailscale service and three HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
+#   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, port or task-file freshness, and the native-surface row: any item tells at once as kind unreviewed, unread alone is watching, and its unchecked check items ride out as the verdict's checks (a sibling of facts, never persisted); a retell on a told outage lists the keys the last alarm did not hand over first. Tailscale service and three HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
 # ]
 def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dict) -> dict:
     """One job's verdict; Tailscale's independent service and HTTPS rows share a reading, never an outage episode."""
@@ -1156,75 +1136,44 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
         if "off" in heard:
             return said("off", heard["off"])
         if job.answers == "native-surface":
-            # The native surface's one reading (§7.2): unread alone holds a standing outage, an unchecked check item
-            # asks check() for start_native_checks, and unclassified unknowns ask check() for one automated review
-            # batch (start_native_reviews) with a 15-minute quiet grace for non-blocking unknowns while review runs.
+            # The native surface's one reading (§7.2): any item tells, unread alone holds a standing outage, and an
+            # unchecked check item asks check() for the row's one act (start_native_checks' transient unit).
             items, unread = heard.get("items"), heard.get("unread")
-            prior_reviews = memory.get("review_started") if isinstance(memory.get("review_started"), dict) else None
             if not isinstance(items, list) or not isinstance(unread, list):
                 carried = str(heard.get("said") or heard.get("error") or "the reading did not answer")[:200]
                 carry["trouble_since"] = memory.get("trouble_since")
                 carry["answer"] = carried
-                if prior_reviews is not None:
-                    carry["review_started"] = dict(prior_reviews)
                 return said("watching", f"the native-surface reading is unreadable at this look: {carried}")
             if not items and unread:       # a source it could not read is unread, never clean: no recovery here
                 carried = f"{len(unread)} source(s) unread: {', '.join(str(source) for source in unread)}"[:200]
                 carry["trouble_since"] = memory.get("trouble_since")
                 carry["answer"] = carried
-                if prior_reviews is not None:
-                    carry["review_started"] = dict(prior_reviews)
                 return said("watching", f"no unreviewed item; {carried}")
             if not items:
                 carry["answer"] = "no unreviewed item"
-                carry["review_started"] = {}
                 return said(OK, "no unreviewed item on the native surface", good=now)
             standing = memory.get("outage") or {}
             standing_outage = standing if standing.get("kind") == "unreviewed" else None
             since = standing_outage["since"] if standing_outage else now    # tells at the first look: no 5-minute wait
             carry["trouble_since"] = since
-            valid_items = [item for item in items if isinstance(item, dict)
-                           and isinstance(item.get("key"), str) and item["key"]]
-            open_keys = sorted(item["key"] for item in valid_items)
-            open_key_set = set(open_keys)
+            open_keys = sorted(item["key"] for item in items if isinstance(item, dict)
+                               and isinstance(item.get("key"), str) and item["key"])
             told = memory.get("keys_told") or {}
             told_keys = set(told.get("keys") or ())
-            # Each unclassified unknown key is sent to an automated review at most once while it remains open.
-            # On first look after upgrading from pre-review memory, seed already-told unknowns as "prior" (at=0) so
-            # deliberately open items (e.g. SHELL) neither spawn a spurious review nor count as in-flight grace.
-            if prior_reviews is None:
-                review_started = {key: {"at": 0.0, "batch": "prior"} for key in told_keys
-                                  if isinstance(key, str) and key.startswith("unknown:")}
+            valid_items = [item for item in items if isinstance(item, dict)
+                           and isinstance(item.get("key"), str) and item["key"]]
+            if standing_outage and standing_outage.get("told"):
+                # A retell: the keys the last alarm did not hand over come first (alphabetical within each group), so
+                # the item that triggered it is never buried past the 20 the memory keeps.
+                valid_items.sort(key=lambda item: (0 if item["key"] not in told_keys else 1, item["key"]))
             else:
-                review_started = dict(prior_reviews)
-            if not unread:
-                review_started = {key: value for key, value in review_started.items() if key in open_key_set}
-            carry["review_started"] = review_started
-
-            def _in_review_grace(key: str) -> bool:
-                entry = review_started.get(key)
-                if not isinstance(entry, dict) or entry.get("batch") == "prior":
-                    return False
-                started_at = entry.get("at")
-                return isinstance(started_at, (int, float)) and (now - float(started_at)) < NATIVE_REVIEW_GRACE
-
-            check_pending = any(
-                isinstance(item, dict) and item.get("kind") == "check"
-                and item.get("state") in ("unchecked", "running")
-                for item in items)
-            review_in_flight = any(_in_review_grace(key) for key in open_key_set)
-            reviewable_keys = sorted(item["key"] for item in valid_items if _native_reviewable_unknown(item))
-            new_reviews = ([] if (check_pending or review_in_flight)
-                           else [key for key in reviewable_keys if key not in review_started])
-            by_key = {item["key"]: item for item in valid_items}
-            all_non_blocking = bool(valid_items) and len(valid_items) == len(items) and all(
-                _native_non_blocking_unknown(item) for item in valid_items)
-
-            def _quiet_during_review(key: str) -> bool:
-                if not _native_non_blocking_unknown(by_key.get(key)):
-                    return False
-                return _in_review_grace(key) or (review_in_flight and key not in review_started)
-
+                valid_items.sort(key=lambda item: item["key"])
+            shown = [{"key": item["key"], "kind": item.get("kind"),
+                      "say": str(item.get("say") or item["key"])[:200]} for item in valid_items][:20]
+            facts = {"open": open_keys, "items": shown, "total": len(items), "unread": list(unread)}
+            told_at = told.get("at") or 0.0
+            again = bool(standing_outage and standing_outage.get("told")) and (
+                any(key not in told_keys for key in open_keys) or now - told_at >= DAY)
             started = memory.get("check_started") or {}
             checks = []                     # the row's one act, from the full list: an unchecked binary, never started
             for item in items:
@@ -1236,44 +1185,12 @@ def _job_verdict(now: float, job: Job, seen: dict, halt: str | None, memory: dic
                 runtime = key[6:]
                 if runtime in ("claude", "antigravity") and (started.get(runtime) or {}).get("sha12") != sha12:
                     checks.append({"runtime": runtime, "sha12": sha12})
-
-            if not standing_outage and all_non_blocking and not new_reviews and all(
-                    _quiet_during_review(key) for key in open_key_set):
-                carry["trouble_since"] = memory.get("trouble_since") or now
-                carry["answer"] = (f"{len(items)} unreviewed (reviewing): {', '.join(open_keys[:3])}"[:200]
-                                   if open_keys else f"{len(items)} unreviewed item(s) (reviewing)")[:200]
-                verdict = said("watching", f"{len(items)} unreviewed item(s) on the native surface; "
-                               "automated review in progress")
-                verdict["checks"] = checks
-                verdict["reviews"] = []
-                return verdict
-
-            if standing_outage and standing_outage.get("told"):
-                # A retell: the keys the last alarm did not hand over come first (alphabetical within each group), so
-                # the item that triggered it is never buried past the 20 the memory keeps.
-                valid_items.sort(key=lambda item: (0 if item["key"] not in told_keys else 1, item["key"]))
-            else:
-                valid_items.sort(key=lambda item: item["key"])
-            shown = [{"key": item["key"], "kind": item.get("kind"),
-                      "say": str(item.get("say") or item["key"])[:200]} for item in valid_items][:20]
-            facts = {"open": open_keys, "items": shown, "total": len(items), "unread": list(unread)}
-            told_at = told.get("at") or 0.0
-            untold_keys = [key for key in open_keys if key not in told_keys]
-            unsuppressed_untold = [key for key in untold_keys if not _quiet_during_review(key)]
-            day_retell = bool(standing_outage and standing_outage.get("told")) and (now - told_at >= DAY)
-            again = bool(standing_outage and standing_outage.get("told")) and (
-                bool(unsuppressed_untold) or day_retell)
             reason = f"{len(items)} unreviewed item(s) on the native surface" + (
                 f"; {len(unread)} source(s) unread" if unread else "")
             carry["answer"] = (f"{len(items)} unreviewed: {', '.join(open_keys[:3])}"[:200] if open_keys
                                else f"{len(items)} unreviewed item(s)")[:200]
             verdict = said("failing", reason, kind="unreviewed", since=since, **facts)
             verdict["checks"] = checks      # a sibling of facts, never inside it: it must not reach engine-check.json
-            verdict["reviews"] = new_reviews
-            verdict["_all_non_blocking"] = all_non_blocking
-            verdict["_new_all_non_blocking"] = bool(untold_keys) and all(
-                _native_non_blocking_unknown(by_key.get(key)) for key in untold_keys)
-            verdict["_day_retell"] = day_retell
             if again:
                 verdict["again"] = True
             return verdict
@@ -1807,78 +1724,6 @@ def start_native_checks(now: float, row: dict, row_memory: dict, *, dry_run: boo
     return {**row, "reason": f"{reason}; {'; '.join(notes)}" if reason else "; ".join(notes)}
 
 
-# @beacon[
-#   id=oc-engine@start_native_reviews,
-#   slice_labels=opc-engine,opc-runtime-compat,
-#   kind=ast,
-#   comment=Starts at most one detached oc.sh native review --apply batch for unclassified native-surface unknowns, records each started key in review_started so it never loops, and suppresses the immediate alarm (or retell) for 15 minutes when every open or newly arrived item is a non-blocking unknown.,
-# ]
-def start_native_reviews(now: float, row: dict, row_memory: dict, *, dry_run: bool = False) -> dict:
-    """Start one detached `oc.sh native review --apply` transient unit for a batch of unclassified unknown keys.
-
-    Records each started key in `review_started` only after the transient unit launches, so a failed launch leaves
-    nothing recorded (alarm fires immediately, next look retries). For non-blocking unknowns (`recorded`, `dropped`,
-    `review`), holds the alarm or retell quietly for `NATIVE_REVIEW_GRACE` (15 minutes) so routine runtime additions
-    clear silently; anything still open after 15 minutes alarms once and never loops."""
-    review_keys = sorted({k for k in (row.get("reviews") or ()) if isinstance(k, str) and k})
-    if not review_keys or dry_run:
-        return row
-    import oc_usage_wake
-    at_iso = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    batch = hashlib.sha256("\n".join(review_keys).encode("utf-8")).hexdigest()[:8]
-    keys_file = memory_path().parent / f"native-review-{batch}.json"
-    try:
-        remember({"schema": 1, "batch": batch, "at": at_iso, "keys": review_keys}, keys_file)
-        wrapper = stable_entry("scripts/oc.sh", origin=__file__)
-        oc_usage_wake.spawn_detached(
-            ["bash", str(wrapper), "native", "review", "--apply", "--batch", batch, "--keys-file", str(keys_file)],
-            unit_name=f"oc-native-review-{batch}-{int(now)}",
-        )
-    except Exception as error:  # noqa: BLE001 — failed launch records nothing and never suppresses the alarm
-        try:
-            keys_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-        note = f"could not start review batch {batch} ({type(error).__name__})"
-        reason = row.get("reason") or ""
-        return {**row, "reason": f"{reason}; {note}" if reason else note}
-
-    carry = dict(row.get("carry") or {})
-    updated = dict(carry.get("review_started") or row_memory.get("review_started") or {})
-    for key in review_keys:
-        updated[key] = {"at": now, "batch": batch}
-    row_memory["review_started"] = updated
-    carry["review_started"] = updated
-
-    def _in_grace(key: str) -> bool:
-        entry = updated.get(key)
-        if not isinstance(entry, dict) or entry.get("batch") == "prior":
-            return False
-        started_at = entry.get("at")
-        return isinstance(started_at, (int, float)) and (now - float(started_at)) < NATIVE_REVIEW_GRACE
-
-    standing = row_memory.get("outage") or {}
-    standing_outage = standing if standing.get("kind") == "unreviewed" else None
-    open_keys = (row.get("facts") or {}).get("open") or []
-    reason = row.get("reason") or ""
-
-    if not standing_outage and row.get("_all_non_blocking") and open_keys and all(_in_grace(k) for k in open_keys):
-        note = f"started review batch {batch} (quiet for 15 minutes)"
-        carry["answer"] = (f"{len(open_keys)} unreviewed (reviewing): {', '.join(open_keys[:3])}"[:200])
-        return {**row, "state": "watching", "kind": None, "carry": carry,
-                "reason": f"{reason}; {note}" if reason else note}
-
-    result = {**row, "carry": carry, "reason": f"{reason}; started review batch {batch}" if reason
-              else f"started review batch {batch}"}
-    if standing_outage and standing_outage.get("told") and result.get("again") and result.get("_new_all_non_blocking") \
-            and not result.get("_day_retell"):
-        told_keys = set((row_memory.get("keys_told") or {}).get("keys") or ())
-        untold = [k for k in open_keys if k not in told_keys]
-        if untold and all(_in_grace(k) for k in untold):
-            result.pop("again", None)
-    return result
-
-
 def _family(kind: str) -> str:
     """The outage a kind belongs to: every silence of the keeper is one (hung, then stopped, is still one), its table
     another, Workflowy a third, a step that keeps raising a fourth (whichever steps raise)."""
@@ -1987,7 +1832,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its four independent rows are judged. The native-surface row starts an unchecked runtime's static check as its detached transient unit (start_native_checks), mirrors check_started to the top-level native-surface record oc_native reads, and starts one detached review batch per set of new unclassified unknowns (start_native_reviews) with a 15-minute quiet grace for non-blocking items. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its four independent rows are judged. The native-surface row's one act starts an unchecked runtime's static check as its detached transient unit (start_native_checks) and mirrors check_started to the top-level native-surface record oc_native reads. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
@@ -2027,8 +1872,6 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
                 jobs[unit] = replace_workspace_tab(now, row, dry_run=dry_run)
             if row.get("checks") and not halt and not dry_run:   # the native row's one act: the unchecked checks
                 jobs[unit] = start_native_checks(now, row, known.setdefault(unit, {}), dry_run=False)
-            if jobs[unit].get("reviews") and not halt and not dry_run:  # one automated review batch per new unknown
-                jobs[unit] = start_native_reviews(now, jobs[unit], known.setdefault(unit, {}), dry_run=False)
         new["jobs"], told, jobs_sent = _tell_jobs(now, jobs, known, dry_run=dry_run, patience=patience)
         if not dry_run:
             # The locked V2b↔V3 row-memory mirror: oc_native.py reads this directly, without importing oc_engine.

@@ -9,15 +9,12 @@ four small reads kept nowhere. A source it could not read is listed in `unread`,
   oc.sh native status [--json]   every open item, or the telling that the machine is clean
   oc.sh native probe [--json]    what the calling shell holds that nothing accounts for, by name only
   oc.sh native review RUNTIME    one evidence packet beside the verdict, then the fixed review prompt
-  oc.sh native review --apply    start one non-Claude review seat to classify, test, commit and push open unknowns
 
 `unknown`, `overflow` (V2a), `check` and `missing` (V3) are the other legs' kinds; this leg judges `service`,
 `inventory` and the sources it must read to do so.
 """
 from __future__ import annotations
 
-import fcntl
-import hashlib
 import json
 import os
 import subprocess
@@ -34,8 +31,6 @@ PROXY_PID_NAME = "opencode-payload-proxy/proxy.pid"
 APP_PID_NAME = "opencode-companion/transcription-pane.pid"
 NAMES_IN_ITEM = 20
 CONTEXT_BYTES = 150
-DEFAULT_REVIEW_AGENT = "quick-sol61-high"   # non-Fast GPT-6.1 Sol on OpenCode: zero Claude, zero Neon
-REVIEW_AGENT_ENV = "OC_NATIVE_REVIEW_AGENT"
 
 # Each runtime's installed binary, one monkeypatchable table so a test names fixture files and nothing hashes the host's
 # real binaries. `harness` has no binary. Claude resolves through the launcher's symlink; Antigravity and OpenCode
@@ -594,10 +589,7 @@ def _ascii_context(path: Path, name: str) -> str:
     if at < 0:
         return "(the name does not appear as plain bytes)"
     chunk = data[max(0, at - CONTEXT_BYTES): at + CONTEXT_BYTES]
-    text = "".join(
-        chr(b) if 32 <= b <= 126 else (r"\n" if b == 10 else r"\r" if b == 13 else r"\t" if b == 9 else f"\\x{b:02x}")
-        for b in chunk
-    )
+    text = chunk.decode("ascii", "backslashreplace").replace("\r", "\\r").replace("\n", "\\n")
     return text.strip()
 
 
@@ -674,126 +666,69 @@ def _fixed_prompt() -> str:
     return text[start:end + 4]
 
 
-def _artifact_context(artifact_path: Path | None, name: str, *, source: str = "verdict", effect: str | None = None) -> str:
-    """Artifact context line for one review item (names/code only, never env values)."""
-    if artifact_path is None:
-        return f"(recorded at runtime by the host register; effect {effect or 'unknown'})"
-    if artifact_path.is_dir():
-        return _source_context(artifact_path, name) or "(not found in the candidate's shell loci)"
-    context = _ascii_context(artifact_path, name)
-    if source == "host" and context == "(the name does not appear as plain bytes)":
-        return f"(recorded at runtime by the host register, effect {effect or 'unknown'}; not a plain binary literal)"
-    return context
-
-
-def _host_unknowns_for(runtime: str, host_health: dict | None, surface) -> list[dict]:
-    """Open host-register unknown entries for `runtime` that the loaded inventory still does not know."""
-    host_ns = (host_health or {}).get("native_surface")
-    if not isinstance(host_ns, dict):
-        return []
-    found: list[dict] = []
-    for entry in host_ns.get("unknown") or ():
-        if not isinstance(entry, dict) or entry.get("runtime") != runtime:
-            continue
-        surface_name, name = entry.get("surface"), entry.get("name")
-        if not (isinstance(surface_name, str) and isinstance(name, str)):
-            continue
-        if surface is not None and surface.known(runtime, surface_name, name):
-            continue
-        found.append(entry)
-    return found
-
-
-def review(runtime: str, *, state_root=None, host_health: dict | None = None, out=print) -> int:
-    """Write one evidence packet covering open verdict and host-register items, then print the fixed prompt."""
+def review(runtime: str, *, state_root=None, out=print) -> int:
+    """Write one evidence packet beside the verdict and print the fixed prompt with its path. Never a model, never a gate."""
     if runtime not in BINARY_PATHS:
         print(f"oc_native review: unknown runtime {runtime!r} (known: {', '.join(sorted(BINARY_PATHS))})",
               file=sys.stderr)
         return 1
-    surface = None
-    inventory_line = "(this process could not load it)"
-    try:
-        surface = _load_inventory()
-        inventory_line = surface.revision()
-    except Exception:  # noqa: BLE001 — a review still writes what it can when the inventory does not load
-        pass
-    if host_health is None:
-        try:
-            host_health = _fetch_host_health()
-        except Exception:  # noqa: BLE001 — offline host still writes any verdict packet
-            host_health = None
-    host_unknowns = _host_unknowns_for(runtime, host_health, surface)
     record = artifact_record(runtime, state_root=state_root)
-    if record is None and not host_unknowns:
+    if record is None:
         print(f"oc_native review: no binary for {runtime} at {BINARY_PATHS[runtime]}", file=sys.stderr)
         return 1
-    verdict = installed_verdict(runtime, state_root=state_root) if record is not None else None
-    if verdict is None and not host_unknowns:
+    verdict = installed_verdict(runtime, state_root=state_root)
+    if verdict is None:
         print(f"oc_native review: no verdict for {runtime} sha12 {record['sha12']}; run its check first", file=sys.stderr)
         return 1
     root = _state_root(state_root)
-    sha12 = record["sha12"] if record is not None else "host"
+    sha12 = record["sha12"]
     # The verdict's own artifact wins when it is a different one (OpenCode's verdict names the candidate source
     # tree): its sha256 is the packet's identity and, when that path still exists, the context reads real source
     # lines. A Claude verdict whose staged `claude-check-*` path was deleted falls back to the installed binary.
-    verdict_binary = (verdict or {}).get("binary") if isinstance((verdict or {}).get("binary"), dict) else {}
-    artifact_sha256 = str(verdict_binary.get("sha256") or (record["sha256"] if record is not None else ""))
-    artifact_sha12 = artifact_sha256[:12] if artifact_sha256 else "host"
+    verdict_binary = verdict.get("binary") if isinstance(verdict.get("binary"), dict) else {}
+    artifact_sha256 = str(verdict_binary.get("sha256") or record["sha256"])
+    artifact_sha12 = artifact_sha256[:12]
     candidate_path = verdict_binary.get("path")
-    artifact_path = (Path(candidate_path) if isinstance(candidate_path, str) and Path(candidate_path).exists()
-                     else Path(record["path"]) if record is not None else None)
+    artifact_path = Path(candidate_path) if isinstance(candidate_path, str) and Path(candidate_path).exists() \
+        else Path(record["path"])
     lines = [
         f"runtime: {runtime}",
-        f"current: {(verdict or {}).get('version') or '(version unknown)'} sha256 {artifact_sha256 or '(no binary)'}",
-        (f"verdict: {verdict.get('state')} at {verdict.get('at')} (mode {verdict.get('mode')})"
-         if verdict is not None else "verdict: none (host register only)"),
+        f"current: {verdict.get('version') or '(version unknown)'} sha256 {artifact_sha256}",
+        f"verdict: {verdict.get('state')} at {verdict.get('at')} (mode {verdict.get('mode')})",
     ]
-    previous = _newest_other_verdict(root, runtime, artifact_sha12) if artifact_sha12 != "host" else None
+    previous = _newest_other_verdict(root, runtime, artifact_sha12)
     lines.append(
         f"previous: {previous.get('version') or '(version unknown)'} sha256 "
         f"{(previous.get('binary') or {}).get('sha256', '')}" if previous is not None else "previous: none")
-    lines.append(f"inventory: {inventory_line}")
-    unclassified: list[tuple[str, dict, str]] = []
+    try:
+        import native_surface
+        lines.append(f"inventory: {native_surface.revision()}")
+    except Exception:  # noqa: BLE001 — a review still writes what it can when the inventory does not load
+        lines.append("inventory: (this process could not load it)")
+    unclassified: list[tuple[str, dict]] = []
     seen: set[tuple] = set()
-    candidates = [(None, entry) for entry in (verdict or {}).get("items") or [] if isinstance(entry, dict)]
-    for check in (verdict or {}).get("checks") or []:
+    candidates = [(None, entry) for entry in verdict.get("items") or [] if isinstance(entry, dict)]
+    for check in verdict.get("checks") or []:
         if isinstance(check, dict):
             candidates += [(check.get("id"), entry) for entry in check.get("review") or [] if isinstance(entry, dict)]
     for check_id, entry in candidates:
-        surface_name, name, change = entry.get("surface"), entry.get("name"), entry.get("change")
+        surface_name, name = entry.get("surface"), entry.get("name")
         if not (isinstance(surface_name, str) and isinstance(name, str)):
             continue
-        if surface is not None:
-            if change == "new" and surface.known(runtime, surface_name, name):
-                continue
-            if change == "missing" and not (name in surface.names(runtime, surface_name, "consumed")
-                                            or name in surface.names(runtime, surface_name, "set")):
-                continue
-        key = (surface_name, name, change)
+        key = (surface_name, name, entry.get("change"))
         if key in seen:
             continue
         seen.add(key)
-        unclassified.append((check_id or entry.get("check") or "verdict", entry, "verdict"))
-    for entry in host_unknowns:
-        surface_name, name = entry["surface"], entry["name"]
-        key = (surface_name, name, "new")
-        if key in seen:
-            continue
-        seen.add(key)
-        effect = entry.get("effect") or "recorded"
-        unclassified.append((f"host:{effect}", {**entry, "change": "new"}, "host"))
+        unclassified.append((check_id or entry.get("check") or "verdict", entry))
     lines.append("")
     lines.append(f"unclassified: {len(unclassified)}")
-    for check_id, entry, source in unclassified:
+    for check_id, entry in unclassified:
         surface_name, name = entry["surface"], entry["name"]
-        context = _artifact_context(artifact_path, name, source=source, effect=entry.get("effect"))
-        extra = ""
-        if source == "host":
-            versions = ", ".join(str(v) for v in (entry.get("versions") or ())) or "unknown"
-            extra = f" · versions {versions} · count {entry.get('count', 1)}"
+        context = (_source_context(artifact_path, name) if artifact_path.is_dir() else _ascii_context(artifact_path, name)) \
+            or "(not found in the candidate's shell loci)"
         lines.append("")
         lines.append(f"- {runtime}/{surface_name}/{name} · change {entry.get('change') or 'unknown'} · "
-                     f"check {check_id}{extra}")
+                     f"check {check_id}")
         lines.append(f"  artifact: {context}")
         lines.append("  inventory:")
         for line in _inventory_section(runtime, surface_name).splitlines():
@@ -805,234 +740,6 @@ def review(runtime: str, *, state_root=None, host_health: dict | None = None, ou
     out("")
     out(_fixed_prompt())
     return 0
-
-
-def _review_session_busy(session_id: str) -> bool:
-    """True while a previously started OpenCode review seat is still turning or owns a running shell."""
-    if not isinstance(session_id, str) or not session_id:
-        return False
-    try:
-        import oc_client
-        import oc_seat
-        ok, active = oc_client.oc_status()
-        if ok and session_id in active:
-            return True
-        shells = oc_client.oc_running_shells(directories=[oc_seat.QUICK_DIR])
-        return bool(shells.get(session_id))
-    except Exception:  # noqa: BLE001 — unreadable OpenCode lets start_quick report the real admission error
-        return False
-
-
-def _load_keys_file(path: str | Path) -> list[str]:
-    raw = Path(path).read_text(encoding="utf-8")
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return [line.strip() for line in raw.splitlines() if line.strip()]
-    if isinstance(data, dict) and isinstance(data.get("keys"), list):
-        return [str(k) for k in data["keys"] if isinstance(k, str) and k.strip()]
-    if isinstance(data, list):
-        return [str(k) for k in data if isinstance(k, str) and k.strip()]
-    return []
-
-
-def _batch_packet_text(targets: list[dict], reading_data: dict, *, state_root=None) -> str:
-    """One combined evidence packet for a batch of open unclassified `unknown` items across runtimes."""
-    lines = [
-        f"inventory: {reading_data.get('inventory') or '(unreadable)'}",
-        f"generated_at: {_iso_utc(time.time())}",
-        f"unclassified: {len(targets)}",
-    ]
-    artifacts: dict[str, Path | None] = {}
-    for runtime in sorted({str(item.get("runtime") or "") for item in targets if item.get("runtime")}):
-        info = (reading_data.get("runtimes") or {}).get(runtime) or {}
-        lines.append(f"runtime {runtime}: version {info.get('version') or '(unknown)'} "
-                     f"sha12 {info.get('sha12') or '(none)'} verdict {info.get('verdict') or 'none'}")
-        record = artifact_record(runtime, state_root=state_root)
-        verdict = installed_verdict(runtime, state_root=state_root) if record is not None else None
-        verdict_binary = (verdict or {}).get("binary") if isinstance((verdict or {}).get("binary"), dict) else {}
-        candidate_path = verdict_binary.get("path")
-        artifacts[runtime] = (Path(candidate_path) if isinstance(candidate_path, str) and Path(candidate_path).exists()
-                              else Path(record["path"]) if record is not None else None)
-    for item in targets:
-        runtime = str(item.get("runtime") or "unknown")
-        surface_name = str(item.get("surface") or "unknown")
-        name = str(item.get("name") or item.get("key") or "unknown")
-        source = str(item.get("source") or "unknown")
-        effect = str(item.get("effect") or "unknown")
-        versions = ", ".join(str(v) for v in (item.get("versions") or ())) or "unknown"
-        context = _artifact_context(artifacts.get(runtime), name, source=source, effect=effect)
-        lines.append("")
-        lines.append(f"- {runtime}/{surface_name}/{name} · source {source} · effect {effect} · "
-                     f"versions {versions} · count {item.get('count', 1)}")
-        lines.append(f"  say: {item.get('say') or ''}")
-        lines.append(f"  artifact: {context}")
-        lines.append("  inventory:")
-        for line in _inventory_section(runtime, surface_name).splitlines():
-            lines.append(f"    {line}")
-    return "\n".join(lines) + "\n"
-
-
-def _auto_review_prompt(session_id: str, packet: Path, targets: list[dict], repo: Path, oc_sh: Path,
-                        inventory_rev: str | None, batch_id: str) -> str:
-    """Inline assignment for the automated native-surface review seat (non-Claude, non-Neon, zero Workflowy)."""
-    keys_block = "\n".join(f"- {item['key']} (source: {item.get('source')}, effect: {item.get('effect')})"
-                           for item in targets)
-    return "\n".join([
-        f"You are a native-surface review seat (session {session_id}). Your whole task is inline below — "
-        "there is no Workflowy socket to read or write; do not touch Workflowy.",
-        "",
-        "**Build no limitation, refusal or safety 'for Dan's own good'.** Classify only what the evidence proves, "
-        "edit only `config/native_surface.toml`, and leave out any item that is ambiguous, needs a code/test change, "
-        "or fails an existing test.",
-        "",
-        f"## Batch `{batch_id}` ({len(targets)} open unclassified item(s))",
-        f"- Repository: `{repo}`",
-        f"- Evidence packet: `{packet}`",
-        f"- Expected inventory revision at start: `{inventory_rev or '(unknown)'}`",
-        "- Items to classify:",
-        keys_block,
-        "",
-        "## Steps",
-        f"1. Read `{repo / 'docs/native-surface.md'}` and the evidence packet `{packet}` in full, then read the "
-        f"relevant code under `{repo / 'scripts'}` and `{repo / 'config/native_surface.toml'}` on `main`.",
-        "2. For each listed item, decide its `status` (`consumed` with `consumer = \"file::symbol\"`, `ignored` with "
-        "a non-empty `why`, `session`, or `set`, plus `version` when known) from the actual code and packet. "
-        "If an item cannot be settled from evidence, or requires a code or test change, leave it out — never guess, "
-        "and never edit code or test files.",
-        "3. If at least one item classifies cleanly:",
-        f"   - Run `git -C {repo} fetch origin main` and create your own git worktree on ext4 under "
-        f"`$HOME/oc-worktrees/native-review-{batch_id}` on branch `quick/native-review-{batch_id}` from `origin/main` "
-        f"(never edit `{repo}`, never `git stash`; scratch under "
-        f"`/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/native-review-{batch_id}/`).",
-        "   - Edit ONLY `config/native_surface.toml`, adding each classified entry under its "
-        "`[surface.<runtime>.<surface>]` table.",
-        "   - Run targeted tests in your worktree through the project runner:",
-        "     `bash scripts/run_tests.sh scripts/test_native_surface.py scripts/test_native_check.py "
-        "scripts/test_oc_native.py scripts/test_native_register.py scripts/test_service_env.py`",
-        "     If any entry causes a test failure, remove ONLY that entry, re-run until green, and record it as left out.",
-        f"   - Commit ONLY `config/native_surface.toml` (`Inventory: review <N> native-surface item(s) (batch {batch_id})`), "
-        "rebase onto latest `origin/main` (stop and report on a real conflict), push `HEAD:main` to `origin`, "
-        f"fast-forward `{repo}` `main` if clean, and remove your worktree, branch, and scratch folder.",
-        f"   - Verify with `bash {oc_sh} native status` that the inventory loads cleanly and the open count dropped "
-        "by the number applied. Restart nothing.",
-        "4. Send ONE short notice (1–3 lines, under 500 characters) to the Manager's inbox batch (never interrupting Dan):",
-        f"   `bash {oc_sh} steer --manager --asks --file - <<'EOF'`",
-        "   State: commit hash (or no commit), count and names committed, any items left out and why, and whether a "
-        "Claude host warm restart is owed for any blocking item (`refuses_collection`/`holds_settlement`/`refused`).",
-        "5. Do not touch Workflowy, do not run `map.refresh`, do not start Claude or Neon seats, and end your turn.",
-    ])
-
-
-# @beacon[
-#   id=oc-native@start_review,
-#   slice_labels=opc-runtime-compat,opc-engine,
-#   kind=ast,
-#   comment=Starts one non-Claude non-Neon review-and-commit seat (default quick-sol61-high) for open unclassified native-surface unknowns, serialized by auto-review.lock and guarded against overlapping active runs; writes one combined review-batch packet covering both host-register and verdict items and invokes oc_seat.start_quick inline with zero Workflowy ceremony.,
-# ]
-def start_review(*, keys: list[str] | None = None, keys_file: str | Path | None = None,
-                 batch: str | None = None, agent: str | None = None, state_root=None,
-                 dry_run: bool = False, reader=None, is_busy=None, start_quick=None, out=print) -> dict:
-    """Start one review-and-commit seat for open unclassified `unknown` items → status dict."""
-    chosen_agent = (agent or os.environ.get(REVIEW_AGENT_ENV) or DEFAULT_REVIEW_AGENT).strip()
-    wanted: set[str] | None = None
-    explicit = [k for k in (keys or ()) if isinstance(k, str) and k.strip()]
-    file_keys: list[str] = []
-    if keys_file is not None:
-        try:
-            file_keys = _load_keys_file(keys_file)
-        except OSError as error:
-            out(f"Native-surface review: cannot read keys file {keys_file} ({error})")
-            return {"state": "error", "reason": str(error), "keys": []}
-    if explicit or file_keys:
-        wanted = set(explicit) | set(file_keys)
-
-    root = _state_root(state_root)
-    record_path = root / "auto-review.json"
-    lock_path = root / "auto-review.lock"
-
-    def run_locked() -> dict:
-        if not dry_run:
-            previous = _read_json_file(record_path)
-            prior_sid = (previous or {}).get("session")
-            if isinstance(prior_sid, str) and prior_sid and (is_busy or _review_session_busy)(prior_sid):
-                out(f"Native-surface review: previous seat {prior_sid} is still running; nothing started")
-                return {"state": "busy", "session": prior_sid, "batch": (previous or {}).get("batch"), "keys": []}
-        data = (reader or reading)()
-        targets = [
-            item for item in data.get("items") or ()
-            if isinstance(item, dict) and item.get("kind") == "unknown"
-            and isinstance(item.get("key"), str) and item["key"]
-            and "reviewed; takes effect" not in str(item.get("say") or "")
-            and (wanted is None or item["key"] in wanted)
-        ]
-        targets.sort(key=lambda item: item["key"])
-        if not targets:
-            out("Native-surface review: nothing open to review")
-            if keys_file is not None and not dry_run:
-                try:
-                    Path(keys_file).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            return {"state": "clean", "keys": []}
-        target_keys = [item["key"] for item in targets]
-        batch_id = batch or hashlib.sha256("\n".join(target_keys).encode("utf-8")).hexdigest()[:8]
-        packet_text = _batch_packet_text(targets, data, state_root=state_root)
-        from published_source import stable_entry
-        repo = stable_entry("", origin=__file__)
-        oc_sh = stable_entry("scripts/oc.sh", origin=__file__)
-        packet = root / f"review-batch-{batch_id}.txt"
-        if dry_run:
-            out(f"Dry run: would start {chosen_agent} for batch {batch_id} ({len(target_keys)} item(s)): "
-                f"{', '.join(target_keys)}")
-            return {"state": "dry_run", "batch": batch_id, "agent": chosen_agent, "keys": target_keys,
-                    "packet": str(packet), "packet_text": packet_text}
-        packet.parent.mkdir(parents=True, exist_ok=True)
-        tmp = packet.with_name(f".{packet.name}.tmp-{os.getpid()}")
-        tmp.write_text(packet_text, encoding="utf-8")
-        os.replace(tmp, packet)
-        if keys_file is not None:
-            try:
-                Path(keys_file).unlink(missing_ok=True)
-            except OSError:
-                pass
-        starter = start_quick
-        if starter is None:
-            import oc_seat
-            backend = oc_seat.seat_backend(chosen_agent, None)
-            if backend != "opencode":
-                out(f"Native-surface review: refusing {chosen_agent} ({backend} backend; only OpenCode agents are allowed)")
-                return {"state": "error", "reason": f"unsupported backend {backend}", "keys": target_keys}
-            starter = oc_seat.start_quick
-        sid = starter(
-            agent=chosen_agent,
-            socket=None,
-            title=f"Native-surface review ({batch_id})",
-            lookup_conductor=False,
-            launcher="oc_seat.quick",
-            row="MGR_TOOL",
-            kind="seat",
-            first_message=lambda seat_id: _auto_review_prompt(
-                seat_id, packet, targets, repo, oc_sh, data.get("inventory"), batch_id),
-            socket_result=False,
-        )
-        _write_json_atomic(record_path, {
-            "schema": 1, "batch": batch_id, "session": sid, "agent": chosen_agent,
-            "at": _iso_utc(time.time()), "keys": target_keys, "packet": str(packet),
-        })
-        out(f"Started native-surface review {sid} ({chosen_agent}) for {len(target_keys)} item(s); packet {packet}")
-        return {"state": "started", "batch": batch_id, "session": sid, "agent": chosen_agent,
-                "keys": target_keys, "packet": str(packet)}
-
-    if dry_run:
-        return run_locked()
-    root.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            return run_locked()
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def _status_text(value: dict) -> str:
@@ -1051,69 +758,29 @@ def _status_text(value: dict) -> str:
 def _usage(problem: str | None = None) -> int:
     if problem:
         print(f"oc_native.py: {problem}", file=sys.stderr)
-    print("usage: oc_native.py status [--json] | probe [--json] | "
-          "review RUNTIME [--state-root PATH] | "
-          "review --apply [--key KEY ...] [--keys-file PATH] [--batch ID] [--agent AGENT] [--state-root PATH] [--dry-run]",
+    print("usage: oc_native.py status [--json] | probe [--json] | review RUNTIME [--state-root PATH]",
           file=sys.stderr)
     return 2
 
 
 def _review_command(flags: list[str]) -> int:
     runtime, state_root, rest = None, None, list(flags)
-    apply_mode, dry_run, batch, agent, keys_file = False, False, None, None, None
-    keys: list[str] = []
     while rest:
         flag = rest.pop(0)
-        if flag == "--apply":
-            apply_mode = True
-        elif flag == "--dry-run":
-            dry_run = True
-        elif flag == "--state-root":
+        if flag == "--state-root":
             if not rest:
                 return _usage("--state-root needs a path")
             state_root = rest.pop(0)
         elif flag.startswith("--state-root="):
             state_root = flag.split("=", 1)[1]
-        elif flag == "--batch":
-            if not rest:
-                return _usage("--batch needs a value")
-            batch = rest.pop(0)
-        elif flag.startswith("--batch="):
-            batch = flag.split("=", 1)[1]
-        elif flag == "--agent":
-            if not rest:
-                return _usage("--agent needs a name")
-            agent = rest.pop(0)
-        elif flag.startswith("--agent="):
-            agent = flag.split("=", 1)[1]
-        elif flag == "--keys-file":
-            if not rest:
-                return _usage("--keys-file needs a path")
-            keys_file = rest.pop(0)
-        elif flag.startswith("--keys-file="):
-            keys_file = flag.split("=", 1)[1]
-        elif flag == "--key":
-            if not rest:
-                return _usage("--key needs a key")
-            keys.append(rest.pop(0))
-        elif flag.startswith("--key="):
-            keys.append(flag.split("=", 1)[1])
         elif flag.startswith("-"):
             return _usage(f"unknown argument(s): {flag}")
         elif runtime is None:
             runtime = flag
         else:
             return _usage(f"unexpected argument: {flag}")
-    if apply_mode:
-        if runtime is not None:
-            return _usage("--apply does not take a positional RUNTIME")
-        result = start_review(keys=keys or None, keys_file=keys_file, batch=batch, agent=agent,
-                              state_root=state_root, dry_run=dry_run)
-        return 1 if result.get("state") == "error" else 0
-    if any((dry_run, batch, agent, keys_file, keys)):
-        return _usage("--dry-run/--batch/--agent/--key/--keys-file require --apply")
     if runtime is None:
-        return _usage("review needs a RUNTIME or --apply")
+        return _usage("review needs a RUNTIME")
     return review(runtime, state_root=state_root)
 
 
