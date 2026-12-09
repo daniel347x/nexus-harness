@@ -107,7 +107,7 @@ def claim_document(db, claim, topic, path, modified):
 #   id=opc-memory@ruling_document,
 #   slice_labels=opc-memory-time,opc-desk-rulings,
 #   kind=ast,
-#   comment=Builds current L5 ruling text and evidence edges at written.at while retaining current state grill notes and delivery metadata; no past ruling version is selected.,
+#   comment=Builds current L5 ruling docs, summary and grill-note chunks (stripping notes from meta_json), and evidence edges at written.at while retaining current state and delivery metadata; no past ruling version is selected.,
 # ]
 def ruling_document(db, ruling, path, modified):
     meta = deepcopy({key: value for key, value in ruling.items() if key not in {"title", "notes"}})
@@ -226,7 +226,7 @@ def ingest_claims(args, cfg, *, repo=None):
 #   id=opc-memory@l5_ingest_rulings,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Reads changed ruling files from pinned Git blobs through the shared parser, skipping sources past L5's retention window and indexing summaries and load-bearing grill notes with owned evidence edges and an independent level-five watermark.,
+#   comment=Reads changed ruling files from pinned Git blobs through the shared parser, skipping sources past L5's configured retention window (default 730 days) and indexing summaries and load-bearing grill notes with owned evidence edges and an independent level-five watermark.,
 # ]
 def ingest_rulings(args, cfg, *, repo=None):
     return _ingest(args, cfg, 5, repo=repo)
@@ -342,7 +342,7 @@ def scan_open_card_ids(nexus, *, git_fn=None, errors=None) -> list[str]:
 #   id=opc-memory@l5_update_open_cards_bytes,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Pure HEAD-based maintainer for memory/rulings/open-cards.json used by cmd_rule, cmd_fate, and S10.2 gitwriter appliers: reads open-cards.json from HEAD (bootstrapping once via scan_open_card_ids when absent), adds or removes one card ruling id, and returns new deterministic JSON bytes or None when unchanged.,
+#   comment=Pure HEAD-based maintainer for memory/rulings/open-cards.json used by gitwriter rule and fate appliers: reads open-cards.json from HEAD (bootstrapping once via scan_open_card_ids when absent), adds or removes one card ruling id, and returns new deterministic JSON bytes or None when unchanged.,
 # ]
 def update_open_cards_bytes(repo, *, ruling_id: str, is_open_card: bool, git_fn=None) -> bytes | None:
     """Compute updated memory/rulings/open-cards.json bytes from locked HEAD + one card ruling transition.
@@ -378,7 +378,7 @@ def bootstrap_open_cards_bytes(repo, *, git_fn=None) -> bytes | None:
 
 # @beacon[
 #   id=opc-memory@l5_bootstrap_open_cards,
-#   slice_labels=opc-memory,opc-desk-rulings,
+#   slice_labels=opc-memory,
 #   kind=ast,
 #   comment=One-time backfill helper submitting a durable seed request to commit memory/rulings/open-cards.json from a full HEAD scan when absent; skips writer lock when already committed.,
 # ]

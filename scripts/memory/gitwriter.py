@@ -902,9 +902,9 @@ def _confirm_offer(engine_store, offer: dict) -> str:
 
 # @beacon[
 #   id=memory-gitwriter@drain,
-#   slice_labels=opc-memory,opc-export,
+#   slice_labels=opc-memory,opc-export,opc-desk-rulings,
 #   kind=ast,
-#   comment=Under the caller's writer.lock: prunes expired done/ requests, then drains pending requests in seq order (up to max_requests, yielding immediately to live waiting marks when yield_to_waiters is True). Enforces E3.1 batch.confirm_offer before committing offered rule requests (withdrawn -> failed in done/, StoreError/OperationalError stays pending), checks base..HEAD ancestry via Request trailer so replays never overwrite newer effects, runs one pure applier per kind, and writes each state transition under requests.lock before the next request applies.,
+#   comment=Under the caller's writer.lock: prunes expired done requests, then drains pending requests in sequence order (up to max_requests, yielding immediately to live waiting marks when requested). Enforces batch.confirm_offer before committing offered rule requests (withdrawn moves to failed in done; transient store errors stay pending), checks base-to-HEAD ancestry via Request trailer so replays never overwrite newer effects, runs one pure HEAD applier per kind (maintaining open-cards.json atomically on rule and fate commits), and persists each state transition under requests.lock before the next request applies.,
 # ]
 def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waiters: bool = False,
           stop_after_id: str | None = None, engine_store=None, now: float | None = None) -> list[dict]:
@@ -1084,9 +1084,9 @@ def complete_non_delivering_committed(state_dir: Path, request_id: str) -> dict 
 
 # @beacon[
 #   id=memory-gitwriter@claim_delivery,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Acquires exclusive delivery ownership for a committed or dead-claim delivering rule request under requests.lock: committed -> delivering (claimed), live claim -> busy (caller never sends), dead claim -> replaces claim preserving dispatched (recover), later states return their state without sending.,
+#   comment=Acquires exclusive delivery ownership for a committed or dead-claim delivering rule request under requests.lock: committed transitions to delivering (claimed), live claim returns busy (caller never sends), dead claim replaces claim preserving dispatched (recover), and later states return their state without sending.,
 # ]
 def claim_delivery(state_dir: Path, request_id: str, *, unit: str | None = None,
                    pid: int | None = None, start_time: str | None = None,
@@ -1336,9 +1336,9 @@ def _default_adapter_for(backend: str):
 
 # @beacon[
 #   id=memory-gitwriter@reconcile_delivery,
-#   slice_labels=opc-memory,
+#   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Target-bound post-dispatch reconciliation: queries ONLY the exact bound (conversation, backend, message_id) via engine.door adapters and verifies UTF-8 message_sha256 against Native.text (never resending blindly and never completing on mismatched or None text). Completes on match (clearing any standing item), escalates immediately on mismatch/None text or after 2 absent checks to uncertain in requests/active/, projecting run.json, submitting receipts, and raising desk:uncertain-delivery:<id> once.,
+#   comment=Target-bound post-dispatch reconciliation: queries ONLY the exact bound (conversation, backend, message_id) via engine.door adapters and verifies UTF-8 message_sha256 against Native.text (never resending blindly and never completing on mismatched or None text). Completes on match (clearing any standing item), and escalates immediately on mismatch or None text or after 2 absent checks to uncertain in requests/active/, projecting run.json, submitting receipts, and raising desk:uncertain-delivery for the request once.,
 # ]
 def reconcile_delivery(nexus_path: Path, state_dir: Path, request_id: str, *,
                        adapter_for: Callable[[str], Any] | None = None,
@@ -1529,6 +1529,12 @@ def _spawn_delivery_unit(req_id: str, *, spawn=None) -> str:
     return unit
 
 
+# @beacon[
+#   id=memory-gitwriter@advance_active,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Advances non-pending requests in requests/active/ outside writer.lock (driven by export ticks and MemoryWriter.drain_now): projects committed non-delivering receipts and to-dan rules to done, spawns detached oc-desk-deliver units for committed or dead-claim delivering rules when enabled, finishes delivered rule receipts, and reconciles uncertain deliveries.,
+# ]
 def advance_active(nexus_path: Path, state_dir: Path, *, spawn=None,
                    adapter_for: Callable[[str], Any] | None = None,
                    standing_fn: Callable[[str, list], bool] | None = None,
@@ -1642,7 +1648,7 @@ def migrate_unsynced_runs_once(nexus_path: Path, state_dir: Path) -> dict:
 #   id=memory-gitwriter@MemoryWriter,
 #   slice_labels=opc-memory,opc-export,opc-desk-rulings,
 #   kind=ast,
-#   comment=The one writer of nexus-data/memory/ and HTML artifacts (P4 §11c S10.2): submit persists one durable JSON request atomically into requests/active/<seq>-<id>.json under requests.lock before any wait (single-file atomic dedupe against active/ and run.json); complete acquires writer.lock strictly via Repo.foreground() (waiting mark + blocking flock), drains pending requests in seq order up to its own with Request trailer ancestry idempotency and E3.1 confirm_offer, and advances non-delivering projections outside writer.lock. Timeout raises Queued (exit 4) leaving the request standing; never drops a request.,
+#   comment=The one writer of nexus-data/memory/ and HTML artifacts: submit persists one durable JSON request atomically into requests/active/ under requests.lock before any wait (deduplicating against active requests and run.json); complete and drain_now acquire writer.lock strictly via Repo.foreground() (waiting mark plus blocking flock), drain pending requests in sequence order with Request trailer ancestry idempotency and batch.confirm_offer, and advance non-delivering projections outside writer.lock. Wait expiry raises Queued (exit 4) leaving the request standing; never drops a request.,
 # ]
 class MemoryWriter:
     """Durable request submitter and foreground drainer for nexus-data/memory/ and HTML artifacts."""
