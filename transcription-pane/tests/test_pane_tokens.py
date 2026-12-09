@@ -25,6 +25,7 @@ import pane_tokens  # noqa: E402
 import server  # noqa: E402
 import usage_db_lines  # noqa: E402
 import usage_db_quota  # noqa: E402
+import usage_db_sources  # noqa: E402
 from usage_db_store import connect, update_session_bounds  # noqa: E402
 
 T0, H = 1_800_000_000.0, 3600.0          # 2027-01-15T08:00:00Z, on every bucket's grid
@@ -187,7 +188,7 @@ def test_a_forklifts_sessions_count_in_the_program_it_launched_and_outside_traff
     assert rows[QUICK]['trips'] == 1 and rows[QUICK]['label'] == 'The quick fixture'       # f1, the forklift's own call
     assert rows['lane:managers']['trips'] == 1 and rows['lane:unattributed']['trips'] == 1  # m1; g1 has no session row
     rows = {row['key']: row for row in ask(ledger, B)['rows']}
-    assert rows['lane:boom']['label'] == 'Boom seats' and rows['lane:unattributed']['trips'] == 1   # the plain job
+    assert rows['lane:unattributed']['label'] == 'Unattributed' and rows['lane:unattributed']['trips'] == 2   # the plain job and the boom job: no birth-stamped owner, no typed standing row
 
 
 @pytest.mark.parametrize('bucket', ['auto', 30, 300, 3600])
@@ -259,7 +260,7 @@ def test_programs_quick_full_and_named_select_and_filters_narrow(ledger):
     assert full['windowTotals']['trips'] == len(members(ALL)) and full['windowTotals']['outsideSelection'] == len(members(ALL)) - full['totals']['trips']
     named = ask(ledger, ALL, programs=[FULL, 'lane:managers'], groupBy=['kind'])
     assert {row['key']: row['trips'] for row in named['rows']} == {
-        'conductor': 4, 'implementation': 5, 'remediation': 1, 'sidecar': 3, 'manager': 2, 'unknown': 1}
+        'conductor': 4, 'implementation': 6, 'sidecar': 3, 'manager': 2, 'unknown': 1}
     assert next(row for row in named['rows'] if row['key'] == 'unknown')['tag'] == 'missing'
     audit = ask(ledger, ALL, programs=[FULL], filters={'kind': ['implementation'], 'family': ['chatgpt']}, groupBy=['model'])
     assert [(row['key'], row['trips']) for row in audit['rows']] == [('gpt-6.2-sol', 2)]
@@ -268,27 +269,69 @@ def test_programs_quick_full_and_named_select_and_filters_narrow(ledger):
     assert picker[FULL]['life']['trips'] == 17 and picker[FULL]['trips'] == 4 and picker[FULL]['life']['first'] == T0 - 6 * H + 10
 
 
+def add_lane_session(path, sid, root, owner, at=T0 + 800):
+    """One session and one known round trip, then the labels a build would write: a birth-stamped accounting_owner."""
+    with closing(connect(path)) as db:
+        db.execute('INSERT INTO sessions(id, backend, program_root, seat_role, title, metadata) VALUES (?,?,?,?,?,?)',
+                   (sid, 'claude', root, 'desk', 'Desk-007 · wake', json.dumps({'accounting_owner': owner})))
+        db.execute('INSERT INTO calls(id, session_id, timestamp, provider, model, input_uncached, cache_read, cache_write, '
+                   'output, usage_known, model_start, model_end) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (sid + '-1', sid, at, 'anthropic', 'claude-opus-5-5', 10, 20, 30, 40, 1, at - 2, at))
+        update_session_bounds(db)
+        usage_db_lines.label_lines(db)
+        db.commit()
+
+
+def test_a_birth_stamped_accounting_owner_files_its_session_under_that_lane(ledger):
+    """The directory passes the session's metadata accounting_owner into oc_view_usage._lane: a job-shaped root whose birth
+    stamp names a lane (desk, engine, memory, proxy …) renders under that lane, not as unattributed."""
+    add_lane_session(ledger, 'desk7', 'job:manager-label:255:[ap:DESKAA]', 'desk')
+    answer = ask(ledger, ALL)
+    rows = {row['key']: row for row in answer['rows']}
+    assert rows['lane:desk']['trips'] == 1 and rows['lane:desk']['label'] == 'Desk'
+    assert 'lane:desk' in {program['key'] for program in answer['programs']}
+    picker = {program['key']: program for program in answer['programs']}
+    assert picker['lane:desk']['lane'] is True and picker['lane:desk']['life']['trips'] == 1
+    assert ask(ledger, ALL, programs=['lane:desk'])['totals']['trips'] == 1            # a birth-stamped lane is a planned lane
+
+
+def test_a_lane_program_takes_the_lane_shape_label(ledger):
+    """A program the ledger labels `lane` (a birth-stamped standing or duty owner) is its own shape: label, one line, own row."""
+    with closing(connect(ledger)) as db:
+        db.execute("INSERT INTO programs(id, name, kind) VALUES ('lane:desk', 'Desk', 'lane')")
+        db.commit()
+    add_lane_session(ledger, 'desk8', 'lane:desk', 'desk', at=T0 + 900)
+    shapes = {row['key']: row for row in ask(ledger, ALL, groupBy=['shape'])['rows']}
+    assert shapes['lane']['label'] == 'lanes' and shapes['lane']['trips'] == 1 and shapes['lane']['tag'] == 'value'
+    one = ask(ledger, ALL, programs=['lane:desk'])
+    assert one['totals']['trips'] == 1 and one['rows'][0]['label'] == 'Desk' and one['rows'][0]['shape'] == 'lane'
+    line = {row['key']: row for row in ask(ledger, ALL, groupBy=['line'])['rows']}
+    assert line['lane:desk' + pane_tokens.SEP + 'lane:desk']['label'] == 'Desk'           # a lane is one line: itself
+
+
 def test_lines_keep_program_wide_several_and_unplaced_as_their_own_rows(ledger):
     answer = ask(ledger, ALL, programs=[FULL], groupBy=['line'])
     rows = {row['label'] + ('' if not row['detail'] or row['tag'] == 'value' else ' · ' + row['detail']): row for row in answer['rows']}
-    assert rows['U21']['trips'] == 4 and rows['U21']['tag'] == 'value' and rows['U24']['trips'] == 2
+    # Rules l1 no longer read unit names out of titles: a session carries the line its start stamped, and none does here.
     assert rows['program-wide · Conductors and pre-pass bases: they serve the whole program']['tag'] == 'whole'
-    assert rows['several units · serves U21,U24']['tag'] == 'several' and rows['several units · serves U21,U24']['trips'] == 1
-    assert rows['unplaced · no unit named']['tag'] == 'missing' and rows['unplaced · no unit named']['trips'] == 3
+    assert rows['program-wide · Conductors and pre-pass bases: they serve the whole program']['trips'] == 4
+    assert rows['unplaced · no line stamped']['tag'] == 'missing' and rows['unplaced · no line stamped']['trips'] == 9
+    assert rows['unplaced · helper of unplaced work']['trips'] == 1
     one_line = {row['key']: row for row in ask(ledger, ALL, groupBy=['line'])['rows']}
     assert one_line[QUICK + pane_tokens.SEP + QUICK]['label'] == 'The quick fixture' and one_line[QUICK + pane_tokens.SEP + QUICK]['oneLine']
     assert one_line['~unplaced' + pane_tokens.SEP + 'no program']['trips'] == 1      # the tap
     assert one_line['~unplaced' + pane_tokens.SEP + 'no session row in the ledger']['trips'] == 1
     components = {row['label']: row for row in ask(ledger, ALL, programs=[FULL], groupBy=['component'])['rows']}
-    assert components['Chain 1 · r1']['detail'] == 'remediation · U21 · The full fixture'
+    assert components['Chain 1 · r1']['detail'] == 'implementation · unplaced · The full fixture'
     assert components['Leg 1']['trips'] == 3 and components['(unnamed)']['tag'] == 'missing'    # the helper sits in Leg 1
 
 
 def test_unplaced_unknown_program_wide_and_several_survive_the_top_n_fold(ledger):
     answer = ask(ledger, ALL, programs=[FULL], groupBy=['line'], top=1)
     tags = [series['tag'] for series in answer['series']]
-    assert tags.count('value') == 1 and {'whole', 'several', 'missing', 'other'} <= set(tags)
-    assert answer['seriesFolded'] == 1 and answer['series'][-1]['label'] == 'other (1 more)'
+    # No session in this ledger stamped a line, so there is no named line to fold: program-wide and unplaced stay, never folded away.
+    assert tags.count('value') == 0 and {'whole', 'missing'} <= set(tags)
+    assert answer['seriesFolded'] == 0 and answer['series'][0]['tag'] == 'missing'
     assert sum(sum(series['values']['trips']) for series in answer['series']) == answer['totals']['trips'] == 14
     assert answer['rowsFolded'] == 0 and sum(row['trips'] for row in answer['rows']) == 14
     kinds = ask(ledger, ALL, groupBy=['kind'], top=1)
@@ -382,19 +425,19 @@ def test_the_pivot_carries_its_split_bucket_by_bucket_for_the_timelines_pop_up(l
 
 def test_whole_pieces_go_back_to_a_lines_first_round_trip_and_never_further(ledger):
     window, pieces = ask(ledger, C, programs=[FULL]), ask(ledger, C, programs=[FULL], mode='pieces', groupBy=['session'])
-    # C holds the Conductor (program-wide: its own session), U21's implementer (the whole line U21) and the RECON (unplaced:
-    # its own session); U24 and the test analyst were not touched, so nothing of theirs is counted.
-    expected = [c for c in CALLS if c[1] in ('cond', 'impl21', 'help21', 'rem', 'recon') and c[2] < C[1]]
-    assert pieces['totals']['trips'] == len(expected) == 12 and window['totals']['trips'] == 4
-    assert {row['key'] for row in pieces['rows']} == {'cond', 'impl21', 'help21', 'rem', 'recon'}
-    assert pieces['window']['pieces'] == {'lines': 1, 'sessions': 2, 'from': T0 - 6 * H + 10, 'windowTrips': 4,
+    # C holds the Conductor (program-wide: its own session), the implementer and the RECON; with no line stamped, unplaced work
+    # is its own session, never a line: the test analyst, the second implementer and the remediation were not touched, and the
+    # helper's own earlier call belongs to no line the window touched.
+    expected = [c for c in CALLS if c[1] in ('cond', 'impl21', 'recon') and c[2] < C[1]]
+    assert pieces['totals']['trips'] == len(expected) == 10 and window['totals']['trips'] == 4
+    assert {row['key'] for row in pieces['rows']} == {'cond', 'impl21', 'recon'}
+    assert pieces['window']['pieces'] == {'lines': 0, 'sessions': 3, 'from': T0 - 6 * H + 10, 'windowTrips': 4,
                                           'windowTokens': window['totals']['tokens']}
-    assert pieces['before'] == {'trips': 8, 'tokens': pieces['totals']['tokens'] - window['totals']['tokens']}
+    assert pieces['before'] == {'trips': 6, 'tokens': pieces['totals']['tokens'] - window['totals']['tokens']}
     assert pieces['window']['from'] == C[0] and pieces['bucket']['t0'] <= T0 - 6 * H + 10 - 8     # the chart starts at the first start
     rows = {row['key']: row for row in pieces['rows']}
     assert rows['impl21']['first'] == T0 - 5 * H - 12 and rows['impl21']['before']['trips'] == 2
-    assert rows['help21']['before']['trips'] == 1                 # the line's helper, though it made no call in the window
-    assert sum(sum(s['values']['trips']) for s in pieces['series']) == 12
+    assert sum(sum(s['values']['trips']) for s in pieces['series']) == 10
     one_line = ask(ledger, C, programs='quick', mode='pieces')
     assert one_line['totals']['trips'] == 3 and one_line['window']['pieces']['lines'] == 1       # q1 q2 w1: a quick program is one line
     assert ask(ledger, C, mode='pieces')['windowTotals']['trips'] == len(members(C))             # the window's own total is unchanged
@@ -408,7 +451,7 @@ def test_the_lines_of_one_program_are_coverages_numbers_with_each_sessions_bar(l
     with closing(pane_tokens.open_ledger(ledger)) as conn:
         cov = usage_db_lines.coverage(conn, FULL)
     assert lines['tokens'] == cov['tokens'] and lines['rules'] == 'l1' and lines['basis'] == cov['full_line_basis']
-    assert [lane['label'] for lane in lines['lanes']] == ['program-wide', 'U21', 'U24', 'several units', 'unplaced']
+    assert [lane['label'] for lane in lines['lanes']] == ['program-wide', 'unplaced']
     by_line = {entry['line']: entry for entry in cov['lines']}
     for lane in lines['lanes']:
         theirs = by_line[lane['line']]
@@ -417,15 +460,16 @@ def test_the_lines_of_one_program_are_coverages_numbers_with_each_sessions_bar(l
             (c['kind'], c['component'], c['sessions'], c['tokens'], c['first_at'], c['last_at']) for c in theirs['components']]
         for part in lane['components']:
             assert sum(m['tokens'] for m in part['members']) == part['tokens'] and len(part['members']) == part['sessions']
-    u21 = next(lane for lane in lines['lanes'] if lane['label'] == 'U21')
-    leg, chain = u21['components']
-    assert (leg['component'], leg['kind'], [m['id'] for m in leg['members']]) == ('Leg 1', 'implementation', ['impl21', 'help21'])
+    unplaced = next(lane for lane in lines['lanes'] if lane['label'] == 'unplaced')
+    leg = next(part for part in unplaced['components'] if part['component'] == 'Leg 1')
+    assert (leg['kind'], [m['id'] for m in leg['members']]) == ('implementation', ['impl21', 'help21'])
     assert leg['members'][1]['parent'] == 'impl21' and (leg['startSession'], leg['endSession']) == ('impl21', 'impl21')
     assert leg['window']['trips'] == 1 and leg['spark'] == [[2, leg['window']['tokens']]]       # i3 began 688 s into the window
-    assert (chain['component'], chain['kind'], chain['window']['trips']) == ('Chain 1 · r1', 'remediation', 0)
+    chain = next(part for part in unplaced['components'] if part['component'] == 'Chain 1 · r1')
+    assert (chain['kind'], chain['window']['trips']) == ('implementation', 0)                    # no line stamped: its work is unplaced
     placed = lines['placed']
     assert placed['tokens'] + placed['unplaced'] == placed['workers'] == cov['tokens'] - placed['whole']
-    assert 0 < placed['share'] < 1 and u21['basis'] == ["helper: its parent's line", 'title: one declared unit']
+    assert placed['share'] == 0 and unplaced['basis'] == ["helper: its parent is unplaced", 'unplaced: no line stamped']
     assert ask(ledger, C, programs=[FULL, QUICK], lines=True)['lines'] is None                   # one program only
     quick = ask(ledger, ALL, programs=[QUICK], lines=True)['lines']
     assert [lane['label'] for lane in quick['lanes']] == ['The quick fixture'] and quick['lanes'][0]['basis'] == ['quick program: one line']
@@ -549,11 +593,28 @@ def test_bad_bodies_are_refused_before_any_read(body):
 
 
 def test_a_plan_is_canonical_whatever_order_the_browser_sent():
-    one = pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'programs': ['[ap:fullaa]', 'lane:boom'], 'filters': {'kind': ['b', 'a']}})
-    two = pane_tokens.plan({'filters': {'kind': ['a', 'b', 'a']}, 'programs': ['lane:boom', 'FULLAA'], 'last': 3600.0, 'schemaVersion': 1, 'refresh': True})
-    assert one['key'] == two['key'] and one['programs'] == ['[ap:FULLAA]', 'lane:boom'] and two['refresh'] is True
-    burning = pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'programs': ['[ap:fullaa]', 'lane:boom'], 'filters': {'kind': ['b', 'a']}, 'burn': True})
+    one = pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'programs': ['[ap:fullaa]', 'lane:managers'], 'filters': {'kind': ['b', 'a']}})
+    two = pane_tokens.plan({'filters': {'kind': ['a', 'b', 'a']}, 'programs': ['lane:managers', 'FULLAA'], 'last': 3600.0, 'schemaVersion': 1, 'refresh': True})
+    assert one['key'] == two['key'] and one['programs'] == ['[ap:FULLAA]', 'lane:managers'] and two['refresh'] is True
+    burning = pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'programs': ['[ap:fullaa]', 'lane:managers'], 'filters': {'kind': ['b', 'a']}, 'burn': True})
     assert burning['burn'] is True and one['burn'] is False and burning['key'] != one['key']     # a view with its burn is another kept answer
+
+
+def test_a_lane_key_is_the_ledgers_own_or_a_registered_standing_role(ledger, pane):
+    """A lane:<key> is neither a fixed allowlist nor free text: the read keeps the lanes this ledger holds (a birth-stamped
+    owner's included) and the registered standing roles' lanes, in the producer's own spelling; any other lane is HTTP 400."""
+    assert ask(ledger, ALL, programs=['lane:managers'])['totals']['trips'] == 2       # the Manager conversation's lane
+    assert ask(ledger, ALL, programs=['lane:inbox'])['totals']['trips'] == 0         # a registered standing role, no traffic here
+    assert pane_tokens.plan({'schemaVersion': 1, 'last': 3600,
+                             'programs': ['lane:managers', 'lane:inbox']})['programs'] == ['lane:inbox', 'lane:managers']
+    assert pane_tokens.plan({'schemaVersion': 1, 'last': 3600,
+                             'programs': ['lane:standing:allocator']})['programs'] == ['lane:allocator']   # the owner's spelling
+    for bad in ('lane:bogus', 'lane:', 'lane:not a lane'):
+        with pytest.raises(pane_tokens.TokensError) as refused:
+            ask(ledger, ALL, programs=[bad])
+        assert refused.value.code == 400 and bad in str(refused.value)
+    code, _, payload = request(pane, {'schemaVersion': 1, 'last': 3600, 'programs': ['lane:bogus']})
+    assert code == 400 and 'lane:bogus' in payload['error']                          # the route's own HTTP 400
 
 
 # ------------------------------------------------------------------------------------------------ the owner
@@ -697,7 +758,8 @@ def test_the_existing_telemetry_route_is_untouched_and_the_page_is_a_guarded_pag
     assert code == 400 and payload['backend'] == 'telemetry'      # GET /api/telemetry is still PaneTelemetry's
     assert request(pane, method='GET', path='/tokens.html', headers=[('Origin', 'http://foreign.invalid')])[0] == 403
     assert request(pane, method='GET', path='/tokens', headers=[('Sec-Fetch-Site', 'cross-site')])[0] == 403
-    assert {'tokens', 'tokens.html'} <= server.NAVIGATION_PAGES and 'tokens.js' in server.TOKENS_PAGES
+    assert {'tokens', 'tokens.html'} <= server.NAVIGATION_PAGES and {'tokens', 'tokens.html'}.issubset(server.TOKENS_PAGES) \
+        and 'tokens.js' in server.GUARDED_COMPANION_ASSETS
     assert isinstance(server._tokens, pane_tokens.PaneTokens) and server._tokens.path is None    # production: the default ledger path
 
 
@@ -854,7 +916,8 @@ def test_a_reset_starts_a_new_period_and_nothing_is_carried_or_negative(meters):
     assert math.isclose(sum(cells_of(answer, old).values()), 2) and math.isclose(sum(cells_of(answer, new).values()), 3)
     assert min(value for period in (old, new) for cell in period['cells'] for value in cell[1:]) >= 0
     segments = usage_db_quota._segments                              # the pane leans on this private function: its rules, pinned
-    assert len(segments([(0, 5, 1000), (10, 4, 1000)])) == 2         # a falling reading
+    assert len(segments([(0, 50, 1000), (10, 4, 1000)])) == 2        # a falling reading starts a new period
+    assert len(segments([(0, 5, 1000), (10, 4, 1000)])) == 1         # a wobble under the tolerance stays in its period
     assert len(segments([(0, 5, 1000), (2000, 5, 1000)])) == 2       # a reset that passed before the reading
     assert len(segments([(0, 5, 1000), (10, 5, 30000)])) == 2        # a reset moved by more than six hours
     assert len(segments([(0, 5, 1000), (10, 6, 1900), (20, 6, None)])) == 1   # a rolling window's drift, and a missing reset time
@@ -1253,7 +1316,7 @@ def test_gauges_tell_no_tokens_in_the_range_from_what_the_ledger_does_not_hold(l
     assert known['sessions'] == {QUIET: [int(T0 - 30 * H), 'lane:unattributed']} and ANCIENT not in g['sessions']
     hour = gauges(ledger, last=H, bucket=300)['gauges']                                  # the window's last hour only
     assert set(hour['programs']) == {FULL, QUICK, 'lane:managers', 'lane:unattributed', 'lane:inbox'}
-    assert hour['known']['programs'] == {OLD_PROGRAM: int(T0 - 2 * D), 'lane:boom': int(T0 + H + 200), 'lane:allocator': int(T0 + H + 1900)}
+    assert hour['known']['programs'] == {OLD_PROGRAM: int(T0 - 2 * D), 'lane:allocator': int(T0 + H + 1900)}
     assert hour['known']['sessions'][ALLOC] == [int(T0 + H + 1900), 'lane:allocator'] and hour['known']['sessions']['cc-fork1'] == [int(T0 + 50), QUICK]
     assert set(hour['sessions']) == {'mgr', 'tap', INBOX19, HELPJOB} and INBOX18 in hour['known']['sessions']
     month = gauges(ledger, last=30 * D, bucket=86400)                                    # a long range stays a small answer
@@ -1262,6 +1325,20 @@ def test_gauges_tell_no_tokens_in_the_range_from_what_the_ledger_does_not_hold(l
     assert OLD_PROGRAM in wide['programs'] and ANCIENT_PROGRAM not in wide['programs']   # nothing of it in the last seven days: it cannot be running
     assert QUIET in wide['sessions'] and ANCIENT not in wide['sessions']
     assert wide['total']['tokens'] > sum(program['tokens'] for program in wide['programs'].values())   # the window's own total stays whole
+
+
+def test_standing_lanes_are_the_registered_held_roles(ledger, monkeypatch):
+    """gauges.standing is usage_db_sources.standing_roles() through lane_title: the declarations file, never the frozen
+    pre-cutover socket map and never a title. A new held role appears with no code change here."""
+    assert gauges(ledger)['gauges']['standing'] == {'lane:allocator': 'Allocator agent', 'lane:inbox': 'Inbox agent'}
+
+    class Held:
+        title, how, row = 'Memory', 'held', 'MGR_TOOL.memory'
+
+    monkeypatch.setattr(usage_db_sources, 'standing_roles', lambda: {})
+    assert gauges(ledger)['gauges']['standing'] == {}                     # the legacy STANDING_ROOTS sockets are not a source
+    monkeypatch.setattr(usage_db_sources, 'standing_roles', lambda: {'memory': Held()})
+    assert gauges(ledger)['gauges']['standing'] == {'lane:memory': 'Memory agent'}
 
 
 def test_gauges_take_a_window_and_a_bucket_only_and_are_kept_by_build_like_any_answer(ledger, pane):

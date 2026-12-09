@@ -47,9 +47,17 @@ test('a row is matched to its ledger key: a program by its handle, a freestandin
   assert.deepEqual([two.how, two.label, two.tokens], ['sessions', 'its 3 sessions', DAY.gauges.sessions.job.tokens + helper.tokens]);
   assert.equal(sum(two.cells.map(cell => cell[2])), two.tokens);
   const newInbox = G.matchEntry(item('s:ses_new', 'quick-worker', 'Inbox-020', {sessions: ['ses_new']}, {started: EDGE + 60}), DAY);
-  assert.deepEqual([newInbox.how, newInbox.key, newInbox.tokens, newInbox.own], ['standing', 'lane:inbox', lane.tokens, 0], 'a standing agent not in the ledger yet is known by its name, as the ledger knows it');
+  assert.deepEqual([newInbox.state, newInbox.how, newInbox.why], ['unmatched', 'sessions', 'not-yet'], 'a session the ledger has not seen is not guessed into a lane from its title; the payload names the standing lanes');
   const alloc = G.matchEntry(item('s:cc-alloc13', 'quick-worker', 'Allocator-013', {sessions: ['cc-alloc13']}), A['1h']);
   assert.deepEqual([alloc.state, alloc.how, alloc.key, alloc.last], ['empty', 'standing', 'lane:allocator', A['1h'].gauges.known.programs['lane:allocator']]);
+});
+
+test('the standing lane is the answer\'s own g.standing key of the lead session: no title pattern guesses one', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../static/running-gauges.js'), 'utf8');
+  assert.ok(!/STANDING_NAME/.test(source) && !/(Allocator|Inbox)-\d/.test(source), 'the retired title regex is gone from the file');
+  const plain = G.matchEntry(item('s:tap', 'quick-worker', 'Inbox-020', {sessions: ['tap']}), DAY);
+  assert.equal(plain.how, 'sessions', 'a title that merely looks like a standing agent is not one: the payload names the lanes');
+  assert.equal(plain.state, 'data');
 });
 
 test('no tokens in the range is an empty gauge; what the ledger does not hold is unmatched, and says why', () => {
@@ -313,7 +321,8 @@ test('every line starts with its gauge, and one request serves them all', async 
   const h = fixture(); await flush();
   assert.equal(h.list.children.length, 5);
   for (const row of h.list.children) {
-    assert.deepEqual(row.querySelector('.rs-entry').children.map(c => c.className), ['rs-gauge', 'rs-name', 'rs-state', 'rs-progress', 'rs-note', 'rs-span'], 'the gauge at the left, then the name, state, progress, note and span, inside the entry');
+    assert.deepEqual(row.querySelector('.rs-entry').children.map(c => c.className), ['rs-gauge', 'rs-name', 'rs-progress', 'rs-note', 'rs-span'], 'the gauge at the left, then the name, progress, note and span, inside the entry');
+    assert.deepEqual(row.querySelector('.rs-row-marks').children.map(c => c.className), ['rs-state', 'rs-reports'], 'the state and its reports button, in the row marks');
     assert.equal(gaugeOf(row).tag, 'canvas'); assert.equal(gaugeOf(row).getAttribute('role'), 'img');
   }
   assert.deepEqual(h.list.children.map(r => [r.dataset.kind, r.querySelector('.rs-name').textContent, r.querySelector('.rs-state').textContent]),

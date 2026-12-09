@@ -55,6 +55,8 @@ class SessionReading:
     agent: str | None = None
     model: str | None = None
     can_resume: bool = False
+    holder_exists: bool = False
+    resumable_holder: bool | None = None
 
 
 def one_line(value, limit=240) -> str:
@@ -98,25 +100,21 @@ def _seat_identity(session: str, evidence: dict | None) -> tuple[str | None, str
 #   id=oc-standing@read_session,
 #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Read standing-holder liveness from TurnEnd phase, owner and resumability and extract agent/model identity from evidence; unknown stays undecided and live phases stay alive. Held-role recovery asks once a minute while explicit health displays and exact agy- hand-over adoption read holders on demand; this reader has no polling loop of its own.,
+#   comment=Read canonical Room session lifecycle and separate holder existence from resumable holder health; alive is a fixed compatibility alias for resumable_holder rather than a caller-dependent process verdict. Missing or unread evidence stays unknown.,
 # ]
 def read_session(session: str, *, resumable: bool = False) -> SessionReading:
-    """One backend-agnostic liveness read via ``seat_turn.turn_end``, using only ``phase``/``owner``/``resumable``."""
-    import seat_turn
-    turn = seat_turn.turn_end(session)
-    agent, model = _seat_identity(session, turn.evidence)
-    if turn.phase == "unknown":
-        return SessionReading(None, "; ".join(turn.reasons) or "session liveness unknown", agent, model)
-    if turn.phase == "gone":
-        return SessionReading(False, "; ".join(turn.reasons) or "session is gone", agent, model, can_resume=False)
-    if turn.phase in seat_turn.LIVE_PHASES:
-        return SessionReading(True, f"alive ({turn.phase})", agent, model)
-    if turn.owner == "gone" and turn.resumable:
-        return SessionReading(resumable, "its process ended; a message resumes it", agent, model, can_resume=True)
-    if turn.owner == "gone":
-        return SessionReading(False, "; ".join(turn.reasons) or f"its process ended ({turn.phase})",
-                              agent, model, can_resume=False)
-    return SessionReading(True, f"alive ({turn.phase})", agent, model)
+    """Read Room once. ``resumable`` is retained for old callers but never changes the answer."""
+    from engine.room import Room
+    answer = Room.open().session(session, fresh=True)
+    data = answer.get("data") or {}
+    state = data.get("state", "unknown")
+    known = state in ("starting", "open", "closed", "ended")
+    alive = state != "ended" if known else None
+    identity = (data.get("assessment") or {}).get("identity") or {}
+    reason = (data.get("end_reason") or f"holder {state}") if known else (
+        (answer.get("error") or {}).get("message") or "holder lifecycle is unknown")
+    return SessionReading(alive, reason, identity.get("agent"), None, state == "closed",
+                          bool(data) and not ((answer.get("error") or {}).get("code") == "not_found"), alive)
 
 
 def boot_time() -> int | None:

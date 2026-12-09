@@ -16,6 +16,7 @@ flowchart TB
         View["glimpse.js render<br/>same sequence fence and held document"]
         Watch["watchPendingRefresh<br/>one current pending visible render<br/>one independent status GET in flight"]
         Present["showStatus + g-refresh-status<br/>normal, Maximized and cold first open<br/>reported activity, old or unavailable"]
+        Tokens["Tokens and Running gauges<br/>dynamic lane keys from the server payload;<br/>no title-based standing-role guesses"]
         Hosts --> View
         Hosts -->|"shown true or false; late load reads current host state"| Watch
         View -->|"start alongside POST; stop on settlement or obsolescence"| Watch
@@ -24,6 +25,7 @@ flowchart TB
     subgraph App["App request threads from published companion C; existing origin guard"]
         RenderRoute["Existing render route<br/>request-local MCP handshake and tools/call"]
         StatusRoute["GET /api/glimpse/refresh-activity<br/>GlimpseClient.read_refresh_activity<br/>server-only token; no MCP initialization"]
+        TokenRoute["POST /api/tokens: pane_tokens<br/>ledger-known lanes, birth accounting_owner,<br/>lane shape and standing_roles + lane_title"]
     end
     subgraph Daemon["Installed NEXUS execution domain D"]
         RenderTool["MCP initialize, initialized and render<br/>may be occupied"]
@@ -42,6 +44,7 @@ flowchart TB
     Watch --> StatusRoute --> Read
     Read -->|"qualified observation only"| StatusRoute --> Watch
     Pub -->|"optional full sample on existing broker connection"| Obs
+    Tokens --> TokenRoute --> Ledger["usage.sqlite read-only snapshot<br/>one accounting and lane projection shared with the CLI"]
 ```
 
 No arrow runs from refresh completion to render completion. Catalog, metadata,

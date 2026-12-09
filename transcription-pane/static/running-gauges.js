@@ -73,8 +73,8 @@ const opcRunningGauges = (() => {
   // no tokens in this range; last: its newest round trip), or 'unmatched' (why: 'no-key', 'not-yet': it started after the
   // ledger's edge, 'not-held': the ledger holds nothing for it since its cut). how: 'program', 'sessions', or 'standing':
   // a standing agent (the inbox agent, the allocator) is shown as its whole lane, every session of it in the range, with
-  // what else this entry's own tree holds; own: this entry's own tokens.
-  const STANDING_NAME = /^\s*(?:▸\s*⚡?\s*quick worker\s*·\s*)?(Allocator|Inbox)-\d+\b/;
+  // what else this entry's own tree holds; own: this entry's own tokens. A standing agent's lane is the answer's own
+  // g.standing key of its lead session (programOf(ids[0])): the payload names the standing lanes, never a title pattern.
   function matchEntry(item, answer) {
     const g = answer.gauges, ledger = item?.ledger || {}, known = g.known || {programs: {}, sessions: {}};
     const base = {state: 'unmatched', why: 'no-key', how: null, key: null, label: null, cells: [], models: [], tokens: 0, last: null, own: null, usageUnknown: 0, sessions: 0};
@@ -89,8 +89,8 @@ const opcRunningGauges = (() => {
     if (!ids.length) return base;
     const found = ids.filter(id => g.sessions[id]), quiet = ids.filter(id => !g.sessions[id] && known.sessions[id]);
     const programOf = id => g.sessions[id]?.program ?? known.sessions[id]?.[1] ?? null;
-    const named = STANDING_NAME.exec(String(item.name || ''))?.[1];
-    const lane = [programOf(ids[0]), named ? 'lane:' + named.toLowerCase() : null].find(key => key && g.standing?.[key]) || null;
+    const lead = programOf(ids[0]);
+    const lane = lead && g.standing?.[lead] ? lead : null;
     const own = found.reduce((sum, id) => sum + g.sessions[id].tokens, 0), newest = quiet.reduce((at, id) => Math.max(at, known.sessions[id][0]), 0) || null;
     const merged = new Map(), add = (bucket, role, tokens) => merged.set(bucket + ':' + role, [bucket, role, (merged.get(bucket + ':' + role)?.[2] || 0) + tokens]);
     const splits = new Map(), split = (role, model, tokens) => splits.set(role + ':' + model, [role, model, (splits.get(role + ':' + model)?.[2] || 0) + tokens]);

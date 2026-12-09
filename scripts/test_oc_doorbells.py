@@ -29,6 +29,16 @@ def record(eid=M, role="Manager", **extra):
             "first_launched_at": 100, "last_input_uuid": "input", "native_session_state": "idle",
             "background_level_known": True, **extra}
 
+@pytest.mark.parametrize("phase,expected", [("done", False), ("running", True), ("waiting", True), ("unknown", None)])
+def test_doorbell_window_uses_canonical_work_not_process_or_admission(phase, expected):
+    from fixtures.w1_fixtures import make_card1
+    row = record(FORK)
+    row.update(id=FORK, version=1, record_rowid=2, session_rowid=2, resident=True,
+               card1=make_card1(FORK, phase=phase))
+    assert db._work_live(row) is expected
+    row["session_rowid"] = 3
+    assert db._work_live(row) is None
+
 
 def task(command, tool="tool1", **extra):
     return {"task_id": "t1", "run_id": "r1", "tool_use_id": tool, "started_at": 100,
@@ -99,6 +109,27 @@ class Host:
         if method == "tool_snapshot":
             return self.snapshot
         return {"protocol_version": 1}
+
+@pytest.fixture(autouse=True)
+def room_work_for_legacy_render_fixtures(monkeypatch):
+    """Main-render fixtures supply Room truth explicitly; they never open the real engine or another service."""
+    import oc_view_now
+    def inventory(*args, **kwargs):
+        active, coverage = {}, {b: "ok" for b in ("claude", "opencode", "antigravity")}
+        try:
+            host = db.oc_backend.connect()
+            for row in getattr(host, "rows", ()):
+                if row.get("primary_turn_open") or row.get("native_session_state") == "running" or row.get("background_tasks"):
+                    active[row["execution_id"]] = {"id": row["execution_id"]}
+        except Exception:
+            coverage["claude"] = "silent"
+        try:
+            for sid in db.oc_get("/api/session/active", timeout=20) or ():
+                active[sid] = {"id": sid}
+        except Exception:
+            coverage["opencode"] = "silent"
+        return {"ok": True, "active": active, "coverage": coverage, "notes": []}
+    monkeypatch.setattr(oc_view_now, "room_inventory", inventory)
 
 
 @pytest.mark.parametrize("command,kind,target", [

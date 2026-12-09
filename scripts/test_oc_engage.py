@@ -27,6 +27,18 @@ ROOMY = {"used": 300_000, "window": 1_000_000, "handoff": 0.6, "land_by": 0.7}
 FULL = {"used": 720_000, "window": 1_000_000, "handoff": 0.6, "land_by": 0.7}
 
 
+@pytest.mark.parametrize("sid", ["ses_gone123", "agy-00000000-0000-4000-8000-000000000001"])
+@pytest.mark.parametrize("reason", ["operator_force_closed", "fresh_socket_gone", "launch_failed", "no_native_id"])
+def test_lg20_ended_unarchived_workers_are_gone_not_askable(sid, reason):
+    worker = session(sid, socket="[ap:SOCK01]", kind="seat")
+    worker.update(state="ended", end_reason=reason)
+    win = window(worker, status={sid: "gone"})
+    win.source_status["antigravity"] = "ok"
+    assert e._worker_status(win, worker) == ("gone", reason)
+    rows, _ = e.workers_of(look(), win, [worker], Rooms())
+    assert rows and rows[0]["askable"] is False and rows[0]["status"] == "gone"
+
+
 def row(n, sid, state="running"):
     return {"number": n, "state": state,
             "execution": {"backend": "claude", "id": sid, "model": "anthropic/claude-opus-5-5", "variant": "xhigh"}}
@@ -53,8 +65,14 @@ def session(sid, title="", socket=None, kind=None, updated=1, program=PROG):
 
 def window(*sessions, status=None, ok=True):
     claude = [s for s in sessions if s["id"].startswith("cc-")]
+    canonical = {}
+    for row in claude:
+        rec = oc_claude_view.host_record(row["id"]) or {}
+        canonical[row["id"]] = ("unknown" if rec.get("owner") == "unknown" else
+            "gone" if rec.get("archived") else "busy" if rec.get("primary_turn_open") else
+            "bg-wait" if rec.get("background_tasks") else "idle")
     return SimpleNamespace(sessions=[s for s in sessions if not s["id"].startswith("cc-")], claude=claude,
-                           status=dict(status or {}), notes=[],
+                           status={**canonical, **dict(status or {})}, room=None, notes=[],
                            source_status={"opencode": "ok" if ok else "unavailable", "claude": "ok" if ok else "unavailable"})
 
 
@@ -379,6 +397,9 @@ def test_read_program_reads_the_root_the_seal_and_the_card_cache_only(monkeypatc
         async def read_note(self, handle):
             raise AssertionError("no seal pointer to read")
     monkeypatch.setattr("oc_seal_ledger.read", lambda: {})
+    async def room_seal(*args):
+        return "open", "Room reads the program unsealed"
+    monkeypatch.setattr("oc_seal_status.sealed_now", room_seal)
     got = asyncio.run(e.read_program(Wf(), PROG))
     assert got["error"] is None and got["ap"] == PROG and got["kind"] == "quick" and got["job"] == "[ap:JOB001]"
     assert got["title"] == "Engage it" and got["seal"]["state"] == "open" and got["rows"][0]["number"] == 1

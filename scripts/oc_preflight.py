@@ -1244,6 +1244,8 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
             found.append((label + " (Claude Code)", f"the Claude host cannot say ({problem})"))
         elif sid in records and oc_backend.seat_busy(records[sid]):
             rec = records[sid]
+            # This is a pre-admission marker, not a session lifecycle or working verdict.
+            # busy_reasons below supplies display detail only.
             from oc_launch import stopped_background_warning
             warning = stopped_background_warning(x, rec, rows)
             if warning:

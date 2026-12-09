@@ -97,7 +97,7 @@ test('one colour of one bar by the second dimension, largest first; summed over 
 test('special rows keep their own colours: what is missing never borrows a series colour',()=>{
   const colors=C.colorMap(A.full.series),byTag=tag=>A.full.series.filter(s=>s.tag===tag).map(s=>colors.get(s.key));
   assert.deepEqual([...new Set(byTag('missing'))],[C.TAG_COLORS.missing]);assert.deepEqual(byTag('whole'),[C.TAG_COLORS.whole]);
-  assert.deepEqual(byTag('several'),[C.TAG_COLORS.several]);assert.ok(byTag('value').every(c=>C.PALETTE.includes(c)));
+  assert.deepEqual(byTag('several'),[]);assert.ok(byTag('value').every(c=>C.PALETTE.includes(c)));
 });
 
 test('a pivot column whose name is over 16 characters gets a short code read off its words; shorter names stay whole',()=>{
@@ -207,7 +207,7 @@ test('the snapshot files: bucket by series, every row with the total, and a name
   const total=lines.slice(5).reduce((sum,line)=>sum+line.split(',').slice(-A.all.series.length).reduce((a,b)=>a+Number(b),0),0);
   assert.equal(total,A.all.totals.tokens);
   const table=C.csvBreakdown(A.full,{programs:[{key:'[ap:FULLAA]',label:'The full fixture'}]}).trim().split('\n');
-  assert.equal(table.length,3+1+A.full.rows.length+1);assert.ok(table.some(l=>/^unplaced,no unit named,missing,/.test(l)));assert.ok(table.some(l=>/^program-wide,/.test(l)));
+  assert.equal(table.length,3+1+A.full.rows.length+1);assert.ok(table.some(l=>/^unplaced,no line stamped,missing,/.test(l)));assert.ok(table.some(l=>/^program-wide,/.test(l)));
   assert.equal(C.fileStem(A.all,state),'tokens_20270115T0800Z_20270115T1100Z_all-programs');
   assert.equal(C.fileStem(A.pieces,{programs:[{key:'[ap:FULLAA]',label:'The full fixture'}]}),'tokens_20270115T1000Z_20270115T1100Z_pieces_The-full-fixture');
 });

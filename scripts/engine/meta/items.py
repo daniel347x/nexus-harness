@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 
-from session_card import QUIET, item, phase
+from session_card import QUIET, assess, item
 
 from ..seats.watch import (finding, finding_keys, findings, indexed, intake_cursor, intake_page, prepare_intake, reconcile,
                            record_finding, reopen)
@@ -95,12 +95,19 @@ def _released_at(hold: dict) -> float | None:
     return float(released) if isinstance(released, (int, float)) and not isinstance(released, bool) else None
 
 
+# @beacon[
+#   id=engine-meta-items@facts_of,
+#   slice_labels=opc-program-core,opc-watch-items,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Project committed watch facts using Meta's shared lifecycle and coverage for Conductor liveness; missing evidence remains unknown while program_state and the watch owner's disposition remain authoritative.,
+# ]
 def facts_of(meta, entry: dict, states: dict | None = None) -> dict | None:
     """Meta's facts for one watch row's judgment (P3 §4.5, L4; §4.6): its session's class (B5 for OpenCode), its
     program's Program Core state (``program_state``, the derived status; ``states`` shares one reading per program in
     a pass) with its index version and current Conductor's liveness, whether a hold stands, its last native boundary
     (the card's ``turn.boundary_at``; an OpenCode session's own update time), a ``stays`` release naming the item, and
-    the owner evidence the host's current item names. None: its subject is no indexed session."""
+    the owner evidence the host's current item names. Conductor liveness uses Meta's lifecycle and coverage rule;
+    unknown evidence remains None. None: its subject is no indexed session."""
     row = index.session(meta.store, entry["item"]["key"][0])
     if row is None:
         return None
@@ -124,7 +131,7 @@ def facts_of(meta, entry: dict, states: dict | None = None) -> dict | None:
     evidence = (current or entry["item"]).get("detail") or {}
     return {"class": own["class"], "program": program, "program_status": states[program],
             "version": (p or {}).get("version"), "conductor": conductor,
-            "conductor_live": bool(conductor) and (known is None or _live(known)),
+            "conductor_live": _live(known, meta=meta) if conductor else False,
             "held": any(h.get("released") is None for h in holds),
             "frontend": evidence.get("frontend"), "lock_holders": evidence.get("lock_holders"),
             "boundary_at": boundary,
@@ -153,14 +160,25 @@ def judge(meta, now: float) -> list[int]:
     return judge_rows(meta.store, facts, at=now)
 
 
+# @beacon[
+#   id=engine-meta-items@_core,
+#   slice_labels=opc-program-core,opc-watch-items,
+#   kind=ast,
+#   comment=Reconcile OpenCode work_unknown and never_started causes from session_card.assess and its typed collection diagnostics through the existing watch-owner seam and quiet bound.,
+# ]
 def _core(meta, row: dict, now: float) -> None:
+    """Reconcile OpenCode causes from the shared assessment, retaining the watch owner's intake and quiet bound."""
     card = card_of(row)
     if row.get("backend") != "opencode" or card is None:
         return
     sid, gen = row["id"], generation(row)
     before = finding(meta.store, CORE + sid)
-    unknown = phase(card) == "unknown"
-    never = card.get("class") == "job" and (card.get("episode") or {}).get("state") == "none"
+    from . import _watched
+    from .views import coverage_state
+    assessment = assess(card, context={"coverage_state": coverage_state(meta._coverage().get(row.get("backend"))),
+                                       "watched_count": _watched(row)}, now=now)
+    unknown = assessment["work"]["phase"] == "unknown"
+    never = assessment["collection"]["close_eligibility"].get("code") == "never_started"
     state = {}
     opened = [{**entry, "detail": {**detail_of(meta, row), **(entry.get("detail") or {})}}
               for entry in card.get("items") or ()
@@ -172,7 +190,8 @@ def _core(meta, row: dict, now: float) -> None:
         state[reason] = {"since": since}
         if now - since >= QUIET:
             opened.append(item(sid, gen, reason, raised_at=since + QUIET,
-                               detail={**detail_of(meta, row), "since": since}))
+                                detail={**detail_of(meta, row), "since": since,
+                                        "diagnostics": assessment["diagnostics"]["codes"]}))
     reconcile(meta.store, sid, opened, source="program_core", at=now, reasons=CORE_REASONS)
     record_finding(meta.store, CORE + sid, state, at=now)
 
@@ -240,18 +259,22 @@ def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
         report["errors"].append(f"watch intake: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
 
 
-def _live(row):
-    facts, card = row.get("facts") or {}, card_of(row)
-    if card is not None:
-        return not card.get("forgotten") and (card.get("process") or {}).get("state") != "absent"
-    return not row.get("archived") and facts.get("owner") != "gone"
+def _live(row, *, meta=None):
+    """Delegate holder existence to Meta's shared lifecycle/coverage rule, never process residency."""
+    if row is None:
+        return None
+    if meta is not None:
+        return meta._live([row["id"]], rows={row["id"]: row})(row["id"])
+    from . import _lifecycle_read
+    state = _lifecycle_read(row, {})
+    return None if state is None else state in ("starting", "open", "closed")
 
 
 # @beacon[
 #   id=engine-meta-items@sockets,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=Program Core projects socket_unresolved after two consecutive definitive no-node reads for a live stamped socket, through the watch owner's reconciliation and intake-memory operations. Reuse _read_socket results and retry only pending misses or newly unindexed sockets; unreadable Workflowy never proves absence. Reading the socket or closing the session clears the cause.,
+#   comment=Program Core projects socket_unresolved after two definitive no-node reads for a stamped socket whose shared lifecycle is live; unknown coverage ends neither cause nor disposition. Reuse existing socket reads and the watch-owner reconciliation seam; no new whole-vault polling.,
 # ]
 def sockets(meta, plan, now: float, report: dict) -> None:
     """Project the two-pass record through its watch owner; never add a whole-vault socket poll."""
@@ -268,10 +291,13 @@ def sockets(meta, plan, now: float, report: dict) -> None:
         if not core and not previous:
             continue
         socket = (core if core.startswith("[ap:") else f"[ap:{core}]") if core else previous.get("socket")
-        if not _live(row) or not core:
+        live = _live(row, meta=meta)
+        if live is False or not core:
             reconcile(meta.store, sid, [], source="program_core", at=now, reasons=("socket_unresolved",))
             record_finding(meta.store, SOCKET + sid, None, at=now)
             continue
+        if live is None:
+            continue  # Unknown lifecycle ends neither a socket cause nor a disposition.
         # A known socket is read by the journal's own path. New socket identities and pending misses are the only
         # extra reads, and all sessions on the same socket share the result in this pass.
         if socket not in observed and not previous and (plan.legs.get(socket) or

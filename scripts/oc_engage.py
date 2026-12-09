@@ -246,31 +246,20 @@ def room_of(reading: dict | None, why: str = "") -> dict:
 # ----------------------------------------------------------------------------- the sessions
 
 def _worker_status(window, session: dict) -> tuple[str, str]:
-    """3-backend phase projection for a worker session present in the NOW window (never overrides Conductor liveness)."""
+    """Project the NOW phase without making ended or gone workers askable."""
     from engine.meta.rules import backend_of
     from oc_view_now import session_status
     sid = session["id"]
     backend = backend_of(sid)
     if session.get("archived") or session.get("forgotten"):
         return "gone", "forgotten or archived"
+    if session.get("state") == "ended" or session.get("lifecycle_state") == "ended":
+        return "gone", session.get("end_reason") or "its session has ended"
     if window is None:
         return "unknown", "the session inventory could not be read"
-    if backend == "claude":
-        import oc_claude_view
-        import oc_steer
-        record = oc_claude_view.host_record(sid) or {}
-        if record.get("archived"):
-            return "gone", "trimmed: History keeps its conversation (the boom reads it)"
-        verdict, why = oc_steer.claude_gate(record) if record else ("open", "idle")
-        if verdict == "refuse":
-            failed = record.get("state") in ("launch_failed", "launch_blocked")
-            return ("gone" if failed else "unknown"), why
-        if verdict in ("steer", "wait"):
-            return "mid-turn", why
-        if verdict == "resume":
-            return "idle", "its process has ended: a message resumes the same conversation"
-        return ("background" if oc_steer.claude_waiting_in_background(record) else "idle"), why
     token = session_status(window, sid)
+    if token == "gone":
+        return "gone", session.get("end_reason") or "its session is gone"
     if token is None:
         label = "Antigravity host" if backend == "antigravity" else "OpenCode server"
         return "unknown", f"the {label} did not answer in full"
@@ -282,6 +271,8 @@ def _worker_status(window, session: dict) -> tuple[str, str]:
         return "attention", "needs attention"
     if token == "unknown":
         return "unknown", "its state is not known"
+    if session.get("state") == "closed":
+        return "idle", "its process has ended: a message resumes the same conversation"
     return "idle", "idle"
 
 
