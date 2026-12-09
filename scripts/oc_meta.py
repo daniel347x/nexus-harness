@@ -148,6 +148,119 @@ def room_holder(program: str, *, meta=None, workflowy=None) -> tuple[str, int] |
     return _room_holder_verdict(answer, program)
 
 
+def _room_pages(fetch) -> tuple[list[dict], list[dict]]:
+    """Drain a Room collection, retaining every page's evidence as well as every item."""
+    items, envelopes, cursor = [], [], None
+    while True:
+        answer = fetch(cursor)
+        envelopes.append(answer)
+        items.extend(answer.get("items") or ())
+        if not answer.get("has_more"):
+            return items, envelopes
+        cursor = answer["next_cursor"]
+
+
+# @beacon[
+#   id=oc-meta@_room_typed_coverage,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Bridge every Room page's flattened coverage back to typed Meta metadata without re-reading membership or lifecycle. Preserve incomplete floors and original reasons; any degraded page wins, fresh successful reads can clear old source silence, and store failures never become complete listings.,
+# ]
+def _room_typed_coverage(room, envelopes, *, listing=False, fresh=False, include_linked=False) -> dict[str, dict]:
+    """Supplement Room coverage with the original typed reasons, backfill floor and linked-index metadata."""
+    from engine.meta.views import coverage_entry, coverage_state
+    rich = room.meta._coverage()
+    listed = room.meta._listing(dict(rich)) if listing else dict(rich)
+    base = {source: dict(entry) for source, entry in listed.items()}
+    if include_linked:
+        base["linked"] = room.meta._linked(rich)
+    degraded = {"silent", "stale", "not_indexed", "not_offered", "unknown", "unnoted", "unavailable"}
+    ranks = {"silent": 7, "unavailable": 7, "unknown": 6, "not_indexed": 5, "not_offered": 4,
+             "stale": 3, "unnoted": 2}
+    seen = {}
+    store_problem = None
+    for answer in envelopes:
+        cov, err = answer.get("coverage") or {}, answer.get("error") or {}
+        if cov.get("store", "ok") != "ok":
+            store_problem = err.get("message") or "; ".join(answer.get("stale") or ()) or "Room store is unavailable"
+        for source, state in cov.items():
+            if source == "store":
+                continue
+            old = seen.get(source)
+            if old is not None and ranks.get(old["state"], 0) > ranks.get(state, 0):
+                continue
+            original = listed.get(source) or rich.get(source) or base.get(source) or {}
+            reason = original.get("why") if coverage_state(original) == state else None
+            if state in degraded and not reason:
+                reason = next((line.split(": ", 1)[1] for line in answer.get("stale") or ()
+                               if line.startswith(f"{source}: ")), None) or err.get("message")
+            entry = (coverage_entry("ok", fresh=True) if fresh and state == "ok" else
+                     {**original, "state": state})
+            if reason:
+                entry["why"] = reason
+            if listing and original.get("incomplete"):
+                entry.update(incomplete=True, floor=original.get("floor"))
+            seen[source] = entry
+    for source, entry in seen.items():
+        if fresh or entry["state"] in degraded or source not in base:
+            base[source] = entry
+    if store_problem:
+        for source in {"claude", "opencode", "antigravity", *base}:
+            old = base.get(source) or {}
+            base[source] = {**old, "state": "silent", "why": store_problem}
+        base["store"] = coverage_entry("silent", why=store_problem)
+    else:
+        base["store"] = coverage_entry("ok")
+    return base
+
+
+def _room_status_token(answer) -> str | None:
+    """Project canonical Room lifecycle and phase; unknown or closed never implies positive running."""
+    error = answer.get("error") or {}
+    data = answer.get("data") if "data" in answer else answer
+    data = data or {}
+    if error.get("code") == "not_found" or data.get("state") == "ended" or data.get("phase") == "gone":
+        return None
+    if error or data.get("state") not in ("starting", "open", "closed") or data.get("phase") in (None, "unknown"):
+        return "unknown"
+    if data.get("state") == "closed":
+        return "attention" if data.get("phase") == "attention" else None
+    return {"starting": "starting", "running": "busy", "waiting": "bg-wait",
+            "recovering": "recovering", "attention": "attention"}.get(data.get("phase"))
+
+
+def _room_watch_wait(room, data) -> bool:
+    """Retain the existing recorded-watch display overlay only after Room proves a known done phase."""
+    if data.get("state") not in ("starting", "open", "closed") or data.get("phase") != "done":
+        return False
+    try:
+        return room.meta.session(data["id"], index_only=True).state.value == "waiting"
+    except Exception:  # noqa: BLE001 — unavailable watch metadata never manufactures a wait
+        return False
+
+
+def _room_native(data, native=None) -> dict:
+    """Join canonical identity to exact-ID native display metadata without guessing agent, model or account."""
+    out = dict(native or {})
+    out.update(id=data["id"], backend=data.get("backend"), _room=dict(data))
+    md = dict(out.get("metadata") or {})
+    for source, target in (("program", "program"), ("socket", "socket"), ("parent", "parent_seat"),
+                           ("kind", "kind"), ("role", "seat_role")):
+        if source in data:
+            md[target] = data[source]
+    if "parent" in data:
+        out["parentID"] = data["parent"]
+    out["metadata"] = md
+    if not out.get("title"):
+        out["title"] = data.get("title") or ""
+    times = dict(out.get("time") or {})
+    for source, target in (("created", "created"), ("recency", "updated")):
+        if not times.get(target) and isinstance(data.get(source), (float, int)):
+            times[target] = int(data[source] * 1000)
+    out["time"] = times
+    return out
+
+
 # @beacon[
 #   id=oc-meta@program_now,
 #   slice_labels=opc-engine,opc-basic,

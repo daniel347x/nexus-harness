@@ -205,8 +205,22 @@ def paused_meta(monkeypatch, handle="[ap:PROG01]"):
                         claude=[claude_card(C1, program=handle, title=f"{handle}-001 · Demo",
                                             created=PAUSED - 3600)])
     assert [(c.handle, c.status) for c in meta.overview().programs] == [(handle, "paused")]
-    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    _owned_meta_readers(monkeypatch, meta)
     return meta
+
+
+def _owned_meta_readers(monkeypatch, meta):
+    """Return a separately owned real store reader, retaining the shared fixture for subsequent projections."""
+    import oc_meta
+    from engine.meta import Meta
+    from engine.store import Store
+
+    def open_meta(**kwargs):
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
 
 
 def test_u03_a_paused_program_is_nows_paused_group_and_a_halt_is_still_needs_you(stores, monkeypatch):
@@ -263,13 +277,20 @@ def test_u03_a_paused_programs_star_is_not_beyond_and_a_named_row_is_paused(stor
     assert N.row_line(row, {}, NOW).startswith("⏸ " + paused)
 
 
-def meta_of(monkeypatch, sessions=(), claude=()):
+def meta_of(monkeypatch, sessions=(), claude=(), *, busy=()):
     """oc_view_now's Meta (spec VXED27 §5 M3): the real one (test_engine_meta.meta_over) holding these OpenCode
     sessions and Claude cards, as oc_meta.open_meta answers it."""
     import oc_meta
+    from engine.meta import index
     from test_engine_meta import meta_over
     meta = meta_over(opencode=list(sessions), claude=list(claude))
-    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    meta.feeds["opencode"].busy = set(busy)
+    # The fixture source has read the complete native inventories; no program row is indexed yet.
+    index.ensure(meta.store)
+    with meta.store.write("meta") as tx:
+        for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
+            index.set_cursor(tx, backend, "0", now=NOW / 1000)
+    _owned_meta_readers(monkeypatch, meta)
     return meta
 
 
@@ -289,7 +310,7 @@ def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypat
     in_window = [session("ses_w", "[ap:AAAAAA]-002 ▸ worker", NOW - HOUR // 6, parent="ses_c2", program="[ap:AAAAAA]"),
                  session("ses_h2", "[ap:BBBBBB]-005 · PROGRAM · Beta", NOW - 20 * HOUR, program="[ap:BBBBBB]", conductor_n=5),
                  session("ses_f", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 5 * HOUR, program="[ap:CCCCCC]", conductor_n=1)]
-    meta_of(monkeypatch, [*older, *in_window])
+    meta_of(monkeypatch, [*older, *in_window], busy={"ses_w"})
     cards = Cards({"AAAAAA": card(), "BBBBBB": card("halted", ["Dan: rule on X"], "Beta"), "CCCCCC": card("done")})
     w = window(list(in_window), {"ses_w": "busy"})
     first = N.program_rows(w, cards=cards, now_ms=NOW)
@@ -367,6 +388,18 @@ def test_database_unreadable_falls_back_to_the_api(monkeypatch, tmp_path):
     monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {}))
     monkeypatch.setattr(oc_client, "oc_running_shells", lambda: {})
     monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: {"ok": True, "sessions": [], "status": {}, "note": ""})
+    import oc_meta
+    from engine.meta import Meta
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+
+    def open_meta(**kwargs):
+        native = session("ses_x", "[ap:XXXXXX]-001 · P", NOW)
+        store = make_meta_store(sessions=[{"id": "ses_x", "created": T0, "recency": T0,
+            "facts": {**native, "card1": make_card1("ses_x")}}])
+        return Meta(store, Seats(store), feeds={}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
     w = N.window_inventory(NOW - HOUR)
     assert w.source == "api" and [s["id"] for s in w.sessions] == ["ses_x"]
 
@@ -480,7 +513,7 @@ def test_a_programs_kind_is_its_cards_else_metas_never_a_title_or_the_sessions_e
     feeds["claude"].put(claude_card(C1, title=f"{P}-001 · Demo"))
     meta.step(NOW / 1000)
     assert [(c.handle, c.kind) for c in meta.overview().programs] == [(P, "quick")]
-    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    _owned_meta_readers(monkeypatch, meta)
     asked, kinds = [], oc_meta.kinds
     monkeypatch.setattr(oc_meta, "kinds", lambda handles, **kw: asked.append(sorted(handles)) or kinds(handles, **kw))
     monkeypatch.setattr(N, "db_sessions", lambda where, params: [])
@@ -609,6 +642,17 @@ def test_u06_l5_boom_agy_newest_messages_a3_busy_latest_error_a4_and_view_reader
             raise AssertionError(op)
 
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: FakeHost())
+    import oc_meta
+    from engine.meta import Meta
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_meta_store
+
+    def open_meta(**kwargs):
+        store = make_meta_store(sessions=[{"id": EID, "backend": "antigravity",
+            "facts": dict(card), "created": card["created"], "recency": card["recency"]}])
+        return Meta(store, Seats(store), feeds={}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
     texts, latest_tool = N.balloon(EID)
     assert any("Found the root cause" in N.msg_text(m) for m in texts)
     assert latest_tool is not None and latest_tool[0]["name"] == "read_file"
@@ -621,6 +665,7 @@ def test_u06_l5_boom_agy_newest_messages_a3_busy_latest_error_a4_and_view_reader
 
     # A4: busy worker history error surfaces as latestError and prints '· messages unavailable'
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: (_ for _ in ()).throw(SeatError("host offline")))
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **kw: (_ for _ in ()).throw(OSError("Room unavailable")))
     assert "status" not in VR._members_now([{"id": EID}])[0]
     w_sess = {"id": EID, "title": "Busy Neon Worker", "agent": "quick-neon-xhigh",
               "time": {"created": NOW - 1000, "updated": NOW}, "metadata": {"kind": "worker"}}

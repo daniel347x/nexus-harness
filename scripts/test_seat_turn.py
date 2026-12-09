@@ -338,6 +338,16 @@ def test_the_doorbells_and_the_view_read_a_held_record_as_before(tmp_path, monke
             record(execution_id=EID[:-1] + "4", pending_escalations=["i1"])]
     reader = FakeHost(tmp_path, r, *rows)
     monkeypatch.setattr(seat_turn, "_host_client", lambda: reader)
+    import oc_meta
+    from engine.meta import Meta
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+
+    def open_meta(**kwargs):
+        store = make_meta_store(sessions=[make_card1(FORK, phase="waiting")])
+        return Meta(store, Seats(store), feeds={}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
     ss = oc_doorbells.sessions_from([r], [])
     found = oc_doorbells.started_sessions(ss, [M], set(), {FORK}, set())
     assert "· waiting" in oc_doorbells.render([M], scopes(bell_record()), [], found, ss, [], 165)   # P22: waiting preserved

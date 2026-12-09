@@ -341,8 +341,11 @@ def test_running_json_arguments_reach_the_json_entry_point(monkeypatch):
 @pytest.fixture
 def shell_running_world(monkeypatch):
     """Keep the real collector and both projections, with only their external sources replaced."""
+    import oc_meta
     import oc_view_now
+    from test_oc_running import running_meta_opener
     sessions = [session("ses_wait", "[ap:PROG01]-189 · Work", agent="conductor")]
+    monkeypatch.setattr(oc_meta, "open_meta", running_meta_opener({}, sessions))
     monkeypatch.setattr(R, "oc_get", lambda path, timeout: {})
     monkeypatch.setattr(oc_client, "oc_running_shells", lambda: {"ses_wait": [{"id": "sh_wait"}]})
     monkeypatch.setattr(oc_view_now, "db_sessions", lambda *a: list(sessions))
@@ -375,9 +378,13 @@ def test_idle_opencode_shell_owner_is_listed_as_running_bg_wait(shell_running_wo
 
 
 def test_running_own_shell_does_not_overwrite_an_active_turn(shell_running_world, monkeypatch):
+    import oc_meta
+    from test_oc_running import running_meta_opener
     monkeypatch.setattr(R, "oc_get", lambda path, timeout: {"ses_wait": {"type": "retry"}})
+    monkeypatch.setattr(oc_meta, "open_meta", running_meta_opener(
+        {"ses_wait": {"type": "retry"}}, shell_running_world))
     data = asyncio.run(R.collect_running())
-    assert data["active"] == {"ses_wait": {"type": "retry"}}
+    assert data["active"] == {"ses_wait": {"type": "recovering"}}
 
 
 @pytest.mark.parametrize("machine", [False, True])

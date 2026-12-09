@@ -44,6 +44,34 @@ def agy_running(eid=AGY_1, phase="running"):
     }
 
 
+def _wire_preflight_room(monkeypatch, states, registry):
+    """Keep stored cards and native occupancy diagnostics distinct behind a real Meta/Room reader."""
+    from engine.meta import Meta
+    from engine.meta.feeds import HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryOpenCode, MemoryRecords
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_meta_store
+    host, coverage = MemoryAntigravity(), {"down": False}
+
+    def open_meta(**kwargs):
+        host.down = coverage["down"]
+        host.cards = {sid: card for sid, card in host.cards.items() if sid in states}
+        for sid, rec in states.items():
+            if rec is None:  # a missing native diagnostic does not erase its previously published stored card
+                continue
+            occupied = not bool((rec.get("owner_evidence") or {}).get("process_absent"))
+            host.put(sid, **{**rec, "program": PROG, "occupied": occupied,
+                             "labels": {"program": PROG, "kind": "conductor"}})
+        records = MemoryRecords()
+        records.roots[PROG] = {"name": f"{PROG} Fixture program #prog-root", "note": "",
+                               "registry": registry, "children": []}
+        store = make_meta_store()
+        return Meta(store, Seats(store), feeds={"claude": MemoryClaude(), "opencode": MemoryOpenCode(),
+                    "antigravity": HostAntigravity(host), "records": records}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+    return coverage
+
+
 def test_other_busy_conductors_checks_antigravity_read_only_without_collection_or_wait_ready(monkeypatch):
     assert not hasattr(oc_preflight, "_agy_state_busy")
     states = {AGY_1: agy_running(AGY_1, "running"), AGY_2: agy_idle(AGY_2)}
@@ -56,6 +84,7 @@ def test_other_busy_conductors_checks_antigravity_read_only_without_collection_o
     r1 = {"number": 1, "execution": {"backend": "antigravity", "id": AGY_1}}
     r2 = {"number": 2, "execution": {"backend": "antigravity", "id": AGY_2}}
     r3 = {"number": 3, "opencode_session_id": "ses_new3"}
+    coverage = _wire_preflight_room(monkeypatch, states, [r1, r2, r3])
     found = oc_preflight.other_busy_conductors([r1, r2, r3], r3, {}, True, {})
     assert len(found) == 1 and AGY_1 in found[0][0] and "(Antigravity)" in found[0][0]
     assert connect_calls == [{"wait": False}]
@@ -78,6 +107,7 @@ def test_other_busy_conductors_checks_antigravity_read_only_without_collection_o
     # Host unreachable leaves every older Antigravity row reported as "cannot say"
     def absent(**_kw):
         raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
+    coverage["down"] = True
     monkeypatch.setattr(oc_agy, "connect", absent)
     found_down = oc_preflight.other_busy_conductors([r1, r3], r3, {}, True, {})
     assert len(found_down) == 1 and "(Antigravity)" in found_down[0][0] and "cannot say" in found_down[0][1]
@@ -88,16 +118,8 @@ def test_prior_session_branches_on_antigravity_and_recognises_own_conductor_call
     older = {"number": 1, "execution": {"backend": "antigravity", "id": AGY_1}}
     rows = [older, row]
 
-    async def fake_program_now(_program):
-        return SimpleNamespace(
-            conductor={"number": 2, "session": AGY_2, "backend": "antigravity", "live": True},
-            tenures=[{"number": 1, "session": AGY_1, "backend": "antigravity", "live": False},
-                     {"number": 2, "session": AGY_2, "backend": "antigravity", "live": True}],
-            coverage={"records": "ok", "opencode": "ok", "claude": "ok", "antigravity": "ok"},
-        )
-
     states = {AGY_1: agy_gone_proved(AGY_1), AGY_2: agy_idle(AGY_2)}
-    monkeypatch.setattr(oc_meta, "program_now", fake_program_now)
+    coverage = _wire_preflight_room(monkeypatch, states, rows)
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: object())
     monkeypatch.setattr(oc_agy, "state", lambda _host, sid: states.get(sid))
     monkeypatch.setattr(oc_agy, "collection", lambda *a, **k: pytest.fail("must not call collection"))
@@ -137,6 +159,7 @@ def test_prior_session_branches_on_antigravity_and_recognises_own_conductor_call
     # Unreachable host -> fails loudly as "cannot say"
     def absent(**_kw):
         raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
+    coverage["down"] = True
     monkeypatch.setattr(oc_agy, "connect", absent)
     r, out = run_prior()
     assert r.fail >= 1 and "the Antigravity host cannot say" in out
