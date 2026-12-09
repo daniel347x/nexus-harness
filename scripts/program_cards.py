@@ -837,7 +837,7 @@ def _episode(card):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=One per-program Library projection with WSL locks: Workflowy-first writes, strict raw previous-card reads and verified atomic publication; failed preservation propagates even for a missing copy source. Cache-only healing never overwrites newer data, resume stamps remain exact and say how they came (resumed_how), and cheap display_card reads show old finished cards as done without persisting that view. The one writer of the record's local-only typed sections (U04: stop, typed_wait, milestone), which every write, sync and resume carries and the note never renders. No polling or liveness fetching.,
+#   comment=One per-program Library projection with WSL locks and the shared caller-bound Conductor fence before local or Workflowy writes, including a new root's card. Preserve strict previous-card reads and verified atomic publication, cache-only healing, exact resume stamps and local typed stop wait and milestone sections. Cheap display reads never persist a view; no polling or private liveness verdict.,
 # ]
 class ProgramCards:
     """Shared store. wf has the existing async call/read_note client interface.
@@ -858,33 +858,12 @@ class ProgramCards:
         self._cache_lock = threading.Lock()
 
     def _require_hold(self, core):
-        """Fence only a program's bound Conductor before any local or Workflowy write."""
-        import sqlite3
-        from engine.room import Room
+        """Use the shared caller-bound fence before local or Workflowy writes, including a new root's card."""
+        from conductor_fence import require_conductor_hold
         from engine.meta import calling_session
-        from engine.store import StoreError
         if not calling_session():
             return  # Dan's CLI has no Conductor session to fence.
-        try:
-            room = Room.open()
-            caller = (room.me().get('data') or {})
-        except (OSError, RuntimeError, ValueError, sqlite3.Error, StoreError):
-            # Eligibility requires a stamped Conductor, not merely a calling session id.
-            return
-        if not ({caller.get('role'), caller.get('lifetime_class')} & {'conductor', 'conductor_fork'}):
-            return
-        program = caller.get('program')
-        if not program:
-            return
-        try:
-            answer = room.holds(f'program:[ap:{core_of(core)}]', session=caller.get('session'), index_only=True)
-        except Exception as error:
-            self.warn(f'Cannot verify Conductor hold for {program}: {error}; refusing write.')
-            raise SystemExit(5) from error
-        data = answer.get('data') or {}
-        if answer.get('error') or not answer.get('ok') or data.get('ok') is not True:
-            self.warn(data.get('refusal') or f'Cannot verify Conductor hold for {program}; refusing write.')
-            raise SystemExit(5)
+        require_conductor_hold()
 
     def _path(self, core):
         return self.folder / f'{core_of(core)}.json'

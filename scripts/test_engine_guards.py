@@ -28,6 +28,10 @@ W1-F1 (spec [ap:N1Y42G] §9.2.7) adds one:
 
 12. ``scripts/engine/room.py`` never spells the full live-phase set as a tuple, set or list literal; its running
     filter uses ``session_card.LIVE_PHASES``, the set's one home.
+
+W1-F2.Join activates the same source-of-truth rules over production files repository-wide:
+literal live-phase copies, non-live-to-settled formatting and direct zombie-blind process witnesses.
+Every new scanner is first exercised against a planted violation; inherited hits remain real failures.
 """
 from __future__ import annotations
 
@@ -785,3 +789,107 @@ def test_w1f1_room_uses_only_session_cards_live_phase_set(planted):
         assert [v.split(":")[0] for v in room_live_phase_literals(copy)] == ["room.py"]
     copy.write_text(f'{text}\nPLANTED = ("starting", "running")\n', encoding="utf-8")
     assert room_live_phase_literals(copy) == []                     # a partial phase tuple is not a copy
+
+
+def _f2_production_python(repo):
+    return [path for path in python_files(repo)
+            if not _is_test(path.relative_to(repo).as_posix()) and "fixtures" not in path.parts]
+
+
+def f2_live_phase_copies(repo):
+    """The full canonical live set has one production owner, never a consumer-local literal."""
+    found = []
+    for path in _f2_production_python(repo):
+        if path == repo / "scripts" / "session_card.py":
+            continue
+        found.extend(f"{path.relative_to(repo).as_posix()}:{hit.split(':', 1)[1]}"
+                     for hit in room_live_phase_literals(path))
+    return sorted(found)
+
+
+def test_f2_join_repo_wide_live_phases_have_one_owner(tmp_path):
+    folder = tmp_path / "scripts"
+    folder.mkdir()
+    path = folder / "planted.py"
+    for literal in ('("starting", "running", "waiting", "recovering")',
+                    '{"starting", "running", "waiting", "recovering"}',
+                    '["starting", "running", "waiting", "recovering"]'):
+        path.write_text(f"LIVE = {literal}\n", encoding="utf-8")
+        assert f2_live_phase_copies(tmp_path) == ["scripts/planted.py:1 spells the live phases"]
+    assert f2_live_phase_copies(REPO) == []
+
+
+def f2_non_live_settlement(repo):
+    """A non-live branch cannot substitute the word settled for the independent settlement verdict."""
+    def names_live(node):
+        return any((isinstance(n, ast.Name) and n.id in {"live", "turn_live"})
+                   or (isinstance(n, ast.Attribute) and n.attr in {"live", "turn_live"})
+                   for n in ast.walk(node))
+
+    def says_settled(nodes):
+        return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value == "settled"
+                   for node in nodes for n in ast.walk(node))
+
+    found = []
+    for path in _f2_production_python(repo):
+        if path == repo / "scripts" / "session_card.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, (ast.If, ast.IfExp)) or not names_live(node.test):
+                continue
+            negated = isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not)
+            branch = (node.body if negated else node.orelse)
+            branch = branch if isinstance(branch, list) else [branch]
+            if says_settled(branch):
+                found.append(f"{path.relative_to(repo).as_posix()}:{node.lineno} treats non-live as settled")
+    return sorted(found)
+
+
+def test_f2_join_repo_wide_non_live_never_formats_as_settled(tmp_path):
+    folder = tmp_path / "scripts"
+    folder.mkdir()
+    path = folder / "planted.py"
+    path.write_text('def state(live):\n    return "running" if live else "settled"\n', encoding="utf-8")
+    assert f2_non_live_settlement(tmp_path) == ["scripts/planted.py:2 treats non-live as settled"]
+    path.write_text('def state(live, settled):\n    return "settled" if settled else "done"\n', encoding="utf-8")
+    assert f2_non_live_settlement(tmp_path) == []
+    assert f2_non_live_settlement(REPO) == []
+
+
+def f2_private_process_witnesses(repo):
+    """Raw /proc stat witnesses and signal-zero liveness skip the canonical zombie/boot-aware owner."""
+    found = []
+    for path in _f2_production_python(repo):
+        if path == repo / "scripts" / "proc_witness.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                strings = [n.value for n in ast.walk(node)
+                           if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+                raw_stat = any("/proc" in s for s in strings) and any(
+                    "/stat" in s or s == "stat" for s in strings)
+                reads = any(isinstance(n, ast.Call) and (
+                    isinstance(n.func, ast.Name) and n.func.id == "open"
+                    or isinstance(n.func, ast.Attribute) and n.func.attr in {"open", "read_text", "read_bytes"})
+                    for n in ast.walk(node))
+                if raw_stat and reads:
+                    found.append(f"{path.relative_to(repo).as_posix()}:{node.lineno} reads a private process stat")
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "os"
+                    and node.func.attr == "kill" and len(node.args) > 1
+                    and isinstance(node.args[1], ast.Constant) and node.args[1].value == 0):
+                found.append(f"{path.relative_to(repo).as_posix()}:{node.lineno} uses signal-zero liveness")
+    return sorted(set(found))
+
+
+def test_f2_join_repo_wide_process_witnesses_use_the_shared_owner(tmp_path):
+    folder = tmp_path / "scripts"
+    folder.mkdir()
+    path = folder / "planted.py"
+    path.write_text('from pathlib import Path\nimport os\n'
+                    'def start(pid):\n    return Path(f"/proc/{pid}/stat").read_text().split()[21]\n'
+                    'def alive(pid):\n    os.kill(pid, 0)\n', encoding="utf-8")
+    assert f2_private_process_witnesses(tmp_path) == [
+        "scripts/planted.py:3 reads a private process stat", "scripts/planted.py:6 uses signal-zero liveness"]
+    assert f2_private_process_witnesses(REPO) == []

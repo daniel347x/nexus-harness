@@ -878,7 +878,7 @@ def test_w1_f1_room_programs_filters_execution_bundle_and_keyset_pages():
     assert rows == sorted(rows, key=lambda r: (r["status"] != "running", r["program"]))
     for row in rows:
         assert set(row) == {"program", "name", "kind", "status", "paused", "holder", "turn_live", "quiet_since",
-                            "active_sessions", "open_legs", "counts", "lifecycle", "pause"}
+                            "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version"}
         assert row["counts"]["active_sessions"] == len(row["active_sessions"])
         assert "turn_live" in row["holder"]
     assert all(r["status"] == "running" for r in room.programs(running=True)["items"])

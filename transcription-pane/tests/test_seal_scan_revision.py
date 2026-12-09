@@ -86,7 +86,6 @@ def rig(tmp_path, monkeypatch):
         local_reads['stars'].append(list(wanted))
         return dict(stars)
 
-    monkeypatch.setattr(status, 'known_cores', lambda: set(cores))
     monkeypatch.setattr(ProgramCards, 'all', all_cards)
     monkeypatch.setattr(oc_seal_ledger, 'read', lambda: deepcopy(sealed))
     monkeypatch.setattr(oc_seal_ledger, 'latest', latest_lines)
@@ -152,7 +151,7 @@ def test_only_changed_programs_read(rig):
         assert current[core]['version'] == held[core]['version'] + 1
 
 
-def test_full_scan_at_start_daily_and_without_program_core(rig, monkeypatch):
+def test_full_scan_at_start_and_daily_but_unreadable_room_never_falls_back(rig, monkeypatch):
     pane = SealScan(runner=rig.child, clock=lambda: rig.now[0])
     first = pane.run_once()
     assert first['error'] is None and len(rig.wf.calls) == 100
@@ -173,11 +172,11 @@ def test_full_scan_at_start_daily_and_without_program_core(rig, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(Store, 'reader', unavailable)
         answer = pane.run_once()
-        assert answer['error'] is None and len(rig.wf.calls) == 100
-        assert rig.child_answers[-1]['changed_since'] is None
+        assert answer['error'] and rig.wf.calls == []
+        assert rig.child_answers[-1]['ok'] is False and rig.child_answers[-1]['programs'] is None
         rig.wf.calls.clear()
         pane.run_once()
-        assert '--changed-since' not in rig.child_calls[-1] and len(rig.wf.calls) == 100
+        assert '--changed-since' in rig.child_calls[-1] and rig.wf.calls == []
     rig.wf.calls.clear()
     # A new App instance never trusts a file left by an earlier App instance as its initial scan.
     SealScan(runner=rig.child, clock=lambda: rig.now[0]).run_once()
@@ -218,7 +217,8 @@ def test_local_stores_reread_every_scan(rig):
     assert (row['status'], row['accepts'], row['reopened'], row['session_stars'], row['owed']) == (
         status.HALTED, False, True, 7, ['A remaining result'])
     assert rig.local_reads == {'cards': [rig.cores, rig.cores], 'latest': 2, 'stars': [rig.cores, rig.cores]}
-    rig.sealed[core] = {'sealed_at': 3}
+    rig.sealed[core] = {'state': 'sealed', 'outcome': 'completed', 'sealed_at': 3}
+    rig.latest[core] = rig.sealed[core]
     third = rig.listing(second['changed_since'])
     assert core not in {row['core'] for row in third['programs']} and rig.wf.calls == []
     assert core not in json.loads(rig.cache.read_text())
@@ -288,7 +288,7 @@ def test_unreadable_root_cache_is_a_full_scan(rig, monkeypatch, damage):
     assert set(json.loads(rig.cache.read_text())) == set(rig.cores)
 
 
-def test_unindexed_program_and_missing_cache_entry_are_read(rig):
+def test_unindexed_program_is_not_rediscovered_and_missing_cache_entry_is_read(rig):
     first = rig.listing()
     unindexed, missing = rig.cores[:2]
     with rig.store.write('meta') as tx:
@@ -298,10 +298,11 @@ def test_unindexed_program_and_missing_cache_entry_are_read(rig):
     rig.cache.write_text(json.dumps(data))
     rig.wf.calls.clear()
     second = rig.listing(first['changed_since'])
-    assert rig.wf.calls == [f'[ap:{unindexed}]', f'[ap:{missing}]']
+    assert rig.wf.calls == [f'[ap:{missing}]']
+    assert unindexed not in {row['core'] for row in second['programs']}
     rig.wf.calls.clear()
     rig.listing(second['changed_since'])
-    assert rig.wf.calls == [f'[ap:{unindexed}]']
+    assert rig.wf.calls == []
 
 
 def test_full_scan_rewrites_the_file_whole(rig):
@@ -315,14 +316,11 @@ def test_full_scan_rewrites_the_file_whole(rig):
     assert set(json.loads(rig.cache.read_text())) == set(rig.cores)
 
 
-def test_without_new_flags_keeps_the_legacy_envelope_and_never_reads_the_engine(rig, monkeypatch):
-    def no_engine(*args, **kwargs):
-        pytest.fail('A legacy listing must not open Program Core for revision filtering')
-
-    monkeypatch.setattr(Store, 'reader', no_engine)
+def test_without_revision_flags_keeps_the_envelope_but_still_reads_room_inventory(rig):
     answer = asyncio.run(status.unsealed(rig.wf))
     assert set(answer) == {'schema', 'action', 'ok', 'as_of', 'programs', 'warnings'}
     assert len(rig.wf.calls) == 100 and not rig.cache.exists()
+    assert len(rig.engine_reads) == 1
     out = io.StringIO()
     args = oc_seal.parser().parse_args(['--unsealed', '--json'])
     assert asyncio.run(oc_seal.run_unsealed(args, out)) == 0

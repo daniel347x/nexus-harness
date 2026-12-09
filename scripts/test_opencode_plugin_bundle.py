@@ -123,7 +123,7 @@ def test_throwaway_opencode_loads_directory_package_and_rpc_reports_commit(tmp_p
         assert rpc["companion_source"]["commit"] == commit
         assert Path(rpc["plugin_dir"]).resolve() == plugin_dir
         assert set(rpc["plugins"]) == set(s.COMPANION_EXPECTED_PLUGIN_IDS)
-        assert len(rpc["plugins"]) == 11
+        assert len(rpc["plugins"]) == 12
         assert rpc["mcp_fetch_wrapper_source"]["commit"] == commit
         assert isinstance(rpc["pid"], int) and rpc["pid"] > 0
     finally:

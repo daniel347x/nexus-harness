@@ -685,23 +685,12 @@ def main(argv: list[str] | None = None) -> int:
 #   id=oc-quick@conductor_launch_fence,
 #   slice_labels=opc-addressing,opc-engine,
 #   kind=ast,
-#   comment=A Conductor that seeds a quick program must still hold the program it is bound to: one index-only Room.me decides eligibility, and Room.holds through the shared fence refuses a retired one before the first write. Managers, operators and every non-Conductor caller pass unchanged.,
+#   comment=Use the shared CLI fence before quick-program creation: a known Conductor must hold its own bound program, never the new root. One Room identity read establishes eligibility; unknown identity leaves other callers usable and unknown authority for an identified Conductor refuses.,
 # ]
 def conductor_launch_fence() -> None:
     """Refuse a retired Conductor before `oc.sh quick` writes anything; every other caller returns at once."""
     from conductor_fence import require_conductor_hold
-    from engine.room import Room
-    try:
-        room = Room.open()
-        try:
-            data = room.me(index_only=True).get("data")
-        finally:
-            room.store.close()
-    except Exception:  # noqa: BLE001 — an unreadable identity shows no Conductor, as Room.me's not_found does
-        return
-    data = data if isinstance(data, dict) else {}
-    if data.get("lifetime_class") == "conductor" and data.get("program"):
-        require_conductor_hold(data["program"])
+    require_conductor_hold()
 
 
 # @beacon[

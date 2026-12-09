@@ -14,7 +14,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 
 from claude_headless import adoption, controls, workflowy
-from claude_headless.host import ROOT_SEARCH_HOOK, INITIALIZE_HOOKS
+from claude_headless.host import ROOT_SEARCH_HOOK, RETIRED_CONDUCTOR_HOOK, INITIALIZE_HOOKS
 from claude_headless.host import NativeSession
 from claude_headless.store import Store
 from test_claude_headless_host import setup, teardown, builder, until
@@ -433,9 +433,12 @@ def test_permission_wire_stable_key_cached_with_decision_non_workflowy_unchanged
             assert answer['behavior'] == 'deny' and 'updatedInput' not in answer
             error = json.loads(answer['message'])['error']
             assert error['code'] == 'upstream_outcome_unknown' and error['invocation_id'] == key
-            # Only root-search PreToolUse remains: one injector, never a second PreToolUse injector.
-            assert INITIALIZE_HOOKS['PreToolUse'][0]['hookCallbackIds'] == [ROOT_SEARCH_HOOK]
-            assert not any('workflowy' in hook.get('matcher', '') for hook in INITIALIZE_HOOKS['PreToolUse'])
+            # The Workflowy hook only denies retired writes; permission still owns the sole injector.
+            root_hook, retired_hook = INITIALIZE_HOOKS['PreToolUse']
+            assert root_hook['hookCallbackIds'] == [ROOT_SEARCH_HOOK]
+            assert root_hook['matcher'] == 'Bash|Grep|Glob'
+            assert retired_hook['hookCallbackIds'] == [RETIRED_CONDUCTOR_HOOK]
+            assert retired_hook['matcher'] == 'mcp__workflowy__node|mcp__workflowy__anchor|mcp__workflowy__tag'
         finally:
             await teardown(host, serving)
     asyncio.run(run())

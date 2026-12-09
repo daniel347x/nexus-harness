@@ -51,6 +51,7 @@ def projected(case, runtime="opencode"):
 ])
 def test_c19_room_cli_posture_and_allocator_share_execution(case, phase, live, runtime, monkeypatch):
     import oc_allocator
+    import oc_allocator_loop
     import oc_posture
     import oc_standing
     import seat_turn
@@ -70,6 +71,14 @@ def test_c19_room_cli_posture_and_allocator_share_execution(case, phase, live, r
     assert posture[P]["turn_live"] is live
     assert bool(posture[P]["busy_sessions"]) is (live is True)
     assert bool(oc_allocator.observed_running()["sessions"]) is (live is True)
+    # The joined deterministic allocator consumes the same Room vector, not spend or a saved plan.
+    running = oc_allocator_loop.room_execution(room=room)
+    state = {"programs": {P: {"state": "running", "lines": 0}}}
+    oc_allocator_loop.observe({"programs": [{"key": P, "program": P,
+        "ladders": {"implementers": {"roles": ["worker"]}}}]}, running, state)
+    observed = state["programs"][P]
+    assert observed["state"] == ("running" if live is True else "planned_running")
+    assert bool(observed.get("core_unknown")) is (view["status"] == "UNKNOWN")
     raw = index.session(room.store, card["id"])
     assert items._live(raw, meta=room.meta) is (None if phase == "unknown" else True)
     if case != "silent":
@@ -103,7 +112,7 @@ def test_program_cards_retired_or_unanswered_hold_is_exit_five_before_writes(
     import program_cards
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_retired1")
     fake = SimpleNamespace(
-        me=lambda: {"data": {"session": "ses_retired1", "role": "conductor", "program": P}},
+        me=lambda **kw: {"data": {"session": "ses_retired1", "role": "conductor", "program": P}},
         holds=lambda *a, **kw: {"ok": envelope_ok, "error": error,
                                "data": {"ok": hold, "refusal": "The current Conductor holds this program."}})
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: fake))
@@ -127,7 +136,7 @@ def test_program_cards_active_conductor_and_other_callers_continue(role, hold, t
     from program_cards import ProgramCards
     calls = []
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_current1")
-    fake = SimpleNamespace(me=lambda: {"data": {"session": "ses_current1", "role": role, "program": P}},
+    fake = SimpleNamespace(me=lambda **kw: {"data": {"session": "ses_current1", "role": role, "program": P}},
         holds=lambda *a, **kw: (calls.append((a, kw)) or {"ok": True, "data": {"ok": hold}}))
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: fake))
     cards = ProgramCards(tmp_path / "cards", tmp_path / "locks")
@@ -139,12 +148,113 @@ def test_program_cards_active_conductor_and_other_callers_continue(role, hold, t
 def test_program_cards_retired_conductor_fork_cannot_create_a_lock(tmp_path, monkeypatch):
     from program_cards import ProgramCards
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_retiredfork1")
-    fake = SimpleNamespace(me=lambda: {"data": {"session": "ses_retiredfork1",
+    fake = SimpleNamespace(me=lambda **kw: {"data": {"session": "ses_retiredfork1",
         "lifetime_class": "conductor_fork", "program": P}}, holds=lambda *a, **kw: {"ok": True, "data": {"ok": False}})
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: fake))
     with pytest.raises(SystemExit) as refusal:
         ProgramCards(tmp_path / "cards", tmp_path / "locks").resume(P)
     assert refusal.value.code == 5 and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("sid,retired", [("ses_current1", False), ("ses_retired1", True)])
+def test_joined_program_cards_uses_real_room_holds_before_a_new_roots_local_write(
+        sid, retired, tmp_path, monkeypatch):
+    """LG-26 crosses the real Room/Meta authority seam, including an untenured target root."""
+    from program_cards import ProgramCards
+    sessions = [make_card1(s, program=P, role="conductor", lifetime_class="conductor")
+                for s in ("ses_retired1", "ses_current1")]
+    store = make_meta_store(sessions=sessions, programs=[{"handle": P, "kind": "full"}],
+        tenures=[{"program": P, "number": i + 1, "session": s}
+                 for i, s in enumerate(("ses_retired1", "ses_current1"))])
+    close = store.close
+    store.close = lambda: None
+    room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room))
+    cards = ProgramCards(tmp_path / "cards", tmp_path / "locks")
+    cards._save({"core": "NEW001"})
+    monkeypatch.setenv("OPENCODE_SESSION_ID", sid)
+    before = (cards.folder / "NEW001.json").read_bytes()
+    try:
+        if retired:
+            with pytest.raises(SystemExit) as refusal:
+                cards.resume("[ap:NEW001]", at=T0)
+            assert refusal.value.code == 5
+            assert not cards.lock_dir.exists()
+            assert (cards.folder / "NEW001.json").read_bytes() == before
+        else:
+            assert cards.resume("[ap:NEW001]", at=T0)["resumed_at"] == T0
+            assert (cards.folder / "NEW001.json").read_bytes() != before
+    finally:
+        close()
+
+
+def test_joined_room_pause_and_seal_flow_through_default_app_builder_and_http(tmp_path, monkeypatch):
+    """No paused/sealed Room projection is stubbed: Meta, Room, the default builder and HTTP all run."""
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from http.client import HTTPConnection
+    from http.server import ThreadingHTTPServer
+    import json
+    import threading
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "transcription-pane"))
+    import server
+    from pane_program_cards import SnapshotBuilder
+    from program_cards import ProgramCards
+    from oc_pins import SessionPins
+    from oc_history_settings import load
+    from universe import UniverseEvidence
+    paused, sealed = "[ap:PAUSE1]", "[ap:SEALED]"
+    pause = {"paused_at": datetime.fromtimestamp(T0 - 10, timezone.utc).isoformat(),
+             "by": "Dan", "via": "cli"}
+    store = make_meta_store(programs=[
+        {"handle": paused, "kind": "quick", "status": "done",
+         "records": {"card": {"state": "halted", "at": T0 - 20}, "pause": pause}},
+        {"handle": sealed, "kind": "full", "records": {"card": {"state": "running", "at": T0 - 20}}}])
+    seal_line = {"state": "sealed", "outcome": "completed", "sealed_at": (T0 - 5) * 1000,
+                 "seal": "[ap:SEAL01]"}
+    records = SimpleNamespace(seal=lambda handle: seal_line if handle == sealed else None)
+    room = Room.over(store, meta=Meta(store, feeds={"records": records}, clock=lambda: T0), clock=lambda: T0)
+    close = store.close
+    store.close = lambda: None
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room))
+    settings = replace(load(), library_dir=str(tmp_path / "library"), lock_dir=str(tmp_path / "locks"))
+    cards = ProgramCards(settings.mark_path("cards"), settings.mark_lock("cards"))
+    pins = SessionPins(settings.mark_path("stars"), settings.mark_lock("stars"), clock=lambda: T0)
+    for core, state in (("PAUSE1", "halted"), ("SEALED", "running")):
+        cards._save({"core": core, "root": f"[ap:{core}]", "kind": "full", "title": core,
+                     "result": {"state": state, "at": T0 - 20, "text": "Current result"},
+                     "owed": {"items": []}})
+        pins.set("program:" + core)
+    # An empty secondary seal display cannot erase Room's real completed lifecycle.
+    evidence = UniverseEvidence(settings=settings, pins=pins, ledger=lambda: {})
+    builder = SnapshotBuilder(cards, pins, evidence)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    httpd.program_cards, httpd.session_pins = cards, pins
+    httpd.session_universe, httpd.program_card_snapshot = evidence, builder
+    builder._lap()
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        listed = {r["program"]: r for r in room.programs(include_sealed=True)["items"]}
+        assert listed[paused]["pause"] == room.program(paused, index_only=True)["data"]["pause"]
+        assert listed[sealed]["lifecycle"] == room.program(sealed, index_only=True)["data"]["lifecycle"]
+        connection = HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+        connection.request("GET", "/api/program-cards")
+        response = connection.getresponse()
+        answer = json.loads(response.read())
+        connection.close()
+        assert response.status == 200
+        rows = {r["core"]: r for group in answer["groups"] for r in group["programs"]}
+        assert rows["PAUSE1"]["group"] == "paused"
+        assert rows["SEALED"]["group"] == "forgettable"
+        assert rows["SEALED"]["sealed"] is True and rows["SEALED"]["seal_outcome"] == "completed"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+        builder.close()
+        close()
 
 
 @pytest.mark.parametrize("sid", ["ses_room123", "cc-00000000-0000-4000-8000-000000000001",

@@ -33,7 +33,7 @@ flowchart LR
         CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (8 s cache)<br/>/ .activity (1 s cache)"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
-        Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins and Room.programs;<br/>canonical turn_live, quiet_since and pause;<br/>rebuild changed cores, publish cards and seals together"]
+        Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins and every Room.programs page (including sealed);<br/>canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together"]
         Truth["Room + session_card.assess<br/>phase, turn_live, settled and activity;<br/>process_kept is list availability only"]
         MF["Handler._marks_route → ItemFavoritesKind.read<br/>ItemStars.page: own index cache and revision,<br/>at most 200 entries and their retained notes"]
         PS["Handler._program_seal_route<br/>seal queue + SealScan state"]

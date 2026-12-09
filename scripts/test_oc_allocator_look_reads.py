@@ -37,34 +37,50 @@ def test_p2_running_projection_matches_standalone_without_observing(monkeypatch,
     assert envelope == before
 
 
-@pytest.mark.parametrize("failed", [False, True])
-def test_p2_live_counts_share_observation_or_retain_per_root_fallback(monkeypatch, tmp_path, failed):
+def test_p2_live_counts_come_from_the_one_observation_never_a_second_reader(monkeypatch):
     programs = {"programs": [{"key": "queue", "program": "[ap:MDQ6N8]"}]}
-    files = {"programs": programs, "prices": {}, "windows": []}
+    files = {"programs": programs, "prices": {}, "windows": [], "usage": {}}
+    args = SimpleNamespace(now=42, statements=None, programs="programs", prices="prices",
+                           windows="windows", usage="usage", running=None)
+    monkeypatch.setattr(loop, "read_json", lambda path: copy.deepcopy(files[str(path)]))
+    attribution = {"sessions": [{"sid": "ses_seat", "program": "[ap:MDQ6N8]"}],
+                   "asOf": 42, "status": "partial", "notes": ["one backend is silent"]}
+    calls, observed = [], []
+
+    def launch(arguments):
+        calls.append(arguments)
+        return copy.deepcopy(attribution)
+
+    def room_execution(*, room=None, attribution=None):
+        observed.append(attribution)
+        return {"sessions": [{"sid": "ses_seat", "program": "[ap:MDQ6N8]", "seat_role": "implementer"}],
+                "asOf": 42000, "status": "ok", "notes": [], "error": None}
+
+    monkeypatch.setattr(loop, "_launch", launch)
+    monkeypatch.setattr(loop, "room_execution", room_execution)
+    monkeypatch.setattr(actuation, "count_lines",
+                        lambda root: pytest.fail("the look never falls back to a per-root reader"))
+    windows, compiled, prices, running, counts, now = loop.read_live(args, {})
+    assert calls == [["view", "--running", "--json", "--no-workflowy"]]     # attribution, the only launch
+    assert observed == [attribution]                                      # joined by the one Room answer
+    assert running["status"] == "ok" and running["asOf"] == 42000
+    assert set(counts) == {"queue", "[ap:MDQ6N8]"}                        # both roots share that observation
+    assert counts["queue"]["lines"] == 1 and counts["queue"]["seat_count"] == 1
+    assert counts["[ap:MDQ6N8]"]["lines"] == 1
+
+
+def test_p2_live_observation_never_falls_back_when_the_engine_cannot_answer(monkeypatch):
     args = SimpleNamespace(now=42, statements=None, programs="programs", prices="prices",
                            windows="windows", usage=None, running=None)
+    files = {"programs": {"programs": []}, "prices": {}, "windows": []}
     monkeypatch.setattr(loop, "read_json", lambda path: copy.deepcopy(files[str(path)]))
-    envelope = {"sessions": [{"sid": "a", "program": "[ap:OTHER1]", "role": "helper"}]}
-    calls = []
-    def launch(args):
-        calls.append(args)
-        if failed:
-            raise ValueError("The observation failed.")
-        return copy.deepcopy(envelope)
-    monkeypatch.setattr(loop, "_launch", launch)
-    fallback = []
+    monkeypatch.setattr(loop, "_launch", lambda arguments: {"sessions": [], "notes": []})
+    monkeypatch.setattr(loop, "room_execution", lambda **kw: (_ for _ in ()).throw(
+        ValueError("the engine cannot answer for observed execution: fixture unreadable")))
     monkeypatch.setattr(actuation, "count_lines",
-                        lambda root: fallback.append(root) or {"lines": None, "status": "error"})
-    result = loop.read_live(args, {})
-    assert len(calls) == 1
-    if failed:
-        assert fallback == ["[ap:MDQ6N8]"]
-        assert result[4]["queue"]["lines"] is None
-    else:
-        assert fallback == []
-        assert set(result[4]) == {"queue", "[ap:OTHER1]"}
-        assert result[4]["[ap:OTHER1]"]["seat_count"] == 1
-        assert result[3] == envelope
+                        lambda root: pytest.fail("no observation must never become a fallback reading"))
+    with pytest.raises(ValueError, match="engine cannot answer"):
+        loop.read_live(args, {})
 
 
 def test_p2_independent_live_readers_overlap_and_keep_serial_bytes(monkeypatch):
@@ -79,18 +95,21 @@ def test_p2_independent_live_readers_overlap_and_keep_serial_bytes(monkeypatch):
     statements = {"schema": "fixture statements"}
     args = SimpleNamespace(now=42, statements=None, programs=None, prices=None,
                            windows=None, usage=None, running=None)
-    calls = []
+    calls, room_calls = [], []
     def launch(arguments):
         calls.append(tuple(arguments))
         if arguments[0] == "view":
-            running_started.set()
-            return copy.deepcopy(running)
+            return {"sessions": [], "notes": []}                 # the seat attribution, readable
         if arguments[0] == "usage":
             usage_started.set()
             return copy.deepcopy(usage)
         assert arguments[:2] == ["usage_db", "query"]
         assert telemetry_finished.is_set(), "The cash owner must not overlap the ledger snapshot."
         return {"rows": []}
+    def room_execution(*, room=None, attribution=None):
+        room_calls.append(attribution)
+        running_started.set()
+        return copy.deepcopy(running)
     def read_statements(_directory):
         # Hang guards prove the dependency graph, not a performance threshold.
         assert running_started.wait(10)
@@ -104,6 +123,7 @@ def test_p2_independent_live_readers_overlap_and_keep_serial_bytes(monkeypatch):
         telemetry_finished.set()
         return {"rates": {}, "multipliers": {"rows": []}}
     monkeypatch.setattr(loop, "_launch", launch)
+    monkeypatch.setattr(loop, "room_execution", room_execution)
     monkeypatch.setattr(loop, "read_statements", read_statements)
     monkeypatch.setattr(loop, "read_telemetry", telemetry)
     monkeypatch.setattr(compiler, "compile_programs", lambda *a: copy.deepcopy(programs))
@@ -131,6 +151,7 @@ def test_p2_independent_live_readers_overlap_and_keep_serial_bytes(monkeypatch):
     assert sum(command[0] == "view" for command in calls) == 2
     assert sum(command[0] == "usage" for command in calls) == 2
     assert sum(command[0] == "usage_db" for command in calls) == 2
+    assert room_calls == [{"sessions": [], "notes": []}] * 2                   # one Room answer per look
 
 
 def test_p2_solve_wall_diagnostics_never_enter_decision_bytes(monkeypatch):

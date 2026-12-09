@@ -173,7 +173,7 @@ def test_conductor_hold_refusal_no_ops_for_every_other_role(engine_dir):
     assert conductor_hold_refusal(P, session=N) is None        # the holder may write
     assert conductor_hold_refusal(P, session=C) is not None    # the retired Conductor may not
     assert conductor_hold_refusal(P, session="cc-not-a-session") is None
-    assert conductor_hold_refusal("", session=C) is None
+    assert conductor_hold_refusal(session=C) is not None       # A new-root start still checks its own program.
 
 
 def test_require_conductor_hold_prints_the_canonical_reason_and_exits_five(engine_dir, capsys):
@@ -183,6 +183,74 @@ def test_require_conductor_hold_prints_the_canonical_reason_and_exits_five(engin
         require_conductor_hold(P, session=C)
     assert stop.value.code == 5
     assert capsys.readouterr().err.strip() == f"You are retired: Conductor -003 holds {P}; end your turn."
+
+
+@pytest.mark.parametrize("caller", [
+    {"session": C, "role": "conductor", "program": P},
+    {"id": C, "lifetime_class": "conductor", "program": P},
+    {"session": C, "role": "conductor_fork", "program": P},
+    {"execution_id": C, "labels": {"kind": "conductor_fork", "program": P}},
+])
+def test_known_conductor_identity_never_passes_an_unopenable_store(caller, tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "missing"))
+    with pytest.raises(SystemExit) as stop:
+        require_conductor_hold("[ap:NEW001]", caller=caller)
+    assert stop.value.code == 5
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("caller", [None, {"role": "manager", "program": P},
+                                  {"role": "worker", "program": P}, {"role": "helper", "program": P}])
+def test_unclassified_or_non_conductor_cli_keeps_pass_through_without_a_store(caller, tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "missing"))
+    require_conductor_hold("[ap:NEW001]", caller=caller)
+    assert not (tmp_path / "missing").exists()
+
+
+def test_known_identity_in_an_unanswered_envelope_still_requires_a_true_hold(monkeypatch):
+    from types import SimpleNamespace
+    from engine.room import Room
+    calls = []
+    room = SimpleNamespace(
+        me=lambda **kw: {"ok": False, "data": {"session": C, "role": "conductor", "program": P}},
+        holds=lambda scope, **kw: calls.append((scope, kw)) or {"ok": True, "data": {"ok": None}},
+        store=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room))
+    with pytest.raises(SystemExit) as stop:
+        require_conductor_hold("[ap:NEW001]")
+    assert stop.value.code == 5
+    assert calls == [(f"program:{P}", {"session": C, "role": "conductor", "index_only": True})]
+
+
+@pytest.mark.parametrize("target,self_resume", [("[ap:NEW001]", False), (P, True)])
+@pytest.mark.parametrize("sid,retired", [(N, False), (C, True)])
+def test_launch_and_quick_check_the_callers_bound_program_before_new_root_or_successor(
+        target, self_resume, sid, retired, engine_dir, monkeypatch):
+    import argparse
+    import asyncio
+    import oc_launch
+    import oc_quick
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", sid)
+
+    class ReachedLaunch(BaseException):
+        pass
+
+    def reached():
+        raise ReachedLaunch()
+
+    monkeypatch.setattr(oc_launch, "oc_sessions", reached)
+    args = argparse.Namespace(program=target, dry_run=False, seeded=not self_resume,
+        resume=False, self_resume=self_resume, authority="[ap:AUTH01]", model="provider/model", brief=[])
+    if retired:
+        for action in (oc_quick.conductor_launch_fence, lambda: asyncio.run(oc_launch._run_launch(args, {}))):
+            with pytest.raises(SystemExit) as stop:
+                action()
+            assert stop.value.code == 5
+    else:
+        oc_quick.conductor_launch_fence()
+        with pytest.raises(ReachedLaunch):
+            asyncio.run(oc_launch._run_launch(args, {}))
+        require_conductor_hold(target, session=sid)
 
 
 def test_conductor_wait_superseded_reports_only_a_definitive_handover(engine_dir):

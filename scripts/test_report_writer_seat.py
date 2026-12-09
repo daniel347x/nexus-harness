@@ -118,23 +118,33 @@ def test_unknown_quota_warns_but_does_not_invent_a_wall(reading, capsys):
     assert "could not be checked" in capsys.readouterr().out
 
 
-def test_role_defaults_share_the_one_bounded_allocator_read(monkeypatch):
-    monkeypatch.setattr(posture, "look_closed", lambda _p: set())
-    line = ("🎛️ ALLOCATOR · run · words [ap:PROGAA] · closed: Claude · "
-            "seats: prose worker, documentation maintainer neon-xhigh; helper ds41ollama-flash · "
-            "why: seats: prose worker opus55-max · look 2026-12-06 04:35 UTC")
-    calls = []
-    closure = posture.closed_families(PROGRAM, recorded=lambda p: calls.append(p) or [
-        ("ConductorState [ap:STATE1]", {"last_line": line, "set_aside": ["seats: prose worker opus55-max"]})])
-    assert calls == [PROGRAM]
-    assert closure.families == {"claude"}
-    assert closure.seats == {"prose worker": "neon-xhigh", "documentation maintainer": "neon-xhigh",
-                             "helper": "ds41ollama-flash"}
-    typed = posture.closed_families(PROGRAM, recorded=lambda _p: [
-        ("quick_state", {"last_line": line, "seats": {"Prose worker": "grok47"}})])
-    assert typed.seats == {"prose worker": "grok47"}
-    empty = posture.closed_families(PROGRAM, recorded=lambda _p: [("quick_state", {"last_line": line, "seats": {}})])
-    assert empty.seats == {}
+def test_role_defaults_share_the_one_bounded_allocator_read(reading, monkeypatch, tmp_path):
+    from engine.alloc import Allocator
+    from engine.room import Room
+    from engine.store import Store
+
+    store = Store.memory()
+    Allocator(store).set_policy(PROGRAM, closed_families=["claude"],
+                                role_seats={"Prose Worker": "neon-xhigh"}, extra_seats=["grok47"],
+                                lines_cap=2, line_summary="the line in force",
+                                source="seed", updated_by="fixture")
+    path = store.backup(tmp_path / "allocator.db")
+    reads, original = [], Room.allocator
+
+    def counted(room, program):
+        reads.append(program)
+        return original(room, program)
+
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: cls(Store.reader(path))))
+    monkeypatch.setattr(Room, "allocator", counted)
+    monkeypatch.setattr(posture, "neon_validation_closed", lambda: None)
+    closure = posture.closed_families(PROGRAM)
+    assert reads == [PROGRAM]                                   # one bounded allocator answer
+    assert closure.families == {"claude"} and closure.where == {"claude": ["policy"]}
+    assert closure.seats == {"prose worker": "neon-xhigh"}      # the typed role default, normalized by the codec
+    assert "grok47" in closure.cash_seats()
+    assert (closure.state, closure.lines_cap) == ("active", 2)
+    assert seat.worker_seat(DEFAULT, program=PROGRAM, closure=closure, row=ROW) == ("quick-neon-xhigh", None, None)
 
 
 def test_cmd_quick_passes_report_row_and_reads_the_program_overlay_once(reading, monkeypatch):

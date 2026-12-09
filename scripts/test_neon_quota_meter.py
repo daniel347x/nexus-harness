@@ -111,6 +111,20 @@ def isolated_registry(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture(autouse=True)
+def isolated_allocator_authority(tmp_path, monkeypatch):
+    """closed_families reads a Room over an isolated allocator store (its two tables; no policy and no look), never the
+    live engine store or a Workflowy closure record. The Neon validation closure itself stays real."""
+    from engine.alloc import Allocator
+    from engine.room import Room
+    from engine.store import Store
+
+    store = Store.memory()
+    Allocator(store)
+    path = store.backup(tmp_path / "allocator.db")
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: cls(Store.reader(path))))
+
+
 class GateHostDouble:
     """In-process host double implementing H2.4-acct's spawn_lock, durable gate/epoch,
     one-use open token, drain, and antigravity quota_read verb.
@@ -301,10 +315,10 @@ def test_error_info_in_log_fixture_and_host_verb_closes_neon_and_keeps_url_local
     assert vr["validation_url"] == VERIFY_URL
 
     # 3. oc_seat_posture.closed_families closes Neon automatically while signed in as account B.
-    closure = seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: [])
+    closure = seat_posture.closed_families("[ap:TEST01]")
     assert "neon" in closure.families
-    assert any("validation_required" in src for src in closure.where["neon"])
-    # A1 boundary: validation_url must NOT appear in Closure (which can reach Workflowy records).
+    assert closure.where["neon"] == ["neon_validation"]
+    # A1 boundary: validation_url must NOT appear in Closure (which a log line could quote).
     assert VERIFY_URL not in json.dumps(closure.where)
 
     # 4. oc.sh usage (render_neon) and oc_posture show validation_required + second-verification step + validation_url.
@@ -342,17 +356,17 @@ def test_error_info_in_log_fixture_and_host_verb_closes_neon_and_keeps_url_local
 
     # 6. Switching to account A lifts Neon closure immediately (even while account B still has validation_required).
     login_box["current"] = dict(ACCT_A)
-    lifted = seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: [])
+    lifted = seat_posture.closed_families("[ap:TEST01]")
     assert "neon" not in lifted.families
 
     # 7. Switching back to account B re-closes Neon; next successful attributed read clears validation_required.
     login_box["current"] = dict(ACCT_B)
-    assert "neon" in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+    assert "neon" in seat_posture.closed_families("[ap:TEST01]").families
     host.payload_fn = lambda: quota_payload(0.85, now=NOW + 3600)
     cleared = neon.refresh_native_quota(now=NOW + 3600, cache_dir=tmp_path, host=host)
     assert cleared["last_read_status"] == "ok"
     assert "validation_required" not in cleared["accounts"][ID_B]
-    assert "neon" not in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+    assert "neon" not in seat_posture.closed_families("[ap:TEST01]").families
 
 
 def test_prose_message_without_error_info_gives_nothing_and_does_not_close_neon(tmp_path, monkeypatch):
@@ -372,7 +386,7 @@ def test_prose_message_without_error_info_gives_nothing_and_does_not_close_neon(
     )
     assert state["last_read_status"] == "failed"
     assert ID_B not in state["accounts"]
-    assert "neon" not in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+    assert "neon" not in seat_posture.closed_families("[ap:TEST01]").families
 
 
 def test_error_info_from_another_invocation_or_shared_log_gives_failed(tmp_path, monkeypatch):
@@ -401,7 +415,7 @@ def test_error_info_from_another_invocation_or_shared_log_gives_failed(tmp_path,
                                       login_account=lambda: dict(ACCT_B))
     assert state["last_read_status"] == "failed"
     assert ID_B not in state["accounts"]
-    assert "neon" not in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+    assert "neon" not in seat_posture.closed_families("[ap:TEST01]").families
 
 
 # ----------------------------------------------------------------------------- d3: signed-out projection
@@ -682,13 +696,13 @@ def test_re_enrolled_label_never_crosses_accounts_or_closures(tmp_path, monkeypa
         run=lambda: (_ for _ in ()).throw(neon.ValidationRequiredError(validation_url=VERIFY_URL)),
         login_account=lambda: dict(ACCT_A),
     )
-    assert "neon" in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+    assert "neon" in seat_posture.closed_families("[ap:TEST01]").families
 
     # Re-enroll the same label 'personal' to account B, and switch login to B.
     subs.enroll_neon("neon:personal", EMAIL_B)
     acct_b_as_personal = {"identity": ID_B, "label": "neon:personal"}
     monkeypatch.setattr(antigravity, "login_account", lambda: dict(acct_b_as_personal), raising=False)
-    assert "neon" not in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+    assert "neon" not in seat_posture.closed_families("[ap:TEST01]").families
     reading = neon.neon_usage(account="personal", identity=EMAIL_B, now=NOW + 10, cache_dir=tmp_path)
     assert reading["provider_data"].get("validation_required") is False
 
@@ -950,13 +964,13 @@ def test_live_host_seam_quota_read_drain_open_and_r3_1_on_real_runtime(tmp_path,
             vr_saved = neon.native_state(tmp_path)["accounts"][ID_B]["validation_required"]
             assert vr_saved["state"] == "validation_required"
             assert vr_saved["validation_url"] == VERIFY_URL
-            assert "neon" in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+            assert "neon" in seat_posture.closed_families("[ap:TEST01]").families
 
             # 6. Verification completes -> neon_gate open succeeds -> clears validation_required & lifts closure.
             rt.quota_popen = fake_quota_popen(payload=quota_payload(0.95, now=base_now + 7500), calls=rig.quota_calls)
             await rig.open_gate("neon:second")
             assert "validation_required" not in neon.native_state(tmp_path)["accounts"][ID_B]
-            assert "neon" not in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+            assert "neon" not in seat_posture.closed_families("[ap:TEST01]").families
 
             # 7. Open gate + hourly refresh_native_quota hits 403 VALIDATION_REQUIRED via real IPC quota_read.
             rt.quota_popen = fake_quota_popen(
@@ -967,7 +981,7 @@ def test_live_host_seam_quota_read_drain_open_and_r3_1_on_real_runtime(tmp_path,
             hourly_vr = await asyncio.to_thread(neon.refresh_native_quota, now=base_now + 11200)
             assert hourly_vr["last_read_status"] == "validation_required"
             assert hourly_vr["accounts"][ID_B]["validation_required"]["validation_url"] == VERIFY_URL
-            assert "neon" in seat_posture.closed_families("[ap:TEST01]", recorded=lambda _p: []).families
+            assert "neon" in seat_posture.closed_families("[ap:TEST01]").families
         finally:
             await rig.finish()
 

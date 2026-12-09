@@ -10,9 +10,8 @@ Notes are HTML-unescaped before parsing (some cached roots store `&quot;`). Neve
 - `seal_notes()` reads sealed programs' seal notes (hourly in the app): a missing note on a live root is *seal
   record missing* (Ask a Manager); on an archived root, *seal record lost* (Seal again); an archived note means an
   Unseal will refuse.
-- `sealed_now()` is the one "is it sealed now?" answer for resume refusals, warnings and `oc.sh view`: Program Core's
-  lifecycle (`engine.meta.rules.lifecycle`) over the index (reopened cores dropped) or, with no line, the note the root
-  pointer names saying `state: sealed`.
+- `unsealed()` discovers programs only through paginated Room.programs, never through a Library scan.
+- `sealed_now()` reads Room.program's canonical lifecycle for resume refusals, warnings and `oc.sh view`.
 - `pause_hold()` is the one "is Dan's pause holding it?" answer for a script about to act on a program (the automatic
   seal, the old-session sweep, the daily notice's facts; U03 [ap:2UPBBM] §5.4): a root whose note holds no pause block
   asks nothing; one that does asks Program Core fresh, and an answer it cannot give counts as a pause in force.
@@ -233,10 +232,10 @@ def _title(name: str, core: str) -> str:
 #   id=opc-history@oc_seal_status.scan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The status scan over unsealed programs: reuse only the caller's revision-matched Workflowy root reads and read the missing roots (archived roots answered automatically, 🗄️ recorded). Reparse and rejudge every program against fresh cards, live evidence, seal lines, Program Core pauses and the clock; never cache a status. A root pointer with no index line says Finish. A pause in force says Paused and never accepts; an unknown pause says Status unknown. Shared by the Manager App and oc.sh seal --unsealed.,
+#   comment=Rejudge unsealed rows against cards and canonical Room execution and pause data, reusing only revision-matched Workflowy root reads. Missing roots are read with archive disclosure; a missing seal-index line says Finish, an effective pause says Paused and an unknown pause says Status unknown. Shared by the App and CLI; no status judgment is cached.,
 # ]
 async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time, roots=None,
-               versions=None) -> list[dict]:
+               versions=None, programs=None) -> list[dict]:
     """One row per core. cards: {core: card}; live: {core: bool|None}; latest: oc_seal_ledger.latest() snapshot.
     `accepts`: an App press (auto) would seal it completed (Program Core's ``auto_outcome``), never for a program
     Program Core reads paused. `paused`: Program Core's pause while in force (since, by, via, why, ref, underlying), or
@@ -259,7 +258,9 @@ async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time
         parsed = None if root['error'] else parse_root(root['note'])
         card = cards.get(core)
         pause = None
-        if parsed and parsed['pause'] is not None:          # a pause block: Program Core's answer decides (§5.4)
+        if programs is not None:
+            pause = (programs.get(core) or {}).get('pause')
+        elif parsed and parsed['pause'] is not None:       # Other callers ask Room for the canonical pause.
             try:
                 pause = (await program_core(core, fresh=False)).pause
             except Exception as error:  # noqa: BLE001 — its pause cannot be told: never read unpaused, never Finished
@@ -344,7 +345,13 @@ async def program_core(core: str, *, fresh: bool):
     """Read Room on a thread, retaining attribute access for the existing seal and pause presentation."""
     from engine.room import Room
     from types import SimpleNamespace
-    answer = await asyncio.to_thread(lambda: Room.open().program(f'[ap:{core}]', fresh=fresh))
+    def read():
+        room = Room.open()
+        try:
+            return room.program(f'[ap:{core}]', fresh=fresh)
+        finally:
+            room.store.close()
+    answer = await asyncio.to_thread(read)
     data = answer.get('data')
     if not isinstance(data, dict) or 'lifecycle' not in data or 'pause' not in data:
         raise RuntimeError((answer.get('error') or {}).get('message') or 'Room program lifecycle is unavailable')
@@ -377,35 +384,6 @@ async def pause_hold(core: str, note: str | None) -> dict | None:
     if pause.get('in_force') is False:
         return None
     return {'since': None, 'by': None, 'confirmed': False, 'why': 'paused as far as can be told: ' + why}
-
-
-def known_cores() -> set[str]:
-    """Every program core the Library knows: History's program units, program ★ and cards."""
-    import re
-    import oc_history_settings
-    cores: set[str] = set()
-    settings = oc_history_settings.load()
-    try:
-        import oc_history
-        con = oc_history.open_archive(settings.archive_path, readonly=True)
-        try:
-            cores |= {row[0] for row in con.execute(
-                "SELECT DISTINCT program_core FROM units WHERE kind='program' AND program_core IS NOT NULL")}
-        finally:
-            con.close()
-    except Exception:  # noqa: BLE001 — an absent archive leaves stars and cards
-        pass
-    try:
-        from oc_pins import SessionPins
-        cores |= {key.split(':', 1)[1] for key in SessionPins().all() if key.startswith('program:')}
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        from program_cards import ProgramCards
-        cores |= set(ProgramCards().all())
-    except Exception:  # noqa: BLE001
-        pass
-    return {core for core in cores if isinstance(core, str) and re.fullmatch(r'[A-Z0-9]{6}', core)}
 
 
 def session_star_counts(cores) -> dict[str, int]:
@@ -451,35 +429,50 @@ async def ancestors_of(wf, parent_id: str | None, memo: dict, limit: int = 12) -
 #   id=opc-history@oc_seal_status.unsealed,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh seal --unsealed: re-read cards, seal lines and session stars and rejudge every Library-known unsealed program each scan. Optional --changed-since carries an opaque per-program version map; the child alone loads and atomically replaces --root-cache, keeping only successful Workflowy root reads whose stored and marked versions still match Program Core. Missing or unreadable MARK or cache and unreadable Program Core scan fully; missing entries and unindexed programs are read. Without the new flags the existing envelope and reads stay unchanged. --under still filters ancestry and warns about a seals Dock inside the export.,
+#   comment=List unsealed programs from every page of Room.programs, carrying the same canonical execution pause lifecycle and revision into the status scan. Cards stars and Workflowy roots remain presentation inputs, not alternate inventories. Optional root caching matches Room revisions; unreadable Room inventory fails explicitly without a Library or Meta fallback. Ancestry filtering and seals-Dock warnings remain.,
 # ]
 async def unsealed(wf, under=(), *, seals_dock=None, changed_since=None, root_cache=None) -> dict:
     """The listing's JSON: {schema, action: list, ok, as_of, programs, warnings}.
 
-    The new flags add ``changed_since``: an opaque URL-safe base64 encoding of the JSON {core: version} map, or
-    None while Program Core cannot be read. Only root reads live in ``root_cache`` ({core: {version, root, read_at}}).
-    No MARK or an unreadable MARK/file starts fully; a missing program or a moved version is read. Neither the
-    pane nor the cache owns any judgment: ``scan`` recomputes every row and the local inputs are read every time.
+    Room alone supplies membership, work state, pause and revision. The optional MARK is the opaque
+    base64 JSON {core: version} map. Only root reads live in the root cache, never judgments; a missing
+    or changed version is read again. Failure to read Room propagates to the CLI's existing failed-list
+    envelope, rather than silently discovering programs from History, stars or local cards.
     """
     from program_cards import ProgramCards
-    cores = sorted(known_cores() - set(oc_seal_ledger.read()))
+    from engine.room import Room
+
+    def read_programs():
+        room = Room.open()
+        try:
+            rows, cursor = {}, None
+            while True:
+                page = room.programs(limit=100, cursor=cursor, index_only=True)
+                if (page.get('ok') is not True or page.get('error')
+                        or page.get('coverage', {}).get('store') not in (None, 'ok')
+                        or page.get('coverage', {}).get('index') in ('absent', 'silent', 'unknown')):
+                    raise RuntimeError((page.get('error') or {}).get('message')
+                                       or 'Room program inventory is unavailable')
+                for row in page.get('items') or []:
+                    core = row['program'].removeprefix('[ap:').removesuffix(']')
+                    rows[core] = row
+                if not page.get('has_more'):
+                    return rows
+                cursor = page['next_cursor']
+        finally:
+            room.store.close()
+
+    programs = await asyncio.to_thread(read_programs)
+    cores = sorted(programs)
+    live = {core: row.get('turn_live') for core, row in programs.items()}
     cards = ProgramCards().all(cores)
     revision = changed_since is not None or root_cache is not None
     versions, roots = None, None
     if revision:
         import base64
         from pathlib import Path
-        from engine.meta import index
-        from engine.store import Store
-
-        wanted = set(cores)
-        try:
-            with Store.reader() as store:
-                if index.present(store):
-                    versions = {row['core']: int(row['version']) for row in index.programs(store)
-                                if row['core'] in wanted}
-        except Exception:  # noqa: BLE001 — without Program Core, read all roots and return no MARK
-            versions = None
+        versions = {core: row['version'] for core, row in programs.items()
+                    if type(row.get('version')) is int}
         roots = {}
         if changed_since is not None and root_cache is not None and versions is not None:
             try:
@@ -505,9 +498,10 @@ async def unsealed(wf, under=(), *, seals_dock=None, changed_since=None, root_ca
             except (OSError, ValueError, TypeError, AttributeError):  # unreadable MARK or file means a full scan
                 roots = {}
     if revision:
-        rows = await scan(cores, wf, cards=cards, roots=roots, versions=versions, clock=time.time)
+        rows = await scan(cores, wf, cards=cards, live=live, programs=programs,
+                          roots=roots, versions=versions, clock=time.time)
     else:
-        rows = await scan(cores, wf, cards=cards)
+        rows = await scan(cores, wf, cards=cards, live=live, programs=programs)
     if root_cache is not None:
         import os
         import tempfile

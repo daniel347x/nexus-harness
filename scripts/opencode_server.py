@@ -123,6 +123,7 @@ COMPANION_EXPECTED_PLUGIN_IDS = frozenset({
     'opencode-companion.openai-usage-tap',
     'opencode-companion.readable-prose',
     'opencode-companion.relay-leg-guard',
+    'opencode-companion.retired-conductor-guard',
     'opencode-companion.runon-safeguard',
     'opencode-companion.tool-output-guard',
 })

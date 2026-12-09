@@ -47,7 +47,9 @@ def background_role(*, standing_role=None, row=None, launcher=None, role=None) -
     if named in {value.replace("-", " ") for value in BACKGROUND_ROLES}:
         return named
     code = str(row or "").strip()
-    if code == "MGR_TOOL" or code.startswith("MGR_TOOL.") or code in {"ANALYST.wallclock", "ANALYST.test_analyst"}:
+    if code == "MGR_TOOL" or code.startswith("MGR_TOOL.") or code in {
+        "ANALYST.wallclock", "ANALYST.tower", "ANALYST.test_analyst",
+    }:
         return code
     if code in {"HELPER.Manager tools and relays", "HELPER.Analysts"}:
         return code

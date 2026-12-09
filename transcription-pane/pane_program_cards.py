@@ -367,7 +367,7 @@ def _normalize_seals(seals):
 
 
 def room_programs():
-    """Room.programs' canonical answer by core (turn_live, quiet_since, pause, lifecycle), or {} unread.
+    """Room.programs' canonical answer by core, including sealed lifecycle, or {} unread.
 
     The production default for the builder: Room's own program read, paged to the end, no direct
     Meta/Store access and no fallback. An unreadable Room answers {} — every program unknown, never
@@ -380,7 +380,7 @@ def room_programs():
     out, cursor = {}, None
     try:
         while True:
-            page = room.programs(limit=100, cursor=cursor)
+            page = room.programs(limit=100, cursor=cursor, include_sealed=True)
             for item in page.get('items') or []:
                 handle = item.get('program')
                 if not isinstance(handle, str):

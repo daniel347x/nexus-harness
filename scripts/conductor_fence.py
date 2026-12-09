@@ -8,6 +8,9 @@ Workflowy YAML, a state file or a cached verdict, and no read here needs the net
 A caller that is not a Conductor is never blocked: the CLI helper reads its own identity first and
 returns at once, and each runtime decides eligibility from the birth metadata it already holds, so a
 Manager, Desk, worker, helper or ordinary operator command pays nothing beyond that one index read.
+If that identity read cannot open the store and no Conductor birth is already known, the CLI remains
+unclassified and passes through. Known Conductors never gain permission from an unreadable hold.
+Their own bound program governs the fence, including when they create a new, as yet untenured root.
 The closed mutating Workflowy verb set below is the same set in all three runtimes; read-only verbs and
 read-only tool families are always allowed.
 """
@@ -161,41 +164,51 @@ def room_hold_refusal(program, session: str, *, role: str = "conductor") -> str 
     return _unverifiable(handle, why)
 
 
-def conductor_hold_refusal(program, *, session: str | None = None, role: str = "conductor") -> str | None:
-    """The CLI-side check: non-Conductor callers return at once; a Conductor is answered by `Room.holds`."""
-    try:
-        handle = program_handle(program)
-    except ValueError:
-        return None  # no program target: no authority to govern
-    room = None
-    try:
-        room = Room.open()
-        answer = (room.session(session, index_only=True) if session is not None
-                  else room.me(index_only=True))
-    except (OSError, RuntimeError, ValueError, sqlite3.Error, StoreError):
-        return None  # identity unreadable: nothing shows this caller is a Conductor
-    finally:
-        if room is not None:
-            _close(room)
-    data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
-    if (answer.get("ok") is not True or not data or data.get("lifetime_class") != "conductor"
-            or not data.get("program")):
+def conductor_hold_refusal(program=None, *, session: str | None = None, role: str = "conductor",
+                           caller: dict | None = None) -> str | None:
+    """Fence the caller's bound program, not a possibly brand-new target.
+
+    ``caller`` is an already known Room identity or Conductor birth context, not a second reader.
+    Without it, only Room.me/session establishes eligibility. Failure to identify a caller does not
+    lock out operators or other roles; failure to verify an identified Conductor always refuses.
+    """
+    data = caller
+    if data is None:
+        room = None
+        try:
+            room = Room.open()
+            answer = (room.session(session, index_only=True) if session is not None
+                      else room.me(index_only=True))
+            data = answer.get("data")
+        except (OSError, RuntimeError, ValueError, sqlite3.Error, StoreError):
+            return None  # No known birth identity: preserve unclassified non-Conductor pass-through.
+        finally:
+            if room is not None:
+                _close(room)
+    data = data if isinstance(data, dict) else {}
+    labels = data.get("labels") if isinstance(data.get("labels"), dict) else data
+    caller_program = conductor_program(labels, data.get("role"), data.get("program"))
+    if caller_program is None and ({data.get("role"), data.get("lifetime_class"), data.get("kind")}
+                                   & {"conductor", "conductor_fork"}):
+        caller_program = data.get("program")
+    if caller_program is None:
         return None
-    caller = data.get("session") or data.get("id") or session
-    if not isinstance(caller, str) or not caller:
-        return None
-    return room_hold_refusal(handle, caller, role=role)
+    caller_sid = session or data.get("session") or data.get("id") or data.get("execution_id")
+    if not isinstance(caller_sid, str) or not caller_sid:
+        return _unverifiable(caller_program, "the known Conductor has no session identity")
+    return room_hold_refusal(caller_program, caller_sid, role=role)
 
 
 # @beacon[
 #   id=conductor-fence@require_conductor_hold,
 #   slice_labels=opc-addressing,opc-engine,
 #   kind=ast,
-#   comment=The shared CLI fence: a Conductor or its fork bound to a program must hold it through index-only Room.holds before any program mutation; a refusal or any unreadable answer prints the canonical reason and exits 5, while Managers Desk workers helpers and operators are never blocked.,
+#   comment=Fence known Conductors and their forks against their own bound program through index-only Room.holds before mutations, including new-root launches and successor binds. False or unreadable holds exit 5; an unidentified CLI caller remains unclassified rather than locking out Managers workers or operators.,
 # ]
-def require_conductor_hold(program, *, session: str | None = None, role: str = "conductor") -> None:
-    """Return for every non-Conductor and for an allowed Conductor; print and exit 5 otherwise."""
-    refusal = conductor_hold_refusal(program, session=session, role=role)
+def require_conductor_hold(program=None, *, session: str | None = None, role: str = "conductor",
+                           caller: dict | None = None) -> None:
+    """Return for non-Conductors or an active holder; an identified Conductor's false/unknown hold exits 5."""
+    refusal = conductor_hold_refusal(program, session=session, role=role, caller=caller)
     if refusal is None:
         return
     print(refusal, file=sys.stderr)

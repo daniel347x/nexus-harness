@@ -901,7 +901,7 @@ def seed_allocator_policy(program: str) -> None:
 #   id=oc-launch@_run_launch,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Reserve or adopt a Conductor row and route its native backend; on OpenCode create a fresh session then verify title model and agent before exact-message ignition and registry binding. A Conductor caller must still hold the program before the reserve or the successor bind, and a bound launch seeds the program's allocator policy row once. Program resume creates a successor; closing predecessor registry rows does not delete their sessions.,
+#   comment=Reserve or adopt a Conductor row and route its native backend; on OpenCode verify title model and agent before exact-message ignition and registry binding. Fence a Conductor caller against its own bound program before reserving a new root or binding a successor, then seed allocator policy once. Program resume creates a successor; closing predecessor registry rows does not delete their sessions.,
 # ]
 async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     program = args.program
@@ -910,7 +910,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     if not core:
         raise SystemExit(f"program handle must carry an AP-ID like [ap:XXXXXX] (got '{program}')")
     if not getattr(args, "dry_run", False):
-        require_conductor_hold(f"[ap:{core.upper()}]")   # before the reserve, the row write or a successor bind
+        require_conductor_hold()   # The caller's bound program, before any new-root reserve or successor bind.
     rec["root"] = f"[ap:{core.upper()}]"
     if args.self_resume:
         args.resume = True  # a self-resume is always a resume

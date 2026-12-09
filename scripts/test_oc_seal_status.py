@@ -121,7 +121,8 @@ def test_sealed_now_reads_the_state_not_the_pointer(monkeypatch, outcome, proble
         calls.append((handle, kwargs))
         return {"data": {"lifecycle": {"sealed": outcome, "seal": "[ap:SEALED]", "problems": problems},
                          "pause": {"in_force": False}}}
-    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(program=program)))
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
+        program=program, store=SimpleNamespace(close=lambda: None))))
     async def no_second_reader(*args):
         raise AssertionError("The caller must not reread a seal pointer.")
     assert asyncio.run(st.sealed_now('AAA001', quick_root(seal='[ap:OLDOLD]'), no_second_reader))[0] == expected
@@ -133,7 +134,8 @@ def test_sealed_now_is_program_cores_lifecycle_over_the_index_and_the_pointers_n
     from engine.room import Room
     from types import SimpleNamespace
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
-        program=lambda *a, **kw: {"data": None, "error": {"message": "The Room store is unreadable."}})))
+        program=lambda *a, **kw: {"data": None, "error": {"message": "The Room store is unreadable."}},
+        store=SimpleNamespace(close=lambda: None))))
     oc_seal_ledger.append('BBB001', 1, '[ap:SEAL02]', 'oc_seal')
     answer = asyncio.run(st.sealed_now("BBB001", quick_root(), None))
     assert answer[0] == "unknown" and "unreadable" in answer[1]
@@ -166,13 +168,70 @@ def test_unsealed_listing_under_a_block_warns_about_the_seals_dock(monkeypatch):
                 'SESS250': ('Manager-Session-250', '', 'BLOCK', False), 'SESS300': ('s', '', 'ROOT', False),
                 'BLOCK': ('Manager Sessions 200-299', '', 'ROOT', False), 'ROOT': ('r', '', None, False),
                 'DOCK': ('🔒 Seals', '', 'BLOCK', False)})
-    monkeypatch.setattr(st, 'known_cores', lambda: {'INSIDE', 'OUTSDE', 'SEALD1'})
+    from engine.room import Room
+    from types import SimpleNamespace
+    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
+        programs=lambda **kw: {'ok': True, 'items': [
+            {'program': '[ap:INSIDE]', 'turn_live': False, 'pause': {}},
+            {'program': '[ap:OUTSDE]', 'turn_live': False, 'pause': {}}],
+            'has_more': False, 'next_cursor': None},
+        store=SimpleNamespace(close=lambda: None))))
     oc_seal_ledger.append('SEALD1', 1, None, 'oc_seal')
     data = asyncio.run(st.unsealed(wf, ['BLOCK'], seals_dock='DOCK'))
     assert [r['core'] for r in data['programs']] == ['INSIDE']
     assert data['programs'][0]['status'] == 'Halted' and data['programs'][0]['archived'] is True
     assert any('Seals of archived programs' in w for w in data['warnings'])
     assert not asyncio.run(st.unsealed(wf, ['SESS300'], seals_dock='DOCK'))['warnings']
+
+
+def test_joined_unsealed_walks_every_room_page_and_uses_its_live_and_pause_dicts(monkeypatch):
+    """The new inventory cannot fall back to local cards or the old Library discovery."""
+    from types import SimpleNamespace
+    from engine.meta import Meta
+    from engine.room import Room
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+    programs = [{"handle": f"[ap:P{n:05d}]", "kind": "quick", "status": "done",
+                 "records": {"card": {"state": "done", "at": T0 - 20}}, "version": n + 1}
+                for n in range(106)]
+    programs[0]["records"]["pause"] = {"paused_at": "2027-01-15T08:00:00Z", "by": "Dan"}
+    store = make_meta_store(programs=programs,
+        sessions=[make_card1("ses_sealscan1", program="[ap:P00001]", phase="running")])
+    seal = {"state": "sealed", "outcome": "completed", "sealed_at": T0 * 1000}
+    records = SimpleNamespace(seal=lambda handle: seal if handle == "[ap:P00105]" else None)
+    room = Room.over(store, meta=Meta(store, feeds={"records": records}, clock=lambda: T0), clock=lambda: T0)
+    close = store.close
+    store.close = lambda: None
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room))
+    wf = Cache({p["handle"]: ("A program", quick_root(), None, False) for p in programs})
+    try:
+        answer = asyncio.run(st.unsealed(wf))
+        rows = {r["core"]: r for r in answer["programs"]}
+        assert len(rows) == 105 and "P00105" not in rows
+        assert rows["P00000"]["status"] == st.PAUSED and not rows["P00000"]["accepts"]
+        assert rows["P00001"]["status"] == st.RUNNING
+        assert len(wf.calls) == 105
+    finally:
+        close()
+
+
+def test_joined_unsealed_unreadable_room_preserves_the_failed_listing_envelope(tmp_path, monkeypatch):
+    import io
+    from contextlib import asynccontextmanager
+    import oc_seal
+    from engine.room import Room
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "missing"))
+    wf = Cache({})
+
+    @asynccontextmanager
+    async def connected():
+        yield wf
+
+    monkeypatch.setattr(oc_seal, "connected", connected)
+    out = io.StringIO()
+    assert asyncio.run(oc_seal.run_unsealed(oc_seal.parser().parse_args(["--unsealed", "--json"]), out)) == 1
+    answer = json.loads(out.getvalue())
+    assert answer["ok"] is False and answer["programs"] is None and answer["warnings"]
+    assert wf.calls == [] and not (tmp_path / "missing").exists()
 
 
 # --------------------------------------------------- U03: Dan's pause in the scan, its words and pause_hold (§5.4, §5.5)

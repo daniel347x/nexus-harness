@@ -9,6 +9,7 @@ import oc_seat
 @pytest.mark.parametrize("stamp", [
     {"standing_role": "inbox"}, {"standing_role": "allocator"}, {"standing_role": "watch"},
     {"row": "MGR_TOOL.boom"}, {"row": "MGR_TOOL.finder"}, {"row": "MGR_TOOL.desk_report"}, {"row": "ANALYST.wallclock"},
+    {"row": "ANALYST.tower"},
     {"launcher": "oc_optimizer.fleet"}, {"launcher": "oc_view.answer"},
     {"launcher": "memory.claim-writer"}, {"role": "engine-daily"}, {"role": "background helper"},
 ])

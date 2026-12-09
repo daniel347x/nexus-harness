@@ -114,6 +114,7 @@ def _program_data(view):
               "since": current.get("since"), "page": current.get("page"),
               "turn_live": None if reading.tenure is None or ph == "unknown" else ph in session_card.LIVE_PHASES}
     return {"program": view.handle, "name": view.name, "kind": view.kind, "status": view.status,
+            "version": view.version,
             "paused": bool((view.pause or {}).get("in_force")), "holder": holder,
             "lifecycle": dict(view.lifecycle) if isinstance(view.lifecycle, dict) else {},
             "pause": dict(view.pause) if isinstance(view.pause, dict) else {},
@@ -127,7 +128,7 @@ def _program_data(view):
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,
 #   kind=ast,
-#   comment=Read-only questions over Meta facts, SQLite allocator policy and declaration-driven authority. Preserve live lifecycle filters, pure queue health and the sole conversation reader; program details add accepted work and clock passes. Unread allocator coverage is explicit and Store.reader never migrates.,
+#   comment=Read-only questions over Meta facts, SQLite allocator policy and declaration-driven authority. Program detail and listings share lifecycle pause revision and execution projections; details add accepted work and clock passes. Unread allocator coverage is explicit and Store.reader never migrates.,
 # ]
 class Room:
     """One answer shape for existing facts, with no writer, migration or resident machinery."""

@@ -97,7 +97,11 @@ true, `data.ok` is false, and `room holds` exits 0); mutation owners require bot
 levels to authorize the effect. Unknown authority exits 5, never a fabricated
 handover. The OpenCode plugin calls the canonical `oc.sh room holds` launcher
 with a 5 s bound, not duplicate SQL. Claude and Neon call the same Python Room
-authority in process. Self-resume checks the old caller before binding a successor.
+authority in process. CLI identity is read through Room.me or an explicit session;
+when the store cannot open and no Conductor identity is known, an unclassified caller
+passes through rather than locking out Managers, workers or operators. A known
+Conductor's false or unreadable hold always exits 5. Its own bound program supplies
+the hold scope, including new-root creation and self-resume before successor binding.
 
 ## Send admission and delivery across the three runtimes
 

@@ -2,10 +2,10 @@
 subscription names choose by room before a start, while --model preserves a deliberate pool unless closed.
 Company-facing and non-DeepSeek choices remain unchanged. A worker start (`oc.sh seat quick`, [ap:9DRRZU]) reads the
 same closed set once: its warning names a closed family and never recommends one, and a DeepSeek pool its program
-closes moves by room to another open pool, or nothing starts. The engine's admission reads
-the same live closed set: a worker on a closed family is refused, a helper steps down, and a recorded line it cannot
-read fails the commitment, named (inside a keeper pass, a Workflowy that does not answer that line, the status page or
-the program's policy decides nothing)."""
+closes moves by room to another open pool, or nothing starts. The engine's admission reads the same live closed set
+from Room.allocator: a worker on a closed family is refused, a helper steps down, and an allocator authority it cannot
+read fails the commitment, named (inside a keeper pass, a Workflowy that does not answer the status page decides
+nothing)."""
 import json
 import re
 import threading
@@ -13,7 +13,6 @@ import time
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
 import oc_common
 import oc_posture
@@ -31,8 +30,6 @@ LADDERS = {"helpers": {     # the seat ladders page's helpers ladder, as it read
     "last_resort": ["luna6-high", "sol61-low"],
     "company_facing": {"preferred": ["haiku55-max"], "acceptable": ["sol61-medium"]}}}
 FAMILIES = posture.call_families()
-LINE = ("🎛️ ALLOCATOR · run · Manager memory built overnight [ap:31RYU5] · closed: go · seats: helper ds41ollama-flash · "
-        "why: Go is closed: at its monthly wall · look 2026-12-02 20:55 UTC")
 
 
 # ---------------------------------------------------------------------------------------------- what a line closes
@@ -45,118 +42,42 @@ def test_a_closed_value_names_its_families_in_any_form(value, families):
     assert posture.family_words(value) == families
 
 
-def test_the_recorded_line_closes_its_closed_list_else_its_last_lines_closed_field():
-    assert posture.line_closed({"closed": ["go"], "last_line": LINE.replace("closed: go", "closed: claude")}) == {"go"}
-    assert posture.line_closed({"closed": None, "last_line": LINE}) == {"go"}
-    assert posture.line_closed({"last_line": LINE}) == {"go"}
-    assert posture.line_closed({"last_line": LINE.replace("closed: go", "closed: go, glm")}) == {"go", "glm"}
-    assert posture.line_closed({"closed": [], "last_line": LINE}) == set()       # the recorded list wins, even empty
-    assert posture.line_closed({"last_line": LINE.replace(" · closed: go", "")}) == set()   # `why: … closed:` is no field
-    assert posture.line_closed({"set_aside": ["20:00 · Manager · closed: claude"]}) == set()
-    assert posture.line_closed(None) == set()
-
-
-def test_the_families_closed_are_the_union_of_the_look_and_the_recorded_line(tmp_path, monkeypatch):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    (tmp_path / "state.json").write_text(json.dumps({"programs": {PROG: {"rule": {
-        "hard": ["claude:personal"], "closed_routes": {"zai:main": {"reason": "hard_cap"}}}}}}), encoding="utf-8")
-    closure = posture.closed_families(PROG, recorded=lambda p: [("ConductorState [ap:ST]", {"closed": ["go", "claude"]})])
-    assert closure.families == {"claude", "glm", "go"} and closure.warning is None
-    assert closure.where["claude"] == ["the allocator's look", "ConductorState [ap:ST]"]
-    assert closure.where["go"] == ["ConductorState [ap:ST]"]
-
-
-def test_no_look_and_an_unreadable_line_close_nothing_and_say_why(tmp_path, monkeypatch):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))              # no state.json: the retired loop's look
-
-    def timed_out(program):
-        raise TimeoutError("no reply within 10s")
-    closure = posture.closed_families(PROG, recorded=timed_out)
-    assert closure.families == frozenset()
-    assert closure.warning == f"{PROG}'s allocator line in force could not be read (no reply within 10s)"
-
-
-class FakeWorkflowy:
-    def __init__(self, notes, reads):
-        self.notes, self.reads = notes, reads
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def read_note(self, handle):
-        self.reads.append(handle)
-        return "name", self.notes[handle]
-
-
-ROOT = '```yaml\nprogram_interface:\n  state: "[ap:ST]"\n  schema_version: 1\n```\n'
-STATE = ('```yaml\nconductor_state:\n  version: 3\n  allocator: {state: running, closed: [go], last_line: "old", '
-         'set_aside: ["20:00 · Manager · closed: claude"]}\n```\n')
-QUICK_ROOT = ('```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: running\n  allocator: {last_line: "'
-              + LINE + '"}\n```\n')
-
-
-class Unanswered(FakeWorkflowy):
-    """A Workflowy that does not answer in time: every read fails as the bounded read's timeout does."""
-
-    async def read_note(self, handle):
-        self.reads.append(handle)
-        raise TimeoutError("no reply within 10s")
+def test_the_closed_families_are_the_union_of_policy_and_the_allocator_looks(allocator):
+    allocator.set_policy(PROG, closed_families=["go"], source="seed", updated_by="fixture")
+    allocator.record_look("*", hard_accounts=["chatgpt:personal"],
+                          closed_routes={"opencode-go:default": {}}, watch_accounts=[], look_at=2)
+    allocator.record_look(PROG, hard_accounts=["opencode-go:main"],
+                          closed_routes={"zai:default": {"reason": "wall"}}, watch_accounts=[], look_at=3)
+    closure = posture.closed_families(PROG)
+    assert closure.families == {"chatgpt", "glm", "go"}
+    assert closure.where["go"] == ["policy", "look:*", "look:program:" + PROG]
+    assert closure.where["chatgpt"] == ["look:*"]
+    assert closure.where["glm"] == ["look:program:" + PROG]
 
 
 REAL_CLOSED = posture.closed_families          # before the start fixture replaces it
-LADDERS_NOTE = "```yaml\n" + yaml.safe_dump({"seat_ladders": LADDERS}, sort_keys=False) + "```\n"
-REOPENED = STATE.replace("closed: [go]", "closed: []")
 
 
-def test_a_failed_read_binds_a_helper_to_the_line_as_last_read_live(tmp_path, monkeypatch):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy({PROG: ROOT, "[ap:ST]": STATE}, []))
-    posture.recorded_blocks(PROG)                                             # an earlier start read the line live
+@pytest.fixture
+def allocator(tmp_path, monkeypatch):
+    """An isolated Allocator writer whose committed policy and look rows each closed_families read sees through a
+    fresh Room over a backup (the production read closes its store). No test reaches the live engine store or a
+    Workflowy closure record."""
+    from engine.alloc import Allocator
+    from engine.room import Room
+    from engine.store import Store
 
-    def timed_out(program):
-        raise TimeoutError("no reply within 10s")
-    helper = REAL_CLOSED(PROG, recorded=timed_out, last_known=True)
-    assert helper.families == {"go"}
-    (source,) = helper.where["go"]
-    assert source.startswith("ConductorState [ap:ST], as last read ") and source.endswith(" UTC")
-    assert helper.warning.startswith(f"{PROG}'s allocator line in force could not be read (no reply within 10s); "
-                                     "its line as last read live, ")
-    worker = REAL_CLOSED(PROG, recorded=timed_out)                            # Desk-213: a worker's stays as it was
-    assert worker.families == frozenset()
-    assert worker.warning == f"{PROG}'s allocator line in force could not be read (no reply within 10s)"
-    never = REAL_CLOSED("[ap:OTHER]", recorded=timed_out, last_known=True)    # never read here: closes nothing, named
-    assert never.families == frozenset()
-    assert never.warning == "[ap:OTHER]'s allocator line in force could not be read (no reply within 10s)"
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy({PROG: ROOT, "[ap:ST]": REOPENED}, []))
-    posture.recorded_blocks(PROG)                                             # the line reopens go, read live
-    assert REAL_CLOSED(PROG, recorded=timed_out, last_known=True).families == frozenset()
+    store = Store.memory()
+    writer = Allocator(store)
 
+    def open_room(cls):
+        path = tmp_path / "allocator.db"
+        store.backup(path)
+        return cls(Store.reader(path))
 
-def test_a_failed_ladder_read_uses_the_ladders_page_as_last_read_live(tmp_path, monkeypatch):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))                   # no statements.json: no compile's copy
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy({"[ap:UM3CSW]": LADDERS_NOTE}, []))
-    live, source = posture._read_ladders_block()
-    assert source == "[ap:UM3CSW]" and live["seat_ladders"] == LADDERS
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: Unanswered({}, []))
-    kept, source = posture._read_ladders_block()
-    assert kept == live and source.startswith("[ap:UM3CSW] (as last read live ") and source.endswith(" UTC)")
-
-
-def test_the_line_in_force_is_read_from_the_root_then_its_conductor_state(monkeypatch):
-    reads = []
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy({PROG: ROOT, "[ap:ST]": STATE}, reads))
-    blocks = posture.recorded_blocks(PROG)
-    assert reads == [PROG, "[ap:ST]"] and [where for where, _ in blocks] == ["ConductorState [ap:ST]"]
-    assert posture.line_closed(blocks[0][1]) == {"go"}                        # set_aside never counts
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy({PROG: QUICK_ROOT}, reads))
-    (where, block), = posture.recorded_blocks(PROG)                           # a quick program: quick_state.allocator
-    assert where == f"{PROG} quick_state" and posture.line_closed(block) == {"go"}
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy({PROG: "no records here"}, reads))
-    with pytest.raises(ValueError, match="no quick_state and no ConductorState"):
-        posture.recorded_blocks(PROG)
+    monkeypatch.setattr(Room, "open", classmethod(open_room))
+    monkeypatch.setattr(posture, "neon_validation_closed", lambda: None)
+    return writer
 
 
 # ---------------------------------------------------------------------------------------------- the step-down
@@ -348,35 +269,11 @@ def test_a_worker_is_never_retargeted(start, capsys):
     assert start["reads"] == [] and "🎛️" not in capsys.readouterr().out   # no closed-family read for a worker
 
 
-def test_an_unreadable_line_with_no_earlier_reading_still_takes_the_by_room_choice(start, capsys):
+def test_an_unreadable_closure_refuses_the_helper_start(start):
     start["closure"] = posture.Closure(warning=f"{PROG}'s allocator line in force could not be read (no reply within 10s)")
-    start["bands"].update(go="wall", ollama="on line", cmdcode="cold", opendesign="hot")
-    oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
-    assert start["created"][0]["agent"] == "quick-ds41cmdcode-flash"
-    assert start["how"] == [{"last_known": True}]                             # a helper binds the line as last read
-    lines = [line for line in capsys.readouterr().out.splitlines() if "🎛️" in line]
-    assert len(lines) == 1 and lines[0].startswith("⚠️🎛️ this helper starts on quick-ds41cmdcode-flash (cmdcode cold)")
-    assert lines[0].endswith(f"; {PROG}'s allocator line in force could not be read (no reply within 10s).")
-
-
-def test_a_slow_read_never_starts_a_helper_on_a_family_its_line_closes(start, monkeypatch, tmp_path, capsys):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    monkeypatch.setattr(posture, "closed_families", REAL_CLOSED)
-    monkeypatch.setattr(posture, "read_ladders", posture._DEFAULT_READ_LADDERS)
-    notes = {PROG: ROOT, "[ap:ST]": STATE, "[ap:UM3CSW]": LADDERS_NOTE}
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: FakeWorkflowy(notes, []))
-    posture.recorded_blocks(PROG)                                             # earlier starts read both live
-    posture._read_ladders_block()
-    reads = []
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", lambda: Unanswered({}, reads))   # now Workflowy does not answer
-    oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
-    assert start["created"][0]["agent"] == "quick-ds41ollama-flash"
-    assert reads == [PROG, "[ap:UM3CSW]"]                                     # each read tried once, bounded
-    lines = [line for line in capsys.readouterr().out.splitlines() if "🎛️" in line]
-    assert len(lines) == 1
-    assert lines[0].startswith(f"⚠️🎛️ {PROG}'s allocator line closes go (ConductorState [ap:ST], as last read ")
-    assert "this helper starts on quick-ds41ollama-flash (ollama cold)" in lines[0]
-    assert "on the helpers ladder [ap:UM3CSW] (as last read live " in lines[0]
+    with pytest.raises(SystemExit, match="no helper seat is started"):
+        oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", parent_seat="ses_lead")
+    assert start["created"] == [] and start["claude"] == []
 
 
 @pytest.mark.parametrize("how", [{"parent_seat": "ses_lead"}, {"helper": True}])
@@ -455,11 +352,11 @@ def test_a_company_facing_request_cannot_be_moved_into_a_chinese_pool(start):
     assert start["claude"][0]["agent"] == "quick-haiku55-max"
 
 
-def test_a_company_facing_request_keeps_its_exclusion_when_the_line_is_unreadable(start):
+def test_a_company_facing_request_refuses_an_unreadable_closure(start):
     start["closure"] = posture.Closure(warning="the allocator line could not be read")
-    sid = oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", helper=True, program="[ap:SWSMP1]")
-    assert sid.startswith("cc-") and start["created"] == []
-    assert start["claude"][0]["agent"] == "quick-haiku55-max"
+    with pytest.raises(SystemExit, match="no helper seat is started"):
+        oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", helper=True, program="[ap:SWSMP1]")
+    assert start["created"] == [] and start["claude"] == []
 
 
 @pytest.mark.parametrize("role,expected", [("helper", "ds41cmdcode-flash"), ("lead", "ds41go-flash")])
@@ -629,14 +526,22 @@ def test_a_closed_non_deepseek_worker_starts_as_asked_with_its_closure_named(sta
 
 
 @pytest.mark.parametrize("agent", ["quick-ds41go-flash", "quick-opus55-max"])
-def test_an_unreadable_line_warns_once_and_starts_the_worker_as_asked(start, worker, capsys, agent):
+def test_an_unreadable_closure_refuses_the_worker_start(start, worker, agent):
     start["closure"] = posture.Closure(warning=f"{PROG}'s allocator line in force could not be read "
                                                "(no reply within 10s)")
-    worker(agent)
-    assert launched(start) == agent
-    warnings = [line for line in capsys.readouterr().out.splitlines() if "could not be read" in line]
-    assert warnings == [f"⚠️🎛️ {PROG}'s allocator line in force could not be read (no reply within 10s): "
-                        f"{agent} starts as asked."]
+    with pytest.raises(SystemExit, match="no worker seat is started"):
+        worker(agent)
+    assert start["created"] == [] and start["claude"] == []
+
+
+def test_an_unreadable_room_authority_refuses_the_worker_start(start, worker, monkeypatch):
+    from engine.room import Room
+
+    monkeypatch.setattr(posture, "closed_families", REAL_CLOSED)
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: (_ for _ in ()).throw(OSError("fixture unreadable"))))
+    with pytest.raises(SystemExit, match="allocator authority unreadable.*nothing started"):
+        worker("quick-ds41go-flash")
+    assert start["created"] == [] and start["claude"] == []
 
 
 def test_a_worker_without_a_program_reads_no_closure(start, worker):
@@ -891,12 +796,12 @@ def test_followup_hot_non_closed_worker_starts_as_asked_with_warning(start, role
     assert "reads HOT on the allocator's posture" in out and "Starting as asked" in out
 
 
-def test_followup_unreadable_closure_warns_and_starts_as_asked(start, role_worker, capsys):
+def test_followup_unreadable_closure_refuses_the_worker_start(start, role_worker):
     role_worker["note"] = "dispatch:\n  role: IMPLEMENTER\n"
     start["closure"] = posture.Closure(warning=f"{PROG}'s allocator line in force could not be read (timeout)")
-    assert role_worker["run"]("quick-opus55-max") == 0
-    assert started_agent(start) == "quick-opus55-max"
-    assert "could not be read (timeout): quick-opus55-max starts as asked." in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="no worker seat is started"):
+        role_worker["run"]("quick-opus55-max")
+    assert start["created"] == [] and start["claude"] == []
 
 
 @pytest.mark.parametrize("note,row", [
@@ -1033,41 +938,22 @@ class Records(Daemon):
         return {"content": [{"type": "text", "text": text}]}
 
 
-def conductor_state(closed) -> str:
-    """A ConductorState note recording the allocator line in force: its ``closed:`` list."""
-    return f"```yaml\nconductor_state:\n  version: 3\n  allocator: {{state: running, closed: {json.dumps(closed)}}}\n```\n"
-
-
 @pytest.fixture
-def admit(tmp_path, monkeypatch):
-    """admission.read with its live closed-set read whole, against the synthetic daemon holding the program's root
-    (naming ConductorState [ap:ST], which closes nothing until a test says) and no look (no state.json: the retired
-    loop); the status page, bands, ladder and lines faked."""
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    monkeypatch.setattr(admission, "_note", lambda handle: "")
+def admit(allocator, monkeypatch):
+    """admission.read against the isolated Allocator authority; the status page answers with no entry, and the bands,
+    ladder, line cap and running count are faked. No Workflowy closure record is read."""
+    notes = []
+    monkeypatch.setattr(admission, "_note", lambda handle: notes.append(handle) or "")
     monkeypatch.setattr(oc_posture, "parse_queue", lambda note: {"entries": []})
     monkeypatch.setattr(posture, "read_bands", lambda: ({"go": "wall", "ollama": "cold"}, "21:00 UTC", None))
     monkeypatch.setattr(posture, "read_ladders", lambda: (LADDERS, "[ap:UM3CSW]"))
-    monkeypatch.setattr(admission, "_lines", lambda program, rule: (2, ["implementer"]))
+    monkeypatch.setattr(admission, "_lines", lambda program, closure: (2, ["implementer"]))
     monkeypatch.setattr(admission, "_running", lambda program, roles: 0)
-    monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
-    daemon = Records({PROG: ROOT, "[ap:ST]": conductor_state([])})
-    earlier = set(threading.enumerate())
-    with serving(daemon) as url:
-        monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
-        monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
-        try:
-            yield daemon
-        finally:
-            # run_bounded deliberately leaves a timed-out HTTP read finishing on its daemon thread.
-            # Finish this fixture's reads against THIS server before the next fixture changes _mcp_url;
-            # otherwise a late retry reads the next daemon's root and state and corrupts its exact read ledger.
-            daemon.mode = "ok"
-            daemon.release.set()
-            for thread in set(threading.enumerate()) - earlier:
-                if thread.name == "workflowy-bounded":
-                    thread.join(timeout=6)
-                    assert not thread.is_alive(), "the fixture's bounded Workflowy read did not finish"
+    return SimpleNamespace(writer=allocator, notes=notes)
+
+
+def close_go(admit):
+    admit.writer.set_policy(PROG, closed_families=["go"], source="seed", updated_by="fixture")
 
 
 def commitment(*flags, agent="quick-ds41go-flash"):
@@ -1076,30 +962,29 @@ def commitment(*flags, agent="quick-ds41go-flash"):
 
 
 OPEN = "0 of 2 implementer line(s) in use · ollama cold"
-ON_GO = f"the allocator has go closed for {PROG} (ConductorState [ap:ST])"
+ON_GO = f"the allocator has go closed for {PROG} (policy)"
 DEADLINE = 2.0
 
 
-def test_admission_refuses_a_worker_on_a_family_the_recorded_line_closes_with_no_look(admit, tmp_path):
-    admit.notes["[ap:ST]"] = conductor_state(["go"])
-    assert not (tmp_path / "state.json").exists()
+def test_admission_refuses_a_worker_on_a_family_the_policy_closes(admit):
+    close_go(admit)
     assert admission.read(commitment()) == (False, ON_GO)
-    assert admit.reads == [PROG, "[ap:ST]"]                                    # the root, then its ConductorState, live
+    assert admit.notes == [oc_posture.QUEUE_PAGE]              # closures came from the allocator, never a Workflowy read
 
 
 def test_admission_lets_a_worker_on_an_open_family_through(admit):
-    admit.notes["[ap:ST]"] = conductor_state(["go"])
+    close_go(admit)
     assert admission.read(commitment(agent="quick-ds41ollama-flash")) == (True, OPEN)
 
 
 @pytest.mark.parametrize("flags", [("--helper",), ("--parent-seat", "ses_lead"), ("--parent-seat=ses_lead",)])
 def test_admission_steps_a_helper_commitment_down_instead(admit, flags):
-    admit.notes["[ap:ST]"] = conductor_state(["go"])
+    close_go(admit)
     assert admission.read(commitment(*flags)) == (
         True, f"{OPEN} · the helper steps down from quick-ds41go-flash to quick-ds41ollama-flash ({ON_GO})")
 
 
-def test_admission_moves_a_wall_helper_even_before_an_allocator_line_closes_it(admit):
+def test_admission_moves_a_wall_helper_even_before_the_policy_closes_it(admit):
     assert admission.read(commitment("--helper")) == (
         True, f"{OPEN} · the helper chooses by room from quick-ds41go-flash to quick-ds41ollama-flash")
 
@@ -1119,70 +1004,62 @@ def test_a_fixed_pool_commitment_is_not_silently_retargeted(admit, flags):
     assert admission.read(commitment("--helper", *flags)) == (False, "go is at its wall (21:00 UTC)")
 
 
-def test_admission_still_counts_the_allocators_look_where_one_has_run(admit, tmp_path):
-    (tmp_path / "state.json").write_text(json.dumps({"programs": {PROG: {"rule": {"hard": ["opencode-go:main"]}}}}),
-                                         encoding="utf-8")
-    assert admission.read(commitment()) == (False, f"the allocator has go closed for {PROG} (the allocator's look)")
+def test_admission_counts_the_allocators_recorded_look_closures(admit):
+    admit.writer.record_look(PROG, hard_accounts=["opencode-go:main"], closed_routes={}, watch_accounts=[], look_at=3)
+    assert admission.read(commitment()) == (False, f"the allocator has go closed for {PROG} (look:program:{PROG})")
 
 
 def test_admission_names_a_helper_commitment_with_no_open_rung(admit):
-    admit.notes["[ap:ST]"] = conductor_state(sorted(set(FAMILIES.values())))
+    admit.writer.set_policy(PROG, closed_families=sorted(set(FAMILIES.values())), source="seed", updated_by="fixture")
     ok, found = admission.read(commitment("--helper"))
     assert not ok and found.endswith("no rung of the helpers ladder is on an open family: no helper seat to start")
 
 
-def test_a_missing_state_json_alone_is_no_failure(admit, tmp_path):
-    assert not (tmp_path / "state.json").exists()                              # the retired loop: no look at all
+def test_a_program_without_a_policy_row_reads_the_empty_allocator_closure(admit, tmp_path):
+    # The allocator's tables exist (the fixture's Allocator), and no policy or look closes anything. A malformed
+    # retired state file is not read at all: closures are Room's alone.
+    (tmp_path / "state.json").write_text("not JSON", encoding="utf-8")
     assert admission.read(commitment(agent="quick-ds41ollama-flash")) == (True, OPEN)
-    admit.notes["[ap:ST]"] = "```yaml\nconductor_state:\n  version: 3\n```\n"   # read, and it records no line
-    assert admission.read(commitment(agent="quick-ds41ollama-flash")) == (True, OPEN)
+    assert admit.notes == [oc_posture.QUEUE_PAGE]
 
 
-@pytest.mark.parametrize("notes,why", [
-    ({PROG: "no records here"}, f"{PROG}'s root names no quick_state and no ConductorState"),
-    ({PROG: ROOT, "[ap:ST]": "no state here"}, "its ConductorState [ap:ST] does not parse"),
-    ({PROG: ROOT}, "[ap:ST] is not a node"),
-])
 @pytest.mark.parametrize("agent,flags", [("quick-ds41ollama-flash", ()), ("quick-ds41go-flash", ("--helper",))])
-def test_an_unreadable_recorded_line_fails_the_commitment_named_never_closed_to_nothing(admit, notes, why, agent, flags):
+def test_unreadable_allocator_authority_fails_the_commitment_named(admit, monkeypatch, agent, flags):
     """Read as closed to nothing, the open worker would pass and the helper would start as asked: each fails instead."""
-    admit.notes.clear()
-    admit.notes.update(notes)
+    from engine.room import Room
+
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: (_ for _ in ()).throw(OSError("fixture unreadable"))))
     ok, found = admission.read(commitment(*flags, agent=agent))
-    assert not ok and found.startswith(f"{PROG}'s allocator line in force could not be read (") and why in found
+    assert not ok and found.startswith("allocator authority unreadable: ") and "fixture unreadable" in found
 
 
-def test_inside_a_keeper_pass_a_recorded_line_workflowy_does_not_answer_decides_nothing(admit, monkeypatch):
-    """checks.run's contract: a read that met the pass's deadline decides nothing (the commitment is matched again next
-    pass, never failed on it). The line is read under the pass's own deadline, never cut at recorded_blocks' bound,
-    held below it here as 10 s is below the keeper's 25 s; outside a pass the same silence is doubt: it fails, named."""
-    monkeypatch.setattr(posture, "CLOSED_READ_S", 1.0)
-    admit.notes["[ap:ST]"] = conductor_state(["go"])
-    ctx = checks.Ctx(None, None, 0.0, commitment=commitment())
-    with I.pass_deadline(I.PassDeadline(DEADLINE)):                            # answered: the refusal is a decision
-        assert checks.run(["admission"], ctx) == ("admission", checks.Check(False, ON_GO))
-    admit.mode = "hang"                                                       # Workflowy stops answering
-    reach = I.PassDeadline(DEADLINE)
-    with I.pass_deadline(reach):
-        with pytest.raises(I.WorkflowyUnreachable, match="the check admission could not reach Workflowy"):
-            checks.run(["admission"], ctx)
-    assert reach.first == f"no answer to node read within {DEADLINE:g} s"
-    assert checks.run(["admission"], ctx) == ("admission", checks.Check(
-        False, f"{PROG}'s allocator line in force could not be read (no reply within 1s)"))
-
-
-NOTE, LINES, BOUND = admission._note, admission._lines, admission.READ_SECONDS   # the real ones, before admit fakes them
+NOTE, BOUND = admission._note, admission.READ_SECONDS   # the real ones, before admit fakes them
 
 
 @pytest.fixture
 def pages(admit, monkeypatch):
-    """admit with admission's own note reader real (the status page, the program's policy: its client and run_bounded's
-    thread, against the synthetic daemon, which now holds the status page) and READ_SECONDS held below the pass's
-    deadline, as 20 s is below the keeper's 25 s."""
+    """admit with admission's own status-page reader real (its client and run_bounded's thread, against a synthetic
+    daemon) and READ_SECONDS held below the pass's deadline, as 20 s is below the keeper's 25 s."""
     monkeypatch.setattr(admission, "_note", NOTE)
     monkeypatch.setattr(admission, "READ_SECONDS", 1.0)
-    admit.notes[oc_posture.QUEUE_PAGE] = "the allocator's status page"
-    return admit
+    daemon = Records({oc_posture.QUEUE_PAGE: "the allocator's status page"})
+    earlier = set(threading.enumerate())
+    with serving(daemon) as url:
+        monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
+        monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
+        monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
+        try:
+            yield daemon
+        finally:
+            # run_bounded deliberately leaves a timed-out HTTP read finishing on its daemon thread.
+            # Finish this fixture's reads against THIS server before the next fixture changes _mcp_url;
+            # otherwise a late retry reads the next daemon's root and state and corrupts its exact read ledger.
+            daemon.mode = "ok"
+            daemon.release.set()
+            for thread in set(threading.enumerate()) - earlier:
+                if thread.name == "workflowy-bounded":
+                    thread.join(timeout=6)
+                    assert not thread.is_alive(), "the fixture's bounded Workflowy read did not finish"
 
 
 def test_inside_a_keeper_pass_a_status_page_workflowy_does_not_answer_decides_nothing(pages):
@@ -1193,7 +1070,7 @@ def test_inside_a_keeper_pass_a_status_page_workflowy_does_not_answer_decides_no
     ctx = checks.Ctx(None, None, 0.0, commitment=commitment(agent="quick-ds41ollama-flash"))
     with I.pass_deadline(I.PassDeadline(DEADLINE)):                            # answered: the commitment is decided
         assert checks.run(["admission"], ctx) == (None, checks.Check(True, OPEN))
-    assert pages.reads == [oc_posture.QUEUE_PAGE, PROG, "[ap:ST]"]             # the status page first, live
+    assert pages.reads == [oc_posture.QUEUE_PAGE]                              # the status page, once, live
     pages.mode = "hang"                                                       # Workflowy stops answering
     reach = I.PassDeadline(DEADLINE)
     with I.pass_deadline(reach):
@@ -1205,19 +1082,3 @@ def test_inside_a_keeper_pass_a_status_page_workflowy_does_not_answer_decides_no
     assert (reach.first, reach.misses) == (f"no answer to node read within {DEADLINE:g} s", 1)   # the status page's
     assert checks.run(["admission"], ctx) == ("admission", checks.Check(
         False, "the allocator's status page could not be read (no reply within 1s)"))
-
-
-def test_inside_a_keeper_pass_the_policy_read_waits_for_the_pass_too(pages):
-    """The program's policy (its lines, where no look decided them) is read by the same reader: inside a pass under the
-    pass's own deadline, its miss; outside one under READ_SECONDS."""
-    pages.notes[PROG] = ROOT + "```yaml\npolicy:\n  hold_lines: 3\n```\n"
-    with I.pass_deadline(I.PassDeadline(DEADLINE)):                            # answered: its policy's lines
-        assert LINES(PROG, {}) == (3, [])
-    pages.mode = "hang"
-    reach = I.PassDeadline(DEADLINE)
-    with I.pass_deadline(reach):
-        with pytest.raises(I.WorkflowyUnreachable, match=f"no answer to node read within {DEADLINE:g} s"):
-            LINES(PROG, {})
-    assert reach.first == f"no answer to node read within {DEADLINE:g} s"
-    with pytest.raises(TimeoutError, match="no reply within 1s"):
-        LINES(PROG, {})
