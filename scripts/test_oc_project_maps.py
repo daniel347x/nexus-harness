@@ -354,7 +354,7 @@ def test_quick_program_infers_before_writes_records_maps_and_passes_fresh_route(
         assert len(config_calls) == (0 if omit else 1)
         return "[ap:ROOT01]", "root-uuid", "[ap:JOB001]"
 
-    async def write(root, note, *args):
+    async def write(root, note, *args, **kwargs):
         notes.append(note)
         return True
 
