@@ -577,3 +577,136 @@ def test_native_receipt_unknown_state_or_missing_exact_body_is_uncertain_not_an_
     exact = {"execution_id": AGY, "message_uuid": mid, "original": "Exact words", "submitted": "Exact words"}
     assert _agy_native({**exact, "status": "unknown"}, AGY, mid).state == "uncertain"
     assert _agy_native({"execution_id": AGY, "message_uuid": mid, "consumed": True}, AGY, mid).state == "uncertain"
+
+
+@pytest.mark.parametrize("code", [200, 204, 404, 503])
+def test_w1_g_shell_delete_uses_the_measured_location_and_typed_status(monkeypatch, code):
+    calls = []
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return code, None
+    monkeypatch.setattr(oc_client, "oc_request", request)
+    result = oc_client.oc_delete_shell("sh_exact", "/home/a directory", timeout=3)
+    assert calls == [("DELETE", "/api/shell/sh_exact?location%5Bdirectory%5D=%2Fhome%2Fa+directory", {"timeout": 3})]
+    assert result["ok"] is (code != 503)
+    if code == 404:
+        assert result["already_absent"] is True and result["deleted"] is False
+    elif code in (200, 204):
+        assert result["deleted"] is True
+    else:
+        assert "HTTP 503" in result["error"]
+
+
+def test_w1_g_retirement_deletes_only_owned_shells_and_preserves_the_calling_tree(monkeypatch):
+    import engine.door as module
+    monkeypatch.delenv("OC_ENGINE_SENDS", raising=False)
+    monkeypatch.setattr(module, "calling_ancestry", lambda pid=None: (500, 400) if pid is None else (pid,))
+    shells = [
+        {"id": "sh_wait", "pid": 200, "status": "running", "metadata": {"sessionID": OPENCODE}},
+        {"id": "sh_self", "pid": 400, "status": "running", "metadata": {"sessionID": OPENCODE}},
+        {"id": "sh_foreign", "pid": 900, "status": "running", "metadata": {"sessionID": "ses_someone_else"}},
+    ]
+    active, actions = {OPENCODE: {}}, []
+    def get(path, timeout=20):
+        assert timeout > 0
+        if path == "/api/debug/location":
+            return [{"directory": "/loaded folder"}]
+        if path.startswith("/api/shell?"):
+            return list(shells)
+        if path == "/api/session/active":
+            return dict(active)
+        if path.endswith("/inbox"):
+            return []
+        raise AssertionError(path)
+    def request(method, path, **kwargs):
+        actions.append((method, path))
+        if method == "DELETE":
+            sid = path.split("/api/shell/", 1)[1].split("?", 1)[0]
+            shells[:] = [s for s in shells if s["id"] != sid]
+            return 204, None
+        assert path == f"/api/session/{OPENCODE}/interrupt"
+        active.pop(OPENCODE, None)
+        return 200, {}
+    monkeypatch.setattr(oc_client, "oc_get", get)
+    monkeypatch.setattr(oc_client, "oc_request", request)
+    door = Door(Store.memory())
+    first = door.retire_session(OPENCODE, exclude_pids=(400,))
+    assert first["ok"] and first["deleted_shells"] == ["sh_wait"] and first["excluded_shells"] == ["sh_self"]
+    assert first["remaining_shells"] == ["sh_self"] and first["interrupted"] is False
+    assert all("sh_foreign" not in path and "sh_self" not in path for method, path in actions)
+    assert actions[0] == ("DELETE", "/api/shell/sh_wait?location%5Bdirectory%5D=%2Floaded+folder")
+    # The caller exits; the level-triggered next retirement may now interrupt a zombie wake.
+    shells[:] = [s for s in shells if s["id"] != "sh_self"]
+    second = door.close_session(OPENCODE, generation=0, close_id=f"close:{OPENCODE}:0",
+                                mode="handover", decider={"kind": "keeper", "ref": "handover", "attested": True})
+    assert second["status"] == "already_absent" and second["absence_proved"] is True
+    assert second["release"]["outstanding"] == [] and second["release"]["released_at"] is not None
+    assert shells[0]["id"] == "sh_foreign" and ("POST", f"/api/session/{OPENCODE}/interrupt") in actions
+
+
+def test_w1_g_unread_shell_registry_never_certifies_retirement(monkeypatch):
+    import engine.door as module
+    monkeypatch.delenv("OC_ENGINE_SENDS", raising=False)
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("registry unavailable")
+    monkeypatch.setattr(oc_client, "oc_running_shells", unavailable)
+    door = Door(Store.memory())
+    result = door.close_session(OPENCODE, generation=0, close_id=f"close:{OPENCODE}:0", mode="handover", decider={})
+    assert result["status"] == "host_unreachable" and not result["ok"] and "unavailable" in result["error"]
+
+
+@pytest.mark.parametrize("sid", [CLAUDE, AGY])
+def test_w1_g_close_transport_preserves_the_frozen_wire_and_identity(monkeypatch, sid):
+    import engine.door as module
+    calls = []
+    def host(method, **params):
+        calls.append((method, params))
+        return {"ok": False, "status": "preempted", "code": "close_preempted:pending_input",
+                "close_id": params["close_id"], "generation": params["generation"], "absence_proved": False,
+                "finished_by": None, "exited_at": None, "release": None}
+    monkeypatch.setattr(module, "_host_lifecycle", host)
+    door = Door(Store.memory(), {"claude": module.ClaudeAdapter(), "antigravity": module.AgyAdapter()})
+    told = {"kind": "dan", "ref": "fixture", "attested": False}
+    result = door.close_session(sid, generation=3, close_id=f"close:{sid}:3", mode="force", decider=told)
+    assert calls == [("close_session", {"execution_id": sid, "generation": 3, "close_id": f"close:{sid}:3",
+                                       "mode": "force", "decider": told, "timeout": 10.0})]
+    assert result["status"] == "preempted" and result["code"] == "close_preempted:pending_input"
+
+
+def test_w1_g_seed_is_a_separate_claude_request_and_future_returns_without_waiting(monkeypatch):
+    import threading
+    import engine.door as module
+    calls = []
+    monkeypatch.setattr(module, "_host_lifecycle",
+                        lambda method, **params: calls.append((method, params)) or {"ok": True, "status": "queued"})
+    door = Door(Store.memory(), {"claude": module.ClaudeAdapter()})
+    assert door.seed_readback(CLAUDE, generation=4)["status"] == "queued"
+    assert door.seed_readback(AGY, generation=4)["status"] == "error"
+    assert calls == [("seed_readback", {"execution_id": CLAUDE, "generation": 4, "timeout": 10.0})]
+    entered, release = threading.Event(), threading.Event()
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(2)
+        return {"status": "admitted"}
+    monkeypatch.setattr(door, "close_session", blocked)
+    try:
+        future = door.begin_close(CLAUDE, generation=4, close_id="fixture", mode="operator", decider={})
+        assert entered.wait(1) and not future.done()
+    finally:
+        release.set()
+        door._lifecycle_pool.shutdown(wait=True)
+    assert future.result()["status"] == "admitted"
+
+
+def test_w1_g_fresh_opencode_pending_input_preempts_before_shell_deletion(monkeypatch):
+    monkeypatch.delenv("OC_ENGINE_SENDS", raising=False)
+    monkeypatch.setattr(oc_client, "oc_running_shells", lambda **kw: {
+        OPENCODE: [{"id": "sh_protected", "pid": 222, "status": "running", "metadata": {"sessionID": OPENCODE}}]})
+    monkeypatch.setattr(oc_client, "oc_get", lambda path, **kw: [{"id": "new input"}])
+    def forbidden(*a, **kw):
+        raise AssertionError("a fresh input must preempt before any native deletion or interrupt")
+    monkeypatch.setattr(oc_client, "oc_request", forbidden)
+    result = Door(Store.memory()).close_session(OPENCODE, generation=0, close_id="close:fixture:0",
+                                                mode="handover", decider={})
+    assert result["status"] == "preempted" and result["code"] == "close_preempted:pending_input"
+    assert result["retirement"]["remaining_shells"] == ["sh_protected"]

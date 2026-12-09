@@ -35,8 +35,12 @@ retry never sends a second message.
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import io
+import os
+from pathlib import Path
+import time
 from typing import Any, Mapping, Protocol
 import uuid
 
@@ -47,6 +51,45 @@ WHEN = ("now", "idle")
 SENDS_ENV = "OC_ENGINE_SENDS"   # "off": a Door built without adapters refuses every send (the test suite sets it)
 ENGINE_WHO = {"conversation": "engine", "kind": "script"}   # the send stamp's sender of the engine's own messages
 VOICE = ("sender", "rules", "nnn", "under", "reply", "via", "adds", "reminder", "worker_reminder", "who")
+
+
+def _host_lifecycle(method, *, timeout=10.0, **params):
+    """One bounded local request, preserving the frozen result rather than inventing a success."""
+    if os.environ.get(SENDS_ENV) == "off":
+        return {"ok": False, "status": "error", "code": "actuators_off", "error": "native actuators are off"}
+    from claude_headless.client import Client, HostReplyLost
+    try:
+        host = Client(**({"socket_path": os.environ["OC_CLAUDE_HOST_SOCKET"]}
+                         if os.environ.get("OC_CLAUDE_HOST_SOCKET") else {}))
+        response = host.request(method, connect_wait=False, deadline=time.monotonic() + timeout, **params)
+        if not isinstance(response, dict):
+            return {"ok": False, "status": "error", "error": "invalid lifecycle response"}
+        return response
+    except (OSError, HostReplyLost) as error:
+        return {"ok": False, "status": "host_unreachable", "error": f"{type(error).__name__}: {error}"}
+    except Exception as error:
+        return {"ok": False, "status": "error", "code": getattr(error, "code", None),
+                "error": f"{type(error).__name__}: {error}"}
+
+
+def calling_ancestry(pid=None):
+    """Caller through its shell root, excluding shared service ancestors, never a process kill list."""
+    result, seen = [], set()
+    pid = os.getpid() if pid is None else pid
+    while isinstance(pid, int) and pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            text = Path(f"/proc/{pid}/stat").read_text()
+            end = text.rfind(")")
+            name = text[text.find("(") + 1:end]
+            fields = text[end + 2:].split()
+            if name in ("opencode", "systemd", "init"):
+                break
+            result.append(pid)
+            pid = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return tuple(result)
 SEND_BUSY = "send_busy"   # a refusal's typed code: the holder is busy, nothing was sent (the host's own SendBusy code)
 
 
@@ -91,10 +134,10 @@ class Adapter(Protocol):
 #   id=engine@Door,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Compose shared labels and stamps and retain keyed intent before sending through Claude, OpenCode or Antigravity. Reconcile unresolved delivery by exact message identity; absent receipt evidence additionally asks the caller's lifecycle predicate before releasing intent. Pending or uncertain input is never replaced, while definite first-attempt refusal frees the key for the existing caller retry and carries the adapter's typed refusal code (send_busy: the holder is busy) on the receipt, so callers never read the detail's words. Callers own settlement and retry cadence.,
+#   comment=Own keyed sends and bounded lifecycle transports across Claude OpenCode and Neon without importing policy owners. Preserve exact delivery identity and typed refusals; expose close seed and health futures for non-blocking keeper admission and retire only the named OpenCode session's shells excluding the caller's process ancestry.,
 # ]
 class Door:
-    """The one keyed send owner across all runtimes; adapters translate native evidence, not caller policy."""
+    """The keyed send and lifecycle transport owner; adapters translate evidence, never close policy."""
 
     def __init__(self, store: Store, adapters: Mapping[str, Adapter] | None = None, *, attach=None):
         self.store = store
@@ -102,6 +145,176 @@ class Door:
         # The message hook (R1 of the LOCK [ap:9KTKSP]): attach(session, message) → (message, taken), none by default.
         # The keeper installs the Switchboard's digest here; the Door never imports the Switchboard or Meta.
         self.attach = attach
+        self._lifecycle_pool = None
+
+    def _submit(self, method, *args, **kwargs):
+        if self._lifecycle_pool is None:
+            self._lifecycle_pool = ThreadPoolExecutor(thread_name_prefix="engine-close")
+        return self._lifecycle_pool.submit(method, *args, **kwargs)
+
+    def begin_close(self, sid, **params):
+        """Transport only: the Close owner polls this future and commits the actual admission response."""
+        return self._submit(self.close_session, sid, **params)
+
+    def begin_seed_readback(self, sid, **params):
+        return self._submit(self.seed_readback, sid, **params)
+
+    def begin_health(self):
+        return self._submit(self.lifecycle_health)
+
+    def begin_retirement_witness(self, sid):
+        return self._submit(self.retirement_witness, sid)
+
+    def retirement_witness(self, sid, *, timeout=10.0):
+        """Native shell facts only, for the keeper's qualified self-resume drain branch."""
+        from oc_client import oc_get, oc_running_shells
+        if os.environ.get(SENDS_ENV) == "off":
+            return {"ok": False, "only_self_shell": False}
+        try:
+            deadline = time.monotonic() + timeout
+            shells = oc_running_shells(timeout=timeout).get(sid, [])
+            pending = oc_get(f"/api/session/{sid}/inbox", timeout=max(0.001, deadline - time.monotonic()))
+            return {"ok": True, "only_self_shell": bool(shells) and all(
+                "oc_self_resume.sh" in str(s.get("command") or "") for s in shells),
+                "pending_inputs": len(pending) if isinstance(pending, list) else None,
+                "shell_ids": [s["id"] for s in shells]}
+        except Exception as error:
+            return {"ok": False, "only_self_shell": False, "error": str(error)}
+    def lifecycle_health(self, *, timeout=10.0):
+        if os.environ.get(SENDS_ENV) == "off":
+            return {"error": "actuators_off"}
+        return _host_lifecycle("health", timeout=timeout)
+
+    # @beacon[
+    #   id=engine@Door.close_session,
+    #   slice_labels=opc-engine,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Translate exact generation close identity and decider to the frozen host admission RPC; OpenCode handover retires owned shells and other modes settle logically. Never await native process exit; keeper callers use begin_close futures.,
+    # ]
+    def close_session(self, sid: str, *, generation: int, close_id: str, mode: str,
+                      decider: dict, timeout: float = 10.0) -> dict:
+        """One bounded admission, preserving the host success shape and typed transport failures."""
+        adapter = self._adapter(sid)
+        if sid.startswith("ses_"):
+            if mode == "handover":
+                retired = self.retire_session(sid, exclude_pids=calling_ancestry(), timeout=timeout)
+                if not retired["ok"] or retired["remaining_shells"]:
+                    preempted = retired["error"] == "pending_input"
+                    status = "preempted" if preempted else "host_unreachable" if not retired["ok"] else "error"
+                    return {"ok": False, "status": status,
+                            "code": "close_preempted:pending_input" if preempted else "shells_remaining",
+                            "error": retired["error"],
+                            "close_id": close_id, "generation": generation, "retirement": retired}
+            now = time.time()
+            return {"ok": True, "status": "already_absent", "code": None, "close_id": close_id,
+                    "generation": generation, "absence_proved": True, "finished_by": "already_absent",
+                    "exited_at": now, "release": {"generation": generation, "outstanding": [], "released_at": now}}
+        if not hasattr(adapter, "close_session"):
+            return {"ok": False, "status": "error", "code": "actuators_off", "error": "native actuators are off"}
+        return adapter.close_session(sid, generation=generation, close_id=close_id, mode=mode,
+                                     decider=decider, timeout=timeout)
+
+    # @beacon[
+    #   id=engine@Door.seed_readback,
+    #   slice_labels=opc-engine,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Request a Claude background-level seed readback under its own transport budget and no close slot; begin_seed_readback exposes the same exact request as a keeper-polled future.,
+    # ]
+    def seed_readback(self, sid: str, *, generation: int, timeout: float = 10.0) -> dict:
+        """Claude-only observation request, never a close or process wait."""
+        if not sid.startswith("cc-"):
+            return {"ok": False, "status": "error", "error": "seed readback is Claude-only"}
+        adapter = self._adapter(sid)
+        if not hasattr(adapter, "seed_readback"):
+            return {"ok": False, "status": "error", "error": "native actuators are off"}
+        return adapter.seed_readback(sid, generation=generation, timeout=timeout)
+
+    # @beacon[
+    #   id=engine@Door.retire_session,
+    #   slice_labels=opc-engine,opc-opencode-sessions,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Retire only one OpenCode session's running shells by native location-aware DELETE after a fresh pending-input read. Exclude the calling shell ancestry and preserve its active handoff turn; delete sibling shells then interrupt a busy wake and re-read the registry before claiming completion.,
+    # ]
+    def retire_session(self, sid: str, *, exclude_pids=(), timeout: float = 20.0) -> dict:
+        """No session deletion and no direct signal; shell deletion belongs to the native registry."""
+        from urllib.parse import parse_qs, urlsplit
+        from oc_client import oc_delete_shell, oc_get, oc_interrupt, oc_running_shells
+        result = {"ok": False, "session_id": sid, "deleted_shells": [], "excluded_shells": [],
+                  "interrupted": False, "remaining_shells": [], "error": None}
+        if not sid.startswith("ses_"):
+            result["error"] = "retirement is OpenCode-only"
+            return result
+        if os.environ.get(SENDS_ENV) == "off":
+            result["error"] = "native actuators are off"
+            return result
+        deadline = time.monotonic() + timeout
+        excluded = set(exclude_pids) | set(calling_ancestry())
+        for pid in tuple(excluded):
+            excluded.update(calling_ancestry(pid))
+
+        def remaining():
+            value = deadline - time.monotonic()
+            if value <= 0:
+                raise TimeoutError("OpenCode retirement transport budget elapsed")
+            return value
+
+        def located_get(path, timeout):
+            value = oc_get(path, timeout=timeout)
+            if path.startswith("/api/shell"):
+                directory = parse_qs(urlsplit(path).query).get("location[directory]", [None])[0]
+                return [{**shell, "directory": directory} for shell in value]
+            return value
+
+        try:
+            shells = oc_running_shells(timeout=remaining(), get=located_get).get(sid, [])
+            pending = oc_get(f"/api/session/{sid}/inbox", timeout=remaining())
+            if not isinstance(pending, list) or pending:
+                result["remaining_shells"] = [shell["id"] for shell in shells]
+                result["error"] = "pending_input" if isinstance(pending, list) else "witness_missing"
+                return result
+            for shell in shells:
+                pid = shell.get("pid")
+                # Compare shell roots with caller ancestry, not their shared daemon
+                # ancestors: sibling wait shells must not become accidental exclusions.
+                if isinstance(pid, int) and pid in excluded:
+                    result["excluded_shells"].append(shell["id"])
+                    continue
+                deleted = oc_delete_shell(shell["id"], shell.get("directory"), timeout=remaining())
+                if deleted.get("ok"):
+                    result["deleted_shells"].append(shell["id"])
+                else:
+                    result["error"] = deleted.get("error")
+            active = oc_get("/api/session/active", timeout=remaining()) or {}
+            # The immediate self-resume caller is still inside its active handoff tool.
+            if sid in active and not result["excluded_shells"]:
+                code, answer = oc_interrupt(sid, timeout=remaining())
+                if code in (200, 204, 404):
+                    result["interrupted"] = True
+                else:
+                    result["error"] = f"interrupt HTTP {code}: {answer}"
+            result["remaining_shells"] = [s["id"] for s in
+                oc_running_shells(timeout=remaining(), get=located_get).get(sid, [])]
+            result["ok"] = result["error"] is None
+        except Exception as error:
+            result["error"] = f"{type(error).__name__}: {error}"
+        return result
+
+    def hold_session(self, sid, *, ref, hold_class="stays", expiry=None, decider=None):
+        """Forward the existing host hold protocol; no local hold policy."""
+        if sid.startswith("ses_"):
+            return {"ok": False, "code": "no_holds", "error": "OpenCode has no owner process to hold"}
+        params = {"execution_id": sid, "class": hold_class, "ref": ref, "expiry": expiry}
+        if decider is not None:
+            params["decider"] = decider
+        return _host_lifecycle("antigravity" if sid.startswith("agy-") else "hold",
+                               **({"operation": "hold", **params} if sid.startswith("agy-") else params))
+
+    def release_session_hold(self, sid, *, ref, decider):
+        if sid.startswith("ses_"):
+            return {"ok": False, "code": "no_holds", "error": "OpenCode has no owner process to hold"}
+        params = {"execution_id": sid, "ref": ref, "decider": decider}
+        return _host_lifecycle("antigravity" if sid.startswith("agy-") else "release",
+                               **({"operation": "release", **params} if sid.startswith("agy-") else params))
 
     def send(self, session: str, text: str, *, key: str, label: str | Mapping[str, Any], when: str = "now") -> Receipt:
         """Send ``text`` to ``session`` once under ``key``; a repeat returns the key's receipt or reconciles it."""
@@ -316,6 +529,12 @@ class ClaudeAdapter:
     #                     S-0's point 8b: a keeper pass never waits oc_claude.deliver's 120 s; the receipt reads it later)
     #                     Inside a keeper pass it also bounds a resume's readiness watch (oc_claude.pass_ready_budget).
 
+    def close_session(self, sid, *, timeout=10.0, **params):
+        return _host_lifecycle("close_session", execution_id=sid, timeout=timeout, **params)
+
+    def seed_readback(self, sid, *, generation, timeout=10.0):
+        return _host_lifecycle("seed_readback", execution_id=sid, generation=generation, timeout=timeout)
+
     def mint(self) -> str:
         return str(uuid.uuid4())
 
@@ -400,11 +619,14 @@ def _is_prewrite_refused_agy_receipt(receipt: dict | None) -> bool:
 #   id=engine@AgyAdapter,
 #   slice_labels=opc-engine,opc-manager,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Deliver native Manager and standing-role inputs through exact receipt lookup, observing idle admission and the shared same-execution send or resume path. Busy first attempts (the gate's wait, the host's SendBusy including bg_rpc_open and episode_open, or a host refusal coded busy) remain strictly pre-input for caller retry and are typed send_busy on the receipt with exact reason preserved; rolled-back not-admitted pre-write receipts re-admit cleanly while accepted, completed and uncertain receipts retain identity without replay.,
+#   comment=Deliver native Manager and standing-role inputs through exact receipt lookup and idle admission with typed busy refusals and no uncertain replay. Forward generation-keyed close admission through the same frozen host RPC as Claude without adding a lifecycle policy.,
 # ]
 class AgyAdapter:
     """Native delivery through oc_agy and the existing steer helpers, always only_if_idle, even for `now`."""
     backend = "antigravity"
+
+    def close_session(self, sid, *, timeout=10.0, **params):
+        return _host_lifecycle("close_session", execution_id=sid, timeout=timeout, **params)
 
     def mint(self) -> str:
         return str(uuid.uuid4())

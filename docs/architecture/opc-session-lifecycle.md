@@ -61,8 +61,13 @@ stays `unknown`/`None`. Its single-rule companions are:
   A1 Fix 1: an unspawned Claude `launch_failed` (`generation == 0`, `has_run_dir` not
   `True`) reads `ended/launch_failed`, and an absent unoccupied Neon `done`/`attention`
   card with `native_id is None` reads `ended/no_native_id`.
-- `session_card.collection_bound(card, code)` is the canonical close bound;
-  `stalled_bound` remains a documented alias until `W1-G` retires `collector.py`.
+- `session_card.collection_bound(card, code)` is the sole canonical close bound.
+  W1-G removes the transitional alias alongside the host collector retirement at its join.
+- `session_card.may_close(card, mode="handover")` preserves current observation,
+  process readiness, active turns, pending inputs, retries, work and schedule coverage,
+  schedules, advisories, never-started jobs and holds. It bypasses only scheduled
+  recovery, background waits and the settlement/grace clock. Database/RPC `force`
+  remains distinct from the historical card mode `forced`.
 
 Unknown is never idle: a missing or malformed card, a non-current writer
 (`writer.stalled`/`writer.behind`), or `silent`/`not_offered`/`not_indexed` backend
@@ -86,6 +91,54 @@ flowchart LR
     PROC["scripts/proc_witness.py · stdlib /proc Z/X + boot_id"] -. "consumed by W1-F2" .-> W1F2["W1-F2 (parallel) & W1-G (parallel)"]
     ROOM -. "sole prerequisite" .-> W1F2
 ```
+
+## Close, handover and release (W1-G)
+
+`engine/meta/closes.py` owns `meta.closes`, independent of the rebuildable index's
+schema counter. One `(session_id, generation)` row retains its `close_id`, typed
+decider, admission, process absence and release checklist. A resumed generation
+does not replace an older stuck release. `Room.closes` and the session assessment
+read those rows without admitting a schema; only commands and the keeper write.
+
+```mermaid
+flowchart LR
+  K["Keeper.run_pass · 5 s"] --> C["Close.step · bounded 64-row pages"]
+  R["Room.close / hold / release_hold · explicit command store"] --> C
+  C --> DB[("meta_session_closes · PK session_id,generation")]
+  C --> P["session_card.assess / may_close · pure policy"]
+  C --> I["Meta close intake → Seats watch reconciliation"]
+  C -->|"injected transport futures"| D["Door"]
+  D -->|"generation + close_id + mode + decider"| H["Host close admission · atomic fresh card recheck"]
+  H --> T["close_task · teardown and release"]
+  T --> W["Syncer.release_session_watches · direct bounded retirement"]
+  T -.->|"card/1 release and release.previous"| C
+  L["oc_launch · successor already bound"] -->|"retire predecessor; exclude calling ancestry"| D
+  D --> O["OpenCode shell DELETE + busy wake interrupt"]
+  DB -.-> Q["Room.closes / session / health · read-only"]
+```
+
+Only `terminating` rows with `absence_proved == 0` occupy teardown slots:
+at most four Claude and four Neon, with no mode exemption. Queued `admitted`
+rows, process-absent and release-stuck rows, seeds, and OpenCode retirement
+occupy zero slots. Pending admission futures pace transport only in memory.
+At 60 seconds a wedged teardown becomes `close_stuck` and frees its slot;
+outstanding release after 300 seconds becomes `release_stuck`. Release completes
+only after witnessed absence, an empty checklist and a witnessed `released_at`.
+Witness `watches` is normalized to stored `syncer_watch`.
+
+Retired-Conductor admission reads the successful `Room.holds` envelope's
+`data.ok is False` and only `handed_over` or `sealed`. Native handover uses the
+pure rule table above. OpenCode has no per-session OS process, so its separate
+retirement branch checks current turn/work/input/hold facts and the qualified
+30-second self-resume-shell drain. Immediate post-bind retirement excludes the
+calling shell ancestry; failure preserves the already-bound successor receipt.
+The keeper is the level-triggered backstop, not a private host reaper.
+
+`Room.health().data.closes` retains list-shaped stuck receipts, per-runtime
+terminating counts, and typed host durability state. The R2 reaping/App projection
+derives numbers from those lists; it does not change the Room wire shape.
+Missing active witnesses stay unknown, while known stuck or degraded durability
+is never green. Joined host/Syncer and App activation remain separately owned.
 
 ## Send admission and delivery across the three runtimes
 

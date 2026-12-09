@@ -1354,3 +1354,63 @@ def test_a_claude_start_that_is_not_proved_dead_before_input_still_stays_out_of_
     code, out = refused(seeded=True, resume=False, quick=True, variant="high")
     assert "OUT OF SYNC" in str(code) and why in out
     assert env.wf.note == note and not env.wf.edits and len(env.host.records) == before
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_w1_g_post_bind_retirement_deletes_waits_excludes_self_and_keeps_the_successor(
+        env, monkeypatch, close_fails, as_json):
+    """Exercise the real post-bind branch and native DELETE owner with local per-test fixtures only."""
+    import oc_client
+    import engine.door as door_module
+    from engine.room import Room
+    from engine.store import Store
+    live_predecessor(env)
+    async def predecessor(program, rows):
+        return next(r for r in rows if oc_binding.row_session_id(r) == "ses_old1")
+    monkeypatch.setattr(oc_launch, "self_resume_predecessor", predecessor)
+    monkeypatch.delenv("OC_ENGINE_SENDS", raising=False)
+    monkeypatch.setattr(door_module, "calling_ancestry", lambda pid=None: (400, 500) if pid is None else (pid,))
+    shells = [{"id": "sh_wait", "pid": 200, "status": "running", "metadata": {"sessionID": "ses_old1"}},
+              {"id": "sh_self", "pid": 400, "status": "running", "metadata": {"sessionID": "ses_old1"}}]
+    deleted, closes = [], []
+    def get(path, timeout=20):
+        if path == "/api/debug/location":
+            return [{"directory": "/test launch"}]
+        if path.startswith("/api/shell?"):
+            return list(shells)
+        if path == "/api/session/active":
+            return {"ses_old1": {}}
+        if path.endswith("/inbox"):
+            return []
+        raise AssertionError(path)
+    def request(method, path, **kwargs):
+        assert method == "DELETE" and path.startswith("/api/shell/sh_wait?")
+        # A failure to place retirement after bind makes this test fail, not just its mock ledger.
+        assert oc_binding.row_session_id(rows_of(env.wf.note)[2]).startswith("cc-")
+        deleted.append(path)
+        shells[:] = [s for s in shells if s["id"] != "sh_wait"]
+        return 204, None
+    monkeypatch.setattr(oc_client, "oc_get", get)
+    monkeypatch.setattr(oc_client, "oc_request", request)
+    def commands():
+        store = Store.memory()
+        def close(sid, **params):
+            closes.append((sid, params))
+            if close_fails:
+                raise OSError("fixture admission unavailable")
+            return {"ok": True, "data": {"state": "admitted"}}
+        return SimpleNamespace(store=store, door=door_module.Door(store), close=close)
+    monkeypatch.setattr(Room, "open_commands", classmethod(lambda cls, path=None: commands()))
+    code, out = launch(self_resume=True, model="anthropic/claude-opus-5-5", variant="xhigh", target=0.7, json=as_json)
+    assert code == 0, out
+    assert deleted == ["/api/shell/sh_wait?location%5Bdirectory%5D=%2Ftest+launch"]
+    assert [s["id"] for s in shells] == ["sh_self"]
+    assert closes[0][0] == "ses_old1" and closes[0][1]["mode"] == "handover"
+    assert oc_binding.row_session_id(rows_of(env.wf.note)[2]).startswith("cc-")
+    assert env.host.methods().count("launch") == 1
+    if as_json:
+        receipt = json.loads(out.strip().splitlines()[-1])
+        assert receipt["outcome"] == "ok" and receipt["bound"] is True
+        record = next(t for t in receipt["tools"] if t.get("operation") == "predecessor_retirement")
+        assert record["state"] == ("error" if close_fails else "admitted")

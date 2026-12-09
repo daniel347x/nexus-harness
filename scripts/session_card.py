@@ -41,7 +41,7 @@ NEON_BG_PROMPT_SUPPORTED = True
 
 DECIDER_KINDS = ('collector', 'keeper', 'watch_seat', 'manager', 'dan', 'history', 'session', 'unknown')
 HOLD_CLASSES = ('tenure', 'base', 'stays')
-CLOSE_MODES = ('automatic', 'operator', 'forced', 'final')
+CLOSE_MODES = ('automatic', 'handover', 'operator', 'forced', 'final')
 STORE_KINDS = ('host_claude', 'host_neon', 'engine')
 
 PROCESS_STATES = ('starting', 'alive', 'draining', 'absent', 'unknown', 'none')
@@ -804,15 +804,16 @@ def socket_occupied(card):
 #   id=opc@session_card.may_close,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=The one close gate by mode: the collector's eligibility and the act's in-lock recheck; forced and final admit witnessed not-ready and unknown owners but never an absent process.,
+#   comment=The sole close gate for engine admission and atomic host recheck. Handover bypasses recovery background waits and grace but preserves active turns pending inputs retry unknown coverage schedules advisories and holds; force is normalized to forced at the caller boundary.,
 # ]
 def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
-    """``{ok, code, eligible_at}``: may this session be closed now (§3.3), ``mode`` one of ``automatic`` (the
-    collector), ``operator`` (an idle-guarded operator close), ``forced`` or the collector's ``final`` act.
-    Rules 1 to 13 are the operator's gate,
-    14 to 20 the collector's; a ``grace`` answer carries ``eligible_at``, the host monotonic time at which the grace
-    ends. ``not_before`` is the collector's epoch: no grace counts from before it. The automatic mode needs
-    ``now_mono`` and ``boot_id`` (``ValueError`` without them): every time is a parameter."""
+    """Return the sole mode-specific close verdict, with every clock supplied by the caller.
+
+    Handover preserves rules 0–4, 6, pending inputs in 7, 9–12, 14, 15a and 16. Only recovery in
+    rule 7, background waits in rule 8 and settlement/grace in rules 18–19 are bypassed.
+    ``force`` is not a card mode: database/RPC callers normalize it to historical ``forced``.
+    Automatic mode needs host ``now_mono`` and ``boot_id``; ``not_before`` is its epoch floor.
+    """
     if mode not in CLOSE_MODES:
         raise ValueError(f"may_close's mode is one of {', '.join(CLOSE_MODES)}, not {mode!r}")
     if mode == 'automatic' and (_number(now_mono) is None or not isinstance(boot_id, str)):
@@ -837,9 +838,11 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
         return ok
     if _get(card, 'turn', 'state') != 'idle' or _get(card, 'episode', 'state') == 'open':        # 6
         return no('own_turn')
-    if _count(_get(card, 'work', 'pending_inputs')) > 0 or _get(card, 'work', 'recovery'):       # 7
+    if (_count(_get(card, 'work', 'pending_inputs')) > 0                                      # 7
+            or (mode != 'handover' and _get(card, 'work', 'recovery'))):
         return no('pending_input')
-    if (_get(card, 'work', 'wake') != 'none' or _count(_get(card, 'work', 'running')) > 0       # 8
+    if mode != 'handover' and (                                                              # 8
+            _get(card, 'work', 'wake') != 'none' or _count(_get(card, 'work', 'running')) > 0
             or _get(card, 'work', 'native_idle') is not True):
         return no('wake_due')
     if _get(card, 'work', 'retry'):                                                              # 9
@@ -860,6 +863,8 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
         return no('never_started')
     if _open_hold(card):                                                                         # 16
         return no('held')
+    if mode == 'handover':
+        return ok
     # 17: removed at rev 2 (every class joins the collector at H2's activation; a hold only extends a stay).
     since = card.get('settled_since') if isinstance(card.get('settled_since'), dict) else None
     if since is None or _number(since.get('mono')) is None or since.get('boot_id') != boot_id:  # 18
@@ -875,7 +880,7 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
 #   id=opc@collection_bound,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=Canonical collection-blocked span without an age read; own_turn uses STALL_BUSY during active work and QUIET otherwise; collector keeps a transitional stalled_bound alias.,
+#   comment=Canonical collection-blocked span without an age read; own_turn uses STALL_BUSY during active work and QUIET otherwise. Close.step projects refusals as collection_blocked rather than work stalls.,
 # ]
 def collection_bound(card: dict | None, code: str | None) -> int | None:
     """The collection deadline's span, never an age read; codes with their own item return None."""
@@ -896,10 +901,6 @@ def collection_bound(card: dict | None, code: str | None) -> int | None:
     if code == 'advisory':
         return GRACE[card.get('class', 'unknown')]
     return None
-
-
-# Transitional collector compatibility until W1-G retires its autonomous reaper.
-stalled_bound = collection_bound
 
 
 def _settlement_blockers(card, watched_count):

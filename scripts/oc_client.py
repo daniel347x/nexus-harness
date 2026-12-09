@@ -405,8 +405,34 @@ def oc_wait(sid: str, timeout: int = 3600) -> tuple[int, Any]:
     return oc_request("POST", f"/api/experimental/session/{sid}/wait", None, timeout=timeout)
 
 
-def oc_interrupt(sid: str) -> tuple[int, Any]:
-    return oc_request("POST", f"/api/session/{sid}/interrupt")
+# @beacon[
+#   id=oc-client@oc_delete_shell,
+#   slice_labels=opc-opencode-sessions,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Delete one native shell in its loaded location using the measured location directory query; 404 is idempotent absence and transport or HTTP failure stays a typed error.,
+# ]
+def oc_delete_shell(shell_id: str, directory: str | None = None, *, timeout: float = 20.0) -> dict:
+    """Delete the exact shell, retaining native location routing and honest failure evidence."""
+    try:
+        code, answer = oc_request("DELETE", f"/api/shell/{urllib.parse.quote(shell_id, safe='')}" +
+                                  _query({"location[directory]": directory}), timeout=timeout)
+    except Exception as error:
+        return {"ok": False, "shell_id": shell_id, "error": f"{type(error).__name__}: {error}"}
+    if code in (200, 204):
+        return {"ok": True, "deleted": True, "shell_id": shell_id}
+    if code == 404:
+        return {"ok": True, "deleted": False, "already_absent": True, "shell_id": shell_id}
+    return {"ok": False, "shell_id": shell_id, "error": f"HTTP {code}: {answer}"}
+
+
+# @beacon[
+#   id=oc-client@oc_interrupt,
+#   slice_labels=opc-opencode-sessions,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Interrupt one native session under the caller's transport budget; it is not shell deletion or session removal.,
+# ]
+def oc_interrupt(sid: str, *, timeout: float = 20.0) -> tuple[int, Any]:
+    return oc_request("POST", f"/api/session/{sid}/interrupt", timeout=timeout)
 
 
 def oc_fork(sid: str, before: str | None = None) -> tuple[int, Any]:

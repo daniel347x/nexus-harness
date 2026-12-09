@@ -249,7 +249,7 @@ WRITE_VERBS = {"edit", "etch", "capture", "point.capture", "append_note", "prepe
 WRITERS_BY_NAME = {"record_steer", "WorkflowyHTTP", "edit_note", "write_note", "oc_prompt", "oc_create_session",
                    "oc_delete", "oc_fork", "oc_interrupt"}
 META_TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures",
-               "meta_records", "meta_retypes")
+               "meta_records", "meta_retypes", "meta_session_closes")
 
 
 def _meta_import_seam(path: str, module: str, name: str | None) -> bool:
@@ -711,3 +711,65 @@ def test_w1f1_room_uses_only_session_cards_live_phase_set(planted):
         assert [v.split(":")[0] for v in room_live_phase_literals(copy)] == ["room.py"]
     copy.write_text(f'{text}\nPLANTED = ("starting", "running")\n', encoding="utf-8")
     assert room_live_phase_literals(copy) == []                     # a partial phase tuple is not a copy
+
+
+def syncer_fallback_sites(text):
+    """Find retired fallback definitions, calls, states and inline-mode assignments in production AST."""
+    found = []
+    for node in ast.walk(ast.parse(text)):
+        if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_fall_back"
+                or isinstance(node, ast.Attribute) and node.attr == "_fall_back"
+                or isinstance(node, ast.Constant) and node.value == "fallen_back"):
+            found.append(node.lineno)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if isinstance(value, ast.Constant) and value.value == "inline" and any(
+                isinstance(t, ast.Attribute) and t.attr == "mode" or isinstance(t, ast.Name) and t.id == "mode"
+                for target in targets for t in ast.walk(target)):
+                found.append(node.lineno)
+    return sorted(set(found))
+
+
+def collector_autonomous_sites(host_text, collector_text):
+    found = []
+    for node in ast.walk(ast.parse(host_text)):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "tick":
+            receiver = ast.unparse(node.func.value)
+            if receiver == "collector" or receiver.endswith(".collector"):
+                found.append(f"host:{node.lineno} calls the private collector loop")
+    for node in ast.walk(ast.parse(collector_text)):
+        if isinstance(node, ast.Name) and node.id == "MAX_CLOSES_IN_FLIGHT":
+            found.append(f"collector:{node.lineno} names a shared close cap")
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("stalled:"):
+            found.append(f"collector:{node.lineno} emits a work-stall close refusal")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in ("tick", "_judge_one"):
+            if any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and
+                   call.func.attr in ("_judge_one", "close", "close_input", "terminate") for call in ast.walk(node)):
+                found.append(f"collector:{node.lineno} drives autonomous close admission")
+    return sorted(set(found))
+
+
+def test_no_syncer_fallback_mode():
+    """Planted violations must bite even before the R2 live-repository negative can pass at G5."""
+    assert syncer_fallback_sites("class Syncer:\n    mode = 'group'\n") == []
+    for text in (
+        "class Syncer:\n    def _fall_back(self): pass\n",
+        "def f(s): s._fall_back('slow')\n",
+        "state = 'fallen_back'\n",
+        "def f(s): s.mode = 'inline'\n",
+    ):
+        assert syncer_fallback_sites(text)
+    path = SCRIPTS / "claude_headless" / "syncer.py"
+    assert syncer_fallback_sites(path.read_text(encoding="utf-8")) == []
+
+
+def test_no_collector_autonomous_close_or_stalled_promotion():
+    assert collector_autonomous_sites("def tick(): pass\n", "def validate_decider(value): return value\n") == []
+    assert collector_autonomous_sites("def f(self): self.collector.tick()\n", "")
+    assert collector_autonomous_sites("", "reason = f'stalled:{code}'\n")
+    assert collector_autonomous_sites("", "MAX_CLOSES_IN_FLIGHT = 4\n")
+    assert collector_autonomous_sites("", "class Collector:\n    def tick(self): self._judge_one()\n")
+    host = (SCRIPTS / "claude_headless" / "host.py").read_text(encoding="utf-8")
+    collector = (SCRIPTS / "claude_headless" / "collector.py").read_text(encoding="utf-8")
+    assert collector_autonomous_sites(host, collector) == []
