@@ -6052,14 +6052,19 @@ class Host:
     #   id=opc@Host.seed_readback,
     #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Start only an engine-requested never-tasked Claude unknown-background readback under command_lock; answer queued, already_known, busy or absent without any termination slot or stalled promotion.,
+    #   comment=Start only an engine-requested never-tasked Claude readback whose sole blocker is unknown background evidence; answer busy immediately for an occupied command lock and observe without consuming termination slots or emitting stalled promotions.,
     # ]
     async def seed_readback(self, *, execution_id, generation):
-        from .collection import start_readback, observe_readback
+        from .collection import start_readback, observe_readback, UNKNOWN_LEVEL
+        from .settlement import settlement_blockers
         sid = native_id(execution_id)
         session = self.sessions.get(sid)
         if session is None:
             return {'ok': True, 'status': 'absent'}
+        if execution_id != session.record['execution_id'] or type(generation) is not int or generation != session.generation:
+            raise ValueError('seed_readback requires the exact execution and generation')
+        if session.command_lock.locked():
+            return {'ok': True, 'status': 'busy'}
         async with session.command_lock:
             record = session.record
             if execution_id != record['execution_id'] or type(generation) is not int or generation != session.generation:
@@ -6071,6 +6076,8 @@ class Host:
             if (session.collection_in_progress or session.settlement_probe or session.writer_busy
                     or record.get('primary_turn_open') or record.get('pending_message_uuids')
                     or (record.get('close') or {}).get('state') == 'closing'):
+                return {'ok': True, 'status': 'busy'}
+            if settlement_blockers(record, require_native=True) != [UNKNOWN_LEVEL]:
                 return {'ok': True, 'status': 'busy'}
             with self.store.deferred():
                 probe = start_readback(self, session, 'seed_readback_requested', seed_only=True)
@@ -7141,7 +7148,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Create the shared core tick page before serve_parts and adopted catch-up, then bind the listener and release pending lifecycle work; own readiness supervision and rows with unchanged channel tail and Syncer ownership; stop parts before a final release_tick and the page, cancel collector and release tasks, drain admitted work on SIGTERM and preserve native processes on ordinary cancellation.,
+    #   comment=Start durability and adopted catch-up before binding the listener, then resume retained engine close identities and independent release work. Readiness, rows and shutdown keep their existing owners; no collector schedules native closes.,
     # ]
     async def serve(self):
         from . import close_task

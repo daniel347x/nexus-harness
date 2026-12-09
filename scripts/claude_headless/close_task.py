@@ -40,6 +40,12 @@ def validate_request(execution_id, generation, close_id, mode, decided):
     return validate_decider(decided, default_kind=None, allow_attested=True)
 
 
+# @beacon[
+#   id=opc@close_task.receipt,
+#   slice_labels=opc-session-lifecycle,opc-host-core,
+#   kind=ast,
+#   comment=Read exact generation actuator receipts and retained release evidence without issuing another effect; missing history or absence evidence never becomes a successful release.,
+# ]
 def receipt(record, generation, close_id, *, status=None, code=None, card=None):
     """Read the current or historical generation's actual receipt; missing evidence proves nothing."""
     current = record
@@ -104,6 +110,12 @@ def close_gate(session, mode, *, admitted=False):
     return may_close(card, mode=card_close_mode(mode), now_mono=now, boot_id=BOOT_ID)
 
 
+# @beacon[
+#   id=opc@close_task.preflight,
+#   slice_labels=opc-session-lifecycle,opc-host-core,
+#   kind=ast,
+#   comment=At the actual native effect boundary recheck the fresh card with the canonical mode mapping and pure oracle; preempt before any signal, keeping the admitted request identifiable for readback.,
+# ]
 def preflight(session):
     """Synchronous actual-effect gate: the caller holds command_lock and performs no await before its effect."""
     closing = session.record.get('close') or {}
@@ -658,6 +670,12 @@ def begin_release(owner, session):
         owner.releasing[key] = session
         _close(session, state='closing', step='release')
 
+# @beacon[
+#   id=opc@close_task.reconstruct_releases,
+#   slice_labels=opc-session-lifecycle,opc-host-core,
+#   kind=ast,
+#   comment=Rebuild local release checklists only from retained generation exit witnesses, including previous generations; preserve incomplete or missing evidence rather than inventing released state at host restart.,
+# ]
 def reconstruct_releases(owner, record):
     """Restore local resource obligations only for generations with a retained exit witness."""
     from types import SimpleNamespace
@@ -696,7 +714,7 @@ def reconstruct_releases(owner, record):
 #   id=opc@close_task.release_tick,
 #   slice_labels=opc-session-lifecycle,opc-host-core,
 #   kind=ast,
-#   comment=Drive generation release without native traffic or a Syncer tick: retire exact channel watches directly within 50 ms, preserve generation history, and raise release_stuck after five minutes without holding termination slots.,
+#   comment=Drive generation release independently of the Syncer tick and unrelated checkpoint failures: retire exact watches within 50 ms, keep failed progress owed for retry, preserve history, and report release_stuck after five minutes without holding termination slots.,
 # ]
 def release_tick(owner):
     """One synchronous checklist pass; Host.lifecycle_tick calls it each second without native traffic."""
@@ -762,25 +780,35 @@ def release_tick(owner):
                     outstanding.remove('syncer_watch')
         stuck = bool(outstanding) and time.time() - record.get('exited_at', time.time()) >= RELEASE_STUCK_S
         if detached_now or outstanding != before or not outstanding or stuck:
-            with _batch(store):
-                if detached_now and getattr(owner, 'catalog', None) is not None:
-                    owner.catalog.touch(session.sid)
-                if outstanding != before:
-                    release['outstanding'] = outstanding
-                if not outstanding:
-                    release['released_at'] = time.time()
-                    _end_items(session, {'release_stuck'})
-                    record['state'] = 'closed' if _neon(session) else 'exited'
-                    if isinstance(record.get('start_failure'), dict):
-                        record['start_failure']['closed'] = True
-                    record.pop('close_pending', None)
-                    _close(session, state='closed', step=None, closed_at=time.time())
-                    owner.releasing.pop(key, None)
-                else:
+            prior_release = copy.deepcopy(release)
+            prior_close, prior_state = copy.deepcopy(record.get('close')), record.get('state')
+            try:
+                with _batch(store):
+                    if detached_now and getattr(owner, 'catalog', None) is not None:
+                        owner.catalog.touch(session.sid)
                     if outstanding != before:
-                        _save(session)
-                    if stuck:
-                        raise_item(session, 'release_stuck', {'outstanding': outstanding})
+                        release['outstanding'] = outstanding
+                    if not outstanding:
+                        release['released_at'] = time.time()
+                        _end_items(session, {'release_stuck'})
+                        record['state'] = 'closed' if _neon(session) else 'exited'
+                        if isinstance(record.get('start_failure'), dict):
+                            record['start_failure']['closed'] = True
+                        record.pop('close_pending', None)
+                        _close(session, state='closed', step=None, closed_at=time.time())
+                    else:
+                        if outstanding != before:
+                            _save(session)
+                        if stuck:
+                            raise_item(session, 'release_stuck', {'outstanding': outstanding})
+            except OSError as error:
+                # Physical retirement is independent of a failed durability checkpoint.
+                # Leave this generation owed and continue retiring the other sessions.
+                record.update(release=prior_release, close=prior_close, state=prior_state)
+                session._release_error = str(error)
+                continue
+            if not outstanding:
+                owner.releasing.pop(key, None)
 
 
 # @beacon[

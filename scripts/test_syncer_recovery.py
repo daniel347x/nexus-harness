@@ -1,8 +1,10 @@
 """C20 host-side fault injection: actual durability worker, bounded recovery and independent watch retirement."""
 import asyncio
+import errno
 import os
 import threading
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -113,4 +115,66 @@ def test_busy_watch_waits_on_condition_and_generation_isolation(tmp_path, mode):
             sync.release_session_watches('retired', 2)
             for reader in readers:
                 os.close(reader.fd)
+    asyncio.run(scenario())
+
+
+def test_real_raw_sync_failure_retains_the_reader_and_send_fences_until_recovery(tmp_path, mode, monkeypatch):
+    """Fail the actual raw-file fsync once, hold the retry, then release the original barrier without replay."""
+    from claude_headless import reader
+    from test_claude_syncer_group import reader_answer, receipt_packet, seen
+    mode('group')
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            sync = host.syncer
+            await sync.durable(session=session)
+            sync.hold.set()
+            await until(lambda: not sync.in_cycle)
+            path = str(host.store.path(session.sid, session.generation, 'stdin'))
+            retry, release = threading.Event(), threading.Event()
+            real_fsync = syncer.os.fsync
+            attempts = []
+            def injected(fd):
+                if threading.current_thread().name == 'claude-syncer':
+                    try:
+                        exact = os.readlink(f'/proc/self/fd/{fd}') == path
+                    except OSError:
+                        exact = False
+                    if exact:
+                        attempts.append(fd)
+                        if len(attempts) == 1:
+                            raise OSError(errno.EIO, 'injected actual raw fsync failure')
+                        if len(attempts) == 2:
+                            retry.set()
+                            if not release.wait(10):
+                                raise AssertionError('the fixture did not release its held raw sync')
+                return real_fsync(fd)
+            monkeypatch.setattr(syncer.os, 'fsync', injected)
+            mid = str(uuid.uuid4())
+            sending = asyncio.create_task(session.send(mid, 'recover once', 'recover once'))
+            reads = reader._Reads(host.root, {'cursor_scope': host.list_cursor_scope})
+            waiting = None
+            try:
+                await until(lambda: any(waiter[0] > sync.durable_seq for waiter in sync.waiters))
+                waiting = asyncio.get_running_loop().run_in_executor(None, reader_answer, reads,
+                                                                     receipt_packet(session, mid))
+                sync.hold.clear()
+                await until(retry.is_set)
+                assert not sending.done() and not waiting.done()
+                assert sync.mode == 'group' and not sync.boundary_inline
+                assert mid not in [frame.get('uuid') for frame in seen(session)]
+                release.set()
+                result = await asyncio.wait_for(sending, 5)
+                readback = await asyncio.wait_for(waiting, 5)
+                assert result['durable'] and readback['ok']
+                assert sync.worker_restarts == 1 and len(attempts) >= 2
+                await until(lambda: mid in [frame.get('uuid') for frame in seen(session)])
+                assert [frame.get('uuid') for frame in seen(session)].count(mid) == 1
+            finally:
+                release.set()
+                sync.hold.clear()
+                await asyncio.gather(sending, return_exceptions=True)
+                if waiting is not None:
+                    await asyncio.wait_for(asyncio.shield(waiting), 5)
+                reads.db.close()
     asyncio.run(scenario())
