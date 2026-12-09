@@ -949,14 +949,15 @@ _UNSET = object()
 
 # @beacon[
 #   id=oc-claude-view@conversation,
-#   slice_labels=opc-basic,opc-claude-seats,opc-history,
+#   slice_labels=opc-basic,opc-claude-seats,opc-history,opc-room-api,
 #   kind=ast,
-#   comment=The one read-only copy router across all three backends (opencode:, claude:, antigravity:): live first (including stored Neon events v2 via agy_messages with optional lazy tool_step hydration) then verified History or --original's verified in-memory original. Literal search hands snapshot-acquired bytes and needed columns to the same History continuation in bounded transient workers, retaining the complete row on the reader for the returned result. All validation and ordered accounting remain; proven misses skip only unrendered mapping and label stats. No persistent store index or cache.,
+#   comment=The sole non-recursive complete-copy backend beneath Room.turns and specialized rich readers across all three runtimes. Preserve live-first native detail, verified History and original copies, snapshot prefilters, transient worker validation, ordered accounting and lazy Neon tool hydration; never call Room from this router.,
 # ]
 def conversation(sid, *, original=False, include_tool_bodies=False, tool_name_filter=None,
                  _history=_UNSET, _settings=None, _live=True, _prefilter=None, _submit=None):
     """Read {sid, key, copy, messages, label, notes, row} without restoring, extracting or writing.
 
+    Room.turns delegates here for compact projections; this sole complete-copy backend never calls Room.
     Search supplies its one read-only History connection and skips OpenCode's API for SQL-live sessions.
     Ordinary callers use only sid, original, and optional Neon tool-body flags. A failed partial live read
     is discarded, never merged.

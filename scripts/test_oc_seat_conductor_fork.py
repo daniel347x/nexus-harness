@@ -112,6 +112,44 @@ class Host:
         raise AssertionError(method)
 
 
+def _wire_holder_evidence(monkeypatch, state, program):
+    """Wire changing registry fixtures through real Store, Meta and Room, never a holder replacement."""
+    import oc_meta
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude, MemoryOpenCode, MemoryRecords
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+
+    class Records(MemoryRecords):
+        def root(self, handle):
+            state["registry"].append(handle)
+            return super().root(handle)
+
+    def open_meta(**kwargs):
+        bound = state["bound"]
+        if isinstance(bound, Exception):
+            raise bound
+        sid, number = bound if bound else (None, None)
+        # The legacy field retains this test's deliberately short cc-another identity as authored evidence.
+        rows = [{"number": number, "opencode_session_id": sid}] if sid else []
+        records, cc, oc = Records(), MemoryClaude(), MemoryOpenCode()
+        records.roots[program] = {"name": f"{program} Fixture program #prog-root", "note": "",
+                                  "registry": rows, "children": []}
+        cards = []
+        if sid:
+            labels = {"kind": "conductor", "program": program, "registry_n": number, "conductor_n": number}
+            cards = [make_card1(sid, program=program, lifetime_class="conductor", labels=labels)]
+            if sid.startswith("cc-"):
+                cc.put({"id": sid, "role": "conductor", "program": program, "owner": "host",
+                        "state": "ready", "labels": labels, "created": T0, "recency": T0})
+            else:
+                oc.write({"id": sid, "metadata": labels, "time": {"created": T0 * 1000}})
+        store = make_meta_store(sessions=cards)
+        return Meta(store, Seats(store), feeds={"records": records, "claude": cc, "opencode": oc}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+
+
 @pytest.fixture
 def conducting(tmp_path, monkeypatch):
     record = {"execution_id": CON, "role": "conductor", "cwd": str(tmp_path), "generation": 4, "program": PROGRAM,
@@ -125,12 +163,7 @@ def conducting(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "stdin", NoStdin())
     monkeypatch.setattr(oc_seat, "stamp_sender", lambda: (CON, "conductor"))
 
-    async def current_conductor(program, **kw):
-        state["registry"].append(program)
-        if isinstance(state["bound"], Exception):
-            raise state["bound"]
-        return state["bound"]
-    monkeypatch.setattr(oc_seat, "current_conductor", current_conductor)
+    _wire_holder_evidence(monkeypatch, state, PROGRAM)
     monkeypatch.setattr(oc_seat, "root_is_quick", lambda program: state["quick"])
 
     def forbidden(*a, **k):

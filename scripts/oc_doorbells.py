@@ -930,9 +930,9 @@ def inbox_lines(inbox: dict | None, by_id: dict, *, active: set[str] | None = No
 
 # @beacon[
 #   id=oc-doorbells@render,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=Render Manager doorbells, engine watch status/count, and started sessions with watched/unwatched coverage and re-arm lines; collapses quiet Managers under --all and collapses engine watches (--session/--manager to one count line; bare/--all to active open watches plus one count line for rang/idle watches) via oc_common.cap_line/cap_list.,
+#   comment=Render existing Manager doorbells, recorded watches and started-session coverage. Missing cached phases come from canonical Room session evidence, never a raw-record turn RPC or an invented running default; retain re-arm lines and existing concise projections.,
 # ]
 def render(managers, scopes, bells, started, sessions, notes, now, coverage_bells=None, registry=None, inbox=None,
            *, active=None, collapse_watches=False, collapse_quiet_managers=False):
@@ -1001,8 +1001,20 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
                                                   else " (keeper down)")
                                 for _ in item.get("inbox_watchers") or []])
         status = "watched · " + watching if watching else "unwatched"
-        phase = (item.get("phase") or s.get("doorbell_activity")   # a started (busy) record's turn end, as it reads
-                 or (seat_turn.turn_end(s["id"], record=s["record"]).phase if s.get("record") else "running"))
+        phase = item.get("phase") or s.get("doorbell_activity")
+        if not phase:
+            try:
+                import oc_meta
+                with oc_meta.open_room() as room:
+                    answer = room.session(s["id"])
+                    data = answer.get("data") or {}
+                    phase = ("unknown" if oc_meta._room_status_token(answer) == "unknown" else
+                             "gone" if (answer.get("error") or {}).get("code") == "not_found" else
+                             data.get("phase") or "unknown")
+                    if oc_meta._room_watch_wait(room, data):
+                        phase = "waiting"
+            except Exception:  # noqa: BLE001 — unknown evidence is not a running default
+                phase = "unknown"
         via = item["via"]
         source = scopes.get(via) if isinstance(via, str) else None
         if source and source.get("backend") == "opencode":
@@ -1026,9 +1038,9 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 
 # @beacon[
 #   id=oc-doorbells@main,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=Read-only Manager doorbell inventory across Claude OpenCode and Antigravity: reuse stored native role and parent selections, existing runtime task readers and lock-free waiter proof, retain independent backend UNKNOWNs, and show concise engine watches (count line for --session/--manager; active open watches plus rang/idle count line for bare/--all) and quiet-manager collapsing under --all without registering sending or re-arming anything.,
+#   comment=Read Manager doorbells across all three backends with canonical Room session phases and fully paged indexed discovery. Native labels, tasks and waiter proofs remain supplements; preserve independent coverage notes, recorded watches, re-arm output and concise Manager projections without writes.,
 # ]
 def main(argv=None, *, environ=None):
     """List selected typed Managers and their existing task or waiter evidence on each runtime."""
@@ -1136,26 +1148,42 @@ def main(argv=None, *, environ=None):
         if host is not None and (getattr(host, "health", {}).get("seat_interface") or 0) < oc_backend.SEAT_INTERFACE:
             notes.append("Started-session provenance UNKNOWN: host does not expose the seat label interface; "
                          "showing fields it does expose.")
-        try:
-            active_oc = oc_get("/api/session/active", timeout=20) if opencode_ok else None
-            if opencode_ok and not isinstance(active_oc, dict):
-                raise ValueError("unexpected active-session response")
-        except Exception as e:  # noqa: BLE001 — liveness is a separate read from the inventory
-            active_oc = None
-            notes.append("OpenCode active-session liveness UNKNOWN: " + (plain(e) or type(e).__name__))
         sessions = sessions_from(records + agy_records, opencode)
         normalize_targets(coverage_bells, host, None, sessions)
         if call is not None:   # the sessions the listing names beyond its starting records, asked by key
             records = related_claude(call, records, coverage_bells, registry)
             sessions = sessions_from(records + agy_records, opencode)
-        active = {r["execution_id"] for r in records if oc_backend.seat_busy(r)}
-        active |= {r["execution_id"] for r in agy_records if r.get("occupied") or r.get("busy")}
-        unknown = ()
-        if active_oc is not None:
-            active |= set(active_oc)
-        elif opencode_ok:
-            unknown = ("opencode",)
-            notes.append("OpenCode active-session liveness UNKNOWN; only starts from the last 24 hours are listed.")
+        phases, active, unknown = {}, set(), ()
+        active_oc = None
+        try:
+            import oc_meta
+            from engine.meta.views import coverage_state, format_coverage
+            with oc_meta.open_room() as room:
+                indexed, pages = oc_meta._room_pages(lambda cursor: room.sessions(cursor=cursor))
+                by_room = {row["id"]: row for row in indexed}
+                for s in sessions:
+                    sid = s["id"]
+                    answer = {"data": by_room[sid]} if sid in by_room else room.session(sid)
+                    data = answer.get("data") or {}
+                    token = oc_meta._room_status_token(answer)
+                    phases[sid] = ("unknown" if token == "unknown" else
+                                   "gone" if (answer.get("error") or {}).get("code") == "not_found" else
+                                   data.get("phase") or "unknown")
+                    if oc_meta._room_watch_wait(room, data):
+                        phases[sid], token = "waiting", "bg-wait"
+                    if token in ("busy", "starting", "recovering", "bg-wait"):
+                        active.add(sid)
+                cov = oc_meta._room_typed_coverage(room, pages, listing=True)
+                unknown = tuple(b for b in ("claude", "opencode", "antigravity")
+                                if coverage_state(cov.get(b)) not in ("ok", "not_offered")
+                                or cov.get(b, {}).get("incomplete"))
+                for backend in unknown:
+                    notes.append(f"{backend} liveness UNKNOWN: {format_coverage(cov.get(backend))}")
+                if "opencode" not in unknown:
+                    active_oc = {sid: {} for sid in active if sid.startswith("ses_")}
+        except Exception as error:  # noqa: BLE001 — starts remain provenance, never an affirmative liveness claim
+            unknown = ("claude", "opencode", "antigravity")
+            notes.append("Room liveness UNKNOWN: " + plain(error))
         from oc_seat import launched_conductors, live_manager_forks
         live_forks = opencode_live_forks(opencode_selected, opencode)
         live_forks |= {r["execution_id"] for r in agy_records
@@ -1175,7 +1203,9 @@ def main(argv=None, *, environ=None):
             active.update(queued)
             notes.extend(inbox_notes)
         started = started_sessions(sessions, managers, numbers, active, live_forks, args.all,
-                                   args.session is not None, unknown=unknown)
+                                    args.session is not None, unknown=unknown)
+        for item in started:
+            item["phase"] = phases.get(item["session"]["id"], "unknown")
         if args.session and not managers:
             notes.append(f"Doorbell conversation mapping UNKNOWN for Manager-Session-{args.session}; "
                          "matching starts are listed by provenance label.")

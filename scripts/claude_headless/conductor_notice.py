@@ -208,8 +208,14 @@ class ConductorNotices:
         self.save(operation_id, program, problem=problem, attempts=entry.get('attempts', 0) + 1,
                   next_attempt_at=self.clock() + delay, **({'status': 'expired'} if expired else {}))
 
+    # @beacon[
+    #   id=conductor-notice@prepare,
+    #   slice_labels=opc-room-api,opc-addressing,
+    #   kind=ast,
+    #   comment=Use the default fresh off-thread Room resolver before durably staging a Claude or OpenCode account-switch recipient, id and text. Preserve Manager exclusion and Neon inapplicable without sending.,
+    # ]
     async def prepare(self, record, program, entry):
-        """Resolve the current Conductor now, then make recipient, id and text durable before any send."""
+        """Resolve the current Room holder, then durably stage the applicable notice before any send."""
         from .observer_recovery import _route, resolve_current_conductor
         value = (self.resolve or resolve_current_conductor)(program)
         route = _route(await value if inspect.isawaitable(value) else value)

@@ -297,13 +297,54 @@ class Lean(unittest.TestCase):
         self.assertIn(" UNKNOWN ", unknown[1])
 
 
+def running_meta_opener(active, sessions, *, db=None, claude=None, agy=None):
+    """Real indexed Room evidence at the acquisition boundary; native metadata remains separately mocked."""
+    from engine.meta import Meta, index, rules
+    from engine.meta.feeds import AGY_ABSENT
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+    claude = claude or {"ok": True, "sessions": [], "status": {}}
+    agy = agy or {"status": "ok", "sessions": [], "status_map": {}}
+    statuses = {**(active if isinstance(active, dict) else {}), **claude.get("status", {}),
+                **agy.get("status_map", {})}
+    native = {s["id"]: s for s in [*(db or []), *sessions, *claude.get("sessions", []), *agy.get("sessions", [])]}
+    silent = ([] if isinstance(active, dict) else ["opencode"])
+    if not claude.get("ok"):
+        silent.append("claude")
+    if agy.get("status") in ("unavailable", "not_offered"):
+        silent.append("antigravity")
+    rows = []
+    for sid in dict.fromkeys([*native, *statuses]):
+        s = native.get(sid) or {"id": sid}
+        md = s.get("metadata") or {}
+        token = statuses.get(sid)
+        token = token.get("type") or "busy" if isinstance(token, dict) else token
+        phase = {"busy": "running", "retry": "recovering", "bg-wait": "waiting"}.get(token, token or "done")
+        program = rules.program_handle(md.get("program"))
+        card = make_card1(sid, phase=phase, program=program, parent=s.get("parentID"), labels=md)
+        rows.append({"id": sid, "backend": rules.backend_of(sid), "program": program,
+                     "parent": s.get("parentID"), "kind": md.get("kind"), "title": s.get("title"),
+                     "created": T0, "recency": T0, "facts": {**s, "card1": card}})
+
+    def open_meta(**kwargs):
+        store = make_meta_store(sessions=rows, silent_feeds=silent)
+        if agy.get("status") == "not_offered":
+            with store.write("meta") as tx:
+                index.set_silent(tx, "antigravity", AGY_ABSENT, now=T0)
+        return Meta(store, Seats(store), feeds={}, clock=lambda: T0)
+
+    return open_meta
+
+
 class Reads(unittest.TestCase):
     def run_mode(self, active, sessions, no_workflowy=False, inventory_error=None, verify_programs=False, db=None,
                  claude=None, agy=None):
         buf = io.StringIO()
         claude_inv = claude if claude is not None else {"ok": True, "sessions": [], "status": {}, "note": ""}
         agy_inv = agy if agy is not None else {"status": "ok", "sessions": [], "status_map": {}, "note": ""}
-        with patch.object(R, "oc_get", return_value=active) as get, \
+        with patch("oc_meta.open_meta", side_effect=running_meta_opener(
+                 active, sessions, db=db, claude=claude_inv, agy=agy_inv)) as acquire, \
+             patch.object(R, "oc_get", return_value=active), \
              patch.object(R, "oc_list", return_value=sessions, side_effect=inventory_error) as listing, \
              patch.object(R, "verify_running_roots", new_callable=AsyncMock, return_value=({}, [])) as roots, \
              patch.object(R, "proxy_states", return_value={}), \
@@ -316,13 +357,13 @@ class Reads(unittest.TestCase):
              patch.object(V, "push_modal", side_effect=AssertionError("modal forbidden")), \
              contextlib.redirect_stdout(buf):
             code = asyncio.run(R.run_running(no_workflowy, verify_programs))
-        return code, buf.getvalue(), get, listing, roots
+        return code, buf.getvalue(), acquire, listing, roots
 
     def test_all_directory_inventory_short_deadline_and_no_workflowy(self):
         code, out, get, listing, roots = self.run_mode(
             {"c": {"type": "running"}}, [session("c", "[ap:PROG01]-001", md={"program": "PROG01", "kind": "conductor"})], True)
         self.assertEqual(code, 0)
-        get.assert_called_once_with("/api/session/active", timeout=R.ACTIVE_SECONDS)
+        get.assert_called_once_with()
         self.assertEqual(listing.call_args.args, ("/api/session",))
         self.assertNotIn("params", listing.call_args.kwargs)
         self.assertIn("deadline", listing.call_args.kwargs)
@@ -384,7 +425,7 @@ class Reads(unittest.TestCase):
             self.assertIn("status UNKNOWN", out)
             self.assertNotIn("No sessions running", out)
             listing.assert_not_called()
-        with patch.object(R, "oc_get", side_effect=TimeoutError()), contextlib.redirect_stdout(io.StringIO()) as buf:
+        with patch("oc_meta.open_meta", side_effect=TimeoutError()), contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(asyncio.run(R.run_running()), 2)
             self.assertIn("status UNKNOWN", buf.getvalue())
 
