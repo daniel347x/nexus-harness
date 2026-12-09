@@ -345,9 +345,11 @@ plan = { status = "ignored", why = "the plan list is retained in the raw frame; 
 available_commands_update = { status = "ignored", why = "a command catalog notice; no branch reads it" }
 current_mode_update = { status = "ignored", why = "a mode notice; choices are verified from config_option_update instead" }
 user_message_chunk = { status = "ignored", why = "a replayed echo of the user's own input seen during session/load; nothing is delivered from it" }
+session_info_update = { status = "ignored", version = "1.5.27", why = "a session-info notice retained in the raw frame; no branch reads it" }
 
-# The tool names a guard or a reader matches, and every other tool `system/init` lists (V4). Claude's consumed three
-# are the root-search guard's; the rest are named by a role policy and executed natively.
+# The tool names a guard or a reader matches, and every other tool `system/init` lists (V4). Bash, Grep and Glob
+# feed the root-search guard; the Workflowy family feeds the host's permission/invocation reader. The remaining tools
+# execute natively and have no name-specific harness reader.
 [surface.claude.tool]
 Bash = { status = "consumed" }
 Grep = { status = "consumed" }
@@ -360,6 +362,16 @@ WebSearch = { status = "ignored", why = "named by role policy and executed nativ
 TaskStop = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
 Agent = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
 SendMessage = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+Task = { status = "ignored", version = "2.1.337", why = "listed by system/init and executed natively; the harness reads no Task-specific field" }
+mcp__context__context_status = { status = "ignored", version = "2.1.337", why = "a bound MCP tool named by role policy and executed natively; the harness reads no tool-name-specific field" }
+mcp__workflowy__anchor = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__beacon = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__glimpse = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__lightning_rod = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__node = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__slice_group = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__system = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__tag = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
 
 [surface.antigravity.tool]
 run_command = { status = "consumed" }

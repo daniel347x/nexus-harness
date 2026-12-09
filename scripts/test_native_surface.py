@@ -80,7 +80,7 @@ HOOK_EVENTS = {"PostInvocation", "PostToolUse", "PreInvocation", "PreToolUse", "
 SESSION_UPDATES_CONSUMED = {"usage_update", "config_option_update", "tool_call", "tool_call_update",
                             "agent_message_chunk"}
 SESSION_UPDATES_IGNORED = {"agent_thought_chunk", "plan", "available_commands_update",
-                           "current_mode_update", "user_message_chunk"}
+                           "current_mode_update", "user_message_chunk", "session_info_update"}
 
 
 def test_the_v2a_surfaces_are_the_literals_their_module_views_replace():
@@ -114,7 +114,16 @@ def test_entry_returns_the_declared_fields_or_none():
     assert native_surface.entry('claude', 'tool', 'Bash') == {'status': 'consumed'}
 
 
-CLAUDE_TOOLS_IGNORED = {'Read', 'Edit', 'Write', 'WebFetch', 'WebSearch', 'TaskStop', 'Agent', 'SendMessage'}
+CLAUDE_TOOLS_CONSUMED = {
+    'Bash', 'Grep', 'Glob',
+    'mcp__workflowy__anchor', 'mcp__workflowy__beacon', 'mcp__workflowy__glimpse',
+    'mcp__workflowy__lightning_rod', 'mcp__workflowy__node', 'mcp__workflowy__slice_group',
+    'mcp__workflowy__system', 'mcp__workflowy__tag',
+}
+CLAUDE_TOOLS_IGNORED = {
+    'Read', 'Edit', 'Write', 'WebFetch', 'WebSearch', 'TaskStop', 'Agent', 'SendMessage',
+    'Task', 'mcp__context__context_status',
+}
 ANTIGRAVITY_TOOLS_IGNORED = {
     'read_file', 'write_file', 'edit_file', 'search_web', 'invoke_subagent', 'define_subagent',
     'manage_subagents', 'send_message', 'update_steps', 'ask_question', 'run_workflow', 'swarm',
@@ -138,7 +147,7 @@ def test_the_v4_surfaces_are_the_literals_their_module_views_replace():
     from claude_headless import agy_context, antigravity, controls, host
     from claude_headless.catalog import rules
 
-    assert native_surface.names('claude', 'tool', 'consumed') == {'Bash', 'Grep', 'Glob'}
+    assert native_surface.names('claude', 'tool', 'consumed') == CLAUDE_TOOLS_CONSUMED
     assert native_surface.names('claude', 'tool', 'ignored') == CLAUDE_TOOLS_IGNORED
     assert native_surface.names('antigravity', 'tool', 'consumed') == {'run_command', 'manage_task', 'schedule',
                                                                      'call_mcp_tool'}
