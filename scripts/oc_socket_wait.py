@@ -41,7 +41,7 @@ START_GRACE_S = 600.0   # a socket this young may still be waiting for its subag
 SINCE_SLACK_S = 600.0   # clock slack between Workflowy's `created` stamp and the host's / OpenCode's stamps
 TAIL = 1500
 RULE = "-" * 96
-MANAGER_AGENTS = ("manager", "manager-gpt")   # = oc_doorbell.MANAGER_AGENTS
+from engine.meta.rules import is_manager_agent
 
 _AP = re.compile(r"\[?ap:([A-Za-z0-9]+)\]?")                   # a handle as given (fullmatch)
 _AP_IN_TEXT = re.compile(r"\[ap:([A-Za-z0-9]+)\]")             # an AP-ID cited in a prompt
@@ -278,7 +278,8 @@ def opencode_quick_child(handle: str, sessions: list[dict], *, since: float | No
     by_id = {s.get("id"): s for s in sessions}
     created = lambda s: float((s.get("time") or {}).get("created") or 0) / 1000.0  # noqa: E731
     kids = [s for s in sessions if s.get("agent") == "manager-quick" and s.get("parentID")
-            and (by_id.get(s["parentID"]) or {}).get("agent") in MANAGER_AGENTS
+            and is_manager_agent((by_id.get(s["parentID"]) or {}).get("agent"),
+                                 ((by_id.get(s["parentID"]) or {}).get("metadata") or {}).get("kind"))
             and not (since is not None and created(s) < since - SINCE_SLACK_S)]
     kids.sort(key=created, reverse=True)
     if first_prompt is None:

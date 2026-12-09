@@ -629,7 +629,7 @@ def launch_finder(agent, *, socket, title, log_path, allocated=None, no_chinese=
     if no_chinese and not research.non_chinese_model(launch["model"]):
         raise research.ResearchError(f"{agent} is not allowed under the no-Chinese rule; not started.")
     sid = research._start_one(launch, socket=socket, title=title, log_path=log_path, allocated=allocated,
-                              launcher="oc_view.find", default_row="MGR_TOOL.finder")
+                              launcher="oc_view.find", default_row="MGR_TOOL.finder", kind="finder")
     return sid, launch
 
 

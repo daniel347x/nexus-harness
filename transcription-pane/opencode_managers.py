@@ -26,6 +26,7 @@ from oc_common import context_profile
 from oc_running import MANAGER_AGENTS, is_manager_session
 from claude_reader import HistoryBlocks, ReaderError, check_history_mode
 from opencode_conversation import row_ref
+from engine.meta import vocab
 
 WORKSPACE = "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions"
 SID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
@@ -93,7 +94,7 @@ def message_row_refs(message):
 #   id=opc-pane@OpenCodeManagers,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One durable OpenCode Manager intent owner: actual root-agent authority; server-clock native ids; one create/Send/control POST then exact read-only reconciliation across pane restarts. No process lifecycle or provider credentials in browser responses.,
+#   comment=Own durable OpenCode Manager intents with registry-stamped Manager births actual root-agent authority server-clock ids and one create send or control POST followed by exact read-only reconciliation across pane restarts. Browser responses carry no process lifecycle or credentials.,
 # ]
 class OpenCodeManagers:
     def __init__(self, path=None, client=oc_client, clock=time.time, workspace=WORKSPACE):
@@ -369,7 +370,7 @@ class OpenCodeManagers:
     #   id=opc-pane@OpenCodeManagers.execute,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Claims a durable prepared intent before exactly one native POST; repeated calls and pane restart only read receipts. Revalidates root Manager authority, stamps typed metadata.manager_session on launch when supplied via oc_doorbells.manager_number, and compares first-admitted native payload, never treating an id alone as an ACK.,
+    #   comment=Claim a prepared intent before one native POST and stamp Manager launch metadata through vocab with registered class owner and optional typed Manager Session; preserve root authority exact receipt reconciliation and first-admitted payload comparison across repeated calls and pane restarts.,
     # ]
     def execute(self, operation_id, kind):
         record = self._record(operation_id)
@@ -402,7 +403,7 @@ class OpenCodeManagers:
                 stamped = oc_doorbells.manager_number({"manager_session": str(intent.get("managerSession") or "").strip()})
                 status, data = self.client.oc_create_session(title=intent["name"], agent=intent["agent"], model=intent["model"],
                     directory=self.workspace, id=record["nativeId"],
-                    **({"metadata": {"manager_session": stamped}} if stamped else {}))
+                    metadata=vocab.opencode(vocab.Start("manager", manager_session=stamped)))
             elif intent["operation"] == "interrupt":
                 status, data = self.client.oc_interrupt(intent["target"]["sessionId"])
                 if status < 400 and isinstance(data, dict) and type(data.get("interrupted")) is bool:

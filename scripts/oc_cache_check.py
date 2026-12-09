@@ -31,6 +31,8 @@ import argparse
 import sys
 
 import oc_client as c
+from engine.meta import vocab
+from oc_pack import fork_session
 
 
 def assistant_tokens(sid):
@@ -47,7 +49,7 @@ def cached(t):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Live cache checks: the simple N-turns-then-F-forks proof (an ACK-sized prefix, not reading coverage) on the GPT-6.1 Sol default, and the opt-in finished-feature journey through the real oc_seat dispatch/fork/resume/wait/info owners from one owned-input manifest (pre-pass → same-level F1 → changed-level F2 → completed --extend → F3) with both accounts, copy/identity/recall/obedience evidence, post-proxy effort and exact-id cleanup; explicit model pins remain unchanged.,
+#   comment=Run the existing cache proof with registered probe birth metadata and fork_session instead of raw native forks; preserve model pins turn and fork measurements exact cleanup and the opt-in finished-feature journey through the existing seat owners.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live check: does the ChatGPT plan's prompt cache work through OpenCode?")
@@ -73,7 +75,8 @@ def main() -> int:
     created: list[str] = []
     judged = hits = 0
     try:
-        _, session = c.oc_create_session(title="oc_cache_check", model=c.parse_model_ref(args.model))
+        _, session = c.oc_create_session(title="oc_cache_check", model=c.parse_model_ref(args.model),
+                                         metadata=vocab.opencode(vocab.Start("probe")))
         sid = session["id"]
         created.append(sid)
         print(f"session {sid} · {args.model} · {args.turns} turns, then {args.forks} fork(s)", flush=True)
@@ -89,8 +92,7 @@ def main() -> int:
             hits += read > 0
             print(f"  turn {i}: cached {read} of {total} ({pct:.0f}%)  {'HIT' if read else 'MISS'}", flush=True)
         for k in range(1, args.forks + 1):
-            _, fork = c.oc_fork(sid)
-            fid = fork["id"]
+            fid = fork_session(sid, f"oc_cache_check fork {k}", metadata=vocab.opencode(vocab.Start("probe")))
             created.append(fid)
             c.oc_prompt(fid, f"Reply with the single word: fork{k}.")
             c.oc_wait(fid, timeout=180)

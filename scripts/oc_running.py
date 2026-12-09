@@ -17,6 +17,7 @@ from pathlib import Path
 
 from oc_client import OPENCODE_BASE, model_ref_str, oc_get, oc_list
 from oc_binding import row_session_id
+from session_kinds import has_trait
 
 ROOT_LIMIT = 4
 ROOT_BYTES = 16 * 1024
@@ -172,14 +173,21 @@ def live_children(inventory, active_ids):
     return children
 
 
+# @beacon[
+#   id=oc-running@session_role,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Shared lean-row and running-JSON role projection: registered fork traits win over inherited Conductor agents or bindings; preserve historical fork binding and root-agent rules plus existing holder and quick-worker precedence.,
+# ]
 def session_role(inventory, sid, session):
-    """The shared seat-role classifier for the lean rows and the running JSON: conductor when the session
-    owns registry bindings (or is a root conductor agent that is not a fork: a Conductor's fork keeps its
-    base's agent, so its `kind: fork` label is read first), else metadata kind, else worker/session, with
-    quick workers/helpers named. Manager conversations render their own role in the JSON envelope."""
+    """Project roles for lean rows and running JSON. Registered fork kinds win over inherited Conductor agents
+    or bindings; legacy forks retain explicit binding precedence but never inherit a root Conductor agent.
+    Other holder and quick-worker rules are unchanged. Managers render their own role in the JSON envelope."""
     owners = inventory.owners
     s = session if isinstance(session, dict) else {}
     md = metadata(s)
+    if has_trait(md.get("kind"), "is_fork"):
+        return md["kind"]
     root_conductor = s.get("agent") == "conductor" and not s.get("parentID") and md.get("kind") != "fork"
     role = "conductor" if sid in owners.bindings or root_conductor else md.get("kind") or ("worker" if s.get("parentID") else "session")
     if md.get("quick") and role in ("seat", "helper"):

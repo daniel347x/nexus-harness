@@ -18,8 +18,9 @@ retains its dated pre-build baseline.
 
 ```mermaid
 flowchart TD
-    START["Existing launch owners: oc_launch and oc_seat"] --> VOCAB["engine.meta.vocab.Start and backend spellings"]
-    VOCAB --> LC["lifetime_class stamped at birth: conductor, standing, base, job; manager by its own launcher"]
+    START["Existing launch owners: CLI, Manager App, memory, reports and probes"] --> VOCAB["engine.meta.vocab.Start and backend spellings"]
+    SK["session_kinds.toml: one kind registry with stat-keyed reload"] --> VOCAB
+    VOCAB --> LC["Registered lifetime_class and accounting_owner stamped at birth"]
     VOCAB --> OC["OpenCode ses_: metadata and parentID"]
     VOCAB --> CC["Claude cc-: immutable labels and record relationships"]
     VOCAB --> AGY["Neon agy-: labels and program / socket / parent"]
@@ -64,11 +65,24 @@ flowchart TD
 `kind` (`quick|full`), the journal operation `kind` (`create|edit|…`) and an AP's
 `record_kind` are five different namespaces.
 
-`vocab.lifetime_class` derives the class from typed launch facts only, and every
-start built through `vocab` stamps it beside the other launch facts (OpenCode
-metadata, Claude and Neon labels). `vocab.class_of` reads it back. Meta projects
-the canonical card's class: Rule C also infers `job` from legacy typed `kind=seat`,
-while genuinely unclassified launch facts read `unknown` and store NULL.
+`vocab.lifetime_class` resolves the registered kind and rejects a conflicting
+explicit class. `config/session_kinds.toml` alone owns kind → class, default
+accounting owner, optional row reference and traits; `session_card` owns the five
+classes, `oc_stamp.ROWS` owns row codes, and `standing_roles.toml` owns per-role
+rows. `session_kinds` reloads on resolved path, nanosecond mtime and size changes.
+Every backend stamps the birth class and owner; programs take precedence, then
+standing roles, inherited helper/seat-fork owners, and kind defaults. Historical
+attribution is read from its stamp, never recomputed from today's catalog.
+
+`manager_fork` remains a job and `conductor_fork` has Conductor lifetime without
+becoming the current Conductor. Shared predicates consume registry traits while
+retaining historical `"fork"` compatibility. `vocab.class_of` reads the birth
+stamp; unknown stays unknown, and the frozen OpenCode Manager fallback handles
+legacy/unmanaged rows. Rule C is likewise frozen. Phase A1 changes callers only:
+strict launch boundaries and the live synthetic-row witness remain Phase A2.
+Meta projects the canonical card's class: Rule C also infers `job` from legacy
+typed `kind=seat`, while genuinely unclassified launch facts read `unknown` and
+store NULL.
 
 Ownership does not use a session title. `RunningOwners` records conflicting
 registry, metadata and parent evidence rather than silently repairing it.
@@ -101,7 +115,7 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 |---|---|---|---|---|
 | Native session ID and backend | Existing runtime launch owner | `row_binding`, backend adapters, `seat_turn` | Typed identity and ID grammar | Which runtime owns the execution, not that its output landed |
 | Program, socket, parent and Conductor launch relationships | `vocab.opencode`, `claude`, `antigravity`; native metadata or host records | `RunningOwners`, `session_socket`, Meta feeds | Typed fields | Attribution and assigned destination; unstamped sockets remain unknown |
-| Lifetime class | `vocab.lifetime_class` at start; `claude_manager_headless.launch_labels` for a Manager | `vocab.class_of`, `SessionView.lifetime_class`, `Meta.claims` | Typed launch fact | How long the session is meant to live; unstamped reads `unknown` |
+| Lifetime class and accounting owner | `session_kinds` registry resolved by `vocab` at every managed start | `vocab.class_of`, `metadata_of`, `SessionView.lifetime_class`, `Meta.claims`; usage readers consume birth attribution | Typed birth facts | Intended lifetime and accounting attribution; unstamped class reads `unknown` |
 | Numbered Conductor binding | `oc_launch.bind_row`; `program_interface.sessions` in the root | `oc_registry.read_registry`, `conductor_now` | YAML fields; backend-specific binding validation | Which session holds a tenure; `closed` is not native death |
 | Archived Conductor rows | `oc_registry.move_closed_rows`; chained archive parts | Shared full registry reader | YAML rows and revision-keyed history | Historical identity; copy/readback precedes root removal |
 | Canonical ConductorState | Root `program_interface.state`, else exact direct-child title | `oc_registry.state_record`, bookkeeping and legacy readers | Typed pointer; title fallback; parsed YAML | Which authored state page to read |

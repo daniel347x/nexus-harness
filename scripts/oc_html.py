@@ -480,7 +480,7 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 #   id=oc-html@open_report,
 #   slice_labels=opc-html-report,opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=oc.sh html open: finds the home (live, sealed, archived or none; anything but live needs --under), refuses a name over 60, or an empty brief at discretion, on request or for desk, before any write, and at a stop or a wave's end writes the standing line (NO_BRIEF) in place of a brief; warns of reports already being written, mints the human-kind report page (its AP-ID is the identifier, #prog-html) with the head, Dan's recorded words since the last report (gather_words, between the head and the brief), the brief and the writer's briefing, makes its folder (Exporter.folder_for, token=ID), puts the being-written line on the live cards, populates the optional structured receipt (report.id, report.folder, report.start argv), and prints the five lines resolving oc_seat.sh and oc.sh via published_source.stable_entry. --reuse takes an existing report up again (a new dated brief, Dan's words gathered afresh; nothing minted), which also completes a half-failed open.,
+#   comment=Prepare the existing HTML report page folder card lines and exact start receipt using stable launchers; choose kind seat for a live program or desk_report without one. Preserve home brief and reuse rules Dan's gathered words and existing output shape.,
 # ]
 async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, human=(), also=(), under=None,
                       reuse=None, by=None, clock=time.time, receipt_out: dict | None = None) -> list[str]:
@@ -558,9 +558,10 @@ async def open_report(wf, *, about: str, name: str, trigger: str, brief: str, hu
                                              'since': f'{L.eastern(now):%H:%M}'})
     seat_sh = stable_entry('scripts/oc_seat.sh', origin=__file__)
     oc_sh = stable_entry('scripts/oc.sh', origin=__file__)
-    seat = f'bash {seat_sh} quick --agent {WRITER_AGENT} --socket "[ap:{ident}]"'
+    kind = 'seat' if home['state'] == 'live' else 'desk_report'
+    seat = f'bash {seat_sh} quick --agent {WRITER_AGENT} --socket "[ap:{ident}]" --kind {kind}'
     seat += f' --program "[ap:{home["core"]}]" --no-map' if home['state'] == 'live' else ''
-    start_argv = ['bash', str(seat_sh), 'quick', '--agent', WRITER_AGENT, '--socket', f'[ap:{ident}]']
+    start_argv = ['bash', str(seat_sh), 'quick', '--agent', WRITER_AGENT, '--socket', f'[ap:{ident}]', '--kind', kind]
     if home['state'] == 'live':
         start_argv += ['--program', f'[ap:{home["core"]}]', '--no-map']
     start_argv += ['--row', 'RESEARCH.explain', '--no-wait']

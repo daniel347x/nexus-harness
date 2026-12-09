@@ -28,7 +28,7 @@ def new_input_ids(agent: str | None = None) -> tuple[str, str]:
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Start a memory seat with its live doctrine and run metadata through the existing Claude owner or registered OpenCode quick agent; preserve preallocated native ids caller attribution and context target. Neon background exclusion and Dan's no-GPT Desk ruling apply before launch effects.,
+#   comment=Start registered memory or daily-engine seats through vocab on Claude and inline OpenCode with registry birth kind class owner and row; retain doctrine preallocated native ids caller attribution extra run labels and context target. Neon background exclusion and Dan's no-GPT Desk ruling precede launch effects.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
                model: str | None = None, effort: str | None = None, context_target: float = 0.65,
@@ -37,10 +37,12 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
                new_execution_id: Callable[[], str] | None = None,
                launch_choice: Callable | None = None,
                message_uuid: str | None = None, quick_start: Callable | None = None) -> dict:
-    """Return the native launch identity; the existing starter owns admission and exact first input.
+    """Return the native launch identity with registry birth attribution on either backend.
 
     A string first_message gets an id preface. A callable also receives that id
     so its own text can name it wherever useful (for example --parent-seat).
+    The existing starter owns admission and exact first input. Extra labels retain
+    run facts but cannot replace the registered kind, class or accounting owner.
     All settings are arguments; this module never loads memory.config.
     """
     from background_seat_policy import check_launch
@@ -75,13 +77,20 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
                   "\n\nUse your native context_status tool with no arguments. Run oc_* commands through "
                   "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh. "
                   "Your run folder is the working directory. Preserve normal word spacing in prose.")
+        from engine.meta import vocab
+        import oc_stamp
+        sk = vocab.get_kind(kind)
+        stamp, _ = oc_stamp.launch_stamp(launcher=f"memory.{kind}", row=sk.default_row, row_by="default")
+        extras = {key: value for key, value in (extra_labels or {}).items()
+                  if key not in ("kind", "lifetime_class", "accounting_owner")}
+        oc_meta = vocab.opencode(vocab.Start(kind, stamp), memory_role=kind, **extras)
         try:
             sid = (quick_start or oc_seat.start_quick)(
                 agent=agent, socket=None, title=(extra_labels or {}).get("desk") or f"Memory {kind}",
                 variant=effort, target=context_target, lookup_conductor=False, launcher=f"memory.{kind}",
-                default_row="MGR_TOOL", first_message=prompt, system_prompt=system, directory=str(run_dir),
+                kind=kind, default_row=sk.default_row, first_message=prompt, system_prompt=system, directory=str(run_dir),
                 session_id=eid, message_id=mid, socket_result=False,
-                extra_metadata={**(extra_labels or {}), "kind": kind, "memory_role": kind, "lifetime_class": "job"})
+                extra_metadata=oc_meta)
         except SystemExit as error:
             raise SeatError(str(error)) from error
         return {"execution_id": sid, "message_uuid": mid}
@@ -97,11 +106,17 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
     body = first_message(eid) if callable(first_message) else first_message
     prompt = f"You are the {kind} (session {eid}).\n\n" + body
     choice = launch_choice(model=selected, variant=effort)
+    from engine.meta import vocab
+    import oc_stamp
+    sk = vocab.get_kind(kind)
+    stamp, _ = oc_stamp.launch_stamp(launcher=f"memory.{kind}", row=sk.default_row, row_by="default")
+    extras = {key: value for key, value in (extra_labels or {}).items()
+              if key not in ("kind", "lifetime_class", "accounting_owner")}
+    labels, _ = vocab.claude(vocab.Start(kind, stamp), memory_role=kind, **extras)
     return start(model=choice["model"], effort=choice["effort"], system_prompt=system,
                  prompt=prompt, role="worker", cwd=str(run_dir), execution_id=eid,
                  context_target=context_target,
-                 # Every memory/engine seat is a job unless its caller says otherwise, so the reaper never sees it as unknown.
-                 labels={"kind": kind, "memory_role": kind, "lifetime_class": "job", **(extra_labels or {})},
+                 labels=labels,
                  **({"message_uuid": message_uuid} if message_uuid is not None else {}))
 
 

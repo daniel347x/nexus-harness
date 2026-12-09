@@ -34,8 +34,39 @@ def test_memory_agent_keeps_doctrine_run_and_preallocated_native_input(tmp_path,
     assert call["session_id"] == "ses_pinned" and call["message_id"] == "msg_pinned"
     assert "The Desk doctrine, unchanged." in call["system_prompt"]
     assert call["directory"] == str(tmp_path) and call["socket"] is None
-    assert call["extra_metadata"] == {"run": "DK-test", "desk": "Desk-001", "kind": "desk",
-                                      "memory_role": "desk", "lifetime_class": "job"}
+    assert call["kind"] == "desk" and call["default_row"] == "MGR_TOOL"
+    expected = {"run": "DK-test", "desk": "Desk-001", "kind": "desk", "memory_role": "desk",
+                "lifetime_class": "job", "accounting_owner": "desk", "launcher": "memory.desk",
+                "row": "MGR_TOOL", "row_by": "default"}
+    assert {key: call["extra_metadata"][key] for key in expected} == expected
+
+
+@pytest.mark.parametrize(("kind", "owner"), [
+    ("desk", "desk"), ("proxy", "desk"), ("claim-writer", "memory"), ("engine-daily", "engine"),
+])
+def test_opencode_memory_kinds_keep_registry_birth_owner(runtime, monkeypatch, tmp_path, kind, owner):
+    folder = tmp_path / "agents/memory"
+    folder.mkdir(parents=True)
+    (folder / f"{kind}.md").write_text(f"The {kind} doctrine.")
+    monkeypatch.setattr(seats, "new_input_ids", lambda agent: ("ses_test", "msg_memory"))
+    monkeypatch.setattr(oc_seat, "seat_backend", lambda *a: "opencode")
+    monkeypatch.setattr(oc_seat, "agent_model", lambda a: "xai/grok-4.7#xhigh")
+    monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda **kw: None)
+    monkeypatch.setattr(oc_seat, "oc_request", lambda *a: (204, None))
+    got = seats.start_seat(
+        kind, tmp_path, "Use the existing memory assignment.",
+        agent="quick-grok47sub-xhigh", effort="xhigh", repo_root=tmp_path,
+        extra_labels={"run": "DK-registry", "kind": "manager", "lifetime_class": "manager",
+                      "accounting_owner": "manager"})
+    assert got == {"execution_id": "ses_test", "message_uuid": "msg_memory"}
+    backend, written = runtime["stamps"][0]
+    assert backend == "opencode"
+    assert written["lifetime_class"] == "job" and written["accounting_owner"] == owner
+    assert written["accounting_owner"] != "manager"
+    assert written["kind"] == kind and written["memory_role"] == kind
+    assert written["launcher"] == f"memory.{kind}"
+    assert written["row"] == "MGR_TOOL" and written["row_by"] == "default"
+    assert written["run"] == "DK-registry"
 
 
 @pytest.mark.parametrize("agent", ["quick-sol61-xhigh", "quick-neon-xhigh"])
@@ -64,7 +95,10 @@ def test_ordinary_opencode_worker_keeps_other_category_for_hand_started_runs():
     assert got["category"] == "other"
 
 
-def test_inline_quick_installs_doctrine_before_exact_input(runtime, monkeypatch, tmp_path):
+@pytest.mark.parametrize("extra_birth", [
+    {}, {"kind": "manager", "lifetime_class": "manager", "accounting_owner": "manager"},
+])
+def test_inline_quick_installs_doctrine_before_exact_input(runtime, monkeypatch, tmp_path, extra_birth):
     seen = []
     monkeypatch.setattr(oc_seat, "seat_backend", lambda *a: "opencode")
     monkeypatch.setattr(oc_seat, "agent_model", lambda a: "xai/grok-4.7#xhigh")
@@ -78,14 +112,16 @@ def test_inline_quick_installs_doctrine_before_exact_input(runtime, monkeypatch,
         agent="quick-grok47sub-xhigh", socket=None, first_message=lambda sid: f"Batch for {sid}.",
         system_prompt="The memory doctrine.", directory=str(tmp_path), lookup_conductor=False,
         session_id="ses_test", message_id="msg_exact", title="Desk-001",
-        launcher="memory.desk", default_row="MGR_TOOL",
-        extra_metadata={"kind": "desk", "memory_role": "desk", "lifetime_class": "job", "run": "DK-own"})
+        launcher="memory.desk", default_row="MGR_TOOL", kind="desk",
+        extra_metadata={"kind": "desk", "memory_role": "desk", "lifetime_class": "job", "run": "DK-own",
+                        **extra_birth})
     assert sid == "ses_test"
     assert [item[0] for item in seen] == ["mcp", "doctrine", "send"]
     assert seen[-1][2] == "Batch for ses_test." and seen[-1][3]["id"] == "msg_exact"
     written = runtime["stamps"][0][1]
     assert written["kind"] == "desk" and written["run"] == "DK-own"
     assert written["launcher"] == "memory.desk" and written["row"] == "MGR_TOOL"
+    assert written["accounting_owner"] == "desk" and written["lifetime_class"] == "job"
     saved = json.loads(oc_seat.first_input_path(sid).read_text())
     assert saved["system_prompt"] == "The memory doctrine."
     assert saved["message_id"] == "msg_exact" and saved["directory"] == str(tmp_path)

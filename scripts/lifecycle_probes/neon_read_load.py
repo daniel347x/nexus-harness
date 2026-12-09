@@ -409,6 +409,8 @@ class Load:
     def claude_control(self):
         import oc_backend
         import oc_claude
+        from engine.meta import vocab
+        labels, _ = vocab.claude(vocab.Start("probe"), quick=True, result_required="false", lifecycle_probe=LABEL)
         work = self.root.parent / 'claude-seat'
         work.mkdir(parents=True, exist_ok=True)
         try:
@@ -416,7 +418,7 @@ class Load:
                 model='claude-haiku-5-5', effort='low', role='worker', cwd=str(work),
                 system_prompt='You are a lifecycle control fixture on a scratch host. Reply with one word.',
                 prompt='Reply with the single word: ok', agent='quick-haiku55-low', enforce_quota=False,
-                labels={'kind': 'seat', 'quick': True, 'result_required': 'false', 'lifecycle_probe': LABEL},
+                labels=labels,
                 host=oc_backend.connect(self.host.path), out=lambda *a, **k: None, ready_budget=240)
             eid = self.claude['execution_id'] = started['execution_id']
             self.mutations.append({'what': 'claude launch', 'ok': True})
@@ -431,14 +433,15 @@ class Load:
     def neon_seat(self):
         """Three turns: a context call, one tool call, one background command that finishes after its last Stop."""
         from claude_headless.antigravity import idle_blocker
+        from engine.meta import vocab
+        labels, _ = vocab.antigravity(vocab.Start("probe"), quick=True, result_required="false", lifecycle_probe=LABEL)
         n = self.neon
         eid = n['execution_id'] = 'agy-' + str(uuid.uuid4())
         ok, answer = self.host.ask('neon', 'antigravity', operation='launch', host_uuid=eid[4:],
                                    model='gemini-4-neon', effort='xhigh', agent='quick-neon-xhigh',
                                    system_prompt=NEON_SYSTEM, doctrine_source='neon_read_load.py', role='worker',
                                    program=None, socket=None, parent=None,
-                                   labels={'kind': 'seat', 'quick': True, 'result_required': 'false',
-                                           'lifecycle_probe': LABEL})
+                                   labels=labels)
         self.mutations.append({'what': 'neon launch', 'ok': ok, **({} if ok else {'error': answer.get('error')})})
         if not ok:
             n['error'] = 'launch refused: ' + str(answer.get('error'))

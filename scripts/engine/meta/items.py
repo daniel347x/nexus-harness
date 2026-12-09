@@ -65,8 +65,8 @@ def detail_of(meta, row: dict) -> dict:
     labels = card.get("labels") or (facts.get("metadata") or {}) or facts.get("labels") or {}
     cls = card.get("class") or facts.get("class") or labels.get("lifetime_class") or vocab.class_of(facts)
     if cls == "unknown" and row.get("backend") == "opencode" and rules.is_manager(facts):
-        # P3 rev 2.5 E2.1 (B5): no launcher stamps an OpenCode Manager, so its class is derived from the one Manager
-        # test, oc_running.is_manager_session (its agent, and no ownership stamp), never from a title
+        # Frozen pre-cutover/unmanaged OpenCode fallback: use the one Manager test, never a title.
+        # Fresh managed Managers carry a registry-validated birth class; never add new kinds here.
         cls = "manager"
     # its program's state is never the raw meta_programs.status column: the judgment reads program_state (F1)
     return {"class": cls, "program": row.get("program")}

@@ -49,6 +49,7 @@ import oc_claude
 import oc_doorbell
 import oc_running
 import seat_turn
+from session_kinds import has_trait
 from engine.meta.rules import session_of
 from oc_client import oc_get, oc_list, oc_recent_messages
 from oc_unbog import session_name
@@ -104,14 +105,15 @@ def host_records(call, now=None, since=()):
 
 def window_records(call, records, now, since=()):
     """`records` plus every session active since the oldest moment that can still name one of them (see
-    host_records), one `inventory by window` question."""
+    host_records), including registered and legacy busy forks, in one `inventory by window` question."""
     from oc_claude_view import asked_rows
     starts = [*since]
     for r in records:
         if r.get("role") == "Manager" and r.get("owner") in ("host", "draining"):
             starts += [t.get("started_at") for t in (r.get("background_tasks") or {}).values()
                        if isinstance(t, dict) and t.get("status") not in TERMINAL]
-        if (r.get("labels") or {}).get("kind") == "fork" and oc_backend.seat_busy(r):
+        kind = (r.get("labels") or {}).get("kind")
+        if (kind == "fork" or has_trait(kind, "is_fork")) and oc_backend.seat_busy(r):
             starts.append(r.get("first_launched_at"))
     oldest = min((s for s in starts if isinstance(s, (int, float)) and not isinstance(s, bool)), default=now)
     rows = {r["execution_id"]: r for r in records if r.get("execution_id")}
@@ -158,7 +160,9 @@ def related_claude(call, records, bells, registry=(), now=None):
         return r.get("labels") if isinstance(r.get("labels"), dict) else {}
 
     def conductor(r):
-        return labels(r).get("kind") == "conductor" or r.get("role") == "conductor"
+        kind = labels(r).get("kind")
+        return (not has_trait(kind, "is_fork")
+                and (kind == "conductor" or r.get("role") == "conductor"))
 
     now = time.time() if now is None else now
     records = related_records(call, records, ids=[c.get("target") for b in bells for c in b["targets"]]
@@ -566,7 +570,7 @@ def fork_title(title, stamped):
 
 
 def fork_for_call(call, manager, sessions, shell, tool_id=None):
-    """The ONE fork this call created, or None.
+    """The ONE registered manager_fork or legacy fork this Manager call created, or None.
 
     Exact `fork_call` first (the native tool-call id, or the shell id if that is what got stamped), else
     the call's exact --title among forks created after this shell started — only when exactly one matches.
@@ -577,7 +581,7 @@ def fork_for_call(call, manager, sessions, shell, tool_id=None):
     matches = []
     for s in sessions:
         md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
-        if md.get("kind") != "fork" or md.get("forked_from") != manager:
+        if md.get("kind") not in ("manager_fork", "fork") or md.get("forked_from") != manager:
             continue
         exact = {str(md.get("fork_call") or ""), str(md.get("fork_shell") or "")}
         if (tool_id and tool_id in exact) or (shell_id and shell_id in exact):
@@ -734,9 +738,15 @@ def opencode_live_forks(managers, sessions, now=None):
             and pending_start(s, now)}
 
 
+# @beacon[
+#   id=oc-doorbells@started_sessions,
+#   slice_labels=opc-basic,opc-manager,
+#   kind=ast,
+#   comment=List live registered Manager forks and historical fork rows with the same re-arm semantics and provenance scope; registered forks never establish Conductor programs or successors through inherited roles. Existing legacy liveness and quick-seat rules stay unchanged.,
+# ]
 def started_sessions(sessions, managers, numbers, active, live_forks, all_managers=False, label_scope=False,
                      unknown=(), now=None):
-    forks = {s["id"]: s for s in sessions if (s.get("metadata") or {}).get("kind") == "fork"
+    forks = {s["id"]: s for s in sessions if (s.get("metadata") or {}).get("kind") in ("manager_fork", "fork")
              and ((s.get("metadata") or {}).get("forked_from") in managers or
                   (label_scope and number((s.get("metadata") or {}).get("manager_session")) in numbers))}
     # A fork that launched (launched_by: a Conductor names it) is a forklift, whatever its hint. Include current
@@ -744,7 +754,8 @@ def started_sessions(sessions, managers, numbers, active, live_forks, all_manage
     programs, launched = {}, launched_by(sessions)
     for s in sessions:
         md = s.get("metadata") or {}
-        if md.get("launched_by") in forks and (md.get("kind") == "conductor" or s.get("role") == "conductor"):
+        if (md.get("launched_by") in forks and not has_trait(md.get("kind"), "is_fork")
+                and (md.get("kind") == "conductor" or s.get("role") == "conductor")):
             root = md.get("program") or md.get("program_core")
             if root:
                 programs[str(root).removeprefix("[ap:").removesuffix("]").upper()] = md["launched_by"]
@@ -765,7 +776,8 @@ def started_sessions(sessions, managers, numbers, active, live_forks, all_manage
         if sid in forks:
             kind = "forklift" if sid in launched else "fork"
             via = md.get("forked_from") or f"Manager-Session-{md.get('manager_session')} stamp"
-        elif (md.get("kind") == "conductor" or s.get("role") == "conductor") and key in programs:
+        elif (not has_trait(md.get("kind"), "is_fork")
+              and (md.get("kind") == "conductor" or s.get("role") == "conductor") and key in programs):
             kind, via = ("quick program" if md.get("quick_program") else "full program"), programs[key]
         elif (md.get("quick") and md.get("kind") == "seat" and not root
               and not any(md.get(k) for k in ("parent_seat", "conductor_sid", "conductor_id"))
@@ -797,10 +809,11 @@ def covered(bell, session, sessions):
 
 
 def launched_by(sessions) -> set:
-    """Every session a Conductor in this listing names as its `launched_by` (contract [ap:NO3P6I] §2.2), joined over the
-    sessions already held: a fork outside it launched nothing the listing can see, so it needs no host lookup."""
+    """Every session a Conductor in this listing names as its `launched_by` (contract [ap:NO3P6I] §2.2), joined over
+    sessions already held. Registered forks never inherit holder roles; historical fallback behavior is unchanged."""
     return {md["launched_by"] for s in sessions
             if (md := s.get("metadata") or {}).get("launched_by")
+            and not has_trait(md.get("kind"), "is_fork")
             and (md.get("kind") == "conductor" or s.get("role") == "conductor")}
 
 

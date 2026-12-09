@@ -1,0 +1,121 @@
+list_version = 1
+
+[kinds.conductor]
+lifetime_class = "conductor"
+accounting_owner = "program"
+default_row = "CONDUCTOR"
+description = "A program's current Conductor."
+is_conductor = true
+
+[kinds.conductor_fork]
+lifetime_class = "conductor"
+accounting_owner = "program"
+default_row = "CONDUCTOR.fork"
+description = "A Conductor's self-fork, distinct from its current holder."
+is_conductor = true
+is_fork = true
+
+[kinds.manager]
+lifetime_class = "manager"
+accounting_owner = "manager"
+default_row = "MANAGER"
+description = "A Manager conversation with Dan."
+is_manager = true
+
+[kinds.manager_fork]
+lifetime_class = "job"
+accounting_owner = "manager"
+default_row = "FORKLIFT"
+description = "A Manager's fork worker or forklift."
+is_work = true
+is_fork = true
+
+[kinds.standing]
+lifetime_class = "standing"
+accounting_owner = "standing"
+description = "A standing role's holder, whose row belongs to standing_roles.toml."
+
+[kinds.seat]
+lifetime_class = "job"
+accounting_owner = "manager"
+description = "A quick or dispatched worker with a caller-selected row."
+is_work = true
+is_seat = true
+
+[kinds.helper]
+lifetime_class = "job"
+accounting_owner = "manager"
+default_row = "HELPER.quick"
+description = "A helper inheriting its lead's program or accounting owner."
+is_work = true
+is_seat = true
+
+[kinds.seat_fork]
+lifetime_class = "job"
+accounting_owner = "manager"
+default_row = "HELPER.fork"
+description = "A seat fork inheriting its lead's program or accounting owner."
+is_work = true
+is_seat = true
+is_fork = true
+
+[kinds.warm]
+lifetime_class = "base"
+accounting_owner = "base"
+default_row = "NO_NODE.warm"
+description = "A parked warm base."
+
+[kinds.desk]
+lifetime_class = "job"
+accounting_owner = "desk"
+default_row = "MGR_TOOL"
+description = "A Desk ruling worker."
+is_work = true
+
+[kinds.proxy]
+lifetime_class = "job"
+accounting_owner = "desk"
+default_row = "MGR_TOOL"
+description = "The Desk's Grill-Me proxy."
+is_work = true
+
+[kinds."claim-writer"]
+lifetime_class = "job"
+accounting_owner = "memory"
+default_row = "MGR_TOOL"
+description = "A Manager memory claim writer."
+is_work = true
+
+[kinds."engine-daily"]
+lifetime_class = "job"
+accounting_owner = "engine"
+default_row = "MGR_TOOL"
+description = "An engine daily report worker."
+is_work = true
+
+[kinds.boom]
+lifetime_class = "job"
+accounting_owner = "boom"
+default_row = "MGR_TOOL.boom"
+description = "A boom gatherer or answering worker."
+is_work = true
+
+[kinds.finder]
+lifetime_class = "job"
+accounting_owner = "finder"
+default_row = "MGR_TOOL.finder"
+description = "A finder research worker."
+is_work = true
+
+[kinds.desk_report]
+lifetime_class = "job"
+accounting_owner = "desk"
+default_row = "MGR_TOOL.desk_report"
+description = "A Desk or programless HTML report writer."
+is_work = true
+
+[kinds.probe]
+lifetime_class = "job"
+accounting_owner = "probe"
+default_row = "NO_NODE.probe"
+description = "An isolated runtime or utility probe."

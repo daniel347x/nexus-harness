@@ -1144,13 +1144,17 @@ def catalog_window(provider_id: str | None, model_id: str | None) -> int:
 #   id=opc@context_role,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Classifies native host roles and OpenCode session identity for the shared context targets; worker ownership wins over an inherited Conductor agent.,
+#   comment=Classify context roles from native identity and registered work or seat traits; workers and legacy non-Conductor forks win over an inherited Conductor agent while the context-profile mapping stays unchanged.,
 # ]
 def context_role(session: dict) -> str:
     """The context profile role, from native host role or OpenCode metadata/parentage/agent."""
     role = str(session.get("role") or "").lower()
     md = session.get("metadata") or {}
-    if role in ("worker", "helper", "base") or session.get("parentID") or md.get("kind") in ("seat", "helper"):
+    from session_kinds import has_trait
+    kind = md.get("kind")
+    if (role in ("worker", "helper", "base") or session.get("parentID")
+            or has_trait(kind, "is_work") or has_trait(kind, "is_seat")
+            or (kind == "fork" and md.get("fork_source") != "conductor")):
         return "worker"
     if role == "conductor" or md.get("kind") == "conductor" or session.get("agent") == "conductor":
         return "conductor"
